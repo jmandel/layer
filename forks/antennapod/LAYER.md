@@ -181,3 +181,13 @@ Conflicts can only be in the upstream files listed above. Then check:
 - Streaming playback (ExoPlayer) still uses AntennaPod's user agent; the
   setting covers feed refreshes, episode downloads and images.
 - No in-app sync status or link to the layer's Trash yet.
+
+## Verified on device (2026-12-11)
+
+- Import on one phone, the other subscribes from the layer and fetches feeds
+  (one refresh request; AntennaPod's manual refresh job replaces itself).
+- Position handoff both ways. A phone with the episode loaded and paused is
+  moved to the newer position through the player's media session
+  (`Media3PlaybackService` in 3.13; the old `PlaybackService` is disabled), so
+  it resumes there instead of writing its old position back. When both sides
+  changed a position, the later `playedAt` wins.

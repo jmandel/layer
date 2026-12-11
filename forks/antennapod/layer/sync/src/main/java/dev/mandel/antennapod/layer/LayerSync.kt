@@ -3,17 +3,16 @@ package dev.mandel.antennapod.layer
 import android.app.Application
 import android.content.ComponentName
 import android.content.Context
-import android.content.Intent
-import android.content.ServiceConnection
+import android.content.pm.PackageManager
 import android.os.Handler
-import android.os.IBinder
 import android.os.Looper
-import de.danoeh.antennapod.model.feed.FeedMedia
-import de.danoeh.antennapod.playback.base.PlayerStatus
 import de.danoeh.antennapod.playback.service.PlaybackService
 import android.database.ContentObserver
 import android.net.Uri
 import android.util.Log
+import android.support.v4.media.session.PlaybackStateCompat
+import android.support.v4.media.session.MediaControllerCompat
+import android.support.v4.media.MediaBrowserCompat
 import de.danoeh.antennapod.event.FeedItemEvent
 import de.danoeh.antennapod.event.FeedListUpdateEvent
 import de.danoeh.antennapod.event.FeedUpdateRunningEvent
@@ -353,25 +352,51 @@ object LayerSync {
         // The episode loaded in the (paused) player keeps its position in memory and
         // saves it again on play/pause, which would undo a newer position from another
         // device. Move the player itself, not just the database.
+        if (changed.isNotEmpty()) Log.i(TAG, "applied ${changed.size} episodes; loaded=$playingId playing=$playing")
         changed.firstOrNull { it.media?.id == playingId }?.media?.let { if (!playing) seekLoadedPlayer(playingId, it.position) }
         for ((coll, recs, old) in bases) base.save(coll, recs, old)
     }
 
-    private fun seekLoadedPlayer(mediaId: Long, position: Int) {
-        if (!PlaybackService.isRunning) return // not loaded: the next play reads the database
-        val conn = object : ServiceConnection {
-            override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
-                runCatching {
-                    val svc = (binder as PlaybackService.LocalBinder).service
-                    val loaded = svc.playable
-                    if (loaded is FeedMedia && loaded.id == mediaId && svc.status != PlayerStatus.PLAYING) svc.seekTo(position)
-                }.onFailure { Log.w(TAG, "seek loaded player", it) }
-                app.unbindService(this)
-            }
-
-            override fun onServiceDisconnected(name: ComponentName?) {}
+    /**
+     * Move the player's paused episode to [position] through its media session
+     * (the same "seek" a headset or the notification sends), so it resumes
+     * there and doesn't write its old position back on the next pause.
+     * Connecting doesn't start playback; if the player has another episode
+     * loaded by then, nothing changes.
+     */
+    /** AntennaPod 3.13 ships two player services and enables one (Media3 by default). */
+    private fun playerService(): ComponentName {
+        val media3 = ComponentName(app.packageName, "de.danoeh.antennapod.playback.service.Media3PlaybackService")
+        val state = app.packageManager.getComponentEnabledSetting(media3)
+        val enabled = when (state) {
+            PackageManager.COMPONENT_ENABLED_STATE_ENABLED -> true
+            PackageManager.COMPONENT_ENABLED_STATE_DISABLED -> false
+            else -> runCatching { app.packageManager.getServiceInfo(media3, PackageManager.MATCH_DISABLED_COMPONENTS).enabled }.getOrDefault(false)
         }
-        main.post { app.bindService(Intent(app, PlaybackService::class.java), conn, 0) }
+        return if (enabled) media3 else ComponentName(app, PlaybackService::class.java)
+    }
+
+    private fun seekLoadedPlayer(mediaId: Long, position: Int) {
+        Log.i(TAG, "loaded episode changed elsewhere: seek to $position")
+        main.post {
+            var browser: MediaBrowserCompat? = null
+            browser = MediaBrowserCompat(app, playerService(), object : MediaBrowserCompat.ConnectionCallback() {
+                override fun onConnected() {
+                    runCatching {
+                        val controller = MediaControllerCompat(app, browser!!.sessionToken)
+                        val state = controller.playbackState?.state
+                        if (PlaybackPreferences.getCurrentlyPlayingFeedMediaId() == mediaId && state != PlaybackStateCompat.STATE_PLAYING) {
+                            controller.transportControls.seekTo(position.toLong())
+                            Log.i(TAG, "seeked paused player to $position")
+                        }
+                    }.onFailure { Log.w(TAG, "seek loaded player", it) }
+                    browser?.disconnect()
+                }
+
+                override fun onConnectionFailed() { Log.w(TAG, "couldn't reach the player to seek") }
+            }, null)
+            browser.connect()
+        }
     }
 
     /** The queue: membership and order. */
