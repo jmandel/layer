@@ -1,0 +1,48 @@
+name: Upload Play Metadata
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: play-metadata
+  cancel-in-progress: false
+
+jobs:
+  upload:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    environment: release
+    env:
+      PLAY_SERVICE_ACCOUNT: ${{ secrets.PLAY_SERVICE_ACCOUNT }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '26'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Cache Playwright browsers
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ runner.os }}-playwright-${{ hashFiles('package-lock.json') }}
+
+      - name: Install Chromium
+        working-directory: artwork
+        run: npx playwright install --with-deps chromium
+
+      - name: Generate Play Store artworks
+        run: npm run render -w artwork
+
+      - name: Setup Play Access
+        run: ./scripts/ci_setup_play_access.sh
+
+      - name: Upload Play Metadata
+        run: ./scripts/play.ts upload-metadata

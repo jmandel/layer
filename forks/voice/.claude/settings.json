@@ -1,0 +1,26 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(git revert *)",
+      "Bash(gh search *)",
+      "Bash(adb devices)",
+      "Bash(adb devices -l)",
+      "Bash(unzip -l *)",
+      "Bash(.agents/skills/emulator/scripts/emulator.ts books)",
+      "Bash(.agents/skills/translate-strings/scripts/missing_translations.ts)",
+      "Bash(.agents/skills/translate-strings/scripts/missing_translations.ts *)"
+    ]
+  },
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "git config core.hooksPath .githooks"
+          }
+        ]
+      }
+    ]
+  }
+}

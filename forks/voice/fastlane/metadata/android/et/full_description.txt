@@ -1,0 +1,64 @@
+Voice on rahulik heliraamatute pleier neile, kes armastavad lugusid ja kellel on omaenda raamatud.
+
+Vali kaust, kus on sinu heliraamatud. Voice näitab sulle leitud raamatuid, lisab need sinu raamatukokku ja jätab meelde, kus sa igas raamatus pooleli oled. Seejärel jääb Voice tagaplaanile, et saaksid lihtsalt kuulata.
+
+<b>Pleier, mis sobib sinu raamatuga</b>
+
+• Pleier võtab oma värvid parajasti kuulatava raamatu kaanepildilt
+• Taasesituse kiirus, vaikuse vahelejätmine ja helivõimendus vaiksete salvestuste jaoks
+• Hüppasid liiga kaugele? Üks puudutus viib sind tagasi
+• Automaatne tagasikerimine pärast pausi, et sa järge ei kaotaks
+
+<b>Jää loo saatel magama</b>
+
+• Unetaimer, mis keerab heli sujuvalt vaiksemaks, või peatumine peatüki lõpus
+• Raputa telefoni kohe pärast taimeri lõppu, et see uuesti käivitada
+• Rahulik öine välimus, kuni taimer töötab
+
+<b>Koht ei lähe kunagi kaduma</b>
+
+• Salvesta hetk pika vajutusega ning lisa nimi või märkus hiljem
+• Märgi järjehoidjad lemmikuteks, tsitaatideks, märkusteks või kohtadeks, mida uuesti kuulata
+• Kuulamisajalugu näitab iga esitust, pausi ja hüpet, nii et leiad alati tee tagasi
+• Näed, millal sinu auto, kõrvaklapid või nutikell raamatu käivitas, ja ühe puudutusega saad tagasi sinna, kus olid
+• Sünkrooni oma heliraamatute kaustad, näiteks Syncthingiga, ja koht, kus sa pooleli oled, kiirus ning järjehoidjad tulevad kaasa ka sinu teistesse seadmetesse
+
+<b>Sinu raamatukogu, just nii nagu soovid</b>
+
+• Jätka kuulamist otse raamatukogu ülaosast
+• Raamatud on jaotatud rühmadesse: praegused, kuulamise ootel ja kuulatud
+• Rühmita raamatud sarja või autori järgi
+• Otsing pealkirja, autori, lugeja, sarja või peatüki järgi
+• Loendi- ja ruudustikuvaade
+• Kaanepildid failist, telefonist või veebiotsingust
+• Sinu kuulamine numbrites: kuulatud tunnid, lõpuni kuulatud raamatud ja see, milline kuulaja sa oled
+• Avakuva vidinad: „Praegu mängib“ ja „Raamaturiiul“
+• Meediumimärguanne ja Android Auto
+• Hele, tume ja puhas must kujundus, Dünaamiline värv ja värviskeemid, et teha Voice enda omaks
+• Saadaval 33 keeles
+
+<b>Kasuta oma faile</b>
+
+Voice esitab DRM-vabu heliraamatuid, nagu M4B, MP3, M4A, OGG, OGA ja OPUS. Hoia oma raamatuid kaustades just nii, nagu sulle meeldib. Kaustas võib olla üks raamat või kogu sinu raamatukogu – Voice korraldab selle sinu eest.
+
+<b>Töötab koos Audiobookshelfiga</b>
+
+Kas sul on oma Audiobookshelfi server? Ühenda see ja sealsed raamatud lisanduvad sinu raamatukokku telefonis olevate raamatute kõrvale.
+
+• Kuula raamatut kohe või laadi see alla, et kuulata võrguühenduseta
+• Sinu järg ja järjehoidjad püsivad teiste seadmetega sünkroonis
+• Voice suhtleb ainult sinu enda serveriga
+
+<b>Ainult sina ja sinu lood</b>
+
+• Kontot pole vaja
+• Reklaame pole
+• Midagi pole maksumüüri taga
+• Sinu raamatud jäävad sinu seadmesse või sinu enda serverisse
+
+Kui Voice sulle meeldib, saad seda seadetes toetada. See on lihtsalt tänuavaldus ega ava midagi lisaks.
+
+Voice on avatud lähtekoodiga ja avaldatud GNU GPLv3 litsentsi alusel.
+
+Tagasiside ja veateated:
+https://github.com/PaulWoitaschek/Voice/issues

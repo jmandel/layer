@@ -1,0 +1,64 @@
+Voice is a calm audiobook player for people who love stories and bring their own books.
+
+Pick the folder with your audiobooks. Voice shows you the books it finds, adds them to your library, and remembers your place in every one. Then it gets out of the way, so you can just listen.
+
+<b>A player that matches your book</b>
+
+• The player takes its colors from the cover of the book you're listening to
+• Playback speed, skip silence, and volume boost for quiet recordings
+• Jumped too far? One tap takes you back
+• Auto rewind after a pause, so you don't lose the thread
+
+<b>Fall asleep to a story</b>
+
+• Sleep timer with a gentle fade-out, or stop at the end of the chapter
+• Shake your phone right after the timer ends to restart it
+• A calm night look while the timer runs
+
+<b>Never lose your place</b>
+
+• Save a moment with a long press, and add a name or a note later
+• Mark bookmarks as favorites, quotes, notes, or places to revisit
+• Your listening history shows every play, pause, and jump, so you can always find your way back
+• See when your car, headphones, or watch started a book, and go back to where you were with one tap
+• Sync your audiobook folders, for example with Syncthing, and your place, speed, and bookmarks follow you to your other devices
+
+<b>Your library, your way</b>
+
+• Continue listening right from the top of your library
+• Books sorted into current, not started, and completed
+• Group your books by series or by author
+• Search by title, author, narrator, series, or chapter
+• List and grid views
+• Covers from the file, your phone, or an online search
+• Your listening in numbers: your hours, the books you finished, and what kind of listener you are
+• Home screen widgets: Now playing and Shelf
+• Media notification and Android Auto
+• Light, dark, and pure black themes, Dynamic color, and color schemes to make Voice yours
+• Available in 33 languages
+
+<b>Bring your own files</b>
+
+Voice plays DRM-free audiobooks such as M4B, MP3, M4A, OGG, OGA, and OPUS. Keep your books in folders the way you like. A folder can hold a single book or your whole library, and Voice organizes it for you.
+
+<b>Works with Audiobookshelf</b>
+
+Run your own Audiobookshelf server? Connect it, and its books join your library next to the books on your phone.
+
+• Play a book right away, or download it to listen offline
+• Your place and your bookmarks stay in step with your other devices
+• Voice only talks to your own server
+
+<b>Just you and your stories</b>
+
+• No account
+• No ads
+• Nothing behind a paywall
+• Your books stay on your device or your own server
+
+If you enjoy Voice, you can support it from the settings. It's a thank-you and unlocks nothing.
+
+Voice is open source under the GNU GPLv3 license.
+
+Feedback and bug reports:
+https://github.com/PaulWoitaschek/Voice/issues

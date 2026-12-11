@@ -1,0 +1,64 @@
+Voice är en lugn ljudboksspelare för dig som älskar berättelser och har dina egna böcker.
+
+Välj mappen med dina ljudböcker. Voice visar böckerna den hittar, lägger till dem i ditt bibliotek och kommer ihåg var du är i varenda en. Sedan håller sig Voice i bakgrunden, så att du bara kan lyssna.
+
+<b>En spelare som passar din bok</b>
+
+• Spelaren tar sina färger från omslaget på boken du lyssnar på
+• Uppspelningshastighet, hoppa över tystnad och volymförstärkning för svaga inspelningar
+• Hoppat för långt? Ett tryck tar dig tillbaka
+• Automatisk bakåtspolning efter en paus, så att du inte tappar tråden
+
+<b>Somna till en berättelse</b>
+
+• Insomningstimer som tonar ut mjukt, eller stopp vid kapitlets slut
+• Skaka telefonen direkt efter att timern har gått ut för att starta om den
+• Ett lugnt nattläge medan timern går
+
+<b>Tappa aldrig bort var du var</b>
+
+• Håll in för att spara ett ögonblick och lägg till ett namn eller en anteckning senare
+• Markera bokmärken som favoriter, citat, anteckningar eller ställen att lyssna på igen
+• Lyssningshistoriken visar varje uppspelning, paus och hopp, så att du alltid hittar tillbaka
+• Se när bilen, hörlurarna eller klockan startade en bok och gå tillbaka dit du var med ett tryck
+• Synka dina ljudboksmappar, till exempel med Syncthing, så följer var du är, hastigheten och bokmärkena med till dina andra enheter
+
+<b>Ditt bibliotek, ditt sätt</b>
+
+• Fortsätt lyssna direkt högst upp i biblioteket
+• Böcker sorterade i pågående, inte påbörjade och färdiglyssnade
+• Gruppera dina böcker efter serie eller författare
+• Sök efter titel, författare, uppläsare, serie eller kapitel
+• List- och rutnätsvy
+• Omslag från filen, telefonen eller en sökning på nätet
+• Ditt lyssnande i siffror: dina timmar, böckerna du har lyssnat klart på och vilken sorts lyssnare du är
+• Widgetar för startskärmen: ”Spelas nu” och ”Bokhylla”
+• Medieavisering och Android Auto
+• Ljust, mörkt och helsvart tema, Dynamisk färg och färgscheman som gör Voice till ditt eget
+• Finns på 33 språk
+
+<b>Ta med dina egna filer</b>
+
+Voice spelar DRM-fria ljudböcker som M4B, MP3, M4A, OGG, OGA och OPUS. Förvara dina böcker i mappar precis som du vill. En mapp kan innehålla en enda bok eller hela ditt bibliotek, och Voice ordnar det åt dig.
+
+<b>Fungerar med Audiobookshelf</b>
+
+Har du en egen Audiobookshelf-server? Anslut den, så hamnar dess böcker i ditt bibliotek bredvid böckerna på din telefon.
+
+• Spela en bok direkt, eller ladda ned den för att lyssna offline
+• Var du är och dina bokmärken hålls i synk med dina andra enheter
+• Voice pratar bara med din egen server
+
+<b>Bara du och dina berättelser</b>
+
+• Inget konto
+• Ingen reklam
+• Inget bakom betalvägg
+• Dina böcker stannar på din enhet eller din egen server
+
+Om du gillar Voice kan du stötta appen i inställningarna. Det är ett tack och låser inte upp något.
+
+Voice är öppen källkod under GNU GPLv3-licensen.
+
+Feedback och felrapporter:
+https://github.com/PaulWoitaschek/Voice/issues

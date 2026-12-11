@@ -1,0 +1,118 @@
+name: Release
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: true
+
+      - name: Ensure release runs from default branch
+        if: github.ref_name != github.event.repository.default_branch
+        run: |
+          echo "Release must be dispatched from the default branch (${{ github.event.repository.default_branch }}); got ${GITHUB_REF_NAME}." >&2
+          exit 1
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '26'
+          cache: 'npm'
+
+      - name: Install script deps
+        run: npm ci
+
+      - name: Determine release tag
+        id: tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ./scripts/determine_release_tag.ts --test
+          ./scripts/determine_release_tag.ts
+
+      - uses: ./.github/actions/build_setup
+
+      - name: Setup Signing
+        env:
+          PLAY_SIGNING_KEYSTORE: ${{ secrets.PLAY_SIGNING_KEYSTORE }}
+          GITHUB_SIGNING_KEYSTORE: ${{ secrets.GH_SIGNING_KEYSTORE }}
+          GOOGLE_SERVICES: ${{ secrets.GOOGLE_SERVICES }}
+        run: ./scripts/ci_signing_setup.sh
+
+      - name: Setup Play Access
+        env:
+          PLAY_SERVICE_ACCOUNT: ${{ secrets.PLAY_SERVICE_ACCOUNT }}
+        run: ./scripts/ci_setup_play_access.sh
+
+      - name: Build Play AAB
+        env:
+          PLAY_SIGNING_STORE_PASSWORD: ${{ secrets.PLAY_SIGNING_STORE_PASSWORD }}
+          PLAY_SIGNING_KEY_ALIAS: ${{ secrets.PLAY_SIGNING_KEY_ALIAS }}
+          PLAY_SIGNING_KEY_PASSWORD: ${{ secrets.PLAY_SIGNING_KEY_PASSWORD }}
+        run: |
+          ./gradlew :app:bundlePlayRelease \
+            -Pvoice.versionName="${{ steps.tag.outputs.version_name }}" \
+            -Pvoice.versionCode="${{ steps.tag.outputs.version_code }}" \
+            -Pandroid.injected.signing.store.file="$PWD/signing/play/signing.keystore" \
+            -Pandroid.injected.signing.store.password="$PLAY_SIGNING_STORE_PASSWORD" \
+            -Pandroid.injected.signing.key.alias="$PLAY_SIGNING_KEY_ALIAS" \
+            -Pandroid.injected.signing.key.password="$PLAY_SIGNING_KEY_PASSWORD"
+          mkdir -p artifacts
+          cp app/build/outputs/bundle/playRelease/app-play-release.aab artifacts/app-play-release.aab
+
+      # The GitHub key is the app signing key of Play, so listeners can switch between both APKs and Play.
+      - name: Build GitHub APKs
+        env:
+          GITHUB_SIGNING_STORE_PASSWORD: ${{ secrets.GH_SIGNING_STORE_PASSWORD }}
+          GITHUB_SIGNING_KEY_ALIAS: ${{ secrets.GH_SIGNING_KEY_ALIAS }}
+          GITHUB_SIGNING_KEY_PASSWORD: ${{ secrets.GH_SIGNING_KEY_PASSWORD }}
+        run: |
+          ./gradlew :app:assembleFossRelease :app:assemblePlayRelease \
+            -Pvoice.versionName="${{ steps.tag.outputs.version_name }}" \
+            -Pvoice.versionCode="${{ steps.tag.outputs.version_code }}" \
+            -Pandroid.injected.signing.store.file="$PWD/signing/free/signing.keystore" \
+            -Pandroid.injected.signing.store.password="$GITHUB_SIGNING_STORE_PASSWORD" \
+            -Pandroid.injected.signing.key.alias="$GITHUB_SIGNING_KEY_ALIAS" \
+            -Pandroid.injected.signing.key.password="$GITHUB_SIGNING_KEY_PASSWORD"
+          mkdir -p artifacts
+          cp app/build/outputs/apk/foss/release/app-foss-release.apk artifacts/voice-foss-release.apk
+          cp app/build/outputs/apk/play/release/app-play-release.apk artifacts/voice-release.apk
+
+      # Only the internal track, so the build is on Play. The Promote to Play workflow sends it to review.
+      - name: Upload to INTERNAL
+        run: ./scripts/play.ts upload-internal artifacts/app-play-release.aab
+
+      # Obtainium keeps the chosen APK by position and IzzyOnDroid takes the first *release.apk, so upload the FOSS APK alone first.
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${{ steps.tag.outputs.tag }}" \
+            artifacts/voice-foss-release.apk \
+            --draft \
+            --notes-file .github/release_notes_template.md \
+            --target "$GITHUB_SHA"
+          gh release upload "${{ steps.tag.outputs.tag }}" artifacts/voice-release.apk
+
+      # Once Play has the version code it can't be released again, so keep the builds to finish by hand.
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: release-${{ steps.tag.outputs.tag }}
+          path: artifacts/
+          if-no-files-found: ignore
