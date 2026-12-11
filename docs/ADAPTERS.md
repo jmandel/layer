@@ -134,17 +134,25 @@ Rules that kept the forks safe:
 
 ## 7. Seeding
 
-People already have state in the upstream app. Give them a one-time path in:
+People already have state in the upstream app. Give them a one-time path
+**into the layer** that carries only the synced records. Don't import the
+upstream app's own backup into the fork: it brings device-local state along.
+*Incident:* AntennaPod L imported upstream's database and got download
+records for files in upstream's private folder, so episodes "couldn't be
+played"; the phone built from the layer alone was clean. Every device should
+come up the same way, from the layer.
 
-- AntennaPod: Database export from upstream → Database import in the fork.
-  The first pass writes everything to the layer in batches.
+- AntennaPod: records written from an upstream export (subscriptions,
+  per-episode state, queue), not a database import into the app.
 - Voice: upstream's per-folder `.voice/sync-*.json` files carry places and
   bookmarks; adding the same folders imports them.
 - Codes: Aegis export (plain or encrypted), Google Authenticator migration
   QR, `otpauth://` links.
 
-Seed **one** device. Every other device then just opens the app and receives
-it (with the "layer wins on first sync" rule above).
+Seed the layer **once**. Every device, including the first, then just opens
+the app and receives it (with the "layer wins on first sync" rule above).
+Expect a fresh device not to show items its source no longer lists (old
+podcast episodes): their state waits in the layer.
 
 ## 8. Platform pitfalls we hit
 

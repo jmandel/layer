@@ -136,20 +136,28 @@ out through the layer app's push-after-write and come in with its hourly sweep;
 `LayerSync` observes the layer's provider app-wide, so they apply whenever
 AntennaPod's process is alive (e.g. while playing).
 
-## First run: bringing in upstream AntennaPod's data
+## First run
 
-Do this on one phone (the one with the most current state):
+Every device starts the same way: install AntennaPod L and open it. It
+subscribes to everything in the layer, fetches the feeds (one refresh), and
+applies positions, played marks and the queue as episodes appear.
 
-1. Upstream AntennaPod: Settings → Backup & restore → Database export.
-2. Install AntennaPod L (the layer app must be installed and joined).
-3. AntennaPod L: Settings → Backup & restore → Database import, pick the file.
-   AntennaPod restarts; the first pass writes every subscription, every played
-   or started episode and the queue to the layer.
+**Don't use Database import to bring in upstream AntennaPod's data.** An
+upstream database carries device-local state that the layer deliberately
+doesn't sync: download records pointing at files in the other app's private
+folder (AntennaPod L can't read them, and uninstalling upstream deletes
+them), player state, inbox flags, settings. On 2026-12-11 that produced
+"media file could not be played" errors on the phone that imported; the
+phone built from the layer alone had none. Seed the layer instead, once: the
+layer's records are only subscriptions, per-episode state and the queue.
+(The first seeding was done by that import before it was reverted; the
+records it wrote to the layer were correct. For a future fresh start, write
+those records from an export on woodear rather than importing into the app.)
 
-On the other phone, just install AntennaPod L and open it: it subscribes to
-everything from the layer, refreshes the feeds, and applies progress and the
-queue as the episodes appear. Importing a database there too is harmless: on a
-first sync the layer's values win, and local-only items are added.
+What a device built from the layer won't show: episodes a podcast no longer
+lists in its feed. Their state stays in the layer and applies if they
+reappear. Feeds a device can't reach (e.g. one served over Tailscale on a
+phone without it) leave their queue entries pending on that device.
 
 OPML import also works for subscriptions only (no progress).
 
