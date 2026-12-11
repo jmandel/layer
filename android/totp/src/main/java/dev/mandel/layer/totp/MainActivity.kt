@@ -72,7 +72,10 @@ class MainActivity : FragmentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
-        window.addFlags(WindowManager.LayoutParams.FLAG_SECURE) // no screenshots or recents preview
+        // No screenshots or recents preview. Debug builds can opt out for UI review:
+        // adb shell run-as dev.mandel.layer.totp touch files/allow-screenshots
+        val review = BuildConfig.DEBUG && java.io.File(filesDir, "allow-screenshots").exists()
+        if (!review) window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         vault = Vault(this)
         ContextCompat.registerReceiver(this, screenOff, IntentFilter(Intent.ACTION_SCREEN_OFF), ContextCompat.RECEIVER_NOT_EXPORTED)
         intent?.dataString?.let { if (it.startsWith("otpauth")) handleText(it, "link") }

@@ -35,6 +35,18 @@ object Icons {
         }
     }
 
+    private val decoded = LruCache<String, Bitmap>(64)
+
+    /** A base64 image from the layer's `totp.logo` collection. */
+    fun decode(b64: String): Bitmap? {
+        val key = b64.length.toString() + ":" + b64.hashCode()
+        decoded.get(key)?.let { return it }
+        return runCatching {
+            val bytes = android.util.Base64.decode(b64, android.util.Base64.DEFAULT)
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+        }.getOrNull()?.also { decoded.put(key, it) }
+    }
+
     private fun index(context: Context): Map<String, String> {
         index?.let { return it }
         synchronized(this) {
@@ -120,8 +132,10 @@ fun matchIcon(index: Map<String, String>, issuer: String, label: String): String
         if (first != null && first.length >= 3) lookup(normalizeIssuer(first))?.let { return it }
     }
 
+    // The account's email domain only says something when the issuer is unknown:
+    // A service you sign in to with a work address isn't your employer's account.
     val at = account.lastIndexOf('@')
-    if (at > 0) {
+    if (iss.isEmpty() && at > 0) {
         val domain = account.substring(at + 1).trim().lowercase()
         if (DOMAIN.matches(domain)) {
             val sld = secondLevel(domain)

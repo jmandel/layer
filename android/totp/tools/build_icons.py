@@ -30,6 +30,8 @@ import zipfile
 # when the target icon exists and the key is not already taken.
 EXTRA_ALIASES = {
     "AWS": "Amazon Web Services",
+    "ChatGPT": "OpenAI",
+    "chatgpt.com": "OpenAI",
     "Amazon AWS": "Amazon Web Services",
     "aws.amazon.com": "Amazon Web Services",
     "X": "Twitter",

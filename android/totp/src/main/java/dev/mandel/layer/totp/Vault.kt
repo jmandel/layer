@@ -14,13 +14,26 @@ class Vault(ctx: Context) {
     private val deviceTag: String = prefs.getString("tag", null)
         ?: UUID.randomUUID().toString().take(8).also { prefs.edit().putString("tag", it).apply() }
 
-    data class Snapshot(val accounts: List<Account>, val usage: Map<String, List<Usage>>, val mine: Map<String, Usage>)
+    /** [logos]: issuer key (see [normalizeIssuer]) → base64 image, fetched on woodear into `totp.logo`. */
+    data class Snapshot(
+        val accounts: List<Account>,
+        val usage: Map<String, List<Usage>>,
+        val mine: Map<String, Usage>,
+        val logos: Map<String, String> = emptyMap(),
+    )
 
     fun load(): Snapshot {
         val accts = layer.list(ACCOUNTS)
         val accounts = accts.keys().asSequence().mapNotNull { id ->
             runCatching { Account.fromJson(id, accts.getJSONObject(id)) }.getOrNull()?.takeIf { Otp.valid(it.secret) }
+        }.map { a ->
+            // Accounts stored before Names.tidy existed get cleaned once; the rename syncs like any edit.
+            Names.tidy(a).also { t -> if (t !== a) runCatching { rename(a, t.issuer, t.label) } }
         }.sortedWith(byName).toList()
+        val logoJson = layer.list(LOGOS)
+        val logos = logoJson.keys().asSequence().mapNotNull { k ->
+            logoJson.optJSONObject(k)?.optString("image")?.takeIf { it.isNotBlank() }?.let { k to it }
+        }.toMap()
         val use = layer.list(USAGE)
         val usage = mutableMapOf<String, MutableList<Usage>>()
         val mine = mutableMapOf<String, Usage>()
@@ -30,7 +43,7 @@ class Vault(ctx: Context) {
             usage.getOrPut(acct) { mutableListOf() } += u
             if (key.substringAfterLast('~') == deviceTag) mine[acct] = u
         }
-        return Snapshot(accounts, usage, mine)
+        return Snapshot(accounts, usage, mine, logos)
     }
 
     fun sync(): Boolean = layer.sync()
@@ -48,5 +61,6 @@ class Vault(ctx: Context) {
     companion object {
         const val ACCOUNTS = "totp.account"
         const val USAGE = "totp.usage"
+        const val LOGOS = "totp.logo"
     }
 }

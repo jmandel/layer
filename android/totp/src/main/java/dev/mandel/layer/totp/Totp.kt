@@ -106,6 +106,49 @@ object Otp {
     fun valid(secret: String): Boolean = runCatching { base32Decode(secret).size >= 10 }.getOrDefault(false)
 }
 
+/**
+ * Cleans up the issuer/label pairs other apps leave behind:
+ * blank issuer with "GitHub:jmandel" → GitHub / jmandel; the issuer repeated in
+ * the label ("GitHub:GitHub:jmandel"); a label naming a more specific issuer
+ * ("Slack (Workspace):me" under Slack); "HL7 me@example.com" with no issuer.
+ */
+object Names {
+    private val PAREN = Regex("^([^()]+?)\\s*\\(([^()]+)\\)$")
+    private val TRAILING_EMAIL = Regex("^(.+?)\\s+(\\S+@\\S+)$")
+
+    fun tidy(issuer0: String, label0: String): Pair<String, String> {
+        var issuer = issuer0.trim()
+        var label = label0.trim()
+        if (issuer.isEmpty() && ':' in label) {
+            issuer = label.substringBefore(':').trim()
+            label = label.substringAfter(':').trim()
+        }
+        while (':' in label) {
+            val head = label.substringBefore(':').trim()
+            when {
+                head.equals(issuer, ignoreCase = true) -> label = label.substringAfter(':').trim()
+                issuer.isNotEmpty() && head.startsWith(issuer, ignoreCase = true) -> {
+                    issuer = head; label = label.substringAfter(':').trim()
+                }
+                else -> break
+            }
+        }
+        if (issuer.isEmpty()) {
+            val m = TRAILING_EMAIL.find(label)
+            if (m != null) { issuer = m.groupValues[1]; label = m.groupValues[2] } else { issuer = label; label = "" }
+        }
+        // "Slack (Workspace)" → Slack, with the workspace leading the label, so
+        // several accounts at one service share its name and logo.
+        PAREN.find(issuer)?.let { m ->
+            issuer = m.groupValues[1].trim()
+            label = listOf(m.groupValues[2].trim(), label).filter { it.isNotEmpty() }.joinToString(" · ")
+        }
+        return issuer to label
+    }
+
+    fun tidy(a: Account): Account = tidy(a.issuer, a.label).let { (i, l) -> if (i == a.issuer && l == a.label) a else a.copy(issuer = i, label = l) }
+}
+
 /** Ways accounts arrive: otpauth:// links, Google Authenticator exports, Aegis exports. */
 object Import {
     fun newId(): String = UUID.randomUUID().toString()
@@ -123,13 +166,13 @@ object Import {
         require(Otp.valid(secret)) { "secret is not valid base32" }
         val issuer = q["issuer"] ?: path.substringBefore(':', "")
         val label = if (path.contains(':')) path.substringAfter(':').trim() else path.trim()
-        return Account(
+        return Names.tidy(Account(
             id = newId(), issuer = issuer.trim(), label = label, secret = secret,
             algo = q["algorithm"]?.uppercase(Locale.ROOT) ?: "SHA1",
             digits = q["digits"]?.toIntOrNull() ?: 6,
             period = q["period"]?.toIntOrNull() ?: 30,
             added = now,
-        )
+        ))
     }
 
     private fun dec(s: String) = URLDecoder.decode(s.replace("+", "%2B"), "UTF-8")
@@ -155,7 +198,7 @@ object Import {
                 }
                 if (type == 2L) {
                     val label = if (issuer.isNotEmpty() && name.startsWith("$issuer:")) name.substringAfter(':') else name
-                    out += Account(newId(), issuer, label.trim(), Otp.base32Encode(secret), algo, digits, 30, now)
+                    out += Names.tidy(Account(newId(), issuer, label.trim(), Otp.base32Encode(secret), algo, digits, 30, now))
                 }
             }
         }
@@ -211,7 +254,7 @@ object Import {
             val e = entries.getJSONObject(k)
             if (e.optString("type") != "totp") { skipped++; continue }
             val info = e.getJSONObject("info")
-            out += Account(
+            out += Names.tidy(Account(
                 id = e.optString("uuid").ifBlank { newId() },
                 issuer = e.optString("issuer").trim(),
                 label = e.optString("name").trim(),
@@ -221,7 +264,7 @@ object Import {
                 period = info.optInt("period", 30),
                 added = now,
                 icon = e.optString("icon").takeIf { it.isNotBlank() && it != "null" },
-            )
+            ))
         }
         return out to skipped
     }

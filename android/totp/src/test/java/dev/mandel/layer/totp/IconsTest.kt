@@ -74,7 +74,7 @@ class IconsTest {
         assertResolves("github.webp", "GitHub, Inc.")
         assertResolves("dropbox.webp", "www.dropbox.com")
         assertResolves("github.webp", "", "GitHub:someone")
-        assertResolves("gitlab.webp", "Self-hosted", "me@gitlab.com")
+        assertResolves("gitlab.webp", "", "me@gitlab.com")
     }
 
     @Test
@@ -122,9 +122,10 @@ class IconsTest {
 
     @Test
     fun emailDomainInLabel() {
-        assertEquals("initech.webp", matchIcon(synthetic, "Okta", "peter@initech.com"))
+        // Only when there's no issuer: a work login at another service isn't that employer's account.
+        assertNull(matchIcon(synthetic, "Okta", "peter@initech.com"))
         assertEquals("initech.webp", matchIcon(synthetic, "", "peter@initech.co.uk"))
-        assertEquals("initech.webp", matchIcon(synthetic, "SSO", "SSO:peter@mail.initech.com"))
+        assertEquals("initech.webp", matchIcon(synthetic, "", "peter@mail.initech.com"))
         // generic mailbox providers say nothing about the service
         val withGmail = synthetic + ("gmail" to "gmail.webp")
         assertNull(matchIcon(withGmail, "Unknown", "peter@gmail.com"))

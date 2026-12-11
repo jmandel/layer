@@ -57,7 +57,7 @@ class TotpTest {
         assertEquals("ACME Co", b.issuer); assertEquals("alice", b.label)
         assertEquals("SHA256", b.algo); assertEquals(60, b.period); assertEquals("JBSWY3DPEHPK3PXP", b.secret)
         val c = Import.otpauth("otpauth://totp/plainlabel?secret=JBSWY3DPEHPK3PXP", 0)
-        assertEquals("", c.issuer); assertEquals("plainlabel", c.title)
+        assertEquals("plainlabel", c.issuer); assertEquals("plainlabel", c.title)
         expectError("only time-based") { Import.otpauth("otpauth://hotp/x?secret=JBSWY3DPEHPK3PXP&counter=1", 0) }
         expectError("base32") { Import.otpauth("otpauth://totp/x?secret=not!base32", 0) }
     }
@@ -150,6 +150,18 @@ class TotpTest {
         )
         assertNull(Suggest.top(accts, emptyMap(), monday9, zone).firstOrNull())
         assertNotNull(Usage.fromJson(work.toJson()))
+    }
+
+    @Test fun tidyNames() {
+        assertEquals("GitHub" to "jmandel", Names.tidy("", "GitHub:GitHub:jmandel"))
+        assertEquals("Slack" to "Acme · me@x.org", Names.tidy("", "Slack:Slack (Acme):me@x.org"))
+        assertEquals("Slack" to "Acme · me@x.org", Names.tidy("Slack (Acme)", "me@x.org"))
+        assertEquals("Slack" to "Acme · me@x.org", Names.tidy("Slack", "Acme · me@x.org"))
+        assertEquals("HL7" to "me@gmail.com", Names.tidy("", "HL7 me@gmail.com"))
+        assertEquals("Instagram" to "", Names.tidy("", "Instagram"))
+        assertEquals("GitHub" to "jmandel", Names.tidy("GitHub", "GitHub:jmandel"))
+        assertEquals("LinkedIn" to "Secret", Names.tidy("LinkedIn", "Secret"))
+        assertEquals("Twitter" to "@JoshCMandel", Names.tidy("Twitter", "@JoshCMandel"))
     }
 
     private fun expectError(msg: String, f: () -> Unit) {

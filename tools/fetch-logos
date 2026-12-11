@@ -1,0 +1,178 @@
+#!/usr/bin/env python3
+"""Fetch logos for Codes accounts the bundled icon pack doesn't cover, into the layer.
+
+Runs on woodear. For each issuer in `totp.account` with no bundled icon and no
+`image` in `totp.logo/<key>`, it finds the service's site, takes its
+apple-touch-icon / largest icon, scales it to 96x96 PNG and stores it as
+`totp.logo/<key> image=<base64> src=<url>`. The phones get it on their next sync.
+
+The site is `totp.logo/<key> domain=` if set (a hint, e.g. revenue.wi.gov),
+else the issuer itself when it looks like a domain, else <key>.org / <key>.com,
+accepted only when the page title mentions the issuer.
+
+key = issuer lowercased with only a-z0-9 kept (normalizeIssuer in Icons.kt).
+Account secrets are read through `layer get` but never printed or stored here.
+
+usage: fetch-logos [--dry-run] [--refetch]
+"""
+import base64, html.parser, json, os, re, subprocess, sys, tempfile, urllib.parse, urllib.request
+from pathlib import Path
+
+INDEX = Path(__file__).resolve().parent.parent / "android/totp/src/main/assets/icons/index.json"
+UA = "Mozilla/5.0 (X11; Linux x86_64) personal-logo-fetcher"
+SIZE = 96
+
+
+def layer(*args):
+    return subprocess.run(["layer", *args], check=True, capture_output=True, text=True).stdout
+
+
+def norm(s):
+    return re.sub(r"[^a-z0-9]", "", s.lower())
+
+
+def bundled(index, issuer):
+    """Conservative copy of matchIcon's issuer steps: if any hits, the app already has a logo."""
+    keys = {norm(issuer)}
+    s = issuer.lower()
+    s = re.sub(r"^(www|accounts?|login)[\s.]+", "", s)
+    s = re.sub(r"\.(com|net|org|io|co|app|dev|me)$", "", s)
+    keys.add(norm(s))
+    if re.fullmatch(r"([a-z0-9-]+\.)+[a-z]{2,}", issuer.lower()):
+        parts = issuer.lower().split(".")
+        keys.add(norm(parts[-2]))
+    first = re.split(r"[^\w]+", issuer)
+    first = next((w for w in first if w), "")
+    if len(first) >= 3:
+        keys.add(norm(first))
+    return any(k and k in index for k in keys)
+
+
+def get(url, limit=2_000_000):
+    req = urllib.request.Request(url, headers={"User-Agent": UA})
+    with urllib.request.urlopen(req, timeout=10) as r:
+        return r.geturl(), r.headers.get_content_type(), r.read(limit)
+
+
+class Head(html.parser.HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.icons, self.title, self._in_title = [], "", False
+
+    def handle_starttag(self, tag, attrs):
+        a = dict(attrs)
+        if tag == "link" and "icon" in (a.get("rel") or "").lower() and a.get("href"):
+            rel = a["rel"].lower()
+            m = re.findall(r"(\d+)x\d+", a.get("sizes") or "")
+            size = max(map(int, m)) if m else (180 if "apple" in rel else 32)
+            if (a.get("type") or "").endswith("svg") or a["href"].split("?")[0].endswith(".svg"):
+                size = 1000
+            self.icons.append((size, a["href"]))
+        if tag == "title":
+            self._in_title = True
+
+    def handle_endtag(self, tag):
+        if tag == "title":
+            self._in_title = False
+
+    def handle_data(self, d):
+        if self._in_title:
+            self.title += d
+
+
+def site(domain):
+    """(final url, parsed head) for https://domain, or None."""
+    try:
+        url, ctype, body = get("https://" + domain)
+    except Exception:
+        return None
+    p = Head()
+    p.feed(body.decode("utf-8", "replace"))
+    return url, p
+
+
+def to_png(data, work, url=""):
+    """Largest frame of an image (png/ico/svg/...) as a 96x96 PNG with transparent padding."""
+    ext = Path(urllib.parse.urlparse(url).path).suffix.lower()
+    # ICO has no magic number ImageMagick trusts; keep the URL's extension so it's recognised.
+    src = work / ("src" + (ext if ext in (".ico", ".png", ".svg", ".jpg", ".jpeg", ".gif", ".webp") else ""))
+    src.write_bytes(data)
+    if data.lstrip()[:5] in (b"<?xml", b"<svg ") or b"<svg" in data[:300]:
+        png = work / "svg.png"
+        subprocess.run(["rsvg-convert", "-w", "256", "-h", "256", "-a", "-o", str(png), str(src)], check=True)
+        src = png
+    ident = subprocess.run(["magick", "identify", "-format", "%w %p\n", str(src)], capture_output=True, text=True, check=True).stdout
+    frames = [tuple(map(int, l.split())) for l in ident.split("\n") if l.strip()]
+    w, idx = max(frames)
+    if w < 32:
+        raise ValueError(f"only {w}px")
+    out = work / "out.png"
+    subprocess.run(["magick", f"{src}[{idx}]", "-background", "none", "-resize", f"{SIZE}x{SIZE}",
+                    "-gravity", "center", "-extent", f"{SIZE}x{SIZE}", "-strip", f"PNG32:{out}"], check=True)
+    return out.read_bytes()
+
+
+def logo_for(domain, issuer, verify, work):
+    s = site(domain)
+    if not s:
+        return None
+    url, head = s
+    if verify and norm(issuer) not in norm(head.title):
+        return None
+    cands = sorted(head.icons, reverse=True)
+    hrefs = [urllib.parse.urljoin(url, h) for _, h in cands]
+    root = urllib.parse.urljoin(url, "/")
+    hrefs += [root + "apple-touch-icon.png", root + "favicon.ico"]
+    for h in hrefs:
+        try:
+            _, _, data = get(urllib.parse.quote(h, safe=":/?&=%#~+,;@"))
+            return h, to_png(data, work, h)
+        except Exception as e:
+            if os.environ.get("DEBUG"):
+                print(f"  {h}: {e}", file=sys.stderr)
+            continue
+    return None
+
+
+def main():
+    dry = "--dry-run" in sys.argv
+    refetch = "--refetch" in sys.argv
+    index = json.loads(INDEX.read_text())
+    issuers = {}
+    for id_ in layer("ls", "totp.account").split():
+        issuer = json.loads(layer("get", "totp.account", id_)).get("issuer", "").strip()
+        if issuer:
+            issuers.setdefault(norm(issuer), issuer)
+    logos = set(layer("ls", "totp.logo").split())
+    for key, issuer in sorted(issuers.items()):
+        hint = json.loads(layer("get", "totp.logo", key)) if key in logos else {}
+        if hint.get("image") and not refetch:
+            continue
+        if not hint.get("domain") and bundled(index, issuer):
+            continue
+        if hint.get("domain"):
+            tries = [(hint["domain"], False)]
+        elif re.fullmatch(r"([a-z0-9-]+\.)+[a-z]{2,}", issuer.lower()):
+            tries = [(issuer.lower(), False)]
+        else:
+            tries = [(key + ".org", True), (key + ".com", True)]
+        with tempfile.TemporaryDirectory(dir=os.environ.get("XDG_RUNTIME_DIR")) as d:
+            found = None
+            for domain, verify in tries:
+                found = logo_for(domain, issuer, verify, Path(d))
+                if found:
+                    break
+        if not found:
+            print(f"{issuer}: no logo found (set a hint: layer set totp.logo {key} domain=example.org)")
+            continue
+        src, png = found
+        print(f"{issuer}: {src} ({len(png)} bytes)")
+        if not dry:
+            layer("set", "totp.logo", key, "image=" + base64.b64encode(png).decode(), "src=" + src,
+                  *(["domain=" + hint["domain"]] if hint.get("domain") else []))
+    if not dry:
+        layer("sync")
+
+
+if __name__ == "__main__":
+    main()

@@ -57,8 +57,8 @@ object Suggest {
      * added in the last 15 minutes come first: you usually need the code to
      * finish setting up 2FA.
      */
-    fun score(usages: List<Usage>, added: Long, now: Long, zone: ZoneId): Double {
-        if (now - added in 0 until NEW_ACCOUNT_MS) return 1000.0 - (now - added) / 1000.0
+    fun score(usages: List<Usage>, added: Long, now: Long, zone: ZoneId, newBoost: Boolean = true): Double {
+        if (newBoost && now - added in 0 until NEW_ACCOUNT_MS) return 1000.0 - (now - added) / 1000.0
         val hw = hourOfWeek(now, zone)
         val hod = hw % 24
         fun at(h: DoubleArray, i: Int) = h[((i % BUCKETS) + BUCKETS) % BUCKETS]
@@ -81,12 +81,16 @@ object Suggest {
 
     fun top(
         accounts: List<Account>, usage: Map<String, List<Usage>>, now: Long, zone: ZoneId, k: Int = 3,
-    ): List<Account> = accounts
-        .map { it to score(usage[it.id].orEmpty(), it.added, now, zone) }
+    ): List<Account> {
+        // A bulk import isn't "just set up 2FA": only boost new accounts added one or two at a time.
+        val boost = accounts.count { now - it.added in 0 until NEW_ACCOUNT_MS } <= 2
+        return accounts
+        .map { it to score(usage[it.id].orEmpty(), it.added, now, zone, boost) }
         .filter { it.second > 0.05 }
         .sortedByDescending { it.second }
         .take(k)
         .map { it.first }
+    }
 }
 
 /** Type-to-filter ranking. Lower is better; null means no match. */

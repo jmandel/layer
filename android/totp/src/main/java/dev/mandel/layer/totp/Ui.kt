@@ -66,6 +66,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
+import androidx.compose.runtime.withFrameMillis
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -169,6 +170,8 @@ private fun Codes(act: MainActivity) {
         act.copy(a, System.currentTimeMillis())
     }
 
+    val logos = snap?.logos.orEmpty()
+
     Scaffold(
         snackbarHost = { SnackbarHost(snackbar) },
         floatingActionButton = {
@@ -180,8 +183,8 @@ private fun Codes(act: MainActivity) {
     ) { pad ->
         Column(Modifier.padding(pad).fillMaxSize()) {
             SearchField(query, accounts.size, Modifier.statusBarsPadding()) { query = it }
-            if (act.syncing) LinearProgressIndicator(Modifier.fillMaxWidth().height(2.dp))
-            else Spacer(Modifier.height(2.dp))
+            if (act.syncing) LinearProgressIndicator(Modifier.fillMaxWidth().height(3.dp))
+            else TimeBar()
 
             when {
                 snap == null && act.loadError != null -> Notice("Can't reach Layer", act.loadError!!)
@@ -189,29 +192,31 @@ private fun Codes(act: MainActivity) {
                 accounts.isEmpty() -> EmptyState(act)
                 else -> LazyColumn(
                     state = listState,
-                    contentPadding = PaddingValues(bottom = 96.dp),
+                    contentPadding = PaddingValues(bottom = 88.dp),
                     modifier = Modifier.fillMaxSize().imePadding(),
                 ) {
-                    if (query.isBlank()) {
-                        if (top.isNotEmpty()) {
-                            item(key = "h-suggested") { SectionLabel("Suggested") }
-                            items(top, key = { "s-" + it.id }) { a ->
-                                SuggestedCard(a, now, onCopy) { editing = a }
-                            }
-                            item(key = "h-all") { SectionLabel("All accounts") }
+                    if (query.isBlank() && top.isNotEmpty()) {
+                        items(top, key = { "s-" + it.id }) { a ->
+                            CodeRow(a, now, logos, suggested = true, onCopy) { editing = a }
                         }
-                        var letter: Char? = null
-                        for (a in accounts) {
-                            val l = a.title.firstOrNull()?.uppercaseChar()?.takeIf { it.isLetter() } ?: '#'
-                            if (l != letter) {
-                                letter = l
-                                stickyHeader(key = "l-$l") { LetterHeader(l) }
-                            }
-                            item(key = "a-" + a.id) { CodeRow(a, now, onCopy) { editing = a } }
-                        }
+                        item(key = "divider") { HorizontalDivider() }
+                    }
+                    if (query.isNotBlank() && results.isEmpty()) item { Notice("No matches", "Nothing matches \"$query\"") }
+                    if (query.isNotBlank()) {
+                        items(results, key = { "r-" + it.id }) { a -> CodeRow(a, now, logos, suggested = false, onCopy) { editing = a } }
                     } else {
-                        if (results.isEmpty()) item { Notice("No matches", "Nothing matches \"$query\"") }
-                        items(results, key = { "r-" + it.id }) { a -> CodeRow(a, now, onCopy) { editing = a } }
+                        // Several accounts at one service: the service once, its accounts beneath.
+                        for (group in groupByService(accounts)) {
+                            if (group.size == 1) {
+                                val a = group[0]
+                                item(key = "a-" + a.id) { CodeRow(a, now, logos, suggested = false, onCopy) { editing = a } }
+                            } else {
+                                item(key = "g-" + group[0].id) { ServiceHeader(group[0], logos) }
+                                items(group, key = { "a-" + it.id }) { a ->
+                                    CodeRow(a, now, logos, suggested = false, onCopy, child = true) { editing = a }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -230,8 +235,8 @@ private fun SearchField(query: String, count: Int, modifier: Modifier, onChange:
     TextField(
         value = query,
         onValueChange = onChange,
-        modifier = modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
-        placeholder = { Text(if (count > 0) "Search $count accounts" else "Search") },
+        modifier = modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
+        placeholder = { Text(if (count > 0) "Search $count accounts" else "Search", maxLines = 1) },
         leadingIcon = { Icon(MaterialIcons.Filled.Search, null) },
         trailingIcon = {
             if (query.isNotEmpty()) IconButton(onClick = { onChange("") }) { Icon(MaterialIcons.Filled.Clear, "Clear search") }
@@ -242,24 +247,6 @@ private fun SearchField(query: String, count: Int, modifier: Modifier, onChange:
             focusedIndicatorColor = Color.Transparent, unfocusedIndicatorColor = Color.Transparent,
         ),
         keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.None, autoCorrect = false),
-    )
-}
-
-@Composable
-private fun SectionLabel(text: String) = Text(
-    text.uppercase(Locale.getDefault()),
-    style = MaterialTheme.typography.labelLarge,
-    color = MaterialTheme.colorScheme.primary,
-    modifier = Modifier.padding(start = 20.dp, end = 20.dp, top = 16.dp, bottom = 8.dp),
-)
-
-@Composable
-private fun LetterHeader(l: Char) = Surface(color = MaterialTheme.colorScheme.background, modifier = Modifier.fillMaxWidth()) {
-    Text(
-        l.toString(),
-        style = MaterialTheme.typography.titleSmall,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
-        modifier = Modifier.padding(start = 20.dp, top = 10.dp, bottom = 2.dp),
     )
 }
 
@@ -282,106 +269,123 @@ private fun EmptyState(act: MainActivity) = Column(Modifier.fillMaxWidth().paddi
     OutlinedButton(onClick = { act.startAegis() }) { Text("Import Aegis export") }
 }
 
-/** "123 456" / "1234 5678": split in the middle for reading aloud or typing. */
-fun formatCode(c: String): String = if (c.length < 6) c else c.substring(0, c.length / 2) + " " + c.substring(c.length / 2)
+/** "123 456" / "1234 5678": split in the middle (thin space) for reading aloud or typing. */
+fun formatCode(c: String): String = if (c.length < 6) c else c.substring(0, c.length / 2) + "\u2009" + c.substring(c.length / 2)
 
-@OptIn(ExperimentalFoundationApi::class)
+/**
+ * Time left in the shared 30 s window, as a bar that drains smoothly every
+ * frame and refills with a short ease at each new code. Codes with another
+ * period are rare; their rows show the next code in their last seconds too.
+ */
 @Composable
-private fun SuggestedCard(a: Account, now: Long, onCopy: (Account) -> Unit, onLong: () -> Unit) {
-    val code = remember(a.id, now / 1000 / a.period) { Otp.code(a, now) }
-    val left = Otp.remaining(a, now)
-    ElevatedCard(
-        shape = RoundedCornerShape(20.dp),
-        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp)
-            .clip(RoundedCornerShape(20.dp))
-            .combinedClickable(onClick = { onCopy(a) }, onLongClick = onLong, onClickLabel = "Copy code")
-            .semantics { contentDescription = "${a.title}, code ${code.toList().joinToString(" ")}, $left seconds left" },
+private fun TimeBar() {
+    val t by produceState(System.currentTimeMillis()) {
+        while (true) withFrameMillis { value = System.currentTimeMillis() }
+    }
+    val phase = (t % 30_000L) / 1000f // seconds into the window
+    val remaining = 1f - phase / 30f
+    val refill = 0.45f
+    val shown = if (phase < refill) {
+        val x = phase / refill
+        remaining * (1f - (1f - x) * (1f - x) * (1f - x)) // ease-out cubic up to the level it drains from
+    } else remaining
+    val track = MaterialTheme.colorScheme.surfaceContainerHighest
+    val fill = MaterialTheme.colorScheme.primary
+    Canvas(
+        Modifier.fillMaxWidth().height(3.dp)
+            .semantics { contentDescription = "${(remaining * 30).toInt() + 1} seconds until codes change" },
     ) {
-        Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
-            Logo(a, 48.dp)
-            Spacer(Modifier.width(14.dp))
-            Column(Modifier.weight(1f)) {
-                Text(a.title, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                if (a.subtitle.isNotEmpty()) Text(
-                    a.subtitle, style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                )
-                Text(
-                    formatCode(code),
-                    fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Medium, fontSize = 32.sp,
-                    color = MaterialTheme.colorScheme.primary, maxLines = 1,
-                )
-                NextCode(a, now, left)
-            }
-            Ring(left, a.period, 34.dp)
-        }
+        drawRect(track)
+        drawRect(fill, size = Size(size.width * shown, size.height))
     }
 }
 
+/**
+ * One account: logo, name and account on the left, the code on the right.
+ * Tap copies, long-press edits. Suggested rows sit on a tinted band with a
+ * larger code. In a code's last 5 s the next one shows beneath it.
+ */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun CodeRow(a: Account, now: Long, onCopy: (Account) -> Unit, onLong: () -> Unit) {
+private fun CodeRow(
+    a: Account, now: Long, logos: Map<String, String>, suggested: Boolean,
+    onCopy: (Account) -> Unit, child: Boolean = false, onLong: () -> Unit,
+) {
+    // Under a service header the row names just the account: "Acme Team · me@x.org".
+    val (title, subtitle) = if (child) {
+        val parts = a.label.split(" · ", limit = 2)
+        parts[0].ifBlank { a.issuer } to parts.getOrElse(1) { "" }
+    } else a.title to a.subtitle
     val code = remember(a.id, now / 1000 / a.period) { Otp.code(a, now) }
     val left = Otp.remaining(a, now)
     Row(
         Modifier.fillMaxWidth()
+            .background(if (suggested) MaterialTheme.colorScheme.surfaceContainerHigh else Color.Transparent)
             .combinedClickable(onClick = { onCopy(a) }, onLongClick = onLong, onClickLabel = "Copy code")
             .semantics { contentDescription = "${a.title}, code ${code.toList().joinToString(" ")}, $left seconds left" }
-            .padding(horizontal = 20.dp, vertical = 10.dp),
+            .padding(horizontal = 16.dp, vertical = if (suggested) 8.dp else 6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Logo(a, 36.dp)
-        Spacer(Modifier.width(14.dp))
+        if (child) Spacer(Modifier.width(30.dp)) else Logo(a, logos, if (suggested) 36.dp else 30.dp)
+        Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f)) {
-            Text(a.title, style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            if (a.subtitle.isNotEmpty()) Text(
-                a.subtitle, style = MaterialTheme.typography.bodySmall,
+            Text(
+                title, style = MaterialTheme.typography.bodyLarge,
+                fontWeight = if (suggested) FontWeight.SemiBold else FontWeight.Normal,
+                maxLines = 1, overflow = TextOverflow.Ellipsis,
+            )
+            if (subtitle.isNotEmpty()) Text(
+                subtitle, style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis,
             )
         }
         Spacer(Modifier.width(8.dp))
         Column(horizontalAlignment = Alignment.End) {
-            Text(formatCode(code), fontFamily = FontFamily.Monospace, fontSize = 22.sp, fontWeight = FontWeight.Medium, maxLines = 1)
-            NextCode(a, now, left)
+            Text(
+                formatCode(code), fontFamily = FontFamily.Monospace, maxLines = 1, softWrap = false, letterSpacing = (-0.5).sp,
+                fontSize = if (suggested) 26.sp else 21.sp, fontWeight = FontWeight.Medium,
+                color = if (suggested) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+            )
+            if (left <= 5) Text(
+                "next " + formatCode(Otp.code(a, now, step = 1)), fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, softWrap = false,
+            )
         }
-        Spacer(Modifier.width(10.dp))
-        Ring(left, a.period, 22.dp)
     }
 }
 
-/** In a code's last 5 seconds, show the one that comes next. */
-@Composable
-private fun NextCode(a: Account, now: Long, left: Int) {
-    if (left <= 5) Text(
-        "next " + formatCode(Otp.code(a, now, step = 1)),
-        fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.labelSmall,
-        color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1,
-    )
-}
-
-/** Time left as a ring that empties, with the seconds inside. Shape, not color, carries the meaning. */
-@Composable
-private fun Ring(left: Int, period: Int, size: Dp) {
-    val track = MaterialTheme.colorScheme.surfaceVariant
-    val fill = MaterialTheme.colorScheme.primary
-    Box(Modifier.size(size), contentAlignment = Alignment.Center) {
-        Canvas(Modifier.size(size)) {
-            val w = this.size.minDimension * 0.12f
-            val inset = w / 2
-            val arc = Size(this.size.width - w, this.size.height - w)
-            drawArc(track, 0f, 360f, false, Offset(inset, inset), arc, style = Stroke(w))
-            drawArc(fill, -90f, -360f * left / period, false, Offset(inset, inset), arc, style = Stroke(w, cap = StrokeCap.Round))
-        }
-        Text("$left", fontSize = (size.value * 0.36f).sp, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
+/** Consecutive accounts (already sorted by name) at the same service. */
+private fun groupByService(accounts: List<Account>): List<List<Account>> {
+    val out = mutableListOf<MutableList<Account>>()
+    for (a in accounts) {
+        val last = out.lastOrNull()
+        if (last != null && a.issuer.isNotBlank() && normalizeIssuer(last[0].issuer) == normalizeIssuer(a.issuer)) last += a
+        else out += mutableListOf(a)
     }
+    return out
 }
 
-/** Bundled logo for the issuer; else the icon Aegis carried over; else a letter. */
 @Composable
-private fun Logo(a: Account, size: Dp) {
+private fun ServiceHeader(a: Account, logos: Map<String, String>) = Row(
+    Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 2.dp),
+    verticalAlignment = Alignment.CenterVertically,
+) {
+    Logo(a, logos, 30.dp)
+    Spacer(Modifier.width(12.dp))
+    Text(a.issuer, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+}
+
+/**
+ * Logo fetched into the layer for this issuer; else the bundled pack; else the
+ * icon Aegis carried over; else a letter.
+ */
+@Composable
+private fun Logo(a: Account, logos: Map<String, String>, size: Dp) {
     val ctx = LocalContext.current
-    val img: ImageBitmap? = remember(a.issuer, a.label, a.icon) {
-        Icons.iconFor(ctx, a.issuer, a.label)?.asImageBitmap()
+    val fetched = logos[normalizeIssuer(a.issuer)]
+    val img: ImageBitmap? = remember(a.issuer, a.label, a.icon, fetched) {
+        fetched?.let { Icons.decode(it) }?.asImageBitmap()
+            ?: Icons.iconFor(ctx, a.issuer, a.label)?.asImageBitmap()
             ?: a.icon?.let { b64 ->
                 runCatching {
                     val bytes = Base64.decode(b64, Base64.DEFAULT)
@@ -445,7 +449,7 @@ private fun EditSheet(a: Account, onDismiss: () -> Unit, act: MainActivity) {
     ModalBottomSheet(onDismissRequest = onDismiss) {
         Column(Modifier.navigationBarsPadding().imePadding().padding(horizontal = 24.dp).padding(bottom = 24.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Logo(a, 40.dp)
+                Logo(a, act.snapshot?.logos.orEmpty(), 40.dp)
                 Spacer(Modifier.width(12.dp))
                 Text(a.title, style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
@@ -472,7 +476,13 @@ private fun EditSheet(a: Account, onDismiss: () -> Unit, act: MainActivity) {
     if (confirmDelete) AlertDialog(
         onDismissRequest = { confirmDelete = false },
         title = { Text("Delete ${a.title}?") },
-        text = { Text("It's removed from every device. Make sure you can still sign in to ${a.title} another way (or have turned off 2FA there).") },
+        text = {
+            Column {
+                if (a.subtitle.isNotEmpty()) Text(a.subtitle, fontWeight = FontWeight.SemiBold)
+                Spacer(Modifier.height(8.dp))
+                Text("It's removed from every device. Make sure you can still sign in to ${a.title} another way (or have turned off 2FA there).")
+            }
+        },
         confirmButton = {
             TextButton(onClick = { confirmDelete = false; act.delete(a); onDismiss() }) {
                 Text("Delete", color = MaterialTheme.colorScheme.error)
@@ -513,7 +523,7 @@ private fun PasswordDialog(onDismiss: () -> Unit, onSubmit: (CharArray) -> Unit)
         title = { Text("Aegis password") },
         text = {
             Column {
-                Text("This export is encrypted. Enter the password you use to unlock Aegis.")
+                Text("This export is encrypted. Enter its password: Aegis's backup password if you set one in Aegis → Settings → Security, otherwise your Aegis password.")
                 Spacer(Modifier.height(12.dp))
                 OutlinedTextField(
                     pw, { pw = it }, singleLine = true, visualTransformation = PasswordVisualTransformation(),
@@ -540,7 +550,7 @@ private fun ConfirmAdd(p: MainActivity.PendingAdd, act: MainActivity) {
                     LazyColumn(Modifier.height(240.dp)) {
                         items(p.accounts.sortedWith(byName)) { a ->
                             Row(Modifier.padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                                Logo(a, 24.dp)
+                                Logo(a, act.snapshot?.logos.orEmpty(), 24.dp)
                                 Spacer(Modifier.width(8.dp))
                                 Text(
                                     a.title + if (a.subtitle.isNotEmpty()) " · ${a.subtitle}" else "",
