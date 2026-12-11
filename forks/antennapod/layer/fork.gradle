@@ -28,3 +28,15 @@ android {
 dependencies {
     implementation project(':layer:sync')
 }
+
+// With the layer modules' built-in Kotlin in the build, Gradle picks the
+// desktop variants of these Kotlin-multiplatform AndroidX libraries for the
+// app (no ReportFragment etc.; the app crashes at startup). Pin the Android
+// variants.
+configurations.configureEach {
+    resolutionStrategy.dependencySubstitution {
+        substitute module('androidx.lifecycle:lifecycle-runtime-desktop') using module('androidx.lifecycle:lifecycle-runtime-android:2.8.7')
+        substitute module('androidx.lifecycle:lifecycle-viewmodel-desktop') using module('androidx.lifecycle:lifecycle-viewmodel-android:2.8.7')
+        substitute module('androidx.graphics:graphics-shapes-desktop') using module('androidx.graphics:graphics-shapes-android:1.0.1')
+    }
+}
