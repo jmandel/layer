@@ -1,0 +1,1510 @@
+package voice.core.scanner
+
+import android.net.Uri
+import androidx.core.net.toFile
+import androidx.core.net.toUri
+import androidx.room.Room
+import androidx.test.core.app.ApplicationProvider
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import io.mockk.coEvery
+import io.mockk.coVerify
+import io.mockk.mockk
+import java.io.Closeable
+import java.io.File
+import java.nio.file.Files
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.time.Duration.Companion.seconds
+import kotlin.time.Instant
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.runTest
+import org.junit.runner.RunWith
+import voice.core.data.BookContent
+import voice.core.data.BookId
+import voice.core.data.BookMetadata
+import voice.core.data.Bookmark
+import voice.core.data.Chapter
+import voice.core.data.ChapterId
+import voice.core.data.CustomMetadata
+import voice.core.data.MAX_CHAPTER_IDS_BYTES
+import voice.core.data.MarkData
+import voice.core.data.folders.FolderContent
+import voice.core.data.folders.FolderContentStore
+import voice.core.data.folders.FolderType
+import voice.core.data.repo.BookContentRepo
+import voice.core.data.repo.BookContentRepoImpl
+import voice.core.data.repo.BookRepositoryImpl
+import voice.core.data.repo.BookmarkRepo
+import voice.core.data.repo.ChapterRepoImpl
+import voice.core.data.repo.CustomMetadataRepoImpl
+import voice.core.data.repo.internals.AppDb
+import voice.core.data.store.CurrentBookStore
+import voice.core.data.toUri
+import voice.core.documentfile.CachedDocumentFile
+import voice.core.documentfile.FileBasedDocumentFactory
+import voice.core.documentfile.FileBasedDocumentFile
+
+@RunWith(AndroidJUnit4::class)
+class MediaScannerTest {
+
+  @Test
+  fun singleFileDeletion() = test {
+    val audiobookFolder = folder("audiobooks")
+
+    val book1 = File(audiobookFolder, "book1")
+    val book1Chapters =
+      listOf(
+        audioFile(book1, "1.mp3"),
+        audioFile(book1, "2.mp3"),
+        audioFile(book1, "10.mp3"),
+      )
+
+    scan(FolderType.Root, audiobookFolder)
+
+    book1Chapters.first().delete()
+
+    scan(FolderType.Root, audiobookFolder)
+
+    assertBookContents(
+      BookContentView(
+        id = book1,
+        chapters = book1Chapters.drop(1),
+      ),
+    )
+  }
+
+  @Test
+  fun `a previewed book is scanned without analyzing its files again`() = test {
+    val audiobookFolder = folder("audiobooks")
+    val book = File(audiobookFolder, "book")
+    audioFile(book, "1.mp3")
+    audioFile(book, "2.mp3")
+    audioFile(book, "3.mp3")
+
+    val preview = previewer.preview(FoundBook(FileBasedDocumentFile(book)))
+
+    assertEquals(
+      expected = BookPreview(name = "Book Name", author = "Author", duration = 3.seconds),
+      actual = preview,
+    )
+    assertEquals(expected = 3, actual = analyzeCalls)
+
+    scan(FolderType.Root, audiobookFolder)
+
+    assertEquals(expected = 4, actual = analyzeCalls)
+    assertBookContents(
+      BookContentView(id = book, chapters = book.listFiles()!!.sortedBy { it.name }),
+    )
+  }
+
+  @Test
+  fun `a book in the library is previewed the way the library shows it`() = test {
+    val audiobookFolder = folder("audiobooks")
+    val book = File(audiobookFolder, "book")
+    audioFile(book, "1.mp3")
+    audioFile(book, "2.mp3")
+    scan(FolderType.Root, audiobookFolder)
+    val content = bookContentRepo.get(BookId(book.toUri()))!!
+    bookContentRepo.put(content.copy(metadata = content.metadata.copy(author = null)))
+    customMetadataRepo.put(CustomMetadata(content.id, name = "Renamed"))
+    val analyzeCallsAfterScan = analyzeCalls
+
+    val preview = previewer.preview(FoundBook(FileBasedDocumentFile(book)))
+
+    assertEquals(
+      expected = BookPreview(name = "Renamed", author = null, duration = 2.seconds),
+      actual = preview,
+    )
+    assertEquals(expected = analyzeCallsAfterScan, actual = analyzeCalls)
+  }
+
+  @Test
+  fun metadataPreservedOnDeletion() = test {
+    val audiobookFolder = folder("audiobooks")
+
+    val book1 = File(audiobookFolder, "book1")
+    val book1Id = BookId(book1.toUri())
+    val book1Chapters =
+      listOf(
+        audioFile(book1, "1.mp3"),
+        audioFile(book1, "2.mp3"),
+        audioFile(book1, "10.mp3"),
+      )
+
+    scan(FolderType.Root, audiobookFolder)
+
+    val contentWithPositionAtLastChapter =
+      bookContentRepo
+        .get(BookId(book1.toUri()))!!
+        .copy(currentChapter = ChapterId(book1Chapters.last().toUri()))
+    bookContentRepo.put(contentWithPositionAtLastChapter)
+
+    book1Chapters.forEach { it.toUri().toFile().delete() }
+
+    scan(FolderType.Root, audiobookFolder)
+
+    audioFile(book1, "1.mp3")
+    audioFile(book1, "2.mp3")
+    audioFile(book1, "10.mp3")
+
+    scan(FolderType.Root, audiobookFolder)
+
+    val content = bookContentRepo.get(book1Id)!!
+    assertEquals(expected = true, actual = content.isActive)
+    assertEquals(
+      expected = contentWithPositionAtLastChapter.currentChapter,
+      actual = content.currentChapter,
+    )
+  }
+
+  @Test
+  fun `a book whose folder is left without audio files leaves the library`() = test {
+    val audiobookFolder = folder("audiobooks")
+    val book = File(audiobookFolder, "book")
+    val chapter = audioFile(book, "1.mp3")
+    File(book, "cover.jpg").writeText("cover")
+    scan(FolderType.Root, audiobookFolder)
+
+    check(chapter.delete())
+    scan(FolderType.Root, audiobookFolder)
+
+    assertBookContents()
+  }
+
+  @Test
+  fun `a single folder book leaves the library when its folder is deleted`() = test {
+    val book = folder("book")
+    audioFile(book, "1.mp3")
+    scan(FolderType.SingleFolder, book)
+
+    check(book.deleteRecursively())
+    scan(FolderType.SingleFolder, book)
+
+    assertBookContents()
+  }
+
+  @Test
+  fun multipleRoots() = test {
+    val audiobookFolder1 = folder("audiobooks1")
+
+    val topFileBook = audioFile(parent = audiobookFolder1, "test.mp3")
+
+    val book1 = File(audiobookFolder1, "book1")
+    val book1Chapters =
+      listOf(
+        audioFile(book1, "1.mp3"),
+        audioFile(book1, "2.mp3"),
+        audioFile(book1, "10.mp3"),
+      )
+
+    val audiobookFolder2 = folder("audiobooks1")
+
+    val book2 = File(audiobookFolder2, "book2")
+    val book2Chapters = listOf(audioFile(book2, "1.mp3"))
+
+    scan(FolderType.Root, audiobookFolder1, audiobookFolder2)
+
+    assertBookContents(
+      BookContentView(topFileBook, chapters = listOf(topFileBook)),
+      BookContentView(book1, chapters = book1Chapters),
+      BookContentView(book2, chapters = book2Chapters),
+    )
+  }
+
+  @Test
+  fun scanRoot() = test {
+    val audiobookFolder = folder("audiobooks1")
+
+    val topFileBook = audioFile(parent = audiobookFolder, "test.mp3")
+
+    val book1 = File(audiobookFolder, "book1")
+    val book1Chapters =
+      listOf(
+        audioFile(book1, "1.mp3"),
+        audioFile(book1, "2.mp3"),
+        audioFile(book1, "10.mp3"),
+      )
+
+    val book2 = File(audiobookFolder, "book2")
+    val book2Chapters =
+      listOf(
+        audioFile(book2, "1.mp3"),
+        audioFile(book2, "2.mp3"),
+        audioFile(book2, "10.mp3"),
+      )
+
+    scan(FolderType.Root, audiobookFolder)
+
+    assertBookContents(
+      BookContentView(topFileBook, chapters = listOf(topFileBook)),
+      BookContentView(book1, chapters = book1Chapters),
+      BookContentView(book2, chapters = book2Chapters),
+    )
+  }
+
+  @Test
+  fun `books on a server stay active when the scan doesn't find them`() = test {
+    val audiobookFolder = folder("audiobooks")
+    audioFile(File(audiobookFolder, "book"), "1.mp3")
+    val serverChapter = ChapterId("abs://item/remote/track/1/ino")
+    val serverBook =
+      BookContent(
+        id = BookId("abs://item/remote"),
+        playbackSpeed = 1F,
+        skipSilence = false,
+        isActive = true,
+        lastPlayedAt = Instant.fromEpochMilliseconds(0),
+        addedAt = Instant.fromEpochMilliseconds(0),
+        chapters = listOf(serverChapter),
+        currentChapter = serverChapter,
+        positionInChapter = 0,
+        gain = 0F,
+        metadata =
+          BookMetadata(
+            name = "On the server",
+            author = null,
+            album = null,
+            title = null,
+            genre = null,
+            narrator = null,
+            series = null,
+            part = null,
+            cover = null,
+            fileLastModified = null,
+          ),
+      )
+    bookContentRepo.put(serverBook)
+
+    scan(FolderType.Root, audiobookFolder)
+
+    assertEquals(expected = true, actual = bookContentRepo.get(serverBook.id)!!.isActive)
+  }
+
+  @Test
+  fun scanSingleFile() = test {
+    val book = audioFile(parent = folder("audiobooks1"), "test.mp3")
+    scan(FolderType.SingleFile, book)
+    assertBookContents(
+      BookContentView(book, chapters = listOf(book)),
+    )
+  }
+
+  @Test
+  fun scanSingleFolder() = test {
+    val folder = folder("book")
+    val book = audioFile(parent = folder, "test.mp3")
+    scan(FolderType.SingleFolder, folder)
+    assertBookContents(
+      BookContentView(folder, chapters = listOf(book)),
+    )
+  }
+
+  @Test
+  fun `a book with more files than fit into one book is skipped`() = test {
+    val audiobookFolder = folder("audiobooks")
+    val book = File(audiobookFolder, "Book")
+    val chapter = audioFile(parent = book, "1.mp3")
+    filesThatDontFitIntoOneBook(File(audiobookFolder, "Huge"))
+
+    scan(FolderType.Root, audiobookFolder)
+
+    assertBookContents(BookContentView(book, chapters = listOf(chapter)))
+  }
+
+  @Test
+  fun newBookReusesFirstChapterMetadata() = test {
+    val folder = folder("book")
+    audioFile(parent = folder, "1.mp3")
+    audioFile(parent = folder, "2.mp3")
+
+    scan(FolderType.SingleFolder, folder)
+
+    assertEquals(expected = 2, actual = analyzeCalls)
+  }
+
+  @Test
+  fun scanAuthor() = test {
+    val audioBooks = folder("audiobooks")
+
+    val book1 = audioFile(parent = audioBooks, "test.mp3")
+
+    val book2 = audioFile(parent = audioBooks, "author1/test.mp3")
+
+    val book3 = File(audioBooks, "author1/book1")
+    val book3Chapter1 = audioFile(parent = book3, "c1.mp3")
+    val book3Chapter2 = audioFile(parent = book3, "c2.mp3")
+
+    val book4 = File(audioBooks, "author1/book2")
+    val book4Chapter1 = audioFile(book4, "a.mp3")
+
+    scan(FolderType.Author, audioBooks)
+    assertBookContents(
+      BookContentView(book1, chapters = listOf(book1)),
+      BookContentView(book2, chapters = listOf(book2)),
+      BookContentView(book3, chapters = listOf(book3Chapter1, book3Chapter2)),
+      BookContentView(book4, chapters = listOf(book4Chapter1)),
+    )
+  }
+
+  @Test
+  fun scanAuthorParsesEachBookOnce() = test {
+    val audioBooks = folder("audiobooks")
+
+    audioFile(parent = audioBooks, "test.mp3")
+    audioFile(parent = audioBooks, "author1/test.mp3")
+    audioFile(parent = File(audioBooks, "author1/book1"), "c1.mp3")
+    audioFile(parent = File(audioBooks, "author1/book1"), "c2.mp3")
+    audioFile(parent = File(audioBooks, "author1/book2"), "a.mp3")
+
+    scan(FolderType.Author, audioBooks)
+
+    assertEquals(expected = 4, actual = scannedBooks.size)
+  }
+
+  @Test
+  fun `progress follows the chapter when a single book becomes a library`() = test {
+    val audiobookFolder = folder("audiobooks")
+    val book1 = File(audiobookFolder, "book1")
+    audioFile(book1, "1.mp3")
+    audioFile(book1, "2.mp3")
+    val book2 = File(audiobookFolder, "book2")
+    audioFile(book2, "1.mp3")
+    val book2Chapter2 = audioFile(book2, "2.mp3")
+
+    scan(FolderType.SingleFolder, audiobookFolder)
+    val playedAt = Instant.parse("2026-01-01T10:00:00Z")
+    play(BookId(audiobookFolder.toUri()), book2Chapter2, position = 500, playedAt = playedAt)
+
+    scan(FolderType.Root, audiobookFolder)
+
+    val book2Content = bookContentRepo.get(BookId(book2.toUri()))!!
+    assertEquals(expected = ChapterId(book2Chapter2.toUri()), actual = book2Content.currentChapter)
+    assertEquals(expected = 500, actual = book2Content.positionInChapter)
+    assertEquals(expected = playedAt, actual = book2Content.lastPlayedAt)
+    assertEquals(expected = 1.5F, actual = book2Content.playbackSpeed)
+    assertEquals(
+      expected = 0,
+      actual = bookContentRepo.get(BookId(book1.toUri()))!!.positionInChapter,
+    )
+  }
+
+  @Test
+  fun `progress follows the most recently played book when a library becomes a single book`() =
+    test {
+      val audiobookFolder = folder("audiobooks")
+      val book1 = File(audiobookFolder, "book1")
+      val book1Chapter2 = audioFile(book1, "2.mp3")
+      audioFile(book1, "1.mp3")
+      val book2 = File(audiobookFolder, "book2")
+      val book2Chapter1 = audioFile(book2, "1.mp3")
+
+      scan(FolderType.Root, audiobookFolder)
+      play(
+        BookId(book1.toUri()),
+        book1Chapter2,
+        position = 100,
+        playedAt = Instant.parse("2026-01-01T10:00:00Z"),
+      )
+      play(
+        BookId(book2.toUri()),
+        book2Chapter1,
+        position = 200,
+        playedAt = Instant.parse("2026-01-02T10:00:00Z"),
+      )
+
+      scan(FolderType.SingleFolder, audiobookFolder)
+
+      val content = bookContentRepo.get(BookId(audiobookFolder.toUri()))!!
+      assertEquals(expected = ChapterId(book2Chapter1.toUri()), actual = content.currentChapter)
+      assertEquals(expected = 200, actual = content.positionInChapter)
+    }
+
+  @Test
+  fun `the current book and bookmarks follow a book into its new folder mode`() = test {
+    val audiobookFolder = folder("audiobooks")
+    val book = File(audiobookFolder, "book")
+    val chapter = audioFile(book, "1.mp3")
+
+    scan(FolderType.SingleFolder, book)
+    val oldId = BookId(book.toUri())
+    play(oldId, chapter, position = 100, playedAt = Instant.parse("2026-01-01T10:00:00Z"))
+    currentBookStore.updateData { oldId }
+    val bookmark =
+      Bookmark(
+        bookId = oldId,
+        chapterId = ChapterId(chapter.toUri()),
+        title = null,
+        time = 100,
+        addedAt = Instant.fromEpochMilliseconds(0),
+        id = Bookmark.Id.random(),
+      )
+    coEvery { bookmarkRepo.bookmarks(match { it.id == oldId }) } returns listOf(bookmark)
+
+    scan(FolderType.SingleFile, chapter)
+
+    val newId = BookId(chapter.toUri())
+    assertEquals(expected = newId, actual = currentBookStore.data.first())
+    coVerify(exactly = 1) { bookmarkRepo.addBookmark(any()) }
+    coVerify { bookmarkRepo.addBookmark(bookmark.copy(bookId = newId)) }
+  }
+
+  @Test
+  fun `a book played after the carry over keeps its own progress on the next scan`() = test {
+    val audiobookFolder = folder("audiobooks")
+    val book = File(audiobookFolder, "book")
+    val chapter1 = audioFile(book, "1.mp3")
+    val chapter2 = audioFile(book, "2.mp3")
+
+    scan(FolderType.SingleFolder, audiobookFolder)
+    play(
+      BookId(audiobookFolder.toUri()),
+      chapter1,
+      position = 100,
+      playedAt = Instant.parse("2026-01-01T10:00:00Z"),
+    )
+    scan(FolderType.Root, audiobookFolder)
+    play(
+      BookId(book.toUri()),
+      chapter2,
+      position = 300,
+      playedAt = Instant.parse("2026-01-02T10:00:00Z"),
+    )
+
+    scan(FolderType.Root, audiobookFolder)
+
+    val content = bookContentRepo.get(BookId(book.toUri()))!!
+    assertEquals(expected = ChapterId(chapter2.toUri()), actual = content.currentChapter)
+    assertEquals(expected = 300, actual = content.positionInChapter)
+  }
+
+  @Test
+  fun `a book keeps its progress and bookmarks when its folder is renamed`() = test {
+    val audiobookFolder = folder("audiobooks")
+    val book = File(audiobookFolder, "book")
+    audioFile(book, "1.mp3")
+    val chapter2 = audioFile(book, "2.mp3")
+    scan(FolderType.Root, audiobookFolder)
+    val oldId = BookId(book.toUri())
+    play(oldId, chapter2, position = 100, playedAt = Instant.parse("2026-01-01T10:00:00Z"))
+    currentBookStore.updateData { oldId }
+    val bookmark =
+      Bookmark(
+        bookId = oldId,
+        chapterId = ChapterId(chapter2.toUri()),
+        title = null,
+        time = 50,
+        addedAt = Instant.fromEpochMilliseconds(0),
+        id = Bookmark.Id.random(),
+      )
+    coEvery { bookmarkRepo.bookmarks(match { it.id == oldId }) } returns listOf(bookmark)
+
+    val renamed = File(audiobookFolder, "book (2020)")
+    check(book.renameTo(renamed))
+    scan(FolderType.Root, audiobookFolder)
+
+    val newId = BookId(renamed.toUri())
+    val renamedChapter2 = ChapterId(File(renamed, "2.mp3").toUri())
+    val content = bookContentRepo.get(newId)!!
+    assertEquals(expected = renamedChapter2, actual = content.currentChapter)
+    assertEquals(expected = 100, actual = content.positionInChapter)
+    assertEquals(expected = newId, actual = currentBookStore.data.first())
+    coVerify {
+      bookmarkRepo.addBookmark(bookmark.copy(bookId = newId, chapterId = renamedChapter2))
+    }
+  }
+
+  @Test
+  fun `a book renamed back takes the progress from its other name along`() = test {
+    val audiobookFolder = folder("audiobooks")
+    val book = File(audiobookFolder, "book")
+    val chapter1 = audioFile(book, "1.mp3")
+    audioFile(book, "2.mp3")
+    scan(FolderType.Root, audiobookFolder)
+    play(
+      BookId(book.toUri()),
+      chapter1,
+      position = 100,
+      playedAt = Instant.parse("2026-01-01T10:00:00Z"),
+    )
+    val renamed = File(audiobookFolder, "book (2020)")
+    check(book.renameTo(renamed))
+    scan(FolderType.Root, audiobookFolder)
+    play(
+      BookId(renamed.toUri()),
+      File(renamed, "2.mp3"),
+      position = 300,
+      playedAt = Instant.parse("2026-01-02T10:00:00Z"),
+    )
+
+    check(renamed.renameTo(book))
+    scan(FolderType.Root, audiobookFolder)
+
+    val content = bookContentRepo.get(BookId(book.toUri()))!!
+    assertEquals(expected = ChapterId(File(book, "2.mp3").toUri()), actual = content.currentChapter)
+    assertEquals(expected = 300, actual = content.positionInChapter)
+  }
+
+  @Test
+  fun `a copy in the library keeps its own progress while the other copy is missing`() = test {
+    val card = folder("card")
+    val original = File(card, "book")
+    val originalChapter = audioFile(original, "1.mp3")
+    val internal = folder("internal")
+    val copy = File(internal, "book")
+    audioFile(copy, "1.mp3")
+    scan(FolderType.Root, card, internal)
+    play(
+      BookId(original.toUri()),
+      originalChapter,
+      position = 100,
+      playedAt = Instant.parse("2026-01-01T10:00:00Z"),
+    )
+
+    scan(FolderType.Root, internal)
+
+    assertEquals(
+      expected = Instant.fromEpochMilliseconds(0),
+      actual = bookContentRepo.get(BookId(copy.toUri()))!!.lastPlayedAt,
+    )
+  }
+
+  @Test
+  fun `a book takes what its files say when they change`() = test {
+    val audiobookFolder = folder("audiobooks")
+    val book = File(audiobookFolder, "book")
+    val chapter1 = audioFile(book, "1.mp3")
+    audioFile(book, "2.mp3")
+    scan(FolderType.Root, audiobookFolder)
+
+    album = "New Name"
+    artist = "New Author"
+    changed(chapter1)
+    scan(FolderType.Root, audiobookFolder)
+
+    val content = bookContentRepo.get(BookId(book.toUri()))!!
+    assertEquals(expected = "New Name", actual = content.metadata.name)
+    assertEquals(expected = "New Name", actual = content.metadata.album)
+    assertEquals(expected = "Title", actual = content.metadata.title)
+    assertEquals(expected = "New Author", actual = content.metadata.author)
+  }
+
+  @Test
+  fun `a book is looked through for an embedded cover again when its first file changes`() = test {
+    val audiobookFolder = folder("audiobooks")
+    val book = File(audiobookFolder, "book")
+    val chapter1 = audioFile(book, "1.mp3")
+    scan(FolderType.Root, audiobookFolder)
+    val id = BookId(book.toUri())
+    val content = bookContentRepo.get(id)!!
+    bookContentRepo.put(content.copy(metadata = content.metadata.copy(noEmbeddedCover = true)))
+
+    changed(chapter1)
+    scan(FolderType.Root, audiobookFolder)
+
+    assertEquals(expected = false, actual = bookContentRepo.get(id)!!.metadata.noEmbeddedCover)
+  }
+
+  @Test
+  fun `a book keeps the title and author the listener gave it when its files change`() = test {
+    val audiobookFolder = folder("audiobooks")
+    val book = File(audiobookFolder, "book")
+    val chapter1 = audioFile(book, "1.mp3")
+    scan(FolderType.Root, audiobookFolder)
+    val id = BookId(book.toUri())
+    customMetadataRepo.put(CustomMetadata(id, name = "Mine", author = "My Author"))
+
+    album = "New Name"
+    artist = "New Author"
+    changed(chapter1)
+    scan(FolderType.Root, audiobookFolder)
+
+    val edited = bookRepo.get(id)!!
+    assertEquals(expected = "Mine", actual = edited.name)
+    assertEquals(expected = "My Author", actual = edited.author)
+    assertEquals(expected = "New Name", actual = edited.content.metadata.name)
+    assertEquals(expected = "New Author", actual = edited.content.metadata.author)
+  }
+
+  @Test
+  fun `a book follows its files again once they say what the listener typed`() = test {
+    val audiobookFolder = folder("audiobooks")
+    val book = File(audiobookFolder, "book")
+    val chapter1 = audioFile(book, "1.mp3")
+    scan(FolderType.Root, audiobookFolder)
+    val id = BookId(book.toUri())
+    customMetadataRepo.put(CustomMetadata(id, author = "Fixed Author"))
+
+    artist = "Fixed Author"
+    changed(chapter1)
+    scan(FolderType.Root, audiobookFolder)
+
+    assertEquals(expected = null, actual = customMetadataRepo.get(id).author)
+  }
+
+  @Test
+  fun `a book takes its names from the file that comes first now`() = test {
+    val audiobookFolder = folder("audiobooks")
+    val book = File(audiobookFolder, "book")
+    val chapter1 = audioFile(book, "1.mp3")
+    audioFile(book, "2.mp3")
+    scan(FolderType.Root, audiobookFolder)
+
+    album = "New Name"
+    check(chapter1.delete())
+    scan(FolderType.Root, audiobookFolder)
+
+    assertEquals(
+      expected = "New Name",
+      actual = bookContentRepo.get(BookId(book.toUri()))!!.metadata.name,
+    )
+  }
+
+  @Test
+  fun `a book whose files didn't change isn't analyzed again`() = test {
+    val audiobookFolder = folder("audiobooks")
+    audioFile(File(audiobookFolder, "book"), "1.mp3")
+    scan(FolderType.Root, audiobookFolder)
+    val analyzeCallsAfterScan = analyzeCalls
+
+    scan(FolderType.Root, audiobookFolder)
+
+    assertEquals(expected = analyzeCallsAfterScan, actual = analyzeCalls)
+  }
+
+  @Test
+  fun `a file read before the update is read again`() = test {
+    val audiobookFolder = folder("audiobooks")
+    val book = File(audiobookFolder, "book")
+    val chapter = audioFile(book, "1.mp3")
+    scan(FolderType.Root, audiobookFolder)
+    readBeforeTheUpdate(chapter)
+
+    scan(FolderType.Root, audiobookFolder)
+
+    assertEquals(expected = "Title", actual = chapter(chapter).name)
+    assertEquals(expected = emptyList(), actual = chapter(chapter).markData)
+  }
+
+  @Test
+  fun `a book takes its names again when its first file is read again after the update`() = test {
+    val audiobookFolder = folder("audiobooks")
+    val book = File(audiobookFolder, "book")
+    val chapter = audioFile(book, "1.mp3")
+    scan(FolderType.Root, audiobookFolder)
+    readBeforeTheUpdate(chapter)
+
+    album = "Fixed Name"
+    scan(FolderType.Root, audiobookFolder)
+
+    assertEquals(
+      expected = "Fixed Name",
+      actual = bookContentRepo.get(BookId(book.toUri()))!!.metadata.name,
+    )
+  }
+
+  @Test
+  fun `a first file without a cover is not looked through for one again when it is read again after the update`() =
+    test {
+      val audiobookFolder = folder("audiobooks")
+      val book = File(audiobookFolder, "book")
+      val chapter = audioFile(book, "1.mp3")
+      scan(FolderType.Root, audiobookFolder)
+      val id = BookId(book.toUri())
+      val content = bookContentRepo.get(id)!!
+      bookContentRepo.put(content.copy(metadata = content.metadata.copy(noEmbeddedCover = true)))
+      readBeforeTheUpdate(chapter)
+
+      scan(FolderType.Root, audiobookFolder)
+
+      assertEquals(expected = "Title", actual = chapter(chapter).name)
+      assertEquals(expected = true, actual = bookContentRepo.get(id)!!.metadata.noEmbeddedCover)
+    }
+
+  @Test
+  fun `the position stays when a file is read again`() = test {
+    val audiobookFolder = folder("audiobooks")
+    val book = File(audiobookFolder, "book")
+    val id = BookId(book.toUri())
+    val chapter = audioFile(book, "1.mp3")
+    scan(FolderType.Root, audiobookFolder)
+    play(id, chapter, position = 18_750_000, playedAt = Instant.parse("2026-01-01T10:00:00Z"))
+    readBeforeTheUpdate(chapter)
+
+    scan(FolderType.Root, audiobookFolder)
+
+    assertEquals(expected = "Title", actual = chapter(chapter).name)
+    val content = bookContentRepo.get(id)!!
+    assertEquals(expected = ChapterId(chapter.toUri()), actual = content.currentChapter)
+    assertEquals(expected = 18_750_000, actual = content.positionInChapter)
+  }
+
+  @Test
+  fun `a file on a cloud without network keeps its old chapter until a scan can read it`() = test {
+    val audiobookFolder = folder("audiobooks")
+    val book = File(audiobookFolder, "book")
+    val chapter = audioFile(book, "1.mp3")
+    scan(FolderType.Root, audiobookFolder)
+    readBeforeTheUpdate(chapter)
+
+    filesReadable = false
+    scan(FolderType.Root, audiobookFolder)
+
+    assertEquals(expected = "Garbled", actual = chapter(chapter).name)
+    assertBookContents(BookContentView(id = book, chapters = listOf(chapter)))
+
+    filesReadable = true
+    scan(FolderType.Root, audiobookFolder)
+
+    assertEquals(expected = "Title", actual = chapter(chapter).name)
+  }
+
+  @Test
+  fun `a changed file that can't be read keeps its old chapter`() = test {
+    val audiobookFolder = folder("audiobooks")
+    val book = File(audiobookFolder, "book")
+    val id = BookId(book.toUri())
+    val chapter1 = audioFile(book, "1.mp3")
+    val chapter2 = audioFile(book, "2.mp3")
+    scan(FolderType.Root, audiobookFolder)
+    play(id, chapter2, position = 500, playedAt = Instant.parse("2026-01-01T10:00:00Z"))
+
+    changed(chapter2)
+    filesReadable = false
+    scan(FolderType.Root, audiobookFolder)
+
+    assertBookContents(BookContentView(id = book, chapters = listOf(chapter1, chapter2)))
+    val content = bookContentRepo.get(id)!!
+    assertEquals(expected = ChapterId(chapter2.toUri()), actual = content.currentChapter)
+    assertEquals(expected = 500, actual = content.positionInChapter)
+  }
+
+  @Test
+  fun `a file read after the update is not read again`() = test {
+    val audiobookFolder = folder("audiobooks")
+    val book = File(audiobookFolder, "book")
+    val chapter = audioFile(book, "1.mp3")
+    scan(FolderType.Root, audiobookFolder)
+    readBeforeTheUpdate(chapter)
+    scan(FolderType.Root, audiobookFolder)
+    val analyzeCallsAfterScan = analyzeCalls
+
+    scan(FolderType.Root, audiobookFolder)
+
+    assertEquals(expected = analyzeCallsAfterScan, actual = analyzeCalls)
+  }
+
+  @Test
+  fun `a book stored before its names were kept apart keeps only a name the listener gave it`() =
+    test {
+      val audiobookFolder = folder("audiobooks")
+      val named = File(audiobookFolder, "named")
+      audioFile(named, "1.mp3")
+      val renamed = File(audiobookFolder, "renamed")
+      audioFile(renamed, "1.mp3")
+      scan(FolderType.Root, audiobookFolder)
+      migrated(named, "Book Name")
+      migrated(renamed, "Mine")
+      val analyzeCallsBefore = analyzeCalls
+
+      scan(FolderType.Root, audiobookFolder)
+      scan(FolderType.Root, audiobookFolder)
+
+      assertEquals(expected = null, actual = customMetadataRepo.get(BookId(named.toUri())).name)
+      val renamedBook = bookRepo.get(BookId(renamed.toUri()))!!
+      assertEquals(expected = "Mine", actual = renamedBook.name)
+      assertEquals(expected = "Book Name", actual = renamedBook.content.metadata.name)
+      assertEquals(expected = analyzeCallsBefore + 2, actual = analyzeCalls)
+    }
+
+  @Test
+  fun `a book stored before series were read gets them, also from a file without a modification time`() =
+    test {
+      val audiobookFolder = folder("audiobooks")
+      val book = File(audiobookFolder, "book")
+      check(audioFile(book, "1.mp3").setLastModified(0))
+      scan(FolderType.Root, audiobookFolder)
+      val content = bookContentRepo.get(BookId(book.toUri()))!!
+      bookContentRepo.put(
+        content.copy(
+          metadata = content.metadata.copy(series = null, part = null, fileLastModified = null),
+        ),
+      )
+
+      scan(FolderType.Root, audiobookFolder)
+
+      val scanned = bookContentRepo.get(BookId(book.toUri()))!!
+      assertEquals(expected = "Series", actual = scanned.metadata.series)
+      assertEquals(expected = "Part", actual = scanned.metadata.part)
+    }
+
+  @Test
+  fun `a book whose first file can't be read right now keeps what was read before`() = test {
+    val audiobookFolder = folder("audiobooks")
+    val book = File(audiobookFolder, "book")
+    audioFile(book, "1.mp3")
+    scan(FolderType.Root, audiobookFolder)
+    val content = bookContentRepo.get(BookId(book.toUri()))!!
+    val stored = content.copy(metadata = content.metadata.copy(fileLastModified = null))
+    bookContentRepo.put(stored)
+    filesReadable = false
+
+    scan(FolderType.Root, audiobookFolder)
+
+    assertEquals(expected = stored, actual = bookContentRepo.get(BookId(book.toUri())))
+  }
+
+  @Test
+  fun `a book that was never played keeps the name the listener gave it when its folder is renamed`() =
+    test {
+      val audiobookFolder = folder("audiobooks")
+      val book = File(audiobookFolder, "book")
+      audioFile(book, "1.mp3")
+      scan(FolderType.Root, audiobookFolder)
+      customMetadataRepo.put(CustomMetadata(BookId(book.toUri()), name = "Mine"))
+
+      val renamed = File(audiobookFolder, "book (2020)")
+      check(book.renameTo(renamed))
+      scan(FolderType.Root, audiobookFolder)
+
+      assertEquals(expected = "Mine", actual = bookRepo.get(BookId(renamed.toUri()))!!.name)
+    }
+
+  @Test
+  fun `a book that is slow to read does not hold up the others`() = test {
+    val audiobookFolder = folder("audiobooks")
+    val slowBook = File(audiobookFolder, "slow")
+    val slowFile = audioFile(slowBook, "1.mp3")
+    val quickBook = File(audiobookFolder, "quick")
+    audioFile(quickBook, "1.mp3")
+    audioFile(quickBook, "2.mp3")
+    val slowFileRead = CompletableDeferred<Unit>()
+    beforeRead = { if (it == slowFile) slowFileRead.await() }
+
+    coroutineScope {
+      launch { scan(FolderType.Root, audiobookFolder) }
+      bookContentRepo.flow().first { books -> books.any { it.id == BookId(quickBook.toUri()) } }
+      slowFileRead.complete(Unit)
+    }
+
+    assertBookContents(
+      BookContentView(id = slowBook, chapters = listOf(slowFile)),
+      BookContentView(id = quickBook, chapters = quickBook.listFiles()!!.sortedBy { it.name }),
+    )
+  }
+
+  @Test
+  fun `Woolf with two books and files with the artist tag Virginia Woolf is two books by Virginia Woolf`() =
+    test {
+      val library = folder("audiobooks")
+      audioFile(File(library, "Woolf/Mrs Dalloway"), "01.mp3")
+      audioFile(File(library, "Woolf/To the Lighthouse"), "01.mp3")
+      artist = "Virginia Woolf"
+
+      scan(FolderType.Auto, library)
+
+      assertEquals(
+        expected = listOf("Virginia Woolf", "Virginia Woolf"),
+        actual = bookRepo.all().map { it.author },
+      )
+    }
+
+  @Test
+  fun `books without tags take their author and series from their folders`() = test {
+    val library = folder("audiobooks")
+    audioFile(File(library, "Woolf/Mrs Dalloway"), "01.mp3")
+    audioFile(File(library, "Rowling/Harry Potter/1 Philosopher's Stone"), "01.mp3")
+    audioFile(File(library, "Rowling/Harry Potter/2 Chamber of Secrets"), "01.mp3")
+    artist = null
+    series = null
+    part = null
+
+    scan(FolderType.Auto, library)
+
+    assertEquals(
+      expected =
+        setOf(
+          listOf("Woolf", null, null),
+          listOf("Rowling", "Harry Potter", "1"),
+          listOf("Rowling", "Harry Potter", "2"),
+        ),
+      actual = bookRepo.all().map { listOf(it.author, it.series, it.part) }.toSet(),
+    )
+  }
+
+  @Test
+  fun `a series from the tags keeps its own part`() = test {
+    val library = folder("audiobooks")
+    audioFile(File(library, "Harry Potter/1 Philosopher's Stone"), "01.mp3")
+    audioFile(File(library, "Harry Potter/2 Chamber of Secrets"), "01.mp3")
+    series = "Wizarding World"
+    part = null
+
+    scan(FolderType.Auto, library)
+
+    assertEquals(
+      expected =
+        listOf<List<String?>>(listOf("Wizarding World", null), listOf("Wizarding World", null)),
+      actual = bookRepo.all().map { listOf(it.series, it.part) },
+    )
+  }
+
+  @Test
+  fun `a series by accident that is joined in the preview is one book`() = test {
+    val library = folder("audiobooks")
+    val swarm = File(library, "The Swarm")
+    audioFile(File(swarm, "Part 1 - The Beginning"), "01.mp3")
+    audioFile(File(swarm, "Part 2 - The Escape"), "01.mp3")
+    scan(FolderType.Auto, library)
+    assertEquals(expected = 2, actual = bookRepo.all().size)
+
+    folderContents.updateData { it + (swarm.toUri() to FolderContent.Book) }
+    scan(FolderType.Auto, library)
+
+    assertEquals(expected = listOf(BookId(swarm.toUri())), actual = bookRepo.all().map { it.id })
+  }
+
+  @Test
+  fun `a book with 160 episodes that is split in the preview is 160 books`() = test {
+    val library = folder("audiobooks")
+    val episodes = File(library, "Die drei")
+    repeat(160) { audioFile(episodes, "Folge ${(it + 1).toString().padStart(3, '0')}.mp3") }
+    series = null
+    part = null
+    scan(FolderType.Auto, library)
+    assertEquals(
+      expected = listOf(BookId(episodes.toUri())),
+      actual = bookRepo.all().map { it.id },
+    )
+
+    folderContents.updateData { it + (episodes.toUri() to FolderContent.Books) }
+    scan(FolderType.Auto, library)
+
+    val books = bookRepo.all()
+    assertEquals(expected = 160, actual = books.size)
+    assertEquals(expected = setOf<String?>("Die drei"), actual = books.map { it.series }.toSet())
+    assertEquals(
+      expected = (1..160).map { it.toString() }.toSet(),
+      actual = books.map { it.part }.toSet(),
+    )
+  }
+
+  @Test
+  fun `the book of the playing file plays on at its place when its folder is split in the preview`() =
+    test {
+      val library = folder("audiobooks")
+      val episodes = File(library, "Die drei")
+      audioFile(episodes, "Folge 001.mp3")
+      val second = audioFile(episodes, "Folge 002.mp3")
+      audioFile(episodes, "Folge 003.mp3")
+      scan(FolderType.Auto, library)
+      val playedAt = Instant.parse("2026-01-01T10:00:00Z")
+      play(BookId(episodes.toUri()), second, position = 500, playedAt = playedAt)
+      currentBookStore.updateData { BookId(episodes.toUri()) }
+      customMetadataRepo.put(CustomMetadata(BookId(episodes.toUri()), name = "My name"))
+
+      folderContents.updateData { it + (episodes.toUri() to FolderContent.Books) }
+      scan(FolderType.Auto, library)
+
+      val playing = BookId(second.toUri())
+      assertEquals(expected = playing, actual = currentBookStore.data.first())
+      val content = bookContentRepo.get(playing)!!
+      assertEquals(expected = 500, actual = content.positionInChapter)
+      assertEquals(expected = playedAt, actual = content.lastPlayedAt)
+      val others = bookRepo.all().filter { it.id != playing }
+      assertEquals(expected = listOf(0L, 0L), actual = others.map { it.content.positionInChapter })
+      assertEquals(expected = 0, actual = bookRepo.all().count { it.custom.name != null })
+    }
+
+  @Test
+  fun `a folder split by accident that is joined in the preview is back at its place`() = test {
+    val library = folder("audiobooks")
+    val book = File(library, "Emma")
+    audioFile(book, "01.mp3")
+    val second = audioFile(book, "02.mp3")
+    scan(FolderType.Auto, library)
+    val id = BookId(book.toUri())
+    play(id, second, position = 500, playedAt = Instant.parse("2026-01-01T10:00:00Z"))
+
+    folderContents.updateData { it + (book.toUri() to FolderContent.Books) }
+    scan(FolderType.Auto, library)
+    assertEquals(expected = 2, actual = bookRepo.all().size)
+    folderContents.updateData { it + (book.toUri() to FolderContent.Book) }
+    scan(FolderType.Auto, library)
+
+    val content = bookRepo.all().single().content
+    assertEquals(expected = id, actual = content.id)
+    assertEquals(expected = ChapterId(second.toUri()), actual = content.currentChapter)
+    assertEquals(expected = 500, actual = content.positionInChapter)
+  }
+
+  @Test
+  fun `a series from one folder that is joined is one book at the place of the book that played last`() =
+    test {
+      val library = folder("audiobooks")
+      val swarm = File(library, "The Swarm")
+      val beginning = File(swarm, "Part 1 - The Beginning")
+      val beginningChapter = audioFile(beginning, "01.mp3")
+      val escape = File(swarm, "Part 2 - The Escape")
+      audioFile(escape, "01.mp3")
+      val escapeChapter = audioFile(escape, "02.mp3")
+      scan(FolderType.Auto, library)
+      play(
+        BookId(beginning.toUri()),
+        beginningChapter,
+        position = 100,
+        playedAt = Instant.parse("2026-01-01T10:00:00Z"),
+      )
+      play(
+        BookId(escape.toUri()),
+        escapeChapter,
+        position = 200,
+        playedAt = Instant.parse("2026-01-02T10:00:00Z"),
+      )
+      currentBookStore.updateData { BookId(escape.toUri()) }
+
+      folderContents.updateData { it + (swarm.toUri() to FolderContent.Book) }
+      scan(FolderType.Auto, library)
+
+      val book = bookRepo.all().single()
+      assertEquals(expected = BookId(swarm.toUri()), actual = book.id)
+      assertEquals(
+        expected = ChapterId(escapeChapter.toUri()),
+        actual = book.content.currentChapter,
+      )
+      assertEquals(expected = 200, actual = book.content.positionInChapter)
+      assertEquals(expected = book.id, actual = currentBookStore.data.first())
+    }
+
+  @Test
+  fun `an update changes nothing for listeners with folders`() = test {
+    val library = folder("audiobooks")
+    audioFile(File(library, "Woolf/Mrs Dalloway"), "01.mp3")
+    audioFile(File(library, "Woolf/To the Lighthouse"), "01.mp3")
+
+    scan(FolderType.Root, library)
+
+    assertEquals(
+      expected = listOf(BookId(File(library, "Woolf").toUri())),
+      actual = bookRepo.all().map { it.id },
+    )
+    assertEquals(expected = emptyMap(), actual = folderContents.data.first())
+  }
+
+  @Test
+  fun `Folge 063 with the album Die drei and the title Folge 63 Monster-Wolken in a split folder is a book Folge 63 Monster-Wolken in the series Hoerspiele`() =
+    test {
+      val library = folder("audiobooks")
+      val episodes = File(library, "Hoerspiele")
+      audioFile(episodes, "Folge 063.mp3")
+      audioFile(episodes, "Folge 064.mp3")
+      album = "Die drei ???"
+      titles["Folge 063.mp3"] = "Folge 63: Monster-Wolken"
+      titles["Folge 064.mp3"] = "Folge 64: Geisterstadt"
+      series = null
+      part = null
+      folderContents.updateData { mapOf(episodes.toUri() to FolderContent.Books) }
+
+      scan(FolderType.Auto, library)
+
+      val book = bookRepo.get(BookId(File(episodes, "Folge 063.mp3").toUri()))!!
+      assertEquals(expected = "Folge 63: Monster-Wolken", actual = book.name)
+      assertEquals(expected = "Hoerspiele", actual = book.series)
+    }
+
+  @Test
+  fun `a book from a single file that was read before, named after its album, gets its own title at the next scan`() =
+    test {
+      val library = folder("audiobooks")
+      val file = audioFile(library, "Emma.mp3")
+      audioFile(library, "Persuasion.mp3")
+      album = "Jane Austen Collection"
+      titles["Emma.mp3"] = "Emma"
+      folderContents.updateData { mapOf(library.toUri() to FolderContent.Books) }
+      scan(FolderType.Auto, library)
+      val id = BookId(file.toUri())
+      val content = bookContentRepo.get(id)!!
+      bookContentRepo.put(content.copy(metadata = content.metadata.copy(name = album)))
+
+      scan(FolderType.Auto, library)
+
+      assertEquals(expected = "Emma", actual = bookRepo.get(id)!!.name)
+    }
+
+  @Test
+  fun `in the preview, after a split of Die drei with files with titles of their own, each read row shows its own title`() =
+    test {
+      val library = folder("audiobooks")
+      val episodes = File(library, "Die drei")
+      val first = audioFile(episodes, "Folge 001.mp3")
+      val second = audioFile(episodes, "Folge 002.mp3")
+      album = "Die drei ???"
+      titles["Folge 001.mp3"] = "Folge 1: Der Super-Papagei"
+      titles["Folge 002.mp3"] = "Folge 2: Der Phantomsee"
+      val folder = FileBasedDocumentFile(episodes)
+
+      val names =
+        listOf(first, second).map {
+          previewer.preview(FoundBook(FileBasedDocumentFile(it), folder = folder))!!.name
+        }
+
+      assertEquals(
+        expected = listOf("Folge 1: Der Super-Papagei", "Folge 2: Der Phantomsee"),
+        actual = names,
+      )
+    }
+
+  @Test
+  fun `a file with the album Dune and the title Track 01 in a split folder is a book Dune`() =
+    test {
+      assertEquals(expected = "Dune", actual = nameOfSingleFile(album = "Dune", title = "Track 01"))
+    }
+
+  @Test
+  fun `a file with the album Dune and the title 1 is a book Dune`() = test {
+    assertEquals(expected = "Dune", actual = nameOfSingleFile(album = "Dune", title = "1"))
+  }
+
+  @Test
+  fun `a file without a title tag, with the album Dune, is a book Dune`() = test {
+    assertEquals(expected = "Dune", actual = nameOfSingleFile(album = "Dune", title = null))
+  }
+
+  @Test
+  fun `a file without a title tag and without an album is named after its file`() = test {
+    assertEquals(expected = "Emma", actual = nameOfSingleFile(album = null, title = null))
+  }
+
+  @Test
+  fun `Emma and Persuasion directly in the chosen folder, both with the album Jane Austen Collection and titles of their own, are two books Emma and Persuasion without a series`() =
+    test {
+      val library = folder("audiobooks")
+      audioFile(library, "Emma.mp3")
+      audioFile(library, "Persuasion.mp3")
+      album = "Jane Austen Collection"
+      titles["Emma.mp3"] = "Emma"
+      titles["Persuasion.mp3"] = "Persuasion"
+      series = null
+      part = null
+      folderContents.updateData { mapOf(library.toUri() to FolderContent.Books) }
+
+      scan(FolderType.Auto, library)
+
+      assertEquals(
+        expected = setOf<Pair<String, String?>>("Emma" to null, "Persuasion" to null),
+        actual = bookRepo.all().map { it.name to it.series }.toSet(),
+      )
+    }
+
+  @Test
+  fun `a book from a single file that the listener renamed to Mein Buch stays Mein Buch`() = test {
+    val library = folder("audiobooks")
+    val file = audioFile(library, "Emma.mp3")
+    audioFile(library, "Persuasion.mp3")
+    titles["Emma.mp3"] = "Emma"
+    folderContents.updateData { mapOf(library.toUri() to FolderContent.Books) }
+    scan(FolderType.Auto, library)
+    customMetadataRepo.put(CustomMetadata(BookId(file.toUri()), name = "Mein Buch"))
+
+    changed(file)
+    scan(FolderType.Auto, library)
+
+    assertEquals(expected = "Mein Buch", actual = bookRepo.get(BookId(file.toUri()))!!.name)
+  }
+
+  @Test
+  fun `a folder as one book, with files with the album Dune and titles of their own, is a book Dune`() =
+    test {
+      val library = folder("audiobooks")
+      val dune = File(library, "Dune")
+      audioFile(dune, "01.mp3")
+      audioFile(dune, "02.mp3")
+      audioFile(library, "Hobbit.mp3")
+      album = "Dune"
+      titles["01.mp3"] = "Arrakis"
+
+      scan(FolderType.Auto, library)
+
+      assertEquals(expected = "Dune", actual = bookRepo.get(BookId(dune.toUri()))!!.name)
+    }
+
+  @Test
+  fun `a file with an album and a title of its own in a folder with a layout keeps the name of the album`() =
+    test {
+      val library = folder("audiobooks")
+      val file = audioFile(library, "Emma.mp3")
+      audioFile(library, "Persuasion.mp3")
+      album = "Jane Austen Collection"
+      titles["Emma.mp3"] = "Emma"
+      series = null
+
+      scan(FolderType.Root, library)
+
+      val book = bookRepo.get(BookId(file.toUri()))!!
+      assertEquals(expected = "Jane Austen Collection", actual = book.name)
+      assertEquals(expected = null, actual = book.series)
+    }
+
+  @Test
+  fun `a file added on its own with an album and a title of its own keeps the name of the album`() =
+    test {
+      val library = folder("audiobooks")
+      val file = audioFile(library, "Emma.mp3")
+      album = "Jane Austen Collection"
+      titles["Emma.mp3"] = "Emma"
+      series = null
+
+      scan(FolderType.SingleFile, file)
+
+      assertEquals(
+        expected = "Jane Austen Collection",
+        actual = bookRepo.get(BookId(file.toUri()))!!.name,
+      )
+    }
+
+  private fun test(test: suspend TestEnvironment.() -> Unit) {
+    runTest {
+      TestEnvironment().use { test(it) }
+    }
+  }
+
+  private class TestEnvironment : Closeable {
+
+    private val db =
+      Room.inMemoryDatabaseBuilder(ApplicationProvider.getApplicationContext(), AppDb::class.java)
+        .allowMainThreadQueries()
+        .build()
+    val bookContentRepo = BookContentRepoImpl(db.bookContentDao())
+    val customMetadataRepo = CustomMetadataRepoImpl(db.customMetadataDao())
+    private val chapterRepo = ChapterRepoImpl(db.chapterDao())
+    private val mediaAnalyzer = mockk<MediaAnalyzer>()
+    var analyzeCalls = 0
+    var album = "Book Name"
+    var artist: String? = "Author"
+    var series: String? = "Series"
+
+    val albums = mutableMapOf<String, String?>()
+    val titles = mutableMapOf<String, String?>()
+    var part: String? = "Part"
+    val folderContents = FolderContentStore(MemoryDataStore(emptyMap<Uri, FolderContent>()))
+    var filesReadable = true
+    var beforeRead: suspend (File) -> Unit = {}
+    val bookmarkRepo =
+      mockk<BookmarkRepo>(relaxUnitFun = true) {
+        coEvery { bookmarks(any()) } returns emptyList()
+      }
+    val currentBookStore = MemoryDataStore<BookId?>(null)
+    private val scannedRepo = ScannedBooksRecordingRepo(bookContentRepo)
+    val scannedBooks: List<BookId>
+      get() = scannedRepo.scannedBooks
+
+    private val scanner =
+      MediaScanner(
+        contentRepo = scannedRepo,
+        chapterParser =
+          ChapterParser(
+            chapterRepo = chapterRepo,
+            mediaAnalyzer = mediaAnalyzer,
+          ),
+        bookParser =
+          BookParser(
+            contentRepo = bookContentRepo,
+            customMetadataRepo = customMetadataRepo,
+            mediaAnalyzer = mediaAnalyzer,
+            fileFactory = FileBasedDocumentFactory,
+          ),
+        deviceHasPermissionBug = mockk(),
+        progressCarryOver =
+          ProgressCarryOver(
+            bookmarkRepo = bookmarkRepo,
+            listeningHistoryRepo = mockk(relaxUnitFun = true),
+            listeningStatsRepo = mockk(relaxUnitFun = true),
+            currentBookStore = CurrentBookStore(currentBookStore),
+            customMetadataRepo = customMetadataRepo,
+          ),
+        chapterRepo = chapterRepo,
+        bookFinder = BookFinder(folderContents),
+      )
+
+    val bookRepo = BookRepositoryImpl(chapterRepo, bookContentRepo, customMetadataRepo)
+
+    val previewer =
+      BookPreviewerImpl(
+        contentRepo = bookContentRepo,
+        customMetadataRepo = customMetadataRepo,
+        chapterParser =
+          ChapterParser(
+            chapterRepo = ChapterRepoImpl(db.chapterDao()),
+            mediaAnalyzer = mediaAnalyzer,
+          ),
+        bookParser =
+          BookParser(
+            contentRepo = bookContentRepo,
+            customMetadataRepo = customMetadataRepo,
+            mediaAnalyzer = mediaAnalyzer,
+            fileFactory = FileBasedDocumentFactory,
+          ),
+      )
+
+    private val root: File = Files.createTempDirectory(this::class.java.canonicalName!!).toFile()
+
+    suspend fun scan(
+      type: FolderType = FolderType.Root,
+      vararg roots: File,
+    ) {
+      scanner.scan(mapOf(type to roots.map(::FileBasedDocumentFile)))
+    }
+
+    suspend fun migrated(
+      book: File,
+      name: String,
+    ) {
+      val content = bookContentRepo.get(BookId(book.toUri()))!!
+      bookContentRepo.put(
+        content.copy(metadata = content.metadata.copy(name = name, fileLastModified = null)),
+      )
+      customMetadataRepo.put(CustomMetadata(content.id, name = name))
+    }
+
+    @IgnorableReturnValue
+    fun audioFile(
+      parent: File,
+      name: String,
+    ): File {
+      check(name.endsWith(".mp3"))
+      return File(parent, name)
+        .also {
+          it.parentFile?.mkdirs()
+          check(it.createNewFile())
+          it.writeText(name)
+        }
+        .also {
+          coEvery { mediaAnalyzer.analyze(any()) } coAnswers
+            {
+              analyzeCalls++
+              val read = firstArg<CachedDocumentFile>().uri.toFile()
+              beforeRead(read)
+              if (!filesReadable) return@coAnswers null
+              Metadata(
+                duration = 1000L,
+                artist = artist,
+                album = if (read.name in albums) albums[read.name] else album,
+                fileName = read.nameWithoutExtension,
+                chapters = emptyList(),
+                title = if (read.name in titles) titles[read.name] else "Title",
+                genre = "Genre",
+                narrator = "Narrator",
+                series = series,
+                part = part,
+              )
+            }
+        }
+    }
+
+    suspend fun nameOfSingleFile(
+      album: String?,
+      title: String?,
+    ): String {
+      val library = folder("audiobooks")
+      val file = audioFile(library, "Emma.mp3")
+      audioFile(library, "Persuasion.mp3")
+      albums["Emma.mp3"] = album
+      titles["Emma.mp3"] = title
+      folderContents.updateData { mapOf(library.toUri() to FolderContent.Books) }
+      scan(FolderType.Auto, library)
+      return bookRepo.get(BookId(file.toUri()))!!.name
+    }
+
+    suspend fun play(
+      id: BookId,
+      chapter: File,
+      position: Long,
+      playedAt: Instant,
+    ) {
+      val content = bookContentRepo.get(id)!!
+      bookContentRepo.put(
+        content.copy(
+          currentChapter = ChapterId(chapter.toUri()),
+          positionInChapter = position,
+          lastPlayedAt = playedAt,
+          playbackSpeed = 1.5F,
+        ),
+      )
+    }
+
+    suspend fun readBeforeTheUpdate(file: File) {
+      chapterRepo.put(
+        chapter(file)
+          .copy(
+            name = "Garbled",
+            markData = listOf(MarkData(startMs = 0, name = "Garbled")),
+            scanVersion = 0,
+          ),
+      )
+    }
+
+    suspend fun chapter(file: File): Chapter = chapterRepo.get(ChapterId(file.toUri()))!!
+
+    fun changed(file: File) {
+      check(file.setLastModified(file.lastModified() + 60_000))
+    }
+
+    // perf: long names, so fewer files are needed
+    fun filesThatDontFitIntoOneBook(parent: File) {
+      val folder = File(parent, "a".repeat(200)).also { it.mkdirs() }
+      var bytes = 0
+      var index = 0
+      while (bytes <= MAX_CHAPTER_IDS_BYTES) {
+        val file = File(folder, "${index++}".padStart(200, '0') + ".mp3")
+        check(file.createNewFile())
+        bytes += ChapterId(file.toUri()).value.length + 3
+      }
+    }
+
+    fun folder(name: String): File {
+      return File(root, name).also { it.mkdirs() }
+    }
+
+    suspend fun assertBookContents(vararg expected: BookContentView) {
+      bookRepo
+        .all()
+        .map {
+          BookContentView(
+            id = it.id.toUri().toFile(),
+            chapters =
+              it.content.chapters.map { chapter ->
+                chapter.toUri().toFile()
+              },
+          )
+        }
+        .let { actual ->
+          assertEquals(
+            expected = expected.sortedBy { it.id },
+            actual = actual.sortedBy { it.id },
+          )
+        }
+    }
+
+    override fun close() {
+      root.deleteRecursively()
+    }
+  }
+
+  data class BookContentView(
+    val id: File,
+    val chapters: List<File>,
+  )
+
+  private class ScannedBooksRecordingRepo(private val delegate: BookContentRepo) :
+    BookContentRepo by delegate {
+
+    val scannedBooks = mutableListOf<BookId>()
+
+    override suspend fun setAllInactiveExcept(ids: List<BookId>) {
+      scannedBooks += ids
+      delegate.setAllInactiveExcept(ids)
+    }
+  }
+}

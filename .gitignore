@@ -1,2 +1,3 @@
 android/app/libs/*.aar
 .claude/
+.kotlin/

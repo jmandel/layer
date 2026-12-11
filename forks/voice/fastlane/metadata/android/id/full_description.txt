@@ -1,0 +1,64 @@
+Voice adalah pemutar buku audio yang tenang untuk Anda yang mencintai cerita dan punya koleksi buku sendiri.
+
+Pilih folder berisi buku audio Anda. Voice menampilkan buku yang ditemukan, menambahkannya ke pustaka Anda, dan mengingat posisi terakhir Anda di setiap buku. Setelah itu Voice menyingkir, dan Anda tinggal mendengarkan.
+
+<b>Pemutar yang menyesuaikan diri dengan buku Anda</b>
+
+• Warna pemutar mengikuti sampul buku yang sedang Anda dengarkan
+• Kecepatan pemutaran, lewati keheningan, dan peningkatan volume untuk rekaman yang pelan
+• Melompat terlalu jauh? Sekali ketuk untuk kembali
+• Mundur otomatis setelah jeda, agar Anda tidak kehilangan alur
+
+<b>Terlelap ditemani cerita</b>
+
+• Pengatur waktu tidur dengan suara yang memudar perlahan, atau berhenti di akhir bab
+• Goyangkan ponsel sesaat setelah pengatur waktu berakhir untuk memulainya lagi
+• Tampilan malam yang tenang selama pengatur waktu berjalan
+
+<b>Tak pernah kehilangan jejak</b>
+
+• Simpan momen dengan tekan lama, lalu tambahkan nama atau catatan nanti
+• Tandai markah sebagai favorit, kutipan, catatan, atau “Dengar lagi”
+• Riwayat mendengarkan menampilkan setiap pemutaran, jeda, dan lompatan, jadi Anda selalu bisa kembali ke posisi semula
+• Lihat kapan mobil, headphone, atau jam tangan Anda memulai buku, lalu kembali ke posisi sebelumnya dengan sekali ketuk
+• Sinkronkan folder buku audio Anda, misalnya dengan Syncthing, dan posisi, kecepatan, serta markah Anda ikut ke perangkat lain
+
+<b>Pustaka Anda, sesuai keinginan Anda</b>
+
+• Lanjutkan mendengarkan langsung dari bagian atas pustaka
+• Buku dikelompokkan menjadi “Sedang didengarkan”, “Belum dimulai”, dan “Selesai”
+• Kelompokkan buku Anda berdasarkan seri atau penulis
+• Cari berdasarkan judul, penulis, narator, seri, atau bab
+• Tampilan daftar dan kisi
+• Sampul dari berkas, ponsel Anda, atau pencarian online
+• Aktivitas mendengarkan Anda dalam angka: jumlah jam, buku yang Anda selesaikan, dan tipe pendengar seperti apa Anda
+• Widget layar utama: “Sedang diputar” dan “Rak buku”
+• Notifikasi media dan Android Auto
+• Tema terang, gelap, dan hitam pekat, warna dinamis, serta skema warna untuk menjadikan Voice milik Anda
+• Tersedia dalam 33 bahasa
+
+<b>Bawa berkas Anda sendiri</b>
+
+Voice memutar buku audio bebas DRM seperti M4B, MP3, M4A, OGG, OGA, dan OPUS. Simpan buku Anda di folder sesuka hati. Satu folder bisa berisi satu buku atau seluruh pustaka Anda, dan Voice akan merapikannya untuk Anda.
+
+<b>Bisa dipakai dengan Audiobookshelf</b>
+
+Punya server Audiobookshelf sendiri? Hubungkan, dan buku-bukunya masuk ke pustaka Anda, berdampingan dengan buku di ponsel Anda.
+
+• Putar buku langsung, atau unduh untuk didengarkan secara offline
+• Posisi dan markah Anda tetap selaras dengan perangkat Anda yang lain
+• Voice hanya terhubung ke server Anda sendiri
+
+<b>Hanya Anda dan cerita Anda</b>
+
+• Tanpa akun
+• Tanpa iklan
+• Tanpa fitur berbayar
+• Buku Anda tetap di perangkat atau server Anda sendiri
+
+Jika Anda menyukai Voice, Anda bisa mendukungnya dari setelan. Ini sekadar ucapan terima kasih dan tidak membuka fitur apa pun.
+
+Voice adalah aplikasi sumber terbuka dengan lisensi GNU GPLv3.
+
+Masukan dan laporan bug:
+https://github.com/PaulWoitaschek/Voice/issues

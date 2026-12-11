@@ -1,0 +1,85 @@
+name: Firebase App Distribution
+
+on:
+  workflow_dispatch:
+    inputs:
+      groups:
+        description: Comma-separated tester group aliases to notify. Leave empty to only upload.
+        required: false
+        type: string
+        default: beta-testers
+      release_notes:
+        description: Release notes shown in App Tester. Defaults to the title of the branch's pull request, or else the last commit message.
+        required: false
+        type: string
+
+# Draft releases are only listed with write access, and the version has to count them.
+permissions:
+  contents: write
+  pull-requests: read
+
+jobs:
+  distribute:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    environment: release
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '26'
+
+      # Tester builds get a lower version code than the next release, so Play updates can replace them.
+      - name: Determine version
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./scripts/determine_release_tag.ts
+
+      - uses: ./.github/actions/build_setup
+
+      - name: Setup Signing
+        env:
+          PLAY_SIGNING_KEYSTORE: ${{ secrets.PLAY_SIGNING_KEYSTORE }}
+          GITHUB_SIGNING_KEYSTORE: ${{ secrets.GH_SIGNING_KEYSTORE }}
+          GOOGLE_SERVICES: ${{ secrets.GOOGLE_SERVICES }}
+        run: ./scripts/ci_signing_setup.sh
+
+      # The GitHub key is the app signing key Google Play re-signs with, while the Play keystore
+      # is only the upload key. Signing with it lets tester builds install over Play Store installs.
+      - name: Build Play APK
+        env:
+          GITHUB_SIGNING_STORE_PASSWORD: ${{ secrets.GH_SIGNING_STORE_PASSWORD }}
+          GITHUB_SIGNING_KEY_ALIAS: ${{ secrets.GH_SIGNING_KEY_ALIAS }}
+          GITHUB_SIGNING_KEY_PASSWORD: ${{ secrets.GH_SIGNING_KEY_PASSWORD }}
+        run: |
+          ./gradlew :app:assemblePlayRelease \
+            -Pvoice.versionName="${{ steps.version.outputs.version_name }}-${GITHUB_SHA::7}" \
+            -Pvoice.versionCode="${{ steps.version.outputs.version_code }}" \
+            -Pandroid.injected.signing.store.file="$PWD/signing/free/signing.keystore" \
+            -Pandroid.injected.signing.store.password="$GITHUB_SIGNING_STORE_PASSWORD" \
+            -Pandroid.injected.signing.key.alias="$GITHUB_SIGNING_KEY_ALIAS" \
+            -Pandroid.injected.signing.key.password="$GITHUB_SIGNING_KEY_PASSWORD"
+
+      - name: Setup Firebase Access
+        env:
+          FIREBASE_APP_DISTRIBUTION_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_APP_DISTRIBUTION_SERVICE_ACCOUNT }}
+        run: |
+          credentials="$RUNNER_TEMP/firebase_app_distribution_service_account.json"
+          echo "$FIREBASE_APP_DISTRIBUTION_SERVICE_ACCOUNT" | base64 --decode > "$credentials"
+          echo "GOOGLE_APPLICATION_CREDENTIALS=$credentials" >> "$GITHUB_ENV"
+
+      - name: Upload to Firebase App Distribution
+        env:
+          TESTER_GROUPS: ${{ inputs.groups }}
+          RELEASE_NOTES: ${{ inputs.release_notes }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [[ -z "$RELEASE_NOTES" ]]; then
+            RELEASE_NOTES=$(gh pr view "$GITHUB_REF_NAME" --json title --jq .title || git log -1 --format=%s)
+          fi
+          ./scripts/firebase_app_distribution.ts --upload-only --notes="$RELEASE_NOTES" --groups="$TESTER_GROUPS"

@@ -1,0 +1,163 @@
+package voice.features.bookOverview.series
+
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.remember
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import dev.zacsweers.metro.AppScope
+import dev.zacsweers.metro.Assisted
+import dev.zacsweers.metro.AssistedFactory
+import dev.zacsweers.metro.AssistedInject
+import dev.zacsweers.metro.ContributesTo
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
+import voice.core.audiobookshelf.ServerDownloads
+import voice.core.audiobookshelf.ServerLibrary
+import voice.core.common.DispatcherProvider
+import voice.core.common.MainScope
+import voice.core.data.BookCategory
+import voice.core.data.BookId
+import voice.core.data.category
+import voice.core.data.repo.BookRepository
+import voice.core.data.seriesPart
+import voice.core.data.store.CurrentBookStore
+import voice.core.playback.LivePlaybackState
+import voice.core.playback.PlayerController
+import voice.core.playback.overlay
+import voice.core.playback.playstate.PlayStateManager
+import voice.features.bookOverview.overview.CurrentBook
+import voice.features.bookOverview.overview.inSeries
+import voice.features.bookOverview.overview.rememberServerBookStates
+import voice.features.bookOverview.overview.series
+import voice.features.bookOverview.overview.toItemViewState
+import voice.navigation.Destination
+import voice.navigation.Navigator
+
+@AssistedInject
+class SeriesViewModel(
+  private val repo: BookRepository,
+  private val navigator: Navigator,
+  private val playerController: PlayerController,
+  private val currentBookStore: CurrentBookStore,
+  private val playStateManager: PlayStateManager,
+  private val serverLibrary: ServerLibrary,
+  private val serverDownloads: ServerDownloads,
+  dispatcherProvider: DispatcherProvider,
+  @Assisted private val name: String,
+) {
+
+  private val scope = MainScope(dispatcherProvider)
+
+  @Composable
+  internal fun viewState(): SeriesViewState? {
+    val books = remember { repo.flow() }.collectAsState(initial = null).value ?: return null
+    // ux: the button would say Continue for a moment before it says Pause
+    val currentBookId =
+      (remember { currentBookStore.data.map(::CurrentBook) }.collectAsState(initial = null).value
+          ?: return null)
+        .id
+    val playState = remember { playStateManager.playStateFlow }.collectAsState().value
+    val serverStates = rememberServerBookStates(serverLibrary, serverDownloads)
+    val livePlaybackState = livePlaybackState(currentBookId)
+    val seriesBooks = remember(books) { books.inSeries(name) }
+    val series =
+      remember(seriesBooks, livePlaybackState) {
+        seriesBooks
+          .map { book -> livePlaybackState?.let(book::overlay) ?: book }
+          .series()
+          .singleOrNull()
+      }
+    LaunchedEffect(series == null) {
+      if (series == null) {
+        navigator.remove(Destination.Series(name))
+      }
+    }
+    if (series == null) return null
+    val playingBook = series.books.find { playState == PlayStateManager.PlayState.Playing(it.id) }
+    val action =
+      (playingBook ?: series.inProgress ?: series.firstUnfinished)?.let { book ->
+        SeriesViewState.Action(
+          bookId = book.id,
+          part = book.seriesPart,
+          continues = book.category == BookCategory.CURRENT,
+          playing = book == playingBook,
+        )
+      }
+    return SeriesViewState(
+      key = series.key,
+      name = series.name,
+      author = series.author,
+      covers = series.covers,
+      bookCount = series.books.size,
+      finishedCount = series.finishedCount,
+      action = action,
+      books =
+        series.books.map { book ->
+          SeriesViewState.Book(
+            // ux: the header names the author already
+            book =
+              book.toItemViewState(serverStates).let {
+                if (it.author == series.author) it.copy(author = null) else it
+              },
+            part = book.seriesPart,
+            finished = book.category == BookCategory.FINISHED,
+            current = book.id == currentBookId,
+            playing = book == playingBook,
+          )
+        },
+    )
+  }
+
+  internal fun onActionClick(id: BookId) {
+    scope.launch {
+      if (currentBookStore.data.first() == id) {
+        playerController.playPause()
+      } else {
+        playerController.pauseIfCurrentBookDifferentFrom(id)
+        currentBookStore.updateData { id }
+        playerController.play()
+      }
+    }
+  }
+
+  // ux: the stored position of the playing book lags behind
+  @Composable
+  private fun livePlaybackState(currentBookId: BookId?): LivePlaybackState? {
+    if (currentBookId == null) return null
+    return remember(currentBookId) { playerController.livePlaybackStateFlow(currentBookId) }
+      .collectAsStateWithLifecycle(initialValue = null)
+      .value
+  }
+
+  internal fun onBookClick(id: BookId) {
+    navigator.goTo(Destination.Playback(id))
+  }
+
+  internal fun onBookLongClick(id: BookId) {
+    navigator.goTo(Destination.BookActions(id))
+  }
+
+  internal fun onAuthorClick(author: String) {
+    navigator.goTo(Destination.Author(author))
+  }
+
+  internal fun onMoreClick() {
+    navigator.goTo(Destination.SeriesActions(name))
+  }
+
+  internal fun onCloseClick() {
+    navigator.goBack()
+  }
+
+  @AssistedFactory
+  interface Factory {
+    fun create(name: String): SeriesViewModel
+
+    @ContributesTo(AppScope::class)
+    interface Provider {
+      val seriesViewModelFactory: Factory
+    }
+  }
+}

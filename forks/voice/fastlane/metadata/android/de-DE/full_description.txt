@@ -1,0 +1,64 @@
+Voice ist ein ruhiger Hörbuch-Player für alle, die Geschichten lieben und ihre eigenen Bücher mitbringen.
+
+Wähle den Ordner mit Deinen Hörbüchern. Voice zeigt Dir die gefundenen Bücher, fügt sie Deiner Bibliothek hinzu und merkt sich in jedem Buch Deine Stelle. Danach hält sich Voice im Hintergrund, damit Du einfach zuhören kannst.
+
+<b>Ein Player, der zu Deinem Buch passt</b>
+
+• Der Player übernimmt die Farben vom Cover des Buchs, das Du gerade hörst
+• Abspielgeschwindigkeit anpassen, Stille überspringen und bei leisen Aufnahmen die Lautstärke erhöhen
+• Zu weit gesprungen? Mit einem Tippen bist Du wieder zurück
+• Nach einer Pause automatisch ein Stück zurückspulen, damit Du den Faden nicht verlierst
+
+<b>Mit einer Geschichte einschlafen</b>
+
+• Einschlaf-Timer mit sanftem Ausblenden oder Stopp am Kapitelende
+• Schüttle Dein Handy direkt nach Ablauf des Timers, um ihn neu zu starten
+• Eine ruhige Nachtansicht, solange der Timer läuft
+
+<b>Keine Stelle geht verloren</b>
+
+• Einen Moment mit langem Tippen speichern und später einen Namen oder eine Notiz ergänzen
+• Lesezeichen als Favorit, Zitat, Notiz oder „Nochmal hören“ markieren
+• Dein Hörverlauf zeigt jede Wiedergabe, jede Pause und jeden Sprung, damit Du immer zurückfindest
+• Sieh, wann Dein Auto, Dein Kopfhörer oder Deine Smartwatch ein Buch gestartet hat, und spring mit einem Tippen dorthin zurück, wo Du warst
+• Synchronisiere Deine Hörbuchordner, etwa mit Syncthing, und Deine Stelle, Geschwindigkeit und Lesezeichen sind auf Deinen anderen Geräten dabei
+
+<b>Deine Bibliothek, Deine Wahl</b>
+
+• Ganz oben in Deiner Bibliothek direkt weiterhören
+• Bücher übersichtlich sortiert: aktuell, neu und abgeschlossen
+• Gruppiere Deine Bücher nach Reihe oder Autor
+• Suche nach Titel, Autor, Sprecher, Reihe oder Kapitel
+• Listen- und Rasteransicht
+• Cover aus der Datei, von Deinem Handy oder aus der Online-Suche
+• Deine Hörzeit in Zahlen: Deine Stunden, Deine beendeten Bücher und welcher Hörtyp Du bist
+• Widgets für den Startbildschirm: „Läuft gerade“ und „Bücherregal“
+• Medienbenachrichtigung und Android Auto
+• Helles und dunkles Design, reines Schwarz, Dynamische Farben und Farbschemas, mit denen Du Voice zu Deinem machst
+• In 33 Sprachen verfügbar
+
+<b>Bring Deine eigenen Dateien mit</b>
+
+Voice spielt DRM-freie Hörbücher wie M4B, MP3, M4A, OGG, OGA und OPUS. Leg Deine Bücher in Ordnern ab, wie es Dir gefällt. Ein Ordner kann ein einzelnes Buch oder Deine ganze Bibliothek enthalten, und Voice ordnet alles für Dich.
+
+<b>Funktioniert mit Audiobookshelf</b>
+
+Du betreibst einen eigenen Audiobookshelf-Server? Verbinde ihn, und seine Bücher landen in Deiner Bibliothek, neben den Büchern auf Deinem Handy.
+
+• Ein Buch sofort abspielen oder herunterladen, um offline zu hören
+• Deine Stelle und Deine Lesezeichen bleiben mit Deinen anderen Geräten synchron
+• Voice spricht nur mit Deinem eigenen Server
+
+<b>Nur Du und Deine Geschichten</b>
+
+• Kein Konto
+• Keine Werbung
+• Nichts hinter einer Bezahlschranke
+• Deine Bücher bleiben auf Deinem Gerät oder Deinem eigenen Server
+
+Wenn Dir Voice gefällt, kannst Du es in den Einstellungen unterstützen. Das ist ein Dankeschön und schaltet nichts frei.
+
+Voice ist Open Source unter der GNU GPLv3-Lizenz.
+
+Feedback und Fehlerberichte:
+https://github.com/PaulWoitaschek/Voice/issues

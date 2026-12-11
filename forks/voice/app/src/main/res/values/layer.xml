@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- layer fork: overrides app_name from :core:ui (and its debug "Voice [Debug]"), so the fork
+     shows as its own app beside Voice. See LAYER.md. -->
+<resources>
+  <string name="app_name" translatable="false">Voice L</string>
+</resources>
