@@ -142,39 +142,8 @@ func (l *Layer) applySegment(device string, seq int) error {
 	if err != nil {
 		return err
 	}
-	rd, err := age.Decrypt(bytes.NewReader(data), l.dev.age)
+	body, err := l.openSegment(data, device, seq)
 	if err != nil {
-		var noMatch *age.NoIdentityMatchError
-		if errors.As(err, &noMatch) {
-			return errNotForUs // written before we joined, or after we left
-		}
-		return err
-	}
-	plain, err := io.ReadAll(rd)
-	if err != nil {
-		return err
-	}
-	var ss sealedSegment
-	if err := json.Unmarshal(plain, &ss); err != nil {
-		return err
-	}
-	var body segmentBody
-	if err := json.Unmarshal(ss.Body, &body); err != nil {
-		return err
-	}
-	// The path is unauthenticated; the signed body must agree with it, so the
-	// store can't replay a segment under another name.
-	if body.Device != device || body.Seq != seq {
-		return errors.New("segment header does not match its path")
-	}
-	author, ok := l.cards[device]
-	if !ok {
-		return errors.New("author is not a known device")
-	}
-	if last, removed := l.roster.Removed[device]; removed && seq > last {
-		return errors.New("author was removed before writing this segment")
-	}
-	if err := author.verify(append([]byte("segment\x00"), ss.Body...), ss.Sig); err != nil {
 		return err
 	}
 	for _, op := range body.Ops {
@@ -182,6 +151,46 @@ func (l *Layer) applySegment(device string, seq int) error {
 		l.state.apply(op)
 	}
 	return nil
+}
+
+// openSegment decrypts and verifies a segment claimed to be logs/device/seq.
+func (l *Layer) openSegment(data []byte, device string, seq int) (*segmentBody, error) {
+	rd, err := age.Decrypt(bytes.NewReader(data), l.dev.age)
+	if err != nil {
+		var noMatch *age.NoIdentityMatchError
+		if errors.As(err, &noMatch) {
+			return nil, errNotForUs // written before we joined, or after we left
+		}
+		return nil, err
+	}
+	plain, err := io.ReadAll(rd)
+	if err != nil {
+		return nil, err
+	}
+	var ss sealedSegment
+	if err := json.Unmarshal(plain, &ss); err != nil {
+		return nil, err
+	}
+	var body segmentBody
+	if err := json.Unmarshal(ss.Body, &body); err != nil {
+		return nil, err
+	}
+	// The path is unauthenticated; the signed body must agree with it, so the
+	// store can't replay a segment under another name.
+	if body.Device != device || body.Seq != seq {
+		return nil, errors.New("segment header does not match its path")
+	}
+	author, ok := l.cards[device]
+	if !ok {
+		return nil, errors.New("author is not a known device")
+	}
+	if last, removed := l.roster.Removed[device]; removed && seq > last {
+		return nil, errors.New("author was removed before writing this segment")
+	}
+	if err := author.verify(append([]byte("segment\x00"), ss.Body...), ss.Sig); err != nil {
+		return nil, err
+	}
+	return &body, nil
 }
 
 // Set writes fields of a record. Values are JSON; they're applied locally at

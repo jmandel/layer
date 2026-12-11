@@ -1,0 +1,71 @@
+package core
+
+import (
+	"encoding/json"
+	"net/http/httptest"
+	"strings"
+	"testing"
+)
+
+// woodear serves its local copy; phone and fold sync with it over HTTP.
+func httpPeers(t *testing.T) (woodear, phone, fold *Layer, url string) {
+	wDev := must(NewDevice("woodear"))
+	pDev := must(NewDevice("phone"))
+	fDev := must(NewDevice("fold"))
+	woodear = must(Create(wDev, DirStore{Root: t.TempDir()}))
+	ok(t, woodear.AddDevice(pDev.Card()))
+	ok(t, woodear.AddDevice(fDev.Card()))
+	srv := httptest.NewServer(NewServer(woodear))
+	t.Cleanup(srv.Close)
+	url = srv.URL
+	join := func(d *Device) *Layer {
+		local := DirStore{Root: t.TempDir()}
+		must(Replicate(local, must(DialPeer(d, url))))
+		return must(Open(d, local, wDev.ID()))
+	}
+	return woodear, join(pDev), join(fDev), url
+}
+
+func TestHTTPSync(t *testing.T) {
+	_, phone, fold, url := httpPeers(t)
+	phone.Set("antennapod.position", "ep", map[string]json.RawMessage{"ms": raw(99)})
+	must(phone.SyncWith(must(DialPeer(phone.dev, "http://127.0.0.1:1", url)))) // first URL unreachable
+	must(fold.SyncWith(must(DialPeer(fold.dev, url))))
+	if got := field(t, fold, "antennapod.position", "ep", "ms"); got != "99" {
+		t.Fatalf("fold sees %s", got)
+	}
+}
+
+func TestHTTPRejectsNonMembers(t *testing.T) {
+	_, _, _, url := httpPeers(t)
+	outsider := must(NewDevice("outsider"))
+	peer := must(DialPeer(outsider, url))
+	if _, err := peer.List("roster"); err == nil || !strings.Contains(err.Error(), "not a member") {
+		t.Fatalf("outsider could list: %v", err)
+	}
+}
+
+func TestHTTPRejectsBadUploads(t *testing.T) {
+	woodear, phone, _, url := httpPeers(t)
+	peer := must(DialPeer(phone.dev, url))
+	// Garbage under a valid segment path.
+	err := peer.Create(segmentPath(phone.dev.ID(), 50), []byte("junk"))
+	if err == nil || !strings.Contains(err.Error(), "segment rejected") {
+		t.Fatalf("junk accepted: %v", err)
+	}
+	// A real segment uploaded under the wrong sequence number.
+	phone.Set("c", "r", map[string]json.RawMessage{"f": raw(1)})
+	ok(t, phone.Flush())
+	real := must(phone.store.Read(segmentPath(phone.dev.ID(), phone.ownSeq)))
+	err = peer.Create(segmentPath(phone.dev.ID(), 51), real)
+	if err == nil || !strings.Contains(err.Error(), "does not match") {
+		t.Fatalf("renamed segment accepted: %v", err)
+	}
+	// Paths outside the layout.
+	if _, err := peer.Read("../../etc/passwd"); err == nil {
+		t.Fatal("path traversal not rejected")
+	}
+	if n := len(must(woodear.store.List("logs/" + phone.dev.ID()))); n != 0 {
+		t.Fatalf("server stored %d bad files", n)
+	}
+}

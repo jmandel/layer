@@ -31,4 +31,17 @@
   missing files both ways; applied segments tracked as a set so out-of-order
   arrival and gaps are fine; roster forks detected (`ErrRosterFork`). Tests:
   sync through woodear, relay phone→fold→woodear, out-of-order, roster fork.
-- [ ] 2. CLI + serve on woodear
+- [x] 2. CLI + serve — `core/cmd/layer`, `core/http.go`. Every request is
+  signed by a member device (Ed25519 + ML-DSA-65, ±5 min clock window); the
+  server only answers LAN/Tailscale/loopback addresses, validates paths, and
+  verifies uploaded roster versions and segments before storing them. Tests:
+  HTTP sync with an unreachable first URL, non-member rejected, junk and
+  renamed segments rejected, path traversal refused.
+  **Live on woodear**: `deploy/install-woodear.sh` built `~/.local/bin/layer`,
+  `layer init --name woodear` (woodear is the pinned first device), and
+  `layer-serve.service` (systemd user) listens on :7321; answers on
+  its LAN and Tailscale addresses. State in `~/.local/share/layer`; its
+  `device.key` is plaintext (0600) until FIDO2 wrapping lands.
+  Join another desktop: `layer join --name X --pinned <woodear id> --peer URL`,
+  then `layer add <card>` on woodear, then `layer sync` there.
+- [ ] 3. layer app (Android)

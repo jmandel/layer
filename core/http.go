@@ -1,0 +1,289 @@
+package core
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"regexp"
+	"strconv"
+	"sync"
+	"time"
+)
+
+// Peer sync over HTTP. Every request is signed by a roster member's device
+// keys (Ed25519 + ML-DSA-65), so only member devices can list, read or add
+// files. The server is itself a member: it verifies uploaded roster versions
+// and segments before storing them, so a bad file can't block anyone's sync.
+//
+//   GET  /v1/ping                  unsigned liveness check
+//   GET  /v1/list?dir=<dir>        JSON array of names
+//   GET  /v1/file?path=<path>      file bytes
+//   PUT  /v1/file?path=<path>      create-only; 409 if it exists
+
+const (
+	maxFile   = 16 << 20
+	clockSkew = 5 * time.Minute
+)
+
+var (
+	dirRe     = regexp.MustCompile(`^(roster|logs|logs/[0-9a-f]{16})$`)
+	rosterRe  = regexp.MustCompile(`^roster/(\d{6})\.json$`)
+	segmentRe = regexp.MustCompile(`^logs/([0-9a-f]{16})/(\d{10})\.seg$`)
+)
+
+func requestMessage(method, target, when string, body []byte) []byte {
+	h := sha256.Sum256(body)
+	return []byte("request\x00" + method + "\x00" + target + "\x00" + when + "\x00" + hex.EncodeToString(h[:]))
+}
+
+// Server serves a member device's local copy to its other devices.
+type Server struct {
+	mu sync.Mutex
+	l  *Layer
+	// AllowRemote filters by client address; nil allows loopback, private
+	// LAN ranges and Tailscale (100.64.0.0/10) only.
+	AllowRemote func(net.IP) bool
+}
+
+func NewServer(l *Layer) *Server { return &Server{l: l} }
+
+var tailnet = &net.IPNet{IP: net.IP{100, 64, 0, 0}, Mask: net.CIDRMask(10, 32)}
+
+func defaultAllow(ip net.IP) bool {
+	return ip.IsLoopback() || ip.IsPrivate() || tailnet.Contains(ip)
+}
+
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	host, _, _ := net.SplitHostPort(r.RemoteAddr)
+	allow := s.AllowRemote
+	if allow == nil {
+		allow = defaultAllow
+	}
+	if ip := net.ParseIP(host); ip == nil || !allow(ip) {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+	if r.URL.Path == "/v1/ping" {
+		io.WriteString(w, "layer\n")
+		return
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxFile+1))
+	if err != nil || len(body) > maxFile {
+		http.Error(w, "body too large", http.StatusRequestEntityTooLarge)
+		return
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	// Pick up roster changes made by the CLI on this machine.
+	if err := s.l.syncRoster(); err != nil {
+		http.Error(w, "server roster: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if err := s.authenticate(r, body); err != nil {
+		http.Error(w, "unauthorized: "+err.Error(), http.StatusUnauthorized)
+		return
+	}
+	q := r.URL.Query()
+	switch {
+	case r.Method == http.MethodGet && r.URL.Path == "/v1/list":
+		dir := q.Get("dir")
+		if !dirRe.MatchString(dir) {
+			http.Error(w, "bad dir", http.StatusBadRequest)
+			return
+		}
+		names, err := s.l.store.List(dir)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		if names == nil {
+			names = []string{}
+		}
+		json.NewEncoder(w).Encode(names)
+	case r.Method == http.MethodGet && r.URL.Path == "/v1/file":
+		p := q.Get("path")
+		if !rosterRe.MatchString(p) && !segmentRe.MatchString(p) {
+			http.Error(w, "bad path", http.StatusBadRequest)
+			return
+		}
+		data, err := s.l.store.Read(p)
+		if err != nil {
+			http.Error(w, "not found", http.StatusNotFound)
+			return
+		}
+		w.Write(data)
+	case r.Method == http.MethodPut && r.URL.Path == "/v1/file":
+		status, err := s.accept(q.Get("path"), body)
+		if err != nil {
+			http.Error(w, err.Error(), status)
+			return
+		}
+		w.WriteHeader(http.StatusCreated)
+	default:
+		http.Error(w, "not found", http.StatusNotFound)
+	}
+}
+
+func (s *Server) authenticate(r *http.Request, body []byte) error {
+	dev := r.Header.Get("X-Layer-Device")
+	when := r.Header.Get("X-Layer-Time")
+	sig, err := base64.StdEncoding.DecodeString(r.Header.Get("X-Layer-Sig"))
+	if err != nil {
+		return errors.New("bad signature encoding")
+	}
+	card, ok := s.l.roster.member(dev)
+	if !ok {
+		return errors.New("not a member device")
+	}
+	ms, err := strconv.ParseInt(when, 10, 64)
+	if err != nil {
+		return errors.New("bad time")
+	}
+	if d := time.Since(time.UnixMilli(ms)); d > clockSkew || d < -clockSkew {
+		return errors.New("request time too far from server clock")
+	}
+	return card.verify(requestMessage(r.Method, r.URL.RequestURI(), when, body), sig)
+}
+
+// accept verifies an uploaded file, then stores it create-only.
+func (s *Server) accept(p string, data []byte) (int, error) {
+	l := s.l
+	if m := rosterRe.FindStringSubmatch(p); m != nil {
+		v, _ := strconv.Atoi(m[1])
+		if v <= l.roster.Version {
+			if have, err := l.store.Read(p); err == nil && bytes.Equal(have, data) {
+				return http.StatusConflict, ErrExists
+			}
+			return http.StatusConflict, fmt.Errorf("%w (%s)", ErrRosterFork, p)
+		}
+		if v != l.roster.Version+1 {
+			return http.StatusBadRequest, fmt.Errorf("roster v%d but server has v%d", v, l.roster.Version)
+		}
+		if _, err := openRoster(data, l.roster, l.pinned); err != nil {
+			return http.StatusBadRequest, err
+		}
+		if err := l.store.Create(p, data); err != nil {
+			return http.StatusConflict, err
+		}
+		return 0, l.syncRoster()
+	}
+	if m := segmentRe.FindStringSubmatch(p); m != nil {
+		seq, _ := strconv.Atoi(m[2])
+		_, err := l.openSegment(data, m[1], seq)
+		if errors.Is(err, errNotForUs) {
+			// Written before this server's device joined: can't verify it here,
+			// but members that can read it will. Relay it if the author is known.
+			if _, known := l.cards[m[1]]; known {
+				err = nil
+			}
+		}
+		if err != nil {
+			return http.StatusBadRequest, fmt.Errorf("segment rejected: %w", err)
+		}
+		if err := l.store.Create(p, data); err != nil {
+			return http.StatusConflict, err
+		}
+		return 0, nil
+	}
+	return http.StatusBadRequest, errors.New("bad path")
+}
+
+// HTTPStore is a remote peer's copy, as a Store for Replicate.
+type HTTPStore struct {
+	Base   string
+	dev    *Device
+	client *http.Client
+}
+
+// DialPeer returns the first of urls that answers a ping within 2 seconds.
+func DialPeer(dev *Device, urls ...string) (*HTTPStore, error) {
+	client := &http.Client{Timeout: 30 * time.Second}
+	var errs []error
+	for _, u := range urls {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, u+"/v1/ping", nil)
+		resp, err := client.Do(req)
+		cancel()
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		resp.Body.Close()
+		if resp.StatusCode == http.StatusOK {
+			return &HTTPStore{Base: u, dev: dev, client: client}, nil
+		}
+		errs = append(errs, fmt.Errorf("%s: %s", u, resp.Status))
+	}
+	return nil, fmt.Errorf("no peer reachable: %w", errors.Join(errs...))
+}
+
+func (h *HTTPStore) do(method, target string, body []byte) ([]byte, int, error) {
+	when := strconv.FormatInt(time.Now().UnixMilli(), 10)
+	sig, err := h.dev.sign(requestMessage(method, target, when, body))
+	if err != nil {
+		return nil, 0, err
+	}
+	req, err := http.NewRequest(method, h.Base+target, bytes.NewReader(body))
+	if err != nil {
+		return nil, 0, err
+	}
+	req.Header.Set("X-Layer-Device", h.dev.ID())
+	req.Header.Set("X-Layer-Time", when)
+	req.Header.Set("X-Layer-Sig", base64.StdEncoding.EncodeToString(sig))
+	resp, err := h.client.Do(req)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxFile+1))
+	return data, resp.StatusCode, err
+}
+
+func (h *HTTPStore) List(dir string) ([]string, error) {
+	data, code, err := h.do(http.MethodGet, "/v1/list?dir="+url.QueryEscape(dir), nil)
+	if err != nil {
+		return nil, err
+	}
+	if code != http.StatusOK {
+		return nil, fmt.Errorf("list %s: %d %s", dir, code, bytes.TrimSpace(data))
+	}
+	var names []string
+	return names, json.Unmarshal(data, &names)
+}
+
+func (h *HTTPStore) Read(path string) ([]byte, error) {
+	data, code, err := h.do(http.MethodGet, "/v1/file?path="+url.QueryEscape(path), nil)
+	if err != nil {
+		return nil, err
+	}
+	if code != http.StatusOK {
+		return nil, fmt.Errorf("read %s: %d %s", path, code, bytes.TrimSpace(data))
+	}
+	return data, nil
+}
+
+func (h *HTTPStore) Create(path string, data []byte) error {
+	msg, code, err := h.do(http.MethodPut, "/v1/file?path="+url.QueryEscape(path), data)
+	if err != nil {
+		return err
+	}
+	switch {
+	case code == http.StatusCreated:
+		return nil
+	case code == http.StatusConflict && bytes.Contains(msg, []byte("forked")):
+		return fmt.Errorf("%w (%s)", ErrRosterFork, path)
+	case code == http.StatusConflict:
+		return ErrExists
+	}
+	return fmt.Errorf("put %s: %d %s", path, code, bytes.TrimSpace(msg))
+}

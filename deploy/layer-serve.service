@@ -1,0 +1,11 @@
+[Unit]
+Description=personal-layer peer sync (serves this device's local copy)
+After=network-online.target
+
+[Service]
+ExecStart=%h/.local/bin/layer serve --listen :7321
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target
