@@ -529,7 +529,7 @@ private fun DeletedSheet(act: MainActivity, now: Long, onDismiss: () -> Unit) {
                         headlineContent = { Text(a.title, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                         supportingContent = {
                             Text(
-                                listOf(a.subtitle, "deleted " + ago(at, now)).filter { it.isNotEmpty() }.joinToString(" · "),
+                                listOf("Deleted " + ago(at, now), a.subtitle).filter { it.isNotEmpty() }.joinToString(" · "),
                                 maxLines = 2, overflow = TextOverflow.Ellipsis,
                             )
                         },

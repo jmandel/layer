@@ -53,6 +53,13 @@
   `dev.mandel.layer.ACCESS`), Bluetooth RFCOMM sync that bridges to the same
   HTTP protocol (nightly 03:00 alarm while charging + a 2-minute button),
   test.ping records on the main screen.
+  Sync pattern for every app (android/client): `LayerSession` on the
+  activity → the layer app syncs every 15 s while it's on screen (2-min lease,
+  renewed on touch), notifies `content://dev.mandel.layer.provider/<coll>` when
+  other devices' changes arrive, and `_sync` after every attempt. Apps never
+  schedule syncs. Writes push from the layer process 3 s later (WorkManager
+  60 s fallback). `tools/e2e-sync A B` measures it (debug builds): 2026-12-11
+  push 3.6–4.3 s, on screen ~16 s, on open 0.6 s, both directions.
   Verified 2026-12-11 on both phones over home Wi-Fi: test.ping records
   written on each phone and on woodear appear on all three. Not yet verified:
   Bluetooth phone-to-phone sync; sync over Tailscale away from home.
@@ -67,3 +74,6 @@
   aegis-icons pack (`totp/tools/build-icons.sh`), then a letter.
   Debug-only UI review: `adb shell run-as dev.mandel.layer.totp touch
   files/allow-screenshots` lifts FLAG_SECURE (remove it afterwards).
+  Delete is immediate with Undo; "Recently deleted" restores from the layer's
+  history (State.Deleted). Offline line when sync has failed for 30 min.
+  
