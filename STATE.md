@@ -7,14 +7,14 @@
 2. **CLI + `layer serve` on woodear**: `layer init / set / get / ls / devices /
    add / remove / sync`; `serve` is the peer-sync endpoint over HTTP on the LAN
    and Tailscale addresses (systemd user service).
-4. **layer app** (Android): gomobile AAR, Keystore-wrapped device key, IPC for
+3. **layer app** (Android): gomobile AAR, Keystore-wrapped device key, IPC for
    forks, devices list, sync status. Initial sync peers: woodear (LAN or
    Tailscale, automatic) and the other phone over Bluetooth (nightly while
    charging + a button). No bucket/Wasabi for now.
-5. **AntennaPod fork**: positions + subscriptions through the layer.
-6. **Voice fork**: audiobook positions.
-7. **TOTP**: fork of Aegis or a minimal client.
-8. **Unlock UX**: YubiKey NFC `hmac-secret` on phone, FIDO2 on woodear.
+4. **AntennaPod fork**: positions + subscriptions through the layer.
+5. **Voice fork**: audiobook positions.
+6. **TOTP**: fork of Aegis or a minimal client.
+7. **Unlock UX**: YubiKey NFC `hmac-secret` on phone, FIDO2 on woodear.
 
 ## Status
 
