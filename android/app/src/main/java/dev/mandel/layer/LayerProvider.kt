@@ -17,6 +17,8 @@ import java.util.concurrent.TimeUnit
  *   list    arg coll             → "json": JSON object {id: record} for the collection
  *   set     arg coll/id, "json"  → write fields (JSON object); pushed ~5 s later
  *   delete  arg coll/id
+ *   batch   extras "json"        → JSON array of {coll, id, fields} or {coll, id, delete: true},
+ *                                   applied as one change (one segment, one push)
  *   sync    extras "timeoutMs"   → pull from woodear now, waiting at most
  *                                   timeoutMs (default 2500); "result" or "error"
  *   watch   extras "leaseMs", "syncNow"
@@ -74,6 +76,22 @@ class LayerProvider : ContentProvider() {
                     node.flush()
                     Layer.onChange()
                     context!!.contentResolver.notifyChange(Layer.uriFor(coll), null)
+                }
+                "batch" -> {
+                    val writes = org.json.JSONArray(extras?.getString("json") ?: error("json required"))
+                    val colls = mutableSetOf<String>()
+                    for (i in 0 until writes.length()) {
+                        val w = writes.getJSONObject(i)
+                        val coll = w.getString("coll")
+                        val id = w.getString("id")
+                        require(coll.isNotEmpty() && '/' !in coll && id.isNotEmpty()) { "bad record $coll/$id" }
+                        if (w.optBoolean("delete")) node.delete(coll, id)
+                        else node.set(coll, id, w.getJSONObject("fields").toString())
+                        colls += coll
+                    }
+                    node.flush()
+                    Layer.onChange()
+                    for (c in colls) context!!.contentResolver.notifyChange(Layer.uriFor(c), null)
                 }
                 "sync" -> {
                     val timeout = extras?.getLong("timeoutMs", 2500) ?: 2500
