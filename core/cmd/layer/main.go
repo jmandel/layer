@@ -44,6 +44,7 @@ func usage() {
   join --name NAME --pinned ID --peer URL...
                                    new device for an existing store; prints its card
   card                             print this device's card (for 'add' elsewhere)
+  invite                           print a layer://join link for the phone app
   add CARD | remove ID | devices   manage member devices
   peers URL...                     set peer URLs (tried in order)
   set COLL ID FIELD=VALUE...       VALUE is JSON if it parses, else a string
@@ -67,6 +68,8 @@ func main() {
 		err = cmdJoin(args)
 	case "card":
 		err = withDevice(func(d *core.Device, _ *config) error { return printCard(d) })
+	case "invite":
+		err = withDevice(func(_ *core.Device, c *config) error { return printInvite(c) })
 	case "peers":
 		err = withDevice(func(_ *core.Device, c *config) error { c.Peers = args; return saveConfig(c) })
 	case "serve":
@@ -151,6 +154,16 @@ func printCard(d *core.Device) error {
 		return err
 	}
 	fmt.Println(base64.RawURLEncoding.EncodeToString(b))
+	return nil
+}
+
+// printInvite prints the link a new phone opens to learn the pinned device
+// and peer URLs. It carries no secrets; the phone still has to be added.
+func printInvite(c *config) error {
+	if len(c.Peers) == 0 {
+		return errors.New("set this machine's own URLs first: layer peers URL...")
+	}
+	fmt.Printf("layer://join?pinned=%s&peers=%s\n", c.Pinned, strings.Join(c.Peers, ","))
 	return nil
 }
 

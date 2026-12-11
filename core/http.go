@@ -47,14 +47,18 @@ func requestMessage(method, target, when string, body []byte) []byte {
 
 // Server serves a member device's local copy to its other devices.
 type Server struct {
-	mu sync.Mutex
+	mu sync.Locker // guards l; shared with other users of the same Layer
 	l  *Layer
 	// AllowRemote filters by client address; nil allows loopback, private
 	// LAN ranges and Tailscale (100.64.0.0/10) only.
 	AllowRemote func(net.IP) bool
 }
 
-func NewServer(l *Layer) *Server { return &Server{l: l} }
+func NewServer(l *Layer) *Server { return &Server{l: l, mu: &sync.Mutex{}} }
+
+// NewServerWithLock serves l, taking mu around each request so other code
+// (e.g. the Android app) can use the same Layer concurrently.
+func NewServerWithLock(l *Layer, mu sync.Locker) *Server { return &Server{l: l, mu: mu} }
 
 var tailnet = &net.IPNet{IP: net.IP{100, 64, 0, 0}, Mask: net.CIDRMask(10, 32)}
 
@@ -207,7 +211,9 @@ type HTTPStore struct {
 
 // DialPeer returns the first of urls that answers a ping within 2 seconds.
 func DialPeer(dev *Device, urls ...string) (*HTTPStore, error) {
-	client := &http.Client{Timeout: 30 * time.Second}
+	// One connection per peer: the Bluetooth bridge carries a single stream,
+	// so every request (ping included) must reuse the same connection.
+	client := &http.Client{Timeout: 30 * time.Second, Transport: &http.Transport{MaxConnsPerHost: 1}}
 	var errs []error
 	for _, u := range urls {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)

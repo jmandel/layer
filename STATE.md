@@ -44,4 +44,13 @@
   `device.key` is plaintext (0600) until FIDO2 wrapping lands.
   Join another desktop: `layer join --name X --pinned <woodear id> --peer URL`,
   then `layer add <card>` on woodear, then `layer sync` there.
-- [ ] 3. layer app (Android)
+- [~] 3. layer app (Android) — `android/` (AGP 8.5.2, Kotlin 1.9.25, Gradle 8.9).
+  Build: `android/build-core.sh && (cd android && ./gradlew assembleDebug)`.
+  Go side: `core/mobile` (gomobile). App: Keystore-wrapped device key
+  (StrongBox if available), `layer://join` link (`layer invite` on woodear),
+  WorkManager push ~5 s after a change + hourly sweep, sync on app open,
+  ContentProvider `call()` API for forks (signature permission
+  `dev.mandel.layer.ACCESS`), Bluetooth RFCOMM sync that bridges to the same
+  HTTP protocol (nightly 03:00 alarm while charging + a 2-minute button),
+  test.ping records on the main screen.
+  Built and installed on both phones; on-device setup and sync not yet verified.

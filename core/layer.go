@@ -73,6 +73,10 @@ func Open(dev *Device, store Store, pinnedID string) (*Layer, error) {
 }
 
 func (l *Layer) State() *State   { return l.state }
+func (l *Layer) Device() *Device { return l.dev }
+
+// Pending is the number of local changes not yet written as a segment.
+func (l *Layer) Pending() int { return len(l.pending) }
 func (l *Layer) Roster() *Roster { return l.roster }
 
 // Sync follows roster updates and applies every segment in the local copy it
