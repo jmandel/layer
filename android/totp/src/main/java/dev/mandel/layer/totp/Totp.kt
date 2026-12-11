@@ -110,7 +110,7 @@ object Otp {
  * Cleans up the issuer/label pairs other apps leave behind:
  * blank issuer with "GitHub:jmandel" → GitHub / jmandel; the issuer repeated in
  * the label ("GitHub:GitHub:jmandel"); a label naming a more specific issuer
- * ("Slack (Workspace):me" under Slack); "HL7 me@example.com" with no issuer.
+ * ("Slack (Workspace):me" under Slack); "Initech me@example.com" with no issuer.
  */
 object Names {
     private val PAREN = Regex("^([^()]+?)\\s*\\(([^()]+)\\)$")

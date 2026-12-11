@@ -76,4 +76,3 @@
   files/allow-screenshots` lifts FLAG_SECURE (remove it afterwards).
   Delete is immediate with Undo; "Recently deleted" restores from the layer's
   history (State.Deleted). Offline line when sync has failed for 30 min.
-  

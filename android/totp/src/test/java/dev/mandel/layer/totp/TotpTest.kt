@@ -157,10 +157,10 @@ class TotpTest {
         assertEquals("Slack" to "Acme · me@x.org", Names.tidy("", "Slack:Slack (Acme):me@x.org"))
         assertEquals("Slack" to "Acme · me@x.org", Names.tidy("Slack (Acme)", "me@x.org"))
         assertEquals("Slack" to "Acme · me@x.org", Names.tidy("Slack", "Acme · me@x.org"))
-        assertEquals("HL7" to "me@gmail.com", Names.tidy("", "HL7 me@gmail.com"))
-        assertEquals("Instagram" to "", Names.tidy("", "Instagram"))
+        assertEquals("Initech" to "me@gmail.com", Names.tidy("", "Initech me@gmail.com"))
+        assertEquals("Hooli" to "", Names.tidy("", "Hooli"))
         assertEquals("GitHub" to "jmandel", Names.tidy("GitHub", "GitHub:jmandel"))
-        assertEquals("LinkedIn" to "Secret", Names.tidy("LinkedIn", "Secret"))
+        assertEquals("Globex" to "Secret", Names.tidy("Globex", "Secret"))
         assertEquals("Twitter" to "@JoshCMandel", Names.tidy("Twitter", "@JoshCMandel"))
     }
 
