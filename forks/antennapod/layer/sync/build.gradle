@@ -28,6 +28,9 @@ dependencies {
     api project(':layer:client')
     implementation project(':event')
     implementation project(':model')
+    implementation project(':playback:service')
+    implementation project(':playback:base')
+    implementation libs.androidx.media
     implementation project(':net:download:service-interface')
     implementation project(':net:sync:service-interface')
     implementation project(':storage:database')

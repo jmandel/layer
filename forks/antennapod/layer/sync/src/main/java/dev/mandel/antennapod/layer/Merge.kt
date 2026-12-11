@@ -29,6 +29,7 @@ object Merge {
         defaults: Fields,
         first: Boolean,
         keepLocal: Set<String> = emptySet(),
+        remoteNewer: Boolean = false,
     ): Outcome {
         val names = defaults.keys + local.keys + base.orEmpty().keys + remote.orEmpty().keys
         val result = mutableMapOf<String, Any>()
@@ -42,6 +43,9 @@ object Merge {
             val v = when {
                 f in keepLocal || remote == null -> l
                 first -> if (remote.containsKey(f)) r else l
+                // Both sides changed since they last agreed: the newer one wins
+                // (for episodes, the later playedAt), not automatically this device.
+                l != b && r != b -> if (remoteNewer) r else l
                 l != b -> l
                 else -> r
             } ?: continue

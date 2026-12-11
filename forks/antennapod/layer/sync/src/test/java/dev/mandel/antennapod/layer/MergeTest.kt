@@ -129,4 +129,18 @@ class MergeTest {
         assertEquals(idx.map { xs[it] }, idx.map { xs[it] }.sorted())
         assertEquals(idx, idx.sorted())
     }
+
+    @Test
+    fun bothChangedNewerPlayWins() {
+        // This phone paused at 3:43 earlier; another phone played on to 5:00 later.
+        val local = mapOf("pos" to 223_000L, "playedAt" to 100L)
+        val base = mapOf("pos" to 222_000L, "playedAt" to 50L)
+        val remote = mapOf("pos" to 300_000L, "playedAt" to 200L)
+        val o = Merge.fields(local, base, remote, defaults, first = false, remoteNewer = true)
+        assertEquals(300_000L, o.toLocal["pos"])
+        assertTrue(o.toLayer.isEmpty())
+        // And when this phone's play is the newer one, it stays.
+        val o2 = Merge.fields(local, base, remote, defaults, first = false, remoteNewer = false)
+        assertEquals(223_000L, o2.toLayer["pos"])
+    }
 }

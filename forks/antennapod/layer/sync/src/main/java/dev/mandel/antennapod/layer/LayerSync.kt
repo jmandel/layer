@@ -1,7 +1,16 @@
 package dev.mandel.antennapod.layer
 
 import android.app.Application
+import android.content.ComponentName
 import android.content.Context
+import android.content.Intent
+import android.content.ServiceConnection
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import de.danoeh.antennapod.model.feed.FeedMedia
+import de.danoeh.antennapod.playback.base.PlayerStatus
+import de.danoeh.antennapod.playback.service.PlaybackService
 import android.database.ContentObserver
 import android.net.Uri
 import android.util.Log
@@ -48,6 +57,7 @@ import java.util.concurrent.TimeUnit
  */
 object LayerSync {
     private const val TAG = "LayerSync"
+    private val main = Handler(Looper.getMainLooper())
     const val FEEDS = "antennapod.feed"
     const val QUEUE = "antennapod.queue"
     const val EPISODES = "antennapod.ep."
@@ -322,7 +332,8 @@ object LayerSync {
                     "playedAt" to (media.lastPlayedTimeHistory?.time ?: 0L),
                 )
                 val keep = if (playing && media.id == playingId) setOf("pos", "playedAt") else emptySet()
-                val o = Merge.fields(l, baseRecs?.get(id), remote[id], EP_DEFAULTS, first, keep)
+                val remoteNewer = ((remote[id]?.get("playedAt") as? Long) ?: 0L) > (l["playedAt"] as Long)
+                val o = Merge.fields(l, baseRecs?.get(id), remote[id], EP_DEFAULTS, first, keep, remoteNewer)
                 if (o.toLayer.isNotEmpty()) writes += LayerClient.Write(coll, id, Json.obj(o.toLayer))
                 if (o.toLocal.isNotEmpty()) {
                     (o.toLocal["pos"] as? Long)?.let { media.position = it.toInt() }
@@ -339,7 +350,28 @@ object LayerSync {
 
         layer.batch(writes)
         if (changed.isNotEmpty()) DBWriter.setItemList(changed).get()
+        // The episode loaded in the (paused) player keeps its position in memory and
+        // saves it again on play/pause, which would undo a newer position from another
+        // device. Move the player itself, not just the database.
+        changed.firstOrNull { it.media?.id == playingId }?.media?.let { if (!playing) seekLoadedPlayer(playingId, it.position) }
         for ((coll, recs, old) in bases) base.save(coll, recs, old)
+    }
+
+    private fun seekLoadedPlayer(mediaId: Long, position: Int) {
+        if (!PlaybackService.isRunning) return // not loaded: the next play reads the database
+        val conn = object : ServiceConnection {
+            override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
+                runCatching {
+                    val svc = (binder as PlaybackService.LocalBinder).service
+                    val loaded = svc.playable
+                    if (loaded is FeedMedia && loaded.id == mediaId && svc.status != PlayerStatus.PLAYING) svc.seekTo(position)
+                }.onFailure { Log.w(TAG, "seek loaded player", it) }
+                app.unbindService(this)
+            }
+
+            override fun onServiceDisconnected(name: ComponentName?) {}
+        }
+        main.post { app.bindService(Intent(app, PlaybackService::class.java), conn, 0) }
     }
 
     /** The queue: membership and order. */
