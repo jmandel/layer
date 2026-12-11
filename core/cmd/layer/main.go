@@ -20,6 +20,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"personal-layer/core"
@@ -51,6 +52,7 @@ func usage() {
   set COLL ID FIELD=VALUE...       VALUE is JSON if it parses, else a string
   get COLL ID | ls COLL | del COLL ID
   sync [URL...]                    exchange files with the first reachable peer
+  compact                          write a checkpoint now (serve does it at 200 segments)
   serve [--listen ADDR]            serve the local copy (default :7321)
 `)
 	os.Exit(2)
@@ -77,6 +79,15 @@ func main() {
 		err = cmdServe(args)
 	case "sync":
 		err = withLayer(func(l *core.Layer, d *core.Device, c *config) error { return syncCmd(l, d, c, args) })
+	case "compact":
+		err = withLayer(func(l *core.Layer, d *core.Device, c *config) error {
+			n := l.Uncovered()
+			if err := l.Checkpoint(); err != nil {
+				return err
+			}
+			fmt.Printf("checkpoint written; folded %d segments\n", n)
+			return nil
+		})
 	default:
 		err = withLayer(func(l *core.Layer, _ *core.Device, _ *config) error { return dataCmd(l, cmd, args) })
 	}
@@ -331,18 +342,42 @@ func dataCmd(l *core.Layer, cmd string, args []string) error {
 	return nil
 }
 
+// compactLoop checks every 10 minutes whether enough segments have piled up
+// to write a checkpoint (see core/checkpoint.go), under the server's lock.
+func compactLoop(l *core.Layer, mu *sync.Mutex, at int) {
+	if at <= 0 {
+		return
+	}
+	for {
+		mu.Lock()
+		if err := l.Sync(); err == nil && l.Uncovered() >= at {
+			n := l.Uncovered()
+			if err := l.Checkpoint(); err != nil {
+				fmt.Fprintln(os.Stderr, "checkpoint:", err)
+			} else {
+				fmt.Printf("checkpoint written; folded %d segments\n", n)
+			}
+		}
+		mu.Unlock()
+		time.Sleep(10 * time.Minute)
+	}
+}
+
 func cmdServe(args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
 	listen := fs.String("listen", ":7321", "listen address")
+	compactAt := fs.Int("compact-at", 200, "write a checkpoint once this many segments aren't covered by one (0 = never)")
 	fs.Parse(args)
 	return withDevice(func(d *core.Device, c *config) error {
 		l, err := core.Open(d, storeDir(), c.Pinned)
 		if err != nil {
 			return err
 		}
+		var mu sync.Mutex
+		go compactLoop(l, &mu, *compactAt)
 		srv := &http.Server{
 			Addr:              *listen,
-			Handler:           logRequests(markReceived(core.NewServer(l))),
+			Handler:           logRequests(markReceived(core.NewServerWithLock(l, &mu))),
 			ReadHeaderTimeout: 10 * time.Second,
 		}
 		fmt.Printf("serving %s on %s (LAN + Tailscale clients only)\n", storeDir().Root, *listen)

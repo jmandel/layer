@@ -28,6 +28,12 @@ type Layer struct {
 	applied map[string]map[int]bool // device ID → segment seqs applied (gaps allowed)
 
 	changed map[string]bool // collections touched by segments applied since TakeChanged
+
+	// Compaction (checkpoint.go): adopted checkpoints and what they cover.
+	covered map[string]int            // device → every seq ≤ this is in an adopted checkpoint
+	ckpts   map[string]map[string]int // adopted checkpoint path → its coverage
+	dropped map[string]bool           // checkpoint paths pruned or unusable here
+	ckptSeq int                       // this device's last checkpoint seq
 	ownSeq  int
 	pending []Op
 
@@ -67,6 +73,7 @@ func Open(dev *Device, store Store, pinnedID string) (*Layer, error) {
 	l := &Layer{
 		dev: dev, store: store, pinned: pinnedID,
 		cards: map[string]Card{}, state: newState(), applied: map[string]map[int]bool{}, changed: map[string]bool{},
+		covered: map[string]int{}, ckpts: map[string]map[string]int{}, dropped: map[string]bool{},
 		clock: clock{now: time.Now},
 	}
 	if err := l.Sync(); err != nil {
@@ -88,6 +95,9 @@ func (l *Layer) Sync() error {
 	if err := l.syncRoster(); err != nil {
 		return err
 	}
+	if err := l.syncCheckpoints(); err != nil {
+		return err
+	}
 	devs, err := l.store.List("logs")
 	if err != nil {
 		return err
@@ -99,7 +109,7 @@ func (l *Layer) Sync() error {
 		}
 		for _, name := range names {
 			seq, err := strconv.Atoi(strings.TrimSuffix(name, ".seg"))
-			if err != nil || l.applied[d][seq] {
+			if err != nil || l.applied[d][seq] || seq <= l.covered[d] {
 				continue
 			}
 			if d == l.dev.ID() && seq > l.ownSeq {
@@ -111,7 +121,7 @@ func (l *Layer) Sync() error {
 			l.markApplied(d, seq)
 		}
 	}
-	return nil
+	return l.prune()
 }
 
 func (l *Layer) syncRoster() error {
@@ -262,34 +272,11 @@ func (l *Layer) writeSegment(ops []Op) error {
 	if err != nil {
 		return err
 	}
-	sig, err := l.dev.sign(append([]byte("segment\x00"), body...))
+	data, err := l.seal("segment", body)
 	if err != nil {
 		return err
 	}
-	plain, err := json.Marshal(sealedSegment{Body: body, Sig: sig})
-	if err != nil {
-		return err
-	}
-	var recips []age.Recipient
-	for _, c := range l.roster.Devices {
-		r, err := age.ParseHybridRecipient(c.Recipient)
-		if err != nil {
-			return fmt.Errorf("roster device %s: %w", c.ID, err)
-		}
-		recips = append(recips, r)
-	}
-	var buf bytes.Buffer
-	w, err := age.Encrypt(&buf, recips...)
-	if err != nil {
-		return err
-	}
-	if _, err := w.Write(plain); err != nil {
-		return err
-	}
-	if err := w.Close(); err != nil {
-		return err
-	}
-	if err := l.store.Create(segmentPath(l.dev.ID(), seq), buf.Bytes()); err != nil {
+	if err := l.store.Create(segmentPath(l.dev.ID(), seq), data); err != nil {
 		return err
 	}
 	l.ownSeq = seq
@@ -380,7 +367,7 @@ func (l *Layer) markApplied(device string, seq int) {
 }
 
 func (l *Layer) lastApplied(device string) int {
-	last := 0
+	last := l.covered[device]
 	for seq := range l.applied[device] {
 		last = max(last, seq)
 	}
@@ -393,7 +380,16 @@ func (l *Layer) SyncWith(peer Store) (Report, error) {
 	if err := l.Flush(); err != nil {
 		return Report{}, err
 	}
-	rep, err := Replicate(l.store, peer)
+	// Take the peer's checkpoints first, so segments they cover aren't sent.
+	got, err := FetchCheckpoints(l.store, peer, l.isCovered)
+	if err != nil {
+		return Report{Received: got}, err
+	}
+	if err := l.Sync(); err != nil {
+		return Report{}, err
+	}
+	rep, err := ReplicateSkipping(l.store, peer, l.isCovered)
+	rep.Received += got
 	if err != nil {
 		return rep, err
 	}

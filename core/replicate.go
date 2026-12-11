@@ -17,40 +17,70 @@ type Report struct {
 // segments themselves. The same roster version with different contents means
 // two devices changed the roster while apart: that's reported, not merged.
 func Replicate(local, peer Store) (Report, error) {
+	return ReplicateSkipping(local, peer, func(string) bool { return false })
+}
+
+// ReplicateSkipping is Replicate, leaving out paths skip reports (segments and
+// checkpoints already folded into an adopted checkpoint) in both directions.
+func ReplicateSkipping(local, peer Store, skip func(path string) bool) (Report, error) {
 	var rep Report
-	n, err := copyMissing(local, peer, "roster", true)
+	n, err := copyMissing(local, peer, "roster", true, nil)
 	rep.Sent += n
 	if err != nil {
 		return rep, err
 	}
-	n, err = copyMissing(peer, local, "roster", true)
+	n, err = copyMissing(peer, local, "roster", true, nil)
 	rep.Received += n
 	if err != nil {
 		return rep, err
 	}
-	devs, err := union(local, peer, "logs")
-	if err != nil {
-		return rep, err
-	}
-	for _, d := range devs {
-		n, err := copyMissing(local, peer, "logs/"+d, false)
-		rep.Sent += n
+	for _, top := range []string{"checkpoints", "logs"} {
+		devs, err := union(local, peer, top)
 		if err != nil {
 			return rep, err
 		}
-		n, err = copyMissing(peer, local, "logs/"+d, false)
-		rep.Received += n
-		if err != nil {
-			return rep, err
+		for _, d := range devs {
+			n, err := copyMissing(local, peer, top+"/"+d, false, skip)
+			rep.Sent += n
+			if err != nil {
+				return rep, err
+			}
+			n, err = copyMissing(peer, local, top+"/"+d, false, skip)
+			rep.Received += n
+			if err != nil {
+				return rep, err
+			}
 		}
 	}
 	return rep, nil
 }
 
+// FetchCheckpoints copies the peer's roster versions and checkpoints that
+// local lacks (one direction), so the caller can adopt them before deciding
+// which segments still need exchanging.
+func FetchCheckpoints(local, peer Store, skip func(path string) bool) (int, error) {
+	got, err := copyMissing(peer, local, "roster", true, nil)
+	if err != nil {
+		return got, err
+	}
+	devs, err := peer.List("checkpoints")
+	if err != nil {
+		return got, err
+	}
+	for _, d := range devs {
+		n, err := copyMissing(peer, local, "checkpoints/"+d, false, skip)
+		got += n
+		if err != nil {
+			return got, err
+		}
+	}
+	return got, nil
+}
+
 // ErrRosterFork: two different roster files claim the same version.
 var ErrRosterFork = errors.New("roster forked: two devices changed it while apart")
 
-func copyMissing(from, to Store, dir string, compare bool) (int, error) {
+func copyMissing(from, to Store, dir string, compare bool, skip func(string) bool) (int, error) {
 	src, err := from.List(dir)
 	if err != nil {
 		return 0, err
@@ -66,6 +96,9 @@ func copyMissing(from, to Store, dir string, compare bool) (int, error) {
 	copied := 0
 	for _, name := range src {
 		path := dir + "/" + name
+		if skip != nil && skip(path) {
+			continue
+		}
 		if have[name] {
 			if compare {
 				if err := sameBytes(from, to, path); err != nil {

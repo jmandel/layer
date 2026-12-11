@@ -24,8 +24,12 @@
   new segments and its later writes are rejected, store tamper / replay /
   outsider segments rejected, roster chain must start at the pinned device and
   each version be signed by a prior member.
-  Known gaps: state is rebuilt by replaying every segment on Open (no local
-  cache or compaction yet); a removal cutoff is the remover's last-seen seq, so
+  Compaction (core/checkpoint.go): a checkpoint is a signed, encrypted
+  snapshot covering each device's log up to a seq; devices adopt it, delete
+  covered segments, and stop exchanging them. `layer serve` writes one when
+  200 segments are uncovered (`layer compact` by hand). First run 2026-12-11:
+  69 segments → 1 checkpoint on woodear and both phones.
+  Known gaps: a removal cutoff is the remover's last-seen seq, so
   sync before removing; no key wrapping at rest yet (Secret() is plaintext).
 - [x] 1b. peer sync — every device keeps a local copy; `Replicate` copies
   missing files both ways; applied segments tracked as a set so out-of-order

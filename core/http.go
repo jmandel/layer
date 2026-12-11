@@ -35,7 +35,8 @@ const (
 )
 
 var (
-	dirRe     = regexp.MustCompile(`^(roster|logs|logs/[0-9a-f]{16})$`)
+	dirRe     = regexp.MustCompile(`^(roster|logs|logs/[0-9a-f]{16}|checkpoints|checkpoints/[0-9a-f]{16})$`)
+	ckptRe    = regexp.MustCompile(`^checkpoints/([0-9a-f]{16})/(\d{10})\.ckpt$`)
 	rosterRe  = regexp.MustCompile(`^roster/(\d{6})\.json$`)
 	segmentRe = regexp.MustCompile(`^logs/([0-9a-f]{16})/(\d{10})\.seg$`)
 )
@@ -116,7 +117,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		json.NewEncoder(w).Encode(names)
 	case r.Method == http.MethodGet && r.URL.Path == "/v1/file":
 		p := q.Get("path")
-		if !rosterRe.MatchString(p) && !segmentRe.MatchString(p) {
+		if !rosterRe.MatchString(p) && !segmentRe.MatchString(p) && !ckptRe.MatchString(p) {
 			http.Error(w, "bad path", http.StatusBadRequest)
 			return
 		}
@@ -181,8 +182,24 @@ func (s *Server) accept(p string, data []byte) (int, error) {
 		}
 		return 0, l.syncRoster()
 	}
+	if m := ckptRe.FindStringSubmatch(p); m != nil {
+		if l.dropped[p] {
+			return 0, nil // already folded into a newer checkpoint here; nothing to keep
+		}
+		seq, _ := strconv.Atoi(m[2])
+		if _, err := l.openCheckpoint(data, m[1], seq); err != nil {
+			return http.StatusBadRequest, fmt.Errorf("checkpoint rejected: %w", err)
+		}
+		if err := l.store.Create(p, data); err != nil {
+			return http.StatusConflict, err
+		}
+		return 0, l.Sync()
+	}
 	if m := segmentRe.FindStringSubmatch(p); m != nil {
 		seq, _ := strconv.Atoi(m[2])
+		if seq <= l.covered[m[1]] {
+			return 0, nil // covered by a checkpoint here: accept, don't keep
+		}
 		_, err := l.openSegment(data, m[1], seq)
 		if errors.Is(err, errNotForUs) {
 			// Written before this server's device joined: can't verify it here,

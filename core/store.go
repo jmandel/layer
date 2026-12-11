@@ -78,3 +78,12 @@ func (s DirStore) Create(path string, data []byte) error {
 	}
 	return err
 }
+
+// Remove deletes a file from this copy (compaction prunes covered segments).
+func (s DirStore) Remove(path string) error {
+	err := os.Remove(filepath.Join(s.Root, path))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
+}

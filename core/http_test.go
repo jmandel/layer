@@ -69,3 +69,27 @@ func TestHTTPRejectsBadUploads(t *testing.T) {
 		t.Fatalf("server stored %d bad files", n)
 	}
 }
+
+// Compaction over HTTP, as deployed: woodear checkpoints while phones hold
+// old segments; phones adopt it, prune, and don't re-send; writes keep flowing.
+func TestHTTPCheckpoint(t *testing.T) {
+	woodear, phone, fold, url := httpPeers(t)
+	for i := 0; i < 5; i++ {
+		phone.Set("c", "r", map[string]json.RawMessage{"n": raw(i)})
+		ok(t, phone.Flush())
+	}
+	must(phone.SyncWith(must(DialPeer(phone.dev, url))))
+	must(fold.SyncWith(must(DialPeer(fold.dev, url))))
+	ok(t, woodear.Checkpoint())
+
+	rep := must(phone.SyncWith(must(DialPeer(phone.dev, url))))
+	if rep.Sent != 0 || phone.Uncovered() != 0 {
+		t.Fatalf("phone after checkpoint: sent %d, uncovered %d", rep.Sent, phone.Uncovered())
+	}
+	fold.Set("c", "r", map[string]json.RawMessage{"n": raw(100)})
+	must(fold.SyncWith(must(DialPeer(fold.dev, url))))
+	must(phone.SyncWith(must(DialPeer(phone.dev, url))))
+	if got := field(t, phone, "c", "r", "n"); got != "100" {
+		t.Fatalf("phone sees %s after checkpoint + new write", got)
+	}
+}
