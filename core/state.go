@@ -177,3 +177,17 @@ func (s *State) Deleted(coll string) []Removed {
 	sort.Slice(out, func(i, j int) bool { return out[i].At.After(out[j].At) })
 	return out
 }
+
+// fieldNames lists every field a record has ever had, live or hidden.
+func (s *State) fieldNames(coll, id string) []string {
+	r := s.colls[coll][id]
+	if r == nil {
+		return nil
+	}
+	var out []string
+	for f := range r.fields {
+		out = append(out, f)
+	}
+	sort.Strings(out)
+	return out
+}

@@ -238,3 +238,24 @@ func TestDeletedKeepsValuesForRestore(t *testing.T) {
 		t.Fatalf("still listed as deleted: %d", n)
 	}
 }
+
+func TestPurgeDeleted(t *testing.T) {
+	_, lp, lf, _ := setup(t)
+	lp.Set("totp.account", "a", map[string]json.RawMessage{"issuer": raw("Test"), "secret": raw("JBSWY3DP")})
+	ok(t, lp.Flush())
+	time.Sleep(2 * time.Millisecond)
+	lp.Delete("totp.account", "a")
+	ok(t, lp.Flush())
+	time.Sleep(2 * time.Millisecond)
+	lp.Purge("totp.account", "a")
+	ok(t, lp.Flush())
+	ok(t, lf.Sync())
+	for _, l := range []*Layer{lp, lf} {
+		if n := len(l.State().Deleted("totp.account")); n != 0 {
+			t.Fatalf("purged record still listed as deleted (%d)", n)
+		}
+		if l.State().Get("totp.account", "a") != nil {
+			t.Fatal("purged record is live")
+		}
+	}
+}

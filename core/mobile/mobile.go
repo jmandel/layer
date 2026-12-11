@@ -154,6 +154,13 @@ func (n *Node) Deleted(coll string) string {
 	return string(b)
 }
 
+// Purge erases a deleted record's last values everywhere (no restore).
+func (n *Node) Purge(coll, id string) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.l.Purge(coll, id)
+}
+
 func (n *Node) Delete(coll, id string) {
 	n.mu.Lock()
 	defer n.mu.Unlock()

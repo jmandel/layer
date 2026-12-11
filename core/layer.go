@@ -230,6 +230,15 @@ func (l *Layer) Delete(coll, id string) {
 	l.queue(Op{Coll: coll, ID: id, Del: true, At: l.clock.next(l.dev.ID())})
 }
 
+// Purge erases a deleted record's last values (they stop being listed by
+// State.Deleted and can't be restored), by writing a delete over every field.
+// Older segments still hold the values until compaction drops them.
+func (l *Layer) Purge(coll, id string) {
+	for _, f := range l.state.fieldNames(coll, id) {
+		l.queue(Op{Coll: coll, ID: id, Field: f, Del: true, At: l.clock.next(l.dev.ID())})
+	}
+}
+
 func (l *Layer) queue(op Op) {
 	l.state.apply(op)
 	l.pending = append(l.pending, op)
