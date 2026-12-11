@@ -10,6 +10,13 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.ui.draw.alpha
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -174,15 +181,10 @@ private fun Codes(act: MainActivity) {
 
     Scaffold(
         snackbarHost = { SnackbarHost(snackbar) },
-        floatingActionButton = {
-            FloatingActionButton(onClick = { adding = true }, modifier = Modifier.navigationBarsPadding()) {
-                Icon(MaterialIcons.Filled.Add, "Add account")
-            }
-        },
         contentWindowInsets = WindowInsets(0),
     ) { pad ->
         Column(Modifier.padding(pad).fillMaxSize()) {
-            SearchField(query, accounts.size, Modifier.statusBarsPadding()) { query = it }
+            SearchField(query, accounts.size, Modifier.statusBarsPadding(), onAdd = { adding = true }) { query = it }
             if (act.syncing) LinearProgressIndicator(Modifier.fillMaxWidth().height(3.dp))
             else TimeBar()
 
@@ -192,7 +194,7 @@ private fun Codes(act: MainActivity) {
                 accounts.isEmpty() -> EmptyState(act)
                 else -> LazyColumn(
                     state = listState,
-                    contentPadding = PaddingValues(bottom = 88.dp),
+                    contentPadding = PaddingValues(bottom = 16.dp),
                     modifier = Modifier.fillMaxSize().imePadding(),
                 ) {
                     if (query.isBlank() && top.isNotEmpty()) {
@@ -211,7 +213,7 @@ private fun Codes(act: MainActivity) {
                                 val a = group[0]
                                 item(key = "a-" + a.id) { CodeRow(a, now, logos, suggested = false, onCopy) { editing = a } }
                             } else {
-                                item(key = "g-" + group[0].id) { ServiceHeader(group[0], logos) }
+                                item(key = "g-" + group[0].id) { ServiceHeader(group[0]) }
                                 items(group, key = { "a-" + it.id }) { a ->
                                     CodeRow(a, now, logos, suggested = false, onCopy, child = true) { editing = a }
                                 }
@@ -231,7 +233,7 @@ private fun Codes(act: MainActivity) {
 }
 
 @Composable
-private fun SearchField(query: String, count: Int, modifier: Modifier, onChange: (String) -> Unit) {
+private fun SearchField(query: String, count: Int, modifier: Modifier, onAdd: () -> Unit, onChange: (String) -> Unit) {
     TextField(
         value = query,
         onValueChange = onChange,
@@ -240,6 +242,7 @@ private fun SearchField(query: String, count: Int, modifier: Modifier, onChange:
         leadingIcon = { Icon(MaterialIcons.Filled.Search, null) },
         trailingIcon = {
             if (query.isNotEmpty()) IconButton(onClick = { onChange("") }) { Icon(MaterialIcons.Filled.Clear, "Clear search") }
+            else IconButton(onClick = onAdd) { Icon(MaterialIcons.Filled.Add, "Add account") }
         },
         singleLine = true,
         shape = RoundedCornerShape(28.dp),
@@ -301,9 +304,11 @@ private fun TimeBar() {
 }
 
 /**
- * One account: logo, name and account on the left, the code on the right.
- * Tap copies, long-press edits. Suggested rows sit on a tinted band with a
- * larger code. In a code's last 5 s the next one shows beneath it.
+ * One account. Every row has the same shape: a square logo exactly as tall as
+ * the two text lines beside it (so logos form an even column and grow with the
+ * text size), name over account on the left, code over a reserved "next" line
+ * on the right (so rows never change height when the next code appears).
+ * Tap copies, long-press edits. Suggested rows are tinted with a larger code.
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -311,7 +316,7 @@ private fun CodeRow(
     a: Account, now: Long, logos: Map<String, String>, suggested: Boolean,
     onCopy: (Account) -> Unit, child: Boolean = false, onLong: () -> Unit,
 ) {
-    // Under a service header the row names just the account: "Acme Team · me@x.org".
+    // Under a service label the row names just the account: "Acme Team" / "me@x.org".
     val (title, subtitle) = if (child) {
         val parts = a.label.split(" · ", limit = 2)
         parts[0].ifBlank { a.issuer } to parts.getOrElse(1) { "" }
@@ -322,32 +327,47 @@ private fun CodeRow(
         Modifier.fillMaxWidth()
             .background(if (suggested) MaterialTheme.colorScheme.surfaceContainerHigh else Color.Transparent)
             .combinedClickable(onClick = { onCopy(a) }, onLongClick = onLong, onClickLabel = "Copy code")
-            .semantics { contentDescription = "${a.title}, code ${code.toList().joinToString(" ")}, $left seconds left" }
-            .padding(horizontal = 16.dp, vertical = if (suggested) 8.dp else 6.dp),
+            .semantics { contentDescription = "${a.title} $subtitle, code ${code.toList().joinToString(" ")}, $left seconds left" }
+            .padding(horizontal = 16.dp, vertical = 6.dp)
+            .height(IntrinsicSize.Min),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        if (child) Spacer(Modifier.width(30.dp)) else Logo(a, logos, if (suggested) 36.dp else 30.dp)
+        // At very large text sizes the logo and code stop growing, so names keep their room.
+        Logo(a, logos, Modifier.heightIn(max = 56.dp).fillMaxHeight().aspectRatio(1f))
         Spacer(Modifier.width(12.dp))
-        Column(Modifier.weight(1f)) {
-            Text(
-                title, style = MaterialTheme.typography.bodyLarge,
-                fontWeight = if (suggested) FontWeight.SemiBold else FontWeight.Normal,
-                maxLines = 1, overflow = TextOverflow.Ellipsis,
-            )
-            if (subtitle.isNotEmpty()) Text(
-                subtitle, style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis,
-            )
+        Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
+            // Invisible two-line stand-in: every row is two lines tall, whether or not it has an account line.
+            Column(Modifier.alpha(0f).clearAndSetSemantics {}) {
+                Text(" ", style = MaterialTheme.typography.bodyLarge, maxLines = 1)
+                Text(" ", style = MaterialTheme.typography.bodyMedium, maxLines = 1)
+            }
+            Column {
+                Text(
+                    title, style = MaterialTheme.typography.bodyLarge,
+                    fontWeight = if (suggested) FontWeight.SemiBold else FontWeight.Normal,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis,
+                )
+                if (subtitle.isNotEmpty()) Text(
+                    subtitle, style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                )
+            }
         }
         Spacer(Modifier.width(8.dp))
-        Column(horizontalAlignment = Alignment.End) {
+        val scale = LocalDensity.current.fontScale
+        val damp = minOf(scale, 1.3f) / scale // codes follow the text size up to 130%
+        Column(Modifier.fillMaxHeight(), horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.Center) {
             Text(
                 formatCode(code), fontFamily = FontFamily.Monospace, maxLines = 1, softWrap = false, letterSpacing = (-0.5).sp,
-                fontSize = if (suggested) 26.sp else 21.sp, fontWeight = FontWeight.Medium,
+                fontSize = (if (suggested) 25f else 22f).times(damp).sp,
+                lineHeight = (if (suggested) 28f else 25f).times(damp).sp,
+                fontWeight = FontWeight.Medium,
                 color = if (suggested) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
             )
+            // In the code's last 5 s; fits within the two-line row height, so rows never grow.
             if (left <= 5) Text(
-                "next " + formatCode(Otp.code(a, now, step = 1)), fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.labelSmall,
+                "next " + formatCode(Otp.code(a, now, step = 1)), fontFamily = FontFamily.Monospace,
+                fontSize = 12f.times(damp).sp, lineHeight = 14f.times(damp).sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, softWrap = false,
             )
         }
@@ -365,22 +385,20 @@ private fun groupByService(accounts: List<Account>): List<List<Account>> {
     return out
 }
 
+/** Slim label above several accounts at one service; each row below keeps its logo. */
 @Composable
-private fun ServiceHeader(a: Account, logos: Map<String, String>) = Row(
-    Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 2.dp),
-    verticalAlignment = Alignment.CenterVertically,
-) {
-    Logo(a, logos, 30.dp)
-    Spacer(Modifier.width(12.dp))
-    Text(a.issuer, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-}
+private fun ServiceHeader(a: Account) = Text(
+    a.issuer, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant,
+    maxLines = 1, overflow = TextOverflow.Ellipsis,
+    modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 10.dp),
+)
 
 /**
  * Logo fetched into the layer for this issuer; else the bundled pack; else the
  * icon Aegis carried over; else a letter.
  */
 @Composable
-private fun Logo(a: Account, logos: Map<String, String>, size: Dp) {
+private fun Logo(a: Account, logos: Map<String, String>, modifier: Modifier) {
     val ctx = LocalContext.current
     val fetched = logos[normalizeIssuer(a.issuer)]
     val img: ImageBitmap? = remember(a.issuer, a.label, a.icon, fetched) {
@@ -393,22 +411,24 @@ private fun Logo(a: Account, logos: Map<String, String>, size: Dp) {
                 }.getOrNull()
             }
     }
+    // Sized by the caller (the row's text height); percentages keep the look at any size.
+    // No BoxWithConstraints: rows measure intrinsic height, which subcomposition can't answer.
+    val shape = RoundedCornerShape(25)
     if (img != null) {
-        Box(
-            Modifier.size(size).clip(RoundedCornerShape(size / 4)).background(Color.White),
-            contentAlignment = Alignment.Center,
-        ) { Image(img, null, Modifier.size(size * 0.8f)) }
+        Box(modifier.clip(shape).background(Color.White), contentAlignment = Alignment.Center) {
+            Image(img, null, Modifier.fillMaxSize(0.78f))
+        }
     } else {
         val palette = listOf(
             MaterialTheme.colorScheme.primaryContainer to MaterialTheme.colorScheme.onPrimaryContainer,
             MaterialTheme.colorScheme.secondaryContainer to MaterialTheme.colorScheme.onSecondaryContainer,
             MaterialTheme.colorScheme.tertiaryContainer to MaterialTheme.colorScheme.onTertiaryContainer,
         )
-        val (bg, fg) = palette[Math.floorMod(a.title.lowercase().hashCode(), palette.size)]
-        Box(Modifier.size(size).clip(CircleShape).background(bg), contentAlignment = Alignment.Center) {
+        val (bg, fg) = palette[Math.floorMod(normalizeIssuer(a.title).hashCode(), palette.size)]
+        Box(modifier.clip(shape).background(bg), contentAlignment = Alignment.Center) {
             Text(
-                a.title.firstOrNull()?.uppercase() ?: "?", color = fg,
-                fontSize = (size.value * 0.45f).sp, fontWeight = FontWeight.SemiBold,
+                a.title.firstOrNull()?.uppercase() ?: "?", color = fg, fontWeight = FontWeight.SemiBold,
+                style = MaterialTheme.typography.titleMedium, maxLines = 1,
             )
         }
     }
@@ -449,7 +469,7 @@ private fun EditSheet(a: Account, onDismiss: () -> Unit, act: MainActivity) {
     ModalBottomSheet(onDismissRequest = onDismiss) {
         Column(Modifier.navigationBarsPadding().imePadding().padding(horizontal = 24.dp).padding(bottom = 24.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Logo(a, act.snapshot?.logos.orEmpty(), 40.dp)
+                Logo(a, act.snapshot?.logos.orEmpty(), Modifier.size(40.dp))
                 Spacer(Modifier.width(12.dp))
                 Text(a.title, style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
@@ -550,7 +570,7 @@ private fun ConfirmAdd(p: MainActivity.PendingAdd, act: MainActivity) {
                     LazyColumn(Modifier.height(240.dp)) {
                         items(p.accounts.sortedWith(byName)) { a ->
                             Row(Modifier.padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                                Logo(a, act.snapshot?.logos.orEmpty(), 24.dp)
+                                Logo(a, act.snapshot?.logos.orEmpty(), Modifier.size(24.dp))
                                 Spacer(Modifier.width(8.dp))
                                 Text(
                                     a.title + if (a.subtitle.isNotEmpty()) " · ${a.subtitle}" else "",

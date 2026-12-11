@@ -41,8 +41,18 @@ class MainActivity : FragmentActivity() {
     private val main = Handler(Looper.getMainLooper())
     private lateinit var vault: Vault
 
+    /**
+     * Unlock lives with the process, not the activity, so unfolding, rotating
+     * or a text-size change (which recreate the activity) don't ask again.
+     * Screen-off or two minutes away still lock.
+     */
+    private object Session {
+        var unlocked = false
+        var stoppedAt = 0L
+    }
+
     // UI state, read by Compose.
-    var locked by mutableStateOf(true)
+    var locked by mutableStateOf(!Session.unlocked)
     var snapshot by mutableStateOf<Vault.Snapshot?>(null)
     var loadError by mutableStateOf<String?>(null)
     var syncing by mutableStateOf(false)
@@ -53,12 +63,16 @@ class MainActivity : FragmentActivity() {
     data class PendingAdd(val accounts: List<Account>, val duplicates: Int, val skipped: Int, val source: String)
 
     private var prompting = false
-    private var stoppedAt = 0L
 
     private val screenOff = object : BroadcastReceiver() {
         override fun onReceive(c: Context, i: Intent) {
-            locked = true
+            lock()
         }
+    }
+
+    private fun lock() {
+        Session.unlocked = false
+        locked = true
     }
 
     val scan = registerForActivityResult(ScanContract()) { r -> r.contents?.let { handleText(it, "QR code") } }
@@ -89,7 +103,7 @@ class MainActivity : FragmentActivity() {
 
     override fun onStart() {
         super.onStart()
-        if (stoppedAt > 0 && System.currentTimeMillis() - stoppedAt > LOCK_AFTER_MS) locked = true
+        if (Session.stoppedAt > 0 && System.currentTimeMillis() - Session.stoppedAt > LOCK_AFTER_MS) lock()
     }
 
     override fun onResume() {
@@ -99,7 +113,7 @@ class MainActivity : FragmentActivity() {
 
     override fun onStop() {
         super.onStop()
-        stoppedAt = System.currentTimeMillis()
+        Session.stoppedAt = System.currentTimeMillis()
     }
 
     override fun onDestroy() {
@@ -118,6 +132,7 @@ class MainActivity : FragmentActivity() {
         BiometricPrompt(this, ContextCompat.getMainExecutor(this), object : BiometricPrompt.AuthenticationCallback() {
             override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
                 prompting = false
+                Session.unlocked = true
                 locked = false
                 refresh(sync = true)
             }

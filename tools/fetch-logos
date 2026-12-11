@@ -6,7 +6,8 @@ Runs on woodear. For each issuer in `totp.account` with no bundled icon and no
 apple-touch-icon / largest icon, scales it to 96x96 PNG and stores it as
 `totp.logo/<key> image=<base64> src=<url>`. The phones get it on their next sync.
 
-The site is `totp.logo/<key> domain=` if set (a hint, e.g. revenue.wi.gov),
+An exact image can be pinned with `totp.logo/<key> url=` (e.g. a site's logo
+SVG when its favicon is poor). Otherwise the site is `totp.logo/<key> domain=` if set (a hint, e.g. revenue.wi.gov),
 else the issuer itself when it looks like a domain, else <key>.org / <key>.com,
 accepted only when the page title mentions the issuer.
 
@@ -149,6 +150,18 @@ def main():
         if hint.get("image") and not refetch:
             continue
         if not hint.get("domain") and bundled(index, issuer):
+            continue
+        if hint.get("url"):
+            with tempfile.TemporaryDirectory(dir=os.environ.get("XDG_RUNTIME_DIR")) as d:
+                try:
+                    found = (hint["url"], to_png(get(hint["url"])[2], Path(d), hint["url"]))
+                except Exception as e:
+                    print(f"{issuer}: {hint['url']}: {e}")
+                    continue
+            src, png = found
+            print(f"{issuer}: {src} ({len(png)} bytes)")
+            if not dry:
+                layer("set", "totp.logo", key, "image=" + base64.b64encode(png).decode(), "src=" + src)
             continue
         if hint.get("domain"):
             tries = [(hint["domain"], False)]
