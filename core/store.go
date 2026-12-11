@@ -18,6 +18,9 @@ type Store interface {
 
 var ErrExists = errors.New("already exists")
 
+// errExist makes a renameat2 EEXIST match os.ErrExist.
+var errExist = os.ErrExist
+
 // DirStore is a Store on a local directory (tests, or the store host itself).
 type DirStore struct{ Root string }
 
@@ -43,8 +46,10 @@ func (s DirStore) Read(path string) ([]byte, error) {
 	return os.ReadFile(filepath.Join(s.Root, path))
 }
 
-// Create writes to a temp file and hard-links it into place, so the file
-// appears atomically and an existing one is never replaced.
+// Create writes to a temp file and moves it into place without replacing an
+// existing file (renameat2 RENAME_NOREPLACE; hard link where that's
+// unavailable), so the file appears atomically and is never overwritten.
+// Android forbids hard links in app storage, hence rename first.
 func (s DirStore) Create(path string, data []byte) error {
 	full := filepath.Join(s.Root, path)
 	if err := os.MkdirAll(filepath.Dir(full), 0o700); err != nil {
@@ -64,11 +69,12 @@ func (s DirStore) Create(path string, data []byte) error {
 		return err
 	}
 	tmp.Close()
-	if err := os.Link(tmp.Name(), full); err != nil {
-		if errors.Is(err, os.ErrExist) {
-			return ErrExists
-		}
-		return err
+	err = renameNoReplace(tmp.Name(), full)
+	if errors.Is(err, errNoRenameNoReplace) {
+		err = os.Link(tmp.Name(), full)
 	}
-	return nil
+	if errors.Is(err, os.ErrExist) {
+		return ErrExists
+	}
+	return err
 }

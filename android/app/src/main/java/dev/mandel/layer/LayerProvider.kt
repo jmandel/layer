@@ -14,6 +14,7 @@ import java.util.concurrent.TimeUnit
  *
  *   get     arg coll/id          → "json": record as JSON object, absent if none
  *   ids     arg coll             → "json": JSON array of record IDs
+ *   list    arg coll             → "json": JSON object {id: record} for the collection
  *   set     arg coll/id, "json"  → write fields (JSON object); pushed ~5 s later
  *   delete  arg coll/id
  *   sync    extras "timeoutMs"   → pull from woodear now, waiting at most
@@ -37,6 +38,16 @@ class LayerProvider : ContentProvider() {
                     node.get(coll, id).takeIf { it.isNotEmpty() }?.let { out.putString("json", it) }
                 }
                 "ids" -> out.putString("json", node.iDs(arg ?: error("collection required")))
+                "list" -> {
+                    val coll = arg ?: error("collection required")
+                    val ids = org.json.JSONArray(node.iDs(coll))
+                    val all = org.json.JSONObject()
+                    for (i in 0 until ids.length()) {
+                        val id = ids.getString(i)
+                        node.get(coll, id).takeIf { it.isNotEmpty() }?.let { all.put(id, org.json.JSONObject(it)) }
+                    }
+                    out.putString("json", all.toString())
+                }
                 "set" -> {
                     val (coll, id) = split(arg)
                     node.set(coll, id, extras?.getString("json") ?: error("json required"))

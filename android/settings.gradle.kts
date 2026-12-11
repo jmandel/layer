@@ -15,4 +15,4 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "layer"
-include(":app")
+include(":app", ":totp")

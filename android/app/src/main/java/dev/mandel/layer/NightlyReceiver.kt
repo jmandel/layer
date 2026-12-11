@@ -28,11 +28,18 @@ object Nightly {
     }
 }
 
+const val SYNC_ACTION = "dev.mandel.layer.SYNC"
+
 class NightlyReceiver : BroadcastReceiver() {
     override fun onReceive(ctx: Context, intent: Intent) {
         Layer.init(ctx)
         when (intent.action) {
             Intent.ACTION_BOOT_COMPLETED -> if (Layer.hasDevice && Layer.joined) Nightly.schedule(ctx)
+            // "Sync with woodear now", e.g. over adb or from an automation app.
+            SYNC_ACTION -> if (Layer.joined) {
+                val pending = goAsync()
+                Thread { Layer.syncNow(); pending.finish() }.start()
+            }
             Nightly.ACTION -> {
                 Nightly.schedule(ctx)
                 val battery = ctx.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
