@@ -25,7 +25,7 @@ Merging is last-writer-wins per field.
 | `tools/` | Desktop helpers (e.g. logo fetching) and the end-to-end sync test |
 | `forks/` | Forked third-party apps with layer support (each keeps its upstream license) |
 
-[DESIGN.md](DESIGN.md) covers the design. [STATE.md](STATE.md) tracks what's
+[DESIGN.md](DESIGN.md) covers the design; [docs/ADAPTERS.md](docs/ADAPTERS.md) explains how to add an app. [STATE.md](STATE.md) tracks what's
 built and verified.
 
 This is personal software. It's built for one person's devices, and it's
