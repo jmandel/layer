@@ -45,6 +45,15 @@
             android:exported="true"
             android:permission="dev.mandel.layer.ACCESS" />
 
+        <!-- Trash for every app's collections. Apps open it (filtered with the
+             "colls" extra); only apps signed with the same key may. -->
+        <activity
+            android:name=".TrashActivity"
+            android:exported="true"
+            android:label="Trash"
+            android:permission="dev.mandel.layer.ACCESS"
+            android:theme="@style/LayerNoBar" />
+
         <service
             android:name=".WatchService"
             android:exported="true"

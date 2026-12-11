@@ -173,7 +173,6 @@ private fun Codes(act: MainActivity) {
         if (r == SnackbarResult.ActionPerformed) act.restore(gone)
         act.undo = null
     }
-    var showDeleted by remember { mutableStateOf(false) }
 
     val accounts = snap?.accounts.orEmpty()
     // Suggestions are recomputed when the minute changes, not every second.
@@ -236,8 +235,8 @@ private fun Codes(act: MainActivity) {
                             }
                         }
                         if (act.deleted.isNotEmpty()) item(key = "deleted") {
-                            TextButton(onClick = { showDeleted = true }, modifier = Modifier.padding(horizontal = 8.dp, vertical = 8.dp)) {
-                                Text("Recently deleted (${act.deleted.size})")
+                            TextButton(onClick = { act.openTrash() }, modifier = Modifier.padding(horizontal = 8.dp, vertical = 8.dp)) {
+                                Text("Trash (${act.deleted.size})")
                             }
                         }
                     }
@@ -247,7 +246,6 @@ private fun Codes(act: MainActivity) {
     }
 
     editing?.let { a -> EditSheet(a, onDismiss = { editing = null }, act) }
-    if (showDeleted) DeletedSheet(act, now, onDismiss = { showDeleted = false })
     if (adding) AddSheet(act, onDismiss = { adding = false }, onManual = { adding = false; manual = true })
     if (manual) ManualDialog(onDismiss = { manual = false }) { i, l, s -> manual = false; act.addManual(i, l, s) }
     act.pendingAdd?.let { ConfirmAdd(it, act) }
@@ -512,32 +510,6 @@ private fun EditSheet(a: Account, onDismiss: () -> Unit, act: MainActivity) {
                 "${a.digits} digits · every ${a.period} s · ${a.algo}",
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-        }
-    }
-}
-
-/** Deleted accounts (from the layer's history), newest first; Restore brings one back on every device. */
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-private fun DeletedSheet(act: MainActivity, now: Long, onDismiss: () -> Unit) {
-    ModalBottomSheet(onDismissRequest = onDismiss) {
-        Column(Modifier.navigationBarsPadding().padding(bottom = 16.dp)) {
-            Text("Recently deleted", style = MaterialTheme.typography.titleLarge, modifier = Modifier.padding(horizontal = 24.dp, vertical = 8.dp))
-            LazyColumn {
-                items(act.deleted, key = { it.first.id }) { (a, at) ->
-                    ListItem(
-                        headlineContent = { Text(a.title, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                        supportingContent = {
-                            Text(
-                                listOf("Deleted " + ago(at, now), a.subtitle).filter { it.isNotEmpty() }.joinToString(" · "),
-                                maxLines = 2, overflow = TextOverflow.Ellipsis,
-                            )
-                        },
-                        leadingContent = { Logo(a, act.snapshot?.logos.orEmpty(), Modifier.size(40.dp)) },
-                        trailingContent = { TextButton(onClick = { act.restore(a) }) { Text("Restore") } },
-                    )
-                }
-            }
         }
     }
 }

@@ -154,6 +154,18 @@ func (n *Node) Deleted(coll string) string {
 	return string(b)
 }
 
+// Collections returns every collection name as a JSON array.
+func (n *Node) Collections() string {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	c := n.l.State().Collections()
+	if c == nil {
+		c = []string{}
+	}
+	b, _ := json.Marshal(c)
+	return string(b)
+}
+
 // Purge erases a deleted record's last values everywhere (no restore).
 func (n *Node) Purge(coll, id string) {
 	n.mu.Lock()

@@ -1,0 +1,7 @@
+<resources>
+    <!-- Compose screens draw their own header. -->
+    <style name="LayerNoBar" parent="@android:style/Theme.DeviceDefault.DayNight">
+        <item name="android:windowActionBar">false</item>
+        <item name="android:windowNoTitle">true</item>
+    </style>
+</resources>

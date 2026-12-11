@@ -191,3 +191,13 @@ func (s *State) fieldNames(coll, id string) []string {
 	sort.Strings(out)
 	return out
 }
+
+// Collections lists every collection with any record, live or deleted, sorted.
+func (s *State) Collections() []string {
+	var out []string
+	for c := range s.colls {
+		out = append(out, c)
+	}
+	sort.Strings(out)
+	return out
+}

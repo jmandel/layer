@@ -46,6 +46,16 @@ class LayerClient(ctx: Context) {
         }
     }
 
+    /**
+     * Describe a collection for the layer app's Trash: the app's name and which
+     * fields name a record (first non-empty wins). Written only when it changed.
+     */
+    fun describe(coll: String, app: String, title: List<String>, subtitle: List<String>) {
+        val want = JSONObject().put("app", app).put("title", JSONArray(title)).put("subtitle", JSONArray(subtitle))
+        val have = call("get", "_meta.coll/$coll").getString("json")?.let(::JSONObject)
+        if (have?.toString() != want.toString()) set("_meta.coll", coll, want)
+    }
+
     data class Removed(val id: String, val deletedAt: Long, val fields: JSONObject)
 
     /** Restore a deleted record by writing its last values again. */
@@ -71,6 +81,11 @@ class LayerClient(ctx: Context) {
     }
 
     companion object {
+        /** Opens the layer app's Trash, filtered to [colls]. */
+        fun trashIntent(colls: List<String>): android.content.Intent = android.content.Intent()
+            .setClassName("dev.mandel.layer", "dev.mandel.layer.TrashActivity")
+            .putExtra("colls", colls.joinToString(","))
+
         const val AUTHORITY = "dev.mandel.layer.provider"
         val PROVIDER: Uri = Uri.parse("content://$AUTHORITY")
         fun uri(coll: String): Uri = Uri.parse("content://$AUTHORITY/$coll")

@@ -47,6 +47,9 @@ class Vault(ctx: Context) {
         return Snapshot(accounts, usage, mine, logos)
     }
 
+    /** Tell the layer app's Trash how to name Codes' accounts. */
+    fun describe() = layer.describe(ACCOUNTS, "Codes", listOf("issuer", "label"), listOf("label"))
+
     /** Deleted accounts that can be restored, newest first, with when they were deleted. */
     fun deleted(): List<Pair<Account, Long>> = layer.deleted(ACCOUNTS).mapNotNull { r ->
         runCatching { Account.fromJson(r.id, r.fields) }.getOrNull()?.takeIf { Otp.valid(it.secret) }?.let { it to r.deletedAt }

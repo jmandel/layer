@@ -100,6 +100,7 @@ class MainActivity : FragmentActivity() {
         intent?.dataString?.let { if (it.startsWith("otpauth")) handleText(it, "link") }
         session = LayerSession(this, listOf(Vault.ACCOUNTS, Vault.USAGE, Vault.LOGOS), onStatus = { syncStatus = it }) { refresh() }
         lifecycle.addObserver(session)
+        io.execute { runCatching { vault.describe() } }
         setContent { CodesApp(this) }
     }
 
@@ -206,6 +207,10 @@ class MainActivity : FragmentActivity() {
     }
 
     fun restore(a: Account) = write { vault.restore(a) }
+
+    /** Recently deleted lives in the layer app's Trash, shared by every app. */
+    fun openTrash() = runCatching { startActivity(LayerClient.trashIntent(listOf(Vault.ACCOUNTS))) }
+        .onFailure { message = "Couldn't open Trash: ${it.message}" }
 
     fun confirmAdd() {
         val p = pendingAdd ?: return

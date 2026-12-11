@@ -97,6 +97,10 @@ object Layer {
             .apply { if (r.isSuccess) putLong("lastOkAt", now) }
             .apply()
         r.onFailure { Log.w(TAG, "sync failed", it) }
+        if (r.isSuccess && now - prefs.getLong("trashSweptAt", 0) > 24 * 3600_000L) {
+            prefs.edit().putLong("trashSweptAt", now).apply()
+            runCatching { Trash.eraseExpired(now) }
+        }
         notifyChanged()
         ctx.contentResolver.notifyChange(uriFor(SYNC_STATUS), null)
     }
