@@ -106,6 +106,14 @@ Rules that kept the forks safe:
 - **Don't fight the user.** If the item is playing here, keep the local
   position; the other phone's value applies after pause, and the local one
   wins anyway within seconds (Voice, AntennaPod).
+- **A loaded, paused player has its own copy of the position.** Updating the
+  database isn't enough: the player resumes from memory and writes its old
+  position back on the next pause, undoing the other phone's progress. Move
+  the player itself through its media session (`MediaBrowserCompat` →
+  `MediaControllerCompat.transportControls.seekTo`, the same command a headset
+  sends), and only if that episode is loaded and not playing. Find the
+  player service that's actually enabled: AntennaPod 3.13 ships two and
+  disables the old one (AntennaPod L).
 - **Use the app's own write paths** to apply changes (AntennaPod's `DBWriter`,
   Voice's repositories), so its screens, caches and events update as if the
   user did it.
