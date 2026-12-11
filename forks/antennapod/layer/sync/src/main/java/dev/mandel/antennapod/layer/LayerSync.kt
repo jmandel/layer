@@ -265,30 +265,38 @@ object LayerSync {
         for ((f, archived) in toArchive) {
             DBWriter.setFeedState(app, f, if (archived) Feed.STATE_ARCHIVED else Feed.STATE_SUBSCRIBED).get()
         }
+        val fetch = mutableListOf<Feed>()
         for ((r, archived) in toSubscribe) {
             val url = r["url"] as? String ?: continue
-            val added = subscribe(url, r["title"] as? String, archived, all) ?: continue
+            val (added, isNew) = subscribe(url, r["title"] as? String, archived, all) ?: continue
             merged[Keys.feed(url)] = added
             feedKeyById[added.id] = Keys.feed(url)
+            if (isNew) fetch += added
+        }
+        // AntennaPod keeps one manual-refresh job and each request replaces the
+        // last, so ask once: the one new feed, or everything if several arrived.
+        when (fetch.size) {
+            0 -> {}
+            1 -> FeedUpdateManager.getInstance().runOnce(app, fetch[0])
+            else -> FeedUpdateManager.getInstance().runOnce(app)
         }
         base.save(FEEDS, newBase, baseRecs)
         return merged
     }
 
-    /** Subscribe to a podcast added on another device, then fetch its episodes. */
-    private fun subscribe(url: String, title: String?, archived: Boolean, all: List<Feed>): Feed? {
+    /** Subscribe to a podcast added on another device; the caller fetches new ones. Returns (feed, isNew). */
+    private fun subscribe(url: String, title: String?, archived: Boolean, all: List<Feed>): Pair<Feed, Boolean>? {
         val state = if (archived) Feed.STATE_ARCHIVED else Feed.STATE_SUBSCRIBED
         val existing = all.firstOrNull { it.downloadUrl == url }
         if (existing != null) {
             DBWriter.setFeedState(app, existing, state).get()
-            return existing
+            return existing to false
         }
         val feed = Feed(url, null, title?.ifBlank { null } ?: "Unknown podcast")
         feed.items = ArrayList()
         feed.state = state
         val saved = FeedDatabaseWriter.updateFeed(app, feed, false) ?: return null
-        FeedUpdateManager.getInstance().runOnce(app, saved)
-        return saved
+        return saved to true
     }
 
     /** Playback position, played state and last-played time of each episode of [keys]' feeds. */
