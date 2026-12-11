@@ -144,3 +144,9 @@ include(":features:audiobookshelf")
 include(":core:foldersync")
 
 include(":core:datastore")
+
+// layer fork: book places and bookmarks through the layer (see LAYER.md)
+include(":layer")
+
+// layer fork: never upload build scans (they carry local paths) to gradle.com
+develocity { buildScan { publishing.onlyIf { false } } }

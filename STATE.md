@@ -63,6 +63,15 @@
   Verified 2026-12-11 on both phones over home Wi-Fi: test.ping records
   written on each phone and on woodear appear on all three. Not yet verified:
   Bluetooth phone-to-phone sync; sync over Tailscale away from home.
+- [~] 5. Voice L — `forks/voice` (subtree of Voice 26.12.5, `dev.mandel.voice`,
+  AGP 9.5 / Kotlin 2.5 / JDK 25 toolchain). Module `:layer` syncs
+  `voice.position/<book key>` {file, ms, playedAt, speed} and
+  `voice.bookmark/<uuid>`; book key = upstream `syncKey()` (SHA-256 of file
+  names + sizes). Merge in `layer/.../Plan.kt` (three-way against a local base,
+  unit-tested); a playing book never takes over. Seeding through upstream's
+  `.voice` folder-sync files. Details and upgrade steps: `forks/voice/LAYER.md`.
+  Build: `cd forks/voice && ANDROID_HOME=~/Android/Sdk ./gradlew --no-scan
+  :layer:testDebugUnitTest :app:assembleFossDebug`. Not yet verified on phones.
 - [x] 6. Codes — `android/totp` (dev.mandel.layer.totp). No setup: unlocks
   with face/fingerprint (or PIN), reads/writes `totp.account`, per-phone
   `totp.usage` (hour-of-week histogram → top-3 suggestions), `totp.logo`.
