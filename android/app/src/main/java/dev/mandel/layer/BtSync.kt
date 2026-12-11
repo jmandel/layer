@@ -51,6 +51,7 @@ object BtSync {
             while (System.currentTimeMillis() < deadline) {
                 if (listenOnce(adapter, port, 3000 + Random.nextInt(6000))) {
                     node.refresh()
+                    Layer.notifyChanged()
                     return "other phone synced with us"
                 }
                 for (d in phones) {
@@ -98,7 +99,7 @@ object BtSync {
                 runCatching { bt.close() }
             }
             return try {
-                "synced with ${d.name}: " + node.syncPeers("http://127.0.0.1:${local.localPort}")
+                ("synced with ${d.name}: " + node.syncPeers("http://127.0.0.1:${local.localPort}")).also { Layer.notifyChanged() }
             } catch (e: Exception) {
                 "error with ${d.name}: ${e.message}"
             } finally {

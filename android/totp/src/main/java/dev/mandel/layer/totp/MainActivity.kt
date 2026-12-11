@@ -14,6 +14,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.PersistableBundle
+import android.view.MotionEvent
 import android.view.WindowManager
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -27,6 +28,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
+import dev.mandel.layer.client.LayerClient
+import dev.mandel.layer.client.LayerSession
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
 import java.util.concurrent.Executors
@@ -55,7 +58,9 @@ class MainActivity : FragmentActivity() {
     var locked by mutableStateOf(!Session.unlocked)
     var snapshot by mutableStateOf<Vault.Snapshot?>(null)
     var loadError by mutableStateOf<String?>(null)
-    var syncing by mutableStateOf(false)
+    var syncStatus by mutableStateOf<LayerClient.SyncStatus?>(null)
+    var deleted by mutableStateOf<List<Pair<Account, Long>>>(emptyList())
+    var undo by mutableStateOf<Account?>(null) // just deleted; the snackbar offers to bring it back
     var pendingAdd by mutableStateOf<PendingAdd?>(null)
     var askPassword by mutableStateOf<String?>(null) // Aegis export JSON awaiting its password
     var message by mutableStateOf<String?>(null)
@@ -93,6 +98,8 @@ class MainActivity : FragmentActivity() {
         vault = Vault(this)
         ContextCompat.registerReceiver(this, screenOff, IntentFilter(Intent.ACTION_SCREEN_OFF), ContextCompat.RECEIVER_NOT_EXPORTED)
         intent?.dataString?.let { if (it.startsWith("otpauth")) handleText(it, "link") }
+        session = LayerSession(this, listOf(Vault.ACCOUNTS, Vault.USAGE, Vault.LOGOS), onStatus = { syncStatus = it }) { refresh() }
+        lifecycle.addObserver(session)
         setContent { CodesApp(this) }
     }
 
@@ -108,25 +115,15 @@ class MainActivity : FragmentActivity() {
 
     override fun onResume() {
         super.onResume()
-        if (locked) unlock() else refresh(sync = true)
-        main.postDelayed(poll, POLL_MS)
+        if (locked) unlock() else refresh()
     }
 
-    override fun onPause() {
-        main.removeCallbacks(poll)
-        super.onPause()
-    }
+    /** Layer syncs while Codes is on screen (see LayerSession); touches keep that going. */
+    private lateinit var session: LayerSession
 
-    /**
-     * While Codes is on screen, pull from woodear every few seconds, so an edit
-     * on another device shows up without leaving the app. Nothing runs when
-     * Codes isn't visible.
-     */
-    private val poll = object : Runnable {
-        override fun run() {
-            if (!locked) refresh(sync = true, quiet = true)
-            main.postDelayed(this, POLL_MS)
-        }
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        session.active()
+        return super.dispatchTouchEvent(ev)
     }
 
     override fun onStop() {
@@ -152,7 +149,7 @@ class MainActivity : FragmentActivity() {
                 prompting = false
                 Session.unlocked = true
                 locked = false
-                refresh(sync = true)
+                refresh()
             }
 
             override fun onAuthenticationError(code: Int, msg: CharSequence) {
@@ -160,30 +157,27 @@ class MainActivity : FragmentActivity() {
             }
         }).authenticate(info)
         // Load in the background meanwhile, so the list is ready the moment it unlocks.
-        refresh(sync = false)
+        refresh()
     }
 
-    /** Show what's local at once; then pull from woodear and show again if anything changed. */
-    fun refresh(sync: Boolean, quiet: Boolean = false) {
-        if (quiet && refreshing) return
+    /** Reload from the local layer copy: on resume, and whenever Codes' collections change. */
+    fun refresh() {
+        if (refreshing) { again = true; return }
         refreshing = true
         io.execute {
-            if (!quiet) {
+            do {
+                again = false
                 runCatching { vault.load() }
                     .onSuccess { s -> main.post { snapshot = s; loadError = null } }
                     .onFailure { e -> main.post { loadError = e.message } }
-            }
-            if (sync) {
-                if (!quiet) main.post { syncing = true }
-                val ok = runCatching { vault.sync() }.getOrDefault(false)
-                if (ok) runCatching { vault.load() }.onSuccess { s -> main.post { if (s != snapshot) snapshot = s } }
-                if (!quiet) main.post { syncing = false }
-            }
+                runCatching { vault.deleted() }.onSuccess { d -> main.post { deleted = d } }
+            } while (again)
             refreshing = false
         }
     }
 
     @Volatile private var refreshing = false
+    @Volatile private var again = false
 
     fun copy(a: Account, now: Long) {
         val code = Otp.code(a, now)
@@ -205,7 +199,13 @@ class MainActivity : FragmentActivity() {
     }
 
     fun rename(a: Account, issuer: String, label: String) = write { vault.rename(a, issuer, label) }
-    fun delete(a: Account) = write { vault.delete(a) }
+    /** Delete at once; the snackbar's Undo writes it back. */
+    fun delete(a: Account) {
+        write { vault.delete(a) }
+        undo = a
+    }
+
+    fun restore(a: Account) = write { vault.restore(a) }
 
     fun confirmAdd() {
         val p = pendingAdd ?: return
@@ -219,6 +219,7 @@ class MainActivity : FragmentActivity() {
     private fun write(f: () -> Unit) = io.execute {
         runCatching(f).onFailure { e -> main.post { message = e.message } }
         runCatching { vault.load() }.onSuccess { s -> main.post { snapshot = s } }
+        runCatching { vault.deleted() }.onSuccess { d -> main.post { deleted = d } }
     }
 
     // ---- adding accounts ----
@@ -299,6 +300,5 @@ class MainActivity : FragmentActivity() {
 
     companion object {
         const val LOCK_AFTER_MS = 2 * 60_000L
-        const val POLL_MS = 15_000L
     }
 }

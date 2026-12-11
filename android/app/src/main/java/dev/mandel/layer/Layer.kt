@@ -15,7 +15,11 @@ import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import dev.mandel.layer.core.mobile.Mobile
 import dev.mandel.layer.core.mobile.Node
+import android.net.Uri
+import org.json.JSONArray
 import org.json.JSONObject
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
 import java.io.File
 import java.security.KeyStore
 import java.util.concurrent.TimeUnit
@@ -86,12 +90,78 @@ object Layer {
         n.flush()
         n.syncPeers(peers)
     }.also { r ->
+        val now = System.currentTimeMillis()
         prefs.edit()
-            .putLong("lastSyncAt", System.currentTimeMillis())
+            .putLong("lastSyncAt", now)
             .putString("lastSync", r.fold({ it }, { "error: ${it.message}" }))
+            .apply { if (r.isSuccess) putLong("lastOkAt", now) }
             .apply()
         r.onFailure { Log.w(TAG, "sync failed", it) }
+        notifyChanged()
+        ctx.contentResolver.notifyChange(uriFor(SYNC_STATUS), null)
     }
+
+    // ---- telling apps their data changed ----
+
+    fun uriFor(coll: String): Uri = Uri.parse("content://$AUTHORITY/$coll")
+
+    /** Notify observers of each collection that other devices' changes touched. */
+    fun notifyChanged() {
+        val n = node ?: return
+        val colls = runCatching { JSONArray(n.changed()) }.getOrNull() ?: return
+        for (i in 0 until colls.length()) ctx.contentResolver.notifyChange(uriFor(colls.getString(i)), null)
+    }
+
+    // ---- syncing while an app is on screen ----
+
+    /**
+     * Apps call `watch` when they come on screen and again on user activity;
+     * while a watch is live, sync every [WATCH_EVERY_MS]. A watch lapses after
+     * its lease (2 min by default), so an app left open untouched, or one that
+     * died without unwatching, stops costing anything.
+     */
+    private val watcher = Executors.newSingleThreadScheduledExecutor()
+    @Volatile private var watchUntil = 0L
+    private var watchTask: ScheduledFuture<*>? = null
+
+    @Synchronized
+    fun watch(leaseMs: Long, syncNow: Boolean) {
+        val until = System.currentTimeMillis() + leaseMs
+        if (until > watchUntil) watchUntil = until
+        if (watchTask == null || watchTask!!.isDone) {
+            val first = if (syncNow) 0L else WATCH_EVERY_MS
+            watchTask = watcher.scheduleWithFixedDelay({
+                if (System.currentTimeMillis() > watchUntil) {
+                    synchronized(this) { watchTask?.cancel(false); watchTask = null }
+                } else if (joined) {
+                    syncNow()
+                }
+            }, first, WATCH_EVERY_MS, TimeUnit.MILLISECONDS)
+        } else if (syncNow) {
+            watcher.execute { if (joined) syncNow() }
+        }
+    }
+
+    @Synchronized
+    fun unwatch() {
+        watchUntil = 0
+        watchTask?.cancel(false)
+        watchTask = null
+    }
+
+    /** For apps' "offline" line: when sync last worked, and the last error if the latest attempt failed. */
+    fun syncStatus(): JSONObject {
+        val (at, last) = lastSync()
+        return JSONObject()
+            .put("lastOkAt", prefs.getLong("lastOkAt", 0))
+            .put("lastAttemptAt", at)
+            .put("error", if (last.startsWith("error:")) last.removePrefix("error: ") else JSONObject.NULL)
+    }
+
+    const val AUTHORITY = "dev.mandel.layer.provider"
+    /** Pseudo-collection notified after every sync attempt, for apps' offline indicators. */
+    const val SYNC_STATUS = "_sync"
+    private const val WATCH_EVERY_MS = 15_000L
 
     /** After a local change: write it locally soon, push to woodear ~5 s later. */
     fun onChange() {

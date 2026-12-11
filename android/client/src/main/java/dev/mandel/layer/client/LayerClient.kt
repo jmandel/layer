@@ -1,0 +1,78 @@
+package dev.mandel.layer.client
+
+import android.content.Context
+import android.net.Uri
+import android.os.Bundle
+import org.json.JSONArray
+import org.json.JSONObject
+
+class LayerError(msg: String) : Exception(msg)
+
+/**
+ * The layer app's provider API (see LayerProvider in the layer app). Calls are
+ * IPC and may block while the layer app starts, so make them off the main thread.
+ */
+class LayerClient(ctx: Context) {
+    private val cr = ctx.applicationContext.contentResolver
+
+    private fun call(method: String, arg: String?, extras: Bundle? = null): Bundle {
+        val b = try {
+            cr.call(PROVIDER, method, arg, extras)
+        } catch (e: Exception) {
+            throw LayerError("Layer app unavailable: ${e.message}")
+        } ?: throw LayerError("Layer app unavailable")
+        b.getString("error")?.let { throw LayerError(it) }
+        return b
+    }
+
+    /** Every live record of a collection: {id: {field: value}}. */
+    fun list(coll: String): JSONObject = JSONObject(call("list", coll).getString("json") ?: "{}")
+
+    /** Write fields of a record (others are left as they are). Synced shortly after. */
+    fun set(coll: String, id: String, fields: JSONObject) {
+        call("set", "$coll/$id", Bundle().apply { putString("json", fields.toString()) })
+    }
+
+    fun delete(coll: String, id: String) {
+        call("delete", "$coll/$id")
+    }
+
+    /** Deleted records with their last values, newest first, for undo / "recently deleted". */
+    fun deleted(coll: String): List<Removed> {
+        val a = JSONArray(call("deleted", coll).getString("json") ?: "[]")
+        return (0 until a.length()).map { i ->
+            val o = a.getJSONObject(i)
+            Removed(o.getString("id"), o.getJSONObject("at").getLong("w"), o.getJSONObject("fields"))
+        }
+    }
+
+    data class Removed(val id: String, val deletedAt: Long, val fields: JSONObject)
+
+    /** Restore a deleted record by writing its last values again. */
+    fun restore(coll: String, r: Removed) = set(coll, r.id, r.fields)
+
+    /** When sync last worked, and the latest error if the last attempt failed. */
+    fun status(): SyncStatus {
+        val o = JSONObject(call("status", null).getString("json") ?: "{}")
+        return SyncStatus(o.optLong("lastOkAt"), o.optLong("lastAttemptAt"), o.optString("error").takeIf { !o.isNull("error") && it.isNotEmpty() })
+    }
+
+    data class SyncStatus(val lastOkAt: Long, val lastAttemptAt: Long, val error: String?) {
+        /** Worth telling the user: the latest attempt failed and nothing has worked for [quietMs]. */
+        fun stale(now: Long, quietMs: Long = 30 * 60_000L) = error != null && now - lastOkAt > quietMs
+    }
+
+    internal fun watch(leaseMs: Long, syncNow: Boolean) {
+        call("watch", null, Bundle().apply { putLong("leaseMs", leaseMs); putBoolean("syncNow", syncNow) })
+    }
+
+    internal fun unwatch() {
+        call("unwatch", null)
+    }
+
+    companion object {
+        const val AUTHORITY = "dev.mandel.layer.provider"
+        val PROVIDER: Uri = Uri.parse("content://$AUTHORITY")
+        fun uri(coll: String): Uri = Uri.parse("content://$AUTHORITY/$coll")
+    }
+}

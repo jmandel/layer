@@ -1,6 +1,7 @@
 package dev.mandel.layer.totp
 
 import android.content.Context
+import dev.mandel.layer.client.LayerClient
 import org.json.JSONObject
 import java.time.ZoneId
 import java.util.UUID
@@ -46,7 +47,13 @@ class Vault(ctx: Context) {
         return Snapshot(accounts, usage, mine, logos)
     }
 
-    fun sync(): Boolean = layer.sync()
+    /** Deleted accounts that can be restored, newest first, with when they were deleted. */
+    fun deleted(): List<Pair<Account, Long>> = layer.deleted(ACCOUNTS).mapNotNull { r ->
+        runCatching { Account.fromJson(r.id, r.fields) }.getOrNull()?.takeIf { Otp.valid(it.secret) }?.let { it to r.deletedAt }
+    }
+
+    /** Undo a delete: write the account's fields again. */
+    fun restore(a: Account) = add(a)
 
     fun add(a: Account) = layer.set(ACCOUNTS, a.id, a.toJson())
 

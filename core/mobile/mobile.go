@@ -126,6 +126,34 @@ func (n *Node) IDs(coll string) string {
 	return string(b)
 }
 
+// Changed returns, as a JSON array, the collections that changes from other
+// devices touched since the last call. The layer app notifies apps watching
+// those collections.
+func (n *Node) Changed() string {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	c := n.l.TakeChanged()
+	if c == nil {
+		c = []string{}
+	}
+	b, _ := json.Marshal(c)
+	return string(b)
+}
+
+// Deleted returns a collection's deleted records with their last values, as
+// a JSON array [{id, at:{w,c,d}, fields}], newest first: an app restores one
+// by setting its fields again.
+func (n *Node) Deleted(coll string) string {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	d := n.l.State().Deleted(coll)
+	if d == nil {
+		d = []core.Removed{}
+	}
+	b, _ := json.Marshal(d)
+	return string(b)
+}
+
 func (n *Node) Delete(coll, id string) {
 	n.mu.Lock()
 	defer n.mu.Unlock()

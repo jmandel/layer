@@ -188,3 +188,53 @@ func TestDeviceSecretRoundTrip(t *testing.T) {
 		t.Fatal("ID changed after reload")
 	}
 }
+
+func TestChangedCollections(t *testing.T) {
+	_, lp, lf, _ := setup(t)
+	lf.TakeChanged()
+	lp.Set("totp.account", "a", map[string]json.RawMessage{"issuer": raw("GitHub")})
+	lp.Set("totp.usage", "a~x", map[string]json.RawMessage{"last": raw(1)})
+	ok(t, lp.Flush())
+	ok(t, lf.Sync())
+	if got := strings.Join(lf.TakeChanged(), ","); got != "totp.account,totp.usage" {
+		t.Fatalf("changed = %q", got)
+	}
+	ok(t, lf.Sync())
+	if got := lf.TakeChanged(); len(got) != 0 {
+		t.Fatalf("nothing new, but changed = %v", got)
+	}
+	// Own writes aren't reported: the writer already knows.
+	lf.Set("totp.account", "b", map[string]json.RawMessage{"issuer": raw("npm")})
+	ok(t, lf.Flush())
+	ok(t, lf.Sync())
+	if got := lf.TakeChanged(); len(got) != 0 {
+		t.Fatalf("own write reported as changed: %v", got)
+	}
+}
+
+func TestDeletedKeepsValuesForRestore(t *testing.T) {
+	_, lp, lf, _ := setup(t)
+	lp.Set("totp.account", "a", map[string]json.RawMessage{"issuer": raw("Slack"), "label": raw("Acme")})
+	lp.Set("totp.account", "b", map[string]json.RawMessage{"issuer": raw("npm")})
+	ok(t, lp.Flush())
+	time.Sleep(2 * time.Millisecond)
+	lp.Delete("totp.account", "a")
+	ok(t, lp.Flush())
+	ok(t, lf.Sync())
+
+	del := lf.State().Deleted("totp.account")
+	if len(del) != 1 || del[0].ID != "a" || string(del[0].Fields["label"]) != `"Acme"` {
+		t.Fatalf("deleted = %+v", del)
+	}
+	// Restore = write the fields again; it's live and no longer listed as deleted.
+	time.Sleep(2 * time.Millisecond)
+	lf.Set("totp.account", "a", del[0].Fields)
+	ok(t, lf.Flush())
+	ok(t, lp.Sync())
+	if got := field(t, lp, "totp.account", "a", "issuer"); got != `"Slack"` {
+		t.Fatalf("restored issuer on phone = %s", got)
+	}
+	if n := len(lp.State().Deleted("totp.account")); n != 0 {
+		t.Fatalf("still listed as deleted: %d", n)
+	}
+}

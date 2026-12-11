@@ -57,7 +57,9 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -164,6 +166,14 @@ private fun Codes(act: MainActivity) {
     LaunchedEffect(act.message) {
         act.message?.let { snackbar.showSnackbar(it); act.message = null }
     }
+    LaunchedEffect(act.undo) {
+        val gone = act.undo ?: return@LaunchedEffect
+        val name = gone.title + if (gone.subtitle.isNotEmpty()) " · ${gone.subtitle}" else ""
+        val r = snackbar.showSnackbar("Deleted $name", actionLabel = "Undo", duration = SnackbarDuration.Long)
+        if (r == SnackbarResult.ActionPerformed) act.restore(gone)
+        act.undo = null
+    }
+    var showDeleted by remember { mutableStateOf(false) }
 
     val accounts = snap?.accounts.orEmpty()
     // Suggestions are recomputed when the minute changes, not every second.
@@ -185,8 +195,14 @@ private fun Codes(act: MainActivity) {
     ) { pad ->
         Column(Modifier.padding(pad).fillMaxSize()) {
             SearchField(query, accounts.size, Modifier.statusBarsPadding(), onAdd = { adding = true }) { query = it }
-            if (act.syncing) LinearProgressIndicator(Modifier.fillMaxWidth().height(3.dp))
-            else TimeBar()
+            TimeBar()
+            act.syncStatus?.takeIf { it.stale(now) }?.let { st ->
+                Text(
+                    "Offline · last synced " + (if (st.lastOkAt == 0L) "never" else ago(st.lastOkAt, now)),
+                    style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+                )
+            }
 
             when {
                 snap == null && act.loadError != null -> Notice("Can't reach Layer", act.loadError!!)
@@ -207,7 +223,7 @@ private fun Codes(act: MainActivity) {
                     if (query.isNotBlank()) {
                         items(results, key = { "r-" + it.id }) { a -> CodeRow(a, now, logos, suggested = false, onCopy) { editing = a } }
                     } else {
-                        // Several accounts at one service: the service once, its accounts beneath.
+                        // Several accounts at one service: the label once, its accounts beneath.
                         for (group in groupByService(accounts)) {
                             if (group.size == 1) {
                                 val a = group[0]
@@ -219,6 +235,11 @@ private fun Codes(act: MainActivity) {
                                 }
                             }
                         }
+                        if (act.deleted.isNotEmpty()) item(key = "deleted") {
+                            TextButton(onClick = { showDeleted = true }, modifier = Modifier.padding(horizontal = 8.dp, vertical = 8.dp)) {
+                                Text("Recently deleted (${act.deleted.size})")
+                            }
+                        }
                     }
                 }
             }
@@ -226,6 +247,7 @@ private fun Codes(act: MainActivity) {
     }
 
     editing?.let { a -> EditSheet(a, onDismiss = { editing = null }, act) }
+    if (showDeleted) DeletedSheet(act, now, onDismiss = { showDeleted = false })
     if (adding) AddSheet(act, onDismiss = { adding = false }, onManual = { adding = false; manual = true })
     if (manual) ManualDialog(onDismiss = { manual = false }) { i, l, s -> manual = false; act.addManual(i, l, s) }
     act.pendingAdd?.let { ConfirmAdd(it, act) }
@@ -465,7 +487,6 @@ private fun Modifier.combinedClickableCompat(onClick: () -> Unit) = this.combine
 private fun EditSheet(a: Account, onDismiss: () -> Unit, act: MainActivity) {
     var issuer by remember(a.id) { mutableStateOf(a.issuer) }
     var label by remember(a.id) { mutableStateOf(a.label) }
-    var confirmDelete by remember { mutableStateOf(false) }
     ModalBottomSheet(onDismissRequest = onDismiss) {
         Column(Modifier.navigationBarsPadding().imePadding().padding(horizontal = 24.dp).padding(bottom = 24.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -479,7 +500,7 @@ private fun EditSheet(a: Account, onDismiss: () -> Unit, act: MainActivity) {
             OutlinedTextField(label, { label = it }, label = { Text("Account") }, singleLine = true, modifier = Modifier.fillMaxWidth())
             Spacer(Modifier.height(16.dp))
             Row {
-                TextButton(onClick = { confirmDelete = true }) { Text("Delete", color = MaterialTheme.colorScheme.error) }
+                TextButton(onClick = { act.delete(a); onDismiss() }) { Text("Delete", color = MaterialTheme.colorScheme.error) }
                 Spacer(Modifier.weight(1f))
                 TextButton(onClick = onDismiss) { Text("Cancel") }
                 TextButton(
@@ -493,23 +514,43 @@ private fun EditSheet(a: Account, onDismiss: () -> Unit, act: MainActivity) {
             )
         }
     }
-    if (confirmDelete) AlertDialog(
-        onDismissRequest = { confirmDelete = false },
-        title = { Text("Delete ${a.title}?") },
-        text = {
-            Column {
-                if (a.subtitle.isNotEmpty()) Text(a.subtitle, fontWeight = FontWeight.SemiBold)
-                Spacer(Modifier.height(8.dp))
-                Text("It's removed from every device. Make sure you can still sign in to ${a.title} another way (or have turned off 2FA there).")
+}
+
+/** Deleted accounts (from the layer's history), newest first; Restore brings one back on every device. */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun DeletedSheet(act: MainActivity, now: Long, onDismiss: () -> Unit) {
+    ModalBottomSheet(onDismissRequest = onDismiss) {
+        Column(Modifier.navigationBarsPadding().padding(bottom = 16.dp)) {
+            Text("Recently deleted", style = MaterialTheme.typography.titleLarge, modifier = Modifier.padding(horizontal = 24.dp, vertical = 8.dp))
+            LazyColumn {
+                items(act.deleted, key = { it.first.id }) { (a, at) ->
+                    ListItem(
+                        headlineContent = { Text(a.title, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                        supportingContent = {
+                            Text(
+                                listOf(a.subtitle, "deleted " + ago(at, now)).filter { it.isNotEmpty() }.joinToString(" · "),
+                                maxLines = 2, overflow = TextOverflow.Ellipsis,
+                            )
+                        },
+                        leadingContent = { Logo(a, act.snapshot?.logos.orEmpty(), Modifier.size(40.dp)) },
+                        trailingContent = { TextButton(onClick = { act.restore(a) }) { Text("Restore") } },
+                    )
+                }
             }
-        },
-        confirmButton = {
-            TextButton(onClick = { confirmDelete = false; act.delete(a); onDismiss() }) {
-                Text("Delete", color = MaterialTheme.colorScheme.error)
-            }
-        },
-        dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text("Cancel") } },
-    )
+        }
+    }
+}
+
+/** "just now", "5 min ago", "3 h ago", "2 days ago". */
+fun ago(t: Long, now: Long): String {
+    val m = (now - t) / 60_000
+    return when {
+        m < 1 -> "just now"
+        m < 60 -> "$m min ago"
+        m < 48 * 60 -> "${m / 60} h ago"
+        else -> "${m / 60 / 24} days ago"
+    }
 }
 
 @Composable

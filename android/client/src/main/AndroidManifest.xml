@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Everything an app needs to talk to the layer app: the permission (granted
+     only to apps signed with the same key) and visibility of its provider. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="dev.mandel.layer.ACCESS" />
+    <queries>
+        <provider android:authorities="dev.mandel.layer.provider" />
+    </queries>
+</manifest>

@@ -147,3 +147,33 @@ func (s *State) ops() []Op {
 	}
 	return out
 }
+
+// Removed is a deleted record with the values it had when it was deleted,
+// so an app can offer to restore it (by writing the fields again).
+type Removed struct {
+	ID     string                     `json:"id"`
+	At     Stamp                      `json:"at"`
+	Fields map[string]json.RawMessage `json:"fields"`
+}
+
+// Deleted lists records of a collection that are deleted now (not since
+// re-created), newest deletion first.
+func (s *State) Deleted(coll string) []Removed {
+	var out []Removed
+	for id, r := range s.colls[coll] {
+		if r.deleted == nil || s.Get(coll, id) != nil {
+			continue
+		}
+		fields := map[string]json.RawMessage{}
+		for f, c := range r.fields {
+			if !c.del {
+				fields[f] = c.value
+			}
+		}
+		if len(fields) > 0 {
+			out = append(out, Removed{ID: id, At: *r.deleted, Fields: fields})
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].At.After(out[j].At) })
+	return out
+}

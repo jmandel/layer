@@ -19,6 +19,19 @@ import java.util.concurrent.TimeUnit
  *   delete  arg coll/id
  *   sync    extras "timeoutMs"   → pull from woodear now, waiting at most
  *                                   timeoutMs (default 2500); "result" or "error"
+ *   watch   extras "leaseMs", "syncNow"
+ *                                → the caller is on screen: sync every 15 s until
+ *                                   the lease (default 120000) lapses; renew on
+ *                                   user activity. syncNow (default true) pulls at once.
+ *   unwatch                      → the caller left the screen
+ *   status                       → "json": {lastOkAt, lastAttemptAt, error}
+ *   deleted arg coll             → "json": [{id, at, fields}] deleted records, newest first
+ *
+ * Changes: observe content://dev.mandel.layer.provider/<coll> with a
+ * ContentObserver. It fires when another device's changes to <coll> arrive,
+ * and when any app writes <coll> through this provider. The pseudo-collection
+ * "_sync" is notified after every sync attempt (read "status" then). Apps never need to
+ * schedule syncs themselves.
  */
 class LayerProvider : ContentProvider() {
     private val pool = Executors.newSingleThreadExecutor()
@@ -53,12 +66,14 @@ class LayerProvider : ContentProvider() {
                     node.set(coll, id, extras?.getString("json") ?: error("json required"))
                     node.flush()
                     Layer.onChange()
+                    context!!.contentResolver.notifyChange(Layer.uriFor(coll), null)
                 }
                 "delete" -> {
                     val (coll, id) = split(arg)
                     node.delete(coll, id)
                     node.flush()
                     Layer.onChange()
+                    context!!.contentResolver.notifyChange(Layer.uriFor(coll), null)
                 }
                 "sync" -> {
                     val timeout = extras?.getLong("timeoutMs", 2500) ?: 2500
@@ -66,6 +81,10 @@ class LayerProvider : ContentProvider() {
                     val r = runCatching { f.get(timeout, TimeUnit.MILLISECONDS) }.getOrElse { Result.failure(it) }
                     r.onSuccess { out.putString("result", it) }.onFailure { out.putString("error", it.toString()) }
                 }
+                "watch" -> Layer.watch(extras?.getLong("leaseMs", 120_000) ?: 120_000, extras?.getBoolean("syncNow", true) ?: true)
+                "unwatch" -> Layer.unwatch()
+                "status" -> out.putString("json", Layer.syncStatus().toString())
+                "deleted" -> out.putString("json", node.deleted(arg ?: error("collection required")))
                 else -> out.putString("error", "unknown method $method")
             }
         } catch (e: Exception) {

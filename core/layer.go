@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -20,11 +21,13 @@ type Layer struct {
 	store  Store
 	pinned string // device ID that signed roster v1
 
-	roster *Roster
-	cards  map[string]Card // every device ever in any roster version
-	state  *State
-	clock  clock
+	roster  *Roster
+	cards   map[string]Card // every device ever in any roster version
+	state   *State
+	clock   clock
 	applied map[string]map[int]bool // device ID → segment seqs applied (gaps allowed)
+
+	changed map[string]bool // collections touched by segments applied since TakeChanged
 	ownSeq  int
 	pending []Op
 
@@ -63,7 +66,7 @@ func Create(dev *Device, store Store) (*Layer, error) {
 func Open(dev *Device, store Store, pinnedID string) (*Layer, error) {
 	l := &Layer{
 		dev: dev, store: store, pinned: pinnedID,
-		cards: map[string]Card{}, state: newState(), applied: map[string]map[int]bool{},
+		cards: map[string]Card{}, state: newState(), applied: map[string]map[int]bool{}, changed: map[string]bool{},
 		clock: clock{now: time.Now},
 	}
 	if err := l.Sync(); err != nil {
@@ -76,7 +79,7 @@ func (l *Layer) State() *State   { return l.state }
 func (l *Layer) Device() *Device { return l.dev }
 
 // Pending is the number of local changes not yet written as a segment.
-func (l *Layer) Pending() int { return len(l.pending) }
+func (l *Layer) Pending() int    { return len(l.pending) }
 func (l *Layer) Roster() *Roster { return l.roster }
 
 // Sync follows roster updates and applies every segment in the local copy it
@@ -153,8 +156,24 @@ func (l *Layer) applySegment(device string, seq int) error {
 	for _, op := range body.Ops {
 		l.clock.observe(op.At)
 		l.state.apply(op)
+		if l.changed != nil {
+			l.changed[op.Coll] = true
+		}
 	}
 	return nil
+}
+
+// TakeChanged returns the collections that segments from other devices
+// changed since the last call (sorted), and starts tracking afresh. Apps use
+// it to reload only when their data actually changed.
+func (l *Layer) TakeChanged() []string {
+	var out []string
+	for c := range l.changed {
+		out = append(out, c)
+	}
+	sort.Strings(out)
+	l.changed = map[string]bool{}
+	return out
 }
 
 // openSegment decrypts and verifies a segment claimed to be logs/device/seq.
