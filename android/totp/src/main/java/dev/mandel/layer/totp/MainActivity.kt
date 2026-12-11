@@ -109,6 +109,24 @@ class MainActivity : FragmentActivity() {
     override fun onResume() {
         super.onResume()
         if (locked) unlock() else refresh(sync = true)
+        main.postDelayed(poll, POLL_MS)
+    }
+
+    override fun onPause() {
+        main.removeCallbacks(poll)
+        super.onPause()
+    }
+
+    /**
+     * While Codes is on screen, pull from woodear every few seconds, so an edit
+     * on another device shows up without leaving the app. Nothing runs when
+     * Codes isn't visible.
+     */
+    private val poll = object : Runnable {
+        override fun run() {
+            if (!locked) refresh(sync = true, quiet = true)
+            main.postDelayed(this, POLL_MS)
+        }
     }
 
     override fun onStop() {
@@ -146,19 +164,26 @@ class MainActivity : FragmentActivity() {
     }
 
     /** Show what's local at once; then pull from woodear and show again if anything changed. */
-    fun refresh(sync: Boolean) {
+    fun refresh(sync: Boolean, quiet: Boolean = false) {
+        if (quiet && refreshing) return
+        refreshing = true
         io.execute {
-            runCatching { vault.load() }
-                .onSuccess { s -> main.post { snapshot = s; loadError = null } }
-                .onFailure { e -> main.post { loadError = e.message } }
-            if (sync) {
-                main.post { syncing = true }
-                val ok = runCatching { vault.sync() }.getOrDefault(false)
-                if (ok) runCatching { vault.load() }.onSuccess { s -> main.post { snapshot = s } }
-                main.post { syncing = false }
+            if (!quiet) {
+                runCatching { vault.load() }
+                    .onSuccess { s -> main.post { snapshot = s; loadError = null } }
+                    .onFailure { e -> main.post { loadError = e.message } }
             }
+            if (sync) {
+                if (!quiet) main.post { syncing = true }
+                val ok = runCatching { vault.sync() }.getOrDefault(false)
+                if (ok) runCatching { vault.load() }.onSuccess { s -> main.post { if (s != snapshot) snapshot = s } }
+                if (!quiet) main.post { syncing = false }
+            }
+            refreshing = false
         }
     }
+
+    @Volatile private var refreshing = false
 
     fun copy(a: Account, now: Long) {
         val code = Otp.code(a, now)
@@ -274,5 +299,6 @@ class MainActivity : FragmentActivity() {
 
     companion object {
         const val LOCK_AFTER_MS = 2 * 60_000L
+        const val POLL_MS = 15_000L
     }
 }
