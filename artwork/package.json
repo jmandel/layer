@@ -1,0 +1,17 @@
+{
+  "name": "voice-artwork",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "scripts": {
+    "render": "node src/render/render-icon.ts && node src/render/render.ts",
+    "render:icon": "node src/render/render-icon.ts"
+  },
+  "devDependencies": {
+    "@types/js-yaml": "^4.0.9",
+    "js-yaml": "^5.0.0",
+    "playwright": "^1.49.1",
+    "sharp": "^0.35.0",
+    "vite": "^8.0.0"
+  }
+}

@@ -1,0 +1,64 @@
+Voice è un lettore di audiolibri tranquillo, per chi ama le storie e ha già i propri libri.
+
+Scegli la cartella con i tuoi audiolibri. Voice ti mostra i libri che trova, li aggiunge alla tua libreria e ricorda a che punto sei in ognuno. Poi si fa da parte, così puoi semplicemente ascoltare.
+
+<b>Un lettore in tinta con il tuo libro</b>
+
+• Il lettore prende i colori dalla copertina del libro che stai ascoltando
+• Velocità di riproduzione, salto dei silenzi e aumento del volume per le registrazioni troppo basse
+• Un salto di troppo? Con un tocco torni indietro
+• Riavvolgimento automatico dopo una pausa, così non perdi il filo
+
+<b>Addormentati con una storia</b>
+
+• Timer sospensione con una dolce dissolvenza, oppure arresto a fine capitolo
+• Scuoti il telefono subito dopo la fine del timer per farlo ripartire
+• Un aspetto notturno rilassante mentre il timer è in corso
+
+<b>Non perdere mai il segno</b>
+
+• Salva un momento tenendo premuto, poi aggiungi un nome o una nota quando vuoi
+• Classifica i segnalibri come preferiti, citazioni, note o da riascoltare
+• La cronologia d'ascolto mostra ogni riproduzione, pausa e salto, così puoi sempre ritrovare il punto in cui eri
+• Vedi quando la tua auto, le cuffie o l'orologio hanno avviato un libro e torna dov'eri con un tocco
+• Sincronizza le cartelle dei tuoi audiolibri, per esempio con Syncthing, e il punto in cui sei, la velocità e i segnalibri ti seguono sugli altri dispositivi
+
+<b>La tua libreria, a modo tuo</b>
+
+• Riprendi l'ascolto direttamente in cima alla tua libreria
+• Libri suddivisi in «Corrente», «Non ancora iniziato» e «Completato»
+• Raggruppa i libri per serie o per autore
+• Ricerca per titolo, autore, narratore, serie o capitolo
+• Visualizzazione a elenco e a griglia
+• Copertine dal file, dal telefono o da una ricerca online
+• Il tuo ascolto in numeri: le tue ore, i libri che hai finito e il tuo modo di ascoltare
+• Widget per la schermata Home: «In riproduzione» e «Scaffale»
+• Notifica multimediale e Android Auto
+• Tema chiaro, scuro e nero puro, Colore dinamico e schemi colori per rendere Voice tuo
+• Disponibile in 33 lingue
+
+<b>Usa i tuoi file</b>
+
+Voice riproduce audiolibri senza DRM come M4B, MP3, M4A, OGG, OGA e OPUS. Organizza i libri in cartelle come preferisci. Una cartella può contenere un solo libro o tutta la tua libreria, e Voice la mette in ordine per te.
+
+<b>Funziona con Audiobookshelf</b>
+
+Hai un tuo server Audiobookshelf? Collegalo e i suoi libri entrano nella tua libreria, accanto a quelli sul telefono.
+
+• Ascolta un libro subito o scaricalo per ascoltarlo offline
+• Il punto in cui sei e i segnalibri restano allineati con gli altri tuoi dispositivi
+• Voice comunica solo con il tuo server
+
+<b>Solo tu e le tue storie</b>
+
+• Nessun account
+• Nessuna pubblicità
+• Nessuna funzione a pagamento
+• I tuoi libri restano sul tuo dispositivo o sul tuo server
+
+Se Voice ti piace, puoi sostenerlo dalle impostazioni. È un grazie e non sblocca nulla.
+
+Voice è open source con licenza GNU GPLv3.
+
+Feedback e segnalazioni di bug:
+https://github.com/PaulWoitaschek/Voice/issues

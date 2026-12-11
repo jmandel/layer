@@ -1,0 +1,69 @@
+{
+  "extends": [
+    "config:recommended"
+  ],
+  "labels": [
+    "dependencies"
+  ],
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "Versions annotated with a renovate comment in scripts and workflows",
+      "managerFilePatterns": [
+        "/^scripts/.+\\.ts$/",
+        "/^\\.github/workflows/.+\\.ya?ml$/"
+      ],
+      "matchStrings": [
+        "(?:#|//) renovate: datasource=(?<datasource>\\S+) depName=(?<depName>\\S+)\\s+(?:const\\s+)?\\w+\\s*[=:]\\s*\"?(?<currentValue>[^\"\\s]+)\"?"
+      ]
+    }
+  ],
+  "packageRules": [
+    {
+      "matchDatasources": [
+        "maven"
+      ],
+      "registryUrls": [
+        "https://repo.maven.apache.org/maven2/",
+        "https://dl.google.com/dl/android/maven2/",
+        "https://plugins.gradle.org/m2/"
+      ]
+    },
+    {
+      "groupName": "AGP, Lint",
+      "matchDepNames": [
+        "com.android.library{/,}**",
+        "androidx.databinding:viewbinding{/,}**",
+        "com.android.application{/,}**",
+        "com.android.tools{/,}**"
+      ]
+    },
+    {
+      "groupName": "Kotlin, KSP, Mero",
+      "matchPackageNames": [
+        "org.jetbrains.kotlin:{/,}**",
+        "org.jetbrains.kotlin.{/,}**",
+        "com.google.devtools.ksp{/,}**",
+        "dev.zacsweers.metro**"
+      ]
+    },
+    {
+      "matchUpdateTypes": [
+        "minor",
+        "patch",
+        "pin",
+        "digest"
+      ],
+      "automerge": true
+    },
+    {
+      "matchPackageNames": [
+        "com.google.android.play:review-ktx"
+      ],
+      "allowedVersions": "!/^(2\\.0\\.2)$/"
+    }
+  ],
+  "prHourlyLimit": 0,
+  "prConcurrentLimit": 0,
+  "configMigration": true
+}

@@ -1,0 +1,80 @@
+package voice.features.bookmark.history
+
+import androidx.compose.runtime.Immutable
+import java.time.LocalTime
+import kotlin.time.Duration
+import voice.core.data.ChapterId
+import voice.core.data.ListeningEvent
+import voice.features.bookmark.DayLabel
+
+@Immutable internal data class HistoryViewState(val days: List<HistoryDay>)
+
+@Immutable
+internal data class HistoryDay(
+  val label: DayLabel,
+  val sessions: List<HistorySession>,
+)
+
+@Immutable
+internal data class HistorySession(val rows: List<HistoryRow>) {
+  val key: Long
+    get() = rows.last().key
+}
+
+@Immutable
+internal sealed interface HistoryRow {
+  val key: Long
+  val at: LocalTime
+
+  val playingBefore: Boolean
+}
+
+/**
+ * guard: Something that happened at [place]. A jump also has [to], unless that spot is gone after a
+ * rescan.
+ */
+@Immutable
+internal data class HistoryEvent(
+  override val key: Long,
+  override val at: LocalTime,
+  override val playingBefore: Boolean,
+  val type: ListeningEvent.Type,
+  val source: ListeningEvent.Source,
+  val place: HistoryPlace,
+  val to: HistoryPlace? = null,
+) : HistoryRow
+
+@Immutable
+internal data class HistorySkips(
+  override val key: Long,
+  override val at: LocalTime,
+  override val playingBefore: Boolean,
+  val count: Int,
+  val back: Boolean,
+) : HistoryRow
+
+@Immutable
+internal data class HistoryInterruption(
+  override val key: Long,
+  override val at: LocalTime,
+  override val playingBefore: Boolean,
+  val duration: Duration,
+) : HistoryRow
+
+@Immutable
+internal data class HistoryPlace(
+  val spot: HistorySpot,
+  val location: HistoryLocation,
+)
+
+@Immutable
+internal data class HistorySpot(
+  val chapterId: ChapterId,
+  val time: Long,
+)
+
+@Immutable
+internal data class HistoryLocation(
+  val chapterNumber: Int?,
+  val time: String,
+)

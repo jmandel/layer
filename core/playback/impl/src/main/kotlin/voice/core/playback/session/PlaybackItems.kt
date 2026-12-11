@@ -1,0 +1,125 @@
+package voice.core.playback.session
+
+import androidx.media3.common.Player
+import voice.core.data.Book
+import voice.core.data.BookId
+import voice.core.data.Chapter
+import voice.core.data.ChapterId
+import voice.core.data.ChapterMark
+import voice.core.data.durationMs
+import voice.core.data.markForPosition
+
+internal data class PlaybackItem(
+  val index: Int,
+  val bookId: BookId,
+  val chapter: Chapter,
+  val markIndex: Int,
+  val mark: ChapterMark,
+) {
+  val mediaId: MediaId.ChapterMark
+    get() =
+      MediaId.ChapterMark(
+        bookId = bookId,
+        chapterId = chapter.id,
+        markIndex = markIndex,
+        startMs = mark.startMs,
+        endMs = mark.endMs,
+      )
+}
+
+internal fun Book.playbackItems(): List<PlaybackItem> {
+  var index = 0
+  return chapters.flatMap { chapter ->
+    chapter.chapterMarks.mapIndexed { markIndex, mark ->
+      PlaybackItem(
+        index = index++,
+        bookId = id,
+        chapter = chapter,
+        markIndex = markIndex,
+        mark = mark,
+      )
+    }
+  }
+}
+
+internal class ChapterMarkPlaylist(val marks: List<MediaId.ChapterMark>) {
+
+  val files: List<ChapterId> = marks.map { it.chapterId }.distinct()
+
+  private val fileIndexByItem: IntArray = run {
+    val fileIndexByChapterId = files.withIndex().associate { (index, file) -> file to index }
+    IntArray(marks.size) { fileIndexByChapterId.getValue(marks[it].chapterId) }
+  }
+
+  fun fileIndexOf(itemIndex: Int): Int = fileIndexByItem[itemIndex]
+
+  fun lastItemIndexOf(fileIndex: Int): Int = fileIndexByItem.lastIndexOf(fileIndex)
+
+  fun itemIndexFor(
+    fileIndex: Int,
+    positionInFileMs: Long,
+  ): Int? {
+    var result: Int? = null
+    for (index in marks.indices) {
+      if (fileIndexByItem[index] != fileIndex) continue
+      if (result == null || marks[index].startMs <= positionInFileMs) {
+        result = index
+      }
+      if (marks[index].startMs > positionInFileMs) break
+    }
+    return result
+  }
+}
+
+internal val MediaId.ChapterMark.durationMs: Long
+  get() = (endMs - startMs).coerceAtLeast(0L)
+
+internal fun Book.playbackItemForPosition(
+  chapterId: ChapterId,
+  positionInChapterMs: Long,
+): PlaybackItem? {
+  val chapter = chapters.firstOrNull { it.id == chapterId } ?: return null
+  val mark = chapter.markForPosition(positionInChapterMs)
+  return playbackItems().firstOrNull {
+    it.chapter.id == chapterId && it.mark == mark
+  }
+}
+
+internal val MediaId.bookId: BookId?
+  get() =
+    when (this) {
+      is MediaId.Book -> id
+      is MediaId.Chapter -> bookId
+      is MediaId.ChapterMark -> bookId
+      is MediaId.Category,
+      MediaId.Recent,
+      MediaId.Root -> null
+    }
+
+internal fun Player.currentBookId(): BookId? = currentMediaItem?.mediaId?.toMediaIdOrNull()?.bookId
+
+internal val MediaId.realChapterId: ChapterId?
+  get() =
+    when (this) {
+      is MediaId.Chapter -> chapterId
+      is MediaId.ChapterMark -> chapterId
+      is MediaId.Book,
+      is MediaId.Category,
+      MediaId.Recent,
+      MediaId.Root -> null
+    }
+
+internal fun MediaId.positionInChapter(positionInCurrentMediaItemMs: Long): Long? {
+  return when (this) {
+    is MediaId.Chapter -> positionInCurrentMediaItemMs
+    is MediaId.ChapterMark -> startMs + positionInCurrentMediaItemMs
+    is MediaId.Book,
+    is MediaId.Category,
+    MediaId.Recent,
+    MediaId.Root -> null
+  }
+}
+
+internal fun PlaybackItem.positionInMediaItem(positionInChapterMs: Long): Long {
+  return (positionInChapterMs - mark.startMs).coerceIn(0L, mark.durationMs)
+}

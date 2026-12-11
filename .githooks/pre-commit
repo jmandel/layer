@@ -1,0 +1,13 @@
+#!/bin/sh
+
+if command -v node > /dev/null 2>&1; then
+  node scripts/check_comment_reasons.ts --staged || exit 1
+fi
+
+if ./gradlew --quiet spotlessCheck > /dev/null 2>&1; then
+  exit 0
+fi
+
+./gradlew --quiet spotlessApply || exit 1
+echo "Formatted the code. Stage the changes and commit again." >&2
+exit 1
