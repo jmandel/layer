@@ -1,0 +1,9 @@
+[Unit]
+Description=personal-layer helpers (tools/helpers/*)
+
+[Service]
+Type=oneshot
+# Debounce: a phone pushes several files in a burst; run once after it settles.
+ExecStartPre=/bin/sleep 20
+ExecStart=%h/.local/bin/layer-helpers
+Nice=10

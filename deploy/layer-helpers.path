@@ -1,0 +1,9 @@
+[Unit]
+Description=Run personal-layer helpers after a peer uploads data
+
+[Path]
+# `layer serve` rewrites this file after every accepted upload.
+PathChanged=%h/.local/share/layer/received
+
+[Install]
+WantedBy=default.target

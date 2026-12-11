@@ -14,14 +14,20 @@ accepted only when the page title mentions the issuer.
 key = issuer lowercased with only a-z0-9 kept (normalizeIssuer in Icons.kt).
 Account secrets are read through `layer get` but never printed or stored here.
 
+A layer helper (see DESIGN.md "Helpers on woodear"): prints only what it fetched
+or newly failed to find. A miss is remembered in $LAYER_HOME/helpers/fetch-logos.json
+and retried after a day, or at once when its totp.logo hints change.
+
 usage: fetch-logos [--dry-run] [--refetch]
 """
-import base64, html.parser, json, os, re, subprocess, sys, tempfile, urllib.parse, urllib.request
+import base64, html.parser, json, os, re, subprocess, sys, tempfile, time, urllib.parse, urllib.request
 from pathlib import Path
 
-INDEX = Path(__file__).resolve().parent.parent / "android/totp/src/main/assets/icons/index.json"
+INDEX = Path(__file__).resolve().parents[2] / "android/totp/src/main/assets/icons/index.json"
 UA = "Mozilla/5.0 (X11; Linux x86_64) personal-logo-fetcher"
 SIZE = 96
+RETRY = 24 * 3600
+STATE = Path(os.environ.get("LAYER_HOME") or Path.home() / ".local/share/layer") / "helpers/fetch-logos.json"
 
 
 def layer(*args):
@@ -136,6 +142,7 @@ def logo_for(domain, issuer, verify, work):
 
 
 def main():
+    sys.stdout.reconfigure(line_buffering=True)  # keep journal lines in order with stderr
     dry = "--dry-run" in sys.argv
     refetch = "--refetch" in sys.argv
     index = json.loads(INDEX.read_text())
@@ -145,23 +152,41 @@ def main():
         if issuer:
             issuers.setdefault(norm(issuer), issuer)
     logos = set(layer("ls", "totp.logo").split())
+    try:
+        misses = json.loads(STATE.read_text())
+    except (OSError, ValueError):
+        misses = {}
+    wrote = False
+
+    def missed(key, hint, msg):
+        """Report a miss once per (hints) and remember it so idle runs stay quiet and offline."""
+        if misses.get(key, {}).get("hint") != hint:
+            print(msg)
+        misses[key] = {"hint": hint, "at": time.time()}
+
     for key, issuer in sorted(issuers.items()):
         hint = json.loads(layer("get", "totp.logo", key)) if key in logos else {}
         if hint.get("image") and not refetch:
             continue
         if not hint.get("domain") and bundled(index, issuer):
             continue
+        hints = {k: hint[k] for k in ("domain", "url") if hint.get(k)}
+        m = misses.get(key)
+        if m and m["hint"] == hints and time.time() - m["at"] < RETRY and not refetch:
+            continue
         if hint.get("url"):
             with tempfile.TemporaryDirectory(dir=os.environ.get("XDG_RUNTIME_DIR")) as d:
                 try:
                     found = (hint["url"], to_png(get(hint["url"])[2], Path(d), hint["url"]))
                 except Exception as e:
-                    print(f"{issuer}: {hint['url']}: {e}")
+                    missed(key, hints, f"{issuer}: {hint['url']}: {e}")
                     continue
             src, png = found
             print(f"{issuer}: {src} ({len(png)} bytes)")
+            misses.pop(key, None)
             if not dry:
                 layer("set", "totp.logo", key, "image=" + base64.b64encode(png).decode(), "src=" + src)
+                wrote = True
             continue
         if hint.get("domain"):
             tries = [(hint["domain"], False)]
@@ -176,15 +201,24 @@ def main():
                 if found:
                     break
         if not found:
-            print(f"{issuer}: no logo found (set a hint: layer set totp.logo {key} domain=example.org)")
+            missed(key, hints, f"{issuer}: no logo found (set a hint: layer set totp.logo {key} domain=example.org)")
             continue
         src, png = found
         print(f"{issuer}: {src} ({len(png)} bytes)")
+        misses.pop(key, None)
         if not dry:
             layer("set", "totp.logo", key, "image=" + base64.b64encode(png).decode(), "src=" + src,
                   *(["domain=" + hint["domain"]] if hint.get("domain") else []))
-    if not dry:
-        layer("sync")
+            wrote = True
+    if dry:
+        return
+    STATE.parent.mkdir(parents=True, exist_ok=True)
+    STATE.write_text(json.dumps(misses, indent=1) + "\n")
+    if wrote:
+        # On woodear the phones pull from this copy anyway; elsewhere, push it now.
+        r = subprocess.run(["layer", "sync"], capture_output=True, text=True)
+        if r.returncode:
+            print("sync failed (logos stay local until the next sync):", r.stderr.strip(), file=sys.stderr)
 
 
 if __name__ == "__main__":

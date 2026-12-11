@@ -6,6 +6,7 @@
 //	device.key    this device's private keys (mode 0600; not yet wrapped)
 //	config.json   pinned first device + peer URLs
 //	store/        local copy: roster/ and logs/
+//	received      rewritten by `serve` whenever a peer uploads a file
 package main
 
 import (
@@ -341,11 +342,24 @@ func cmdServe(args []string) error {
 		}
 		srv := &http.Server{
 			Addr:              *listen,
-			Handler:           logRequests(core.NewServer(l)),
+			Handler:           logRequests(markReceived(core.NewServer(l))),
 			ReadHeaderTimeout: 10 * time.Second,
 		}
 		fmt.Printf("serving %s on %s (LAN + Tailscale clients only)\n", storeDir().Root, *listen)
 		return srv.ListenAndServe()
+	})
+}
+
+// markReceived rewrites $LAYER_HOME/received after a peer uploads a file, so
+// local helpers can react to new data (deploy/layer-helpers.path watches it).
+func markReceived(h http.Handler) http.Handler {
+	stamp := filepath.Join(home(), "received")
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sw := &statusWriter{ResponseWriter: w, code: 200}
+		h.ServeHTTP(sw, r)
+		if r.Method == http.MethodPut && sw.code == http.StatusCreated {
+			os.WriteFile(stamp, []byte(time.Now().UTC().Format(time.RFC3339Nano)+"\n"), 0o600)
+		}
 	})
 }
 

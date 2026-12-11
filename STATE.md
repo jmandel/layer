@@ -61,7 +61,8 @@
   `totp.usage` (hour-of-week histogram → top-3 suggestions), `totp.logo`.
   Imports: QR scan, QR image, otpauth link, manual, Aegis export (plain or
   encrypted), Google Authenticator migration. `Names.tidy` cleans issuer/label.
-  Logos: layer `totp.logo` first (fetched on woodear by `tools/fetch-logos`;
+  Logos: layer `totp.logo` first (fetched on woodear by `tools/helpers/fetch-logos`, run
+  automatically after phone uploads and hourly (DESIGN.md "Helpers");
   `layer set totp.logo <key> domain=|url=` to steer it), then the bundled
   aegis-icons pack (`totp/tools/build-icons.sh`), then a letter.
   Debug-only UI review: `adb shell run-as dev.mandel.layer.totp touch

@@ -96,6 +96,23 @@ few minutes while plugged in, started by an exact alarm (needed for Android to
 allow background Bluetooth). Later options: a bucket as a travel mailbox; Wi-Fi
 Aware when both apps are on screen.
 
+## Helpers on woodear
+
+Small jobs that fill records from the network for the phones (logos today;
+podcast feeds and artwork later) run on woodear as ordinary layer clients.
+
+- A helper is an executable in `tools/helpers/` that uses the `layer` CLI
+  (honouring `LAYER_HOME`). It must be idempotent, cheap when nothing changed,
+  print one line per thing it changed (nothing when idle), exit non-zero on
+  failure, and keep any local state under `$LAYER_HOME/helpers/`.
+- `deploy/layer-helpers` runs every helper, with output prefixed by its name
+  into the journal (`journalctl --user -u layer-helpers`).
+- It runs ~20 s after a peer uploads data (`layer serve` rewrites
+  `$LAYER_HOME/received` on each accepted upload; `layer-helpers.path` watches
+  it), and hourly (`layer-helpers.timer`). If more data arrives during a run,
+  it runs again. Phones get the results on their next pull.
+- Adding a helper is dropping an executable in `tools/helpers/`; no new unit.
+
 ## Devices
 
 - Roster versions are signed by a device already in the previous version; the
