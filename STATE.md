@@ -4,10 +4,13 @@
 
 1. **core** (Go): device keys, signed + encrypted segments, roster, merge,
    directory store; tests for merge, tamper, unknown signer, removed device.
-2. **CLI on woodear**: `layer init / put / get / sync / dump / device add`.
-3. **SFTP store** to a folder on woodear over Tailscale.
-4. **layer app** (Android): gomobile AAR, Keystore-wrapped device key, sync,
-   IPC for forks, devices list.
+2. **CLI + `layer serve` on woodear**: `layer init / set / get / ls / devices /
+   add / remove / sync`; `serve` is the peer-sync endpoint over HTTP on the LAN
+   and Tailscale addresses (systemd user service).
+4. **layer app** (Android): gomobile AAR, Keystore-wrapped device key, IPC for
+   forks, devices list, sync status. Initial sync peers: woodear (LAN or
+   Tailscale, automatic) and the other phone over Bluetooth (nightly while
+   charging + a button). No bucket/Wasabi for now.
 5. **AntennaPod fork**: positions + subscriptions through the layer.
 6. **Voice fork**: audiobook positions.
 7. **TOTP**: fork of Aegis or a minimal client.
@@ -24,4 +27,8 @@
   Known gaps: state is rebuilt by replaying every segment on Open (no local
   cache or compaction yet); a removal cutoff is the remover's last-seen seq, so
   sync before removing; no key wrapping at rest yet (Secret() is plaintext).
-- [ ] 2. CLI on woodear
+- [x] 1b. peer sync — every device keeps a local copy; `Replicate` copies
+  missing files both ways; applied segments tracked as a set so out-of-order
+  arrival and gaps are fine; roster forks detected (`ErrRosterFork`). Tests:
+  sync through woodear, relay phone→fold→woodear, out-of-order, roster fork.
+- [ ] 2. CLI + serve on woodear

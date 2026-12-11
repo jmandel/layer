@@ -145,7 +145,7 @@ func TestStoreCannotTamperReplayOrForge(t *testing.T) {
 	ok(t, os.WriteFile(filepath.Join(dir, "0000000099.seg"), data, 0o600))
 	// A segment from an outsider whose keys aren't in the roster.
 	outsider := must(NewDevice("outsider"))
-	lo := &Layer{dev: outsider, store: store, roster: lp.roster, cards: map[string]Card{}, state: newState(), seen: map[string]int{}, clock: clock{now: time.Now}}
+	lo := &Layer{dev: outsider, store: store, roster: lp.roster, cards: map[string]Card{}, state: newState(), applied: map[string]map[int]bool{}, clock: clock{now: time.Now}}
 	lo.Set("c", "r", map[string]json.RawMessage{"f": raw("forged")})
 	ok(t, lo.Flush())
 	// Flip a byte in the real segment.

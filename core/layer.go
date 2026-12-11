@@ -24,8 +24,8 @@ type Layer struct {
 	cards  map[string]Card // every device ever in any roster version
 	state  *State
 	clock  clock
-	seen   map[string]int // device ID → highest segment seq applied
-	ownSeq int
+	applied map[string]map[int]bool // device ID → segment seqs applied (gaps allowed)
+	ownSeq  int
 	pending []Op
 
 	// Rejected collects segments that failed verification (tampering, a
@@ -63,7 +63,7 @@ func Create(dev *Device, store Store) (*Layer, error) {
 func Open(dev *Device, store Store, pinnedID string) (*Layer, error) {
 	l := &Layer{
 		dev: dev, store: store, pinned: pinnedID,
-		cards: map[string]Card{}, state: newState(), seen: map[string]int{},
+		cards: map[string]Card{}, state: newState(), applied: map[string]map[int]bool{},
 		clock: clock{now: time.Now},
 	}
 	if err := l.Sync(); err != nil {
@@ -75,7 +75,8 @@ func Open(dev *Device, store Store, pinnedID string) (*Layer, error) {
 func (l *Layer) State() *State   { return l.state }
 func (l *Layer) Roster() *Roster { return l.roster }
 
-// Sync follows roster updates and applies every new segment it can read.
+// Sync follows roster updates and applies every segment in the local copy it
+// hasn't applied yet, in any order (merging is per-field by stamp).
 func (l *Layer) Sync() error {
 	if err := l.syncRoster(); err != nil {
 		return err
@@ -91,20 +92,16 @@ func (l *Layer) Sync() error {
 		}
 		for _, name := range names {
 			seq, err := strconv.Atoi(strings.TrimSuffix(name, ".seg"))
-			if err != nil || seq <= l.seen[d] {
+			if err != nil || l.applied[d][seq] {
 				continue
 			}
 			if d == l.dev.ID() && seq > l.ownSeq {
 				l.ownSeq = seq
 			}
-			if err := l.applySegment(d, seq); err != nil {
-				if errors.Is(err, errNotForUs) {
-					l.seen[d] = seq
-					continue
-				}
+			if err := l.applySegment(d, seq); err != nil && !errors.Is(err, errNotForUs) {
 				l.Rejected = append(l.Rejected, fmt.Errorf("logs/%s/%s: %w", d, name, err))
 			}
-			l.seen[d] = seq
+			l.markApplied(d, seq)
 		}
 	}
 	return nil
@@ -255,7 +252,7 @@ func (l *Layer) writeSegment(ops []Op) error {
 		return err
 	}
 	l.ownSeq = seq
-	l.seen[l.dev.ID()] = seq
+	l.markApplied(l.dev.ID(), seq)
 	return nil
 }
 
@@ -291,7 +288,7 @@ func (l *Layer) RemoveDevice(id string) error {
 			return errors.New("not a member")
 		}
 		r.Devices = keep
-		r.Removed[id] = l.seen[id]
+		r.Removed[id] = l.lastApplied(id)
 		return nil
 	}, false)
 }
@@ -332,4 +329,32 @@ func (l *Layer) changeRoster(edit func(*Roster) error, snapshot bool) error {
 		return nil
 	}
 	return errors.New("roster kept changing; try again")
+}
+
+func (l *Layer) markApplied(device string, seq int) {
+	if l.applied[device] == nil {
+		l.applied[device] = map[int]bool{}
+	}
+	l.applied[device][seq] = true
+}
+
+func (l *Layer) lastApplied(device string) int {
+	last := 0
+	for seq := range l.applied[device] {
+		last = max(last, seq)
+	}
+	return last
+}
+
+// SyncWith exchanges files with a peer's copy (woodear, the other phone over
+// Bluetooth, a bucket...), then applies whatever arrived.
+func (l *Layer) SyncWith(peer Store) (Report, error) {
+	if err := l.Flush(); err != nil {
+		return Report{}, err
+	}
+	rep, err := Replicate(l.store, peer)
+	if err != nil {
+		return rep, err
+	}
+	return rep, l.Sync()
 }

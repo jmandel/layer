@@ -9,9 +9,9 @@ post-quantum security story, and good UX across a few devices.
 
 - **Post-quantum for anything that leaves a device.** Ciphertext stored anywhere
   is assumed copied forever ("harvest now, decrypt later").
-- **No servers to run.** Storage is a dumb folder (SFTP to a home machine over
-  Tailscale; later maybe a bucket). It never sees plaintext, names, or keys and
-  cannot forge changes.
+- **No servers to run.** Every device is a peer with its own copy; woodear is
+  the peer that's usually on (Tailscale only). No peer sees plaintext, names or
+  keys, and none can forge changes.
 - **Generalizes across apps.** One data model and one sync engine; each app adds
   only an adapter. First apps: AntennaPod (podcasts), Voice (audiobooks), then
   TOTP — different enough to prove the model.
@@ -21,8 +21,9 @@ post-quantum security story, and good UX across a few devices.
 ## Shape
 
 ```
- forked app ──(Android IPC)──▶ layer app ──▶ core (Go, gomobile) ──▶ store
-                                       woodear: core as CLI/daemon ──▶ store
+ forked app ──(Android IPC)──▶ layer app ── core (Go, gomobile) ── local copy
+                                                     │ sync: HTTP over Tailscale / Bluetooth
+                                  woodear: core as CLI + `layer serve` ── local copy
 ```
 
 - **core** (Go): keys, envelope, signed per-device logs, merge. Same code on
@@ -58,18 +59,42 @@ record writes a tombstone. Examples:
 
 ## Storage layout and sync
 
+Every device keeps a **local copy** of the files below; there is no central
+store. woodear is just a peer that's usually on.
+
 ```
-roster.json                       signed list of member devices (public keys only)
+roster/<version>.json             signed list of member devices (public keys only)
 logs/<device-id>/<seq>.seg        one device's changes, append-only
 ```
 
 - Each device appends only to its own folder, so no two devices ever write the
-  same file and the store needs no locking or merging.
+  same file. Files are immutable once written.
 - A segment is: header (device, seq) + changes, signed (Ed25519 + ML-DSA-65),
   then age-encrypted to every device in the roster at write time.
-- Sync = list each device's folder, fetch unseen segments, verify, merge.
-- Folder and file names are opaque IDs and counters; the store learns only the
-  number of devices, segment sizes and timing.
+- **Sync with any peer = copy the files each side is missing**, then apply
+  every not-yet-applied segment. Peers relay each other's segments without
+  being trusted: readers verify the author's signature themselves.
+- Arrival order doesn't matter. Each change carries the stamp from when it
+  was made (hybrid logical clock + device ID), and each field keeps the highest
+  stamp, so a late or out-of-order segment merges the same way. Devices track
+  exactly which segments they've applied, so gaps are fine.
+- Folder and file names are opaque IDs and counters; a peer that isn't a member
+  learns only the number of devices, segment sizes and timing.
+- **Roster changes (add/remove device) only while woodear is reachable.** Two
+  devices changing the roster while apart would fork it; replication detects
+  that (same path, different bytes) and reports it instead of merging.
+
+### When sync happens (no background listening on phones)
+
+| Peer | When | How |
+|---|---|---|
+| woodear | after a change (~5 s debounce), when an app opens, background sweep (~60 min, battery not low) | HTTP over Tailscale; one quick attempt, give up if unreachable |
+| other phone | nightly at a fixed time while charging; or the "sync with other phone" button | Bluetooth RFCOMM between phones paired once in Android settings; lower device ID listens, the other connects |
+
+Phones never hold a listener open in the background. The nightly window is a
+few minutes while plugged in, started by an exact alarm (needed for Android to
+allow background Bluetooth). Later options: a bucket as a travel mailbox; Wi-Fi
+Aware when both apps are on screen.
 
 ## Devices
 
