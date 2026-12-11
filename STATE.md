@@ -13,7 +13,7 @@
    charging + a button). No bucket/Wasabi for now.
 4. **AntennaPod fork**: positions + subscriptions through the layer.
 5. **Voice fork**: audiobook positions.
-6. **TOTP**: fork of Aegis or a minimal client.
+6. **Codes (TOTP)**: layer-native app, `android/totp`.
 7. **Unlock UX**: YubiKey NFC `hmac-secret` on phone, FIDO2 on woodear.
 
 ## Status
@@ -53,4 +53,16 @@
   `dev.mandel.layer.ACCESS`), Bluetooth RFCOMM sync that bridges to the same
   HTTP protocol (nightly 03:00 alarm while charging + a 2-minute button),
   test.ping records on the main screen.
-  Built and installed on both phones; on-device setup and sync not yet verified.
+  Verified 2026-12-11 on both phones over home Wi-Fi: test.ping records
+  written on each phone and on woodear appear on all three. Not yet verified:
+  Bluetooth phone-to-phone sync; sync over Tailscale away from home.
+- [x] 6. Codes — `android/totp` (dev.mandel.layer.totp). No setup: unlocks
+  with face/fingerprint (or PIN), reads/writes `totp.account`, per-phone
+  `totp.usage` (hour-of-week histogram → top-3 suggestions), `totp.logo`.
+  Imports: QR scan, QR image, otpauth link, manual, Aegis export (plain or
+  encrypted), Google Authenticator migration. `Names.tidy` cleans issuer/label.
+  Logos: layer `totp.logo` first (fetched on woodear by `tools/fetch-logos`;
+  `layer set totp.logo <key> domain=|url=` to steer it), then the bundled
+  aegis-icons pack (`totp/tools/build-icons.sh`), then a letter.
+  Debug-only UI review: `adb shell run-as dev.mandel.layer.totp touch
+  files/allow-screenshots` lifts FLAG_SECURE (remove it afterwards).
