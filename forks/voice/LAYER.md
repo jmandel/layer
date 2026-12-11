@@ -14,7 +14,7 @@ Keep these few, so `git subtree pull` merges cleanly. Each is marked `layer fork
 
 | File | Change |
 |---|---|
-| `settings.gradle.kts` | `include(":layer")` at the end |
+| `settings.gradle.kts` | at the end: `include(":layer")`; build scans never published (they carry local paths) |
 | `app/build.gradle.kts` | `applicationId = "dev.mandel.voice"`; `implementation(projects.layer)` |
 | `app/src/main/res/xml/shortcuts.xml` | launcher shortcut targets `dev.mandel.voice` |
 
