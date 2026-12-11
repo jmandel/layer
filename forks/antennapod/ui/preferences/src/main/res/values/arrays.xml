@@ -198,6 +198,18 @@
         <item>RANDOM</item>
     </string-array>
 
+    <string-array name="user_agent_entries">
+        <item>@string/pref_user_agent_default</item>
+        <item>@string/pref_user_agent_none</item>
+        <item>@string/pref_user_agent_browser</item>
+    </string-array>
+
+    <string-array name="user_agent_values">
+        <item>default</item>
+        <item>none</item>
+        <item>browser</item>
+    </string-array>
+
     <string-array name="episode_cleanup_values">
         <item>-3</item>
         <item>-1</item>

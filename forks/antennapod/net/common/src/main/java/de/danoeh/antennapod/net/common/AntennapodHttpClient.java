@@ -64,6 +64,7 @@ public class AntennapodHttpClient {
         OkHttpClient.Builder builder = new OkHttpClient.Builder();
         builder.interceptors().add(new BasicAuthorizationInterceptor());
         builder.interceptors().add(new UserAgentInterceptor());
+        builder.networkInterceptors().add(new UserAgentChoiceInterceptor());
 
         // set cookie handler
         CookieManager cm = new CookieManager();

@@ -1,0 +1,37 @@
+// The layer client library (android/client in the monorepo), built with this
+// project's AGP and Kotlin. Its sources are used in place, not copied; only
+// this build file is fork-specific, because android/client's own build file
+// targets the main android/ build (AGP 8, the separate Kotlin plugin).
+plugins {
+    alias(libs.plugins.android.library)
+}
+
+def clientDir = rootProject.file("../../android/client")
+
+android {
+    namespace "dev.mandel.layer.client"
+    compileSdk 36
+    enableKotlin true
+
+    defaultConfig {
+        minSdk 29
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_21
+        targetCompatibility JavaVersion.VERSION_21
+    }
+
+    sourceSets {
+        main {
+            manifest.srcFile new File(clientDir, "src/main/AndroidManifest.xml")
+            java.srcDirs = [new File(clientDir, "src/main/java")]
+            kotlin.srcDirs = [new File(clientDir, "src/main/java")]
+        }
+    }
+}
+
+dependencies {
+    implementation "androidx.lifecycle:lifecycle-common:2.8.7"
+    implementation libs.androidx.core.ktx
+}

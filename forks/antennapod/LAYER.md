@@ -1,0 +1,183 @@
+# AntennaPod L: the layer fork
+
+Upstream AntennaPod 3.13.0 (`git subtree`, squashed) with two additions:
+
+- **Layer sync**: subscriptions, episode progress and the queue are kept in
+  the layer (see the monorepo's DESIGN.md), so both phones and woodear share
+  them.
+- **User agent setting**: Settings → Downloads → User agent: AntennaPod
+  default, none, or a desktop Chrome string. Some podcast hosts insert
+  different (or fewer) ads depending on the user agent.
+
+It installs beside upstream AntennaPod: application id `dev.mandel.antennapod`,
+name "AntennaPod L", provider authority `dev.mandel.antennapod.provider`.
+
+## Build
+
+AntennaPod needs JDK 21 and its own Gradle (9.x, AGP 9). From `forks/antennapod`:
+
+    echo "sdk.dir=$HOME/Android/Sdk" > local.properties   # once
+    JAVA_HOME=/usr/lib/jvm/java-21-openjdk ./gradlew :app:assembleFreeDebug
+    # → app/build/outputs/apk/free/debug/app-free-debug.apk
+    JAVA_HOME=/usr/lib/jvm/java-21-openjdk ./gradlew :layer:sync:testFreeDebugUnitTest
+
+Debug builds are the ones to install. They are signed with
+`~/.android/debug.keystore`, like the layer app; the layer's provider only
+admits apps signed with the same key. (Release builds are set to the debug key
+too.) The free flavour has no Google services; play works the same.
+
+## What changed, file by file
+
+New, fork-only:
+
+| Path | What |
+|---|---|
+| `layer/client/build.gradle` | Builds `android/client` (the shared layer client library) from its sources in place, with this project's AGP 9 and built-in Kotlin. Its own build file targets the main `android/` build (AGP 8, separate Kotlin plugin), so the fork can't include it directly; only this build file is fork-specific, the code isn't copied. |
+| `layer/sync/` | The sync bridge (Kotlin, package `dev.mandel.antennapod.layer`): `LayerSync` (passes, triggers, applying changes), `Merge.kt` (three-way merge, sort keys; pure, unit-tested), `Store.kt` (record ids, per-collection base files), `LayerSyncQueue` (hook, below), `Screens` (on-screen sync). |
+| `layer/fork.gradle` | Application id, app name, provider authority, minSdk 29 (the client library's), debug signing for release, and the `:layer:sync` dependency. |
+| `net/common/.../UserAgentChoiceInterceptor.java` | The user-agent setting. |
+| `LAYER.md` | This file. |
+
+Upstream files touched (each a line or a few):
+
+| File | Change |
+|---|---|
+| `settings.gradle` | `include ':layer:client'`, `include ':layer:sync'` |
+| `app/build.gradle` | `apply from: "../layer/fork.gradle"` at the end |
+| `app/.../ClientConfigurator.java` | `SynchronizationQueue.setInstance(LayerSync.start(context, new SynchronizationQueueImpl(context)))` (+ import) |
+| `net/common/.../AntennapodHttpClient.java` | adds `UserAgentChoiceInterceptor` as a network interceptor |
+| `storage/preferences/.../UserPreferences.java` | `PREF_USER_AGENT`, `getUserAgentMode()` |
+| `ui/preferences/res/xml/preferences_downloads.xml`, `res/values/arrays.xml` | the list preference and its values |
+| `ui/i18n/res/values/strings.xml` | five English strings (no translations) |
+
+## Layer sync
+
+### Where it hooks in
+
+AntennaPod's own sync (gpodder.net / Nextcloud) has two halves:
+`ISyncService`, a protocol for "changes since timestamp" run by a WorkManager
+job, and `SynchronizationQueue`, the hook its database and player call when
+something sync-worthy happens.
+
+`ISyncService` is a poor fit for the layer, so it isn't used:
+
+- It's a delta protocol with server timestamps; the layer is merged state
+  with per-field last-writer-wins, and offers no "changes since".
+- It carries no queue, and episode state only as gpodder PLAY actions in whole
+  seconds; "played" is inferred from position near the end, and marking an
+  episode unplayed doesn't travel.
+- Incoming changes would only apply when its job runs (network constraints,
+  20 s to 2 min debounce), not when the layer announces them.
+- It is one provider at a time, selected in the sync settings UI, so it would
+  replace gpodder.net rather than sit beside it, and need UI changes.
+
+`SynchronizationQueue` is a good fit as a trigger: it's called exactly on
+playback pause/stop/end (after the position is saved), on played marks, and on
+subscribe/unsubscribe. `LayerSyncQueue` wraps the upstream instance, passes
+every call through unchanged (gpodder.net/Nextcloud keep working), and asks
+`LayerSync` for a pass. Queue and item changes that don't go through it are
+picked up from AntennaPod's EventBus events (`QueueEvent`, `FeedItemEvent`,
+`FeedListUpdateEvent`, `FeedUpdateRunningEvent`).
+
+### Collections and shapes
+
+Record ids are the first 16 hex digits of SHA-256, so URLs and GUIDs of any
+length fit (`Keys`).
+
+| Collection | Id | Fields |
+|---|---|---|
+| `antennapod.feed` | hash(feed URL) | `url`, `title`, `archived` (bool). Delete = unsubscribed. |
+| `antennapod.ep.<feed id>` | hash("g:"+GUID), else hash("u:"+media URL) | `pos` (ms), `played` (bool), `playedAt` (ms, the history date). Never deleted. |
+| `antennapod.queue` | `<feed id>.<episode id>` | `sort` (sort key), `title`, `podcast`. Delete = removed from queue. |
+
+- Episodes are one collection per podcast so each `list` stays small (Binder
+  calls are limited to 1 MB) and a change to one podcast only re-reads that one.
+- Episodes nobody has touched (not played, position 0) have no record.
+- `played` and `pos` are separate fields, so "marked played on one phone" and
+  "listened further on the other" both survive. The inbox ("new") flag stays
+  per device; an episode started elsewhere leaves the inbox here.
+- The queue is one record per entry ordered by `sort` (strings over 0-9a-z,
+  there is always room between two). Moving an episode rewrites only its own
+  key; a reorder keeps the longest run of already-ordered keys.
+- Trash names subscriptions by title/URL and queue entries by episode title /
+  podcast (`LayerClient.describe`). Restoring one re-subscribes / re-queues it.
+
+### How a pass works
+
+Each pass runs on one background thread: 3 s after a local change (10 s at
+most under a stream of changes), 0.3 s after the layer announces a change, and
+a full pass at start and after every feed refresh. For each record it merges
+three versions: AntennaPod's database (local), the layer (remote), and the
+**base**, what both agreed at the end of the last pass, kept per collection in
+`files/layer/<collection>.json`.
+
+- A field that differs between local and base was changed here: it is written
+  to the layer (only if the layer's value differs).
+- Otherwise the layer's value is applied to the database. After that, local
+  equals base equals remote, so nothing is written back: changes don't echo.
+- A collection with no base file yet (first sync on this device, e.g. a new
+  subscription) takes the layer's value wherever the layer has one, so
+  importing old data on a second phone can't overwrite newer progress.
+- Safety: a subscription missing from the layer only unsubscribes if the layer
+  has a tombstone for it, and a missing episode record never resets progress,
+  so a reset or empty layer re-seeds from the phone instead of wiping it.
+- The episode that is playing keeps its local position.
+
+Writes go out with `LayerClient.batch` (one segment per 200 records). Changes
+are applied with AntennaPod's own `DBWriter` calls, which post its usual
+events, so lists, queue and player screens update themselves:
+`setItemList` (progress), `addQueueItemAt` / `removeQueueItem` /
+`moveQueueItem` (queue), `deleteFeed` / `setFeedState` /
+`FeedDatabaseWriter.updateFeed` + refresh (subscriptions).
+
+While any AntennaPod screen is on, `Screens` holds a `LayerSession`, so the
+layer syncs every 15 s; touches keep it going. In the background, changes go
+out through the layer app's push-after-write and come in with its hourly sweep;
+`LayerSync` observes the layer's provider app-wide, so they apply whenever
+AntennaPod's process is alive (e.g. while playing).
+
+## First run: bringing in upstream AntennaPod's data
+
+Do this on one phone (the one with the most current state):
+
+1. Upstream AntennaPod: Settings → Backup & restore → Database export.
+2. Install AntennaPod L (the layer app must be installed and joined).
+3. AntennaPod L: Settings → Backup & restore → Database import, pick the file.
+   AntennaPod restarts; the first pass writes every subscription, every played
+   or started episode and the queue to the layer.
+
+On the other phone, just install AntennaPod L and open it: it subscribes to
+everything from the layer, refreshes the feeds, and applies progress and the
+queue as the episodes appear. Importing a database there too is harmless: on a
+first sync the layer's values win, and local-only items are added.
+
+OPML import also works for subscriptions only (no progress).
+
+## Updating from upstream
+
+From the monorepo root:
+
+    git subtree pull --prefix forks/antennapod https://github.com/AntennaPod/AntennaPod.git <tag> --squash
+
+Conflicts can only be in the upstream files listed above. Then check:
+
+- `SynchronizationQueue` still has the same abstract methods (`LayerSyncQueue`
+  must override all of them), and is still called on pause/end and played marks.
+- `DBWriter` / `DBReader` / `FeedDatabaseWriter` signatures used by `LayerSync`.
+- `common.gradle` / `libs.versions.toml` changes that `layer/*/build.gradle`
+  should follow (compileSdk, Java version, AGP Kotlin support).
+
+## Open issues
+
+- Seeking while paused isn't saved by AntennaPod until playback resumes or
+  stops, so it isn't synced until then either.
+- If the episode is loaded (paused) in the player when another phone's
+  position arrives, the database is updated but the player may still hold its
+  old position until the episode is reloaded. To verify on device.
+- A podcast whose feed URL changes (permanent redirect) looks like an
+  unsubscribe plus a new subscription: the other phone re-subscribes under the
+  new URL (losing its downloads of that podcast); progress carries over from
+  the phone that saw the redirect.
+- Streaming playback (ExoPlayer) still uses AntennaPod's user agent; the
+  setting covers feed refreshes, episode downloads and images.
+- No in-app sync status or link to the layer's Trash yet.

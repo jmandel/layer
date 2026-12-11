@@ -109,6 +109,7 @@ public abstract class UserPreferences {
     private static final String PREF_PROXY_PORT = "prefProxyPort";
     private static final String PREF_PROXY_USER = "prefProxyUser";
     private static final String PREF_PROXY_PASSWORD = "prefProxyPassword";
+    public static final String PREF_USER_AGENT = "prefUserAgent";
 
     // Services
     private static final String PREF_GPODNET_NOTIFICATIONS = "pref_gpodnet_notifications";
@@ -611,6 +612,10 @@ public abstract class UserPreferences {
             editor.putString(PREF_PROXY_PASSWORD, config.password);
         }
         editor.apply();
+    }
+
+    public static String getUserAgentMode() {
+        return prefs.getString(PREF_USER_AGENT, "default");
     }
 
     public static ProxyConfig getProxyConfig() {

@@ -59,3 +59,6 @@ include ':ui:preferences'
 include ':ui:statistics'
 include ':ui:widget'
 include ':ui:transcript'
+
+include ':layer:client'
+include ':layer:sync'

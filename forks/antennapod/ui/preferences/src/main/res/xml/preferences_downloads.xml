@@ -51,5 +51,12 @@
                 android:key="prefProxy"
                 android:summary="@string/pref_proxy_sum"
                 android:title="@string/pref_proxy_title"/>
+        <de.danoeh.antennapod.ui.preferences.preference.MaterialListPreference
+                android:entryValues="@array/user_agent_values"
+                android:entries="@array/user_agent_entries"
+                android:key="prefUserAgent"
+                android:title="@string/pref_user_agent_title"
+                android:summary="@string/pref_user_agent_sum"
+                android:defaultValue="default"/>
     </PreferenceCategory>
 </PreferenceScreen>

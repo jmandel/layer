@@ -1,0 +1,30 @@
+// Fork identity and layer wiring, applied at the end of app/build.gradle (see LAYER.md).
+// Kept here so upstream's build file changes by one line only.
+android {
+    defaultConfig {
+        // Installs beside upstream AntennaPod (de.danoeh.antennapod).
+        applicationId "dev.mandel.antennapod"
+        // The layer client library needs Android 10.
+        minSdk 29
+    }
+
+    buildTypes {
+        debug {
+            // Same id for debug builds: these are the builds that get installed,
+            // signed with ~/.android/debug.keystore like the layer app.
+            applicationIdSuffix = null
+            resValue "string", "app_name", "AntennaPod L"
+            resValue "string", "provider_authority", "dev.mandel.antennapod.provider"
+        }
+        release {
+            resValue "string", "app_name", "AntennaPod L"
+            resValue "string", "provider_authority", "dev.mandel.antennapod.provider"
+            // The layer's provider only admits apps signed with the layer app's key.
+            signingConfig signingConfigs.debug
+        }
+    }
+}
+
+dependencies {
+    implementation project(':layer:sync')
+}
