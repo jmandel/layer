@@ -67,6 +67,17 @@
   Verified 2026-12-11 on both phones over home Wi-Fi: test.ping records
   written on each phone and on woodear appear on all three. Not yet verified:
   Bluetooth phone-to-phone sync; sync over Tailscale away from home.
+- [~] 4. AntennaPod fork — `forks/antennapod` (upstream 3.13.0 subtree,
+  `dev.mandel.antennapod`, "AntennaPod L"); details in its LAYER.md. Syncs
+  subscriptions (`antennapod.feed`), per-episode position / played / history
+  date (`antennapod.ep.<feed>`) and the queue with sort keys
+  (`antennapod.queue`) by a three-way merge against a per-collection base;
+  hooks AntennaPod's `SynchronizationQueue` + EventBus events. Plus a
+  User-Agent setting (default / none / desktop Chrome) for feeds and
+  downloads. Build: JDK 21, `./gradlew :app:assembleFreeDebug`. Unit tests
+  cover the merge, sort keys and list ordering. The client gained
+  `LayerClient.batch` (provider method `batch`; falls back to per-record calls
+  on an older layer app). Not yet verified on device.
 - [~] 5. Voice L — `forks/voice` (subtree of Voice 26.12.5, `dev.mandel.voice`,
   AGP 9.5 / Kotlin 2.5 / JDK 25 toolchain). Module `:layer` syncs
   `voice.position/<book key>` {file, ms, playedAt, speed} and

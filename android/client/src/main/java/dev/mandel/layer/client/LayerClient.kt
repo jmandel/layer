@@ -37,6 +37,31 @@ class LayerClient(ctx: Context) {
         call("delete", "$coll/$id")
     }
 
+    /** One write in a [batch]: set [fields] of a record, or delete it when [fields] is null. */
+    data class Write(val coll: String, val id: String, val fields: JSONObject?)
+
+    /**
+     * Many writes as one change: one segment and one push per [BATCH_MAX] writes
+     * instead of one per record. For bulk work (a first import, a whole queue).
+     */
+    fun batch(writes: List<Write>) {
+        for (chunk in writes.chunked(BATCH_MAX)) {
+            val a = JSONArray()
+            for (w in chunk) {
+                val o = JSONObject().put("coll", w.coll).put("id", w.id)
+                if (w.fields == null) o.put("delete", true) else o.put("fields", w.fields)
+                a.put(o)
+            }
+            try {
+                call("batch", null, Bundle().apply { putString("json", a.toString()) })
+            } catch (e: LayerError) {
+                // A layer app from before batch existed: one call per write.
+                if (e.message?.contains("unknown method") != true) throw e
+                for (w in chunk) if (w.fields == null) delete(w.coll, w.id) else set(w.coll, w.id, w.fields)
+            }
+        }
+    }
+
     /** Deleted records with their last values, newest first, for undo / "recently deleted". */
     fun deleted(coll: String): List<Removed> {
         val a = JSONArray(call("deleted", coll).getString("json") ?: "[]")
@@ -86,6 +111,8 @@ class LayerClient(ctx: Context) {
             .setClassName("dev.mandel.layer", "dev.mandel.layer.TrashActivity")
             .putExtra("colls", colls.joinToString(","))
 
+        /** Writes per batch call; keeps each IPC well under Binder's 1 MB limit. */
+        const val BATCH_MAX = 200
         const val AUTHORITY = "dev.mandel.layer.provider"
         val PROVIDER: Uri = Uri.parse("content://$AUTHORITY")
         fun uri(coll: String): Uri = Uri.parse("content://$AUTHORITY/$coll")

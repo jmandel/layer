@@ -1,0 +1,40 @@
+// Layer sync for AntennaPod (see LAYER.md). Kotlin, built with AGP 9's built-in Kotlin.
+plugins {
+    alias(libs.plugins.android.library)
+}
+apply from: "../../playFlavor.gradle"
+
+android {
+    namespace "dev.mandel.antennapod.layer"
+    compileSdk 36
+    enableKotlin true
+
+    defaultConfig {
+        minSdk 29
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_21
+        targetCompatibility JavaVersion.VERSION_21
+    }
+
+    sourceSets {
+        main.kotlin.srcDirs += "src/main/java"
+        test.kotlin.srcDirs += "src/test/java"
+    }
+}
+
+dependencies {
+    api project(':layer:client')
+    implementation project(':event')
+    implementation project(':model')
+    implementation project(':net:download:service-interface')
+    implementation project(':net:sync:service-interface')
+    implementation project(':storage:database')
+    implementation project(':storage:preferences')
+
+    implementation "androidx.lifecycle:lifecycle-common:2.8.7"
+    implementation libs.eventbus
+
+    testImplementation libs.junit
+}

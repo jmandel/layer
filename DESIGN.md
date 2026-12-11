@@ -53,7 +53,7 @@ Everything is **collections of records with fields**:
 ordered by a hybrid logical clock, with the device ID breaking ties. Deleting a
 record writes a tombstone. Examples:
 
-- `antennapod.position / <episode guid> / {ms, played, updated}`
+- `antennapod.ep.<feed> / <episode> / {pos, played, playedAt}`
 - `voice.position / <book id> / {chapter, ms}`
 - `totp.account / <random id> / {issuer, label, secret, digits, period}`
 
@@ -95,6 +95,48 @@ Phones never hold a listener open in the background. The nightly window is a
 few minutes while plugged in, started by an exact alarm (needed for Android to
 allow background Bluetooth). Later options: a bucket as a travel mailbox; Wi-Fi
 Aware when both apps are on screen.
+
+## Adding an app
+
+An app (new, or a fork) talks to the layer only through `android/client`.
+
+- **Build**: depend on `android/client`. In the `android/` build that's
+  `project(":client")`. A fork with its own Gradle build adds a small module
+  that compiles the client's sources in place with the fork's AGP/Kotlin
+  (see `forks/antennapod/layer/client/build.gradle`); don't copy the code.
+  Sign with the same key as the layer app (debug keystore today): the
+  provider is guarded by a signature permission, which the client's manifest
+  requests.
+- **On screen**: attach a `LayerSession` to each activity (a fork can do it
+  for every activity from `ActivityLifecycleCallbacks` without touching
+  upstream activities) and renew it on touches. Never schedule syncs.
+- **Changes in**: observe `LayerClient.uri(coll)` (or the provider root with
+  descendants, for dynamic collection names) and reload or apply. The
+  observer also fires for the app's own writes, so applying must be idempotent.
+- **Changes out**: write when the user's change settles (pause, stop, a
+  finished edit), not on every tick. Use `LayerClient.batch` for bulk writes
+  (one segment per batch instead of one per record).
+- **Echo**: write a field only when it differs from what the layer holds. A
+  fork whose app keeps its own database keeps a per-collection *base* (what
+  app and layer agreed last time) and merges three ways: changed locally since
+  base → write; else take the layer's value (see the AntennaPod fork).
+- **Destructive merges need evidence**: treat a missing record as "the layer
+  doesn't know", not "deleted", unless there's a tombstone
+  (`LayerClient.deleted`), so a reset layer re-seeds from the app instead of
+  wiping it.
+- **Trash**: call `LayerClient.describe` for collections users delete records
+  from, so the layer's Trash can name them.
+
+Data shapes that merge well under last-writer-wins per field:
+
+| Need | Shape | Example |
+|---|---|---|
+| User-edited attributes | one record, one field per attribute | `totp.account`, `antennapod.ep.*` {pos, played, playedAt} |
+| Counters, histograms | one record per device, summed on read | `totp.usage/<id>~<device>` |
+| Sets | one record per member; delete = remove | `antennapod.feed`, `antennapod.queue` |
+| Ordered lists | one record per member with a string sort key; a move rewrites one key | `antennapod.queue` {sort} |
+| Big collections | split by a natural owner so each `list` stays well under Binder's 1 MB | `antennapod.ep.<feed>` |
+| Long or odd ids | a short hash of the natural key | AntennaPod feed URL, GUID |
 
 ## Helpers on woodear
 
