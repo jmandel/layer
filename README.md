@@ -1,0 +1,32 @@
+# layer
+
+Personal sync for app state across my own devices: phones and a desktop
+("woodear") that is always on. There's no cloud service. Each device keeps a full
+copy. Every change is a signed, encrypted segment that any device can relay.
+Merging is last-writer-wins per field.
+
+- Crypto: age hybrid ML-KEM-768 + X25519 recipients; segments signed with
+  Ed25519 and ML-DSA-65.
+- Transport: HTTP between devices on the LAN or Tailscale, with signed
+  requests. Phone to phone over Bluetooth.
+- Apps reach the layer through an Android content provider. A shared client
+  library gives each app the same sync behaviour: sync while on screen, push
+  shortly after a change, and reload when another device's change arrives.
+
+## Layout
+
+| Path | What |
+|---|---|
+| `core/` | Go: devices, roster, segments, merge, peer sync, `layer` CLI, gomobile API |
+| `android/app` | The Layer app: device key in the Android Keystore, sync scheduling, provider, Trash |
+| `android/client` | Library every layer app links (`LayerClient`, `LayerSession`) |
+| `android/totp` | Codes: TOTP app built on the layer |
+| `deploy/` | systemd user units for `layer serve` and the helpers on the desktop |
+| `tools/` | Desktop helpers (e.g. logo fetching) and the end-to-end sync test |
+| `forks/` | Forked third-party apps with layer support (each keeps its upstream license) |
+
+[DESIGN.md](DESIGN.md) covers the design. [STATE.md](STATE.md) tracks what's
+built and verified.
+
+This is personal software. It's built for one person's devices, and it's
+public in case the ideas are useful.
