@@ -1,0 +1,53 @@
+#!/bin/bash
+# Time an edit from phone A → woodear → phone B through the real apps.
+#   tools/e2e-sync SERIAL_A SERIAL_B
+# Needs debug builds of the layer app on both phones (E2eReceiver) and the
+# woodear `layer` CLI. Writes only test.e2e records.
+#
+# Measures, for one edit on A:
+#   push     A → woodear (Layer pushes ~5 s after a change)
+#   on-screen  B shows it while an app is on screen (B syncs every 15 s)
+#   on-open    B gets a second edit when an app opens (one sync on open)
+set -euo pipefail
+A=$1 B=$2
+rx() { # serial op [extras...] → result data
+  local s=$1; shift
+  adb -s "$s" shell am broadcast --include-stopped-packages -f 0x10000000 -n dev.mandel.layer/.E2eReceiver "$@" \
+    | sed -n 's/.*data="\(.*\)"$/\1/p'
+}
+now() { date +%s.%N; }
+since() { python3 -c "print(f'{$(now)-$1:.1f}')"; }
+wait_for() { # description timeout-s command... (until its output contains $want)
+  local t0=$(now) limit=$2; shift 2
+  while :; do
+    out=$("$@" 2>/dev/null || true)
+    [[ "$out" == *"$want"* ]] && return 0
+    (( $(python3 -c "print(int($(now)-$t0 > $limit))") )) && return 1
+    sleep 0.5
+  done
+}
+fail() { echo "FAIL: $*"; exit 1; }
+
+run=$(date +%s)
+rx "$B" --es op unwatch >/dev/null
+
+# 1. B "on screen", edit on A.
+rx "$B" --es op watch --es lease 120000 >/dev/null
+want="on-screen-$run"
+t0=$(now)
+[ "$(rx "$A" --es op set --es id run --es value "$want")" = ok ] || fail "set on A"
+wait_for woodear 30 layer get test.e2e run || fail "woodear never got it (30 s)"
+echo "push      A → woodear       $(since "$t0") s"
+wait_for B 45 rx "$B" --es op get --es id run || fail "B (on screen) never got it (45 s)"
+echo "on-screen A → woodear → B   $(since "$t0") s"
+rx "$B" --es op unwatch >/dev/null
+
+# 2. B "opens an app" after the edit reached woodear.
+want="on-open-$run"
+[ "$(rx "$A" --es op set --es id run --es value "$want")" = ok ] || fail "set on A"
+wait_for woodear 30 layer get test.e2e run || fail "woodear never got the 2nd edit"
+t1=$(now)
+rx "$B" --es op sync >/dev/null
+[[ "$(rx "$B" --es op get --es id run)" == *"$want"* ]] || fail "B didn't have it right after opening"
+echo "on-open   sync on open       $(since "$t1") s"
+echo PASS

@@ -162,15 +162,29 @@ object Layer {
     /** Pseudo-collection notified after every sync attempt, for apps' offline indicators. */
     const val SYNC_STATUS = "_sync"
     private const val WATCH_EVERY_MS = 15_000L
+    private const val PUSH_AFTER_MS = 3_000L
 
-    /** After a local change: write it locally soon, push to woodear ~5 s later. */
+    /**
+     * After a local change: push to woodear 3 s later from this process (it's
+     * running: an app just called it), batching a burst of writes. A WorkManager
+     * job a minute out is the fallback if that push fails (offline) or the
+     * process dies; JobScheduler throttles quick repeated jobs, so it can't be
+     * the main path.
+     */
+    @Synchronized
     fun onChange() {
+        pushTask?.cancel(false)
+        pushTask = watcher.schedule({
+            if (syncNow().isSuccess) WorkManager.getInstance(ctx).cancelUniqueWork("push")
+        }, PUSH_AFTER_MS, TimeUnit.MILLISECONDS)
         val req = OneTimeWorkRequestBuilder<SyncWorker>()
-            .setInitialDelay(5, TimeUnit.SECONDS)
+            .setInitialDelay(60, TimeUnit.SECONDS)
             .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
             .build()
         WorkManager.getInstance(ctx).enqueueUniqueWork("push", ExistingWorkPolicy.REPLACE, req)
     }
+
+    private var pushTask: ScheduledFuture<*>? = null
 
     /** Hourly safety-net sweep, only online and with battery not low. */
     fun schedulePeriodic() {
