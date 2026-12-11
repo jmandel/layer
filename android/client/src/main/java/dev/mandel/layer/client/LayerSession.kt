@@ -1,6 +1,11 @@
 package dev.mandel.layer.client
 
 import android.app.Activity
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.content.ServiceConnection
+import android.os.IBinder
 import android.database.ContentObserver
 import android.os.Handler
 import android.os.Looper
@@ -30,6 +35,7 @@ class LayerSession(
     private val onStatus: (LayerClient.SyncStatus) -> Unit = {},
     private val onChange: () -> Unit,
 ) : DefaultLifecycleObserver {
+    private val app = activity.applicationContext
     private val client = LayerClient(activity)
     private val cr = activity.applicationContext.contentResolver
     private val main = Handler(Looper.getMainLooper())
@@ -47,8 +53,22 @@ class LayerSession(
         }
     }
 
+    // Lends this app's network access to the layer process while on screen
+    // (Android 17 blocks background processes' network; see WatchService).
+    private val conn = object : ServiceConnection {
+        override fun onServiceConnected(name: ComponentName?, service: IBinder?) {}
+        override fun onServiceDisconnected(name: ComponentName?) {}
+    }
+    private var bound = false
+
     override fun onResume(owner: LifecycleOwner) {
         onScreen = true
+        bound = runCatching {
+            app.bindService(
+                Intent().setClassName("dev.mandel.layer", "dev.mandel.layer.WatchService"), conn,
+                Context.BIND_AUTO_CREATE or Context.BIND_INCLUDE_CAPABILITIES,
+            )
+        }.getOrDefault(false)
         for (c in colls) runCatching { cr.registerContentObserver(LayerClient.uri(c), false, observer) }
         runCatching { cr.registerContentObserver(LayerClient.uri("_sync"), false, statusObserver) }
         statusObserver.onChange(false)
@@ -58,6 +78,8 @@ class LayerSession(
 
     override fun onPause(owner: LifecycleOwner) {
         onScreen = false
+        if (bound) runCatching { app.unbindService(conn) }
+        bound = false
         cr.unregisterContentObserver(observer)
         cr.unregisterContentObserver(statusObserver)
         io.execute { runCatching { client.unwatch() } }

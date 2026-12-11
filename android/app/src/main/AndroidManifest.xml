@@ -46,6 +46,11 @@
             android:permission="dev.mandel.layer.ACCESS" />
 
         <service
+            android:name=".WatchService"
+            android:exported="true"
+            android:permission="dev.mandel.layer.ACCESS" />
+
+        <service
             android:name=".BtSyncService"
             android:exported="false"
             android:foregroundServiceType="connectedDevice" />
