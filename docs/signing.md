@@ -93,9 +93,14 @@ the usual place (`build/outputs/apk/...`).
 
 Check an APK: `apksigner verify --print-certs -v app.apk` (one signer, the
 layer key, v3) and `apksigner lineage --in app.apk --print-certs` (two
-signers). On a phone, `adb shell dumpsys package <pkg>` shows
-`signatures=PackageSignatures{… version:3, signatures:[…], past signatures:[…
-flags: 17]}` (17 = installed-data + permission... see below).
+signers). On a phone, `adb shell dumpsys package <pkg> | grep signatures=`
+shows, for an app on the layer key:
+
+    signatures=PackageSignatures{… version:3, signatures:[c07db934], past signatures:[f5ada221 flags: 17, c07db934 flags: 17]}
+
+and for one still on the debug key `version:2, signatures:[f5ada221], past
+signatures:[]`. The flags are hex: 0x17 = installed-data (1), shared-uid (2),
+permission (4), auth (0x10); no rollback (8).
 
 ## Back up
 
@@ -152,10 +157,11 @@ After a leak, the leaked key keeps its capabilities in the lineage (the
 platform trusts every ancestor). Reduce them: `apksigner lineage --in
 lineage.bin --out lineage2.bin --signer --ks <leaked key> --set-permission false
 --set-shared-uid false --set-auth false` (installed-data must stay true for
-the update path; phones take the reduced capabilities with the next update
-of each app). The same command, run with `~/.android/debug.keystore` as the
-signer, drops the old debug key's permission trust once every app is on the
-layer key.
+the update path; phones should take the reduced capabilities with the next
+update of each app; not tried yet). The same command, run with
+`~/.android/debug.keystore` as the signer, would drop the old debug key's
+permission trust once every app is on the layer key. A leaked older key can't
+replace an installed app on a newer key either way (no rollback capability).
 
 ## Rolling out (first time)
 
@@ -168,4 +174,29 @@ uninstall):
    DingDong, Nightstand.
 
 Each install must report `Success`; `INSTALL_FAILED_UPDATE_INCOMPATIBLE`
-means the APK wasn't signed with the lineage (stop; don't uninstall).
+means the APK wasn't signed with the lineage (stop; don't uninstall). After
+`dumpsys package <pkg>` shows `version:3, signatures:[c07db934]`, a
+debug-signed build (e.g. from a branch older than this change) can no longer
+be installed over that app: it fails with `INSTALL_FAILED_UPDATE_INCOMPATIBLE`.
+Rebase such a branch and rebuild.
+
+## Verified on an emulator (2026-12-12)
+
+API 37 x86_64 emulator, scratch layer served from woodear, debug-key builds
+of Layer and Codes from main before this change, layer-key builds after it.
+
+- Layer first: old Layer + old Codes with state (Layer device key, a
+  `test.sig` record written through `E2eReceiver`, a Codes vault created and
+  an account added through the provider). `adb install -r` the new Layer:
+  `Success`; same `device.key.wrapped` and card (the card is re-derived
+  through the Keystore-unwrapped key), old records readable, new ones
+  writable; old-key Codes still `dev.mandel.layer.ACCESS: granted=true` and
+  added an account through the new-key Layer, which reached the scratch
+  layer. Then the new Codes: `Success`, vault still open without set-up
+  (its Keystore identity survived), accounts present, another added.
+- Codes first: the same from a clean start, new Codes over old Layer (adds an
+  account through the old-key provider), then the new Layer.
+- Debug-signed Layer over the layer-key Layer: refused
+  (`INSTALL_FAILED_UPDATE_INCOMPATIBLE`), as intended.
+- Fresh installs of new-key Pass, Layer and Codes: `Success`, permission
+  granted, Layer creates its device key.

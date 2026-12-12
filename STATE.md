@@ -177,3 +177,13 @@
   extras (paged, 100 per page); emulator-verified with a debug-only
   `files/fake-headphones` flag. Build: `cd apps/dingdong && ./gradlew
   :app:assembleDebug :nightstand:assembleDebug`.
+- [~] 11. App signing — every app is signed with the layer key (EC P-256,
+  `~/.config/layer-signing` on woodear) plus an APK v3 rotation lineage from
+  the old debug key, by the `dev.mandel.layer-signing` Gradle plugin
+  (`tools/layer-signing`) in all four builds; builds fail without the key.
+  DingDong minSdk 26 → 28 (v3-only APKs). Emulator-verified 2026-12-12:
+  updates in place in both orders (Layer first, Codes first), Keystore keys
+  and data kept, `dev.mandel.layer.ACCESS` held across keys, debug-signed
+  downgrade refused, fresh installs fine. Not yet on the phones (install the
+  layer app first). Key backup to `pass` not done yet. See
+  [docs/signing.md](docs/signing.md).

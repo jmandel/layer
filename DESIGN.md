@@ -233,10 +233,17 @@ run on woodear as ordinary layer clients with their own principal.
 
 ## App signing
 
-Every app is signed with one key so the provider's signature permission
-holds. Today that's the desktop's Android debug key; moving to a dedicated
-key with APK v3 key rotation (so installed apps update in place) is in
-progress.
+Every app is signed with one key, the layer key (EC P-256, in
+`~/.config/layer-signing` on woodear), so the provider's signature permission
+holds. Apps were first signed with woodear's Android debug key; each APK now
+carries an APK Signature Scheme v3 lineage from the debug key to the layer
+key, so installed apps update in place and apps on either key keep the
+permission. AGP can't add a lineage, so every build applies the
+`dev.mandel.layer-signing` Gradle plugin (`tools/layer-signing`), which
+re-signs each APK and fails the build if the key is missing. The key is a
+file so agents can build unattended: its password sits next to it, which is
+obfuscation, not protection. Backup, restore and rotation:
+[docs/signing.md](docs/signing.md).
 
 ## Open questions and ideas
 
