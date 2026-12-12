@@ -33,7 +33,10 @@ import (
 
 	"personal-layer/core"
 	"personal-layer/core/access"
+	"personal-layer/core/codes"
 	"personal-layer/core/keyguard"
+	"personal-layer/core/pass"
+	"personal-layer/core/vault"
 )
 
 type config struct {
@@ -161,9 +164,9 @@ func run(cmd string, args []string, out io.Writer) error {
 	case "access":
 		return cmdAccess(args)
 	case "pass":
-		return withSession(func(s *session, l *core.Layer) error { return cmdPass(l, args, s.passEnv()) })
+		return withSession(func(s *session, l *core.Layer) error { return cmdPass(l, args, s.passEnv(out)) })
 	case "codes":
-		return withSession(func(s *session, l *core.Layer) error { return cmdCodes(l, args, s.codesEnv()) })
+		return withSession(func(s *session, l *core.Layer) error { return cmdCodes(l, args, s.codesEnv(out)) })
 	case "trash":
 		return withSession(func(s *session, l *core.Layer) error { return cmdTrash(l, args, out) })
 	case "set", "get", "ls", "del", "devices", "add", "remove", "sync", "compact":
@@ -303,6 +306,10 @@ type session struct {
 	dev    *core.Device
 	secret []byte
 	guard  *keyguard.File // nil for a plaintext device.key
+	// dek is the keyguard data key, kept for the command so this desktop's
+	// vault identities (sealed under it) open without another touch. Nil
+	// for a plaintext device.key and in an unlock agent.
+	dek []byte
 }
 
 // openSession loads the device key into this process: from the vault (the
@@ -318,8 +325,14 @@ func openSession(c *config) (*session, error) {
 		if err != nil {
 			return nil, err
 		}
-		keyguard.Wipe(dek)
-		return sessionFrom(c, v, secret)
+		s, err := sessionFrom(c, v, secret)
+		if err != nil {
+			keyguard.Wipe(dek)
+			return nil, err
+		}
+		keyguard.Lock(dek)
+		s.dek = dek
+		return s, nil
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
@@ -341,7 +354,7 @@ func sessionFrom(c *config, v *keyguard.File, secret []byte) (*session, error) {
 }
 
 func (s *session) close() {
-	keyguard.Wipe(s.secret)
+	keyguard.Wipe(s.secret, s.dek)
 	if s.dev != nil {
 		s.dev.Wipe()
 	}
@@ -565,6 +578,22 @@ func dataCmd(l *core.Layer, d *core.Device, c *config, who, cmd string, args []s
 }
 
 // passEnv and codesEnv are what `layer pass` and `layer codes` use in this
-// session (this desktop's vault identities).
-func (s *session) passEnv() *passEnv  { return defaultPassEnv() }
-func (s *session) codesEnv() *passEnv { return defaultCodesEnv() }
+// session. With device.keyguard, this desktop's identity for the vault is
+// the one sealed in it, opened with the data key this command's unlock
+// already produced (no second touch); without, the test-grade file. (The
+// env's unlocker opens with e.ident, except for LAYER_PASS_UNLOCK=fido2.)
+func (s *session) passEnv(out io.Writer) *passEnv {
+	return s.withIdentity(defaultPassEnv(), pass.Spec, out)
+}
+
+func (s *session) codesEnv(out io.Writer) *passEnv {
+	return s.withIdentity(defaultCodesEnv(), codes.Spec, out)
+}
+
+func (s *session) withIdentity(e *passEnv, spec vault.Spec, out io.Writer) *passEnv {
+	e.stdout = out
+	if s.guard != nil && s.dek != nil {
+		e.ident = keyguard.VaultIdentity{Spec: spec, File: s.guard, DEK: s.dek, Save: func() error { return s.guard.Save(homeFile(guardFile)) }}
+	}
+	return e
+}

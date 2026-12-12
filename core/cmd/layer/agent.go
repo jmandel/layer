@@ -216,12 +216,15 @@ func (a *agent) handle(c *net.UnixConn) {
 	defer c.Close()
 	c.SetDeadline(time.Now().Add(5 * time.Minute))
 	enc := json.NewEncoder(c)
+	// Read the request before answering, even a refusal, so the client's
+	// write doesn't race our close (it would see a broken pipe, not why).
+	var req agentRequest
+	derr := json.NewDecoder(io.LimitReader(c, 1<<20)).Decode(&req)
 	if uid, err := peerUID(c); err != nil || uid != a.uid {
 		enc.Encode(agentResponse{Err: fmt.Sprintf("unlock agent: uid %d not allowed", uid)})
 		return
 	}
-	var req agentRequest
-	if err := json.NewDecoder(io.LimitReader(c, 1<<20)).Decode(&req); err != nil || len(req.Args) == 0 {
+	if derr != nil || len(req.Args) == 0 {
 		enc.Encode(agentResponse{Err: "unlock agent: bad request"})
 		return
 	}

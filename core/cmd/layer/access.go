@@ -13,12 +13,14 @@ import (
 
 // Owner is the admin principal on the desktop: whoever runs `layer` without
 // $LAYER_PRINCIPAL. Helpers run with LAYER_PRINCIPAL=helper:<name> (set by
-// deploy/layer-helpers) and get only their namespaces and grants from
-// $LAYER_HOME/access.json (core/access.Default when absent).
+// `layer helpers`, which also passes it to the unlock agent) and get only
+// their namespaces and grants from $LAYER_HOME/access.json
+// (core/access.Default when absent).
 //
 // On woodear this is enforcement against mistakes, not against a hostile
-// helper: helpers run as the same user, who can read device.key until key
-// protection lands.
+// helper: helpers run as the same user, and a helper could leave
+// LAYER_PRINCIPAL unset while an unlock agent is running (the device key
+// itself stays in device.keyguard; docs/key-protection.md).
 const owner = "owner"
 
 func principal() string {

@@ -46,7 +46,7 @@ func (v vaultCmd) request(r vault.Records, create bool, args []string, e *passEn
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(e.stdout, "this desktop: %s, %s\n", m.Name, vault.TestProtection)
+	fmt.Fprintf(e.stdout, "this desktop: %s, %s\n", m.Name, e.ident.Protection())
 	wraps := v.spec.LoadWraps(r)
 	cur := vault.CurrentVault(wraps)
 	if cur == "" {

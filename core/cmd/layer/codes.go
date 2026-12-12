@@ -15,14 +15,17 @@ import (
 // `layer codes`: Codes' vault (core/codes) from the desktop. The device
 // commands are the same code as `layer pass` (vaultcmd.go) on a separate
 // vault: being allowed into Pass's vault grants nothing here. The desktop's
-// Codes identity is a test-grade 0600 file in $LAYER_HOME/codes/ (no
-// YubiKey wrap yet), and every command that opens the vault says so.
+// Codes identity is sealed in device.keyguard (the same PIN + touch as the
+// device key) once the key is migrated; with a plaintext device.key it is a
+// test-grade 0600 file in $LAYER_HOME/codes/. Every command that opens the
+// vault says which.
 
 const codesUsage = `usage: layer codes <command>
 
 Devices (phones and desktops ask and approve the same way; separate from layer pass):
   request [--name NAME]       publish this desktop's Codes identity and print its key code
-                              (test-grade: a 0600 file, not YubiKey-protected)
+                              (in device.keyguard; with a plaintext device.key,
+                              a test-grade 0600 file)
   pending                     devices waiting for access, with their key codes
   approve [-y] DEVICE|CODE    show the device's code, ask y/N, then wrap the vault key for it
   members                     devices with access, and those waiting

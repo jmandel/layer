@@ -14,7 +14,10 @@ import (
 	"strings"
 
 	"personal-layer/core"
+	"personal-layer/core/codes"
 	"personal-layer/core/keyguard"
+	"personal-layer/core/pass"
+	"personal-layer/core/vault"
 )
 
 // defaultRPID names the FIDO2 relying party the device-key credentials are
@@ -39,8 +42,10 @@ func cmdKey(args []string, out io.Writer) error {
 
 // keyMigrate wraps the plaintext device.key: enroll a first security key,
 // write device.keyguard, unlock it again to prove the round trip, then shred
-// device.key. Touches: two to enroll (make the credential, read its
-// hmac-secret), one to verify.
+// device.key. Test-grade vault identities ($LAYER_HOME/pass, codes) move
+// into device.keyguard too (same member, so existing approvals stay) and
+// are shredded with it. Touches: two to enroll (make the credential, read
+// its hmac-secret), one to verify.
 func keyMigrate(args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("key migrate", flag.ContinueOnError)
 	label := fs.String("label", "yubikey 1", "name for this security key")
@@ -82,6 +87,22 @@ func keyMigrate(args []string, out io.Writer) error {
 			return err
 		}
 	}
+	var moved []vault.TestIdentityFile
+	for _, t := range testIdentities() {
+		if !t.Exists() {
+			continue
+		}
+		m, id, err := t.Read()
+		if err != nil {
+			return err
+		}
+		err = f.SetIdentity(dek, t.Spec.Name, m, id)
+		keyguard.Wipe(id)
+		if err != nil {
+			return err
+		}
+		moved = append(moved, t)
+	}
 	tmp := vpath + ".new"
 	if err := f.Save(tmp); err != nil {
 		return err
@@ -97,6 +118,12 @@ func keyMigrate(args []string, out io.Writer) error {
 		return fmt.Errorf("round trip failed, device.key kept: %w", err)
 	}
 	same := bytes.Equal(got, secret)
+	for _, t := range moved {
+		_, want, _ := t.Read()
+		have, err := check.OpenIdentity(dek2, t.Spec.Name)
+		same = same && err == nil && bytes.Equal(have, want)
+		keyguard.Wipe(have, want)
+	}
 	keyguard.Wipe(got, dek2)
 	if !same {
 		os.Remove(tmp)
@@ -112,9 +139,18 @@ func keyMigrate(args []string, out io.Writer) error {
 		}
 	}
 	if err := shred(homeFile("device.key")); err != nil {
-		return fmt.Errorf("vault written, but removing device.key failed: %w", err)
+		return fmt.Errorf("device.keyguard written, but removing device.key failed: %w", err)
 	}
 	fmt.Fprintf(out, "device.keyguard written (slot %q); device.key overwritten and removed.\n", *label)
+	for _, t := range moved {
+		for _, p := range t.Paths() {
+			if err := shred(p); err != nil {
+				return fmt.Errorf("%s identity moved into device.keyguard, but removing %s failed: %w", t.Spec.Name, p, err)
+			}
+		}
+		os.Remove(t.Dir) // only if empty
+		fmt.Fprintf(out, "%s identity moved into device.keyguard; %s overwritten and removed.\n", t.Spec.Name, t.Paths()[0])
+	}
 	if code != "" {
 		printCode(out, code)
 	}
@@ -202,6 +238,23 @@ func keyChange(sub string, args []string, out io.Writer) error {
 			return err
 		}
 		fmt.Fprintln(out, "wrote device.key in plaintext (mode 0600); device.keyguard kept")
+		for _, t := range testIdentities() {
+			id := f.Identities[t.Spec.Name]
+			if id == nil {
+				continue
+			}
+			sec, err := f.OpenIdentity(dek, t.Spec.Name)
+			if err != nil {
+				return err
+			}
+			err = t.Write(id.MemberOf(), sec)
+			keyguard.Wipe(sec)
+			if err != nil {
+				return err
+			}
+			fmt.Fprintf(out, "wrote the %s identity to %s (test-grade, mode 0600)\n", t.Spec.Name, t.Paths()[0])
+		}
+		fmt.Fprintf(out, "move device.keyguard away (e.g. mv %s %s.unwrapped) so commands use device.key\n", homeFile(guardFile), homeFile(guardFile))
 		return nil
 	}
 	return f.Save(vpath)
@@ -218,7 +271,21 @@ func keyList(out io.Writer) error {
 	for _, s := range f.Slots {
 		fmt.Fprintf(out, "  %s  %-8s  %-20s  added %s\n", s.ID, s.Kind, s.Label, s.Added.Format("2006-01-02"))
 	}
+	for _, t := range testIdentities() {
+		if id := f.Identities[t.Spec.Name]; id != nil {
+			fmt.Fprintf(out, "%s vault identity: %s, key code %s (member %s)\n", t.Spec.Name, id.Name, vault.Fingerprint(id.Recipient), id.Member)
+		}
+	}
 	return nil
+}
+
+// testIdentities are the test-grade vault identity files a desktop with a
+// plaintext device.key uses (vault.TestIdentityFile).
+func testIdentities() []vault.TestIdentityFile {
+	return []vault.TestIdentityFile{
+		pass.TestIdentityFile(homeFile("pass")),
+		{Spec: codes.Spec, Dir: homeFile("codes")},
+	}
 }
 
 // readSecretLine reads a line from the terminal without echo.

@@ -27,11 +27,15 @@ import (
 // and nothing here runs gpg. It runs as the owner (admin principal) against
 // a normal $LAYER_HOME; helpers (LAYER_PRINCIPAL set) are refused.
 //
-// The desktop opens the vault through a pass.Unlocker:
-//   - default: its pass identity in $LAYER_HOME/pass/ (pass.TestIdentityFile,
-//     a 0600 file: "test identity, not YubiKey-protected");
-//   - LAYER_PASS_UNLOCK=fido2: a YubiKey wrap (fido2-assert against
-//     $LAYER_PASS_FIDO2_DEVICE, PIN + touch), the same interface.
+// The desktop opens the vault through a vault.Unlocker:
+//   - with device.keyguard (woodear after `layer key migrate`): its pass
+//     identity sealed in device.keyguard (keyguard.VaultIdentity), opened by
+//     the same PIN + touch that unlocks the device key for the command;
+//   - with a plaintext device.key (scratch homes, tests): a test-grade 0600
+//     file in $LAYER_HOME/pass/ (vault.TestIdentityFile: "test identity, not
+//     YubiKey-protected");
+//   - LAYER_PASS_UNLOCK=fido2: a YubiKey wrap of the vault key itself
+//     (fido2-assert against $LAYER_PASS_FIDO2_DEVICE, a second PIN + touch).
 
 const passUsage = `usage: layer pass <command>   (TEST VAULT, prototype)
 
@@ -60,7 +64,7 @@ Entries:
 // passEnv is what `layer pass` and `layer codes` touch outside the layer
 // (ident: this desktop's identity for that vault); tests replace it.
 type passEnv struct {
-	ident    vault.TestIdentityFile
+	ident    vault.DesktopIdentity
 	stdin    io.Reader
 	stdout   io.Writer
 	stderr   io.Writer

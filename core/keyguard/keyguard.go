@@ -41,6 +41,11 @@ type File struct {
 	Nonce   []byte          `json:"nonce"`
 	Sealed  []byte          `json:"sealed"` // device secret under the data key
 	Slots   []Slot          `json:"slots"`
+	// Identities are this desktop's member identities for the Pass and Codes
+	// vaults (core/vault), sealed under the same data key as the device
+	// secret, so the one unlock that opens the device key opens them too
+	// (identity.go). Keyed by vault name.
+	Identities map[string]*Identity `json:"identities,omitempty"`
 }
 
 // Slot wraps the data key for one way of unlocking.
