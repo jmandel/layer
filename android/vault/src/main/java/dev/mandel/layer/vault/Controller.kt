@@ -132,14 +132,26 @@ class VaultController(
             message(if (a.noVault) "Create the vault first" else "This phone isn't allowed to open the vault yet")
             return
         }
+        open(others, onCancel) { key -> if (key != null) then(key) else message("This phone isn't allowed to open the vault yet") }
+    }
+
+    private val opener = Opener(membership, session) { access }
+
+    /**
+     * One identity prompt for a phone that has an identity, in the vault or
+     * still waiting. What it opens is decided when it succeeds, from the
+     * access loaded by then (see [Opener]), so a phone allowed while the
+     * prompt is up gets the vault from that same prompt. [then] gets the
+     * key, or null when this phone still has no wrap. Codes' startup unlock.
+     */
+    fun open(others: ((Map<String, ByteArray>) -> Unit)? = null, onCancel: () -> Unit = {}, then: (ByteArray?) -> Unit) {
+        session.key()?.let { return then(it) }
         prompt.unlock(use = { id ->
-            val key = membership.unlock(id, a)
-            val extra = if (others != null) membership.unlockOthers(id, a) else emptyMap()
-            session.open(key)
+            val o = opener.open(id, others != null) ?: return@unlock then(null)
             state.unlocked = true
-            if (state.asking == null) state.asking = a.pending.firstOrNull { it.id !in state.later }
-            if (others != null && extra.isNotEmpty()) others(extra)
-            then(key)
+            if (state.asking == null) state.asking = access?.pending?.firstOrNull { it.id !in state.later }
+            if (others != null && o.others.isNotEmpty()) others(o.others)
+            then(o.key)
         }, onFail = message, onCancel = onCancel)
     }
 

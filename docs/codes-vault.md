@@ -246,3 +246,25 @@ The first run found a bug: on a phone not in the vault, the plain prompt
 succeeded but Codes stayed on "Codes is locked". Reading the session key
 with none held ran `lock()`, which also ended the plain unlock. Fixed in
 `KeySession`; `SessionTest` covers it, and it fails on the old code.
+
+## Allowed while the prompt is up (2026-12-12)
+
+Seen on a phone: it was waiting for access and came back to Codes (screen
+on), and only then did the sync bring its wrap. Codes picked the startup
+prompt from the access it had loaded before that sync, so it showed the
+plain prompt. Touching it left every code hidden, and the vault prompt that
+should have come next never appeared. On an emulator pair the same steps
+gave two prompts in a row: the logs show the first one without a Keystore
+operation (`operationId=0`), and only the second opened the vault.
+
+Now a phone that has an identity always gets the identity prompt, whether
+it's in the vault or still waiting (`VaultController.open`). What that
+prompt opens is decided when it succeeds, from the access loaded by then
+(`Opener`). If the wrap is there, the same prompt opens the vault; if not,
+the phone stays on the plain unlock. Only a phone that isn't set up gets the
+plain prompt (`Prompt.plain`). All prompts share one guard, because a
+second BiometricPrompt takes over the first one's callback. Checked on two
+emulators: screen off while waiting → allow → screen on gave one app
+prompt, and it opened the codes. A cold start while waiting gave one
+prompt and the waiting card. Allowed while open gave one prompt, then the
+codes. `SessionTest` covers the change.

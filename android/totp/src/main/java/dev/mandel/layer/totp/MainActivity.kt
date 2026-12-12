@@ -21,9 +21,6 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
-import androidx.biometric.BiometricManager.Authenticators.BIOMETRIC_WEAK
-import androidx.biometric.BiometricManager.Authenticators.DEVICE_CREDENTIAL
-import androidx.biometric.BiometricPrompt
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -45,8 +42,10 @@ import java.util.concurrent.Executors
  * Opens to one fingerprint prompt that is the vault unlock (BiometricPrompt
  * with a CryptoObject): it decrypts this phone's identity, unwraps the vault
  * key and opens every secret, then suggestions and the full list. A phone
- * not in the vault yet gets the plain prompt and sees the access card and
- * account names, without codes (plus any account not sealed yet).
+ * still waiting for access gets the same prompt (it opens the vault if the
+ * approval landed while it was up); a phone not set up gets the plain one.
+ * Either way, until it's in the vault it sees the access card and account
+ * names, without codes (plus any account not sealed yet).
  */
 class MainActivity : FragmentActivity() {
     private val io = Executors.newSingleThreadExecutor()
@@ -85,7 +84,6 @@ class MainActivity : FragmentActivity() {
     private var otherKeys: Map<String, ByteArray> = emptyMap()
     private var promptOnLoad = false
     private var declined = false // the prompt was cancelled; don't re-open it until the next resume
-    private var legacyPrompting = false
     private var sweptThisUnlock = false
     private var sealFailed = false // a run failed: don't retry (and write again) until the next unlock
 
@@ -169,46 +167,28 @@ class MainActivity : FragmentActivity() {
         super.onDestroy()
     }
 
-    /** The lock screen's button, and the startup prompt. */
-    fun unlock() {
-        val a = access.access
-        if (a == null) { promptOnLoad = true; refresh(); return }
-        if (access.identity.exists && a.mine != null) {
-            // The vault unlock: identity → vault key (and keys of other vaults this phone holds).
-            access.withKey(others = { keys -> otherKeys = keys }, onCancel = { declined = true }) { _ ->
-                CodesSession.legacy = false
-                locked = false
-                refresh()
-            }
-        } else legacyPrompt()
-    }
-
     /**
-     * Not in the vault (yet): the plain screen prompt, as before the vault.
-     * It opens no key; the screen shows the access card and names, and codes
-     * only for accounts not sealed yet.
+     * The lock screen's button, and the startup prompt. A phone with an
+     * identity always gets the identity prompt, in the vault or still
+     * waiting: an approval can land while it's up (the sync that brings the
+     * wrap runs once Codes is back on screen, often after this prompt has
+     * opened), and what it opens is decided when it succeeds
+     * (VaultController.open). Only a phone not set up gets the plain prompt.
      */
-    private fun legacyPrompt() {
-        if (legacyPrompting) return
-        legacyPrompting = true
-        val info = BiometricPrompt.PromptInfo.Builder()
-            .setTitle("Unlock Codes")
-            .setAllowedAuthenticators(BIOMETRIC_WEAK or DEVICE_CREDENTIAL)
-            .setConfirmationRequired(false)
-            .build()
-        BiometricPrompt(this, ContextCompat.getMainExecutor(this), object : BiometricPrompt.AuthenticationCallback() {
-            override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
-                legacyPrompting = false
-                CodesSession.legacy = true
+    fun unlock() {
+        if (access.access == null) { promptOnLoad = true; refresh(); return }
+        if (access.identity.exists) {
+            access.open(others = { keys -> otherKeys = keys }, onCancel = { declined = true }) { key ->
+                // No key: still waiting for access, so this was the plain unlock.
+                CodesSession.legacy = key == null
                 locked = false
                 refresh()
             }
-
-            override fun onAuthenticationError(code: Int, msg: CharSequence) {
-                legacyPrompting = false
-                declined = true
-            }
-        }).authenticate(info)
+        } else access.prompt.plain(
+            onOk = { CodesSession.legacy = true; locked = false; refresh() },
+            onFail = { m -> message = m },
+            onCancel = { declined = true },
+        )
     }
 
     /** Reload from the local layer copy: on resume, and whenever Codes' collections change. */
