@@ -99,9 +99,9 @@ class MainActivity : FragmentActivity() {
         lifecycle.addObserver(session)
         io.execute {
             runCatching {
-                client.describe(Colls.ENTRY, "Pass (test)", listOf("path"), listOf("url"))
-                client.describe(Colls.WRAP, "Pass (test)", listOf("name"), listOf("kind"))
-                client.describe(Colls.MEMBER, "Pass (test)", listOf("name"), listOf("kind"))
+                client.describe(Colls.ENTRY, "Pass L", listOf("path"), listOf("url"))
+                client.describe(Colls.WRAP, "Pass L", listOf("name"), listOf("kind"))
+                client.describe(Colls.MEMBER, "Pass L", listOf("name"), listOf("kind"))
             }
         }
         setContent { PassApp(this) }

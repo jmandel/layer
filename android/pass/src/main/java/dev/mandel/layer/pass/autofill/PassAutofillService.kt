@@ -55,7 +55,7 @@ class PassAutofillService : AutofillService() {
                     .putExtra(AutofillAuthActivity.EXTRA_ENTRY, e.id)
                     .putExtra(AutofillAuthActivity.EXTRA_FORM, form.toClientState())
                 val pi = PendingIntent.getActivity(this, i + 1, auth, PendingIntent.FLAG_CANCEL_CURRENT or PendingIntent.FLAG_MUTABLE)
-                val ds = Dataset.Builder(presentation(e.path, "Pass (test) · unlock to fill"))
+                val ds = Dataset.Builder(presentation(e.path, "Pass L · unlock to fill"))
                 @Suppress("DEPRECATION") // setField needs API 33; minSdk is 30.
                 for (id in ids) ds.setValue(id, null)
                 ds.setAuthentication(pi.intentSender)

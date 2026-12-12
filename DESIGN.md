@@ -210,7 +210,7 @@ Vault secrets stay sealed in Trash.
 | App | Package | Layer use |
 |---|---|---|
 | Codes | `dev.mandel.layer.totp` | its own store; 2FA secrets in the Codes vault; logos from a woodear helper |
-| Pass (test) | `dev.mandel.layer.pass` | password-manager prototype, test vault only |
+| Pass L | `dev.mandel.layer.pass` | password-manager prototype (test vault only); the layer version of `pass` and Password Store |
 | AntennaPod L | `dev.mandel.antennapod` | subscriptions, per-episode position and played state, queue; three-way merge with its database; exposes progress on its media browser |
 | Voice L | `dev.mandel.voice` | audiobook positions and bookmarks, ids from file names and sizes |
 | DingDong, Nightstand | `com.dingdong`, `com.jmandel.nightstand` | none yet; Nightstand reads AntennaPod L's media browser |

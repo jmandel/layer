@@ -12,7 +12,7 @@ generated passwords, the RFC 6238 test secret).
 | Part | Where | State |
 |---|---|---|
 | Vault crypto and records | `core/vault` (shared with Codes) + `core/pass` (entries) | seal/open, member wraps (age hybrid), YubiKey wraps (FIDO2 hmac-secret), approve, revoke + rotate, wipe; Go tests |
-| Pass app | `android/pass` (`dev.mandel.layer.pass`, "Pass (test)") | list + search, view, copy, live TOTP, edit, generate, new, delete with Undo, Trash, devices with access, approve/deny, revoke + rotate, sample entries, wipe; JVM tests |
+| Pass app | `android/pass` (`dev.mandel.layer.pass`, "Pass L") | list + search, view, copy, live TOTP, edit, generate, new, delete with Undo, Trash, devices with access, approve/deny, revoke + rotate, sample entries, wipe; JVM tests |
 | Pass crypto on the phone | `core/vaultmobile` → `android/vault/libs/vaultcore.aar` (shared with Codes), plus the `android/vault` module (identity, prompts, approval flow, access card, devices screen) | the same Go code, in the Pass process |
 | Autofill | `android/pass/.../autofill` | minimal: match by app package or web domain, biometric unlock, fill username + password |
 | Desktop CLI | `layer pass` (`core/cmd/layer/pass.go`) | request, init, pending, approve (code + y/N), members, revoke, yubikey add, ls, find, show [-c[N]], otp [-c], insert [-m], generate [-n] [-c], rm, samples, wipe; tests with fake unlock and clipboard |
@@ -130,7 +130,7 @@ apps. Change notifications aren't filtered (collection names only).
 Install the three debug APKs on both phones (layer app first; both already
 joined to the layer). Then:
 
-1. **Phone A**, open *Pass (test)*. The card says *Set up this phone*: tap
+1. **Phone A**, open *Pass L*. The card says *Set up this phone*: tap
    *Set up*, confirm with fingerprint or PIN. Then *No vault yet → Create
    test vault*.
 2. ⋮ → *Add sample entries*: 12 fake entries in `example/`, `social/`,
