@@ -13,9 +13,11 @@ import androidx.fragment.app.FragmentActivity
 import com.github.androidpasswordstore.autofillparser.AutofillScenario
 import dev.mandel.layer.client.LayerClient
 import dev.mandel.layer.pass.GoCrypto
-import dev.mandel.layer.pass.Identity
+import dev.mandel.layer.pass.PassTexts
+import dev.mandel.layer.pass.passIdentity
+import dev.mandel.layer.pass.unlockPass
+import dev.mandel.layer.vault.Prompt
 import dev.mandel.layer.pass.LayerRecords
-import dev.mandel.layer.pass.Prompt
 import dev.mandel.layer.pass.Vault
 
 /**
@@ -29,14 +31,14 @@ class AutofillAuthActivity : FragmentActivity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         val id = intent.getStringExtra(EXTRA_ENTRY) ?: return finish()
         val scenario = intent.getBundleExtra(EXTRA_FORM)?.let { AutofillScenario.fromClientState(it) } ?: return finish()
-        val identity = Identity(this)
+        val identity = passIdentity(this)
         val vault = Vault(LayerRecords(LayerClient(this)), GoCrypto)
         Thread {
             val snap = runCatching { vault.load(identity.memberId) }.getOrElse { return@Thread fail(it.message) }
             val entry = snap.entries.firstOrNull { it.id == id } ?: return@Thread fail("Entry is gone")
             runOnUiThread {
-                Prompt(this, identity).unlock(vault, snap.access, onDone = { key ->
-                    val body = runCatching { vault.reveal(key, entry) }.getOrElse { return@unlock fail(it.message) }
+                Prompt(this, identity, PassTexts).unlockPass(vault, snap.access, onDone = { key ->
+                    val body = runCatching { vault.reveal(key, entry) }.getOrElse { return@unlockPass fail(it.message) }
                     val ds = Dataset.Builder().apply { fill(this, scenario, body.username, body.password) }.build()
                     setResult(Activity.RESULT_OK, Intent().putExtra(AutofillManager.EXTRA_AUTHENTICATION_RESULT, ds))
                     finish()

@@ -87,6 +87,10 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import dev.mandel.layer.vault.AccessCard
+import dev.mandel.layer.vault.AllowDialog
+import dev.mandel.layer.vault.DevicesScreen
+import dev.mandel.layer.vault.TopRow
 
 @Composable
 fun PassApp(act: MainActivity) {
@@ -117,11 +121,11 @@ fun PassApp(act: MainActivity) {
                         is MainActivity.Screen.View -> act.snapshot?.entries?.firstOrNull { it.id == s.id }?.let { ViewScreen(act, it) }
                             ?: LaunchedEffect(s.id) { act.screen = MainActivity.Screen.List }
                         is MainActivity.Screen.Edit -> EditScreen(act, s.id?.let { id -> act.snapshot?.entries?.firstOrNull { it.id == id } })
-                        MainActivity.Screen.Devices -> DevicesScreen(act)
+                        MainActivity.Screen.Devices -> DevicesScreen(act.access, onBack = { act.screen = MainActivity.Screen.List }, onRevoke = act::revoke)
                     }
                 }
             }
-            act.asking?.let { AllowDialog(act, it) }
+            act.access.state.asking?.let { AllowDialog(act.access, it) }
         }
     }
 }
@@ -133,15 +137,6 @@ private fun TestBanner(modifier: Modifier) = Text(
     modifier = modifier.fillMaxWidth().background(MaterialTheme.colorScheme.tertiaryContainer).padding(horizontal = 16.dp, vertical = 4.dp),
     color = MaterialTheme.colorScheme.onTertiaryContainer, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold,
 )
-
-@Composable
-private fun TopRow(title: String, onBack: (() -> Unit)?, actions: @Composable () -> Unit = {}) {
-    Row(Modifier.fillMaxWidth().padding(start = 4.dp, end = 4.dp, top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-        if (onBack != null) IconButton(onClick = onBack) { Icon(Icons.Filled.ArrowBack, "Back") } else Spacer(Modifier.width(12.dp))
-        Text(title, style = MaterialTheme.typography.titleLarge, maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-        actions()
-    }
-}
 
 @Composable
 private fun Overflow(act: MainActivity) {
@@ -190,7 +185,7 @@ private fun ListScreen(act: MainActivity) {
         Text("Offline", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(horizontal = 16.dp))
     }
     LazyColumn(Modifier.fillMaxSize().imePadding(), contentPadding = PaddingValues(bottom = 24.dp)) {
-        item { AccessCard(act) }
+        item { AccessCard(act.access, onCreate = { act.access.createVault() }) }
         when {
             snap == null && act.loadError != null -> item { Notice("Can't reach Layer", act.loadError!!) }
             snap == null -> {}
@@ -200,53 +195,6 @@ private fun ListScreen(act: MainActivity) {
         }
         if (entries.isNotEmpty()) item {
             TextButton(onClick = { act.openTrash() }, modifier = Modifier.padding(8.dp)) { Text("Trash") }
-        }
-    }
-}
-
-/** What this phone can do with the vault, and the next step if it can't yet. */
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-private fun AccessCard(act: MainActivity) {
-    val a = act.snapshot?.access ?: return
-    val pending = if (a.mine != null) a.pending else emptyList()
-    val (title, body, buttons) = when {
-        !act.hasIdentity -> Triple(
-            "Set up this phone",
-            "Pass makes a key for this phone, protected by your fingerprint or PIN, then asks for access to the vault.",
-            listOf<Pair<String, () -> Unit>>("Set up" to act::setUp),
-        )
-        a.noVault -> Triple(
-            "No vault yet",
-            "Create the TEST vault here. If another phone already has one, wait for it to sync instead.",
-            listOf("Create test vault" to act::createVault),
-        )
-        a.mine == null && a.myRequest != null -> Triple(
-            "Waiting for access",
-            "Open Pass on a device that already has access and allow this phone. Check that it shows this code:\n${act.fingerprint(a.myRequest!!.recipient)}",
-            emptyList(),
-        )
-        a.mine == null -> Triple(
-            "No access",
-            if (a.removed) "This phone was removed from the vault, or its request was denied." else "This phone can't open the vault.",
-            listOf("Ask for access" to act::requestAccess),
-        )
-        // Shown whenever someone is waiting, so a dismissed (Later) request isn't forgotten.
-        pending.isNotEmpty() -> Triple(
-            "${pending.size} device${if (pending.size > 1) "s" else ""} asking for access",
-            pending.joinToString { it.name },
-            listOf((if (act.unlocked) "Review" else "Unlock to review") to act::review),
-        )
-        else -> return
-    }
-    OutlinedCard(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp)) {
-        Column(Modifier.padding(16.dp)) {
-            Text(title, style = MaterialTheme.typography.titleMedium)
-            Spacer(Modifier.height(4.dp))
-            Text(body, style = MaterialTheme.typography.bodyMedium)
-            if (buttons.isNotEmpty()) FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                for ((label, f) in buttons) FilledTonalButton(onClick = f, modifier = Modifier.padding(top = 8.dp)) { Text(label) }
-            }
         }
     }
 }
@@ -439,87 +387,5 @@ private fun GenerateDialog(onDismiss: () -> Unit, onUse: (String) -> Unit) {
         },
         confirmButton = { TextButton(onClick = { onUse(pw) }, enabled = pw.isNotEmpty()) { Text("Use") } },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
-    )
-}
-
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-private fun DevicesScreen(act: MainActivity) {
-    val a = act.snapshot?.access ?: return
-    var revokingId by rememberSaveable { mutableStateOf<String?>(null) }
-    val revoking = a.wraps.firstOrNull { it.id == revokingId }
-    TopRow("Devices with access", onBack = { act.screen = MainActivity.Screen.List })
-    LazyColumn(Modifier.fillMaxSize().navigationBarsPadding(), contentPadding = PaddingValues(bottom = 24.dp)) {
-        val current = a.wraps.filter { it.vault == a.vault }
-        item {
-            Text(
-                if (a.noVault) "No vault yet." else "Vault ${a.vault.take(8)} · ${current.size} with access. Each can unwrap the vault key; names and urls are readable by Pass on every layer device.",
-                style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(16.dp),
-            )
-        }
-        items(current, key = { "w" + it.id }) { w ->
-            Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
-                Text(w.name + if (w.member == a.me) " (this phone)" else "", style = MaterialTheme.typography.bodyLarge)
-                val by = a.members.firstOrNull { it.id == w.by }?.name ?: if (w.by == w.member) "itself (created the vault)" else "another device"
-                Text("${w.kind} · allowed by $by", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                a.members.firstOrNull { it.id == w.member }?.let { Text("Key ${act.fingerprint(it.recipient)}", style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace) }
-                if (w.member != a.me) TextButton(onClick = { revokingId = w.id }) { Text("Remove…", color = MaterialTheme.colorScheme.error) }
-            }
-            HorizontalDivider()
-        }
-        val pending = if (a.noVault) emptyList() else a.pending
-        if (pending.isNotEmpty()) {
-            item { Label("  Asking for access") }
-            items(pending, key = { "p" + it.id }) { m ->
-                Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
-                    Text(m.name, style = MaterialTheme.typography.bodyLarge)
-                    Text("Key ${act.fingerprint(m.recipient)}", style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace)
-                    FlowRow {
-                        TextButton(onClick = { act.deny(m) }) { Text("Deny") }
-                        TextButton(onClick = { act.approve(m) }, enabled = a.mine != null) { Text("Allow") }
-                    }
-                }
-            }
-        }
-        val stale = a.wraps.filter { it.vault != a.vault }
-        if (stale.isNotEmpty()) item {
-            Text("${stale.size} wrap(s) for another vault key (two vaults were made while apart); they are removed at the next key rotation.",
-                style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(16.dp))
-        }
-    }
-    revoking?.let { w ->
-        AlertDialog(
-            onDismissRequest = { revokingId = null },
-            title = { Text("Remove ${w.name}?") },
-            text = { Text("It loses access, and the vault key is replaced: every entry is re-encrypted and the other devices get the new key. Anything it already copied stays readable to it, as with any lost device.") },
-            confirmButton = { TextButton(onClick = { revokingId = null; act.revoke(w) }) { Text("Remove and rotate", color = MaterialTheme.colorScheme.error) } },
-            dismissButton = { TextButton(onClick = { revokingId = null }) { Text("Cancel") } },
-        )
-    }
-}
-
-/** The permission prompt: another device asks to open the vault. */
-@Composable
-private fun AllowDialog(act: MainActivity, m: Member) {
-    AlertDialog(
-        onDismissRequest = { act.later(m) },
-        title = { Text("Allow ${m.name} to open the vault?") },
-        text = {
-            Column(Modifier.verticalScroll(rememberScrollState())) {
-                Text("${m.name} (${m.kind}) asks to read every password in the TEST vault.")
-                Spacer(Modifier.height(8.dp))
-                Text("Check it shows the same code:")
-                Text(act.fingerprint(m.recipient), fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.titleLarge)
-                Spacer(Modifier.height(8.dp))
-                Text("If you didn't just set up Pass on that device, deny.", style = MaterialTheme.typography.bodySmall)
-            }
-        },
-        confirmButton = { TextButton(onClick = { act.approve(m) }) { Text("Allow") } },
-        dismissButton = {
-            Row {
-                TextButton(onClick = { act.later(m) }) { Text("Later") }
-                TextButton(onClick = { act.deny(m) }) { Text("Deny") }
-            }
-        },
     )
 }

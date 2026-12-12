@@ -1,4 +1,4 @@
-package dev.mandel.layer.pass
+package dev.mandel.layer.vault
 
 import android.security.keystore.KeyPermanentlyInvalidatedException
 import androidx.biometric.BiometricManager.Authenticators.BIOMETRIC_STRONG
@@ -9,19 +9,19 @@ import androidx.fragment.app.FragmentActivity
 import javax.crypto.Cipher
 
 /**
- * The two prompts Pass shows: setting up this phone (encrypt a new identity)
- * and unlocking the vault (decrypt the identity, unwrap the vault key). Both
- * go through BiometricPrompt with a CryptoObject, so the Keystore key works
- * only for that one authenticated operation.
+ * The two prompts an app with a vault shows: setting up this phone (encrypt
+ * a new identity) and unlocking (decrypt the identity, unwrap the vault key).
+ * Both go through BiometricPrompt with a CryptoObject, so the Keystore key
+ * works only for that one authenticated operation.
  */
-class Prompt(private val act: FragmentActivity, private val identity: Identity) {
+class Prompt(private val act: FragmentActivity, private val identity: Identity, private val texts: VaultTexts) {
     private var showing = false
 
-    private fun show(title: String, subtitle: String, cipher: Cipher, onOk: (Cipher) -> Unit, onFail: (String) -> Unit) {
+    private fun show(title: String, subtitle: String, cipher: Cipher, onOk: (Cipher) -> Unit, onFail: (String) -> Unit, onCancel: () -> Unit) {
         if (showing) return
         showing = true
         val info = BiometricPrompt.PromptInfo.Builder()
-            .setTitle(title).setSubtitle(subtitle)
+            .setTitle(title).setSubtitle(subtitle.ifEmpty { null })
             .setAllowedAuthenticators(BIOMETRIC_STRONG or DEVICE_CREDENTIAL)
             .setConfirmationRequired(false)
             .build()
@@ -35,36 +35,37 @@ class Prompt(private val act: FragmentActivity, private val identity: Identity) 
             override fun onAuthenticationError(code: Int, msg: CharSequence) {
                 showing = false
                 if (code != BiometricPrompt.ERROR_USER_CANCELED && code != BiometricPrompt.ERROR_NEGATIVE_BUTTON && code != BiometricPrompt.ERROR_CANCELED) onFail(msg.toString())
+                else onCancel()
             }
         }).authenticate(info, BiometricPrompt.CryptoObject(cipher))
     }
 
-    /** Make this phone's pass identity; [onDone] gets its public half. */
+    /** Make this phone's identity; [onDone] gets its public half. */
     fun setup(onDone: (String) -> Unit, onFail: (String) -> Unit) {
         val c = runCatching { identity.encryptCipher() }.getOrElse { return onFail(it.message ?: "$it") }
-        show("Set up Pass on this phone", "Creates this phone's key for the TEST vault", c, { onDone(identity.create(it)) }, onFail)
+        show(texts.setupPromptTitle, texts.setupPromptSubtitle, c, { onDone(identity.create(it)) }, onFail, {})
     }
 
-    /** Unwrap the vault key; it goes into [Session] and to [onDone]. */
-    fun unlock(vault: Vault, access: Access, onDone: (ByteArray) -> Unit, onFail: (String) -> Unit) {
-        Session.key()?.let { return onDone(it) }
+    /**
+     * Unlock: decrypt this phone's identity and hand it to [use], which
+     * unwraps what it needs; the identity is zeroed afterwards.
+     */
+    fun unlock(use: (ByteArray) -> Unit, onFail: (String) -> Unit, onCancel: () -> Unit = {}) {
         val c = try {
             identity.decryptCipher()
         } catch (e: KeyPermanentlyInvalidatedException) {
             identity.reset()
-            return onFail("This phone's Pass key was invalidated. Set it up again and ask another device to allow it.")
+            return onFail("This phone's ${texts.app} key was invalidated. Set it up again and ask another device to allow it.")
         } catch (e: Exception) {
             return onFail(e.message ?: "$e")
         }
-        show("Unlock Pass", "TEST VAULT", c, { cipher ->
+        show(texts.unlockPromptTitle, texts.unlockPromptSubtitle, c, { cipher ->
             val id = identity.open(cipher)
             try {
-                val key = vault.unlock(id, access)
-                Session.open(key)
-                onDone(key)
+                use(id)
             } finally {
                 id.fill(0)
             }
-        }, onFail)
+        }, onFail, onCancel)
     }
 }

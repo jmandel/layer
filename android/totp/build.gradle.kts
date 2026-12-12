@@ -10,7 +10,8 @@ android {
 
     defaultConfig {
         applicationId = "dev.mandel.layer.totp"
-        minSdk = 29
+        // 30+: Keystore keys usable after a biometric *or* device-PIN prompt with a CryptoObject (the vault unlock).
+        minSdk = 30
         targetSdk = 35
         versionCode = 1
         versionName = "0.1"
@@ -27,6 +28,9 @@ android {
 
 dependencies {
     implementation(project(":client"))
+    // The shared vault flow (Pass uses it too), and core/vaultmobile (built by ../build-core.sh): its crypto, in this process.
+    implementation(project(":vault"))
+    implementation(files("../vault/libs/vaultcore.aar"))
     val compose = platform("androidx.compose:compose-bom:2024.09.03")
     implementation(compose)
     implementation("androidx.compose.ui:ui")

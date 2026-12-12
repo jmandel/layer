@@ -1,136 +1,67 @@
 package dev.mandel.layer.pass
 
 import android.content.Context
-import android.os.Build
-import android.security.keystore.KeyGenParameterSpec
-import android.security.keystore.KeyProperties
-import android.security.keystore.StrongBoxUnavailableException
-import dev.mandel.layer.pass.core.passmobile.Passmobile
-import java.io.File
-import java.security.KeyStore
-import javax.crypto.Cipher
-import javax.crypto.KeyGenerator
-import javax.crypto.SecretKey
-import javax.crypto.spec.GCMParameterSpec
+import dev.mandel.layer.vault.Identity
+import dev.mandel.layer.vault.KeySession
+import dev.mandel.layer.vault.Prompt
+import dev.mandel.layer.vault.VaultCrypto
+import dev.mandel.layer.vault.VaultSpec
+import dev.mandel.layer.vault.VaultTexts
+import dev.mandel.layer.vault.core.vaultmobile.Vaultmobile
 
-/** core/pass through gomobile: runs in this process, so keys never reach the layer app. */
-object GoCrypto : PassCrypto {
-    override fun newIdentity(): ByteArray = Passmobile.newIdentity()
-    override fun recipientOf(identity: ByteArray): String = Passmobile.recipientOf(identity)
-    override fun fingerprint(recipient: String): String = Passmobile.fingerprint(recipient)
-    override fun newVaultKey(): ByteArray = Passmobile.newVaultKey()
-    override fun vaultId(key: ByteArray): String = Passmobile.vaultID(key)
-    override fun sealedVault(sealed: String): String = Passmobile.sealedVault(sealed)
-    override fun wrap(recipient: String, key: ByteArray): String = Passmobile.wrap(recipient, key)
-    override fun unwrap(identity: ByteArray, blob: String): ByteArray = Passmobile.unwrap(identity, blob)
-    override fun seal(key: ByteArray, id: String, text: ByteArray): String = Passmobile.seal(key, id, text)
-    override fun open(key: ByteArray, id: String, sealed: String): ByteArray = Passmobile.open(key, id, sealed)
+/** Pass's vault (core/pass.Spec): records under "pass.", every record test-marked. */
+val PassSpec = VaultSpec("pass", "pass.", test = true)
+
+/** core/vault through gomobile, for Pass's vault: runs in this process, so keys never reach the layer app. */
+object GoCrypto : VaultCrypto {
+    private const val N = "pass"
+    override fun newIdentity(): ByteArray = Vaultmobile.newIdentity()
+    override fun recipientOf(identity: ByteArray): String = Vaultmobile.recipientOf(identity)
+    override fun fingerprint(recipient: String): String = Vaultmobile.fingerprint(recipient)
+    override fun newVaultKey(): ByteArray = Vaultmobile.newVaultKey()
+    override fun vaultId(key: ByteArray): String = Vaultmobile.vaultID(N, key)
+    override fun sealedVault(sealed: String): String = Vaultmobile.sealedVault(N, sealed)
+    override fun wrap(recipient: String, key: ByteArray): String = Vaultmobile.wrap(recipient, key)
+    override fun unwrap(identity: ByteArray, blob: String): ByteArray = Vaultmobile.unwrap(identity, blob)
+    override fun seal(key: ByteArray, id: String, text: ByteArray): String = Vaultmobile.seal(N, key, id, text)
+    override fun open(key: ByteArray, id: String, sealed: String): ByteArray = Vaultmobile.open(N, key, id, sealed)
 }
 
-/**
- * This phone's pass identity: an age hybrid (ML-KEM-768 + X25519) keypair
- * from core/pass. The secret half is stored encrypted by an AES-256-GCM key
- * in the Android Keystore (StrongBox when available) that can only be used
- * right after a biometric or device-PIN prompt (timeout 0: one use per
- * prompt, through a CryptoObject). The public half and member id are plain.
- */
-class Identity(ctx: Context) {
-    private val prefs = ctx.getSharedPreferences("pass", Context.MODE_PRIVATE)
-    private val file = File(ctx.filesDir, "identity.wrapped")
-
-    val exists get() = file.exists() && prefs.contains("member")
-    val memberId: String get() = prefs.getString("member", null) ?: Vault.newId().also { prefs.edit().putString("member", it).apply() }
-    val recipient: String get() = prefs.getString("recipient", "").orEmpty()
-
-    /** Cipher for the setup prompt: encrypts a new identity once authenticated. */
-    fun encryptCipher(): Cipher = Cipher.getInstance("AES/GCM/NoPadding").apply { init(Cipher.ENCRYPT_MODE, key(create = true)) }
-
-    /** Cipher for the unlock prompt; throws KeyPermanentlyInvalidatedException if the key is gone. */
-    fun decryptCipher(): Cipher {
-        val blob = file.readBytes()
-        return Cipher.getInstance("AES/GCM/NoPadding").apply { init(Cipher.DECRYPT_MODE, key(create = false), GCMParameterSpec(128, blob, 0, 12)) }
-    }
-
-    /** After the setup prompt: make the identity, store it encrypted, return its recipient. */
-    fun create(authenticated: Cipher): String {
-        val id = GoCrypto.newIdentity()
-        try {
-            val recipient = GoCrypto.recipientOf(id)
-            file.writeBytes(authenticated.iv + authenticated.doFinal(id))
-            prefs.edit().putString("member", memberId).putString("recipient", recipient).apply()
-            return recipient
-        } finally {
-            id.fill(0)
-        }
-    }
-
-    /** After the unlock prompt: the identity secret. Callers zero it after use. */
-    fun open(authenticated: Cipher): ByteArray {
-        val blob = file.readBytes()
-        return authenticated.doFinal(blob, 12, blob.size - 12)
-    }
-
-    /** Forget this phone's identity (Wipe test vault, or a key the Keystore invalidated). */
-    fun reset() {
-        file.delete()
-        prefs.edit().remove("member").remove("recipient").apply()
-        runCatching { KeyStore.getInstance("AndroidKeyStore").apply { load(null) }.deleteEntry(ALIAS) }
-    }
-
-    private fun key(create: Boolean): SecretKey {
-        val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-        (ks.getKey(ALIAS, null) as? SecretKey)?.let { return it }
-        check(create) { "This phone's Pass key is gone; set it up again" }
-        fun gen(strongBox: Boolean): SecretKey {
-            val spec = KeyGenParameterSpec.Builder(ALIAS, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
-                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-                .setKeySize(256)
-                .setUserAuthenticationRequired(true)
-                .setUserAuthenticationParameters(0, KeyProperties.AUTH_BIOMETRIC_STRONG or KeyProperties.AUTH_DEVICE_CREDENTIAL)
-                // The device PIN also unlocks, so a new fingerprint adds no new
-                // access; don't lock this phone out when one is enrolled.
-                .setInvalidatedByBiometricEnrollment(false)
-            if (strongBox && Build.VERSION.SDK_INT >= 28) spec.setIsStrongBoxBacked(true)
-            return KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore").apply { init(spec.build()) }.generateKey()
-        }
-        return try { gen(true) } catch (e: StrongBoxUnavailableException) { gen(false) }
-    }
-
-    companion object {
-        private const val ALIAS = "pass-identity"
-    }
-}
+/** This phone's pass identity (where the prototype kept it). */
+fun passIdentity(ctx: Context) = Identity(ctx, GoCrypto, prefs = "pass", file = "identity.wrapped", alias = "pass-identity")
 
 /**
- * The unlocked vault key, held in this process for [WINDOW_MS] after the
- * last unlock (like Codes' 2 minutes), shared by the app and autofill.
- * Locking zeroes it. Screen-off locks too.
+ * The unlocked vault key, held in this process for two minutes after the
+ * last unlock, shared by the app and autofill. Locking zeroes it. Screen-off
+ * locks too.
  */
-object Session {
-    const val WINDOW_MS = 2 * 60_000L
-    private var key: ByteArray? = null
-    private var until = 0L
+object Session : KeySession(2 * 60_000L)
 
-    @Synchronized
-    fun key(): ByteArray? {
-        if (System.currentTimeMillis() > until) lock()
-        return key
-    }
+val PassTexts = VaultTexts(
+    app = "Pass",
+    setupPromptTitle = "Set up Pass on this phone",
+    setupPromptSubtitle = "Creates this phone's key for the TEST vault",
+    unlockPromptTitle = "Unlock Pass",
+    unlockPromptSubtitle = "TEST VAULT",
+    setUpBody = "Pass makes a key for this phone, protected by your fingerprint or PIN, then asks for access to the vault.",
+    noVaultTitle = "No vault yet",
+    noVaultBody = "Create the TEST vault here. If another phone already has one, wait for it to sync instead.",
+    createLabel = "Create test vault",
+    waitingBody = "Open Pass on a device that already has access and allow this phone. Check that it shows this code:",
+    removedBody = "This phone was removed from the vault, or its request was denied.",
+    allowWhat = "asks to read every password in the TEST vault.",
+    denyHint = "If you didn't just set up Pass on that device, deny.",
+    devicesIntro = "Each can unwrap the vault key; names and urls are readable by Pass on every layer device.",
+    removeBody = "It loses access, and the vault key is replaced: every entry is re-encrypted and the other devices get the new key. Anything it already copied stays readable to it, as with any lost device.",
+    created = "Created the TEST vault",
+)
 
-    @Synchronized
-    fun open(k: ByteArray) {
-        if (key !== k) key?.fill(0)
-        key = k
-        until = System.currentTimeMillis() + WINDOW_MS
-    }
-
-    @Synchronized
-    fun lock() {
-        key?.fill(0)
-        key = null
-        until = 0
-    }
-
-    val unlocked get() = key() != null
+/** Unwrap the vault key (prompting unless the window is open); it goes into [Session] and to [onDone]. */
+fun Prompt.unlockPass(vault: Vault, access: Access, onDone: (ByteArray) -> Unit, onFail: (String) -> Unit) {
+    Session.key()?.let { return onDone(it) }
+    unlock(use = { id ->
+        val key = vault.unlock(id, access)
+        Session.open(key)
+        onDone(key)
+    }, onFail = onFail)
 }

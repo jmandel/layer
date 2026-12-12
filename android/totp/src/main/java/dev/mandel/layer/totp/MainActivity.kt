@@ -20,6 +20,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.viewModels
 import androidx.biometric.BiometricManager.Authenticators.BIOMETRIC_WEAK
 import androidx.biometric.BiometricManager.Authenticators.DEVICE_CREDENTIAL
 import androidx.biometric.BiometricPrompt
@@ -28,34 +29,43 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
-import dev.mandel.layer.client.LayerClient
-import dev.mandel.layer.client.LayerSession
+import androidx.lifecycle.ViewModel
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
+import dev.mandel.layer.client.LayerClient
+import dev.mandel.layer.client.LayerSession
+import dev.mandel.layer.vault.VaultController
+import dev.mandel.layer.vault.VaultState
+import dev.mandel.layer.vault.Wrap
 import java.util.concurrent.Executors
 
 /**
- * Codes: TOTP accounts kept in the layer. Opens to a face/fingerprint prompt,
- * then suggestions and the full list. All state lives in the layer; this app
- * stores nothing but a per-phone tag for its usage records.
+ * Codes: TOTP accounts kept in the layer, their secrets sealed with Codes'
+ * own vault key (android/vault, the same flow as Pass's, a separate vault).
+ * Opens to one fingerprint prompt that is the vault unlock (BiometricPrompt
+ * with a CryptoObject): it decrypts this phone's identity, unwraps the vault
+ * key and opens every secret, then suggestions and the full list. A phone
+ * not in the vault yet gets the plain prompt and sees the access card and
+ * account names, without codes (plus any account not sealed yet).
  */
 class MainActivity : FragmentActivity() {
     private val io = Executors.newSingleThreadExecutor()
     private val main = Handler(Looper.getMainLooper())
     private lateinit var vault: Vault
+    lateinit var access: VaultController
 
-    /**
-     * Unlock lives with the process, not the activity, so unfolding, rotating
-     * or a text-size change (which recreate the activity) don't ask again.
-     * Screen-off or two minutes away still lock.
-     */
-    private object Session {
-        var unlocked = false
-        var stoppedAt = 0L
+    enum class Screen { List, Devices }
+
+    /** Vault UI state across recreation (rotation, fold, text size); the key is in [CodesSession]. */
+    class Holder : ViewModel() {
+        val vault = VaultState(CodesSession.key() != null)
+        var screen by mutableStateOf(Screen.List)
     }
 
+    private val holder: Holder by viewModels()
+
     // UI state, read by Compose.
-    var locked by mutableStateOf(!Session.unlocked)
+    var locked by mutableStateOf(!unlockedNow())
     var snapshot by mutableStateOf<Vault.Snapshot?>(null)
     var loadError by mutableStateOf<String?>(null)
     var syncStatus by mutableStateOf<LayerClient.SyncStatus?>(null)
@@ -64,21 +74,25 @@ class MainActivity : FragmentActivity() {
     var pendingAdd by mutableStateOf<PendingAdd?>(null)
     var askPassword by mutableStateOf<String?>(null) // Aegis export JSON awaiting its password
     var message by mutableStateOf<String?>(null)
+    var sealing by mutableStateOf(false)
+    var screen: Screen get() = holder.screen; set(v) { holder.screen = v }
 
     data class PendingAdd(val accounts: List<Account>, val duplicates: Int, val skipped: Int, val source: String)
 
-    private var prompting = false
+    private fun unlockedNow() = CodesSession.key() != null || CodesSession.legacy
+
+    /** Keys of other vaults this phone holds (two phones made one apart), until the next sweep re-seals under the current one. */
+    private var otherKeys: Map<String, ByteArray> = emptyMap()
+    private var promptOnLoad = false
+    private var declined = false // the prompt was cancelled; don't re-open it until the next resume
+    private var legacyPrompting = false
+    private var sweptThisUnlock = false
 
     private val screenOff = object : BroadcastReceiver() {
-        override fun onReceive(c: Context, i: Intent) {
-            lock()
-        }
+        override fun onReceive(c: Context, i: Intent) = lock()
     }
 
-    private fun lock() {
-        Session.unlocked = false
-        locked = true
-    }
+    fun lock() = access.lock()
 
     val scan = registerForActivityResult(ScanContract()) { r -> r.contents?.let { handleText(it, "QR code") } }
     val pickImage = registerForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
@@ -96,9 +110,20 @@ class MainActivity : FragmentActivity() {
         val review = BuildConfig.DEBUG && java.io.File(filesDir, "allow-screenshots").exists()
         if (!review) window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         vault = Vault(this)
+        access = VaultController(
+            this, holder.vault, vault.members, codesIdentity(this), CodesSession, CodesTexts,
+            background = ::write, post = { main.post(it) }, message = { m -> main.post { message = m } },
+            onLock = {
+                locked = true
+                sweptThisUnlock = false
+                otherKeys.values.forEach { it.fill(0) }
+                otherKeys = emptyMap()
+                snapshot = snapshot?.let { s -> s.copy(accounts = s.accounts.map { if (it.sealed.isNotEmpty()) it.copy(secret = "") else it }) }
+            },
+        )
         ContextCompat.registerReceiver(this, screenOff, IntentFilter(Intent.ACTION_SCREEN_OFF), ContextCompat.RECEIVER_NOT_EXPORTED)
         intent?.dataString?.let { if (it.startsWith("otpauth")) handleText(it, "link") }
-        session = LayerSession(this, listOf(Vault.ACCOUNTS, Vault.USAGE, Vault.LOGOS), onStatus = { syncStatus = it }) { refresh() }
+        session = LayerSession(this, listOf(Vault.ACCOUNTS, Vault.USAGE, Vault.LOGOS, CodesSpec.wraps, CodesSpec.members), onStatus = { syncStatus = it }) { refresh() }
         lifecycle.addObserver(session)
         io.execute { runCatching { vault.describe() } }
         setContent { CodesApp(this) }
@@ -111,12 +136,16 @@ class MainActivity : FragmentActivity() {
 
     override fun onStart() {
         super.onStart()
-        if (Session.stoppedAt > 0 && System.currentTimeMillis() - Session.stoppedAt > LOCK_AFTER_MS) lock()
+        if (CodesSession.stoppedAt > 0 && System.currentTimeMillis() - CodesSession.stoppedAt > LOCK_AFTER_MS) lock()
     }
 
     override fun onResume() {
         super.onResume()
-        if (locked) unlock() else refresh()
+        locked = !unlockedNow()
+        declined = false
+        // The startup prompt opens once the vault's state is loaded (it decides which prompt).
+        if (locked) promptOnLoad = true
+        refresh()
     }
 
     /** Layer syncs while Codes is on screen (see LayerSession); touches keep that going. */
@@ -129,17 +158,37 @@ class MainActivity : FragmentActivity() {
 
     override fun onStop() {
         super.onStop()
-        Session.stoppedAt = System.currentTimeMillis()
+        CodesSession.stoppedAt = System.currentTimeMillis()
     }
 
     override fun onDestroy() {
         unregisterReceiver(screenOff)
+        main.removeCallbacksAndMessages(null)
         super.onDestroy()
     }
 
+    /** The lock screen's button, and the startup prompt. */
     fun unlock() {
-        if (prompting) return
-        prompting = true
+        val a = access.access
+        if (a == null) { promptOnLoad = true; refresh(); return }
+        if (access.identity.exists && a.mine != null) {
+            // The vault unlock: identity → vault key (and keys of other vaults this phone holds).
+            access.withKey(others = { keys -> otherKeys = keys }, onCancel = { declined = true }) { _ ->
+                CodesSession.legacy = false
+                locked = false
+                refresh()
+            }
+        } else legacyPrompt()
+    }
+
+    /**
+     * Not in the vault (yet): the plain screen prompt, as before the vault.
+     * It opens no key; the screen shows the access card and names, and codes
+     * only for accounts not sealed yet.
+     */
+    private fun legacyPrompt() {
+        if (legacyPrompting) return
+        legacyPrompting = true
         val info = BiometricPrompt.PromptInfo.Builder()
             .setTitle("Unlock Codes")
             .setAllowedAuthenticators(BIOMETRIC_WEAK or DEVICE_CREDENTIAL)
@@ -147,18 +196,17 @@ class MainActivity : FragmentActivity() {
             .build()
         BiometricPrompt(this, ContextCompat.getMainExecutor(this), object : BiometricPrompt.AuthenticationCallback() {
             override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
-                prompting = false
-                Session.unlocked = true
+                legacyPrompting = false
+                CodesSession.legacy = true
                 locked = false
                 refresh()
             }
 
             override fun onAuthenticationError(code: Int, msg: CharSequence) {
-                prompting = false
+                legacyPrompting = false
+                declined = true
             }
         }).authenticate(info)
-        // Load in the background meanwhile, so the list is ready the moment it unlocks.
-        refresh()
     }
 
     /** Reload from the local layer copy: on resume, and whenever Codes' collections change. */
@@ -168,8 +216,8 @@ class MainActivity : FragmentActivity() {
         io.execute {
             do {
                 again = false
-                runCatching { vault.load() }
-                    .onSuccess { s -> main.post { snapshot = s; loadError = null } }
+                runCatching { vault.load(access.identity.memberId, CodesSession.key()) }
+                    .onSuccess { s -> main.post { loaded(s) } }
                     .onFailure { e -> main.post { loadError = e.message } }
                 runCatching { vault.deleted() }.onSuccess { d -> main.post { deleted = d } }
             } while (again)
@@ -180,7 +228,77 @@ class MainActivity : FragmentActivity() {
     @Volatile private var refreshing = false
     @Volatile private var again = false
 
+    private fun loaded(s: Vault.Snapshot) {
+        snapshot = s
+        loadError = null
+        s.access?.let { access.afterLoad(it) }
+        locked = !unlockedNow()
+        val a = s.access ?: return
+        val member = access.identity.exists && a.mine != null
+        when {
+            locked && promptOnLoad && !declined -> { promptOnLoad = false; unlock() }
+            // Allowed into the vault while the waiting screen was up: one prompt opens the codes.
+            !locked && member && CodesSession.key() == null && !declined -> unlock()
+        }
+        val key = CodesSession.key() ?: return
+        if (!sweptThisUnlock || s.unsealed > 0) {
+            sweptThisUnlock = true
+            sweep(key)
+        }
+    }
+
+    // ---- sealing (migration and sweep) ----
+
+    /** Create the Codes vault here and seal every account (Access card → Create). */
+    fun createVault() = access.createVault(prepare = { vault.syncBeforeCreate() }, after = { key ->
+        main.post { locked = false; CodesSession.legacy = false; sweptThisUnlock = true }
+        sealNow(key)
+    })
+
+    private fun sweep(key: ByteArray) {
+        val others = otherKeys
+        if (sealing) return
+        io.execute {
+            val needed = runCatching { vault.sealer.needed(key, others.keys) }.getOrDefault(false)
+            if (needed) sealNow(key, others)
+        }
+    }
+
+    /** On the io thread: seal, verify, clear plaintext, checkpoint; say what happened. */
+    private fun sealNow(key: ByteArray, others: Map<String, ByteArray> = emptyMap()) {
+        main.post { sealing = true }
+        val msg = try {
+            val r = vault.sealer.run(key, others)
+            when {
+                !r.ok && r.cleared == 0 -> "Couldn't seal ${r.failed.size} account(s) (${r.failed.joinToString()}). Nothing was removed: their secrets stay unsealed."
+                !r.ok -> "Sealed ${r.sealed}; ${r.failed.size} still unsealed (${r.failed.joinToString()})."
+                r.cleared > 0 -> "Sealed ${r.sealed} account(s) and removed their unsealed secrets; " + vault.compact()
+                r.sealed > 0 -> "Re-sealed ${r.sealed} account(s) under this vault key"
+                else -> null
+            }
+        } catch (e: Exception) {
+            "Sealing stopped (${e.message}). Unsealed secrets were left in place."
+        } finally {
+            if (others.isNotEmpty()) main.post { otherKeys.values.forEach { it.fill(0) }; otherKeys = emptyMap() }
+        }
+        main.post { sealing = false; msg?.let { message = it } }
+        refresh()
+    }
+
+    fun revoke(w: Wrap) = access.revoke(w, reseal = { old, new -> vault.sealer.resealWrites(old, new) })
+
+    // ---- codes ----
+
     fun copy(a: Account, now: Long) {
+        if (!a.readable) {
+            val member = access.identity.exists && snapshot?.access?.mine != null
+            when {
+                member && CodesSession.key() == null -> unlock() // allowed in, prompt was dismissed: tap opens it
+                member -> message = "${a.title} is sealed with another vault key; open Codes on the phone that made it"
+                else -> message = "This phone can't show codes until it's allowed into the Codes vault"
+            }
+            return
+        }
         val code = Otp.code(a, now)
         val clip = ClipData.newPlainText("Codes", code)
         clip.description.extras = PersistableBundle().apply { putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true) }
@@ -206,24 +324,31 @@ class MainActivity : FragmentActivity() {
         undo = a
     }
 
-    fun restore(a: Account) = write { vault.restore(a) }
+    /** Undo a delete: write back exactly what Trash holds for it (sealed). */
+    fun restore(a: Account) = write {
+        val r = LayerClient(this).deleted(Vault.ACCOUNTS).firstOrNull { it.id == a.id } ?: error("${a.title} is no longer in Trash")
+        LayerClient(this).restore(Vault.ACCOUNTS, r)
+    }
 
     /** Recently deleted lives in the layer app's Trash, shared by every app. */
     fun openTrash() = runCatching { LayerClient.openTrash(this, listOf(Vault.ACCOUNTS)) }
         .onFailure { message = "Couldn't open Trash: ${it.message}" }
 
+    /** New accounts are sealed with the vault key as they're written. */
     fun confirmAdd() {
         val p = pendingAdd ?: return
         pendingAdd = null
-        write {
-            p.accounts.forEach { vault.add(it) }
-            main.post { message = if (p.accounts.size == 1) "Added ${p.accounts[0].title}" else "Added ${p.accounts.size} accounts" }
+        access.withKey { k ->
+            write {
+                vault.addAll(p.accounts, k)
+                main.post { message = if (p.accounts.size == 1) "Added ${p.accounts[0].title}" else "Added ${p.accounts.size} accounts" }
+            }
         }
     }
 
     private fun write(f: () -> Unit) = io.execute {
         runCatching(f).onFailure { e -> main.post { message = e.message } }
-        runCatching { vault.load() }.onSuccess { s -> main.post { snapshot = s } }
+        runCatching { vault.load(access.identity.memberId, CodesSession.key()) }.onSuccess { s -> main.post { loaded(s) } }
         runCatching { vault.deleted() }.onSuccess { d -> main.post { deleted = d } }
     }
 
@@ -252,7 +377,7 @@ class MainActivity : FragmentActivity() {
 
     private fun stage(found: List<Account>, skipped: Int, source: String) {
         val existing = snapshot?.accounts.orEmpty()
-        val secrets = existing.map { it.secret }.toSet()
+        val secrets = existing.filter { it.readable }.map { it.secret }.toSet()
         val ids = existing.map { it.id }.toSet()
         val fresh = found.filter { it.secret !in secrets && it.id !in ids }
         if (fresh.isEmpty()) {

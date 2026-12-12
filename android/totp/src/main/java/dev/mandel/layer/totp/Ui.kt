@@ -106,6 +106,10 @@ import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
 import java.time.ZoneId
 import java.util.Locale
+import androidx.activity.compose.BackHandler
+import dev.mandel.layer.vault.AccessCard
+import dev.mandel.layer.vault.AllowDialog
+import dev.mandel.layer.vault.DevicesScreen
 
 @Composable
 fun CodesApp(act: MainActivity) {
@@ -150,9 +154,29 @@ private fun rememberNow(): Long {
     return now
 }
 
-@OptIn(ExperimentalFoundationApi::class, ExperimentalMaterial3Api::class)
+/** Trash and Devices with access, at the foot of the list. */
+@Composable
+private fun Footer(act: MainActivity) = Row(Modifier.padding(horizontal = 8.dp, vertical = 8.dp)) {
+    if (act.deleted.isNotEmpty()) TextButton(onClick = { act.openTrash() }) { Text("Trash (${act.deleted.size})") }
+    if (act.snapshot?.access?.noVault == false) TextButton(onClick = { act.screen = MainActivity.Screen.Devices }) { Text("Devices with access") }
+}
+
 @Composable
 private fun Codes(act: MainActivity) {
+    if (act.screen == MainActivity.Screen.Devices) {
+        BackHandler { act.screen = MainActivity.Screen.List }
+        Surface(Modifier.fillMaxSize().statusBarsPadding()) {
+            Column { DevicesScreen(act.access, onBack = { act.screen = MainActivity.Screen.List }, onRevoke = act::revoke) }
+        }
+        act.access.state.asking?.let { AllowDialog(act.access, it) }
+        return
+    }
+    CodesList(act)
+}
+
+@OptIn(ExperimentalFoundationApi::class, ExperimentalMaterial3Api::class)
+@Composable
+private fun CodesList(act: MainActivity) {
     val snap = act.snapshot
     val now = rememberNow()
     var query by rememberSaveable { mutableStateOf("") }
@@ -178,7 +202,7 @@ private fun Codes(act: MainActivity) {
     // Suggestions are recomputed when the minute changes, not every second.
     val minute = now / 60_000
     val top = remember(snap, minute) {
-        if (snap == null) emptyList() else Suggest.top(accounts, snap.usage, now, ZoneId.systemDefault())
+        if (snap == null) emptyList() else Suggest.top(accounts.filter { it.readable }, snap.usage, now, ZoneId.systemDefault())
     }
     val results = remember(accounts, query) { Search.filter(accounts, query) }
     val onCopy: (Account) -> Unit = { a ->
@@ -206,12 +230,14 @@ private fun Codes(act: MainActivity) {
             when {
                 snap == null && act.loadError != null -> Notice("Can't reach Layer", act.loadError!!)
                 snap == null -> Spacer(Modifier)
-                accounts.isEmpty() -> EmptyState(act)
+                accounts.isEmpty() -> Column { AccessCard(act.access, onCreate = act::createVault); EmptyState(act) }
                 else -> LazyColumn(
                     state = listState,
                     contentPadding = PaddingValues(bottom = 16.dp),
                     modifier = Modifier.fillMaxSize().imePadding(),
                 ) {
+                    // Only when there's something to do: set up, create, waiting, no access, devices asking.
+                    item(key = "access") { AccessCard(act.access, onCreate = act::createVault) }
                     if (query.isBlank() && top.isNotEmpty()) {
                         items(top, key = { "s-" + it.id }) { a ->
                             CodeRow(a, now, logos, suggested = true, onCopy) { editing = a }
@@ -234,17 +260,14 @@ private fun Codes(act: MainActivity) {
                                 }
                             }
                         }
-                        if (act.deleted.isNotEmpty()) item(key = "deleted") {
-                            TextButton(onClick = { act.openTrash() }, modifier = Modifier.padding(horizontal = 8.dp, vertical = 8.dp)) {
-                                Text("Trash (${act.deleted.size})")
-                            }
-                        }
+                        item(key = "footer") { Footer(act) }
                     }
                 }
             }
         }
     }
 
+    act.access.state.asking?.let { AllowDialog(act.access, it) }
     editing?.let { a -> EditSheet(a, onDismiss = { editing = null }, act) }
     if (adding) AddSheet(act, onDismiss = { adding = false }, onManual = { adding = false; manual = true })
     if (manual) ManualDialog(onDismiss = { manual = false }) { i, l, s -> manual = false; act.addManual(i, l, s) }
@@ -341,13 +364,15 @@ private fun CodeRow(
         val parts = a.label.split(" · ", limit = 2)
         parts[0].ifBlank { a.issuer } to parts.getOrElse(1) { "" }
     } else a.title to a.subtitle
-    val code = remember(a.id, now / 1000 / a.period) { Otp.code(a, now) }
+    // Without the secret (this phone isn't in the vault yet) the row keeps its shape with dots for the code.
+    val readable = a.readable
+    val code = remember(a.id, readable, now / 1000 / a.period) { if (readable) Otp.code(a, now) else "•".repeat(a.digits) }
     val left = Otp.remaining(a, now)
     Row(
         Modifier.fillMaxWidth()
             .background(if (suggested) MaterialTheme.colorScheme.surfaceContainerHigh else Color.Transparent)
             .combinedClickable(onClick = { onCopy(a) }, onLongClick = onLong, onClickLabel = "Copy code")
-            .semantics { contentDescription = "${a.title} $subtitle, code ${code.toList().joinToString(" ")}, $left seconds left" }
+            .semantics { contentDescription = if (readable) "${a.title} $subtitle, code ${code.toList().joinToString(" ")}, $left seconds left" else "${a.title} $subtitle, code hidden" }
             .padding(horizontal = 16.dp, vertical = 6.dp)
             .height(IntrinsicSize.Min),
         verticalAlignment = Alignment.CenterVertically,
@@ -382,10 +407,10 @@ private fun CodeRow(
                 fontSize = (if (suggested) 25f else 22f).times(damp).sp,
                 lineHeight = (if (suggested) 28f else 25f).times(damp).sp,
                 fontWeight = FontWeight.Medium,
-                color = if (suggested) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                color = if (!readable) MaterialTheme.colorScheme.onSurfaceVariant else if (suggested) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
             )
             // In the code's last 5 s; fits within the two-line row height, so rows never grow.
-            if (left <= 5) Text(
+            if (readable && left <= 5) Text(
                 "next " + formatCode(Otp.code(a, now, step = 1)), fontFamily = FontFamily.Monospace,
                 fontSize = 12f.times(damp).sp, lineHeight = 14f.times(damp).sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, softWrap = false,

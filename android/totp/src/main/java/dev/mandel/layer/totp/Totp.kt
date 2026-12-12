@@ -12,37 +12,54 @@ import javax.crypto.Mac
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
-/** One TOTP account, as stored in the layer collection `totp.account`. */
+/**
+ * One TOTP account, as stored in the layer collection `totp.account`:
+ *
+ *   {issuer, label, sealed, algo, digits, period, added, icon}
+ *
+ * [sealed] is the secret sealed with the Codes vault key (core/codes:
+ * "codes1.<vault id>.<AES-256-GCM>", bound to the account id). [secret] is
+ * the base32 secret in memory: opened from [sealed] once unlocked, or ""
+ * while locked. In the layer, `secret` holds a plaintext secret only for
+ * accounts written before the vault existed (or by an older Codes); the
+ * [Sealer] seals those and clears the field to "".
+ */
 data class Account(
     val id: String,
     val issuer: String,
     val label: String,
-    val secret: String, // base32
+    val secret: String, // base32, "" when not known (locked)
     val algo: String = "SHA1",
     val digits: Int = 6,
     val period: Int = 30,
     val added: Long = 0,
     val icon: String? = null, // base64 image carried over from Aegis, if any
+    val sealed: String = "",
 ) {
     val title get() = issuer.ifBlank { label }
     val subtitle get() = if (issuer.isBlank()) "" else label
+    /** The code can be shown: the secret is known. */
+    val readable get() = Otp.valid(secret)
 
-    fun toJson(): JSONObject = JSONObject()
-        .put("issuer", issuer).put("label", label).put("secret", secret)
+    /** Everything but the secret: what's written besides `sealed`. */
+    fun plainJson(): JSONObject = JSONObject()
+        .put("issuer", issuer).put("label", label)
         .put("algo", algo).put("digits", digits).put("period", period).put("added", added)
         .apply { icon?.let { put("icon", it) } }
 
     companion object {
+        /** From a layer record; [secret] is the record's plaintext field ("" once sealed). */
         fun fromJson(id: String, o: JSONObject) = Account(
             id = id,
             issuer = o.optString("issuer"),
             label = o.optString("label"),
-            secret = o.getString("secret"),
+            secret = o.optString("secret"),
             algo = o.optString("algo", "SHA1").ifBlank { "SHA1" },
             digits = o.optInt("digits", 6),
             period = o.optInt("period", 30),
             added = o.optLong("added", 0),
             icon = o.optString("icon").ifBlank { null },
+            sealed = o.optString("sealed"),
         )
     }
 }

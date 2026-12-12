@@ -12,7 +12,6 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.PersistableBundle
-import android.provider.Settings
 import android.view.MotionEvent
 import android.view.WindowManager
 import androidx.activity.compose.setContent
@@ -26,22 +25,24 @@ import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
 import dev.mandel.layer.client.LayerClient
 import dev.mandel.layer.client.LayerSession
+import dev.mandel.layer.vault.VaultController
+import dev.mandel.layer.vault.VaultState
 import java.util.concurrent.Executors
 
 /**
  * Pass: a password manager on the layer (prototype, TEST VAULT only). The
  * list and search need no unlock (paths and urls are readable); anything that
  * shows a password unlocks the vault key with a biometric prompt, then keeps
- * it for two minutes.
+ * it for two minutes. Setup, approvals and devices are the shared vault flow
+ * ([VaultController], android/vault), the same as Codes'.
  */
 class MainActivity : FragmentActivity() {
     private val io = Executors.newSingleThreadExecutor()
     private val main = Handler(Looper.getMainLooper())
-    lateinit var identity: Identity
-    private lateinit var prompt: Prompt
     private lateinit var session: LayerSession
     val client by lazy { LayerClient(this) }
     val vault by lazy { Vault(LayerRecords(client), GoCrypto) }
+    lateinit var access: VaultController
 
     sealed interface Screen {
         data object List : Screen
@@ -60,30 +61,22 @@ class MainActivity : FragmentActivity() {
         var snapshot by mutableStateOf<Vault.Snapshot?>(null)
         var loadError by mutableStateOf<String?>(null)
         var screen by mutableStateOf<Screen>(Screen.List)
-        var unlocked by mutableStateOf(Session.unlocked)
-        var hasIdentity by mutableStateOf(false)
         var message by mutableStateOf<String?>(null)
         var undo by mutableStateOf<Entry?>(null)
         var revealed by mutableStateOf<Map<String, Body>>(emptyMap()) // decrypted bodies, cleared on lock
-        var asking by mutableStateOf<Member?>(null) // the device whose "Allow?" dialog is up
         var syncStatus by mutableStateOf<LayerClient.SyncStatus?>(null)
-        val later = mutableSetOf<String>() // requests the user put off this session
-        var askedAgain = false
+        val vault = VaultState(Session.unlocked)
     }
 
     private val st: State by viewModels()
     var snapshot: Vault.Snapshot? get() = st.snapshot; set(v) { st.snapshot = v }
     var loadError: String? get() = st.loadError; set(v) { st.loadError = v }
     var screen: Screen get() = st.screen; set(v) { st.screen = v }
-    var unlocked: Boolean get() = st.unlocked; set(v) { st.unlocked = v }
-    var hasIdentity: Boolean get() = st.hasIdentity; set(v) { st.hasIdentity = v }
+    val unlocked: Boolean get() = st.vault.unlocked
     var message: String? get() = st.message; set(v) { st.message = v }
     var undo: Entry? get() = st.undo; set(v) { st.undo = v }
     var revealed: Map<String, Body> get() = st.revealed; set(v) { st.revealed = v }
-    var asking: Member? get() = st.asking; set(v) { st.asking = v }
     var syncStatus: LayerClient.SyncStatus? get() = st.syncStatus; set(v) { st.syncStatus = v }
-    private val later: MutableSet<String> get() = st.later
-    private var askedAgain: Boolean get() = st.askedAgain; set(v) { st.askedAgain = v }
 
     private val screenOff = object : BroadcastReceiver() {
         override fun onReceive(c: Context, i: Intent) = lock()
@@ -96,9 +89,11 @@ class MainActivity : FragmentActivity() {
         // adb shell run-as dev.mandel.layer.pass touch files/allow-screenshots
         val review = BuildConfig.DEBUG && java.io.File(filesDir, "allow-screenshots").exists()
         if (!review) window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-        identity = Identity(this)
-        prompt = Prompt(this, identity)
-        hasIdentity = identity.exists
+        access = VaultController(
+            this, st.vault, vault.members, passIdentity(this), Session, PassTexts,
+            background = ::background, post = { main.post(it) }, message = { m -> main.post { message = m } },
+            onLock = { revealed = emptyMap() },
+        )
         ContextCompat.registerReceiver(this, screenOff, IntentFilter(Intent.ACTION_SCREEN_OFF), ContextCompat.RECEIVER_NOT_EXPORTED)
         session = LayerSession(this, listOf(Colls.ENTRY, Colls.WRAP, Colls.MEMBER), onStatus = { syncStatus = it }) { refresh() }
         lifecycle.addObserver(session)
@@ -116,7 +111,7 @@ class MainActivity : FragmentActivity() {
     /** Re-checks the unlock window every few seconds so the UI locks on time. */
     private fun tick() {
         val now = Session.unlocked
-        if (unlocked && !now) lock() else unlocked = now
+        if (unlocked && !now) lock() else st.vault.unlocked = now
         main.postDelayed(::tick, 5_000)
     }
 
@@ -136,12 +131,7 @@ class MainActivity : FragmentActivity() {
         super.onDestroy()
     }
 
-    fun lock() {
-        Session.lock()
-        unlocked = false
-        revealed = emptyMap()
-        asking = null
-    }
+    fun lock() = access.lock()
 
     @Volatile private var refreshing = false
     @Volatile private var again = false
@@ -153,86 +143,25 @@ class MainActivity : FragmentActivity() {
         io.execute {
             do {
                 again = false
-                runCatching { vault.load(identity.memberId) }
-                    .onSuccess { s -> main.post { snapshot = s; loadError = null; afterLoad(s) } }
+                runCatching { vault.load(access.identity.memberId) }
+                    .onSuccess { s -> main.post { snapshot = s; loadError = null; access.afterLoad(s.access) } }
                     .onFailure { e -> main.post { loadError = e.message } }
             } while (again)
             refreshing = false
         }
     }
 
-    private fun afterLoad(s: Vault.Snapshot) {
-        hasIdentity = identity.exists
-        // Our member record is gone entirely (a wipe), and a vault exists again: ask again
-        // automatically. A removed or denied phone keeps its record (removed = true) and
-        // waits for the person to tap "Ask for access".
-        if (hasIdentity && !s.access.noVault && s.access.mine == null && s.access.myRecord == null && !askedAgain) {
-            askedAgain = true
-            requestAccess()
-        }
-        if (unlocked && asking == null) asking = s.access.pending.firstOrNull { it.id !in later }
-        if (Session.key() != null && s.access.mine == null) lock() // revoked or rotated away
-    }
-
-
-    private fun deviceName(): String =
-        Settings.Global.getString(contentResolver, Settings.Global.DEVICE_NAME)?.takeIf { it.isNotBlank() } ?: Build.MODEL
-
-    private fun me() = Member(identity.memberId, deviceName(), "phone", identity.recipient)
-
     private fun background(f: () -> Unit) = io.execute {
         runCatching(f).onFailure { e -> main.post { message = e.message ?: e.toString() } }
-        runCatching { vault.load(identity.memberId) }.onSuccess { s -> main.post { snapshot = s; afterLoad(s) } }
-    }
-
-    // ---- setup and access ----
-
-    fun setUp() = prompt.setup(onDone = { hasIdentity = true; requestAccess() }, onFail = { message = it })
-
-    fun requestAccess() = background { vault.join(me()) }
-
-    fun createVault() {
-        val access = snapshot?.access ?: return
-        background {
-            val key = vault.create(me(), access)
-            Session.open(key)
-            main.post { unlocked = true; message = "Created the TEST vault" }
-        }
+        runCatching { vault.load(access.identity.memberId) }.onSuccess { s -> main.post { snapshot = s; access.afterLoad(s.access) } }
     }
 
     /** Run [then] with the vault key, prompting if the window has closed. */
-    fun withKey(then: (ByteArray) -> Unit) {
-        val access = snapshot?.access ?: return
-        Session.key()?.let { return then(it) }
-        if (access.mine == null) {
-            message = if (access.noVault) "Create the vault first" else "This phone isn't allowed to open the vault yet"
-            return
-        }
-        prompt.unlock(vault, access, onDone = { k ->
-            unlocked = true
-            snapshot?.let { s -> if (asking == null) asking = s.access.pending.firstOrNull { it.id !in later } }
-            then(k)
-        }, onFail = { message = it })
-    }
+    fun withKey(then: (ByteArray) -> Unit) = access.withKey(then = then)
 
-    fun unlock() = withKey { }
-
-    fun approve(m: Member) = withKey { k -> asking = null; background { vault.approve(k, m, identity.memberId) }; message = "Allowed ${m.name}" }
-    fun deny(m: Member) { asking = null; background { vault.deny(m) } }
-    fun later(m: Member) { later += m.id; asking = null }
-    /** "Review" on the asking card: reopen the dialog, even for requests put off with Later. */
-    fun review() = withKey { asking = snapshot?.access?.pending?.firstOrNull() }
-
-    fun revoke(w: Wrap) = withKey { k ->
-        val s = snapshot ?: return@withKey
-        background {
-            val (newKey, dropped) = vault.revokeAndRotate(k, w.member, s)
-            Session.open(newKey)
-            main.post {
-                revealed = emptyMap()
-                message = "Removed ${w.name}; vault key rotated" + if (dropped.isNotEmpty()) " (YubiKey wraps removed: ${dropped.joinToString()})" else ""
-            }
-        }
+    fun revoke(w: Wrap) {
+        val s = snapshot ?: return
+        access.revoke(w, reseal = { old, new -> vault.resealWrites(old, new, s.entries) }, done = { main.post { revealed = emptyMap() } })
     }
 
     // ---- entries ----
@@ -265,11 +194,11 @@ class MainActivity : FragmentActivity() {
         val s = snapshot ?: return
         background {
             val n = vault.wipe(s)
-            identity.reset()
+            access.identity.reset()
             main.post {
                 lock()
-                hasIdentity = false
-                askedAgain = true
+                st.vault.hasIdentity = false
+                st.vault.askedAgain = true
                 screen = Screen.List
                 message = "Wiped the TEST vault ($n entries, every device's access)"
             }
@@ -292,6 +221,4 @@ class MainActivity : FragmentActivity() {
             }
         }, 45_000)
     }
-
-    fun fingerprint(recipient: String): String = runCatching { GoCrypto.fingerprint(recipient) }.getOrDefault("?")
 }

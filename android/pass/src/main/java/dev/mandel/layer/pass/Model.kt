@@ -38,64 +38,10 @@ data class Entry(
     }
 }
 
-data class Wrap(
-    val id: String, val kind: String, val vault: String, val blob: String, val member: String,
-    val name: String, val by: String = "", val created: Long = 0, val test: Boolean = true,
-) {
-    fun toJson(): JSONObject = JSONObject().put("kind", kind).put("vault", vault).put("blob", blob)
-        .put("member", member).put("name", name).put("by", by).put("created", created).put("test", test)
-
-    companion object {
-        fun from(id: String, o: JSONObject) = Wrap(
-            id, o.optString("kind"), o.optString("vault"), o.optString("blob"), o.optString("member"),
-            o.optString("name"), o.optString("by"), o.optLong("created"), o.optBoolean("test"),
-        )
-    }
-}
-
-/**
- * A device's pass identity, public half. [removed]: its access was revoked
- * or its request denied. The record stays (rather than being deleted) so the
- * device can tell that apart from a wipe; it asks again only when the person
- * taps "Ask for access", which writes removed = false.
- */
-data class Member(
-    val id: String, val name: String, val kind: String, val recipient: String,
-    val created: Long = 0, val test: Boolean = true, val removed: Boolean = false,
-) {
-    fun toJson(): JSONObject = JSONObject().put("name", name).put("kind", kind).put("recipient", recipient)
-        .put("created", created).put("test", test).put("removed", removed)
-
-    companion object {
-        fun from(id: String, o: JSONObject) = Member(
-            id, o.optString("name"), o.optString("kind"), o.optString("recipient"), o.optLong("created"), o.optBoolean("test"),
-            o.optBoolean("removed"),
-        )
-    }
-}
-
-/** The vault as this phone sees it: who has access and what this phone can do. */
-data class Access(val vault: String, val wraps: List<Wrap>, val members: List<Member>, val me: String) {
-    /** No vault anywhere yet: this phone may create one. */
-    val noVault get() = vault.isEmpty()
-    val mine get() = wraps.firstOrNull { it.vault == vault && it.member == me }
-    /** This phone's member record in any state; null after a wipe or before setup. */
-    val myRecord get() = members.firstOrNull { it.id == me }
-    /** This phone is asking (not removed or denied). */
-    val myRequest get() = myRecord?.takeIf { !it.removed }
-    /** This phone was removed from the vault, or its request was denied. */
-    val removed get() = myRecord?.removed == true
-    /** Devices asking to open the vault: a member record, not removed, no wrap yet. */
-    val pending get() = members.filter { m -> m.id != me && !m.removed && wraps.none { it.vault == vault && it.member == m.id } }
-
-    companion object {
-        /** The vault in use: most wraps, oldest on a tie (two phones that each made one while apart). */
-        fun currentVault(wraps: List<Wrap>): String = wraps.groupBy { it.vault }
-            .entries.sortedWith(compareByDescending<Map.Entry<String, List<Wrap>>> { it.value.size }
-                .thenBy { e -> e.value.minOf { it.created } }.thenBy { it.key })
-            .firstOrNull()?.key.orEmpty()
-    }
-}
+// The vault's member model is shared with Codes (android/vault).
+typealias Wrap = dev.mandel.layer.vault.Wrap
+typealias Member = dev.mandel.layer.vault.Member
+typealias Access = dev.mandel.layer.vault.Access
 
 /** Keys whose first line is shown as the username (as APS reads them). */
 private val USER = arrayOf("login", "username", "user", "email")

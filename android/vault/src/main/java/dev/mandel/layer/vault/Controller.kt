@@ -1,0 +1,181 @@
+package dev.mandel.layer.vault
+
+import android.os.Build
+import android.provider.Settings
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.fragment.app.FragmentActivity
+import dev.mandel.layer.client.LayerClient
+
+/** What an app's vault screens say; see Pass's and Codes' MainActivity for the two sets. */
+data class VaultTexts(
+    val app: String,
+    val setupPromptTitle: String,
+    val setupPromptSubtitle: String,
+    val unlockPromptTitle: String,
+    val unlockPromptSubtitle: String,
+    /** Access card, before this phone has a key. */
+    val setUpBody: String,
+    val noVaultTitle: String,
+    val noVaultBody: String,
+    val createLabel: String,
+    /** Waiting card; the key code follows on its own line. */
+    val waitingBody: String,
+    val removedBody: String,
+    /** Allow dialog: "<name> (<kind>) " + this. */
+    val allowWhat: String,
+    val denyHint: String,
+    /** Devices screen, after "Vault <id> · N with access. " */
+    val devicesIntro: String,
+    val removeBody: String,
+    val created: String,
+)
+
+/**
+ * Compose state of the vault UI. The app keeps it in a ViewModel so a
+ * font-size change, fold/unfold or rotation keeps the dialog and requests
+ * put off with Later; the key itself is process-scoped ([KeySession]).
+ */
+class VaultState(unlocked: Boolean) {
+    var access by mutableStateOf<Access?>(null)
+    var hasIdentity by mutableStateOf(false)
+    var unlocked by mutableStateOf(unlocked)
+    var asking by mutableStateOf<Member?>(null) // the device whose "Allow?" dialog is up
+    val later = mutableSetOf<String>() // requests the user put off this session
+    var askedAgain = false
+}
+
+/**
+ * The request → key code → Allow / Deny / Later flow and revoke-with-rotation,
+ * the same in every app with a vault. The app supplies [background] (run off
+ * the main thread, report errors, then reload, which calls [afterLoad]),
+ * [post] (to the main thread), [message] and [onLock] (forget decrypted data).
+ */
+class VaultController(
+    private val act: FragmentActivity,
+    val state: VaultState,
+    val membership: Membership,
+    val identity: Identity,
+    val session: KeySession,
+    val texts: VaultTexts,
+    private val background: (() -> Unit) -> Unit,
+    private val post: (() -> Unit) -> Unit,
+    private val message: (String) -> Unit,
+    private val onLock: () -> Unit = {},
+) {
+    val prompt = Prompt(act, identity, texts)
+    val access get() = state.access
+
+    init {
+        state.hasIdentity = identity.exists
+    }
+
+    fun deviceName(): String =
+        Settings.Global.getString(act.contentResolver, Settings.Global.DEVICE_NAME)?.takeIf { it.isNotBlank() } ?: Build.MODEL
+
+    fun me() = Member(identity.memberId, deviceName(), "phone", identity.recipient)
+
+    fun load(): Access = membership.load(identity.memberId)
+
+    fun lock() {
+        session.lock()
+        state.unlocked = false
+        state.asking = null
+        onLock()
+    }
+
+    /** Call on the main thread after every reload. */
+    fun afterLoad(a: Access) {
+        state.access = a
+        state.hasIdentity = identity.exists
+        // Our member record is gone entirely (a wipe), and a vault exists again: ask again
+        // automatically. A removed or denied phone keeps its record (removed = true) and
+        // waits for the person to tap "Ask for access".
+        if (state.hasIdentity && !a.noVault && a.mine == null && a.myRecord == null && !state.askedAgain) {
+            state.askedAgain = true
+            requestAccess()
+        }
+        if (state.unlocked && state.asking == null) state.asking = a.pending.firstOrNull { it.id !in state.later }
+        if (session.key() != null && a.mine == null) lock() // revoked or rotated away
+    }
+
+    fun setUp() = prompt.setup(onDone = { state.hasIdentity = true; requestAccess() }, onFail = message)
+
+    fun requestAccess() = background { membership.join(me()) }
+
+    /**
+     * Create the vault here. [prepare] runs first in the background and may
+     * refuse by throwing (Codes syncs first); [after] gets the new key, still
+     * in the background (Codes seals its accounts then).
+     */
+    fun createVault(prepare: () -> Unit = {}, after: (ByteArray) -> Unit = {}) {
+        background {
+            prepare()
+            val a = load()
+            val key = membership.create(me(), a)
+            session.open(key)
+            post { state.unlocked = true; message(texts.created) }
+            after(key)
+        }
+    }
+
+    /**
+     * Run [then] with the vault key, prompting if the window has closed.
+     * [others] gets keys of other vaults this phone also holds (see
+     * [Membership.unlockOthers]) when it isn't null; it must zero them.
+     */
+    fun withKey(others: ((Map<String, ByteArray>) -> Unit)? = null, onCancel: () -> Unit = {}, then: (ByteArray) -> Unit) {
+        val a = access ?: return
+        session.key()?.let { return then(it) }
+        if (a.mine == null) {
+            message(if (a.noVault) "Create the vault first" else "This phone isn't allowed to open the vault yet")
+            return
+        }
+        prompt.unlock(use = { id ->
+            val key = membership.unlock(id, a)
+            val extra = if (others != null) membership.unlockOthers(id, a) else emptyMap()
+            session.open(key)
+            state.unlocked = true
+            if (state.asking == null) state.asking = a.pending.firstOrNull { it.id !in state.later }
+            if (others != null && extra.isNotEmpty()) others(extra)
+            then(key)
+        }, onFail = message, onCancel = onCancel)
+    }
+
+    fun unlock() = withKey { }
+
+    fun approve(m: Member) = withKey { k ->
+        state.asking = null
+        background { membership.approve(k, m, identity.memberId) }
+        message("Allowed ${m.name}")
+    }
+
+    fun deny(m: Member) {
+        state.asking = null
+        background { membership.deny(m) }
+    }
+
+    fun later(m: Member) {
+        state.later += m.id
+        state.asking = null
+    }
+
+    /** "Review" on the asking card: reopen the dialog, even for requests put off with Later. */
+    fun review() = withKey { state.asking = access?.pending?.firstOrNull() }
+
+    /** Remove [w]'s device and rotate; [reseal] gives the app's re-sealing writes. */
+    fun revoke(w: Wrap, reseal: (ByteArray, ByteArray) -> List<LayerClient.Write>, done: (ByteArray) -> Unit = {}) = withKey { k ->
+        val a = access ?: return@withKey
+        background {
+            val (newKey, dropped) = membership.revokeAndRotate(k, w.member, a, reseal)
+            session.open(newKey)
+            done(newKey)
+            post {
+                message("Removed ${w.name}; vault key rotated" + if (dropped.isNotEmpty()) " (YubiKey wraps removed: ${dropped.joinToString()})" else "")
+            }
+        }
+    }
+
+    fun fingerprint(recipient: String): String = runCatching { membership.crypto.fingerprint(recipient) }.getOrDefault("?")
+}

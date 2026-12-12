@@ -15,4 +15,4 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "layer"
-include(":app", ":client", ":totp", ":pass")
+include(":app", ":client", ":vault", ":totp", ":pass")

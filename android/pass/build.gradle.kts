@@ -29,8 +29,9 @@ android {
 
 dependencies {
     implementation(project(":client"))
-    // core/passmobile (built by ../build-core.sh): the vault's crypto, in this process.
-    implementation(files("libs/passcore.aar"))
+    // The shared vault flow, and core/vaultmobile (built by ../build-core.sh): the vault's crypto, in this process.
+    implementation(project(":vault"))
+    implementation(files("../vault/libs/vaultcore.aar"))
     val compose = platform("androidx.compose:compose-bom:2024.09.03")
     implementation(compose)
     implementation("androidx.compose.ui:ui")
