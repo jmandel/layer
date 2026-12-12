@@ -108,16 +108,32 @@ unlock, so it can't loop writing segments.
 2. *Set up*: fingerprint. The card turns to **Waiting for access**: "Codes
    are sealed; this phone shows them once a device with access allows it…"
    with its key code, for example `4F2A-91C3-07BD`.
-3. On the Pixel (Codes open and unlocked, after a sync, about 15 s on
-   screen): *Allow Fold to open the vault?* with the same code. Choose Allow.
-   If the Pixel is locked, the card says *1 device asking for access*, and
-   *Review* reopens the dialog after Later.
+3. On the Pixel, open the **Layer app**: after its on-open sync, *Waiting for
+   you* lists "Fold (phone) asks to open Codes" with the same code. *Review*
+   opens Codes, which unlocks (fingerprint) and shows *Allow Fold to open the
+   vault?*. Choose Allow. (Codes open and unlocked shows the same dialog after
+   its own sync, about 15 s on screen. If the Pixel is locked, the card says
+   *1 device asking for access*, and *Review* reopens the dialog after Later.)
 4. On the Fold, after its next sync: one fingerprint prompt opens the vault
    and the codes appear. If that prompt is dismissed, tapping a row brings it
    back.
 
-Woodear can be a member too (`layer codes request`, then Allow on a phone), or
-can approve phones (`layer codes approve`).
+Woodear can be a member too (`layer codes request`, then Allow on a phone:
+the request shows in the Layer app's *Waiting for you* too), or can approve
+phones (`layer codes approve`).
+
+### Waiting for you (Layer app)
+
+Codes only sees a request when it syncs while on screen. The Layer app syncs
+whenever it's opened and can read every collection, so its main screen lists
+devices waiting for any vault (DESIGN.md, "Waiting for you"): name, kind and
+key code, and *Review*, which opens Codes with the extra
+`dev.mandel.layer.vault.ALLOW` = the member id. Codes then unlocks as usual
+(its startup prompt) and shows that member's Allow dialog
+(`VaultController.allowFrom`). A request already answered by then gives
+"That request was already answered". The Layer app can't approve: it has no
+Codes identity. Tests: `RequestsTest` (android/vault), `WaitingTest`
+(android/app). Not yet run on emulators.
 
 ## Trash
 

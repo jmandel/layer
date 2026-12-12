@@ -120,7 +120,10 @@ class MainActivity : FragmentActivity() {
                 otherKeys = emptyMap()
                 snapshot = snapshot?.let { s -> s.copy(accounts = s.accounts.map { if (it.sealed.isNotEmpty()) it.copy(secret = "") else it }) }
             },
+            requestUnlock = { unlock() },
         )
+        // From the layer app's "Waiting for you": that member's Allow dialog once unlocked.
+        if (savedInstanceState == null) access.allowFrom(intent)
         ContextCompat.registerReceiver(this, screenOff, IntentFilter(Intent.ACTION_SCREEN_OFF), ContextCompat.RECEIVER_NOT_EXPORTED)
         intent?.dataString?.let { if (it.startsWith("otpauth")) handleText(it, "link") }
         session = LayerSession(this, listOf(Vault.ACCOUNTS, Vault.USAGE, Vault.LOGOS, CodesSpec.wraps, CodesSpec.members), onStatus = { syncStatus = it }) { refresh() }
@@ -132,6 +135,7 @@ class MainActivity : FragmentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         intent.dataString?.let { if (it.startsWith("otpauth")) handleText(it, "link") }
+        access.allowFrom(intent)
     }
 
     override fun onStart() {

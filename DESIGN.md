@@ -32,7 +32,7 @@ what's verified, and the linked docs go deeper.
 | Part | Path | Role |
 |---|---|---|
 | core | `core/` | Go: device keys, roster, segments, merge, checkpoints, peer sync, access policy, vaults, `layer` CLI. Same code on Android (gomobile AAR) and the desktop |
-| layer app | `android/app` | Owns the phone's device key, the provider apps call, sync scheduling, Trash, "Apps with access", devices |
+| layer app | `android/app` | Owns the phone's device key, the provider apps call, sync scheduling, "Waiting for you", Trash, "Apps with access", devices |
 | client library | `android/client` | `LayerClient` (calls) and `LayerSession` (on-screen sync, change notifications); every app links it |
 | vault library | `android/vault` | Shared by Pass and Codes: per-device vault identity, prompts, approval flow, access card |
 | apps | `android/totp` (Codes), `android/pass` (Pass, test vault), `forks/antennapod` (AntennaPod L), `forks/voice` (Voice L) | |
@@ -204,6 +204,30 @@ Layer-wide, in the layer app. Apps describe their deletable collections
 link to Trash. Trash lists tombstoned records with readable names, restores
 them, purges them ("Delete forever", "Empty"), and drops them after 30 days.
 Vault secrets stay sealed in Trash.
+
+## Waiting for you
+
+The layer app's main screen starts with what's waiting on the owner, shown
+only when there is something, one row each:
+
+- **A device asking to open a vault**: its name and kind, and its key code
+  (the same `vault.Fingerprint`, through the gomobile core). Vaults are found
+  by their record layout, any prefix P with both `P+wrap` and `P+member`
+  collections, so a new vault app needs nothing here. A request is what the
+  vault app itself counts (`Requests` in `android/vault`, over `Access.pending`):
+  a member record, not removed, with no wrap for the current vault key; none
+  before a vault key exists. *Review* opens the app that declares those
+  records (`dev.mandel.layer.namespaces`) with the extra
+  `dev.mandel.layer.vault.ALLOW` = member id; Codes and Pass unlock as usual
+  and then show that member's Allow dialog. Approval stays in the vault app:
+  only a member can wrap the key, and the layer app holds no vault identity.
+- **An app asking for access**: *Review* opens "Apps with access".
+- **Sync with woodear failing for over a day** (once it has worked): *Retry*.
+
+The layer app is admin and already syncs when opened, so a request shows a
+moment after that sync, without the vault apps syncing more often. The
+section recomputes after the on-open sync and on any provider change
+notification while on screen.
 
 ## Apps
 

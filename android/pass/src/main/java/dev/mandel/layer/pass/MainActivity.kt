@@ -94,6 +94,8 @@ class MainActivity : FragmentActivity() {
             background = ::background, post = { main.post(it) }, message = { m -> main.post { message = m } },
             onLock = { revealed = emptyMap() },
         )
+        // From the layer app's "Waiting for you": unlock, then that member's Allow dialog.
+        if (savedInstanceState == null) access.allowFrom(intent)
         ContextCompat.registerReceiver(this, screenOff, IntentFilter(Intent.ACTION_SCREEN_OFF), ContextCompat.RECEIVER_NOT_EXPORTED)
         session = LayerSession(this, listOf(Colls.ENTRY, Colls.WRAP, Colls.MEMBER), onStatus = { syncStatus = it }) { refresh() }
         lifecycle.addObserver(session)
@@ -113,6 +115,11 @@ class MainActivity : FragmentActivity() {
         val now = Session.unlocked
         if (unlocked && !now) lock() else st.vault.unlocked = now
         main.postDelayed(::tick, 5_000)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        access.allowFrom(intent)
     }
 
     override fun onResume() {
