@@ -27,6 +27,8 @@ type HmacSecret interface {
 // FIDO2Unlocker opens a YubiKey wrap of the vault.
 type FIDO2Unlocker struct{ Key HmacSecret }
 
+func (u FIDO2Unlocker) Protection() string { return "YubiKey (FIDO2 hmac-secret: PIN + touch)" }
+
 func (u FIDO2Unlocker) Unlock(wraps []Wrap, vault string) ([]byte, error) {
 	var errs []error
 	for _, w := range wraps {

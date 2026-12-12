@@ -79,7 +79,14 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import kotlinx.coroutines.delay
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.layout.IntrinsicSize
+import androidx.compose.runtime.withFrameMillis
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 
 @Composable
 fun PassApp(act: MainActivity) {
@@ -138,8 +145,8 @@ private fun TopRow(title: String, onBack: (() -> Unit)?, actions: @Composable ()
 
 @Composable
 private fun Overflow(act: MainActivity) {
-    var open by remember { mutableStateOf(false) }
-    var confirmWipe by remember { mutableStateOf(false) }
+    var open by rememberSaveable { mutableStateOf(false) }
+    var confirmWipe by rememberSaveable { mutableStateOf(false) }
     IconButton(onClick = { open = true }) { Icon(Icons.Filled.MoreVert, "More") }
     DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
         DropdownMenuItem(text = { Text("Add sample entries") }, onClick = { open = false; act.addSamples() })
@@ -259,12 +266,13 @@ private fun Notice(title: String, body: String) = Column(Modifier.fillMaxWidth()
 @Composable
 private fun ViewScreen(act: MainActivity, e: Entry) {
     val body = act.revealed[e.id]
-    var show by remember(e.id) { mutableStateOf(false) }
+    var show by rememberSaveable(e.id) { mutableStateOf(false) }
     LaunchedEffect(e.id, act.unlocked) { if (act.unlocked && body == null) act.reveal(e) }
     TopRow(e.name, onBack = { act.screen = MainActivity.Screen.List })
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).navigationBarsPadding().padding(horizontal = 16.dp)) {
         Label("Path"); Text(e.path, style = MaterialTheme.typography.bodyLarge)
-        if (e.url.isNotEmpty()) { Label("URL"); Text(e.url, style = MaterialTheme.typography.bodyLarge) }
+        val url = e.url.ifEmpty { body?.url.orEmpty() }
+        if (url.isNotEmpty()) { Label("URL"); Text(url, style = MaterialTheme.typography.bodyLarge) }
         if (body == null) {
             Spacer(Modifier.height(16.dp))
             FilledTonalButton(onClick = { act.reveal(e) }) { Text("Unlock to show") }
@@ -303,15 +311,49 @@ private fun ViewScreen(act: MainActivity, e: Entry) {
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun OtpBlock(act: MainActivity, p: Totp.Params) {
+    // Like Codes: no seconds text; a thin bar that drains every frame and
+    // refills with a short ease, and the next code in the last 5 s.
     val now by produceState(System.currentTimeMillis()) {
-        while (true) { value = System.currentTimeMillis(); delay(1000 - value % 1000) }
+        while (true) withFrameMillis { value = System.currentTimeMillis() }
     }
-    val code = Totp.code(p, now)
+    val step = now / 1000 / p.period
+    val code = remember(step) { Totp.code(p, now) }
+    val left = Totp.remaining(p, now)
     Label("One-time code")
     FlowRow(verticalArrangement = Arrangement.Center, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-        Text(code.chunked(code.length / 2).joinToString(" "), fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.headlineSmall)
-        Text("${Totp.remaining(p, now)} s", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.align(Alignment.CenterVertically))
-        TextButton(onClick = { act.copy("code", code) }) { Text("Copy code") }
+        Column(Modifier.width(IntrinsicSize.Max).semantics { contentDescription = "Code ${code.toList().joinToString(" ")}, $left seconds left" }) {
+            Text(formatCode(code), fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.headlineSmall, maxLines = 1, softWrap = false)
+            TimeBar(now, p.period, Modifier.fillMaxWidth().padding(vertical = 4.dp).height(3.dp))
+            // Reserved line, so the block never changes height when the next code appears.
+            Text(
+                "next " + formatCode(remember(step) { Totp.code(p, now + p.period * 1000L) }),
+                fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, softWrap = false,
+                modifier = Modifier.alpha(if (left <= 5) 1f else 0f).clearAndSetSemantics {},
+            )
+        }
+        TextButton(onClick = { act.copy("code", code) }, modifier = Modifier.align(Alignment.CenterVertically)) { Text("Copy code") }
+    }
+}
+
+/** "123 456" / "1234 5678": split in the middle (thin space), as in Codes. */
+private fun formatCode(c: String): String = if (c.length < 6) c else c.substring(0, c.length / 2) + " " + c.substring(c.length / 2)
+
+/** Time left in the code's period: drains smoothly, refills with an ease-out over ~0.45 s. */
+@Composable
+private fun TimeBar(now: Long, period: Int, modifier: Modifier) {
+    val phase = (now % (period * 1000L)) / 1000f
+    val remaining = 1f - phase / period
+    val refill = 0.45f
+    val shown = if (phase < refill) {
+        val x = phase / refill
+        remaining * (1f - (1f - x) * (1f - x) * (1f - x))
+    } else remaining
+    val track = MaterialTheme.colorScheme.surfaceContainerHighest
+    val fill = MaterialTheme.colorScheme.primary
+    Canvas(modifier) {
+        drawRect(track)
+        drawRect(fill, size = Size(size.width * shown, size.height))
     }
 }
 
@@ -332,10 +374,10 @@ private fun EditScreen(act: MainActivity, e: Entry?) {
         Notice("Locked", "Unlock to edit this entry.")
         return
     }
-    var path by remember(e?.id) { mutableStateOf(e?.path.orEmpty()) }
-    var url by remember(e?.id) { mutableStateOf(e?.url.orEmpty()) }
-    var text by remember(e?.id) { mutableStateOf(old?.text ?: "\nlogin: ") }
-    var generating by remember { mutableStateOf(false) }
+    var path by rememberSaveable(e?.id) { mutableStateOf(e?.path.orEmpty()) }
+    var url by rememberSaveable(e?.id) { mutableStateOf(e?.url.orEmpty()) }
+    var text by rememberSaveable(e?.id) { mutableStateOf(old?.text ?: "\nlogin: ") }
+    var generating by rememberSaveable { mutableStateOf(false) }
     TopRow(if (e == null) "New entry" else "Edit ${e.name}", onBack = { act.screen = if (e == null) MainActivity.Screen.List else MainActivity.Screen.View(e.id) })
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).imePadding().navigationBarsPadding().padding(horizontal = 16.dp)) {
         OutlinedTextField(path, { path = it }, label = { Text("Path (folder/name)") }, singleLine = true, modifier = Modifier.fillMaxWidth(),
@@ -362,13 +404,13 @@ private fun EditScreen(act: MainActivity, e: Entry?) {
 
 @Composable
 private fun GenerateDialog(onDismiss: () -> Unit, onUse: (String) -> Unit) {
-    var length by remember { mutableIntStateOf(24) }
-    var lower by remember { mutableStateOf(true) }
-    var upper by remember { mutableStateOf(true) }
-    var digits by remember { mutableStateOf(true) }
-    var symbols by remember { mutableStateOf(true) }
+    var length by rememberSaveable { mutableIntStateOf(24) }
+    var lower by rememberSaveable { mutableStateOf(true) }
+    var upper by rememberSaveable { mutableStateOf(true) }
+    var digits by rememberSaveable { mutableStateOf(true) }
+    var symbols by rememberSaveable { mutableStateOf(true) }
     val opts = Generator.Options(length, lower, upper, digits, symbols)
-    var pw by remember(opts) { mutableStateOf(runCatching { Generator.generate(opts) }.getOrDefault("")) }
+    var pw by rememberSaveable(opts) { mutableStateOf(runCatching { Generator.generate(opts) }.getOrDefault("")) }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("Generate password") },
@@ -399,7 +441,8 @@ private fun GenerateDialog(onDismiss: () -> Unit, onUse: (String) -> Unit) {
 @Composable
 private fun DevicesScreen(act: MainActivity) {
     val a = act.snapshot?.access ?: return
-    var revoking by remember { mutableStateOf<Wrap?>(null) }
+    var revokingId by rememberSaveable { mutableStateOf<String?>(null) }
+    val revoking = a.wraps.firstOrNull { it.id == revokingId }
     TopRow("Devices with access", onBack = { act.screen = MainActivity.Screen.List })
     LazyColumn(Modifier.fillMaxSize().navigationBarsPadding(), contentPadding = PaddingValues(bottom = 24.dp)) {
         val current = a.wraps.filter { it.vault == a.vault }
@@ -415,7 +458,7 @@ private fun DevicesScreen(act: MainActivity) {
                 val by = a.members.firstOrNull { it.id == w.by }?.name ?: if (w.by == w.member) "itself (created the vault)" else "another device"
                 Text("${w.kind} · allowed by $by", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 a.members.firstOrNull { it.id == w.member }?.let { Text("Key ${act.fingerprint(it.recipient)}", style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace) }
-                if (w.member != a.me) TextButton(onClick = { revoking = w }) { Text("Remove…", color = MaterialTheme.colorScheme.error) }
+                if (w.member != a.me) TextButton(onClick = { revokingId = w.id }) { Text("Remove…", color = MaterialTheme.colorScheme.error) }
             }
             HorizontalDivider()
         }
@@ -441,11 +484,11 @@ private fun DevicesScreen(act: MainActivity) {
     }
     revoking?.let { w ->
         AlertDialog(
-            onDismissRequest = { revoking = null },
+            onDismissRequest = { revokingId = null },
             title = { Text("Remove ${w.name}?") },
             text = { Text("It loses access, and the vault key is replaced: every entry is re-encrypted and the other devices get the new key. Anything it already copied stays readable to it, as with any lost device.") },
-            confirmButton = { TextButton(onClick = { revoking = null; act.revoke(w) }) { Text("Remove and rotate", color = MaterialTheme.colorScheme.error) } },
-            dismissButton = { TextButton(onClick = { revoking = null }) { Text("Cancel") } },
+            confirmButton = { TextButton(onClick = { revokingId = null; act.revoke(w) }) { Text("Remove and rotate", color = MaterialTheme.colorScheme.error) } },
+            dismissButton = { TextButton(onClick = { revokingId = null }) { Text("Cancel") } },
         )
     }
 }

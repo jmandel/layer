@@ -17,6 +17,8 @@ import android.view.MotionEvent
 import android.view.WindowManager
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.viewModels
+import androidx.lifecycle.ViewModel
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -48,18 +50,40 @@ class MainActivity : FragmentActivity() {
         data object Devices : Screen
     }
 
-    // UI state, read by Compose.
-    var snapshot by mutableStateOf<Vault.Snapshot?>(null)
-    var loadError by mutableStateOf<String?>(null)
-    var screen by mutableStateOf<Screen>(Screen.List)
-    var unlocked by mutableStateOf(Session.unlocked)
-    var hasIdentity by mutableStateOf(false)
-    var message by mutableStateOf<String?>(null)
-    var undo by mutableStateOf<Entry?>(null)
-    var revealed by mutableStateOf<Map<String, Body>>(emptyMap()) // decrypted bodies, cleared on lock
-    var asking by mutableStateOf<Member?>(null) // the device whose "Allow?" dialog is up
-    var syncStatus by mutableStateOf<LayerClient.SyncStatus?>(null)
-    private val later = mutableSetOf<String>() // requests the user put off this session
+    /**
+     * UI state, read by Compose. It lives in a ViewModel so a font-size
+     * change, fold/unfold or rotation (which recreate the activity) keeps the
+     * open entry, dialogs and decrypted bodies; the unlock window itself is
+     * process-scoped ([Session]), like Codes'.
+     */
+    class State : ViewModel() {
+        var snapshot by mutableStateOf<Vault.Snapshot?>(null)
+        var loadError by mutableStateOf<String?>(null)
+        var screen by mutableStateOf<Screen>(Screen.List)
+        var unlocked by mutableStateOf(Session.unlocked)
+        var hasIdentity by mutableStateOf(false)
+        var message by mutableStateOf<String?>(null)
+        var undo by mutableStateOf<Entry?>(null)
+        var revealed by mutableStateOf<Map<String, Body>>(emptyMap()) // decrypted bodies, cleared on lock
+        var asking by mutableStateOf<Member?>(null) // the device whose "Allow?" dialog is up
+        var syncStatus by mutableStateOf<LayerClient.SyncStatus?>(null)
+        val later = mutableSetOf<String>() // requests the user put off this session
+        var askedAgain = false
+    }
+
+    private val st: State by viewModels()
+    var snapshot: Vault.Snapshot? get() = st.snapshot; set(v) { st.snapshot = v }
+    var loadError: String? get() = st.loadError; set(v) { st.loadError = v }
+    var screen: Screen get() = st.screen; set(v) { st.screen = v }
+    var unlocked: Boolean get() = st.unlocked; set(v) { st.unlocked = v }
+    var hasIdentity: Boolean get() = st.hasIdentity; set(v) { st.hasIdentity = v }
+    var message: String? get() = st.message; set(v) { st.message = v }
+    var undo: Entry? get() = st.undo; set(v) { st.undo = v }
+    var revealed: Map<String, Body> get() = st.revealed; set(v) { st.revealed = v }
+    var asking: Member? get() = st.asking; set(v) { st.asking = v }
+    var syncStatus: LayerClient.SyncStatus? get() = st.syncStatus; set(v) { st.syncStatus = v }
+    private val later: MutableSet<String> get() = st.later
+    private var askedAgain: Boolean get() = st.askedAgain; set(v) { st.askedAgain = v }
 
     private val screenOff = object : BroadcastReceiver() {
         override fun onReceive(c: Context, i: Intent) = lock()
@@ -148,7 +172,6 @@ class MainActivity : FragmentActivity() {
         if (Session.key() != null && s.access.mine == null) lock() // revoked or rotated away
     }
 
-    private var askedAgain = false
 
     private fun deviceName(): String =
         Settings.Global.getString(contentResolver, Settings.Global.DEVICE_NAME)?.takeIf { it.isNotBlank() } ?: Build.MODEL

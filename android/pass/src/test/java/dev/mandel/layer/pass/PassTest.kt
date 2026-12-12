@@ -194,8 +194,14 @@ class PassTest {
         val b = Body("s3cret\r\nLogin: me\nnote: x\notpauth://totp/a?secret=GEZDGNBV")
         assertEquals("s3cret", b.password)
         assertEquals("me", b.username)
-        assertEquals("Login: me\nnote: x", b.extra)
+        // Lines shown as fields (username, url, otpauth) aren't repeated under Other lines.
+        assertEquals("note: x", b.extra)
         assertTrue(b.otpauth!!.startsWith("otpauth://"))
+        val sample = Body("pw\nlogin: otp-tester\nurl: https://wiki.example.com/login\nemail: second@example.com\notpauth://totp/E:x?secret=GEZDGNBV\nkey: value")
+        assertEquals("otp-tester", sample.username)
+        assertEquals("https://wiki.example.com/login", sample.url)
+        assertEquals("email: second@example.com\nkey: value", sample.extra)
+        assertEquals("", Body("pw\nlogin: a").extra)
     }
 
     @Test fun autofillMatching() {

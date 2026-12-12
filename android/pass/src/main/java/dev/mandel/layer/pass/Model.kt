@@ -85,25 +85,42 @@ data class Access(val vault: String, val wraps: List<Wrap>, val members: List<Me
     }
 }
 
+/** Keys whose first line is shown as the username (as APS reads them). */
+private val USER = arrayOf("login", "username", "user", "email")
+
 /** A decrypted entry in pass format: password on the first line, then free lines. */
 @JvmInline
 value class Body(val text: String) {
     val lines get() = text.split('\n').map { it.trimEnd('\r') }
     val password get() = lines.firstOrNull().orEmpty()
-    /** Everything after the password, minus the otpauth line (shown as a live code). */
-    val extra get() = lines.drop(1).filter { !it.trim().startsWith("otpauth://") }.joinToString("\n").trim()
+    /**
+     * Everything after the password except the lines shown as their own
+     * fields: the line the username came from, the url line, otpauth lines.
+     */
+    val extra: String get() {
+        val shown = setOf(fieldLine(*USER), fieldLine("url"))
+        return lines.withIndex().drop(1)
+            .filter { (i, l) -> i !in shown && !l.trim().startsWith("otpauth://") }
+            .joinToString("\n") { it.value }.trim()
+    }
 
-    fun field(vararg keys: String): String {
-        for (l in lines.drop(1)) {
+    /** Index of the first "key: value" line (after the password) with one of [keys], or -1. */
+    private fun fieldLine(vararg keys: String): Int {
+        for ((n, l) in lines.withIndex()) {
+            if (n == 0) continue
             val i = l.indexOf(':')
             if (i <= 0) continue
             val k = l.substring(0, i).trim()
-            if (keys.any { it.equals(k, ignoreCase = true) }) return l.substring(i + 1).trim()
+            if (keys.any { it.equals(k, ignoreCase = true) }) return n
         }
-        return ""
+        return -1
     }
 
-    val username get() = field("login", "username", "user", "email")
+    fun field(vararg keys: String): String =
+        fieldLine(*keys).takeIf { it > 0 }?.let { lines[it].substringAfter(':').trim() }.orEmpty()
+
+    val username get() = field(*USER)
+    val url get() = field("url")
     val otpauth get() = lines.map { it.trim() }.firstOrNull { it.startsWith("otpauth://") }
 }
 

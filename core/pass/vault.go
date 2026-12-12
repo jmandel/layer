@@ -328,9 +328,12 @@ func Wipe(r Records) int {
 	return n
 }
 
-// Unlocker recovers the vault key from one of the wraps.
+// Unlocker recovers the vault key from one of the wraps. A desktop uses
+// one of: TestIdentityFile (prototype) or FIDO2Unlocker (a YubiKey wrap).
 type Unlocker interface {
 	Unlock(wraps []Wrap, vault string) ([]byte, error)
+	// Protection says what guards the secret behind this unlocker (shown by the CLI).
+	Protection() string
 }
 
 // IdentityUnlocker opens the wrap made for a member identity.
@@ -340,6 +343,8 @@ type IdentityUnlocker struct {
 }
 
 var ErrNoWrap = errors.New("no wrap for this device: ask an unlocked device to approve it")
+
+func (u IdentityUnlocker) Protection() string { return "member identity" }
 
 func (u IdentityUnlocker) Unlock(wraps []Wrap, vault string) ([]byte, error) {
 	for _, w := range wraps {

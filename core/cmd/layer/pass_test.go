@@ -38,7 +38,8 @@ type testEnv struct {
 func newTestEnv(t *testing.T) *testEnv {
 	te := &testEnv{out: &bytes.Buffer{}}
 	e := defaultPassEnv()
-	e.dir = filepath.Join(t.TempDir(), "pass")
+	e.ident = pass.TestIdentityFile{Dir: filepath.Join(t.TempDir(), "pass")}
+	e.stderr = &bytes.Buffer{}
 	e.stdout = te.out
 	e.clip = func(v string) error { te.clipped = v; return nil }
 	e.now = func() time.Time { return time.Unix(59, 0) }
@@ -98,10 +99,12 @@ func TestPassCLI(t *testing.T) {
 	rcpt, _ := pass.RecipientOf(phoneID)
 	r := layerRecords{l}
 	pass.Join(r, pass.Member{ID: "phone1", Name: "Pixel", Kind: "phone", Recipient: rcpt})
-	if out := desk.run(t, l, "", "members"); !strings.Contains(out, "asking for access:\n  phone1") {
+	if out := desk.run(t, l, "", "members"); !strings.Contains(out, "waiting:\n  "+pass.Fingerprint(rcpt)) {
 		t.Fatalf("members: %q", out)
 	}
-	desk.run(t, l, "", "approve", "Pixel")
+	if out := desk.run(t, l, "y\n", "approve", "Pixel"); !strings.Contains(out, "should show the key code "+pass.Fingerprint(rcpt)) {
+		t.Fatalf("approve: %q", out)
+	}
 	wraps := pass.LoadWraps(r)
 	key, err := pass.IdentityUnlocker{MemberID: "phone1", Identity: phoneID}.Unlock(wraps, pass.CurrentVault(wraps))
 	if err != nil {
@@ -149,7 +152,7 @@ func TestPassSecondDesktopWaitsForApproval(t *testing.T) {
 	if err := cmdPass(l, []string{"insert", "p"}, b.passEnv); !errors.Is(err, pass.ErrNoWrap) {
 		t.Fatalf("unapproved desktop wrote: %v", err)
 	}
-	a.run(t, l, "", "approve", "b")
+	a.run(t, l, "", "approve", "-y", "b")
 	b.run(t, l, "x\n", "insert", "p")
 }
 
@@ -183,5 +186,70 @@ func TestCLIAccessForHelpers(t *testing.T) {
 	}
 	if err := cmdAccess(nil); err == nil {
 		t.Fatal("helper managed access")
+	}
+}
+
+// Woodear asks like a phone; a phone approves it; woodear then approves a
+// second phone by its key code, after a y/N question.
+func TestPassSymmetricApprovals(t *testing.T) {
+	l := testLayer(t)
+	r := layerRecords{l}
+	desk := newTestEnv(t)
+
+	// No vault yet: request refuses, pointing at init or a phone.
+	desk.stdin = strings.NewReader("")
+	if err := cmdPass(l, []string{"request"}, desk.passEnv); err == nil {
+		t.Fatal("request without a vault")
+	}
+
+	// A phone creates the vault.
+	phoneID, _ := pass.NewIdentity()
+	phoneRcpt, _ := pass.RecipientOf(phoneID)
+	phone := pass.Member{ID: "phone1", Name: "Pixel", Kind: "phone", Recipient: phoneRcpt}
+	phoneKey, err := pass.CreateVault(r, phone)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	out := desk.run(t, l, "", "request", "--name", "woodear")
+	if !strings.Contains(out, pass.TestProtection) || !strings.Contains(out, "Key code: ") {
+		t.Fatalf("request: %q", out)
+	}
+	deskMember, _ := desk.ident.Member()
+	if out := desk.run(t, l, "", "pending"); !strings.Contains(out, pass.Fingerprint(deskMember.Recipient)+"  desktop  woodear") {
+		t.Fatalf("pending: %q", out)
+	}
+	// What the phone sees: woodear pending, like any phone.
+	waiting := pass.Pending(pass.LoadMembers(r), pass.LoadWraps(r), pass.VaultID(phoneKey))
+	if len(waiting) != 1 || waiting[0].Kind != "desktop" {
+		t.Fatalf("phone sees %v", waiting)
+	}
+	if err := pass.Approve(r, phoneKey, waiting[0], phone.ID); err != nil {
+		t.Fatal(err)
+	}
+	desk.run(t, l, "", "samples")
+	if s := desk.stderr.(*bytes.Buffer).String(); !strings.Contains(s, "vault opened with "+pass.TestProtection) {
+		t.Fatalf("stderr: %q", s)
+	}
+
+	// A second phone asks; woodear declines once, then approves by code.
+	foldID, _ := pass.NewIdentity()
+	foldRcpt, _ := pass.RecipientOf(foldID)
+	pass.Join(r, pass.Member{ID: "fold1", Name: "Fold", Kind: "phone", Recipient: foldRcpt})
+	code := pass.Fingerprint(foldRcpt)
+	if out := desk.run(t, l, "n\n", "approve", code[:9]); !strings.Contains(out, "not allowed") {
+		t.Fatalf("decline: %q", out)
+	}
+	desk.run(t, l, "y\n", "approve", strings.ToLower(strings.ReplaceAll(code, "-", "")))
+	wraps := pass.LoadWraps(r)
+	if _, err := (pass.IdentityUnlocker{MemberID: "fold1", Identity: foldID}).Unlock(wraps, pass.CurrentVault(wraps)); err != nil {
+		t.Fatal("fold not approved:", err)
+	}
+	if out := desk.run(t, l, "", "members"); !strings.Contains(out, "woodear  (this desktop)") || !strings.Contains(out, "Fold") {
+		t.Fatalf("members: %q", out)
+	}
+	desk.run(t, l, "", "revoke", "Fold")
+	if out := desk.run(t, l, "", "members"); strings.Contains(out, "Fold") {
+		t.Fatalf("revoked still listed: %q", out)
 	}
 }

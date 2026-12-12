@@ -15,7 +15,7 @@ generated passwords, the RFC 6238 test secret).
 | Pass app | `android/pass` (`dev.mandel.layer.pass`, "Pass (test)") | list + search, view, copy, live TOTP, edit, generate, new, delete with Undo, Trash, devices with access, approve/deny, revoke + rotate, sample entries, wipe; JVM tests |
 | Pass crypto on the phone | `core/passmobile` → `android/pass/libs/passcore.aar` | the same Go code, in the Pass process |
 | Autofill | `android/pass/.../autofill` | minimal: match by app package or web domain, biometric unlock, fill username + password |
-| Desktop CLI | `layer pass` (`core/cmd/layer/pass.go`) | init, members, approve, revoke, yubikey add, ls, find, show [-c[N]], otp [-c], insert [-m], generate [-n] [-c], rm, samples, wipe; tests with fake unlock and clipboard |
+| Desktop CLI | `layer pass` (`core/cmd/layer/pass.go`) | request, init, pending, approve (code + y/N), members, revoke, yubikey add, ls, find, show [-c[N]], otp [-c], insert [-m], generate [-n] [-c], rm, samples, wipe; tests with fake unlock and clipboard |
 | Access control | `core/access`, enforced by `LayerProvider` and the CLI | namespaces, grants, field filtering, no name leaks, access log; "Apps with access" screen in the layer app; Go tests |
 
 APKs (debug): `android/pass/build/outputs/apk/debug/pass-debug.apk`,
@@ -68,7 +68,9 @@ post-quantum like the rest of the layer; no gap there.
 
 Gaps against the plan:
 
-- **Desktop identity is a plaintext 0600 file** (`$LAYER_HOME/pass/identity`).
+- **Desktop identity is a plaintext 0600 file** (`$LAYER_HOME/pass/identity`,
+  `pass.TestIdentityFile`), behind the same `pass.Unlocker` interface as the
+  YubiKey wrap, and labelled as test-grade wherever it's used.
   The plan puts woodear behind the YubiKey. `LAYER_PASS_UNLOCK=fido2` uses a
   YubiKey wrap instead, but it's only tested with a fake authenticator, and
   the key-protection work (separate branch) isn't wired in: no shared
@@ -157,19 +159,57 @@ joined to the layer). Then:
 Check at 115% and 200% text: the list rows, the access card and the dialogs
 use flowing rows so buttons wrap instead of clipping.
 
-**Desktop** (a scratch `LAYER_HOME`, or woodear when ready):
+Also check a font-size change, fold/unfold and rotation with an entry open,
+mid-edit and with a dialog up: the screen, the edit text and the dialog stay
+(state lives in a ViewModel and `rememberSaveable`), and so does the unlock
+window (process-scoped, like Codes). The one-time code has Codes' thin
+draining bar, no seconds text, and the next code in its last 5 s. *Other
+lines* leaves out lines already shown as fields (username/login/user/email,
+url, otpauth).
+
+**Woodear and phones approve each other the same way.** Woodear runs as the
+owner (admin principal) against its normal `LAYER_HOME`; no key-protection
+branch needed. Its pass identity is a test-grade 0600 file behind the same
+`pass.Unlocker` interface the YubiKey wrap uses, and every command that opens
+the vault says so on stderr ("vault opened with test identity, not
+YubiKey-protected").
+
+Woodear asks, a phone allows:
 
 ```
-layer pass init --name woodear     # creates the vault, or asks for access
-layer pass members                 # devices with access and asking
-layer pass approve <phone name>    # answer a phone's request from the desktop
+layer sync
+layer pass request --name woodear  # prints "Key code: XXXX-XXXX-XXXX"
+layer sync                         # the phones see it on their next sync
+#   Phone (Pass open, unlocked): "Allow woodear to open the vault?" + the same code → Allow
+layer sync
+layer pass members                 # woodear listed "(this desktop)"
+layer pass show example/bank
+```
+
+A phone asks, woodear allows:
+
+```
+#   Phone B: Pass → Set up → "Waiting for access", code shown
+layer sync
+layer pass pending                 # code, kind, name of each waiting device
+layer pass approve <name or code>  # shows the code, asks "Allow? [y/N]"; -y skips the question
+layer sync                         # phone B can open the vault after its next sync
+```
+
+Everything else:
+
+```
+layer pass init --name woodear     # only on a layer with no vault: creates it here
 layer pass samples; layer pass ls; layer pass find bank
 layer pass show -c example/bank    # xclip, cleared after 45 s
 layer pass otp 2fa-test/example-totp
 layer pass generate -n work/example-vpn 20
-layer pass revoke <name>           # remove + rotate
+layer pass revoke <name or code>   # remove + rotate (re-encrypts every entry)
 layer pass wipe
 ```
+
+Emulators: the gomobile AARs carry arm64 and x86_64 (`android/build-core.sh`),
+so the layer app and Pass run on x86_64 emulators too.
 
 **Autofill**: Settings → Passwords & accounts → Autofill service → *Pass
 (test)*. Make an entry whose url is a test site's domain (e.g.
