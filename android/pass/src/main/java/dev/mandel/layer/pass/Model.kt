@@ -53,16 +53,23 @@ data class Wrap(
     }
 }
 
+/**
+ * A device's pass identity, public half. [removed]: its access was revoked
+ * or its request denied. The record stays (rather than being deleted) so the
+ * device can tell that apart from a wipe; it asks again only when the person
+ * taps "Ask for access", which writes removed = false.
+ */
 data class Member(
     val id: String, val name: String, val kind: String, val recipient: String,
-    val created: Long = 0, val test: Boolean = true,
+    val created: Long = 0, val test: Boolean = true, val removed: Boolean = false,
 ) {
     fun toJson(): JSONObject = JSONObject().put("name", name).put("kind", kind).put("recipient", recipient)
-        .put("created", created).put("test", test)
+        .put("created", created).put("test", test).put("removed", removed)
 
     companion object {
         fun from(id: String, o: JSONObject) = Member(
             id, o.optString("name"), o.optString("kind"), o.optString("recipient"), o.optLong("created"), o.optBoolean("test"),
+            o.optBoolean("removed"),
         )
     }
 }
@@ -72,9 +79,14 @@ data class Access(val vault: String, val wraps: List<Wrap>, val members: List<Me
     /** No vault anywhere yet: this phone may create one. */
     val noVault get() = vault.isEmpty()
     val mine get() = wraps.firstOrNull { it.vault == vault && it.member == me }
-    val myRequest get() = members.firstOrNull { it.id == me }
-    /** Devices asking to open the vault (published a member record, no wrap yet). */
-    val pending get() = members.filter { m -> m.id != me && wraps.none { it.vault == vault && it.member == m.id } }
+    /** This phone's member record in any state; null after a wipe or before setup. */
+    val myRecord get() = members.firstOrNull { it.id == me }
+    /** This phone is asking (not removed or denied). */
+    val myRequest get() = myRecord?.takeIf { !it.removed }
+    /** This phone was removed from the vault, or its request was denied. */
+    val removed get() = myRecord?.removed == true
+    /** Devices asking to open the vault: a member record, not removed, no wrap yet. */
+    val pending get() = members.filter { m -> m.id != me && !m.removed && wraps.none { it.vault == vault && it.member == m.id } }
 
     companion object {
         /** The vault in use: most wraps, oldest on a tie (two phones that each made one while apart). */

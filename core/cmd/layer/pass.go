@@ -41,7 +41,7 @@ Devices (phones and desktops ask and approve the same way):
   pending                     devices waiting for access, with their key codes
   approve [-y] DEVICE|CODE    show the device's code, ask y/N, then wrap the vault key for it
   members                     devices with access, and those waiting
-  revoke DEVICE|CODE          remove a device and rotate the vault key
+  revoke [-y] DEVICE|CODE     ask y/N, then remove a device and rotate the vault key
   yubikey add NAME            add a YubiKey (FIDO2 hmac-secret) wrap
 
 Entries:
@@ -108,10 +108,7 @@ func cmdPass(l *core.Layer, args []string, e *passEnv) error {
 	case "approve":
 		return passApprove(r, args, e)
 	case "revoke":
-		if len(args) != 1 {
-			return errors.New("usage: layer pass revoke DEVICE|CODE")
-		}
-		return passRevoke(r, args[0], e)
+		return passRevoke(r, args, e)
 	case "yubikey":
 		if len(args) != 2 || args[0] != "add" {
 			return errors.New("usage: layer pass yubikey add NAME")
@@ -279,13 +276,9 @@ func passApprove(r pass.Records, args []string, e *passEnv) error {
 		return fmt.Errorf("%w among waiting devices (see layer pass pending)", err)
 	}
 	fmt.Fprintf(e.stdout, "Allow %s (%s) to open the vault?\nIt should show the key code %s.\n", m.Name, m.Kind, pass.Fingerprint(m.Recipient))
-	if !*yes {
-		fmt.Fprint(e.stdout, "Allow? [y/N] ")
-		line, _ := bufio.NewReader(e.stdin).ReadString('\n')
-		if a := strings.ToLower(strings.TrimSpace(line)); a != "y" && a != "yes" {
-			fmt.Fprintln(e.stdout, "not allowed")
-			return nil
-		}
+	if !*yes && !confirm(e) {
+		fmt.Fprintln(e.stdout, "not allowed")
+		return nil
 	}
 	key, err := vaultKey(r, e)
 	if err != nil {
@@ -300,10 +293,23 @@ func passApprove(r pass.Records, args []string, e *passEnv) error {
 	return nil
 }
 
-func passRevoke(r pass.Records, who string, e *passEnv) error {
-	m, err := pass.FindMember(pass.LoadMembers(r), who)
+func passRevoke(r pass.Records, args []string, e *passEnv) error {
+	fs := flag.NewFlagSet("pass revoke", flag.ContinueOnError)
+	yes := fs.Bool("y", false, "don't ask")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 1 {
+		return errors.New("usage: layer pass revoke [-y] DEVICE|CODE")
+	}
+	m, err := pass.FindMember(pass.LoadMembers(r), fs.Arg(0))
 	if err != nil {
 		return err
+	}
+	fmt.Fprintf(e.stdout, "Remove %s (%s, key code %s)? It loses access and the vault key is rotated (every entry re-encrypted).\n", m.Name, m.Kind, pass.Fingerprint(m.Recipient))
+	if !*yes && !confirm(e) {
+		fmt.Fprintln(e.stdout, "not removed")
+		return nil
 	}
 	key, err := vaultKey(r, e)
 	if err != nil {
@@ -549,6 +555,14 @@ func passGenerate(r pass.Records, args []string, e *passEnv) error {
 	}
 	fmt.Fprintf(e.stdout, "The generated password for %s is:\n%s\n", fs.Arg(0), pw)
 	return nil
+}
+
+// confirm asks "[y/N]" on stdout and reads the answer from stdin.
+func confirm(e *passEnv) bool {
+	fmt.Fprint(e.stdout, "[y/N] ")
+	line, _ := bufio.NewReader(e.stdin).ReadString('\n')
+	a := strings.ToLower(strings.TrimSpace(line))
+	return a == "y" || a == "yes"
 }
 
 // readSecret reads a line, without echo when stdin is a terminal.

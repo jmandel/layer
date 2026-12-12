@@ -148,7 +148,32 @@ class PassTest {
         v.join(fold)
         v.deny(v.load(pixel.id).access.pending.single())
         assertTrue(v.load(pixel.id).access.pending.isEmpty())
-        assertNull(v.load(fold.id).access.myRequest)
+        // Denied ≠ wiped: the record stays, marked removed, so the Fold shows
+        // "No access" instead of asking again by itself.
+        val seen = v.load(fold.id).access
+        assertNull(seen.myRequest)
+        assertTrue(seen.removed && seen.myRecord != null)
+        // "Ask for access" clears it.
+        v.join(fold)
+        assertEquals(listOf("Fold"), v.load(pixel.id).access.pending.map { it.name })
+        assertFalse(v.load(fold.id).access.removed)
+    }
+
+    @Test fun revokedIsNotWiped() {
+        val r = MemRecords()
+        val v = Vault(r, crypto)
+        val (pixel, pixelId) = device("Pixel")
+        val (fold, _) = device("Fold")
+        val key = v.create(pixel, v.load(pixel.id).access)
+        v.join(fold)
+        v.approve(key, fold, pixel.id)
+        v.revokeAndRotate(v.unlock(pixelId, v.load(pixel.id).access), fold.id, v.load(pixel.id))
+        val revoked = v.load(fold.id).access
+        assertTrue(revoked.mine == null && revoked.removed && revoked.myRecord != null)
+        assertTrue(v.load(pixel.id).access.pending.isEmpty())
+        // After a wipe the record is gone entirely: that's the case that re-asks automatically.
+        v.wipe(v.load(pixel.id))
+        assertNull(v.load(fold.id).access.myRecord)
     }
 
     @Test fun currentVaultPrefersMostWrapsThenOldest() {

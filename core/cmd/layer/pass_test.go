@@ -116,7 +116,7 @@ func TestPassCLI(t *testing.T) {
 	}
 
 	// Revoke rotates: the phone's old key no longer opens bodies.
-	desk.run(t, l, "", "revoke", "phone1")
+	desk.run(t, l, "", "revoke", "-y", "phone1")
 	en, _ = pass.Find(r, "example/email")
 	if _, err := pass.Reveal(key, en); err == nil {
 		t.Fatal("revoked phone still reads")
@@ -248,7 +248,18 @@ func TestPassSymmetricApprovals(t *testing.T) {
 	if out := desk.run(t, l, "", "members"); !strings.Contains(out, "woodear  (this desktop)") || !strings.Contains(out, "Fold") {
 		t.Fatalf("members: %q", out)
 	}
-	desk.run(t, l, "", "revoke", "Fold")
+	if out := desk.run(t, l, "\n", "revoke", "Fold"); !strings.Contains(out, "not removed") {
+		t.Fatalf("revoke without yes: %q", out)
+	}
+	desk.run(t, l, "y\n", "revoke", "Fold")
+	for _, m := range pass.LoadMembers(r) {
+		if m.ID == "fold1" && !m.Removed {
+			t.Fatal("revoked member not marked removed")
+		}
+	}
+	if out := desk.run(t, l, "", "pending"); strings.Contains(out, "Fold") {
+		t.Fatalf("removed device listed as waiting: %q", out)
+	}
 	if out := desk.run(t, l, "", "members"); strings.Contains(out, "Fold") {
 		t.Fatalf("revoked still listed: %q", out)
 	}

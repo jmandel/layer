@@ -163,8 +163,10 @@ class MainActivity : FragmentActivity() {
 
     private fun afterLoad(s: Vault.Snapshot) {
         hasIdentity = identity.exists
-        // A wipe elsewhere removed our request; a vault exists again: ask again automatically.
-        if (hasIdentity && !s.access.noVault && s.access.mine == null && s.access.myRequest == null && !askedAgain) {
+        // Our member record is gone entirely (a wipe), and a vault exists again: ask again
+        // automatically. A removed or denied phone keeps its record (removed = true) and
+        // waits for the person to tap "Ask for access".
+        if (hasIdentity && !s.access.noVault && s.access.mine == null && s.access.myRecord == null && !askedAgain) {
             askedAgain = true
             requestAccess()
         }
@@ -218,6 +220,8 @@ class MainActivity : FragmentActivity() {
     fun approve(m: Member) = withKey { k -> asking = null; background { vault.approve(k, m, identity.memberId) }; message = "Allowed ${m.name}" }
     fun deny(m: Member) { asking = null; background { vault.deny(m) } }
     fun later(m: Member) { later += m.id; asking = null }
+    /** "Review" on the asking card: reopen the dialog, even for requests put off with Later. */
+    fun review() = withKey { asking = snapshot?.access?.pending?.firstOrNull() }
 
     fun revoke(w: Wrap) = withKey { k ->
         val s = snapshot ?: return@withKey

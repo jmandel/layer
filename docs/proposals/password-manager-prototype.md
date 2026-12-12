@@ -32,7 +32,7 @@ As in the plan, plus member records:
 pass.entry/<random id>    {path, url, body, prev, changed, test}
 pass.wrap/<member id>     {kind: phone|desktop|yubikey, vault, blob, member, name, by, created, test}
                           yubikey also {credential, salt, rp}
-pass.member/<member id>   {name, kind, recipient, created, test}
+pass.member/<member id>   {name, kind, recipient, created, removed, test}
 ```
 
 - `pass.member` is a device's *pass identity*, public half: what it
@@ -111,7 +111,7 @@ Two independent gates, both on by default:
 2. **Vault membership** (Pass): which device may decrypt bodies. A new device
    publishes its member record; an unlocked member sees *"Allow <device> to
    open the vault?"* with a short key code that the asking device shows too.
-   Allow wraps the vault key for it; Deny deletes its request.
+   Allow wraps the vault key for it; Deny or Remove marks its member record `removed: true` (kept, not deleted), so that device shows *No access* with *Ask for access* instead of asking again by itself; only a device whose record vanished (a wipe) re-asks automatically when a vault appears.
 
 Unknown packages (signed with the layer key but declaring nothing) get only
 `test.*` and the non-data calls (`sync`, `watch`, `status`).
@@ -143,16 +143,26 @@ joined to the layer). Then:
    with a code like `4F2A-91C3-07BD`.
 6. **Phone A** (after a sync, ~15 s with the app open): unlocked, it shows
    *Allow <Phone B> to open the vault?* with the same code. Locked, the card
-   says *1 device asking* → *Unlock to review*. Allow (or Deny: B's card
+   says *1 device asking* → *Unlock to review*; after *Later* (or Back) an unlocked A keeps the card with *Review*, which reopens the dialog. Allow (or Deny: B's card
    returns to *Ask for access*).
 7. **Phone B**: entries open after its own prompt.
 8. ⋮ → *Devices with access*: both phones, who allowed whom, key codes.
-   *Remove…* on B rotates the vault key; B shows *Waiting*/*No access* and
+   *Remove…* on B rotates the vault key; B shows *No access* (with *Ask for access*, not an automatic new request) and
    can't open bodies; A still can.
 9. **Layer app → Apps with access**: Pass owns `pass`, Codes `totp.account`
    and `totp.usage`, and so on; *Recent access* lists reads per app. To see a
-   refusal, try Codes: it can't list `pass.entry` (nothing to click; the
-   tests cover it).
+   refusal from adb (debug layer app; evaluates the policy for a package,
+   reads no values):
+
+   ```
+   adb shell am broadcast -n dev.mandel.layer/.E2eReceiver --es op acl \
+     --es pkg dev.mandel.layer.totp --es method list --es coll pass.entry
+   # → data="denied: access denied: dev.mandel.layer.totp may not read pass.entry"
+   # with --es pkg dev.mandel.layer.pass → data="allowed (N records visible)"
+   ```
+
+   Unit test: `TestProviderRefusesPassListingForOtherApps` in
+   `core/mobile/access_test.go`.
 10. ⋮ → *Wipe test vault* when done: deletes every test entry, wrap and
     member, and this phone's Pass key.
 
@@ -204,7 +214,7 @@ layer pass samples; layer pass ls; layer pass find bank
 layer pass show -c example/bank    # xclip, cleared after 45 s
 layer pass otp 2fa-test/example-totp
 layer pass generate -n work/example-vpn 20
-layer pass revoke <name or code>   # remove + rotate (re-encrypts every entry)
+layer pass revoke <name or code>   # shows the code, asks y/N (-y skips); remove + rotate
 layer pass wipe
 ```
 

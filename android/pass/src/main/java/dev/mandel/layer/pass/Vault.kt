@@ -55,7 +55,7 @@ class Vault(private val r: Records, private val crypto: PassCrypto, private val 
     }
 
     /** Publish this device's pass identity (public half), asking to open the vault. */
-    fun join(m: Member) = r.set(Colls.MEMBER, m.id, m.copy(created = if (m.created == 0L) now() else m.created, test = true).toJson())
+    fun join(m: Member) = r.set(Colls.MEMBER, m.id, m.copy(created = if (m.created == 0L) now() else m.created, test = true, removed = false).toJson())
 
     /** Make a vault key and wrap it for [m]; refuses when a vault exists. */
     fun create(m: Member, access: Access): ByteArray {
@@ -72,8 +72,8 @@ class Vault(private val r: Records, private val crypto: PassCrypto, private val 
         r.set(Colls.WRAP, m.id, w.toJson())
     }
 
-    /** Refuse a request: its member record goes away (the device can ask again). */
-    fun deny(m: Member) = r.delete(Colls.MEMBER, m.id)
+    /** Refuse a request: the member record is marked removed (the device shows "No access" and can ask again). */
+    fun deny(m: Member) = r.set(Colls.MEMBER, m.id, JSONObject().put("removed", true))
 
     /** Unwrap the vault key with this phone's identity. */
     fun unlock(identity: ByteArray, access: Access): ByteArray {
@@ -93,7 +93,7 @@ class Vault(private val r: Records, private val crypto: PassCrypto, private val 
         val old = crypto.vaultId(oldKey)
         val writes = mutableListOf<LayerClient.Write>()
         writes += LayerClient.Write(Colls.WRAP, revoke, null)
-        writes += LayerClient.Write(Colls.MEMBER, revoke, null)
+        writes += LayerClient.Write(Colls.MEMBER, revoke, JSONObject().put("removed", true))
         for (e in snap.entries) {
             val f = JSONObject()
             for ((field, sealed) in listOf("body" to e.body, "prev" to e.prev)) {
@@ -103,7 +103,7 @@ class Vault(private val r: Records, private val crypto: PassCrypto, private val 
             if (f.length() > 0) writes += LayerClient.Write(Colls.ENTRY, e.id, f)
         }
         val dropped = mutableListOf<String>()
-        val members = snap.access.members.associateBy { it.id }
+        val members = snap.access.members.filter { !it.removed }.associateBy { it.id }
         for (w in snap.access.wraps) {
             val m = members[w.member]
             if (w.member == revoke) continue

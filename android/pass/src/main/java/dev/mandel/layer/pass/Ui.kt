@@ -226,11 +226,16 @@ private fun AccessCard(act: MainActivity) {
             "Open Pass on a device that already has access and allow this phone. Check that it shows this code:\n${act.fingerprint(a.myRequest!!.recipient)}",
             emptyList(),
         )
-        a.mine == null -> Triple("No access", "This phone can't open the vault.", listOf("Ask for access" to act::requestAccess))
-        pending.isNotEmpty() && !act.unlocked -> Triple(
+        a.mine == null -> Triple(
+            "No access",
+            if (a.removed) "This phone was removed from the vault, or its request was denied." else "This phone can't open the vault.",
+            listOf("Ask for access" to act::requestAccess),
+        )
+        // Shown whenever someone is waiting, so a dismissed (Later) request isn't forgotten.
+        pending.isNotEmpty() -> Triple(
             "${pending.size} device${if (pending.size > 1) "s" else ""} asking for access",
             pending.joinToString { it.name },
-            listOf("Unlock to review" to act::unlock),
+            listOf((if (act.unlocked) "Review" else "Unlock to review") to act::review),
         )
         else -> return
     }

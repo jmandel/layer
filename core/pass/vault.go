@@ -59,6 +59,9 @@ type Member struct {
 	Recipient string `json:"recipient"`
 	Created   int64  `json:"created"`
 	Test      bool   `json:"test"`
+	// Removed: revoked, or its request denied. Kept (not deleted) so the device
+	// can tell that from a wipe and waits to be asked again; Join clears it.
+	Removed bool `json:"removed"`
 }
 
 func NewID() string {
@@ -150,7 +153,7 @@ func Pending(members []Member, wraps []Wrap, vault string) []Member {
 	}
 	var out []Member
 	for _, m := range members {
-		if !have[m.ID] {
+		if !have[m.ID] && !m.Removed {
 			out = append(out, m)
 		}
 	}
@@ -163,6 +166,7 @@ func Join(r Records, m Member) {
 		m.Created = time.Now().UnixMilli()
 	}
 	m.Test = true
+	m.Removed = false
 	r.Set(Members, m.ID, encode(m))
 }
 
@@ -202,11 +206,11 @@ func AddYubiKey(r Records, key []byte, id, name, rp, credential, salt string, hm
 	return nil
 }
 
-// Revoke removes a device's wrap and member record. Its copy of the vault
+// Revoke removes a device's wrap and marks its member record removed. Its copy of the vault
 // key still works on old bodies: follow with Rotate.
 func Revoke(r Records, id string) {
 	r.Delete(Wraps, id)
-	r.Delete(Members, id)
+	r.Set(Members, id, map[string]json.RawMessage{"removed": json.RawMessage("true")})
 }
 
 // Rotate replaces the vault key: every body (and prev) is re-sealed and the
@@ -237,6 +241,9 @@ func Rotate(r Records, oldKey []byte, by string) (newKey []byte, dropped []strin
 	}
 	members := map[string]Member{}
 	for _, m := range LoadMembers(r) {
+		if m.Removed {
+			continue
+		}
 		members[m.ID] = m
 	}
 	for _, w := range LoadWraps(r) {
