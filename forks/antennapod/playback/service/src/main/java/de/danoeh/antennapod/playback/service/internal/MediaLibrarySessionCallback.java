@@ -44,6 +44,7 @@ import io.reactivex.rxjava3.core.Maybe;
 import io.reactivex.rxjava3.core.Single;
 import io.reactivex.rxjava3.schedulers.Schedulers;
 
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 
@@ -478,7 +479,11 @@ public class MediaLibrarySessionCallback implements MediaLibraryService.MediaLib
                         return DBReader.getFeed(feedId, true, page * pageSize, pageSize).getItems();
                     }
                     return switch (parentId) {
-                        case MEDIA_ID_QUEUE -> DBReader.getQueue();
+                        case MEDIA_ID_QUEUE -> { // AntennaPod L: page the queue like the other lists; a long queue with progress extras is too big for one Binder reply
+                            List<FeedItem> queue = DBReader.getQueue();
+                            int from = Math.min(queue.size(), page * pageSize);
+                            yield new ArrayList<>(queue.subList(from, Math.min(queue.size(), from + pageSize)));
+                        }
                         case MEDIA_ID_DOWNLOADS -> DBReader.getEpisodes(page * pageSize, pageSize,
                                 new FeedItemFilter(FeedItemFilter.DOWNLOADED),
                                 UserPreferences.getDownloadsSortedOrder());
