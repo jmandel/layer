@@ -114,6 +114,25 @@ data class Access(val vault: String, val wraps: List<Wrap>, val members: List<Me
 }
 
 /**
+ * What an unlock prompt opens once it succeeds. It reads [access] then, not
+ * when the prompt opened: an approval can land while the prompt is up, and
+ * the same prompt must then open the vault. Null: this phone still has no
+ * wrap (a phone waiting for access unlocks the plain way).
+ */
+class Opener(private val membership: Membership, private val session: KeySession, private val access: () -> Access?) {
+    class Opened(val key: ByteArray, val others: Map<String, ByteArray>)
+
+    /** [others]: also unwrap keys of other vaults this phone holds (callers zero them). */
+    fun open(identity: ByteArray, others: Boolean): Opened? {
+        val a = access() ?: return null
+        val key = membership.unlockIfAllowed(identity, a) ?: return null
+        val extra = if (others) membership.unlockOthers(identity, a) else emptyMap()
+        session.open(key)
+        return Opened(key, extra)
+    }
+}
+
+/**
  * Membership operations of one vault, mirroring core/vault/vault.go. The app
  * keeps its own records (entries, accounts) and passes their re-sealing in
  * to [revokeAndRotate].
@@ -156,6 +175,10 @@ class Membership(
         check(crypto.vaultId(key) == access.vault) { "Wrap holds the wrong vault key" }
         return key
     }
+
+    /** The vault key if [access] has a wrap for this phone; null while it's still waiting. */
+    fun unlockIfAllowed(identity: ByteArray, access: Access): ByteArray? =
+        if (access.mine == null) null else unlock(identity, access)
 
     /**
      * Keys of other vaults this phone also holds a wrap for (two phones each

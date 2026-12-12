@@ -2,6 +2,7 @@ package dev.mandel.layer.vault
 
 import android.security.keystore.KeyPermanentlyInvalidatedException
 import androidx.biometric.BiometricManager.Authenticators.BIOMETRIC_STRONG
+import androidx.biometric.BiometricManager.Authenticators.BIOMETRIC_WEAK
 import androidx.biometric.BiometricManager.Authenticators.DEVICE_CREDENTIAL
 import androidx.biometric.BiometricPrompt
 import androidx.core.content.ContextCompat
@@ -17,18 +18,24 @@ import javax.crypto.Cipher
 class Prompt(private val act: FragmentActivity, private val identity: Identity, private val texts: VaultTexts) {
     private var showing = false
 
-    private fun show(title: String, subtitle: String, cipher: Cipher, onOk: (Cipher) -> Unit, onFail: (String) -> Unit, onCancel: () -> Unit) {
+    /**
+     * One guard for every prompt this activity shows: a second BiometricPrompt
+     * takes over the first one's callback (androidx keeps one per activity),
+     * so the first's result would reach the wrong handler.
+     */
+    private fun show(title: String, subtitle: String, cipher: Cipher?, onOk: (Cipher?) -> Unit, onFail: (String) -> Unit, onCancel: () -> Unit) {
         if (showing) return
         showing = true
         val info = BiometricPrompt.PromptInfo.Builder()
             .setTitle(title).setSubtitle(subtitle.ifEmpty { null })
-            .setAllowedAuthenticators(BIOMETRIC_STRONG or DEVICE_CREDENTIAL)
+            .setAllowedAuthenticators((if (cipher != null) BIOMETRIC_STRONG else BIOMETRIC_WEAK) or DEVICE_CREDENTIAL)
             .setConfirmationRequired(false)
             .build()
-        BiometricPrompt(act, ContextCompat.getMainExecutor(act), object : BiometricPrompt.AuthenticationCallback() {
+        val p = BiometricPrompt(act, ContextCompat.getMainExecutor(act), object : BiometricPrompt.AuthenticationCallback() {
             override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
                 showing = false
-                val c = result.cryptoObject?.cipher ?: return onFail("No cipher from the prompt")
+                val c = result.cryptoObject?.cipher
+                if (cipher != null && c == null) return onFail("No cipher from the prompt")
                 runCatching { onOk(c) }.onFailure { onFail(it.message ?: it.toString()) }
             }
 
@@ -37,13 +44,21 @@ class Prompt(private val act: FragmentActivity, private val identity: Identity, 
                 if (code != BiometricPrompt.ERROR_USER_CANCELED && code != BiometricPrompt.ERROR_NEGATIVE_BUTTON && code != BiometricPrompt.ERROR_CANCELED) onFail(msg.toString())
                 else onCancel()
             }
-        }).authenticate(info, BiometricPrompt.CryptoObject(cipher))
+        })
+        if (cipher != null) p.authenticate(info, BiometricPrompt.CryptoObject(cipher)) else p.authenticate(info)
     }
+
+    /**
+     * The plain screen prompt (no key), for a phone with no identity yet;
+     * Codes shows names and any accounts not sealed yet after it.
+     */
+    fun plain(onOk: () -> Unit, onFail: (String) -> Unit, onCancel: () -> Unit) =
+        show(texts.unlockPromptTitle, texts.unlockPromptSubtitle, null, { onOk() }, onFail, onCancel)
 
     /** Make this phone's identity; [onDone] gets its public half. */
     fun setup(onDone: (String) -> Unit, onFail: (String) -> Unit) {
         val c = runCatching { identity.encryptCipher() }.getOrElse { return onFail(it.message ?: "$it") }
-        show(texts.setupPromptTitle, texts.setupPromptSubtitle, c, { onDone(identity.create(it)) }, onFail, {})
+        show(texts.setupPromptTitle, texts.setupPromptSubtitle, c, { onDone(identity.create(it!!)) }, onFail, {})
     }
 
     /**
@@ -51,6 +66,7 @@ class Prompt(private val act: FragmentActivity, private val identity: Identity, 
      * unwraps what it needs; the identity is zeroed afterwards.
      */
     fun unlock(use: (ByteArray) -> Unit, onFail: (String) -> Unit, onCancel: () -> Unit = {}) {
+        if (showing) return // don't start a Keystore operation for a prompt that won't show
         val c = try {
             identity.decryptCipher()
         } catch (e: KeyPermanentlyInvalidatedException) {
@@ -60,7 +76,7 @@ class Prompt(private val act: FragmentActivity, private val identity: Identity, 
             return onFail(e.message ?: "$e")
         }
         show(texts.unlockPromptTitle, texts.unlockPromptSubtitle, c, { cipher ->
-            val id = identity.open(cipher)
+            val id = identity.open(cipher!!)
             try {
                 use(id)
             } finally {
