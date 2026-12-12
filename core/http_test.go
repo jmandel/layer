@@ -2,6 +2,8 @@ package core
 
 import (
 	"encoding/json"
+	"io"
+	"net"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -91,5 +93,35 @@ func TestHTTPCheckpoint(t *testing.T) {
 	must(phone.SyncWith(must(DialPeer(phone.dev, url))))
 	if got := field(t, phone, "c", "r", "n"); got != "100" {
 		t.Fatalf("phone sees %s after checkpoint + new write", got)
+	}
+}
+
+// The Bluetooth bridge carries one TCP connection. Sync must work through a
+// relay that accepts exactly one connection (it once didn't: the ping's
+// connection was discarded and the next request needed a second one).
+func TestHTTPSyncOverSingleConnection(t *testing.T) {
+	_, phone, _, url := httpPeers(t)
+	ln := must(net.Listen("tcp", "127.0.0.1:0"))
+	t.Cleanup(func() { ln.Close() })
+	target := strings.TrimPrefix(url, "http://")
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		ln.Close() // no second connection, like the bridge
+		up, err := net.Dial("tcp", target)
+		if err != nil {
+			c.Close()
+			return
+		}
+		go func() { io.Copy(up, c); up.Close() }()
+		io.Copy(c, up)
+		c.Close()
+	}()
+	phone.Set("c", "r", map[string]json.RawMessage{"v": raw(1)})
+	peer := must(DialPeer(phone.dev, "http://"+ln.Addr().String()))
+	if _, err := phone.SyncWith(peer); err != nil {
+		t.Fatalf("sync over one connection: %v", err)
 	}
 }

@@ -77,14 +77,13 @@ object BtSync {
             server.close()
         }
         Log.i(TAG, "accepted ${bt.remoteDevice.address}")
-        bridge(bt, Socket(InetAddress.getLoopbackAddress(), port))
+        bridge(bt, Socket(LOOPBACK, port))
         return true
     }
 
     /** Connect to [d]; if it's listening, sync through it. Null if it isn't. */
     @SuppressLint("MissingPermission")
     private fun connect(adapter: BluetoothAdapter, d: BluetoothDevice, node: Node): String? {
-        adapter.cancelDiscovery()
         val bt: BluetoothSocket = d.createRfcommSocketToServiceRecord(SERVICE)
         try {
             bt.connect()
@@ -93,7 +92,7 @@ object BtSync {
             return null
         }
         Log.i(TAG, "connected to ${d.address}")
-        ServerSocket(0, 1, InetAddress.getLoopbackAddress()).use { local ->
+        ServerSocket(0, 1, LOOPBACK).use { local ->
             val pipe = thread(name = "bt-bridge") {
                 runCatching { local.accept().let { bridge(bt, it) } }
                 runCatching { bt.close() }
@@ -133,3 +132,10 @@ object BtSync {
         }
     }
 }
+
+/**
+ * IPv4 loopback, matching the Go server (ServeLoopback listens on 127.0.0.1)
+ * and the http://127.0.0.1 URL the client dials. getLoopbackAddress() can be
+ * ::1 on Android, which nothing listens on.
+ */
+private val LOOPBACK: InetAddress = InetAddress.getByName("127.0.0.1")

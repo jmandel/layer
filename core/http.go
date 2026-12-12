@@ -236,12 +236,17 @@ func DialPeer(dev *Device, urls ...string) (*HTTPStore, error) {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, u+"/v1/ping", nil)
 		resp, err := client.Do(req)
-		cancel()
 		if err != nil {
+			cancel()
 			errs = append(errs, err)
 			continue
 		}
+		// Drain and close before cancelling: cancelling first makes the
+		// transport discard the connection, and the next request would need
+		// a second one, which the Bluetooth bridge can't carry.
+		io.Copy(io.Discard, resp.Body)
 		resp.Body.Close()
+		cancel()
 		if resp.StatusCode == http.StatusOK {
 			return &HTTPStore{Base: u, dev: dev, client: client}, nil
 		}
