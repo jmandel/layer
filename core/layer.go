@@ -54,6 +54,14 @@ type sealedSegment struct {
 	Sig  []byte          `json:"sig"`
 }
 
+// OpenRelay opens a store without any device key, for a keyless relay
+// (`layer serve`): it follows and verifies the roster (public keys only) but
+// can't read segments or checkpoints. Its Server relays uploads from known
+// roster authors unverified; the devices that read them verify them.
+func OpenRelay(store Store, pinnedID string) (*Layer, error) {
+	return Open(nil, store, pinnedID)
+}
+
 // Create starts a new store with dev as its only member.
 func Create(dev *Device, store Store) (*Layer, error) {
 	r := &Roster{Version: 1, Devices: []Card{dev.Card()}}
@@ -94,6 +102,9 @@ func (l *Layer) Roster() *Roster { return l.roster }
 func (l *Layer) Sync() error {
 	if err := l.syncRoster(); err != nil {
 		return err
+	}
+	if l.dev == nil {
+		return nil // keyless relay: there's nothing it can read
 	}
 	if err := l.syncCheckpoints(); err != nil {
 		return err
@@ -188,6 +199,9 @@ func (l *Layer) TakeChanged() []string {
 
 // openSegment decrypts and verifies a segment claimed to be logs/device/seq.
 func (l *Layer) openSegment(data []byte, device string, seq int) (*segmentBody, error) {
+	if l.dev == nil {
+		return nil, errNotForUs
+	}
 	rd, err := age.Decrypt(bytes.NewReader(data), l.dev.age)
 	if err != nil {
 		var noMatch *age.NoIdentityMatchError

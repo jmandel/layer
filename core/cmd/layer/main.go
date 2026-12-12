@@ -1,12 +1,21 @@
-// Command layer is the desktop end of personal-layer: a member device with a
-// local copy, a CLI to read and write records, and `serve` for other devices.
+// Command layer is the desktop end of personal-layer: a member device, a CLI
+// to read and write records, and `serve`, a keyless relay for other devices.
 //
-// State lives in $LAYER_HOME (default ~/.local/share/layer):
+// $LAYER_HOME (default ~/.local/share/layer) holds this device's side:
 //
-//	device.key    this device's private keys (mode 0600; not yet wrapped)
-//	config.json   pinned first device + peer URLs
-//	store/        local copy: roster/ and logs/
-//	received      rewritten by `serve` whenever a peer uploads a file
+//	device.keyguard  the device key, wrapped by enrolled FIDO2 security keys
+//	                 (core/keyguard, docs/key-protection.md); or, before
+//	                 `layer key migrate`,
+//	device.key       the device key in plaintext (mode 0600)
+//	config.json      pinned first device, own ID, peer URLs, relay URL, helpers
+//	access.json      who may read what (core/access: helpers' grants)
+//	store/           local copy (roster/, logs/, checkpoints/) unless
+//	                 config.server names a keyless relay that holds it
+//	                 (woodear: /var/lib/layer)
+//
+// Commands that need the key load it in their own short-lived process, which
+// wipes it on exit; with device.keyguard that takes a PIN and a touch, unless
+// a `layer unlock --for` agent is running.
 package main
 
 import (
@@ -15,22 +24,36 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"net/http"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
-	"sync"
 	"time"
 
 	"personal-layer/core"
 	"personal-layer/core/access"
+	"personal-layer/core/keyguard"
 )
 
 type config struct {
 	Pinned string   `json:"pinned"`
+	Self   string   `json:"self,omitempty"` // this device's ID (the relay lets it prune)
 	Peers  []string `json:"peers,omitempty"`
+	// Server is the local keyless relay holding this device's copy (woodear:
+	// http://127.0.0.1:7321). Empty: the copy is $LAYER_HOME/store.
+	Server     string `json:"server,omitempty"`
+	HelpersDir string `json:"helpers_dir,omitempty"`
+	CompactAt  int    `json:"compact_at,omitempty"` // checkpoint once this many segments are uncovered (default 200, -1 never)
+	// TouchFor: reads through an unlock agent of these collections' fields
+	// (empty list: every field) need a fresh touch of an enrolled key; off
+	// unless set. TouchCache: seconds one touch lasts (default 30).
+	TouchFor   map[string][]string `json:"touch_for,omitempty"`
+	TouchCache int                 `json:"touch_cache_seconds,omitempty"`
 }
+
+// authenticator is the FIDO2 key; tests swap in a fake.
+var authenticator keyguard.Authenticator = keyguard.Tool{}
 
 func home() string {
 	if h := os.Getenv("LAYER_HOME"); h != "" {
@@ -40,70 +63,55 @@ func home() string {
 	return filepath.Join(h, ".local", "share", "layer")
 }
 
-func usage() {
-	fmt.Fprint(os.Stderr, `usage: layer <command> [args]
+func homeFile(name string) string { return filepath.Join(home(), name) }
+
+// guardFile is the wrapped device key in $LAYER_HOME (core/keyguard).
+const guardFile = "device.keyguard"
+
+const usageText = `usage: layer <command> [args]
 
   init --name NAME                 new device + new store (this device is pinned)
   join --name NAME --pinned ID --peer URL...
                                    new device for an existing store; prints its card
   card                             print this device's card (for 'add' elsewhere)
   invite                           print a layer://join link for the phone app
-  add CARD | remove ID | devices   manage member devices
   peers URL...                     set peer URLs (tried in order)
   set COLL ID FIELD=VALUE...       VALUE is JSON if it parses, else a string
   get COLL ID | ls COLL | del COLL ID
+  devices | add CARD | remove ID   member devices
   sync [URL...]                    exchange files with the first reachable peer
-  compact                          write a checkpoint now (serve does it at 200 segments)
-  serve [--listen ADDR]            serve the local copy (default :7321)
+  compact                          write a checkpoint now (also automatic at 200 segments)
+  serve [--listen ADDR]            keyless relay of the local copy (default :7321)
   pass ...                         password manager, TEST VAULT prototype (layer pass for help)
   codes ...                        Codes (TOTP) vault: devices, ls, otp (layer codes for help)
   trash COLL                       deleted records of COLL with their last values (owner only)
   access [allow|deny|revoke|forget|declare ...]
                                    show or edit who may read what (core/access)
-`)
-	os.Exit(2)
-}
+
+  key migrate [--label L] [--recovery-code]   wrap device.key with a security key
+  key enroll [--label L] [--recovery]         add another security key
+  key list | key remove SLOT [--recovery]
+  key recovery-code                            add or replace the recovery code
+  key unwrap                                   write device.key back (rollback)
+  unlock [--for 10m] | lock | status           optional key-holding agent
+  helpers [--dir DIR]                          run the helpers once, unlocked
+`
+
+var errUsage = errors.New("usage")
 
 func main() {
 	if len(os.Args) < 2 {
-		usage()
+		fmt.Fprint(os.Stderr, usageText)
+		os.Exit(2)
 	}
-	cmd, args := os.Args[1], os.Args[2:]
-	var err error
-	switch cmd {
-	case "init":
-		err = cmdInit(args)
-	case "join":
-		err = cmdJoin(args)
-	case "card":
-		err = withDevice(func(d *core.Device, _ *config) error { return printCard(d) })
-	case "invite":
-		err = withDevice(func(_ *core.Device, c *config) error { return printInvite(c) })
-	case "peers":
-		err = withDevice(func(_ *core.Device, c *config) error { c.Peers = args; return saveConfig(c) })
-	case "serve":
-		err = cmdServe(args)
-	case "sync":
-		err = withLayer(func(l *core.Layer, d *core.Device, c *config) error { return syncCmd(l, d, c, args) })
-	case "pass":
-		err = withLayer(func(l *core.Layer, _ *core.Device, _ *config) error { return cmdPass(l, args, defaultPassEnv()) })
-	case "trash":
-		err = withLayer(func(l *core.Layer, _ *core.Device, _ *config) error { return cmdTrash(l, args) })
-	case "codes":
-		err = withLayer(func(l *core.Layer, _ *core.Device, _ *config) error { return cmdCodes(l, args, defaultCodesEnv()) })
-	case "access":
-		err = cmdAccess(args)
-	case "compact":
-		err = withLayer(func(l *core.Layer, d *core.Device, c *config) error {
-			n := l.Uncovered()
-			if err := l.Checkpoint(); err != nil {
-				return err
-			}
-			fmt.Printf("checkpoint written; folded %d segments\n", n)
-			return nil
-		})
-	default:
-		err = withLayer(func(l *core.Layer, _ *core.Device, _ *config) error { return dataCmd(l, cmd, args) })
+	err := run(os.Args[1], os.Args[2:], os.Stdout)
+	if errors.Is(err, errUsage) {
+		fmt.Fprint(os.Stderr, usageText)
+		os.Exit(2)
+	}
+	var ex exitCode
+	if errors.As(err, &ex) {
+		os.Exit(int(ex))
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "layer:", err)
@@ -111,11 +119,64 @@ func main() {
 	}
 }
 
-func storeDir() core.DirStore { return core.DirStore{Root: filepath.Join(home(), "store")} }
+type exitCode int
+
+func (e exitCode) Error() string { return fmt.Sprintf("exit %d", int(e)) }
+
+func run(cmd string, args []string, out io.Writer) error {
+	switch cmd {
+	case "init":
+		return cmdInit(args, out)
+	case "join":
+		return cmdJoin(args, out)
+	case "card":
+		return cmdCard(out)
+	case "invite":
+		c, err := loadConfig()
+		if err != nil {
+			return err
+		}
+		return printInvite(c, out)
+	case "peers":
+		c, err := loadConfig()
+		if err != nil {
+			return err
+		}
+		c.Peers = args
+		return saveConfig(c)
+	case "serve":
+		return cmdServe(args, out)
+	case "key":
+		return cmdKey(args, out)
+	case "unlock":
+		return cmdUnlock(args, out)
+	case "lock":
+		return cmdLock(out)
+	case "status":
+		return cmdStatus(out)
+	case "agent":
+		return cmdAgent(args)
+	case "helpers":
+		return cmdHelpers(args, out)
+	case "access":
+		return cmdAccess(args)
+	case "pass":
+		return withSession(func(s *session, l *core.Layer) error { return cmdPass(l, args, s.passEnv()) })
+	case "codes":
+		return withSession(func(s *session, l *core.Layer) error { return cmdCodes(l, args, s.codesEnv()) })
+	case "trash":
+		return withSession(func(s *session, l *core.Layer) error { return cmdTrash(l, args, out) })
+	case "set", "get", "ls", "del", "devices", "add", "remove", "sync", "compact":
+		return keyed(cmd, args, out)
+	}
+	return errUsage
+}
 
 func newDevice(name string) (*core.Device, error) {
-	if _, err := os.Stat(filepath.Join(home(), "device.key")); err == nil {
-		return nil, fmt.Errorf("%s already has a device", home())
+	for _, f := range []string{"device.key", guardFile} {
+		if _, err := os.Stat(homeFile(f)); err == nil {
+			return nil, fmt.Errorf("%s already has a device", home())
+		}
 	}
 	if err := os.MkdirAll(home(), 0o700); err != nil {
 		return nil, err
@@ -124,49 +185,47 @@ func newDevice(name string) (*core.Device, error) {
 	if err != nil {
 		return nil, err
 	}
-	return d, os.WriteFile(filepath.Join(home(), "device.key"), d.Secret(), 0o600)
+	return d, os.WriteFile(homeFile("device.key"), d.Secret(), 0o600)
 }
 
-func cmdInit(args []string) error {
-	fs := flag.NewFlagSet("init", flag.ExitOnError)
+func cmdInit(args []string, out io.Writer) error {
+	fs := flag.NewFlagSet("init", flag.ContinueOnError)
 	name := fs.String("name", "", "device name")
-	fs.Parse(args)
-	if *name == "" {
-		usage()
+	if fs.Parse(args) != nil || *name == "" {
+		return errUsage
 	}
 	d, err := newDevice(*name)
 	if err != nil {
 		return err
 	}
-	if _, err := core.Create(d, storeDir()); err != nil {
+	if _, err := core.Create(d, core.DirStore{Root: homeFile("store")}); err != nil {
 		return err
 	}
-	if err := saveConfig(&config{Pinned: d.ID()}); err != nil {
+	if err := saveConfig(&config{Pinned: d.ID(), Self: d.ID()}); err != nil {
 		return err
 	}
-	fmt.Printf("created store; this device %s (%s) is pinned\n", d.ID(), d.Name)
+	fmt.Fprintf(out, "created store; this device %s (%s) is pinned\n", d.ID(), d.Name)
 	return nil
 }
 
-func cmdJoin(args []string) error {
-	fs := flag.NewFlagSet("join", flag.ExitOnError)
+func cmdJoin(args []string, out io.Writer) error {
+	fs := flag.NewFlagSet("join", flag.ContinueOnError)
 	name := fs.String("name", "", "device name")
 	pinned := fs.String("pinned", "", "ID of the store's first device")
 	var peers multi
 	fs.Var(&peers, "peer", "peer URL (repeatable)")
-	fs.Parse(args)
-	if *name == "" || *pinned == "" || len(peers) == 0 {
-		usage()
+	if fs.Parse(args) != nil || *name == "" || *pinned == "" || len(peers) == 0 {
+		return errUsage
 	}
 	d, err := newDevice(*name)
 	if err != nil {
 		return err
 	}
-	if err := saveConfig(&config{Pinned: *pinned, Peers: peers}); err != nil {
+	if err := saveConfig(&config{Pinned: *pinned, Self: d.ID(), Peers: peers}); err != nil {
 		return err
 	}
 	fmt.Fprintln(os.Stderr, "On a member device run: layer add <card below>; then here: layer sync")
-	return printCard(d)
+	return printCard(d.Card(), out)
 }
 
 type multi []string
@@ -174,27 +233,44 @@ type multi []string
 func (m *multi) String() string     { return strings.Join(*m, ",") }
 func (m *multi) Set(v string) error { *m = append(*m, v); return nil }
 
-func printCard(d *core.Device) error {
-	b, err := json.Marshal(d.Card())
+func printCard(c core.Card, out io.Writer) error {
+	b, err := json.Marshal(c)
 	if err != nil {
 		return err
 	}
-	fmt.Println(base64.RawURLEncoding.EncodeToString(b))
+	fmt.Fprintln(out, base64.RawURLEncoding.EncodeToString(b))
 	return nil
+}
+
+// cmdCard needs no unlock with a vault: the card is stored in it, public.
+func cmdCard(out io.Writer) error {
+	if v, err := keyguard.Load(homeFile(guardFile)); err == nil {
+		var c core.Card
+		if err := json.Unmarshal(v.Card, &c); err != nil {
+			return err
+		}
+		return printCard(c, out)
+	}
+	d, secret, err := loadPlainDevice()
+	if err != nil {
+		return err
+	}
+	defer keyguard.Wipe(secret)
+	return printCard(d.Card(), out)
 }
 
 // printInvite prints the link a new phone opens to learn the pinned device
 // and peer URLs. It carries no secrets; the phone still has to be added.
-func printInvite(c *config) error {
+func printInvite(c *config, out io.Writer) error {
 	if len(c.Peers) == 0 {
 		return errors.New("set this machine's own URLs first: layer peers URL...")
 	}
-	fmt.Printf("layer://join?pinned=%s&peers=%s\n", c.Pinned, strings.Join(c.Peers, ","))
+	fmt.Fprintf(out, "layer://join?pinned=%s&peers=%s\n", c.Pinned, strings.Join(c.Peers, ","))
 	return nil
 }
 
 func loadConfig() (*config, error) {
-	b, err := os.ReadFile(filepath.Join(home(), "config.json"))
+	b, err := os.ReadFile(homeFile("config.json"))
 	if err != nil {
 		return nil, fmt.Errorf("no layer here (%s): run 'layer init' or 'layer join'", home())
 	}
@@ -204,57 +280,162 @@ func loadConfig() (*config, error) {
 
 func saveConfig(c *config) error {
 	b, _ := json.MarshalIndent(c, "", "  ")
-	return os.WriteFile(filepath.Join(home(), "config.json"), append(b, '\n'), 0o600)
+	return os.WriteFile(homeFile("config.json"), append(b, '\n'), 0o600)
 }
 
-func withDevice(f func(*core.Device, *config) error) error {
+func loadPlainDevice() (*core.Device, []byte, error) {
+	secret, err := os.ReadFile(homeFile("device.key"))
+	if err != nil {
+		return nil, nil, err
+	}
+	keyguard.Lock(secret)
+	d, err := core.LoadDevice(secret)
+	if err != nil {
+		keyguard.Wipe(secret)
+		return nil, nil, err
+	}
+	return d, secret, nil
+}
+
+// session is this process holding the device key, from unlock to close.
+type session struct {
+	cfg    *config
+	dev    *core.Device
+	secret []byte
+	guard  *keyguard.File // nil for a plaintext device.key
+}
+
+// openSession loads the device key into this process: from the vault (the
+// owner enters the PIN and touches an enrolled key) or a plaintext device.key.
+// The process is first made non-dumpable, so nothing else running as this
+// user can read its memory.
+func openSession(c *config) (*session, error) {
+	if err := keyguard.Harden(); err != nil {
+		return nil, fmt.Errorf("hardening the key-holding process: %w", err)
+	}
+	if v, err := keyguard.Load(homeFile(guardFile)); err == nil {
+		secret, dek, _, err := keyguard.UnlockFIDO2(v, authenticator)
+		if err != nil {
+			return nil, err
+		}
+		keyguard.Wipe(dek)
+		return sessionFrom(c, v, secret)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	d, secret, err := loadPlainDevice()
+	if err != nil {
+		return nil, fmt.Errorf("no device key in %s: %w", home(), err)
+	}
+	return &session{cfg: c, dev: d, secret: secret}, nil
+}
+
+func sessionFrom(c *config, v *keyguard.File, secret []byte) (*session, error) {
+	keyguard.Lock(secret)
+	d, err := core.LoadDevice(secret)
+	if err != nil {
+		keyguard.Wipe(secret)
+		return nil, err
+	}
+	return &session{cfg: c, dev: d, secret: secret, guard: v}, nil
+}
+
+func (s *session) close() {
+	keyguard.Wipe(s.secret)
+	if s.dev != nil {
+		s.dev.Wipe()
+	}
+}
+
+// open opens this device's copy: the keyless relay over its signed HTTP API
+// when config.server is set, else $LAYER_HOME/store (a freshly joined device
+// first fetches it from a peer).
+func (s *session) open() (*core.Layer, error) {
+	c := s.cfg
+	if c.Server != "" {
+		relay, err := core.DialPeer(s.dev, c.Server)
+		if err != nil {
+			return nil, fmt.Errorf("local relay (is layer-serve running?): %w", err)
+		}
+		return core.Open(s.dev, relay, c.Pinned)
+	}
+	local := core.DirStore{Root: homeFile("store")}
+	if names, _ := local.List("roster"); len(names) == 0 {
+		if len(c.Peers) == 0 {
+			return nil, errors.New("empty local copy and no peers configured")
+		}
+		peer, err := core.DialPeer(s.dev, c.Peers...)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := core.Replicate(local, peer); err != nil {
+			return nil, fmt.Errorf("first sync (has a member run 'layer add' for this device?): %w", err)
+		}
+	}
+	return core.Open(s.dev, local, c.Pinned)
+}
+
+// keyed runs a command that needs the device key: through a running unlock
+// agent if there is one, else by unlocking in this process for this command.
+func keyed(cmd string, args []string, out io.Writer) error {
+	if path, explicit := agentPath(); path != "" && agentCommands[cmd] {
+		err := forward(path, cmd, args, out)
+		if !errors.Is(err, errNoAgent) || explicit {
+			return err
+		}
+	}
+	return withSession(func(s *session, l *core.Layer) error {
+		return dataCmd(l, s.dev, s.cfg, principal(), cmd, args, out)
+	})
+}
+
+// withSession unlocks the key in this process for one command, opens this
+// device's copy, runs f, and finishes (flush, compaction when due).
+func withSession(f func(*session, *core.Layer) error) error {
 	c, err := loadConfig()
 	if err != nil {
 		return err
 	}
-	secret, err := os.ReadFile(filepath.Join(home(), "device.key"))
+	s, err := openSession(c)
 	if err != nil {
 		return err
 	}
-	d, err := core.LoadDevice(secret)
+	defer s.close()
+	l, err := s.open()
 	if err != nil {
 		return err
 	}
-	return f(d, c)
+	return finish(l, c, f(s, l))
 }
 
-// withLayer opens the local copy; a freshly joined device first fetches the
-// roster and logs from a peer.
-func withLayer(f func(*core.Layer, *core.Device, *config) error) error {
-	return withDevice(func(d *core.Device, c *config) error {
-		local := storeDir()
-		if names, _ := local.List("roster"); len(names) == 0 {
-			if len(c.Peers) == 0 {
-				return errors.New("empty local copy and no peers configured")
-			}
-			peer, err := core.DialPeer(d, c.Peers...)
-			if err != nil {
-				return err
-			}
-			if _, err := core.Replicate(local, peer); err != nil {
-				return fmt.Errorf("first sync (has a member run 'layer add' for this device?): %w", err)
-			}
+// finish reports rejected files, compacts when due (the key is here anyway,
+// and the relay can't), and writes pending changes.
+func finish(l *core.Layer, c *config, err error) error {
+	if err != nil {
+		return err
+	}
+	for _, r := range l.Rejected {
+		fmt.Fprintln(os.Stderr, "warning: rejected", r)
+	}
+	l.Rejected = nil
+	if err := l.Flush(); err != nil {
+		return err
+	}
+	at := c.CompactAt
+	if at == 0 {
+		at = 200
+	}
+	if at > 0 && l.Uncovered() >= at {
+		n := l.Uncovered()
+		if err := l.Checkpoint(); err != nil {
+			return fmt.Errorf("checkpoint: %w", err)
 		}
-		l, err := core.Open(d, local, c.Pinned)
-		if err != nil {
-			return err
-		}
-		if err := f(l, d, c); err != nil {
-			return err
-		}
-		for _, r := range l.Rejected {
-			fmt.Fprintln(os.Stderr, "warning: rejected", r)
-		}
-		return l.Flush()
-	})
+		fmt.Fprintf(os.Stderr, "checkpoint written; folded %d segments\n", n)
+	}
+	return nil
 }
 
-func syncCmd(l *core.Layer, d *core.Device, c *config, urls []string) error {
+func syncCmd(l *core.Layer, d *core.Device, c *config, urls []string, out io.Writer) error {
 	if len(urls) == 0 {
 		urls = c.Peers
 	}
@@ -270,26 +451,28 @@ func syncCmd(l *core.Layer, d *core.Device, c *config, urls []string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Printf("synced with %s: sent %d, received %d files in %s\n", peer.Base, rep.Sent, rep.Received, time.Since(start).Round(time.Millisecond))
+	fmt.Fprintf(out, "synced with %s: sent %d, received %d files in %s\n", peer.Base, rep.Sent, rep.Received, time.Since(start).Round(time.Millisecond))
 	return nil
 }
 
-func dataCmd(l *core.Layer, cmd string, args []string) error {
+// dataCmd runs a record or device command as principal who (core/access:
+// the owner, or a helper's LAYER_PRINCIPAL).
+func dataCmd(l *core.Layer, d *core.Device, c *config, who, cmd string, args []string, out io.Writer) error {
 	p, err := loadPolicy()
 	if err != nil {
 		return err
 	}
-	g := guardedLayer{l: l, p: p, who: principal()}
+	g := guardedLayer{l: l, p: p, who: who}
 	switch cmd {
-	case "devices", "add", "remove":
-		if g.who != owner {
-			return fmt.Errorf("%w: only the owner manages devices", access.ErrDenied)
+	case "devices", "add", "remove", "compact":
+		if who != owner {
+			return fmt.Errorf("%w: only the owner manages devices and compaction", access.ErrDenied)
 		}
 	}
 	switch cmd {
 	case "set":
 		if len(args) < 3 {
-			usage()
+			return errUsage
 		}
 		fields := map[string]json.RawMessage{}
 		for _, kv := range args[2:] {
@@ -306,7 +489,7 @@ func dataCmd(l *core.Layer, cmd string, args []string) error {
 		return g.set(args[0], args[1], fields)
 	case "get":
 		if len(args) != 2 {
-			usage()
+			return errUsage
 		}
 		rec, err := g.get(args[0], args[1])
 		if err != nil {
@@ -315,25 +498,36 @@ func dataCmd(l *core.Layer, cmd string, args []string) error {
 		if rec == nil {
 			return fmt.Errorf("%s/%s: not found", args[0], args[1])
 		}
-		out, _ := json.MarshalIndent(rec, "", "  ")
-		fmt.Println(string(out))
+		b, _ := json.MarshalIndent(rec, "", "  ")
+		fmt.Fprintln(out, string(b))
 	case "ls":
 		if len(args) != 1 {
-			usage()
+			return errUsage
 		}
 		for _, id := range g.ids(args[0]) {
-			fmt.Println(id)
+			fmt.Fprintln(out, id)
 		}
 	case "del":
 		if len(args) != 2 {
-			usage()
+			return errUsage
 		}
 		return g.del(args[0], args[1])
+	case "sync":
+		return syncCmd(l, d, c, args, out)
+	case "compact":
+		if len(args) != 0 {
+			return errUsage
+		}
+		n := l.Uncovered()
+		if err := l.Checkpoint(); err != nil {
+			return err
+		}
+		fmt.Fprintf(out, "checkpoint written; folded %d segments\n", n)
 	case "devices":
 		r := l.Roster()
-		fmt.Printf("roster v%d\n", r.Version)
+		fmt.Fprintf(out, "roster v%d\n", r.Version)
 		for _, c := range r.Devices {
-			fmt.Printf("  %s  %s\n", c.ID, c.Name)
+			fmt.Fprintf(out, "  %s  %s\n", c.ID, c.Name)
 		}
 		var removed []string
 		for id := range r.Removed {
@@ -341,104 +535,36 @@ func dataCmd(l *core.Layer, cmd string, args []string) error {
 		}
 		sort.Strings(removed)
 		for _, id := range removed {
-			fmt.Printf("  %s  (removed)\n", id)
+			fmt.Fprintf(out, "  %s  (removed)\n", id)
 		}
 	case "add":
 		if len(args) != 1 {
-			usage()
+			return errUsage
 		}
 		b, err := base64.RawURLEncoding.DecodeString(args[0])
 		if err != nil {
 			return fmt.Errorf("card: %w", err)
 		}
-		var c core.Card
-		if err := json.Unmarshal(b, &c); err != nil {
+		var card core.Card
+		if err := json.Unmarshal(b, &card); err != nil {
 			return fmt.Errorf("card: %w", err)
 		}
-		if err := l.AddDevice(c); err != nil {
+		if err := l.AddDevice(card); err != nil {
 			return err
 		}
-		fmt.Printf("added %s (%s)\n", c.ID, c.Name)
+		fmt.Fprintf(out, "added %s (%s)\n", card.ID, card.Name)
 	case "remove":
 		if len(args) != 1 {
-			usage()
+			return errUsage
 		}
 		return l.RemoveDevice(args[0])
 	default:
-		usage()
+		return errUsage
 	}
 	return nil
 }
 
-// compactLoop checks every 10 minutes whether enough segments have piled up
-// to write a checkpoint (see core/checkpoint.go), under the server's lock.
-func compactLoop(l *core.Layer, mu *sync.Mutex, at int) {
-	if at <= 0 {
-		return
-	}
-	for {
-		mu.Lock()
-		if err := l.Sync(); err == nil && l.Uncovered() >= at {
-			n := l.Uncovered()
-			if err := l.Checkpoint(); err != nil {
-				fmt.Fprintln(os.Stderr, "checkpoint:", err)
-			} else {
-				fmt.Printf("checkpoint written; folded %d segments\n", n)
-			}
-		}
-		mu.Unlock()
-		time.Sleep(10 * time.Minute)
-	}
-}
-
-func cmdServe(args []string) error {
-	fs := flag.NewFlagSet("serve", flag.ExitOnError)
-	listen := fs.String("listen", ":7321", "listen address")
-	compactAt := fs.Int("compact-at", 200, "write a checkpoint once this many segments aren't covered by one (0 = never)")
-	fs.Parse(args)
-	return withDevice(func(d *core.Device, c *config) error {
-		l, err := core.Open(d, storeDir(), c.Pinned)
-		if err != nil {
-			return err
-		}
-		var mu sync.Mutex
-		go compactLoop(l, &mu, *compactAt)
-		srv := &http.Server{
-			Addr:              *listen,
-			Handler:           logRequests(markReceived(core.NewServerWithLock(l, &mu))),
-			ReadHeaderTimeout: 10 * time.Second,
-		}
-		fmt.Printf("serving %s on %s (LAN + Tailscale clients only)\n", storeDir().Root, *listen)
-		return srv.ListenAndServe()
-	})
-}
-
-// markReceived rewrites $LAYER_HOME/received after a peer uploads a file, so
-// local helpers can react to new data (deploy/layer-helpers.path watches it).
-func markReceived(h http.Handler) http.Handler {
-	stamp := filepath.Join(home(), "received")
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		sw := &statusWriter{ResponseWriter: w, code: 200}
-		h.ServeHTTP(sw, r)
-		if r.Method == http.MethodPut && sw.code == http.StatusCreated {
-			os.WriteFile(stamp, []byte(time.Now().UTC().Format(time.RFC3339Nano)+"\n"), 0o600)
-		}
-	})
-}
-
-type statusWriter struct {
-	http.ResponseWriter
-	code int
-}
-
-func (w *statusWriter) WriteHeader(c int) { w.code = c; w.ResponseWriter.WriteHeader(c) }
-
-func logRequests(h http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		sw := &statusWriter{ResponseWriter: w, code: 200}
-		h.ServeHTTP(sw, r)
-		if r.URL.Path != "/v1/ping" && (sw.code >= 400 || r.Method != http.MethodGet) {
-			fmt.Printf("%s %s %s %d\n", r.RemoteAddr, r.Method, r.URL.RequestURI(), sw.code)
-		}
-	})
-}
+// passEnv and codesEnv are what `layer pass` and `layer codes` use in this
+// session (this desktop's vault identities).
+func (s *session) passEnv() *passEnv  { return defaultPassEnv() }
+func (s *session) codesEnv() *passEnv { return defaultCodesEnv() }

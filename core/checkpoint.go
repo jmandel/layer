@@ -113,6 +113,9 @@ func (l *Layer) seal(tag string, body []byte) ([]byte, error) {
 }
 
 func (l *Layer) openCheckpoint(data []byte, device string, seq int) (*checkpointBody, error) {
+	if l.dev == nil {
+		return nil, errNotForUs
+	}
 	rd, err := age.Decrypt(bytes.NewReader(data), l.dev.age)
 	if err != nil {
 		var noMatch *age.NoIdentityMatchError

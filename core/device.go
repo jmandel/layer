@@ -110,6 +110,16 @@ func (d *Device) Secret() []byte {
 	return b
 }
 
+// Wipe zeroes the Ed25519 key bytes this Device holds, when a short-lived
+// process is done with it. The age and ML-DSA keys live in library structs it
+// can't reach; they go with the process. The Device is unusable afterwards.
+func (d *Device) Wipe() {
+	for i := range d.ed {
+		d.ed[i] = 0
+	}
+	d.age, d.mldsa = nil, nil
+}
+
 func (d *Device) Card() Card { return d.public }
 func (d *Device) ID() string { return d.public.ID }
 

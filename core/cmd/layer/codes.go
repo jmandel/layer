@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"path/filepath"
 
 	"personal-layer/core"
@@ -115,7 +116,7 @@ func cmdCodes(l *core.Layer, args []string, e *passEnv) error {
 // cmdTrash prints a collection's deleted records with their last values
 // (what Trash would restore), e.g. to check that no plaintext secret is left
 // there. Owner only: it isn't filtered by the access policy.
-func cmdTrash(l *core.Layer, args []string) error {
+func cmdTrash(l *core.Layer, args []string, out io.Writer) error {
 	if principal() != owner {
 		return errors.New("access denied: only the owner reads Trash")
 	}
@@ -127,6 +128,6 @@ func cmdTrash(l *core.Layer, args []string) error {
 		d = []core.Removed{}
 	}
 	b, _ := json.MarshalIndent(d, "", "  ")
-	fmt.Println(string(b))
+	fmt.Fprintln(out, string(b))
 	return nil
 }

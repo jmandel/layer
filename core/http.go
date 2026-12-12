@@ -21,13 +21,17 @@ import (
 
 // Peer sync over HTTP. Every request is signed by a roster member's device
 // keys (Ed25519 + ML-DSA-65), so only member devices can list, read or add
-// files. The server is itself a member: it verifies uploaded roster versions
-// and segments before storing them, so a bad file can't block anyone's sync.
+// files. A server with a device key (a phone over Bluetooth) verifies uploaded
+// roster versions and segments before storing them, so a bad file can't block
+// anyone's sync. A keyless relay (OpenRelay; `layer serve` on woodear) still
+// verifies roster versions, but stores segments and checkpoints from known,
+// non-removed roster authors unread; every device verifies what it reads.
 //
-//   GET  /v1/ping                  unsigned liveness check
-//   GET  /v1/list?dir=<dir>        JSON array of names
-//   GET  /v1/file?path=<path>      file bytes
-//   PUT  /v1/file?path=<path>      create-only; 409 if it exists
+//   GET    /v1/ping                unsigned liveness check
+//   GET    /v1/list?dir=<dir>      JSON array of names
+//   GET    /v1/file?path=<path>    file bytes
+//   PUT    /v1/file?path=<path>    create-only; 409 if it exists
+//   DELETE /v1/file?path=<path>    segment or checkpoint; only from Server.Owner
 
 const (
 	maxFile   = 16 << 20
@@ -53,6 +57,9 @@ type Server struct {
 	// AllowRemote filters by client address; nil allows loopback, private
 	// LAN ranges and Tailscale (100.64.0.0/10) only.
 	AllowRemote func(net.IP) bool
+	// Owner is the device allowed to delete segments and checkpoints (the
+	// relay's own device, pruning what its checkpoints cover). Empty: nobody.
+	Owner string
 }
 
 func NewServer(l *Layer) *Server { return &Server{l: l, mu: &sync.Mutex{}} }
@@ -127,6 +134,22 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		w.Write(data)
+	case r.Method == http.MethodDelete && r.URL.Path == "/v1/file":
+		p := q.Get("path")
+		if s.Owner == "" || r.Header.Get("X-Layer-Device") != s.Owner {
+			http.Error(w, "only the owner device may delete", http.StatusForbidden)
+			return
+		}
+		rm, ok := s.l.store.(Remover)
+		if !ok || (!segmentRe.MatchString(p) && !ckptRe.MatchString(p)) {
+			http.Error(w, "bad path", http.StatusBadRequest)
+			return
+		}
+		if err := rm.Remove(p); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
 	case r.Method == http.MethodPut && r.URL.Path == "/v1/file":
 		status, err := s.accept(q.Get("path"), body)
 		if err != nil {
@@ -187,7 +210,11 @@ func (s *Server) accept(p string, data []byte) (int, error) {
 			return 0, nil // already folded into a newer checkpoint here; nothing to keep
 		}
 		seq, _ := strconv.Atoi(m[2])
-		if _, err := l.openCheckpoint(data, m[1], seq); err != nil {
+		_, err := l.openCheckpoint(data, m[1], seq)
+		if errors.Is(err, errNotForUs) && l.dev == nil {
+			err = l.relayable(m[1], 0)
+		}
+		if err != nil {
 			return http.StatusBadRequest, fmt.Errorf("checkpoint rejected: %w", err)
 		}
 		if err := l.store.Create(p, data); err != nil {
@@ -202,11 +229,9 @@ func (s *Server) accept(p string, data []byte) (int, error) {
 		}
 		_, err := l.openSegment(data, m[1], seq)
 		if errors.Is(err, errNotForUs) {
-			// Written before this server's device joined: can't verify it here,
-			// but members that can read it will. Relay it if the author is known.
-			if _, known := l.cards[m[1]]; known {
-				err = nil
-			}
+			// Keyless relay, or written before this server's device joined:
+			// can't verify it here, but members that read it will.
+			err = l.relayable(m[1], seq)
 		}
 		if err != nil {
 			return http.StatusBadRequest, fmt.Errorf("segment rejected: %w", err)
@@ -217,6 +242,19 @@ func (s *Server) accept(p string, data []byte) (int, error) {
 		return 0, nil
 	}
 	return http.StatusBadRequest, errors.New("bad path")
+}
+
+// relayable says whether a file this server can't read may be stored for
+// others: its author must be a known device, and a removed device only up to
+// its cutoff (seq 0: a checkpoint, refused from any removed device).
+func (l *Layer) relayable(author string, seq int) error {
+	if _, known := l.cards[author]; !known {
+		return errors.New("author is not a known device")
+	}
+	if last, removed := l.roster.Removed[author]; removed && (seq == 0 || seq > last) {
+		return errors.New("author was removed")
+	}
+	return nil
 }
 
 // HTTPStore is a remote peer's copy, as a Store for Replicate.
@@ -314,4 +352,18 @@ func (h *HTTPStore) Create(path string, data []byte) error {
 		return ErrExists
 	}
 	return fmt.Errorf("put %s: %d %s", path, code, bytes.TrimSpace(msg))
+}
+
+// Remove deletes a segment or checkpoint from the peer's copy. Only the peer's
+// owner device may (a keyless relay pruning for its own device); compaction
+// calls it through Layer.prune when the Layer's own store is the relay.
+func (h *HTTPStore) Remove(path string) error {
+	msg, code, err := h.do(http.MethodDelete, "/v1/file?path="+url.QueryEscape(path), nil)
+	if err != nil {
+		return err
+	}
+	if code != http.StatusNoContent {
+		return fmt.Errorf("delete %s: %d %s", path, code, bytes.TrimSpace(msg))
+	}
+	return nil
 }
