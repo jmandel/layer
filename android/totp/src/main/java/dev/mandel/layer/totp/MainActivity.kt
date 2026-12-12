@@ -209,7 +209,7 @@ class MainActivity : FragmentActivity() {
     fun restore(a: Account) = write { vault.restore(a) }
 
     /** Recently deleted lives in the layer app's Trash, shared by every app. */
-    fun openTrash() = runCatching { startActivity(LayerClient.trashIntent(listOf(Vault.ACCOUNTS))) }
+    fun openTrash() = runCatching { LayerClient.openTrash(this, listOf(Vault.ACCOUNTS)) }
         .onFailure { message = "Couldn't open Trash: ${it.message}" }
 
     fun confirmAdd() {

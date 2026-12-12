@@ -6,6 +6,15 @@
         android:name="dev.mandel.layer.ACCESS"
         android:protectionLevel="signature" />
 
+    <!-- Reading apps' declared namespaces and labels (core/access). Callers of
+         the provider become visible anyway; these cover the known apps up front. -->
+    <queries>
+        <package android:name="dev.mandel.layer.totp" />
+        <package android:name="dev.mandel.layer.pass" />
+        <package android:name="dev.mandel.antennapod" />
+        <package android:name="dev.mandel.voice" />
+    </queries>
+
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
@@ -51,6 +60,15 @@
             android:name=".TrashActivity"
             android:exported="true"
             android:label="Trash"
+            android:permission="dev.mandel.layer.ACCESS"
+            android:theme="@style/LayerNoBar" />
+
+        <!-- Apps with access (core/access): requests, grants, access log. Apps
+             open it after asking for access (LayerClient.accessIntent). -->
+        <activity
+            android:name=".AccessActivity"
+            android:exported="true"
+            android:label="Apps with access"
             android:permission="dev.mandel.layer.ACCESS"
             android:theme="@style/LayerNoBar" />
 

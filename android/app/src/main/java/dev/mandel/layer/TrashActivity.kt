@@ -55,6 +55,21 @@ class TrashActivity : ComponentActivity() {
     private var error by mutableStateOf<String?>(null)
     private val colls get() = intent.getStringExtra("colls")?.split(',')?.map { it.trim() }?.filter { it.isNotEmpty() }?.toSet()
 
+    /**
+     * The app that opened Trash, verified by the platform (Android 14+, when the
+     * app shares its identity: LayerClient.openTrash does). It sees only what
+     * it may read. Opened from the layer app itself: everything. Unknown
+     * caller: nothing ("~" matches no principal).
+     */
+    private val viewer: String? by lazy {
+        val from = if (Build.VERSION.SDK_INT >= 34) launchedFromPackage else null
+        when (from) {
+            packageName -> null
+            null -> "~"
+            else -> from.also { Layer.declareFrom(it) }
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
@@ -68,7 +83,7 @@ class TrashActivity : ComponentActivity() {
     }
 
     private fun reload() = thread {
-        runCatching { Trash.items(colls) }
+        runCatching { Trash.items(colls, viewer) }
             .onSuccess { runOnUiThread { items = it; error = null } }
             .onFailure { e -> runOnUiThread { error = e.message } }
     }

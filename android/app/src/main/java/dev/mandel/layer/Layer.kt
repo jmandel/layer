@@ -82,6 +82,36 @@ object Layer {
 
     val isOpen get() = node != null
 
+    // ---- access control (core/access) ----
+
+    /** This phone's access policy: namespaces, grants, requests, access log. Local, never synced. */
+    val access: dev.mandel.layer.core.mobile.Access by lazy {
+        Mobile.openAccess(File(ctx.filesDir, "access.json").path, ctx.packageName)
+    }
+
+    /** The layer app itself: may do anything (Trash across apps, devices). */
+    val admin: String get() = ctx.packageName
+
+    private val declared = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
+    /**
+     * Reads [pkg]'s declared namespaces (manifest meta-data
+     * "dev.mandel.layer.namespaces", comma-separated prefixes) into the policy,
+     * again whenever the app is updated.
+     */
+    fun declareFrom(pkg: String) {
+        if (pkg == admin) return
+        val pm = ctx.packageManager
+        val info = runCatching { pm.getPackageInfo(pkg, android.content.pm.PackageManager.GET_META_DATA) }.getOrNull() ?: return
+        if (declared[pkg] == info.lastUpdateTime) return
+        val ns = info.applicationInfo?.metaData?.getString(NAMESPACES_META).orEmpty()
+        val refused = access.declare(pkg, ns)
+        if (refused.isNotEmpty()) Log.w(TAG, "$pkg: refused namespaces $refused")
+        declared[pkg] = info.lastUpdateTime
+    }
+
+    const val NAMESPACES_META = "dev.mandel.layer.namespaces"
+
     // ---- sync with woodear ----
 
     /** One sync attempt with the first reachable peer URL. Records the outcome. */

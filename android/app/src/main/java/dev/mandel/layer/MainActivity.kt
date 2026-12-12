@@ -134,6 +134,9 @@ class MainActivity : Activity() {
             toast("tap the same button on the other phone")
         }
 
+        button("Apps with access") { startActivity(Intent(this, AccessActivity::class.java)) }
+        button("Trash") { startActivity(Intent(this, TrashActivity::class.java)) }
+
         heading("Test records")
         text("Each phone writes test.ping/<its name>; watch them appear on the other device and on woodear (`layer ls test.ping`).")
         button("Write test record") {

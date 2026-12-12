@@ -14,6 +14,10 @@ android {
       kotlin.directories.add(layerClient.dir("java").asFile.path)
       manifest.srcFile(layerClient.file("AndroidManifest.xml").asFile)
     }
+    // Voice L's layer namespaces (meta-data), merged on top of the client's manifest.
+    for (type in listOf("debug", "release")) {
+      getByName(type) { manifest.srcFile(layout.projectDirectory.file("src/layer-namespaces/AndroidManifest.xml").asFile) }
+    }
   }
 }
 

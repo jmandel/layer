@@ -64,6 +64,43 @@ client's code.
   `LayerClient.describe(coll, app, titleFields, subtitleFields)`. The layer
   app's Trash then shows readable names.
 
+### Access control
+
+Each app reads and writes only its own collections unless the owner allows
+more. The rules live in `core/access` and apply the same way on the phones
+(the layer app's provider, principal = the calling package) and on woodear
+(the CLI, principal = `$LAYER_PRINCIPAL`, e.g. `helper:fetch-logos`; unset =
+the owner).
+
+- **Declare your namespaces** in the app's manifest, as prefixes of
+  `coll/id`: `totp.account/` is one collection, `antennapod.` every
+  collection starting with that. Add `_meta.coll/<prefix>` so `describe`
+  works:
+
+  ```xml
+  <meta-data android:name="dev.mandel.layer.namespaces"
+             android:value="voice.,_meta.coll/voice." />
+  ```
+
+  A fork puts it in its own layer module's manifest. A declaration that
+  overlaps another app's namespace, or a reserved one (`pass.`, `totp.`,
+  `antennapod.`, `voice.` are kept for their apps), is refused. `test.` is
+  open to everyone.
+- **Anything else needs a grant.** `LayerClient.requestAccess(prefix, write,
+  fields, reason)` records a request; the layer app notifies the owner and
+  shows "Allow <app> to read <prefix> (<fields>)?" in *Apps with access*.
+  Grants are per device and never synced. A grant with fields returns only
+  those fields (the logo helper reads `totp.account` issuer and label, never
+  the secret).
+- Outside what an app may see, `get`/`set` fail with "access denied" and
+  `list`/`ids`/`deleted` refuse the collection or leave those records out.
+  Change notifications aren't filtered (they carry only the collection name).
+- Open Trash with `LayerClient.openTrash(activity, colls)`: it shares the
+  app's identity, so Trash shows what that app may read.
+- Helpers on woodear get their namespaces and grants from
+  `$LAYER_HOME/access.json` (defaults in `core/access`); `layer access` shows
+  and edits it.
+
 ## 4. Writing
 
 - Write when a change **settles**: on a finished edit, pause, stop, seek
@@ -198,6 +235,7 @@ podcast episodes): their state waits in the layer.
 - [ ] What syncs, what stays per device, what's a woodear helper
 - [ ] Collections and shapes (§2); ids stable across devices
 - [ ] Client wired, own app id, same signing key, `LayerSession` on every activity
+- [ ] Namespaces declared in the manifest (with `_meta.coll/<prefix>`)
 - [ ] `describe` for deletable collections; Undo in the app
 - [ ] Writes on settle, batched, only when different
 - [ ] Three-way merge with base; missing ≠ deleted; layer wins on first sync

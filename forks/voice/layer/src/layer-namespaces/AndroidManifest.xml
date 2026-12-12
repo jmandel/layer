@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Layer namespaces (core/access in the layer repo): the collections Voice L
+     owns, plus its Trash descriptions. Merged into both build types because
+     the main manifest is the layer client's own (see build.gradle.kts). -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application>
+        <meta-data
+            android:name="dev.mandel.layer.namespaces"
+            android:value="voice.,_meta.coll/voice." />
+    </application>
+</manifest>

@@ -28,6 +28,16 @@ import java.util.concurrent.TimeUnit
  *   unwatch                      → the caller left the screen
  *   status                       → "json": {lastOkAt, lastAttemptAt, error}
  *   deleted arg coll             → "json": [{id, at, fields}] deleted records, newest first
+ *   request extras "prefix", "write", "fields", "reason"
+ *                                → ask the owner for access outside the caller's namespaces;
+ *                                   the layer app shows "Allow <app> to read <prefix>?"
+ *
+ * Access (core/access): every call is checked against this phone's policy,
+ * with the calling package as principal. An app owns the prefixes it declares
+ * in its manifest (meta-data dev.mandel.layer.namespaces) plus what the owner
+ * granted it. Reads outside that fail, listings are filtered, field-scoped
+ * grants return only their fields. Observers aren't filtered: a change
+ * notification carries only the collection name.
  *
  * Changes: observe content://dev.mandel.layer.provider/<coll> with a
  * ContentObserver. It fires when another device's changes to <coll> arrive,
@@ -43,55 +53,85 @@ class LayerProvider : ContentProvider() {
         return true
     }
 
+
     override fun call(method: String, arg: String?, extras: Bundle?): Bundle {
         val out = Bundle()
+        // Verified by the platform (AppOps) to belong to the calling uid.
+        val who = callingPackage ?: return out.apply { putString("error", "access denied: unknown caller") }
+        val acl = Layer.access
         try {
+            Layer.declareFrom(who)
             val node = Layer.node()
             when (method) {
                 "get" -> {
                     val (coll, id) = split(arg)
-                    node.get(coll, id).takeIf { it.isNotEmpty() }?.let { out.putString("json", it) }
+                    acl.checkRead(who, coll, id)
+                    node.get(coll, id).takeIf { it.isNotEmpty() }
+                        ?.let { acl.filterRecord(who, coll, id, it) }?.takeIf { it.isNotEmpty() }
+                        ?.let { out.putString("json", it) }
+                    acl.record(who, coll, "read", 1, false)
                 }
-                "ids" -> out.putString("json", node.iDs(arg ?: error("collection required")))
+                "ids" -> {
+                    val coll = visible(who, arg)
+                    val ids = acl.filterIDs(who, coll, node.iDs(coll))
+                    out.putString("json", ids)
+                    acl.record(who, coll, "read", org.json.JSONArray(ids).length().toLong(), false)
+                }
                 "list" -> {
-                    val coll = arg ?: error("collection required")
-                    val ids = org.json.JSONArray(node.iDs(coll))
+                    val coll = visible(who, arg)
+                    val ids = org.json.JSONArray(acl.filterIDs(who, coll, node.iDs(coll)))
                     val all = org.json.JSONObject()
                     for (i in 0 until ids.length()) {
                         val id = ids.getString(i)
-                        node.get(coll, id).takeIf { it.isNotEmpty() }?.let { all.put(id, org.json.JSONObject(it)) }
+                        node.get(coll, id).takeIf { it.isNotEmpty() }
+                            ?.let { acl.filterRecord(who, coll, id, it) }?.takeIf { it.isNotEmpty() }
+                            ?.let { all.put(id, org.json.JSONObject(it)) }
                     }
                     out.putString("json", all.toString())
+                    acl.record(who, coll, "read", all.length().toLong(), false)
                 }
                 "set" -> {
                     val (coll, id) = split(arg)
-                    node.set(coll, id, extras?.getString("json") ?: error("json required"))
+                    val json = extras?.getString("json") ?: error("json required")
+                    acl.checkWrite(who, coll, id, json)
+                    node.set(coll, id, json)
                     node.flush()
+                    acl.record(who, coll, "write", 1, false)
                     Layer.onChange()
                     context!!.contentResolver.notifyChange(Layer.uriFor(coll), null)
                 }
                 "delete" -> {
                     val (coll, id) = split(arg)
+                    acl.checkWrite(who, coll, id, "")
                     node.delete(coll, id)
                     node.flush()
+                    acl.record(who, coll, "delete", 1, false)
                     Layer.onChange()
                     context!!.contentResolver.notifyChange(Layer.uriFor(coll), null)
                 }
                 "batch" -> {
                     val writes = org.json.JSONArray(extras?.getString("json") ?: error("json required"))
-                    val colls = mutableSetOf<String>()
+                    // Check every write before applying any: all or nothing.
                     for (i in 0 until writes.length()) {
                         val w = writes.getJSONObject(i)
                         val coll = w.getString("coll")
                         val id = w.getString("id")
                         require(coll.isNotEmpty() && '/' !in coll && id.isNotEmpty()) { "bad record $coll/$id" }
+                        acl.checkWrite(who, coll, id, if (w.optBoolean("delete")) "" else w.getJSONObject("fields").toString())
+                    }
+                    val colls = mutableMapOf<String, Long>()
+                    for (i in 0 until writes.length()) {
+                        val w = writes.getJSONObject(i)
+                        val coll = w.getString("coll")
+                        val id = w.getString("id")
                         if (w.optBoolean("delete")) node.delete(coll, id)
                         else node.set(coll, id, w.getJSONObject("fields").toString())
-                        colls += coll
+                        colls[coll] = (colls[coll] ?: 0) + 1
                     }
                     node.flush()
+                    for ((c, n) in colls) acl.record(who, c, "write", n, false)
                     Layer.onChange()
-                    for (c in colls) context!!.contentResolver.notifyChange(Layer.uriFor(c), null)
+                    for (c in colls.keys) context!!.contentResolver.notifyChange(Layer.uriFor(c), null)
                 }
                 "sync" -> {
                     val timeout = extras?.getLong("timeoutMs", 2500) ?: 2500
@@ -102,13 +142,31 @@ class LayerProvider : ContentProvider() {
                 "watch" -> Layer.watch(extras?.getLong("leaseMs", 120_000) ?: 120_000, extras?.getBoolean("syncNow", true) ?: true)
                 "unwatch" -> Layer.unwatch()
                 "status" -> out.putString("json", Layer.syncStatus().toString())
-                "deleted" -> out.putString("json", node.deleted(arg ?: error("collection required")))
+                "deleted" -> {
+                    val coll = visible(who, arg)
+                    out.putString("json", acl.filterDeleted(who, coll, node.deleted(coll)))
+                    acl.record(who, coll, "read", 0, false)
+                }
+                "request" -> {
+                    val prefix = extras?.getString("prefix") ?: error("prefix required")
+                    acl.ask(who, prefix, extras.getBoolean("write"), extras.getString("fields").orEmpty(), extras.getString("reason").orEmpty())
+                    AccessActivity.notifyRequest(context!!, who, prefix)
+                }
                 else -> out.putString("error", "unknown method $method")
             }
         } catch (e: Exception) {
-            out.putString("error", e.toString())
+            val msg = e.message ?: e.toString()
+            if (msg.contains("access denied")) acl.record(who, arg?.substringBefore('/') ?: "", method, 0, true)
+            out.putString("error", msg)
         }
         return out
+    }
+
+    /** A collection the caller may see at least part of; refused otherwise (listings never leak names). */
+    private fun visible(who: String, arg: String?): String {
+        val coll = arg ?: error("collection required")
+        if (!Layer.access.canSeeCollection(who, coll)) error("access denied: $who may not read $coll")
+        return coll
     }
 
     private fun split(arg: String?): Pair<String, String> {

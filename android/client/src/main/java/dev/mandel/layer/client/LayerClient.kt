@@ -105,11 +105,38 @@ class LayerClient(ctx: Context) {
         call("unwatch", null)
     }
 
+    /**
+     * Ask the owner for access outside this app's namespaces (e.g. read another
+     * app's collection, or only some of its fields). Nothing is granted until
+     * the owner allows it in the layer app; open [accessIntent] to take them there.
+     * [prefix] is "coll/" for one collection or "app." for all of an app's.
+     */
+    fun requestAccess(prefix: String, write: Boolean = false, fields: List<String> = emptyList(), reason: String = "") {
+        call("request", null, Bundle().apply {
+            putString("prefix", prefix); putBoolean("write", write)
+            putString("fields", fields.joinToString(",")); putString("reason", reason)
+        })
+    }
+
     companion object {
-        /** Opens the layer app's Trash, filtered to [colls]. */
+        /** Opens the layer app's Trash, filtered to [colls]. Prefer [openTrash]. */
         fun trashIntent(colls: List<String>): android.content.Intent = android.content.Intent()
             .setClassName("dev.mandel.layer", "dev.mandel.layer.TrashActivity")
             .putExtra("colls", colls.joinToString(","))
+
+        /**
+         * Opens Trash filtered to [colls], sharing this app's identity (Android 14+)
+         * so Trash can show what this app may read; without it Trash shows nothing.
+         */
+        fun openTrash(activity: android.app.Activity, colls: List<String>) {
+            val opts = if (android.os.Build.VERSION.SDK_INT >= 34)
+                android.app.ActivityOptions.makeBasic().setShareIdentityEnabled(true).toBundle() else null
+            activity.startActivity(trashIntent(colls), opts)
+        }
+
+        /** The layer app's "Apps with access" screen (pending requests, grants, log). */
+        fun accessIntent(): android.content.Intent = android.content.Intent()
+            .setClassName("dev.mandel.layer", "dev.mandel.layer.AccessActivity")
 
         /** Writes per batch call; keeps each IPC well under Binder's 1 MB limit. */
         const val BATCH_MAX = 200
