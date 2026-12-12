@@ -127,10 +127,21 @@
   (`LAYER_PRINCIPAL`, set per helper by `deploy/layer-helpers`; `layer
   access`). Layer app: "Apps with access" (requests, grants, log); Trash
   shows other apps only what they may read. Codes, AntennaPod L, Voice L and
-  Pass declare their namespaces. Go tests; not yet verified on device.
+  Pass declare their namespaces. Go tests; verified on both phones and on
+  emulators (2026-12-11/12): each app reads only its own collections, Codes
+  is refused `pass.entry` (`E2eReceiver op=acl`).
 - [~] 9. Pass prototype (TEST VAULT, test data only) — plan in
   `docs/proposals/password-manager.md`, what's built and how to try it in
   `docs/proposals/password-manager-prototype.md`. `core/pass` (vault key,
   sealed bodies, age-hybrid member wraps, FIDO2 wraps, rotate), `layer pass`,
   `android/pass` (`dev.mandel.layer.pass`, crypto via `core/vaultmobile`),
-  minimal autofill. Go + JVM tests; not yet verified on device.
+  minimal autofill. Go + JVM tests; approvals phone↔phone, phone→woodear,
+  woodear→phone and revoke-with-rotation verified on two emulators
+  (2026-12-11); installed on both phones.
+- [ ] 10. `apps/dingdong` — DingDong (alerts, quiet during Do Not Disturb and
+  Bedtime) and Nightstand, moved here from github.com/jmandel/dingdong with
+  their history (2026-12-12). Neither uses the layer yet. Nightstand reads
+  played state, position and duration live from AntennaPod L's media browser
+  extras (paged, 100 per page); emulator-verified with a debug-only
+  `files/fake-headphones` flag. Build: `cd apps/dingdong && ./gradlew
+  :app:assembleDebug :nightstand:assembleDebug`.
