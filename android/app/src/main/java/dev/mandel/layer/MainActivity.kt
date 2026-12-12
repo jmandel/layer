@@ -4,13 +4,17 @@ import android.Manifest
 import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.database.ContentObserver
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Typeface
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.text.format.DateUtils
+import android.view.Gravity
 import android.view.View
 import android.widget.Button
 import android.widget.EditText
@@ -20,12 +24,24 @@ import android.widget.TextView
 import android.widget.Toast
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.concurrent.Executors
 import kotlin.concurrent.thread
 
 /** Setup, status and manual sync for the layer on this phone. */
 class MainActivity : Activity() {
     private lateinit var col: LinearLayout
     private lateinit var status: TextView
+    private var waitingBox: LinearLayout? = null
+    private var waiting: List<Waiting.Item> = emptyList()
+    private val main = Handler(Looper.getMainLooper())
+    private val io = Executors.newSingleThreadExecutor()
+    @Volatile private var loadingWaiting = false
+    @Volatile private var waitingAgain = false
+
+    /** Any collection or the sync status changed (a sync landed, an app wrote): recheck what's waiting. */
+    private val changes = object : ContentObserver(main) {
+        override fun onChange(selfChange: Boolean) = refreshWaiting()
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -49,6 +65,70 @@ class MainActivity : Activity() {
         super.onResume()
         // Opening the app is a sync moment: pull from woodear, then redraw.
         if (Layer.hasDevice && Layer.joined) background { Layer.syncNow() }
+        contentResolver.registerContentObserver(android.net.Uri.parse("content://${Layer.AUTHORITY}"), true, changes)
+        refreshWaiting()
+    }
+
+    override fun onPause() {
+        super.onPause()
+        contentResolver.unregisterContentObserver(changes)
+    }
+
+    /** Recompute "Waiting for you" off the main thread; coalesces bursts of change notifications. */
+    private fun refreshWaiting() {
+        if (!Layer.hasDevice || !Layer.joined) return
+        if (loadingWaiting) { waitingAgain = true; return }
+        loadingWaiting = true
+        io.execute {
+            do {
+                waitingAgain = false
+                val items = runCatching { Waiting.load(this) }.getOrNull()
+                if (items != null) main.post { waiting = items; showWaiting() }
+            } while (waitingAgain)
+            loadingWaiting = false
+        }
+    }
+
+    /** "Waiting for you": one row per thing, hidden when there's nothing. */
+    private fun showWaiting() {
+        val box = waitingBox ?: return
+        box.removeAllViews()
+        box.visibility = if (waiting.isEmpty()) View.GONE else View.VISIBLE
+        if (waiting.isEmpty()) return
+        box.addView(TextView(this).apply {
+            text = "Waiting for you"; textSize = 18f; setTypeface(typeface, Typeface.BOLD); setPadding(0, 8, 0, 0)
+        })
+        for (w in waiting) when (w) {
+            is Waiting.Device -> waitingRow(
+                "${w.request.member.name} (${w.request.member.kind}) asks to open ${w.app}",
+                w.code, mono = true, action = "Review",
+            ) {
+                val i = Waiting.allowIntent(this, w) ?: return@waitingRow toast("${w.app} isn't installed on this phone; allow it from a device that has it")
+                startActivity(i)
+            }
+            is Waiting.AppAccess -> waitingRow(
+                "${w.app} asks to ${if (w.write) "change" else "read"} ${w.prefix}", null, mono = false, action = "Review",
+            ) { startActivity(Intent(this, AccessActivity::class.java)) }
+            is Waiting.SyncFailing -> waitingRow(
+                "Sync with woodear has failed since ${ago(w.lastOkAt)}", w.error, mono = false, action = "Retry",
+            ) { background { Layer.syncNow().getOrThrow() } }
+        }
+    }
+
+    private fun waitingRow(title: String, detail: String?, mono: Boolean, action: String, onClick: () -> Unit) {
+        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        val texts = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        texts.addView(TextView(this).apply { text = title; textSize = 15f })
+        if (detail != null) texts.addView(TextView(this).apply {
+            text = detail; textSize = 13f; maxLines = 2
+            if (mono) { typeface = Typeface.MONOSPACE; textSize = 15f }
+        })
+        row.addView(texts, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        row.addView(Button(this, null, android.R.attr.borderlessButtonStyle).apply {
+            text = action
+            setOnClickListener { runCatching(onClick).onFailure { toast(it.message ?: "$it") } }
+        })
+        waitingBox?.addView(row)
     }
 
     private fun handleJoin(uri: Uri) {
@@ -72,6 +152,7 @@ class MainActivity : Activity() {
     private fun ago(t: Long) = if (t == 0L) "never" else DateUtils.getRelativeTimeSpanString(t).toString()
 
     private fun render() {
+        waitingBox = null
         val pad = (16 * resources.displayMetrics.density).toInt()
         col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(pad, pad, pad, pad) }
         setContentView(ScrollView(this).apply { addView(col) })
@@ -104,6 +185,11 @@ class MainActivity : Activity() {
             button("Join") { handleJoin(Uri.parse(link.text.toString().trim())); render() }
             return
         }
+
+        waitingBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(0, 0, 0, 16) }
+        col.addView(waitingBox)
+        showWaiting()
+        refreshWaiting()
 
         status = text("")
         val (syncAt, sync) = Layer.lastSync()

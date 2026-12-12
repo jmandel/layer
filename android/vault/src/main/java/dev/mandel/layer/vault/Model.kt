@@ -105,6 +105,13 @@ data class Access(val vault: String, val wraps: List<Wrap>, val members: List<Me
     val pending get() = members.filter { m -> m.id != me && !m.removed && wraps.none { it.vault == vault && it.member == m.id } }
 
     companion object {
+        /** A vault's access as device [me] sees it, from its wrap and member records. */
+        fun load(r: Records, spec: VaultSpec, me: String): Access {
+            val wraps = r.list(spec.wraps).map { (id, o) -> Wrap.from(id, o) }.filter { it.vault.isNotEmpty() }
+            val members = r.list(spec.members).map { (id, o) -> Member.from(id, o) }.filter { it.recipient.isNotEmpty() }.sortedBy { it.created }
+            return Access(currentVault(wraps), wraps, members, me)
+        }
+
         /** The vault in use: most wraps, oldest on a tie (two phones that each made one while apart). */
         fun currentVault(wraps: List<Wrap>): String = wraps.groupBy { it.vault }
             .entries.sortedWith(compareByDescending<Map.Entry<String, List<Wrap>>> { it.value.size }
@@ -141,11 +148,7 @@ class Membership(
     val spec: VaultSpec, private val r: Records, val crypto: VaultCrypto,
     private val now: () -> Long = System::currentTimeMillis,
 ) {
-    fun load(me: String): Access {
-        val wraps = r.list(spec.wraps).map { (id, o) -> Wrap.from(id, o) }.filter { it.vault.isNotEmpty() }
-        val members = r.list(spec.members).map { (id, o) -> Member.from(id, o) }.filter { it.recipient.isNotEmpty() }.sortedBy { it.created }
-        return Access(Access.currentVault(wraps), wraps, members, me)
-    }
+    fun load(me: String): Access = Access.load(r, spec, me)
 
     /** Publish this device's identity (public half), asking to open the vault. */
     fun join(m: Member) = r.set(spec.members, m.id, m.copy(created = if (m.created == 0L) now() else m.created, test = spec.test, removed = false).toJson())
@@ -230,5 +233,27 @@ class Membership(
     companion object {
         private val rng = SecureRandom()
         fun newId(): String = ByteArray(8).also(rng::nextBytes).joinToString("") { "%02x".format(it) }
+    }
+}
+
+/** A device asking to open the vault whose records live under [prefix]. */
+data class Request(val prefix: String, val member: Member)
+
+/**
+ * Requests waiting on the owner across every vault on the layer, for the
+ * layer app's "Waiting for you", which reads all collections but holds no
+ * vault identity. Vaults are found by [VaultSpec]'s record layout, not by
+ * app: a prefix P with both P+"wrap" and P+"member" collections. A request
+ * is exactly what the vault app's own card counts ([Access.pending]): a
+ * member record, not removed, with no wrap for the current vault; none while
+ * no vault key exists yet (nobody could allow it).
+ */
+object Requests {
+    fun prefixes(colls: Collection<String>): List<String> =
+        colls.filter { it.endsWith(".member") }.map { it.removeSuffix("member") }.filter { it + "wrap" in colls }.sorted()
+
+    fun pending(r: Records, colls: Collection<String>): List<Request> = prefixes(colls).flatMap { p ->
+        val a = Access.load(r, VaultSpec(name = "", prefix = p, test = false), me = "")
+        if (a.noVault) emptyList() else a.pending.map { Request(p, it) }
     }
 }

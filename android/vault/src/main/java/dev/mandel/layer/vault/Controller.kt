@@ -1,5 +1,6 @@
 package dev.mandel.layer.vault
 
+import android.content.Intent
 import android.os.Build
 import android.provider.Settings
 import androidx.compose.runtime.getValue
@@ -43,6 +44,8 @@ class VaultState(unlocked: Boolean) {
     var unlocked by mutableStateOf(unlocked)
     var asking by mutableStateOf<Member?>(null) // the device whose "Allow?" dialog is up
     val later = mutableSetOf<String>() // requests the user put off this session
+    var wanted: String? = null // member whose Allow dialog the layer app asked for ([VaultController.EXTRA_ALLOW])
+    var wantedPrompted = false
     var askedAgain = false
 }
 
@@ -63,6 +66,8 @@ class VaultController(
     private val post: (() -> Unit) -> Unit,
     private val message: (String) -> Unit,
     private val onLock: () -> Unit = {},
+    /** Unlock for a request the layer app sent ([allowFrom]); Codes passes its startup unlock. */
+    private val requestUnlock: (() -> Unit)? = null,
 ) {
     val prompt = Prompt(act, identity, texts)
     val access get() = state.access
@@ -96,8 +101,48 @@ class VaultController(
             state.askedAgain = true
             requestAccess()
         }
-        if (state.unlocked && state.asking == null) state.asking = a.pending.firstOrNull { it.id !in state.later }
+        state.wanted?.let { id ->
+            val m = a.pending.firstOrNull { it.id == id }
+            when {
+                m == null || a.mine == null -> {
+                    state.wanted = null
+                    message(if (m == null) "That request was already answered" else "This phone can't allow others: it isn't in the vault")
+                }
+                !state.unlocked && !state.wantedPrompted -> {
+                    state.wantedPrompted = true
+                    (requestUnlock ?: ::unlock)()
+                }
+            }
+        }
+        if (state.unlocked && (state.asking == null || state.wanted != null)) state.asking = nextAsking(a)
         if (session.key() != null && a.mine == null) lock() // revoked or rotated away
+    }
+
+    /** The request to show: the one the layer app asked for, else the oldest not put off. */
+    private fun nextAsking(a: Access): Member? {
+        val w = state.wanted?.let { id -> a.pending.firstOrNull { it.id == id } }
+        if (w != null) state.wanted = null
+        return w ?: a.pending.firstOrNull { it.id !in state.later }
+    }
+
+    /**
+     * The layer app's "Waiting for you" opens the app with [EXTRA_ALLOW] =
+     * a member id: unlock as usual, then show that member's Allow dialog.
+     * Call from onCreate (first creation) and onNewIntent, before the next
+     * reload. It only picks which pending request's dialog to show; allowing
+     * still needs this phone's vault key and the person's Allow.
+     */
+    fun allowFrom(intent: Intent?) {
+        val id = intent?.getStringExtra(EXTRA_ALLOW)?.takeIf { it.isNotBlank() } ?: return
+        intent.removeExtra(EXTRA_ALLOW)
+        state.wanted = id
+        state.wantedPrompted = false
+        state.later -= id
+        access?.let(::afterLoad)
+    }
+
+    companion object {
+        const val EXTRA_ALLOW = "dev.mandel.layer.vault.ALLOW"
     }
 
     fun setUp() = prompt.setup(onDone = { state.hasIdentity = true; requestAccess() }, onFail = message)
@@ -149,7 +194,7 @@ class VaultController(
         prompt.unlock(use = { id ->
             val o = opener.open(id, others != null) ?: return@unlock then(null)
             state.unlocked = true
-            if (state.asking == null) state.asking = access?.pending?.firstOrNull { it.id !in state.later }
+            if (state.asking == null || state.wanted != null) access?.let { state.asking = nextAsking(it) }
             if (others != null && o.others.isNotEmpty()) others(o.others)
             then(o.key)
         }, onFail = message, onCancel = onCancel)

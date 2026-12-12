@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"personal-layer/core"
+	"personal-layer/core/vault"
 )
 
 // NewDeviceSecret generates a device; the app wraps the secret with the
@@ -46,6 +47,11 @@ func DeviceID(secret []byte) (string, error) {
 	}
 	return d.ID(), nil
 }
+
+// VaultFingerprint is a vault member's key code, the one the vault apps
+// (core/vaultmobile) and `layer codes pending` show, for the layer app's
+// "Waiting for you".
+func VaultFingerprint(recipient string) string { return vault.Fingerprint(recipient) }
 
 // Node is an open layer: one device's local copy plus sync.
 type Node struct {
