@@ -145,7 +145,7 @@ of unmaintained code. A layer-native app follows Codes' patterns:
 
 | # | What | Done when |
 |---|---|---|
-| 0 | Key protection deployed on woodear (separate branch, runbook in `docs/key-protection.md`) | `layer get` on woodear needs PIN + touch; phones sync through the keyless relay |
+| 0 | Key protection deployed on woodear (built, incl. the desktop vault identities in `device.keyguard`; runbook in `docs/key-protection.md`) | `layer get` on woodear needs PIN + touch; phones sync through the keyless relay |
 | 1 | Vault key with YubiKey wraps; `layer pass ls/find/show/otp`; import + verify; `pass` shim; `passmenu` switch | daily desktop use from the layer, pass still canonical |
 | 2 | Pass app: list, search, view, copy, OTP; phone pass identities and wraps; provider collection ACL; release signing key | both phones read every entry with biometrics |
 | 3 | Writes everywhere (CLI insert/edit/generate/rm/mv/history; app editor + generator); cutover | the layer is canonical; GitLab read-only |

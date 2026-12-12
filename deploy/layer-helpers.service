@@ -1,9 +1,11 @@
 [Unit]
-Description=personal-layer helpers (tools/helpers/*)
+Description=personal-layer helpers (tools/helpers/*), only while a layer unlock agent runs
 
 [Service]
 Type=oneshot
 # Debounce: a phone pushes several files in a burst; run once after it settles.
 ExecStartPre=/bin/sleep 20
-ExecStart=%h/.local/bin/layer-helpers
+# Without a running `layer unlock` agent this prints "locked: helpers skipped"
+# and exits 0: a unit cannot enter a PIN or touch a key.
+ExecStart=/usr/local/bin/layer helpers --if-unlocked
 Nice=10

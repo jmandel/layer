@@ -68,13 +68,14 @@ post-quantum like the rest of the layer; no gap there.
 
 Gaps against the plan:
 
-- **Desktop identity is a plaintext 0600 file** (`$LAYER_HOME/pass/identity`,
-  `vault.TestIdentityFile`), behind the same `vault.Unlocker` interface as the
-  YubiKey wrap, and labelled as test-grade wherever it's used.
-  The plan puts woodear behind the YubiKey. `LAYER_PASS_UNLOCK=fido2` uses a
-  YubiKey wrap instead, but it's only tested with a fake authenticator, and
-  the key-protection work (separate branch) isn't wired in: no shared
-  assertion with the device key, no mlock / non-dumpable process.
+- **Desktop identity**: with key protection ([key-protection](../key-protection.md))
+  woodear's pass identity is sealed in `device.keyguard` under the same data
+  key as the device key (own salt), so one PIN + touch per command opens
+  both, inside a non-dumpable process. Without it (scratch homes, tests) it
+  is a plaintext 0600 file (`$LAYER_HOME/pass/identity`,
+  `vault.TestIdentityFile`), labelled as test-grade wherever it's used.
+  `LAYER_PASS_UNLOCK=fido2` (a YubiKey wrap of the vault key itself, a
+  second assertion) is still tested only with a fake authenticator.
 - **Memory hygiene**: Kotlin zeroes the identity and vault-key byte arrays,
   but the Go side copies the identity into an immutable string. Fine for
   test data; for real use, pass `[]byte` through age's parser or keep the
@@ -105,7 +106,7 @@ Two independent gates, both on by default:
    are filtered, so other apps can't even learn entry names. The layer app is
    the admin (Trash across apps, devices). Woodear: the CLI enforces the same
    policy for helpers (`LAYER_PRINCIPAL=helper:<name>`, set by
-   `deploy/layer-helpers`), from `$LAYER_HOME/access.json`.
+   `layer helpers`), from `$LAYER_HOME/access.json`.
    Default grants: the logo helper reads `totp.account` issuer + label and
    owns `totp.logo`; Codes reads `totp.logo`.
 2. **Vault membership** (Pass): which device may decrypt bodies. A new device
@@ -117,7 +118,9 @@ Unknown packages (signed with the layer key but declaring nothing) get only
 `test.*` and the non-data calls (`sync`, `watch`, `status`).
 
 Caveats: on woodear, helpers run as the same user, so the policy is a guard
-against mistakes, not against a hostile helper, until key protection lands.
+against mistakes, not against a hostile helper (with key protection they
+no longer hold the device key, but a helper could still act as the owner
+through a running unlock agent).
 On Android 14+ Trash learns who opened it only when the caller shares its
 identity (`LayerClient.openTrash` does); otherwise it shows nothing to other
 apps. Change notifications aren't filtered (collection names only).
@@ -178,11 +181,11 @@ lines* leaves out lines already shown as fields (username/login/user/email,
 url, otpauth).
 
 **Woodear and phones approve each other the same way.** Woodear runs as the
-owner (admin principal) against its normal `LAYER_HOME`; no key-protection
-branch needed. Its pass identity is a test-grade 0600 file behind the same
-`pass.Unlocker` interface the YubiKey wrap uses, and every command that opens
-the vault says so on stderr ("vault opened with test identity, not
-YubiKey-protected").
+owner (admin principal) against its normal `LAYER_HOME`. Its pass identity
+is sealed in `device.keyguard` once key protection is set up, else a
+test-grade 0600 file; every command that opens the vault says which on
+stderr ("vault opened with YubiKey-protected identity" / "test identity,
+not YubiKey-protected").
 
 Woodear asks, a phone allows:
 

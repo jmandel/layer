@@ -2,7 +2,8 @@
 # Time an edit from phone A → woodear → phone B through the real apps.
 #   tools/e2e-sync SERIAL_A SERIAL_B
 # Needs debug builds of the layer app on both phones (E2eReceiver) and the
-# woodear `layer` CLI. Writes only test.e2e records.
+# woodear `layer` CLI (with a wrapped key, run `layer unlock --for 5m` first:
+# it polls `layer get`). Writes only test.e2e records.
 #
 # Measures, for one edit on A:
 #   push     A → woodear (Layer pushes ~5 s after a change)

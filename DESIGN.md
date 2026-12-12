@@ -26,7 +26,7 @@ what's verified, and the linked docs go deeper.
 ```
  app ──(ContentProvider call)──▶ layer app ── core (Go, gomobile) ── local copy
                                                 │ sync: HTTP (LAN / Tailscale), Bluetooth between phones
- woodear: `layer` CLI + `layer serve` + helpers ── core (Go) ── local copy
+ woodear: `layer serve` (keyless relay, holds the copy) ◀── `layer` CLI + helpers (key per command)
 ```
 
 | Part | Path | Role |
@@ -37,7 +37,7 @@ what's verified, and the linked docs go deeper.
 | vault library | `android/vault` | Shared by Pass and Codes: per-device vault identity, prompts, approval flow, access card |
 | apps | `android/totp` (Codes), `android/pass` (Pass, test vault), `forks/antennapod` (AntennaPod L), `forks/voice` (Voice L) | |
 | other apps | `apps/dingdong` | Our apps that don't use the layer yet (DingDong, Nightstand) |
-| desktop | `deploy/`, `tools/` | systemd units for `layer serve` and helpers; helpers; the end-to-end sync test |
+| desktop | `deploy/`, `tools/` | system unit for the keyless `layer serve`, user units for helpers, install and rollback scripts; helpers; the end-to-end sync test |
 
 ## Data model
 
@@ -99,9 +99,9 @@ nothing in Codes'. Details: [docs/codes-vault.md](docs/codes-vault.md),
 | Key | Where | Protection |
 |---|---|---|
 | Phone device key | layer app | encrypted by an Android Keystore (StrongBox if present) key; usable without the user, so background sync works |
-| Desktop device key | `~/.local/share/layer` on woodear | **plaintext file (0600) today.** Planned: wrapped by YubiKey FIDO2 `hmac-secret` (PIN + touch), in memory only during a command, with a keyless relay serving peers (docs/key-protection.md, branch in progress) |
+| Desktop device key | `device.keyguard` in `~/.local/share/layer` on woodear (`core/keyguard`) | sealed (AES-256-GCM) under a data key wrapped once per enrolled YubiKey by HKDF of its FIDO2 `hmac-secret` (PIN + touch), plus an optional recovery code. Unwrapped only inside a short-lived, non-dumpable `layer` command (or an optional `layer unlock --for` agent); `layer serve` is a keyless relay run as the `layer` system user. A plaintext `device.key` (0600) remains for scratch homes and until `layer key migrate` ([docs/key-protection.md](docs/key-protection.md)) |
 | Phone vault identity | Pass / Codes | encrypted by a Keystore key that needs fingerprint or PIN |
-| Desktop vault identity | woodear | test-grade 0600 file today; planned: same YubiKey wrap as the device key |
+| Desktop vault identity | `device.keyguard`, one per vault | sealed under the same data key as the device key, each with its own HKDF salt and label, so the command's one PIN + touch opens both. Without `device.keyguard` (scratch homes, tests): a test-grade 0600 file, labelled as such |
 
 ### Post-quantum
 
@@ -114,8 +114,12 @@ nothing in Codes'. Details: [docs/codes-vault.md](docs/codes-vault.md),
 | Keystore / StrongBox keys, FIDO2 `hmac-secret` | keys at rest | symmetric and local |
 | WireGuard (Tailscale), TLS | transport | classical, but carries only the ciphertext above |
 
-No current YubiKey does ML-KEM, so a desktop's post-quantum private key is in
-memory while in use. Revisit when PQ-capable YubiKeys ship.
+No current YubiKey does ML-KEM, so woodear's post-quantum private keys (its
+device key and vault identities) are in memory while a command (or an unlock
+agent) uses them; at rest they are wrapped only with symmetric crypto
+(AES-256-GCM under HKDF-SHA256 of the 256-bit `hmac-secret`). FIDO2's PIN
+protocol runs ECDH P-256 over USB inside woodear, never on a network.
+Revisit when PQ-capable YubiKeys ship.
 
 ## Devices and the roster
 
@@ -152,9 +156,11 @@ checkpoints/<device-id>/<seq>.ckpt  a signed, encrypted snapshot of all state
   which segments they've applied.
 - **Checkpoints (compaction).** A checkpoint covers each device's log up to
   a sequence number. Devices adopt it, delete the covered segments and stop
-  exchanging them. `layer serve` writes one when 200 segments are uncovered;
-  `layer compact` (or a phone, after the Codes migration) writes one on
-  demand. Old values (e.g. a secret before it was sealed) disappear from a
+  exchanging them. On woodear any keyed command writes one when 200 segments
+  are uncovered (the keyless relay can't); `layer compact` (or a phone, after
+  the Codes migration) writes one on demand. The relay stores a phone's
+  checkpoint unread; woodear's next keyed command adopts it and prunes the
+  covered segments from the relay. Old values (e.g. a secret before it was sealed) disappear from a
   device once it adopts a checkpoint that covers them.
 
 ### When sync happens (no background listening on phones)
@@ -217,9 +223,13 @@ run on woodear as ordinary layer clients with their own principal.
 - An executable in `tools/helpers/` using the `layer` CLI: idempotent, cheap
   when nothing changed, one line per change, non-zero on failure, state under
   `$LAYER_HOME/helpers/`.
-- `deploy/layer-helpers` runs them about 20 s after a peer uploads (a path
-  unit watches `$LAYER_HOME/received`) and hourly. Adding a helper is
-  dropping an executable in `tools/helpers/`.
+- `layer helpers` runs each as principal `helper:<name>`, through an unlock
+  agent, so they never hold the device key. The `layer-helpers` user units
+  run `layer helpers --if-unlocked` about 20 s after a phone uploads (the
+  relay stamps `/run/layer/received`) and hourly; that does nothing unless a
+  `layer unlock --for` agent is running, since a unit can't enter a PIN.
+  Otherwise run `layer helpers` by hand (one PIN + touch). Adding a helper
+  is dropping an executable in `tools/helpers/`.
 
 ## App signing
 

@@ -1,9 +1,9 @@
 [Unit]
-Description=Run personal-layer helpers after a peer uploads data
+Description=Run personal-layer helpers after a phone uploads data (only while unlocked)
 
 [Path]
-# `layer serve` rewrites this file after every accepted upload.
-PathChanged=%h/.local/share/layer/received
+# The relay (layer-serve.service) rewrites this after each upload from another device.
+PathChanged=/run/layer/received
 
 [Install]
 WantedBy=default.target

@@ -142,10 +142,12 @@ Trash. Older copies remain in history:
 | any segment written after the checkpoint with a plaintext secret (an older Codes re-importing) | that write | the next checkpoint (`layer serve` writes one at 200 uncovered segments) |
 | outside the layer | Aegis exports, Aegis/Google Authenticator themselves, any backup of a layer store directory | until you delete them |
 
-To purge by hand on woodear (as the owner, normal `LAYER_HOME`):
+To purge by hand on woodear (as the owner, normal `LAYER_HOME`). With key
+protection woodear's copy is the relay, so the phone's checkpoint is already
+there; any keyed command below adopts it and prunes the relay:
 
 ```
-layer sync        # pull the phone's checkpoint if it hasn't arrived
+layer sync        # without key protection: pull the phone's checkpoint if it hasn't arrived
 layer compact     # checkpoint everything this copy has; deletes covered segments and older checkpoints
 layer codes ls    # every account should say "sealed"; "plaintext" lists any left
 layer trash totp.account   # Trash: every "secret" should be ""
@@ -163,10 +165,15 @@ Rotation (Remove…) protects new seals, not secrets already copied, so reset
 ## Desktop
 
 `layer codes` shares the device commands with `layer pass`
-(`core/cmd/layer/vaultcmd.go`) on Codes' vault. Woodear's Codes identity is a
-test-grade 0600 file (`$LAYER_HOME/codes/identity`, not YubiKey-protected).
-`request` says so, and every command that opens the vault prints "vault
-opened with test identity, not YubiKey-protected" on stderr.
+(`core/cmd/layer/vaultcmd.go`) on Codes' vault. With key protection
+([key-protection](key-protection.md)) woodear's Codes identity is sealed in
+`device.keyguard` and opens with the same PIN + touch as the device key;
+`request` and every command that opens the vault say "YubiKey-protected
+identity". Without `device.keyguard` (a scratch home, or woodear before
+`layer key migrate`) it is a test-grade 0600 file
+(`$LAYER_HOME/codes/identity`), and they say "test identity, not
+YubiKey-protected". `layer key migrate` moves an existing file into the
+keyguard, keeping the membership.
 
 ```
 layer codes request [--name woodear]   # publish woodear's Codes identity; prints its key code

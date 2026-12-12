@@ -17,13 +17,13 @@ Merging is last-writer-wins per field.
 
 | Path | What |
 |---|---|
-| `core/` | Go: devices, roster, segments, merge, peer sync, access control, vaults (`core/vault`, used by `core/pass` and `core/codes`), `layer` CLI (incl. `layer pass`, `layer codes`), gomobile API |
+| `core/` | Go: devices, roster, segments, merge, peer sync, access control, vaults (`core/vault`, used by `core/pass` and `core/codes`), desktop key protection (`core/keyguard`: device key and vault identities behind a YubiKey), `layer` CLI (incl. `layer pass`, `layer codes`), gomobile API |
 | `android/app` | The Layer app: device key in the Android Keystore, sync scheduling, provider, Trash |
 | `android/client` | Library every layer app links (`LayerClient`, `LayerSession`) |
 | `android/totp` | Codes: TOTP app built on the layer (secrets in its own vault) |
 | `android/vault` | What the apps with a vault share (Pass, Codes): identity, prompts, approval flow, access UI |
 | `android/pass` | Pass: password manager prototype (test vault only) |
-| `deploy/` | systemd user units for `layer serve` and the helpers on the desktop |
+| `deploy/` | woodear: system unit for the keyless `layer serve` relay, user units for the helpers, install and rollback scripts ([docs/key-protection.md](docs/key-protection.md)) |
 | `tools/` | Desktop helpers (e.g. logo fetching) and the end-to-end sync test |
 | `forks/` | Forked third-party apps with layer support (each keeps its upstream license) |
 | `apps/` | Our own apps that don't use the layer yet, kept here so they can grow into it: `apps/dingdong` (DingDong alerts, and Nightstand, which reads AntennaPod L's media browser) |

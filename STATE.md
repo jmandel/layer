@@ -26,11 +26,13 @@
   each version be signed by a prior member.
   Compaction (core/checkpoint.go): a checkpoint is a signed, encrypted
   snapshot covering each device's log up to a seq; devices adopt it, delete
-  covered segments, and stop exchanging them. `layer serve` writes one when
-  200 segments are uncovered (`layer compact` by hand). First run 2026-12-11:
+  covered segments, and stop exchanging them. Written when 200 segments are
+  uncovered (by any keyed `layer` command on woodear; the keyed `layer serve`
+  still running there does it until 2b is deployed) or by `layer compact`.
+  First run 2026-12-11:
   69 segments → 1 checkpoint on woodear and both phones.
-  Known gaps: a removal cutoff is the remover's last-seen seq, so
-  sync before removing; no key wrapping at rest yet (Secret() is plaintext).
+  Known gap: a removal cutoff is the remover's last-seen seq, so sync before
+  removing.
 - [x] 1b. peer sync — every device keeps a local copy; `Replicate` copies
   missing files both ways; applied segments tracked as a set so out-of-order
   arrival and gaps are fine; roster forks detected (`ErrRosterFork`). Tests:
@@ -45,9 +47,38 @@
   `layer init --name woodear` (woodear is the pinned first device), and
   `layer-serve.service` (systemd user) listens on :7321; answers on
   its LAN and Tailscale addresses. State in `~/.local/share/layer`; its
-  `device.key` is plaintext (0600) until FIDO2 wrapping lands.
+  `device.key` is plaintext (0600) until the key-protection runbook (2b) is
+  run there.
   Join another desktop: `layer join --name X --pinned <woodear id> --peer URL`,
   then `layer add <card>` on woodear, then `layer sync` there.
+- [~] 2b. Key protection on woodear — built and tested, **not yet deployed**;
+  runbook in [docs/key-protection.md](docs/key-protection.md).
+  `core/keyguard`: `device.keyguard` holds the device key sealed under a data
+  key wrapped per enrolled YubiKey by HKDF(FIDO2 `hmac-secret`, PIN + touch)
+  plus an optional recovery code, and woodear's Pass and Codes vault
+  identities sealed under the same data key (own salt each), so one
+  assertion per command opens both. Keys live only in short-lived,
+  non-dumpable commands (optional `layer unlock --for` agent, same-uid
+  socket, carries `LAYER_PRINCIPAL`). `layer serve` is a keyless relay run
+  as the `layer` system user from `/var/lib/layer` (accepts segments and
+  checkpoints, phone-written ones included, from known non-removed authors
+  unread; only woodear's device may prune). `layer key
+  migrate/enroll/list/remove/recovery-code/unwrap`, `unlock/lock/status`,
+  `helpers [--if-unlocked]`; `deploy/install-woodear.sh` (system unit,
+  sysusers, helper user units), `deploy/rollback-woodear.sh`. Migrate moves
+  existing test-grade vault identities into the keyguard (same member);
+  unwrap writes them back. Tests with a fake authenticator
+  (`keyguardtest`): `core/keyguard`, `core/relay_test.go`, `TestCLIThroughRelay`,
+  `TestAgent` (incl. helper principal through the agent),
+  `TestHelpersRunUnlockedOnce`, `TestVaultsWithKeyguard`,
+  `TestMigrateMovesTestIdentity`. Scratch end to end 2026-12-12 with a soft
+  FIDO2 tool standing in for libfido2 (relay on a scratch port, a second
+  scratch home as the phone): migrate, enroll 3 keys, one touch per command,
+  Codes and Pass request/approve/open with the keyguard identity, helpers as
+  `helper:fetch-logos` through an agent, phone checkpoint relayed and then
+  pruned by woodear, unwrap. **Not verified**: a real YubiKey (libfido2
+  output parsing, the silent `up=false` probe, UV `hmac-secret`), the
+  system unit's sandboxing, the user path unit watching `/run/layer`.
 - [~] 3. layer app (Android) — `android/` (AGP 8.5.2, Kotlin 1.9.25, Gradle 8.9).
   Build: `android/build-core.sh && (cd android && ./gradlew assembleDebug)`.
   Go side: `core/mobile` (gomobile). App: Keystore-wrapped device key
@@ -113,7 +144,8 @@
   plaintext and write a checkpoint (new provider call `compact`,
   `Node.Checkpoint`). `layer codes request/pending/approve/members/revoke/ls/otp`
   (shares `vaultcmd.go` with `layer pass`; woodear's Codes identity is a
-  test-grade 0600 file). Codes owns `totp.wrap/`, `totp.member/`. minSdk 30.
+  test-grade 0600 file until key protection (2b) seals it in
+  `device.keyguard`). Codes owns `totp.wrap/`, `totp.member/`. minSdk 30.
   Go tests (`core/vault`, `core/codes` incl. checkpoint, `TestCodesCLI`,
   `TestProviderRefusesTotpForOtherApps`) and JVM `SealerTest`, `SessionTest`.
   Migration run end to end on two emulators against a scratch layer
@@ -124,8 +156,8 @@
   `$LAYER_HOME/access.json`), reserved prefixes for the known apps, per-device
   grants (optionally field-scoped), filtered listings, a local access log.
   Enforced by `LayerProvider` (principal = calling package) and the CLI
-  (`LAYER_PRINCIPAL`, set per helper by `deploy/layer-helpers`; `layer
-  access`). Layer app: "Apps with access" (requests, grants, log); Trash
+  (`LAYER_PRINCIPAL`, set per helper by `layer helpers`, also through the
+  unlock agent; `layer access`). Layer app: "Apps with access" (requests, grants, log); Trash
   shows other apps only what they may read. Codes, AntennaPod L, Voice L and
   Pass declare their namespaces. Go tests; verified on both phones and on
   emulators (2026-12-11/12): each app reads only its own collections, Codes

@@ -1,11 +1,46 @@
 [Unit]
-Description=personal-layer peer sync (serves this device's local copy)
+Description=personal-layer keyless relay (serves /var/lib/layer/store; holds no device key)
 After=network-online.target
+Wants=network-online.target
 
 [Service]
-ExecStart=%h/.local/bin/layer serve --listen :7321
+User=layer
+Group=layer
+Environment=LAYER_HOME=/var/lib/layer
+ExecStart=/usr/local/bin/layer serve --listen :7321 --received /run/layer/received
 Restart=on-failure
 RestartSec=10
 
+StateDirectory=layer
+StateDirectoryMode=0700
+# /run/layer/received: a timestamp the owner's layer-helpers.path watches.
+RuntimeDirectory=layer
+RuntimeDirectoryMode=0755
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged
+
 [Install]
-WantedBy=default.target
+WantedBy=multi-user.target

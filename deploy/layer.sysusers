@@ -1,0 +1,3 @@
+# systemd-sysusers: the user `layer serve` runs as (deploy/install-woodear.sh
+# installs this as /etc/sysusers.d/layer.conf).
+u layer - "personal-layer relay" /var/lib/layer /usr/bin/nologin
