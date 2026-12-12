@@ -1,5 +1,6 @@
 plugins {
     alias(libs.plugins.android.application)
+    id 'dev.mandel.layer-signing' // layer fork: see layer/fork.gradle
     alias(libs.plugins.triplet.play) apply false
 }
 apply from: "../common.gradle"

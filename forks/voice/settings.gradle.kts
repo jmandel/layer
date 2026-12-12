@@ -30,6 +30,8 @@ pluginManagement {
     google()
     includeBuild("plugins")
   }
+  // layer fork: signs with the layer key + lineage (monorepo docs/signing.md)
+  includeBuild("../../tools/layer-signing")
 }
 
 dependencyResolutionManagement {

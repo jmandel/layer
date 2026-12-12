@@ -13,6 +13,8 @@ plugins {
   alias(libs.plugins.crashlytics) apply false
   alias(libs.plugins.googleServices) apply false
   alias(libs.plugins.baselineProfile)
+  // layer fork: re-signs every APK with the layer key + lineage (monorepo docs/signing.md)
+  id("dev.mandel.layer-signing")
 }
 
 val playGoogleServicesJson = layout.projectDirectory.file("src/play/google-services.json")
