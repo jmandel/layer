@@ -55,7 +55,7 @@ record writes a tombstone. Examples:
 
 - `antennapod.ep.<feed> / <episode> / {pos, played, playedAt}`
 - `voice.position / <book id> / {chapter, ms}`
-- `totp.account / <random id> / {issuer, label, secret, digits, period}`
+- `totp.account / <random id> / {issuer, label, sealed, digits, period}` (the secret sealed with Codes' vault key: [docs/codes-vault.md](docs/codes-vault.md))
 
 ## Storage layout and sync
 

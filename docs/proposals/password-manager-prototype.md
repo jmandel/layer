@@ -11,9 +11,9 @@ generated passwords, the RFC 6238 test secret).
 
 | Part | Where | State |
 |---|---|---|
-| Vault crypto and records | `core/pass` | seal/open, member wraps (age hybrid), YubiKey wraps (FIDO2 hmac-secret), approve, revoke + rotate, wipe; Go tests |
+| Vault crypto and records | `core/vault` (shared with Codes) + `core/pass` (entries) | seal/open, member wraps (age hybrid), YubiKey wraps (FIDO2 hmac-secret), approve, revoke + rotate, wipe; Go tests |
 | Pass app | `android/pass` (`dev.mandel.layer.pass`, "Pass (test)") | list + search, view, copy, live TOTP, edit, generate, new, delete with Undo, Trash, devices with access, approve/deny, revoke + rotate, sample entries, wipe; JVM tests |
-| Pass crypto on the phone | `core/passmobile` → `android/pass/libs/passcore.aar` | the same Go code, in the Pass process |
+| Pass crypto on the phone | `core/vaultmobile` → `android/vault/libs/vaultcore.aar` (shared with Codes), plus the `android/vault` module (identity, prompts, approval flow, access card, devices screen) | the same Go code, in the Pass process |
 | Autofill | `android/pass/.../autofill` | minimal: match by app package or web domain, biometric unlock, fill username + password |
 | Desktop CLI | `layer pass` (`core/cmd/layer/pass.go`) | request, init, pending, approve (code + y/N), members, revoke, yubikey add, ls, find, show [-c[N]], otp [-c], insert [-m], generate [-n] [-c], rm, samples, wipe; tests with fake unlock and clipboard |
 | Access control | `core/access`, enforced by `LayerProvider` and the CLI | namespaces, grants, field filtering, no name leaks, access log; "Apps with access" screen in the layer app; Go tests |
@@ -47,8 +47,8 @@ pass.member/<member id>   {name, kind, recipient, created, removed, test}
 
 ## Crypto
 
-All of it is `core/pass`, compiled for the phone with gomobile
-(`core/passmobile`, ~2.6 MB AAR, arm64) so the app and `layer pass` share one
+All of it is `core/vault` (vault name "pass"; Codes has its own vault with the same code, see [codes-vault](../codes-vault.md)) plus `core/pass` for entries, compiled for the phone with gomobile
+(`core/vaultmobile`, arm64 + x86_64) so the app and `layer pass` share one
 implementation and one format.
 
 | Thing | Construction |
@@ -69,7 +69,7 @@ post-quantum like the rest of the layer; no gap there.
 Gaps against the plan:
 
 - **Desktop identity is a plaintext 0600 file** (`$LAYER_HOME/pass/identity`,
-  `pass.TestIdentityFile`), behind the same `pass.Unlocker` interface as the
+  `vault.TestIdentityFile`), behind the same `vault.Unlocker` interface as the
   YubiKey wrap, and labelled as test-grade wherever it's used.
   The plan puts woodear behind the YubiKey. `LAYER_PASS_UNLOCK=fido2` uses a
   YubiKey wrap instead, but it's only tested with a fake authenticator, and
@@ -97,7 +97,7 @@ Two independent gates, both on by default:
 1. **Layer access control** (`core/access`, every device): which app may see
    which records at all. Apps declare namespaces in their manifest
    (`dev.mandel.layer.namespaces`): Pass owns `pass.` and
-   `_meta.coll/pass.`; Codes `totp.account/`, `totp.usage/`; AntennaPod L
+   `_meta.coll/pass.`; Codes `totp.account/`, `totp.usage/`, `totp.wrap/`, `totp.member/`; AntennaPod L
    `antennapod.`; Voice L `voice.` (each with its `_meta.coll/…`). These
    prefixes are also *reserved*, so another app can't claim them first.
    Anything outside an app's namespaces needs a grant the owner gives on that

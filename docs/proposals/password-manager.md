@@ -169,3 +169,8 @@ test; phase 2+ at 115% and 200% text.
 5. **History:** one previous version per entry (**recommended**), vs. last N.
 6. **Codes vs. `2fa/` entries:** import `2fa/` as ordinary entries; Codes
    stays the 2FA app (**recommended**), vs. merging them.
+   *Decided 2026-12-11:* Codes stays separate and gets **its own vault**,
+   with the same design and approval flow as Pass's (shared code:
+   `core/vault`, `android/vault`), so its TOTP secrets need the second lock
+   too instead of layer encryption alone. Being a member of one vault grants
+   nothing in the other. See [codes-vault](../codes-vault.md).

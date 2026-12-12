@@ -87,7 +87,7 @@
   `.voice` folder-sync files. Details and upgrade steps: `forks/voice/LAYER.md`.
   Build: `cd forks/voice && ANDROID_HOME=~/Android/Sdk ./gradlew --no-scan
   :layer:testDebugUnitTest :app:assembleFossDebug`. Not yet verified on phones.
-- [x] 6. Codes — `android/totp` (dev.mandel.layer.totp). No setup: unlocks
+- [x] 6. Codes — `android/totp` (dev.mandel.layer.totp). Unlocks
   with face/fingerprint (or PIN), reads/writes `totp.account`, per-phone
   `totp.usage` (hour-of-week histogram → top-3 suggestions), `totp.logo`.
   Imports: QR scan, QR image, otpauth link, manual, Aegis export (plain or
@@ -100,6 +100,24 @@
   files/allow-screenshots` lifts FLAG_SECURE (remove it afterwards).
   Delete is immediate with Undo; "Recently deleted" restores from the layer's
   history (State.Deleted). Offline line when sync has failed for 30 min.
+- [~] 6b. Codes vault (2026-12-11; [docs/codes-vault.md](docs/codes-vault.md)) —
+  secrets sealed with Codes' own vault key (`sealed`, AES-256-GCM bound to the
+  account id); issuer/label/logo stay plain. The startup fingerprint prompt
+  is the vault unlock (CryptoObject); the key stays for the existing window.
+  Shared with Pass: `core/vault` (key, identities, wraps, approvals,
+  rotation), `core/vaultmobile` → `android/vault/libs/vaultcore.aar`, and the
+  `android/vault` module (identity, prompts, `VaultController`, access card,
+  allow dialog, devices screen); separate vaults, separate membership.
+  Migration on the first phone to create the vault: seal live and trashed
+  accounts, verify in memory, write, read back and verify, then clear the
+  plaintext and write a checkpoint (new provider call `compact`,
+  `Node.Checkpoint`). `layer codes request/pending/approve/members/revoke/ls/otp`
+  (shares `vaultcmd.go` with `layer pass`; woodear's Codes identity is a
+  test-grade 0600 file). Codes owns `totp.wrap/`, `totp.member/`. minSdk 30.
+  Go tests (`core/vault`, `core/codes` incl. checkpoint, `TestCodesCLI`,
+  `TestProviderRefusesTotpForOtherApps`) and JVM `SealerTest`; not yet run
+  on a device. Update the layer app and Codes on both phones before
+  migrating.
 - [~] 8. Access control — `core/access`: apps own the collection prefixes
   they declare (manifest meta-data `dev.mandel.layer.namespaces`; helpers in
   `$LAYER_HOME/access.json`), reserved prefixes for the known apps, per-device
@@ -113,5 +131,5 @@
   `docs/proposals/password-manager.md`, what's built and how to try it in
   `docs/proposals/password-manager-prototype.md`. `core/pass` (vault key,
   sealed bodies, age-hybrid member wraps, FIDO2 wraps, rotate), `layer pass`,
-  `android/pass` (`dev.mandel.layer.pass`, crypto via `core/passmobile`),
+  `android/pass` (`dev.mandel.layer.pass`, crypto via `core/vaultmobile`),
   minimal autofill. Go + JVM tests; not yet verified on device.

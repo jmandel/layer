@@ -28,7 +28,7 @@ answer:
 
 | Need | Shape | Example |
 |---|---|---|
-| User-edited attributes | one record, one field per attribute | `totp.account` {issuer, label, secret}, `antennapod.ep.*` {pos, played, playedAt} |
+| User-edited attributes | one record, one field per attribute | `totp.account` {issuer, label, sealed}, `antennapod.ep.*` {pos, played, playedAt} |
 | Values that must change together | write them together in the same change | `voice.position` {file, ms, playedAt}: never a file from one write and an offset from another |
 | Counters, histograms, "how often" | one record per device, combined on read | `totp.usage/<account>~<device>` |
 | Sets | one record per member; delete the record to remove it | `antennapod.feed`, `voice.bookmark` |
@@ -100,6 +100,42 @@ the owner).
 - Helpers on woodear get their namespaces and grants from
   `$LAYER_HOME/access.json` (defaults in `core/access`); `layer access` shows
   and edits it.
+
+### Apps with secrets: use a vault
+
+Layer encryption keeps records away from anything that isn't a member
+device. On a member device, though, anything holding the layer device key
+can read every record: the layer app, a helper, a bug in another layer app.
+Access control limits which *app* sees which record, but it's a policy
+check, not a key. If an app keeps real secrets (passwords, TOTP seeds, API
+tokens, recovery codes), seal them with a **vault**, as Pass and Codes do:
+
+- **One vault per app** (`core/vault` with a `Spec{Name, Prefix}`; on
+  Android the `android/vault` module plus `vaultcore.aar`). A random vault key
+  seals the secret fields (AES-256-GCM, bound to the record id). The key is
+  wrapped to each member device's own identity (age hybrid ML-KEM-768 +
+  X25519). On a phone that identity sits behind a Keystore key usable only
+  through a biometric or PIN prompt with a `CryptoObject`. Membership is per
+  vault: being in Pass's vault grants nothing in Codes'.
+- **Split each record into what must stay readable without the key and the
+  secret.** Keep names readable (path, issuer, label, logo) only where
+  non-UI parts need them: helpers, Trash names, desktop listing, the
+  waiting-for-access screen. Seal everything else that's sensitive.
+- **Reuse the flow, don't rebuild it.** `VaultController` gives setup,
+  request → key code → Allow / Later / Deny, review, revoke with rotation,
+  and the access card, allow dialog and devices screen. `vaultCmd` gives
+  the desktop's `layer <app> request/pending/approve/members/revoke`. The app
+  provides its texts, its records, and a `reseal` for rotation (include
+  records in Trash if they must stay restorable).
+- **Make the app's existing prompt the unlock.** One `BiometricPrompt` with a
+  `CryptoObject` opens both the screen and the key, held in the app's
+  process for its window (`KeySession`). Every write path seals on write.
+- **Migrating existing plaintext**: seal, verify in memory, write, read back
+  and verify, and only then clear the plaintext, in a second batch. Seal
+  trashed records too, re-deleting them in the same batch. Finally write a
+  checkpoint (`LayerClient.compact`) so old segments leave the store. See
+  [codes-vault.md](codes-vault.md) for the worked example, including where
+  plaintext copies remain until compaction.
 
 ## 4. Writing
 
@@ -236,6 +272,7 @@ podcast episodes): their state waits in the layer.
 - [ ] Collections and shapes (§2); ids stable across devices
 - [ ] Client wired, own app id, same signing key, `LayerSession` on every activity
 - [ ] Namespaces declared in the manifest (with `_meta.coll/<prefix>`)
+- [ ] Secrets (passwords, TOTP seeds, tokens) sealed with a vault, not just layer encryption (§3)
 - [ ] `describe` for deletable collections; Undo in the app
 - [ ] Writes on settle, batched, only when different
 - [ ] Three-way merge with base; missing ≠ deleted; layer wins on first sync

@@ -87,6 +87,7 @@ class MainActivity : FragmentActivity() {
     private var declined = false // the prompt was cancelled; don't re-open it until the next resume
     private var legacyPrompting = false
     private var sweptThisUnlock = false
+    private var sealFailed = false // a run failed: don't retry (and write again) until the next unlock
 
     private val screenOff = object : BroadcastReceiver() {
         override fun onReceive(c: Context, i: Intent) = lock()
@@ -116,6 +117,7 @@ class MainActivity : FragmentActivity() {
             onLock = {
                 locked = true
                 sweptThisUnlock = false
+                sealFailed = false
                 otherKeys.values.forEach { it.fill(0) }
                 otherKeys = emptyMap()
                 snapshot = snapshot?.let { s -> s.copy(accounts = s.accounts.map { if (it.sealed.isNotEmpty()) it.copy(secret = "") else it }) }
@@ -241,7 +243,7 @@ class MainActivity : FragmentActivity() {
             !locked && member && CodesSession.key() == null && !declined -> unlock()
         }
         val key = CodesSession.key() ?: return
-        if (!sweptThisUnlock || s.unsealed > 0) {
+        if (!sealFailed && (!sweptThisUnlock || s.unsealed > 0)) {
             sweptThisUnlock = true
             sweep(key)
         }
@@ -266,9 +268,12 @@ class MainActivity : FragmentActivity() {
 
     /** On the io thread: seal, verify, clear plaintext, checkpoint; say what happened. */
     private fun sealNow(key: ByteArray, others: Map<String, ByteArray> = emptyMap()) {
+        val own = key.copyOf()
         main.post { sealing = true }
         val msg = try {
-            val r = vault.sealer.run(key, others)
+            // A copy: locking (screen off) zeroes the session's key, and must not change it mid-run.
+            val r = own.let { vault.sealer.run(it, others) }
+            if (!r.ok) main.post { sealFailed = true }
             when {
                 !r.ok && r.cleared == 0 -> "Couldn't seal ${r.failed.size} account(s) (${r.failed.joinToString()}). Nothing was removed: their secrets stay unsealed."
                 !r.ok -> "Sealed ${r.sealed}; ${r.failed.size} still unsealed (${r.failed.joinToString()})."
@@ -277,8 +282,10 @@ class MainActivity : FragmentActivity() {
                 else -> null
             }
         } catch (e: Exception) {
-            "Sealing stopped (${e.message}). Unsealed secrets were left in place."
+            main.post { sealFailed = true }
+            "Sealing stopped (${e.message}). Nothing was lost: unsealed secrets are removed only after every sealed copy checks out. It tries again at the next unlock."
         } finally {
+            own.fill(0)
             if (others.isNotEmpty()) main.post { otherKeys.values.forEach { it.fill(0) }; otherKeys = emptyMap() }
         }
         main.post { sealing = false; msg?.let { message = it } }
