@@ -1,138 +1,238 @@
-# personal-layer
+# personal-layer: design
 
-An experiment in personal software: one layer that owns keys, encryption and
-sync for app state, plus thin forks of existing open-source apps that keep their
-state through it. Not aimed at upstream; aimed at a clean architecture, a
-post-quantum security story, and good UX across a few devices.
+One layer owns keys, encryption and sync for app state on a few personal
+devices. Apps keep their state through it: some are built for it (Codes,
+Pass), others are small forks of open-source apps (AntennaPod L, Voice L).
+This document describes the design as built; [STATE.md](STATE.md) tracks
+what's verified, and the linked docs go deeper.
 
 ## Goals
 
-- **Post-quantum for anything that leaves a device.** Ciphertext stored anywhere
-  is assumed copied forever ("harvest now, decrypt later").
-- **No servers to run.** Every device is a peer with its own copy; woodear is
-  the peer that's usually on (Tailscale only). No peer sees plaintext, names or
-  keys, and none can forge changes.
-- **Generalizes across apps.** One data model and one sync engine; each app adds
-  only an adapter. First apps: AntennaPod (podcasts), Voice (audiobooks), then
-  TOTP — different enough to prove the model.
-- **Small forks.** An app fork only reads and writes through the layer, so its
+- **Post-quantum for anything that leaves a device.** Ciphertext stored or
+  sent anywhere is assumed copied forever ("harvest now, decrypt later").
+- **No servers to run or trust.** Every device is a peer with its own copy.
+  woodear (the desktop) is the peer that's usually on. Peers relay data they
+  can't forge.
+- **One model for every app.** One data model and one sync engine; each app
+  adds only an adapter ([docs/ADAPTERS.md](docs/ADAPTERS.md)).
+- **Secrets need a person.** Reading a password or 2FA secret needs a
+  fingerprint or PIN on a phone, or a YubiKey on the desktop, not just a
+  device key.
+- **Small forks.** A fork only reads and writes through the layer, so its
   patch stays easy to rebase.
 
 ## Shape
 
 ```
- forked app ──(Android IPC)──▶ layer app ── core (Go, gomobile) ── local copy
-                                                     │ sync: HTTP over Tailscale / Bluetooth
-                                  woodear: core as CLI + `layer serve` ── local copy
+ app ──(ContentProvider call)──▶ layer app ── core (Go, gomobile) ── local copy
+                                                │ sync: HTTP (LAN / Tailscale), Bluetooth between phones
+ woodear: `layer` CLI + `layer serve` + helpers ── core (Go) ── local copy
 ```
 
-- **core** (Go): keys, envelope, signed per-device logs, merge. Same code on
-  Android (gomobile AAR) and the desktop (native binary).
-- **layer app** (Android): owns the device key, unlock UX, the IPC surface for
-  forks, sync scheduling, and the devices list.
-- **forks**: AntennaPod, Voice, a TOTP app; installed side by side with the
-  F-Droid builds under their own application IDs.
-
-## Crypto
-
-| Purpose | Scheme | Notes |
+| Part | Path | Role |
 |---|---|---|
-| Encryption to devices | age `mlkem768x25519` (ML-KEM-768 + X25519 hybrid) | every recipient is post-quantum; no classical recipients |
-| Authorship of changes | Ed25519 **and** ML-DSA-65, both must verify | the store can't inject or alter changes |
-| Device key at rest, phone | wrapped by an Android Keystore / StrongBox AES key | symmetric, hardware-bound, PQ-safe |
-| Device key at rest, desktop | wrapped by a YubiKey FIDO2 `hmac-secret` | symmetric, needs touch + PIN, PQ-safe |
-
-Trade-off accepted: no current YubiKey does ML-KEM, so the post-quantum private
-key is in memory while unlocked (vs. today's OpenPGP card keys, which never
-leave the card). Revisit when PQ-capable YubiKeys ship.
+| core | `core/` | Go: device keys, roster, segments, merge, checkpoints, peer sync, access policy, vaults, `layer` CLI. Same code on Android (gomobile AAR) and the desktop |
+| layer app | `android/app` | Owns the phone's device key, the provider apps call, sync scheduling, Trash, "Apps with access", devices |
+| client library | `android/client` | `LayerClient` (calls) and `LayerSession` (on-screen sync, change notifications); every app links it |
+| vault library | `android/vault` | Shared by Pass and Codes: per-device vault identity, prompts, approval flow, access card |
+| apps | `android/totp` (Codes), `android/pass` (Pass, test vault), `forks/antennapod` (AntennaPod L), `forks/voice` (Voice L) | |
+| other apps | `apps/dingdong` | Our apps that don't use the layer yet (DingDong, Nightstand) |
+| desktop | `deploy/`, `tools/` | systemd units for `layer serve` and helpers; helpers; the end-to-end sync test |
 
 ## Data model
 
 Everything is **collections of records with fields**:
-`collection / record id / field → value`. Each field is last-writer-wins,
-ordered by a hybrid logical clock, with the device ID breaking ties. Deleting a
-record writes a tombstone. Examples:
+`collection / record id / field → value`.
 
-- `antennapod.ep.<feed> / <episode> / {pos, played, playedAt}`
-- `voice.position / <book id> / {chapter, ms}`
-- `totp.account / <random id> / {issuer, label, sealed, digits, period}` (the secret sealed with Codes' vault key: [docs/codes-vault.md](docs/codes-vault.md))
+- Each field is **last-writer-wins**, ordered by a hybrid logical clock with
+  the device id breaking ties. Two devices editing different fields of one
+  record both win.
+- Deleting a record writes a **tombstone**. It hides the fields written
+  before it, but keeps their last values so the record can be restored from
+  Trash. **Purge** ("Delete forever") writes a delete over every field.
+- Collections are named `<app>.<thing>`; `_meta.*` belongs to the layer
+  (e.g. `_meta.coll` describes collections for Trash), and `test.*` is open
+  to every app.
+- Examples:
+  - `antennapod.ep.<feed hash> / <episode hash> / {pos, played, playedAt}`
+  - `voice.position / <book id> / {file, ms, playedAt}`
+  - `totp.account / <random id> / {issuer, label, sealed, digits, period, algo}`
 
-## Storage layout and sync
+Shapes that merge well (one record per set member, per-device counters,
+string sort keys for ordered lists) are in [docs/ADAPTERS.md](docs/ADAPTERS.md).
 
-Every device keeps a **local copy** of the files below; there is no central
-store. woodear is just a peer that's usually on.
+## Crypto
+
+Two layers. The outer one protects everything from anyone who isn't a member
+device. The inner one protects secrets from member devices that haven't been
+unlocked by a person.
+
+### Outer: segments and checkpoints
+
+1. Each segment (one batch of a device's changes) gets a new random 128-bit
+   key. The contents are encrypted once with it (age: ChaCha20-Poly1305).
+2. That key is encrypted separately to each member device's public key
+   (age hybrid: **ML-KEM-768 + X25519**), and the copies go in the header.
+3. A device decrypts its copy with its private key, then the contents.
+4. Every segment is signed by its author with **Ed25519 and ML-DSA-65**;
+   both must verify, so a relay can't inject or alter changes.
+
+### Inner: vaults (Codes, Pass)
+
+1. Each vault has one random 256-bit **vault key**. Each secret (a 2FA
+   secret, a password entry's body) is encrypted with it (AES-256-GCM) and
+   stored in an ordinary field (`sealed`, `body`).
+2. The vault key is encrypted separately to each member's **vault identity**
+   (age hybrid ML-KEM-768 + X25519), one wrap record per member.
+3. A phone's vault identity is stored encrypted by an Android Keystore key
+   that works only after a fingerprint or PIN (`AUTH_BIOMETRIC_STRONG |
+   AUTH_DEVICE_CREDENTIAL`; not invalidated by enrolling new fingerprints).
+4. Names (issuer, label, path, url) stay outside the inner layer, so listing,
+   search, logos and Trash work without unlocking.
+
+Each vault has its own key and its own members: being in Pass's vault grants
+nothing in Codes'. Details: [docs/codes-vault.md](docs/codes-vault.md),
+[docs/proposals/password-manager-prototype.md](docs/proposals/password-manager-prototype.md).
+
+### Keys at rest
+
+| Key | Where | Protection |
+|---|---|---|
+| Phone device key | layer app | encrypted by an Android Keystore (StrongBox if present) key; usable without the user, so background sync works |
+| Desktop device key | `~/.local/share/layer` on woodear | **plaintext file (0600) today.** Planned: wrapped by YubiKey FIDO2 `hmac-secret` (PIN + touch), in memory only during a command, with a keyless relay serving peers (docs/key-protection.md, branch in progress) |
+| Phone vault identity | Pass / Codes | encrypted by a Keystore key that needs fingerprint or PIN |
+| Desktop vault identity | woodear | test-grade 0600 file today; planned: same YubiKey wrap as the device key |
+
+### Post-quantum
+
+| Primitive | Used for | Status |
+|---|---|---|
+| ML-KEM-768 + X25519 (hybrid) | every key encrypted to a device or vault member | PQ; hybrid so a flaw in the young ML-KEM still leaves X25519 |
+| ML-DSA-65 + Ed25519 (both required) | segment, checkpoint and roster signatures | PQ |
+| AES-256-GCM, 256-bit keys | vault contents | PQ (Grover leaves 128-bit security) |
+| ChaCha20-Poly1305 from a 128-bit age file key | segment contents | NIST's lowest PQ category; adequate |
+| Keystore / StrongBox keys, FIDO2 `hmac-secret` | keys at rest | symmetric and local |
+| WireGuard (Tailscale), TLS | transport | classical, but carries only the ciphertext above |
+
+No current YubiKey does ML-KEM, so a desktop's post-quantum private key is in
+memory while in use. Revisit when PQ-capable YubiKeys ship.
+
+## Devices and the roster
 
 ```
-roster/<version>.json             signed list of member devices (public keys only)
-logs/<device-id>/<seq>.seg        one device's changes, append-only
+roster/<version>.json     signed list of member devices (public keys only)
 ```
 
-- Each device appends only to its own folder, so no two devices ever write the
-  same file. Files are immutable once written.
-- A segment is: header (device, seq) + changes, signed (Ed25519 + ML-DSA-65),
-  then age-encrypted to every device in the roster at write time.
-- **Sync with any peer = copy the files each side is missing**, then apply
-  every not-yet-applied segment. Peers relay each other's segments without
-  being trusted: readers verify the author's signature themselves.
-- Arrival order doesn't matter. Each change carries the stamp from when it
-  was made (hybrid logical clock + device ID), and each field keeps the highest
-  stamp, so a late or out-of-order segment merges the same way. Devices track
-  exactly which segments they've applied, so gaps are fine.
-- Folder and file names are opaque IDs and counters; a peer that isn't a member
-  learns only the number of devices, segment sizes and timing.
-- **Roster changes (add/remove device) only while woodear is reachable.** Two
-  devices changing the roster while apart would fork it; replication detects
-  that (same path, different bytes) and reports it instead of merging.
+- A new device joins with a `layer://join` link naming the pinned first
+  device (woodear) and a peer; an existing device adds its public card to the
+  roster. Each roster version is signed by a device in the previous one.
+- **Roster changes only while woodear is reachable.** Two devices changing it
+  while apart would fork it; replication detects that and reports it instead
+  of merging.
+- **Removing a device** stops new segments being encrypted to it. Data it
+  could already read stays readable to it. Vault secrets are protected
+  further: removing a vault member makes a new vault key, re-encrypts every
+  secret and wraps the key only for the remaining members.
+
+## Storage and sync
+
+Every device keeps a **local copy**:
+
+```
+logs/<device-id>/<seq>.seg          one device's changes, append-only, immutable
+checkpoints/<device-id>/<seq>.ckpt  a signed, encrypted snapshot of all state
+```
+
+- Each device writes only its own folder, so no two devices write the same
+  file. Names are opaque ids and counters; a non-member learns only the
+  number of devices, sizes and timing.
+- **Sync with a peer = copy the files each side lacks**, then apply the
+  segments not yet applied. Order doesn't matter: each change carries its
+  stamp, so late segments merge the same way, and devices track exactly
+  which segments they've applied.
+- **Checkpoints (compaction).** A checkpoint covers each device's log up to
+  a sequence number. Devices adopt it, delete the covered segments and stop
+  exchanging them. `layer serve` writes one when 200 segments are uncovered;
+  `layer compact` (or a phone, after the Codes migration) writes one on
+  demand. Old values (e.g. a secret before it was sealed) disappear from a
+  device once it adopts a checkpoint that covers them.
 
 ### When sync happens (no background listening on phones)
 
-| Peer | When | How |
+| Trigger | What | Detail |
 |---|---|---|
-| woodear | after a change (~5 s debounce), when an app opens, background sweep (~60 min, battery not low) | HTTP over Tailscale; one quick attempt, give up if unreachable |
-| other phone | nightly at a fixed time while charging; or the "sync with other phone" button | Bluetooth RFCOMM between phones paired once in Android settings; lower device ID listens, the other connects |
+| A write | push to woodear 3 s later, from the layer app's process | bursts batch into one segment; WorkManager retries after 60 s if that fails |
+| An app on screen | sync every 15 s | `LayerSession` holds a 2-minute lease, renewed by touches; binds the layer app's `WatchService` so Android 17 lets it use the network |
+| An app opens | sync at once | |
+| Background | hourly WorkManager sweep | |
+| Other phone | Bluetooth RFCOMM, nightly at 03:00 while charging, or a button | bridges the same HTTP protocol over the Bluetooth link; no Tailscale needed |
 
-Phones never hold a listener open in the background. The nightly window is a
-few minutes while plugged in, started by an exact alarm (needed for Android to
-allow background Bluetooth). Later options: a bucket as a travel mailbox; Wi-Fi
-Aware when both apps are on screen.
+Apps learn about changes through a `ContentObserver` on
+`content://dev.mandel.layer.provider/<collection>`, and about sync status
+through `_sync`. Phones never hold a listener open in the background.
 
-## Adding an app
+## Access control
 
-See [docs/ADAPTERS.md](docs/ADAPTERS.md): what to sync, data shapes that
-merge well, wiring the client, writing and applying changes, deleting,
-seeding, platform pitfalls and testing.
+Any app signed with our key can reach the provider (signature permission
+`dev.mandel.layer.ACCESS`); the policy in `core/access` then decides what it
+may touch, the same way on phones and the desktop.
+
+- **Namespaces.** Each app declares the collection prefixes it owns in
+  manifest meta-data `dev.mandel.layer.namespaces` (e.g. `totp.`, `pass.`)
+  and reads and writes them freely. A declaration overlapping another app's
+  namespace or a reserved prefix is refused.
+- **Grants.** Explicit, per device, never synced: `{principal, prefix,
+  write, fields}`, given by the owner in the layer app's "Apps with access".
+  Field-scoped grants return only those fields (the logo helper reads only
+  `issuer` and `label` of `totp.account`).
+- **Principals.** On a phone, the calling package. On the desktop,
+  `$LAYER_PRINCIPAL` (each helper gets one); unset means the owner at the
+  terminal, who is admin. The layer app is admin on a phone.
+- Listings are filtered, so names outside a principal's view don't leak.
+  Each device keeps a local access log.
+
+## Trash
+
+Layer-wide, in the layer app. Apps describe their deletable collections
+(`LayerClient.describe` writes `_meta.coll`), delete with an in-app Undo, and
+link to Trash. Trash lists tombstoned records with readable names, restores
+them, purges them ("Delete forever", "Empty"), and drops them after 30 days.
+Vault secrets stay sealed in Trash.
+
+## Apps
+
+| App | Package | Layer use |
+|---|---|---|
+| Codes | `dev.mandel.layer.totp` | its own store; 2FA secrets in the Codes vault; logos from a woodear helper |
+| Pass (test) | `dev.mandel.layer.pass` | password-manager prototype, test vault only |
+| AntennaPod L | `dev.mandel.antennapod` | subscriptions, per-episode position and played state, queue; three-way merge with its database; exposes progress on its media browser |
+| Voice L | `dev.mandel.voice` | audiobook positions and bookmarks, ids from file names and sizes |
+| DingDong, Nightstand | `com.dingdong`, `com.jmandel.nightstand` | none yet; Nightstand reads AntennaPod L's media browser |
 
 ## Helpers on woodear
 
-Small jobs that fill records from the network for the phones (logos today;
-podcast feeds and artwork later) run on woodear as ordinary layer clients.
+Small jobs that fill records from the network for the phones (logos today)
+run on woodear as ordinary layer clients with their own principal.
 
-- A helper is an executable in `tools/helpers/` that uses the `layer` CLI
-  (honouring `LAYER_HOME`). It must be idempotent, cheap when nothing changed,
-  print one line per thing it changed (nothing when idle), exit non-zero on
-  failure, and keep any local state under `$LAYER_HOME/helpers/`.
-- `deploy/layer-helpers` runs every helper, with output prefixed by its name
-  into the journal (`journalctl --user -u layer-helpers`).
-- It runs ~20 s after a peer uploads data (`layer serve` rewrites
-  `$LAYER_HOME/received` on each accepted upload; `layer-helpers.path` watches
-  it), and hourly (`layer-helpers.timer`). If more data arrives during a run,
-  it runs again. Phones get the results on their next pull.
-- Adding a helper is dropping an executable in `tools/helpers/`; no new unit.
+- An executable in `tools/helpers/` using the `layer` CLI: idempotent, cheap
+  when nothing changed, one line per change, non-zero on failure, state under
+  `$LAYER_HOME/helpers/`.
+- `deploy/layer-helpers` runs them about 20 s after a peer uploads (a path
+  unit watches `$LAYER_HOME/received`) and hourly. Adding a helper is
+  dropping an executable in `tools/helpers/`.
 
-## Devices
+## App signing
 
-- Roster versions are signed by a device already in the previous version; the
-  first device is pinned when a new device joins (QR code with its fingerprint).
-- Adding a device: an existing device adds it to the roster and writes a
-  snapshot encrypted to the new set, so the new device can read current state.
-- Removing a device: drop it from the roster; new segments stop being
-  encrypted to it. Like pass, old segments it could already read stay readable,
-  so rotate real secrets (e.g. TOTP seeds) if a device is lost.
+Every app is signed with one key so the provider's signature permission
+holds. Today that's the desktop's Android debug key; moving to a dedicated
+key with APK v3 key rotation (so installed apps update in place) is in
+progress.
 
-## UX ideas to try
+## Open questions and ideas
 
-- Tap the YubiKey (NFC) on the phone to unlock the layer for a chosen window.
-- Pick up where you left off on the other device (podcast and audiobook
-  positions, video queue).
-- One place that shows which app read or wrote what, and when.
-- Add a device by scanning a QR code; remove one with a re-key.
+- YubiKey NFC on a phone to unlock a vault, or to enroll a new phone in one.
+- A travel mailbox (an untrusted bucket) for syncing away from woodear.
+- Pass: autofill, import from `pass`, cutover
+  ([docs/proposals/password-manager.md](docs/proposals/password-manager.md)).
+- PipePipe L: YouTube subscriptions and history through the layer
+  ([docs/proposals/newpipe.md](docs/proposals/newpipe.md)).
