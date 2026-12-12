@@ -39,7 +39,7 @@ done
 systemctl --user daemon-reload
 rm -f "$HOME/.local/bin/layer" "$HOME/.local/bin/layer-helpers"
 
-sudo install -o root -g root -m 0644 "$here/deploy/layer.sysusers" /etc/sysusers.d/layer.conf
+sudo install -D -o root -g root -m 0644 "$here/deploy/layer.sysusers" /etc/sysusers.d/layer.conf
 sudo systemd-sysusers /etc/sysusers.d/layer.conf
 
 if ! sudo test -d /var/lib/layer/store; then

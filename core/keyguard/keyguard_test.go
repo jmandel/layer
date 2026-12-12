@@ -172,7 +172,9 @@ func TestToolParsesFido2Output(t *testing.T) {
 	// Silent probe (-t up=false) succeeds only for credential "Y3JlZDI=" (cred2).
 	script("fido2-assert", `in=$(cat)
 case "$*" in
-  *up=false*) echo "$in" | grep -q '^Y3JlZDI=$' && exit 0; exit 1;;
+  *up=false*) [ -f "$0.notready" ] && { echo "fido2-assert: fido_dev_open /dev/hidraw7: FIDO_ERR_INTERNAL" >&2; exit 1; }
+              echo "$in" | grep -q '^Y3JlZDI=$' && exit 0
+              echo "fido2-assert: fido_dev_get_assert: FIDO_ERR_NO_CREDENTIALS" >&2; exit 1;;
 esac
 echo cdh; echo layer.woodear; echo WCVhdXRo; echo c2ln
 case "$*" in *-h*) echo `+hm+`;; esac`)
@@ -192,6 +194,15 @@ case "$*" in
   *-M*) echo cdh; echo layer.woodear; echo packed; echo YXV0aA==; echo bmV3Y3JlZA==; echo c2ln;;
   *-V*) echo bmV3Y3JlZA==; printf '%s\n' "`+pemKey+`";;
 esac`)
+	// A key that doesn't answer clearly (just plugged in, being unplugged)
+	// is never taken for a new, unenrolled one.
+	if err := os.WriteFile(filepath.Join(dir, "fido2-assert.notready"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := tool.Enroll(rp, "yk1", [][]byte{[]byte("cred1")}); err == nil {
+		t.Fatal("enrolled a key that hadn't answered the probe")
+	}
+	os.Remove(filepath.Join(dir, "fido2-assert.notready"))
 	id, pub, err := tool.Enroll(rp, "yk1", [][]byte{[]byte("cred2")})
 	if err == nil {
 		t.Fatal("enrolled on a device that already holds an enrolled credential")

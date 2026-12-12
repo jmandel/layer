@@ -203,10 +203,21 @@ func (t Tool) devices() ([]string, error) {
 }
 
 // has asks a device silently (no touch, no PIN) whether it holds a credential.
-func (t Tool) has(dev, rpID string, cred []byte) bool {
+// known is false when the device didn't give a clear answer (still starting
+// up after being plugged in, being unplugged): only FIDO_ERR_NO_CREDENTIALS
+// means "doesn't hold it". Callers skip such a device and ask again.
+func (t Tool) has(dev, rpID string, cred []byte) (held, known bool) {
 	c := t.cmd("fido2-assert", "-G", "-t", "up=false", dev)
 	c.Stdin = strings.NewReader(b64(random(32)) + "\n" + rpID + "\n" + b64(cred) + "\n")
-	return c.Run() == nil
+	var stderr strings.Builder
+	c.Stderr = &stderr
+	if err := c.Run(); err == nil {
+		return true, true
+	}
+	if strings.Contains(stderr.String(), "FIDO_ERR_NO_CREDENTIALS") {
+		return false, true
+	}
+	return false, false
 }
 
 // find waits until an attached device holds one of creds (or, with match
@@ -224,17 +235,26 @@ func (t Tool) find(rpID string, creds [][]byte, match bool, what string) (string
 			return "", 0, err
 		}
 		for _, d := range devs {
-			hit := -1
+			hit, unsure := -1, false
 			for i, c := range creds {
-				if t.has(d, rpID, c) {
+				held, known := t.has(d, rpID, c)
+				if !known {
+					unsure = true
+					break
+				}
+				if held {
 					hit = i
 					break
 				}
+			}
+			if unsure {
+				continue // not ready (just plugged in) or going away: ask again
 			}
 			if match && hit >= 0 {
 				return d, hit, nil
 			}
 			if !match && hit < 0 {
+				time.Sleep(500 * time.Millisecond) // let a just-inserted key settle before using it
 				return d, -1, nil
 			}
 		}
