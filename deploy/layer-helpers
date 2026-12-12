@@ -1,6 +1,7 @@
 #!/bin/bash
 # Run every executable in tools/helpers/, then again if a peer uploaded more
-# data while they ran. Started by layer-helpers.path (soon after a peer
+# data while they ran. Each runs as principal helper:<name> (core/access):
+# its namespaces and grants come from $LAYER_HOME/access.json. Started by layer-helpers.path (soon after a peer
 # upload) and layer-helpers.timer (hourly). Helpers are idempotent, print only
 # what they changed, and exit non-zero on failure.
 dir=$(dirname "$(readlink -f "$0")")/../tools/helpers
@@ -12,7 +13,7 @@ for pass in 1 2 3; do
   for h in "$dir"/*; do
     [ -f "$h" ] && [ -x "$h" ] || continue
     name=${h##*/}
-    timeout 10m "$h" 2>&1 | sed -u "s/^/$name: /"
+    LAYER_PRINCIPAL="helper:$name" timeout 10m "$h" 2>&1 | sed -u "s/^/$name: /"
     rc=${PIPESTATUS[0]}
     if [ "$rc" != 0 ]; then
       echo "$name: failed (exit $rc)"

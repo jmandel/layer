@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"personal-layer/core"
+	"personal-layer/core/access"
 )
 
 type config struct {
@@ -54,6 +55,9 @@ func usage() {
   sync [URL...]                    exchange files with the first reachable peer
   compact                          write a checkpoint now (serve does it at 200 segments)
   serve [--listen ADDR]            serve the local copy (default :7321)
+  pass ...                         password manager, TEST VAULT prototype (layer pass for help)
+  access [allow|deny|revoke|forget|declare ...]
+                                   show or edit who may read what (core/access)
 `)
 	os.Exit(2)
 }
@@ -79,6 +83,10 @@ func main() {
 		err = cmdServe(args)
 	case "sync":
 		err = withLayer(func(l *core.Layer, d *core.Device, c *config) error { return syncCmd(l, d, c, args) })
+	case "pass":
+		err = withLayer(func(l *core.Layer, _ *core.Device, _ *config) error { return cmdPass(l, args, defaultPassEnv()) })
+	case "access":
+		err = cmdAccess(args)
 	case "compact":
 		err = withLayer(func(l *core.Layer, d *core.Device, c *config) error {
 			n := l.Uncovered()
@@ -261,6 +269,17 @@ func syncCmd(l *core.Layer, d *core.Device, c *config, urls []string) error {
 }
 
 func dataCmd(l *core.Layer, cmd string, args []string) error {
+	p, err := loadPolicy()
+	if err != nil {
+		return err
+	}
+	g := guardedLayer{l: l, p: p, who: principal()}
+	switch cmd {
+	case "devices", "add", "remove":
+		if g.who != owner {
+			return fmt.Errorf("%w: only the owner manages devices", access.ErrDenied)
+		}
+	}
 	switch cmd {
 	case "set":
 		if len(args) < 3 {
@@ -278,12 +297,15 @@ func dataCmd(l *core.Layer, cmd string, args []string) error {
 				fields[k], _ = json.Marshal(v)
 			}
 		}
-		l.Set(args[0], args[1], fields)
+		return g.set(args[0], args[1], fields)
 	case "get":
 		if len(args) != 2 {
 			usage()
 		}
-		rec := l.State().Get(args[0], args[1])
+		rec, err := g.get(args[0], args[1])
+		if err != nil {
+			return err
+		}
 		if rec == nil {
 			return fmt.Errorf("%s/%s: not found", args[0], args[1])
 		}
@@ -293,14 +315,14 @@ func dataCmd(l *core.Layer, cmd string, args []string) error {
 		if len(args) != 1 {
 			usage()
 		}
-		for _, id := range l.State().IDs(args[0]) {
+		for _, id := range g.ids(args[0]) {
 			fmt.Println(id)
 		}
 	case "del":
 		if len(args) != 2 {
 			usage()
 		}
-		l.Delete(args[0], args[1])
+		return g.del(args[0], args[1])
 	case "devices":
 		r := l.Roster()
 		fmt.Printf("roster v%d\n", r.Version)
