@@ -17,10 +17,11 @@ Merging is last-writer-wins per field.
 
 | Path | What |
 |---|---|
-| `core/` | Go: devices, roster, segments, merge, peer sync, `layer` CLI, gomobile API |
+| `core/` | Go: devices, roster, segments, merge, peer sync, access control, `layer` CLI (incl. `layer pass`), gomobile API |
 | `android/app` | The Layer app: device key in the Android Keystore, sync scheduling, provider, Trash |
 | `android/client` | Library every layer app links (`LayerClient`, `LayerSession`) |
 | `android/totp` | Codes: TOTP app built on the layer |
+| `android/pass` | Pass: password manager prototype (test vault only) |
 | `deploy/` | systemd user units for `layer serve` and the helpers on the desktop |
 | `tools/` | Desktop helpers (e.g. logo fetching) and the end-to-end sync test |
 | `forks/` | Forked third-party apps with layer support (each keeps its upstream license) |

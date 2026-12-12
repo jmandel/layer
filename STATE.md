@@ -100,3 +100,18 @@
   files/allow-screenshots` lifts FLAG_SECURE (remove it afterwards).
   Delete is immediate with Undo; "Recently deleted" restores from the layer's
   history (State.Deleted). Offline line when sync has failed for 30 min.
+- [~] 8. Access control — `core/access`: apps own the collection prefixes
+  they declare (manifest meta-data `dev.mandel.layer.namespaces`; helpers in
+  `$LAYER_HOME/access.json`), reserved prefixes for the known apps, per-device
+  grants (optionally field-scoped), filtered listings, a local access log.
+  Enforced by `LayerProvider` (principal = calling package) and the CLI
+  (`LAYER_PRINCIPAL`, set per helper by `deploy/layer-helpers`; `layer
+  access`). Layer app: "Apps with access" (requests, grants, log); Trash
+  shows other apps only what they may read. Codes, AntennaPod L, Voice L and
+  Pass declare their namespaces. Go tests; not yet verified on device.
+- [~] 9. Pass prototype (TEST VAULT, test data only) — plan in
+  `docs/proposals/password-manager.md`, what's built and how to try it in
+  `docs/proposals/password-manager-prototype.md`. `core/pass` (vault key,
+  sealed bodies, age-hybrid member wraps, FIDO2 wraps, rotate), `layer pass`,
+  `android/pass` (`dev.mandel.layer.pass`, crypto via `core/passmobile`),
+  minimal autofill. Go + JVM tests; not yet verified on device.
