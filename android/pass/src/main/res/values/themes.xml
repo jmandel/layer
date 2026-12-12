@@ -1,0 +1,13 @@
+<resources>
+    <!-- Compose draws everything; the platform theme only supplies the window, with no action bar. -->
+    <style name="Pass" parent="@android:style/Theme.DeviceDefault.DayNight">
+        <item name="android:windowActionBar">false</item>
+        <item name="android:windowNoTitle">true</item>
+    </style>
+    <!-- Autofill unlock: just the biometric prompt over the app being filled. -->
+    <style name="Pass.Translucent">
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:backgroundDimEnabled">false</item>
+    </style>
+</resources>
