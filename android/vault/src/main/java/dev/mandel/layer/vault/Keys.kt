@@ -94,10 +94,21 @@ open class KeySession(private val windowMs: Long) {
     private var key: ByteArray? = null
     private var until = 0L
 
+    /**
+     * The key, or null once the window has closed. Expiry only drops the key
+     * ([clear]); it doesn't call [lock], which apps extend (Codes' lock also
+     * ends its plain screen unlock, and reading the key must never do that).
+     */
     @Synchronized
     fun key(): ByteArray? {
-        if (System.currentTimeMillis() > until) lock()
+        if (key != null && System.currentTimeMillis() > until) clear()
         return key
+    }
+
+    private fun clear() {
+        key?.fill(0)
+        key = null
+        until = 0
     }
 
     @Synchronized
@@ -109,11 +120,7 @@ open class KeySession(private val windowMs: Long) {
     }
 
     @Synchronized
-    open fun lock() {
-        key?.fill(0)
-        key = null
-        until = 0
-    }
+    open fun lock() = clear()
 
     val unlocked get() = key() != null
 }

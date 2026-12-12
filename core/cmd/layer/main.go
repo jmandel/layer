@@ -57,6 +57,7 @@ func usage() {
   serve [--listen ADDR]            serve the local copy (default :7321)
   pass ...                         password manager, TEST VAULT prototype (layer pass for help)
   codes ...                        Codes (TOTP) vault: devices, ls, otp (layer codes for help)
+  trash COLL                       deleted records of COLL with their last values (owner only)
   access [allow|deny|revoke|forget|declare ...]
                                    show or edit who may read what (core/access)
 `)
@@ -86,6 +87,8 @@ func main() {
 		err = withLayer(func(l *core.Layer, d *core.Device, c *config) error { return syncCmd(l, d, c, args) })
 	case "pass":
 		err = withLayer(func(l *core.Layer, _ *core.Device, _ *config) error { return cmdPass(l, args, defaultPassEnv()) })
+	case "trash":
+		err = withLayer(func(l *core.Layer, _ *core.Device, _ *config) error { return cmdTrash(l, args) })
 	case "codes":
 		err = withLayer(func(l *core.Layer, _ *core.Device, _ *config) error { return cmdCodes(l, args, defaultCodesEnv()) })
 	case "access":

@@ -1,6 +1,7 @@
 # Codes: its own vault
 
-Status: built 2026-12-11, not yet run on a device. Codes (`android/totp`)
+Status: built 2026-12-11; migration run end to end on two API 37 emulators
+against a scratch layer (see "Emulator run" below), not yet on the phones. Codes (`android/totp`)
 used to keep each account's TOTP secret as a plain field in `totp.account`,
 with a fingerprint prompt that was only a screen gate. Anything holding a
 layer device key could read every secret. Now the secrets are sealed with
@@ -147,6 +148,7 @@ To purge by hand on woodear (as the owner, normal `LAYER_HOME`):
 layer sync        # pull the phone's checkpoint if it hasn't arrived
 layer compact     # checkpoint everything this copy has; deletes covered segments and older checkpoints
 layer codes ls    # every account should say "sealed"; "plaintext" lists any left
+layer trash totp.account   # Trash: every "secret" should be ""
 ```
 
 The phones then drop their old copies when they adopt that checkpoint at
@@ -208,3 +210,32 @@ accounts would be lost.
 | Seal / verify / clear, sweep, rotation writes | `android/totp/.../Sealer.kt` |
 | Checkpoint from a phone | `Node.Checkpoint` (`core/mobile`), provider `compact`, `LayerClient.compact` |
 | Tests | `core/vault`, `core/codes` (migration writes and checkpoint on the real layer), `core/cmd/layer` (`TestCodesCLI`), `core/mobile` (`TestProviderRefusesTotpForOtherApps`), `android/totp` `SealerTest` (fake layer with tombstones and Trash) |
+
+## Emulator run (2026-12-11)
+
+Two API 37 x86_64 emulators (A, B) on a scratch layer served from the
+desktop, seeded the way an old Codes writes: four live plaintext accounts
+and one in Trash.
+
+- A, fresh Codes: plain prompt, codes shown, *Set up* → fingerprint →
+  *Seal your codes* → *Create Codes vault*. Afterwards `layer codes ls`
+  showed all four `sealed`. `layer get totp.account acct1` had
+  `"secret": ""` and a `codes1.` value in `sealed`. `layer trash
+  totp.account` still listed acct5, sealed, with `"secret": ""`.
+- A's checkpoint reached the desktop, which adopted it and pruned every
+  segment from before the migration. Both phones' stores then held only that
+  checkpoint and the segments written after it.
+- B: plain prompt, names with dots, *Set up* → *Waiting for access* with
+  its key code. A showed *Allow … to open the vault?* with the same code →
+  Allow. B opened the vault prompt by itself; after the fingerprint its four
+  codes matched A's at the same moment.
+- A cold start: the one startup prompt opens the vault and the codes.
+- Desktop `layer compact` then folded the eight newer segments into its own
+  checkpoint. Grepping the stores for a base32 secret finds nothing, but
+  that proves little, since every file is encrypted. What matters is which
+  files from before the migration are left, and none were.
+
+The first run found a bug: on a phone not in the vault, the plain prompt
+succeeded but Codes stayed on "Codes is locked". Reading the session key
+with none held ran `lock()`, which also ended the plain unlock. Fixed in
+`KeySession`; `SessionTest` covers it, and it fails on the old code.

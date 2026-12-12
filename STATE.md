@@ -115,8 +115,9 @@
   (shares `vaultcmd.go` with `layer pass`; woodear's Codes identity is a
   test-grade 0600 file). Codes owns `totp.wrap/`, `totp.member/`. minSdk 30.
   Go tests (`core/vault`, `core/codes` incl. checkpoint, `TestCodesCLI`,
-  `TestProviderRefusesTotpForOtherApps`) and JVM `SealerTest`; not yet run
-  on a device. Update the layer app and Codes on both phones before
+  `TestProviderRefusesTotpForOtherApps`) and JVM `SealerTest`, `SessionTest`.
+  Migration run end to end on two emulators against a scratch layer
+  (codes-vault.md "Emulator run"); not yet on the phones. Update the layer app and Codes on both phones before
   migrating.
 - [~] 8. Access control — `core/access`: apps own the collection prefixes
   they declare (manifest meta-data `dev.mandel.layer.namespaces`; helpers in

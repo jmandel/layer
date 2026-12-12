@@ -111,3 +111,22 @@ func cmdCodes(l *core.Layer, args []string, e *passEnv) error {
 	fmt.Fprint(e.stdout, codesUsage)
 	return fmt.Errorf("unknown codes command %q", cmd)
 }
+
+// cmdTrash prints a collection's deleted records with their last values
+// (what Trash would restore), e.g. to check that no plaintext secret is left
+// there. Owner only: it isn't filtered by the access policy.
+func cmdTrash(l *core.Layer, args []string) error {
+	if principal() != owner {
+		return errors.New("access denied: only the owner reads Trash")
+	}
+	if len(args) != 1 {
+		return errors.New("usage: layer trash COLL")
+	}
+	d := l.State().Deleted(args[0])
+	if d == nil {
+		d = []core.Removed{}
+	}
+	b, _ := json.MarshalIndent(d, "", "  ")
+	fmt.Println(string(b))
+	return nil
+}
