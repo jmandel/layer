@@ -32,6 +32,12 @@ public class MediaItemAdapter {
     public static final String MEDIA_ID_CONFIRM_STREAMING = "confirm_streaming";
     public static final String KEY_STREAM_URL = "stream_url";
     public static final String KEY_AUTHORIZATION_HEADER = "authorization_header";
+    // Fork: per-episode progress on browse items (LAYER.md, "Media browser progress").
+    public static final String KEY_COMPLETION_STATUS = "androidx.media.MediaItem.Extras.COMPLETION_STATUS";
+    public static final String KEY_COMPLETION_PERCENTAGE = "androidx.media.MediaItem.Extras.COMPLETION_PERCENTAGE";
+    public static final String KEY_PLAYED = "dev.mandel.antennapod.PLAYED";
+    public static final String KEY_POSITION_MS = "dev.mandel.antennapod.POSITION_MS";
+    public static final String KEY_DURATION_MS = "dev.mandel.antennapod.DURATION_MS";
 
     /**
      * Create a basic media item without attached metadata.
@@ -81,6 +87,9 @@ public class MediaItemAdapter {
         }
         Bundle extras = new Bundle();
         extras.putString(KEY_STREAM_URL, playable.getStreamUrl());
+        if (forBrowse && playable instanceof FeedMedia) {
+            putProgressExtras(extras, (FeedMedia) playable);
+        }
         metadataBuilder.setExtras(extras);
         String localPlaybackUri;
         if (playable.localFileAvailable()) {
@@ -108,6 +117,26 @@ public class MediaItemAdapter {
                         .setExtras(requestExtras)
                         .build())
                 .build();
+    }
+
+    /**
+     * Played state and position, as Android Auto's completion keys and as explicit values.
+     * MediaMetadata extras become the legacy MediaDescription extras, so framework
+     * MediaBrowser clients see them too.
+     */
+    private static void putProgressExtras(Bundle extras, FeedMedia media) {
+        boolean played = media.getItem() != null && media.getItem().isPlayed();
+        long position = media.getPosition();
+        long duration = media.getDuration();
+        extras.putBoolean(KEY_PLAYED, played);
+        extras.putLong(KEY_POSITION_MS, position);
+        extras.putLong(KEY_DURATION_MS, duration);
+        extras.putInt(KEY_COMPLETION_STATUS, played ? 2 : position > 0 ? 1 : 0);
+        if (played) {
+            extras.putDouble(KEY_COMPLETION_PERCENTAGE, 1.0);
+        } else if (duration > 0) {
+            extras.putDouble(KEY_COMPLETION_PERCENTAGE, Math.min(1.0, (double) position / duration));
+        }
     }
 
     private static Bitmap loadArtworkBitmap(Context context, Playable playable, int iconSize) {

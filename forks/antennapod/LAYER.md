@@ -1,6 +1,6 @@
 # AntennaPod L: the layer fork
 
-Upstream AntennaPod 3.13.0 (`git subtree`, squashed) with two additions:
+Upstream AntennaPod 3.13.0 (`git subtree`, squashed) with three additions:
 
 - **Layer sync**: subscriptions, episode progress and the queue are kept in
   the layer (see the monorepo's DESIGN.md), so both phones and woodear share
@@ -8,6 +8,8 @@ Upstream AntennaPod 3.13.0 (`git subtree`, squashed) with two additions:
 - **User agent setting**: Settings → Downloads → User agent: AntennaPod
   default, none, or a desktop Chrome string. Some podcast hosts insert
   different (or fewer) ads depending on the user agent.
+- **Media browser progress**: episode items from the media browser carry
+  played state and position (below), for Nightstand and Android Auto.
 
 It installs beside upstream AntennaPod: application id `dev.mandel.antennapod`,
 name "AntennaPod L", provider authority `dev.mandel.antennapod.provider`.
@@ -49,6 +51,27 @@ Upstream files touched (each a line or a few):
 | `storage/preferences/.../UserPreferences.java` | `PREF_USER_AGENT`, `getUserAgentMode()` |
 | `ui/preferences/res/xml/preferences_downloads.xml`, `res/values/arrays.xml` | the list preference and its values |
 | `ui/i18n/res/values/strings.xml` | five English strings (no translations) |
+| `playback/base/.../MediaItemAdapter.java` | progress extras on browse items (next section) |
+
+## Media browser progress
+
+Every episode the media browser lists (queue, episodes, downloads, a feed's
+episodes, continue listening, search) gets these `MediaMetadata` extras,
+added in `MediaItemAdapter.fromPlayable` for browse items only:
+
+| Key | Value |
+|---|---|
+| `androidx.media.MediaItem.Extras.COMPLETION_STATUS` | int: 0 not played, 1 partly played, 2 played (Android Auto) |
+| `androidx.media.MediaItem.Extras.COMPLETION_PERCENTAGE` | double 0..1 (1 when played; absent when the duration is unknown) |
+| `dev.mandel.antennapod.PLAYED` | boolean |
+| `dev.mandel.antennapod.POSITION_MS` | long, saved position |
+| `dev.mandel.antennapod.DURATION_MS` | long |
+
+Media3 copies `MediaMetadata` extras into the legacy `MediaDescription`
+extras, so a framework `android.media.browse.MediaBrowser` client reads them
+from `item.getDescription().getExtras()`. Children come at most 100 per page
+(upstream's limit); clients page with `MediaBrowser.EXTRA_PAGE` /
+`EXTRA_PAGE_SIZE` subscription options.
 
 ## Layer sync
 
