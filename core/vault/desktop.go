@@ -1,20 +1,22 @@
-package pass
+package vault
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 )
 
-// TestIdentityFile is a desktop's pass identity kept as a 0600 file
+// TestIdentityFile is a desktop's identity for one vault kept as a 0600 file
 // (<dir>/identity, with <dir>/member.json naming it). Prototype only: it
 // sits behind the same Unlocker interface as FIDO2Unlocker, which replaces
 // it once the identity (or the vault key directly) is wrapped by a YubiKey.
 // The file is read only when the vault is unlocked.
-type TestIdentityFile struct{ Dir string }
+type TestIdentityFile struct {
+	Spec Spec
+	Dir  string
+}
 
 const TestProtection = "test identity, not YubiKey-protected"
 
@@ -23,7 +25,9 @@ type memberFile struct {
 	Name string `json:"name"`
 }
 
-var ErrNoIdentity = errors.New("no pass identity on this desktop: run `layer pass request` (or `init`)")
+func (f TestIdentityFile) noIdentity() error {
+	return fmt.Errorf("no %s identity on this desktop: run `layer %s request`", f.Spec.Name, f.Spec.Name)
+}
 
 func (f TestIdentityFile) Exists() bool {
 	_, err := os.Stat(filepath.Join(f.Dir, "identity"))
@@ -56,7 +60,7 @@ func (f TestIdentityFile) Create(name string) (Member, error) {
 func (f TestIdentityFile) Member() (Member, error) {
 	b, err := os.ReadFile(filepath.Join(f.Dir, "member.json"))
 	if err != nil {
-		return Member{}, ErrNoIdentity
+		return Member{}, f.noIdentity()
 	}
 	var m memberFile
 	if err := json.Unmarshal(b, &m); err != nil {
@@ -64,7 +68,7 @@ func (f TestIdentityFile) Member() (Member, error) {
 	}
 	id, err := os.ReadFile(filepath.Join(f.Dir, "identity"))
 	if err != nil {
-		return Member{}, ErrNoIdentity
+		return Member{}, f.noIdentity()
 	}
 	rcpt, err := RecipientOf(string(id))
 	return Member{ID: m.ID, Name: m.Name, Kind: "desktop", Recipient: rcpt}, err
@@ -77,10 +81,10 @@ func (f TestIdentityFile) Unlock(wraps []Wrap, vault string) ([]byte, error) {
 	}
 	id, err := os.ReadFile(filepath.Join(f.Dir, "identity"))
 	if err != nil {
-		return nil, ErrNoIdentity
+		return nil, f.noIdentity()
 	}
 	defer clear(id)
-	return IdentityUnlocker{MemberID: m.ID, Identity: string(id)}.Unlock(wraps, vault)
+	return IdentityUnlocker{Spec: f.Spec, MemberID: m.ID, Identity: string(id)}.Unlock(wraps, vault)
 }
 
 func (f TestIdentityFile) Protection() string {

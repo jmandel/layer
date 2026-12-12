@@ -179,6 +179,19 @@ func (n *Node) Delete(coll, id string) {
 	n.l.Delete(coll, id)
 }
 
+// Checkpoint writes a checkpoint now (core.Layer.Checkpoint): a snapshot of
+// current state covering every segment this phone has applied, after which
+// those segments (and older checkpoints) are deleted here, and on each peer
+// once it adopts it. Used after an app clears secrets from its records, so
+// the old values leave the store without waiting for woodear's compaction.
+// Returns how many segments it folded.
+func (n *Node) Checkpoint() (int, error) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	c := n.l.Uncovered()
+	return c, n.l.Checkpoint()
+}
+
 // Refresh applies files that arrived in the local copy from elsewhere
 // (e.g. a peer that synced with this node's loopback server).
 func (n *Node) Refresh() error {

@@ -1,4 +1,4 @@
-package pass
+package vault
 
 import (
 	"bytes"
@@ -11,9 +11,6 @@ import (
 	"strings"
 )
 
-// RP is the FIDO2 relying party for vault wraps.
-const RP = "layer-pass"
-
 // HmacSecret is a FIDO2 authenticator with the hmac-secret extension.
 // Fido2Tool talks to a real one through libfido2's command-line tools;
 // tests use a fake.
@@ -24,8 +21,11 @@ type HmacSecret interface {
 	Secret(rp string, credential, salt []byte) ([]byte, error)
 }
 
-// FIDO2Unlocker opens a YubiKey wrap of the vault.
-type FIDO2Unlocker struct{ Key HmacSecret }
+// FIDO2Unlocker opens a YubiKey wrap of vault Spec.
+type FIDO2Unlocker struct {
+	Spec Spec
+	Key  HmacSecret
+}
 
 func (u FIDO2Unlocker) Protection() string { return "YubiKey (FIDO2 hmac-secret: PIN + touch)" }
 
@@ -42,14 +42,14 @@ func (u FIDO2Unlocker) Unlock(wraps []Wrap, vault string) ([]byte, error) {
 		}
 		rp := w.RP
 		if rp == "" {
-			rp = RP
+			rp = u.Spec.RP()
 		}
 		secret, err := u.Key.Secret(rp, cred, salt)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", w.Name, err))
 			continue
 		}
-		key, err := UnwrapWithSecret(secret, salt, vault, w.Blob)
+		key, err := u.Spec.UnwrapWithSecret(secret, salt, vault, w.Blob)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", w.Name, err))
 			continue
@@ -57,26 +57,26 @@ func (u FIDO2Unlocker) Unlock(wraps []Wrap, vault string) ([]byte, error) {
 		return key, nil
 	}
 	if len(errs) == 0 {
-		return nil, errors.New("no YubiKey wrap for this vault (enroll one with `layer pass yubikey add`)")
+		return nil, errors.New("no YubiKey wrap for this vault (enroll one with `layer " + u.Spec.Name + " yubikey add`)")
 	}
 	return nil, errors.Join(errs...)
 }
 
 // EnrollYubiKey makes a credential, derives a secret with a fresh salt and
 // stores the wrap: the whole "add a YubiKey" flow.
-func EnrollYubiKey(r Records, key []byte, hs HmacSecret, name string) error {
-	cred, err := hs.Enroll(RP)
+func (s Spec) EnrollYubiKey(r Records, key []byte, hs HmacSecret, name string) error {
+	cred, err := hs.Enroll(s.RP())
 	if err != nil {
 		return err
 	}
 	salt := make([]byte, 32)
 	rand.Read(salt)
-	secret, err := hs.Secret(RP, cred, salt)
+	secret, err := hs.Secret(s.RP(), cred, salt)
 	if err != nil {
 		return err
 	}
 	enc := base64.StdEncoding.EncodeToString
-	return AddYubiKey(r, key, "yk-"+NewID(), name, RP, enc(cred), enc(salt), secret, salt)
+	return s.AddYubiKey(r, key, "yk-"+NewID(), name, s.RP(), enc(cred), enc(salt), secret, salt)
 }
 
 // Fido2Tool runs fido2-cred / fido2-assert (libfido2) against Device
@@ -115,7 +115,7 @@ func challenge() string {
 func (t Fido2Tool) Enroll(rp string) ([]byte, error) {
 	uid := make([]byte, 16)
 	rand.Read(uid)
-	in := strings.Join([]string{challenge(), rp, "layer-pass", base64.StdEncoding.EncodeToString(uid)}, "\n") + "\n"
+	in := strings.Join([]string{challenge(), rp, rp, base64.StdEncoding.EncodeToString(uid)}, "\n") + "\n"
 	out, err := t.run("fido2-cred", []string{"-M", "-h", "-t", "pin=true", t.Device}, in)
 	if err != nil {
 		return nil, err

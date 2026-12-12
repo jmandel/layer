@@ -28,6 +28,9 @@ import java.util.concurrent.TimeUnit
  *   unwatch                      → the caller left the screen
  *   status                       → "json": {lastOkAt, lastAttemptAt, error}
  *   deleted arg coll             → "json": [{id, at, fields}] deleted records, newest first
+ *   compact                      → write a checkpoint now ("result": segments folded): old
+ *                                   segments leave this phone at once and peers once they
+ *                                   adopt it (after an app cleared secrets, e.g. Codes' migration)
  *   request extras "prefix", "write", "fields", "reason"
  *                                → ask the owner for access outside the caller's namespaces;
  *                                   the layer app shows "Allow <app> to read <prefix>?"
@@ -142,6 +145,10 @@ class LayerProvider : ContentProvider() {
                 "watch" -> Layer.watch(extras?.getLong("leaseMs", 120_000) ?: 120_000, extras?.getBoolean("syncNow", true) ?: true)
                 "unwatch" -> Layer.unwatch()
                 "status" -> out.putString("json", Layer.syncStatus().toString())
+                "compact" -> {
+                    out.putString("result", node.checkpoint().toString())
+                    Layer.onChange()
+                }
                 "deleted" -> {
                     val coll = visible(who, arg)
                     out.putString("json", acl.filterDeleted(who, coll, node.deleted(coll)))

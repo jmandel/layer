@@ -1,19 +1,26 @@
-// Package pass is the password manager on the layer (docs/proposals/
-// password-manager.md): entries whose bodies are sealed with a vault key,
-// and wraps that let each member device or YubiKey recover that key.
+// Package vault is the second lock for apps that keep secrets on the layer
+// (docs/ADAPTERS.md "Apps with secrets"): a random vault key that seals the
+// secret fields, wrapped to each member device's own identity, plus the
+// request → key code → allow/deny flow and revoke-with-rotation. Pass
+// (core/pass, records under "pass.") and Codes (core/codes, "totp.") each
+// have their own vault; being a member of one grants nothing in the other.
 //
-// Prototype: test data only. Nothing here reads ~/.password-store or gpg.
+// A Spec names one vault: Name goes into every label below, so a sealed
+// value or wrap of one vault never opens as another's; Prefix is where its
+// records live (<prefix>wrap, <prefix>member).
 //
-// Crypto:
+// Crypto, with N = Spec.Name:
 //
 //	vault key   32 random bytes, never stored unwrapped
-//	vault id    first 8 bytes of HMAC-SHA256(key, "layer pass vault id"), hex
-//	body        "pass1.<vault id>.<base64url(nonce || AES-256-GCM(key, nonce, text, aad))>"
-//	            aad = "layer pass body\x00<entry id>\x00<vault id>", so a body
-//	            can't be moved to another entry or read as another vault's
-//	phone/desktop wrap   age hybrid (ML-KEM-768 + X25519) to the member's pass identity
-//	yubikey wrap         AES-256-GCM(HKDF-SHA256(hmac-secret, salt, info), key)
-package pass
+//	vault id    first 8 bytes of HMAC-SHA256(key, "layer N vault id"), hex
+//	sealed      "N1.<vault id>.<base64url(nonce || AES-256-GCM(key, nonce, text, aad))>"
+//	            aad = "layer N body\x00<record id>\x00<vault id>", so a sealed
+//	            value can't be moved to another record or read as another vault's
+//	phone/desktop wrap   age hybrid (ML-KEM-768 + X25519) to the member's identity
+//	yubikey wrap         AES-256-GCM(HKDF-SHA256(hmac-secret, salt, "layer N vault wrap"), key)
+//
+// For Pass (N = "pass") these are exactly the prototype's formats.
+package vault
 
 import (
 	"bytes"
@@ -47,9 +54,9 @@ func NewVaultKey() []byte {
 }
 
 // VaultID names a vault key without revealing it.
-func VaultID(key []byte) string {
+func (s Spec) VaultID(key []byte) string {
 	m := hmac.New(sha256.New, key)
-	m.Write([]byte("layer pass vault id"))
+	m.Write([]byte("layer " + s.Name + " vault id"))
 	return hex.EncodeToString(m.Sum(nil)[:8])
 }
 
@@ -64,41 +71,43 @@ func gcm(key []byte) (cipher.AEAD, error) {
 	return cipher.NewGCM(b)
 }
 
-func bodyAAD(entryID, vault string) []byte {
-	return []byte("layer pass body\x00" + entryID + "\x00" + vault)
+func (s Spec) aad(recordID, vault string) []byte {
+	return []byte("layer " + s.Name + " body\x00" + recordID + "\x00" + vault)
 }
 
-// Seal encrypts an entry's pass-format text for the record entryID.
-func Seal(key []byte, entryID string, text []byte) (string, error) {
+func (s Spec) format() string { return s.Name + "1" }
+
+// Seal encrypts a secret value for the record recordID.
+func (s Spec) Seal(key []byte, recordID string, text []byte) (string, error) {
 	a, err := gcm(key)
 	if err != nil {
 		return "", err
 	}
-	vault := VaultID(key)
+	vault := s.VaultID(key)
 	nonce := make([]byte, a.NonceSize())
 	if _, err := rand.Read(nonce); err != nil {
 		return "", err
 	}
-	ct := a.Seal(nonce, nonce, text, bodyAAD(entryID, vault))
-	return "pass1." + vault + "." + base64.RawURLEncoding.EncodeToString(ct), nil
+	ct := a.Seal(nonce, nonce, text, s.aad(recordID, vault))
+	return s.format() + "." + vault + "." + base64.RawURLEncoding.EncodeToString(ct), nil
 }
 
-// SealedVault returns the vault id a sealed body was made with ("" if malformed).
-func SealedVault(sealed string) string {
+// SealedVault returns the vault id a value was sealed with ("" if malformed).
+func (s Spec) SealedVault(sealed string) string {
 	parts := strings.SplitN(sealed, ".", 3)
-	if len(parts) != 3 || parts[0] != "pass1" {
+	if len(parts) != 3 || parts[0] != s.format() {
 		return ""
 	}
 	return parts[1]
 }
 
-// Open decrypts a body sealed for entryID.
-func Open(key []byte, entryID, sealed string) ([]byte, error) {
+// Open decrypts a value sealed for recordID.
+func (s Spec) Open(key []byte, recordID, sealed string) ([]byte, error) {
 	parts := strings.SplitN(sealed, ".", 3)
-	if len(parts) != 3 || parts[0] != "pass1" {
-		return nil, errors.New("not a sealed body")
+	if len(parts) != 3 || parts[0] != s.format() {
+		return nil, errors.New("not a sealed value")
 	}
-	vault := VaultID(key)
+	vault := s.VaultID(key)
 	if parts[1] != vault {
 		return nil, ErrWrongVault
 	}
@@ -111,19 +120,19 @@ func Open(key []byte, entryID, sealed string) ([]byte, error) {
 		return nil, err
 	}
 	if len(ct) < a.NonceSize() {
-		return nil, errors.New("sealed body too short")
+		return nil, errors.New("sealed value too short")
 	}
-	pt, err := a.Open(nil, ct[:a.NonceSize()], ct[a.NonceSize():], bodyAAD(entryID, vault))
+	pt, err := a.Open(nil, ct[:a.NonceSize()], ct[a.NonceSize():], s.aad(recordID, vault))
 	if err != nil {
-		return nil, errors.New("body failed to decrypt (tampered or wrong entry)")
+		return nil, errors.New("sealed value failed to decrypt (tampered or wrong record)")
 	}
 	return pt, nil
 }
 
 // ---- member identities (phones, desktops) ----
 
-// NewIdentity generates a pass identity: an age hybrid (ML-KEM-768 + X25519)
-// keypair, returned as the secret string ("AGE-SECRET-KEY-PQ-1...").
+// NewIdentity generates a member identity: an age hybrid (ML-KEM-768 +
+// X25519) keypair, returned as the secret string ("AGE-SECRET-KEY-PQ-1...").
 func NewIdentity() (string, error) {
 	id, err := age.GenerateHybridIdentity()
 	if err != nil {
@@ -142,7 +151,7 @@ func RecipientOf(identity string) (string, error) {
 }
 
 // Fingerprint is a short code for a member's public key, shown on both
-// phones when one asks to open the vault, so the person can compare them.
+// devices when one asks to open the vault, so the person can compare them.
 func Fingerprint(recipient string) string {
 	h := sha256.Sum256([]byte(recipient))
 	s := strings.ToUpper(hex.EncodeToString(h[:6]))
@@ -195,14 +204,14 @@ func UnwrapWith(identity, blob string) ([]byte, error) {
 
 // ---- YubiKey wraps (FIDO2 hmac-secret) ----
 
-func secretKEK(hmacSecret, salt []byte) ([]byte, error) {
-	return hkdf.Key(sha256.New, hmacSecret, salt, "layer pass vault wrap", KeySize)
+func (s Spec) secretKEK(hmacSecret, salt []byte) ([]byte, error) {
+	return hkdf.Key(sha256.New, hmacSecret, salt, "layer "+s.Name+" vault wrap", KeySize)
 }
 
 // WrapWithSecret encrypts the vault key under a key derived from a FIDO2
 // hmac-secret output (and the salt that produced it).
-func WrapWithSecret(hmacSecret, salt, key []byte) (string, error) {
-	kek, err := secretKEK(hmacSecret, salt)
+func (s Spec) WrapWithSecret(hmacSecret, salt, key []byte) (string, error) {
+	kek, err := s.secretKEK(hmacSecret, salt)
 	if err != nil {
 		return "", err
 	}
@@ -214,12 +223,12 @@ func WrapWithSecret(hmacSecret, salt, key []byte) (string, error) {
 	if _, err := rand.Read(nonce); err != nil {
 		return "", err
 	}
-	return base64.StdEncoding.EncodeToString(a.Seal(nonce, nonce, key, []byte(VaultID(key)))), nil
+	return base64.StdEncoding.EncodeToString(a.Seal(nonce, nonce, key, []byte(s.VaultID(key)))), nil
 }
 
 // UnwrapWithSecret reverses WrapWithSecret; vault is the wrap's vault id.
-func UnwrapWithSecret(hmacSecret, salt []byte, vault, blob string) ([]byte, error) {
-	kek, err := secretKEK(hmacSecret, salt)
+func (s Spec) UnwrapWithSecret(hmacSecret, salt []byte, vault, blob string) ([]byte, error) {
+	kek, err := s.secretKEK(hmacSecret, salt)
 	if err != nil {
 		return nil, err
 	}

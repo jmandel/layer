@@ -9,11 +9,12 @@
         android:label="@string/app_name"
         android:icon="@android:drawable/ic_lock_idle_lock"
         android:theme="@style/Codes">
-        <!-- Layer namespaces (core/access): what Codes owns. It reads totp.logo
+        <!-- Layer namespaces (core/access): what Codes owns (accounts, usage, and
+             its vault: totp.wrap, totp.member). It reads totp.logo
              (written by the logo helper on woodear) through a default grant. -->
         <meta-data
             android:name="dev.mandel.layer.namespaces"
-            android:value="totp.account/,totp.usage/,_meta.coll/totp.account/,_meta.coll/totp.usage/" />
+            android:value="totp.account/,totp.usage/,totp.wrap/,totp.member/,_meta.coll/totp.account/,_meta.coll/totp.usage/,_meta.coll/totp.wrap/,_meta.coll/totp.member/" />
         <activity
             android:name=".MainActivity"
             android:exported="true">

@@ -86,6 +86,19 @@ class LayerClient(ctx: Context) {
     /** Restore a deleted record by writing its last values again. */
     fun restore(coll: String, r: Removed) = set(coll, r.id, r.fields)
 
+    /** Sync with woodear now, waiting at most [timeoutMs]; throws [LayerError] if it fails. */
+    fun syncNow(timeoutMs: Long = 5000) {
+        call("sync", null, Bundle().apply { putLong("timeoutMs", timeoutMs) })
+    }
+
+    /**
+     * Write a checkpoint now, so segments holding values an app just cleared
+     * leave this phone at once (and peers once they adopt it). Returns the
+     * number of segments folded. Throws [LayerError] ("unknown method") on a
+     * layer app from before this existed.
+     */
+    fun compact(): Long = call("compact", null).getString("result")?.toLongOrNull() ?: 0
+
     /** When sync last worked, and the latest error if the last attempt failed. */
     fun status(): SyncStatus {
         val o = JSONObject(call("status", null).getString("json") ?: "{}")

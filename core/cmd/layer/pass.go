@@ -19,6 +19,7 @@ import (
 
 	"personal-layer/core"
 	"personal-layer/core/pass"
+	"personal-layer/core/vault"
 )
 
 // `layer pass`: the password manager on the layer (core/pass), prototype.
@@ -56,20 +57,21 @@ Entries:
   wipe                        delete every test entry, wrap and member
 `
 
-// passEnv is what pass commands touch outside the layer; tests replace it.
+// passEnv is what `layer pass` and `layer codes` touch outside the layer
+// (ident: this desktop's identity for that vault); tests replace it.
 type passEnv struct {
-	ident    pass.TestIdentityFile
+	ident    vault.TestIdentityFile
 	stdin    io.Reader
 	stdout   io.Writer
 	stderr   io.Writer
-	unlocker func() pass.Unlocker
+	unlocker func() vault.Unlocker
 	clip     func(string) error
 	now      func() time.Time
 }
 
 func defaultPassEnv() *passEnv {
-	e := &passEnv{ident: pass.TestIdentityFile{Dir: filepath.Join(home(), "pass")}, stdin: os.Stdin, stdout: os.Stdout, stderr: os.Stderr, clip: copyToClipboard, now: time.Now}
-	e.unlocker = func() pass.Unlocker {
+	e := &passEnv{ident: pass.TestIdentityFile(filepath.Join(home(), "pass")), stdin: os.Stdin, stdout: os.Stdout, stderr: os.Stderr, clip: copyToClipboard, now: time.Now}
+	e.unlocker = func() vault.Unlocker {
 		if os.Getenv("LAYER_PASS_UNLOCK") == "fido2" {
 			return pass.FIDO2Unlocker{Key: pass.Fido2Tool{Device: os.Getenv("LAYER_PASS_FIDO2_DEVICE")}}
 		}
@@ -98,17 +100,10 @@ func cmdPass(l *core.Layer, args []string, e *passEnv) error {
 	}
 	r := layerRecords{l}
 	cmd, args := args[0], args[1:]
+	if ok, err := passVault.devices(r, cmd, args, e); ok {
+		return err
+	}
 	switch cmd {
-	case "init", "request":
-		return passRequest(r, cmd == "init", args, e)
-	case "pending":
-		return passPending(r, e)
-	case "members":
-		return passMembers(r, e)
-	case "approve":
-		return passApprove(r, args, e)
-	case "revoke":
-		return passRevoke(r, args, e)
 	case "yubikey":
 		if len(args) != 2 || args[0] != "add" {
 			return errors.New("usage: layer pass yubikey add NAME")
@@ -163,189 +158,17 @@ func cmdPass(l *core.Layer, args []string, e *passEnv) error {
 	return fmt.Errorf("unknown pass command %q", cmd)
 }
 
-// passRequest publishes this desktop's member record (making its test
-// identity first if needed). With create (init) and no vault anywhere, it
-// creates the vault instead.
-func passRequest(r pass.Records, create bool, args []string, e *passEnv) error {
-	fs := flag.NewFlagSet("pass request", flag.ContinueOnError)
-	h, _ := os.Hostname()
-	name := fs.String("name", h, "this desktop's name, as phones will show it")
-	if err := fs.Parse(args); err != nil {
-		return err
-	}
-	m, err := e.ident.Create(*name)
-	if err != nil {
-		return err
-	}
-	fmt.Fprintf(e.stdout, "this desktop: %s, %s\n", m.Name, pass.TestProtection)
-	wraps := pass.LoadWraps(r)
-	vault := pass.CurrentVault(wraps)
-	if vault == "" {
-		if !create {
-			return errors.New("there's no vault yet: create one on a phone, or here with `layer pass init`")
-		}
-		if _, err := pass.CreateVault(r, m); err != nil {
-			return err
-		}
-		fmt.Fprintf(e.stdout, "created the TEST vault; key code %s\n", pass.Fingerprint(m.Recipient))
-		return nil
-	}
-	for _, w := range wraps {
-		if w.Vault == vault && w.Member == m.ID {
-			fmt.Fprintf(e.stdout, "already has access; key code %s\n", pass.Fingerprint(m.Recipient))
-			return nil
-		}
-	}
-	pass.Join(r, m)
-	fmt.Fprintf(e.stdout, "asked for access. Key code: %s\n", pass.Fingerprint(m.Recipient))
-	fmt.Fprintln(e.stdout, "On a phone (Pass, unlocked) or a desktop with access (`layer pass approve`), allow the device showing this code.")
-	fmt.Fprintln(e.stdout, "Then sync (`layer sync`) and this desktop can open the vault.")
-	return nil
+// passVault is Pass's vault for the shared device commands (vaultcmd.go).
+var passVault = vaultCmd{
+	spec: pass.Spec, cmd: "pass", app: "Pass", what: "TEST vault", word: "vault", items: "every entry",
+	noVault: "there's no vault yet: create one on a phone, or here with `layer pass init`",
+	create:  true,
+	rotate:  pass.Rotate,
 }
 
-func passPending(r pass.Records, e *passEnv) error {
-	wraps := pass.LoadWraps(r)
-	vault := pass.CurrentVault(wraps)
-	if vault == "" {
-		fmt.Fprintln(e.stdout, "no vault yet")
-		return nil
-	}
-	p := pass.Pending(pass.LoadMembers(r), wraps, vault)
-	if len(p) == 0 {
-		fmt.Fprintln(e.stdout, "no devices waiting")
-	}
-	for _, m := range p {
-		fmt.Fprintf(e.stdout, "%s  %-8s %-20s %s\n", pass.Fingerprint(m.Recipient), m.Kind, m.Name, m.ID)
-	}
-	return nil
-}
-
-func passMembers(r pass.Records, e *passEnv) error {
-	wraps := pass.LoadWraps(r)
-	vault := pass.CurrentVault(wraps)
-	members := pass.LoadMembers(r)
-	byID := map[string]pass.Member{}
-	for _, m := range members {
-		byID[m.ID] = m
-	}
-	me, _ := e.ident.Member()
-	if vault == "" {
-		fmt.Fprintln(e.stdout, "no vault yet")
-	} else {
-		fmt.Fprintf(e.stdout, "vault %s, with access:\n", vault)
-	}
-	for _, w := range wraps {
-		if w.Vault != vault {
-			continue
-		}
-		code := "               "
-		if m, ok := byID[w.Member]; ok {
-			code = pass.Fingerprint(m.Recipient)
-		}
-		mark := ""
-		if w.Member != "" && w.Member == me.ID {
-			mark = "  (this desktop)"
-		}
-		fmt.Fprintf(e.stdout, "  %s  %-8s %s%s\n", code, w.Kind, w.Name, mark)
-	}
-	if p := pass.Pending(members, wraps, vault); len(p) > 0 && vault != "" {
-		fmt.Fprintln(e.stdout, "waiting:")
-		for _, m := range p {
-			fmt.Fprintf(e.stdout, "  %s  %-8s %s\n", pass.Fingerprint(m.Recipient), m.Kind, m.Name)
-		}
-	}
-	return nil
-}
-
-func passApprove(r pass.Records, args []string, e *passEnv) error {
-	fs := flag.NewFlagSet("pass approve", flag.ContinueOnError)
-	yes := fs.Bool("y", false, "don't ask")
-	if err := fs.Parse(args); err != nil {
-		return err
-	}
-	if fs.NArg() != 1 {
-		return errors.New("usage: layer pass approve [-y] DEVICE|CODE")
-	}
-	wraps := pass.LoadWraps(r)
-	vault := pass.CurrentVault(wraps)
-	if vault == "" {
-		return errors.New("no vault yet")
-	}
-	m, err := pass.FindMember(pass.Pending(pass.LoadMembers(r), wraps, vault), fs.Arg(0))
-	if err != nil {
-		return fmt.Errorf("%w among waiting devices (see layer pass pending)", err)
-	}
-	fmt.Fprintf(e.stdout, "Allow %s (%s) to open the vault?\nIt should show the key code %s.\n", m.Name, m.Kind, pass.Fingerprint(m.Recipient))
-	if !*yes && !confirm(e) {
-		fmt.Fprintln(e.stdout, "not allowed")
-		return nil
-	}
-	key, err := vaultKey(r, e)
-	if err != nil {
-		return err
-	}
-	defer clear(key)
-	me, _ := e.ident.Member()
-	if err := pass.Approve(r, key, m, me.ID); err != nil {
-		return err
-	}
-	fmt.Fprintf(e.stdout, "allowed %s; it can open the vault after its next sync\n", m.Name)
-	return nil
-}
-
-func passRevoke(r pass.Records, args []string, e *passEnv) error {
-	fs := flag.NewFlagSet("pass revoke", flag.ContinueOnError)
-	yes := fs.Bool("y", false, "don't ask")
-	if err := fs.Parse(args); err != nil {
-		return err
-	}
-	if fs.NArg() != 1 {
-		return errors.New("usage: layer pass revoke [-y] DEVICE|CODE")
-	}
-	m, err := pass.FindMember(pass.LoadMembers(r), fs.Arg(0))
-	if err != nil {
-		return err
-	}
-	fmt.Fprintf(e.stdout, "Remove %s (%s, key code %s)? It loses access and the vault key is rotated (every entry re-encrypted).\n", m.Name, m.Kind, pass.Fingerprint(m.Recipient))
-	if !*yes && !confirm(e) {
-		fmt.Fprintln(e.stdout, "not removed")
-		return nil
-	}
-	key, err := vaultKey(r, e)
-	if err != nil {
-		return err
-	}
-	defer clear(key)
-	me, _ := e.ident.Member()
-	pass.Revoke(r, m.ID)
-	newKey, dropped, err := pass.Rotate(r, key, me.ID)
-	if err != nil {
-		return err
-	}
-	clear(newKey)
-	fmt.Fprintf(e.stdout, "removed %s; vault key rotated and every entry re-encrypted\n", m.Name)
-	if len(dropped) > 0 {
-		fmt.Fprintf(e.stdout, "YubiKey wraps removed (re-add with `layer pass yubikey add`): %s\n", strings.Join(dropped, ", "))
-	}
-	return nil
-}
-
-// vaultKey opens the vault with this desktop's unlocker, saying on stderr
-// what protects it.
-func vaultKey(r pass.Records, e *passEnv) ([]byte, error) {
-	wraps := pass.LoadWraps(r)
-	vault := pass.CurrentVault(wraps)
-	if vault == "" {
-		return nil, errors.New("no vault yet: run `layer pass init`")
-	}
-	u := e.unlocker()
-	key, err := u.Unlock(wraps, vault)
-	if err != nil {
-		return nil, err
-	}
-	fmt.Fprintf(e.stderr, "vault opened with %s\n", u.Protection())
-	return key, nil
-}
+// vaultKey opens Pass's vault with this desktop's unlocker, saying on
+// stderr what protects it.
+func vaultKey(r pass.Records, e *passEnv) ([]byte, error) { return passVault.key(r, e) }
 
 func passLs(r pass.Records, args []string, e *passEnv) error {
 	flat := false

@@ -38,7 +38,7 @@ type testEnv struct {
 func newTestEnv(t *testing.T) *testEnv {
 	te := &testEnv{out: &bytes.Buffer{}}
 	e := defaultPassEnv()
-	e.ident = pass.TestIdentityFile{Dir: filepath.Join(t.TempDir(), "pass")}
+	e.ident = pass.TestIdentityFile(filepath.Join(t.TempDir(), "pass"))
 	e.stderr = &bytes.Buffer{}
 	e.stdout = te.out
 	e.clip = func(v string) error { te.clipped = v; return nil }

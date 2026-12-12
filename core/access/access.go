@@ -97,7 +97,7 @@ func Default(admin string) *Policy {
 		Namespaces: map[string][]string{},
 	}
 	for prefix, owner := range map[string]string{
-		"totp.account/": Codes, "totp.usage/": Codes, "pass.": Pass, "antennapod.": AntennaPod, "voice.": Voice,
+		"totp.account/": Codes, "totp.usage/": Codes, "totp.wrap/": Codes, "totp.member/": Codes, "pass.": Pass, "antennapod.": AntennaPod, "voice.": Voice,
 	} {
 		p.Reserved[prefix] = owner
 		p.Reserved["_meta.coll/"+prefix] = owner
