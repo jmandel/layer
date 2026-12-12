@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"syscall"
@@ -30,8 +31,12 @@ import (
 // 0700 directory) instead of asking for a touch; it serves only processes of
 // the same user (SO_PEERCRED). `layer helpers` runs one for the helpers' run.
 //
-// It serves record reads and writes, sync and compaction only. Adding or
-// removing devices and changing the vault always take their own unlock.
+// It serves record reads and writes, sync and compaction. With `layer
+// unlock --vaults` (opt-in) it also holds this desktop's Pass and Codes
+// vault identities from device.keyguard, opened by the same PIN + touch,
+// and runs `pass`, `codes` and `trash` for the owner (never a helper) in
+// that window (vaultwindow.go). Adding or removing devices and changing the
+// keyguard always take their own unlock.
 
 var agentCommands = map[string]bool{"get": true, "ls": true, "set": true, "del": true, "devices": true, "sync": true, "compact": true}
 
@@ -57,6 +62,11 @@ type agentRequest struct {
 	// this guards against mistakes, as LAYER_PRINCIPAL does without an agent.
 	Principal string `json:"principal,omitempty"`
 	Proof     *proof `json:"proof,omitempty"`
+	// Stdin is what a vault command reads (pass insert), read by the client.
+	Stdin []byte `json:"stdin,omitempty"`
+	// Answer is the client's reply ("y" or "n") to a vault command's y/N
+	// question (approve, revoke), after a response with Confirm.
+	Answer string `json:"answer,omitempty"`
 }
 
 // who is the principal a request runs as (none: the owner, as without
@@ -80,6 +90,17 @@ type agentResponse struct {
 	Err   string        `json:"err,omitempty"`
 	Usage bool          `json:"usage,omitempty"`
 	Touch *touchRequest `json:"touch,omitempty"`
+	// For vault commands (vaultwindow.go): Stderr is the command's stderr;
+	// Clip is a value for the client to copy to its clipboard; Confirm says
+	// Out ends at a y/N question (resend with Answer); Fallback says the
+	// window doesn't serve it (vaults closed), so the client unlocks for
+	// the command itself.
+	Stderr   string `json:"stderr,omitempty"`
+	Clip     string `json:"clip,omitempty"`
+	Confirm  bool   `json:"confirm,omitempty"`
+	Fallback bool   `json:"fallback,omitempty"`
+	// Vaults (from _status) names the vault identities the agent holds.
+	Vaults []string `json:"vaults,omitempty"`
 }
 
 // touchRequest asks the client for a touch proof over Challenge.
@@ -161,10 +182,15 @@ type agent struct {
 	touchedAt time.Time
 	challenge []byte
 	issued    time.Time
+	// vaults are the vault identity secrets (by vault name) held for an
+	// `unlock --vaults` window; nil otherwise. Wiped by stop.
+	vaults map[string][]byte
 }
 
-// startAgent serves s on a socket at path until d passes or stop.
-func startAgent(s *session, path string, d time.Duration) (*agent, error) {
+// startAgent serves s on a socket at path until d passes or stop. vaults
+// (may be nil) are vault identity secrets to hold for the window; the agent
+// owns them and wipes them when it stops.
+func startAgent(s *session, path string, d time.Duration, vaults map[string][]byte) (*agent, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, err
 	}
@@ -185,7 +211,13 @@ func startAgent(s *session, path string, d time.Duration) (*agent, error) {
 		return nil, err
 	}
 	os.Chmod(path, 0o600)
-	a := &agent{s: s, l: l, path: path, uid: os.Getuid(), until: time.Now().Add(d), ln: ln, done: make(chan struct{})}
+	for _, v := range vaults {
+		keyguard.Lock(v)
+	}
+	if len(vaults) == 0 {
+		vaults = nil
+	}
+	a := &agent{s: s, l: l, path: path, uid: os.Getuid(), until: time.Now().Add(d), ln: ln, done: make(chan struct{}), vaults: vaults}
 	time.AfterFunc(d, a.stop)
 	go a.serve()
 	return a, nil
@@ -197,6 +229,10 @@ func (a *agent) stop() {
 		os.Remove(a.path)
 		a.mu.Lock()
 		a.s.close()
+		for _, v := range a.vaults {
+			keyguard.Wipe(v)
+		}
+		a.vaults = nil
 		a.mu.Unlock()
 		close(a.done)
 	})
@@ -235,10 +271,19 @@ func (a *agent) do(req agentRequest) agentResponse {
 	cmd, args := req.Args[0], req.Args[1:]
 	switch cmd {
 	case "_lock":
+		a.mu.Lock()
+		open := a.vaults != nil
+		a.mu.Unlock()
 		go a.stop()
+		if open {
+			return agentResponse{Out: "locked; vaults closed\n"}
+		}
 		return agentResponse{Out: "locked\n"}
 	case "_status":
-		return agentResponse{Out: fmt.Sprintf("unlocked until %s (agent pid %d)\n", a.until.Format("15:04:05"), os.Getpid())}
+		return a.status()
+	}
+	if vaultCommands[cmd] {
+		return a.doVault(req)
 	}
 	if !agentCommands[cmd] {
 		return agentResponse{Err: cmd + " is not available through the unlock agent; run it after 'layer lock'"}
@@ -377,10 +422,13 @@ func parseFor(fs *flag.FlagSet) *time.Duration {
 	return fs.Duration("for", 10*time.Minute, "how long to stay unlocked (max 12h)")
 }
 
-// cmdUnlock unwraps the key (PIN + touch) and hands it to a detached agent.
+// cmdUnlock unwraps the key (PIN + touch) and hands it to a detached agent;
+// with --vaults also this desktop's vault identities, opened by the same
+// unlock.
 func cmdUnlock(args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("unlock", flag.ContinueOnError)
 	d := parseFor(fs)
+	vaults := fs.Bool("vaults", false, "also open the Pass and Codes vaults: pass, codes and trash run without PIN or touch for the window")
 	if fs.Parse(args) != nil || fs.NArg() != 0 || *d <= 0 || *d > 12*time.Hour {
 		return errUsage
 	}
@@ -390,6 +438,9 @@ func cmdUnlock(args []string, out io.Writer) error {
 	}
 	if resp, err := call(path, agentRequest{Args: []string{"_status"}}); err == nil {
 		fmt.Fprint(out, "already ", resp.Out)
+		if *vaults && len(resp.Vaults) == 0 {
+			return errors.New("this window has the vaults closed: 'layer lock', then 'layer unlock --vaults'")
+		}
 		return nil
 	}
 	c, err := loadConfig()
@@ -401,6 +452,20 @@ func cmdUnlock(args []string, out io.Writer) error {
 		return err
 	}
 	defer s.close()
+	keys := map[string][]byte{agentDeviceKey: s.secret}
+	var names []string
+	if *vaults {
+		ids, err := s.vaultIdentities()
+		if err != nil {
+			return err
+		}
+		defer wipeAll(ids)
+		for n, v := range ids {
+			keys[n] = v
+			names = append(names, n)
+		}
+		sort.Strings(names)
+	}
 	exe, err := os.Executable()
 	if err != nil {
 		return err
@@ -418,7 +483,9 @@ func cmdUnlock(args []string, out io.Writer) error {
 	if err := child.Start(); err != nil {
 		return err
 	}
-	stdin.Write(s.secret)
+	frame := frameKeys(keys)
+	stdin.Write(frame)
+	keyguard.Wipe(frame)
 	stdin.Close()
 	line, _ := bufio.NewReader(stdout).ReadString('\n')
 	if strings.TrimSpace(line) != "ready" {
@@ -426,11 +493,63 @@ func cmdUnlock(args []string, out io.Writer) error {
 		return fmt.Errorf("unlock agent did not start: %s", strings.TrimSpace(line))
 	}
 	child.Process.Release()
-	fmt.Fprintf(out, "unlocked for %s (until %s); 'layer lock' ends it sooner\n", *d, time.Now().Add(*d).Format("15:04"))
+	until := time.Now().Add(*d).Format("15:04")
+	fmt.Fprintf(out, "unlocked for %s (until %s); 'layer lock' ends it sooner\n", *d, until)
+	if *vaults {
+		fmt.Fprintf(out, "vaults open until %s (%s): layer pass, codes and trash run without PIN or touch\n", until, strings.Join(names, ", "))
+	}
 	return nil
 }
 
-// cmdAgent is the detached agent started by cmdUnlock: the key arrives on stdin.
+// agentDeviceKey names the device secret among the keys cmdUnlock hands
+// the agent; the others are vault identities, by vault name.
+const agentDeviceKey = "device"
+
+// frameKeys encodes named keys as "<name> <length>\n<bytes>" each, for the
+// agent's stdin (no encoder buffers left holding copies). The caller wipes
+// the result.
+func frameKeys(keys map[string][]byte) []byte {
+	n := 0
+	for k, v := range keys {
+		n += len(k) + len(v) + 24
+	}
+	b := make([]byte, 0, n)
+	for k, v := range keys {
+		b = fmt.Appendf(b, "%s %d\n", k, len(v))
+		b = append(b, v...)
+	}
+	return b
+}
+
+// unframeKeys parses frameKeys' encoding into fresh buffers.
+func unframeKeys(b []byte) (map[string][]byte, error) {
+	keys := map[string][]byte{}
+	for len(b) > 0 {
+		i := bytes.IndexByte(b, '\n')
+		if i < 0 {
+			wipeAll(keys)
+			return nil, errors.New("bad key frame")
+		}
+		var name string
+		var n int
+		if _, err := fmt.Sscanf(string(b[:i]), "%s %d", &name, &n); err != nil || n < 0 || n > len(b)-i-1 {
+			wipeAll(keys)
+			return nil, errors.New("bad key frame")
+		}
+		keys[name] = append([]byte(nil), b[i+1:i+1+n]...)
+		b = b[i+1+n:]
+	}
+	return keys, nil
+}
+
+func wipeAll(keys map[string][]byte) {
+	for _, v := range keys {
+		keyguard.Wipe(v)
+	}
+}
+
+// cmdAgent is the detached agent started by cmdUnlock: the keys arrive on
+// stdin (frameKeys).
 func cmdAgent(args []string) error {
 	fs := flag.NewFlagSet("agent", flag.ContinueOnError)
 	d := parseFor(fs)
@@ -442,25 +561,45 @@ func cmdAgent(args []string) error {
 	if err := keyguard.Harden(); err != nil {
 		return fail(err)
 	}
-	secret, err := io.ReadAll(io.LimitReader(os.Stdin, 1<<16))
+	buf := make([]byte, 1<<16)
+	keyguard.Lock(buf)
+	n, err := io.ReadFull(os.Stdin, buf)
+	if err != nil && !errors.Is(err, io.ErrUnexpectedEOF) {
+		keyguard.Wipe(buf)
+		return fail(err)
+	}
+	keys, err := unframeKeys(buf[:n])
+	keyguard.Wipe(buf)
 	if err != nil {
 		return fail(err)
 	}
+	secret := keys[agentDeviceKey]
+	delete(keys, agentDeviceKey)
 	c, err := loadConfig()
 	if err != nil {
+		wipeAll(keys)
 		return fail(err)
 	}
 	v, err := keyguard.Load(homeFile(guardFile))
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		wipeAll(keys)
 		return fail(err)
+	}
+	for name := range keys {
+		if v == nil || v.Identities[name] == nil {
+			wipeAll(keys)
+			return fail(fmt.Errorf("no %s identity in device.keyguard", name))
+		}
 	}
 	s, err := sessionFrom(c, v, secret)
 	if err != nil {
+		wipeAll(keys)
 		return fail(err)
 	}
-	a, err := startAgent(s, *path, *d)
+	a, err := startAgent(s, *path, *d, keys)
 	if err != nil {
 		s.close()
+		wipeAll(keys)
 		return fail(err)
 	}
 	fmt.Println("ready")

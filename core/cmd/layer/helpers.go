@@ -64,7 +64,7 @@ func cmdHelpers(args []string, out io.Writer) error {
 		return err
 	}
 	defer os.RemoveAll(tmp)
-	a, err := startAgent(s, filepath.Join(tmp, "agent.sock"), time.Hour)
+	a, err := startAgent(s, filepath.Join(tmp, "agent.sock"), time.Hour, nil)
 	if err != nil {
 		s.close()
 		return err

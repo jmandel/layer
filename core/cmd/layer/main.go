@@ -15,7 +15,8 @@
 //
 // Commands that need the key load it in their own short-lived process, which
 // wipes it on exit; with device.keyguard that takes a PIN and a touch, unless
-// a `layer unlock --for` agent is running.
+// a `layer unlock --for` agent is running (for pass, codes and trash only if
+// it was started with --vaults).
 package main
 
 import (
@@ -96,7 +97,9 @@ const usageText = `usage: layer <command> [args]
   key list | key remove SLOT [--recovery]
   key recovery-code                            add or replace the recovery code
   key unwrap                                   write device.key back (rollback)
-  unlock [--for 10m] | lock | status           optional key-holding agent
+  unlock [--for 10m] [--vaults] | lock | status
+                                               optional key-holding agent; --vaults also
+                                               serves pass, codes and trash in the window
   helpers [--dir DIR]                          run the helpers once, unlocked
 `
 
@@ -163,12 +166,8 @@ func run(cmd string, args []string, out io.Writer) error {
 		return cmdHelpers(args, out)
 	case "access":
 		return cmdAccess(args)
-	case "pass":
-		return withSession(func(s *session, l *core.Layer) error { return cmdPass(l, args, s.passEnv(out)) })
-	case "codes":
-		return withSession(func(s *session, l *core.Layer) error { return cmdCodes(l, args, s.codesEnv(out)) })
-	case "trash":
-		return withSession(func(s *session, l *core.Layer) error { return cmdTrash(l, args, out) })
+	case "pass", "codes", "trash":
+		return vaultCommand(cmd, args, out)
 	case "set", "get", "ls", "del", "devices", "add", "remove", "sync", "compact":
 		return keyed(cmd, args, out)
 	}

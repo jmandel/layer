@@ -145,7 +145,7 @@ func TestAgent(t *testing.T) {
 	dir, _ := os.MkdirTemp("", "la") // socket paths must be short
 	t.Cleanup(func() { os.RemoveAll(dir) })
 	sock := filepath.Join(dir, "agent.sock")
-	a, err := startAgent(s, sock, time.Minute)
+	a, err := startAgent(s, sock, time.Minute, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

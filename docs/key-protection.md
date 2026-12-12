@@ -66,9 +66,16 @@ YubiKey-protected".
   helpers` does the same for the length of its run). Any process of the
   owner's can ask it to read and write records, sync and compact; it carries
   the caller's `LAYER_PRINCIPAL`, but a process can leave that unset and act
-  as the owner. The agent never adds or removes devices, never changes the
-  keyguard, holds no vault identity and doesn't run `pass`, `codes` or
-  `trash`; those always take their own PIN + touch.
+  as the owner. The agent never adds or removes devices and never changes
+  the keyguard. By default it holds no vault identity and doesn't run
+  `pass`, `codes` or `trash`; those take their own PIN + touch.
+- **The same, in a vault window.** `layer unlock --for 10m --vaults`
+  (opt-in) also hands the agent woodear's Pass and Codes identities, so
+  for that window any process of the owner's that leaves `LAYER_PRINCIPAL`
+  unset can read every password and 2FA secret, and approve or revoke vault
+  members, without a touch. The identities never leave the agent (it
+  returns command output, not keys); they are wiped at expiry or `layer
+  lock`. A helper principal is refused.
 - **A trojaned shell.** Code running as `jmandel` can change `~/.bashrc` or
   `PATH` so the next `layer` you type is a fake that captures the
   `hmac-secret` or the keys when you enter the PIN and touch. The real
@@ -322,6 +329,18 @@ layer pass show example/bank          # PIN + touch
 - For a run of record commands: `layer unlock --for 10m`, then the
   commands, then `layer lock` (limit 12 h, default no agent). `pass`,
   `codes`, `trash`, `add`, `remove` and `key` still unlock themselves.
+- For a run of vault commands too: `layer unlock --for 10m --vaults` (one
+  PIN + touch). Until it ends, `layer pass ...`, `layer codes ...` and
+  `layer trash` take no PIN or touch, and each prints one stderr line,
+  `vault opened via unlock window (until 15:42)` (or `via unlock window
+  (until 15:42); vault not opened` for `ls`, `members`, `trash`).
+  `layer status` shows `vaults open until 15:42:07 (codes, pass)` or
+  `vaults closed`; `layer lock` ends both and prints `locked; vaults
+  closed`. A window opened without `--vaults` can't gain them: `layer lock`,
+  then unlock again. `layer pass request` / `layer codes request` for a
+  vault woodear hasn't joined still take their own PIN + touch (sealing a
+  new identity needs the keyguard's data key, which the agent doesn't
+  hold). `add`, `remove` and `key` always unlock themselves.
 - **Helpers** (e.g. `fetch-logos`, new Codes logos): `layer helpers` (one
   PIN + touch) runs `tools/helpers/*` once, each as `helper:<name>` with
   only its grants (`layer access`). While a `layer unlock` agent runs, the

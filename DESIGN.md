@@ -101,7 +101,7 @@ nothing in Codes'. Details: [docs/codes-vault.md](docs/codes-vault.md),
 | Phone device key | layer app | encrypted by an Android Keystore (StrongBox if present) key; usable without the user, so background sync works |
 | Desktop device key | `device.keyguard` in `~/.local/share/layer` on woodear (`core/keyguard`) | sealed (AES-256-GCM) under a data key wrapped once per enrolled YubiKey by HKDF of its FIDO2 `hmac-secret` (PIN + touch), plus an optional recovery code. Unwrapped only inside a short-lived, non-dumpable `layer` command (or an optional `layer unlock --for` agent); `layer serve` is a keyless relay run as the `layer` system user. A plaintext `device.key` (0600) remains for scratch homes and until `layer key migrate` ([docs/key-protection.md](docs/key-protection.md)) |
 | Phone vault identity | Pass / Codes | encrypted by a Keystore key that needs fingerprint or PIN |
-| Desktop vault identity | `device.keyguard`, one per vault | sealed under the same data key as the device key, each with its own HKDF salt and label, so the command's one PIN + touch opens both. Without `device.keyguard` (scratch homes, tests): a test-grade 0600 file, labelled as such |
+| Desktop vault identity | `device.keyguard`, one per vault | sealed under the same data key as the device key, each with its own HKDF salt and label, so the command's one PIN + touch opens both. In memory only inside that command, or, opt-in, in a `layer unlock --for N --vaults` agent (mlocked, non-dumpable, owner-only socket, refused to helpers, wiped at expiry or `layer lock`); a plain `layer unlock` never holds them. Without `device.keyguard` (scratch homes, tests): a test-grade 0600 file, labelled as such |
 
 ### Post-quantum
 
@@ -116,7 +116,7 @@ nothing in Codes'. Details: [docs/codes-vault.md](docs/codes-vault.md),
 
 No current YubiKey does ML-KEM, so woodear's post-quantum private keys (its
 device key and vault identities) are in memory while a command (or an unlock
-agent) uses them; at rest they are wrapped only with symmetric crypto
+agent; vault identities only with `--vaults`) uses them; at rest they are wrapped only with symmetric crypto
 (AES-256-GCM under HKDF-SHA256 of the 256-bit `hmac-secret`). FIDO2's PIN
 protocol runs ECDH P-256 over USB inside woodear, never on a network.
 Revisit when PQ-capable YubiKeys ship.
