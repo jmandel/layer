@@ -212,7 +212,11 @@ func (v vaultCmd) key(r vault.Records, e *passEnv) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	fmt.Fprintf(e.stderr, "vault opened with %s\n", u.Protection())
+	if w, ok := u.(*windowIdentity); ok {
+		fmt.Fprintln(e.stderr, w.openedNote())
+	} else {
+		fmt.Fprintf(e.stderr, "vault opened with %s\n", u.Protection())
+	}
 	return key, nil
 }
 

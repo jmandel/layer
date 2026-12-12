@@ -71,6 +71,9 @@ type passEnv struct {
 	unlocker func() vault.Unlocker
 	clip     func(string) error
 	now      func() time.Time
+	// confirm, if set, answers y/N questions instead of reading stdin (an
+	// unlock window asks the client).
+	confirm func() bool
 }
 
 func defaultPassEnv() *passEnv {
@@ -386,6 +389,9 @@ func passGenerate(r pass.Records, args []string, e *passEnv) error {
 
 // confirm asks "[y/N]" on stdout and reads the answer from stdin.
 func confirm(e *passEnv) bool {
+	if e.confirm != nil {
+		return e.confirm()
+	}
 	fmt.Fprint(e.stdout, "[y/N] ")
 	line, _ := bufio.NewReader(e.stdin).ReadString('\n')
 	a := strings.ToLower(strings.TrimSpace(line))

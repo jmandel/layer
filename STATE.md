@@ -59,7 +59,9 @@
   identities sealed under the same data key (own salt each), so one
   assertion per command opens both. Keys live only in short-lived,
   non-dumpable commands (optional `layer unlock --for` agent, same-uid
-  socket, carries `LAYER_PRINCIPAL`). `layer serve` is a keyless relay run
+  socket, carries `LAYER_PRINCIPAL`; with opt-in `--vaults` it also holds
+  the vault identities and serves `pass`/`codes`/`trash` to the owner, not
+  helpers). `layer serve` is a keyless relay run
   as the `layer` system user from `/var/lib/layer` (accepts segments and
   checkpoints, phone-written ones included, from known non-removed authors
   unread; only woodear's device may prune). `layer key
