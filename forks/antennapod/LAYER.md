@@ -23,10 +23,12 @@ AntennaPod needs JDK 21 and its own Gradle (9.x, AGP 9). From `forks/antennapod`
     # → app/build/outputs/apk/free/debug/app-free-debug.apk
     JAVA_HOME=/usr/lib/jvm/java-21-openjdk ./gradlew :layer:sync:testFreeDebugUnitTest
 
-Debug builds are the ones to install. They are signed with
-`~/.android/debug.keystore`, like the layer app; the layer's provider only
-admits apps signed with the same key. (Release builds are set to the debug key
-too.) The free flavour has no Google services; play works the same.
+Debug builds are the ones to install. Like every layer app, each APK is
+re-signed with the layer key plus its rotation lineage by the
+`dev.mandel.layer-signing` plugin (the monorepo's `docs/signing.md`); the
+layer's provider only admits apps signed with that key. The build fails if
+`~/.config/layer-signing` is missing. The free flavour has no Google services;
+play works the same.
 
 ## What changed, file by file
 
@@ -36,7 +38,7 @@ New, fork-only:
 |---|---|
 | `layer/client/build.gradle` | Builds `android/client` (the shared layer client library) from its sources in place, with this project's AGP 9 and built-in Kotlin. Its own build file targets the main `android/` build (AGP 8, separate Kotlin plugin), so the fork can't include it directly; only this build file is fork-specific, the code isn't copied. |
 | `layer/sync/` | The sync bridge (Kotlin, package `dev.mandel.antennapod.layer`): `LayerSync` (passes, triggers, applying changes), `Merge.kt` (three-way merge, sort keys; pure, unit-tested), `Store.kt` (record ids, per-collection base files), `LayerSyncQueue` (hook, below), `Screens` (on-screen sync). |
-| `layer/fork.gradle` | Application id, app name, provider authority, minSdk 29 (the client library's), debug signing for release, and the `:layer:sync` dependency. |
+| `layer/fork.gradle` | Application id, app name, provider authority, minSdk 29 (the client library's), debug signing for release (re-signed by the plugin anyway), and the `:layer:sync` dependency. |
 | `net/common/.../UserAgentChoiceInterceptor.java` | The user-agent setting. |
 | `LAYER.md` | This file. |
 
@@ -44,8 +46,8 @@ Upstream files touched (each a line or a few):
 
 | File | Change |
 |---|---|
-| `settings.gradle` | `include ':layer:client'`, `include ':layer:sync'` |
-| `app/build.gradle` | `apply from: "../layer/fork.gradle"` at the end |
+| `settings.gradle` | `include ':layer:client'`, `include ':layer:sync'`; `includeBuild('../../tools/layer-signing')` in `pluginManagement` |
+| `app/build.gradle` | `apply from: "../layer/fork.gradle"` at the end; plugin `dev.mandel.layer-signing` |
 | `app/.../ClientConfigurator.java` | `SynchronizationQueue.setInstance(LayerSync.start(context, new SynchronizationQueueImpl(context)))` (+ import) |
 | `net/common/.../AntennapodHttpClient.java` | adds `UserAgentChoiceInterceptor` as a network interceptor |
 | `storage/preferences/.../UserPreferences.java` | `PREF_USER_AGENT`, `getUserAgentMode()` |

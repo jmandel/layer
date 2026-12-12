@@ -1,5 +1,6 @@
 plugins {
   id("com.android.application")
+  id("dev.mandel.layer-signing")
   kotlin("android")
 }
 
@@ -10,7 +11,7 @@ android {
 
   defaultConfig {
     applicationId = "com.dingdong"
-    minSdk = 26
+    minSdk = 28
     targetSdk = 35
     versionCode = 1
     versionName = "1.0"

@@ -1,5 +1,6 @@
 plugins {
     id("com.android.application")
+    id("dev.mandel.layer-signing")
 }
 
 android {

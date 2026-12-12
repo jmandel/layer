@@ -6,7 +6,8 @@ each book's place, playback speed and bookmarks in the layer, so the other phone
 continues where this one stopped.
 
 It installs beside the upstream Voice as **Voice L** (`dev.mandel.voice`), signed
-with the default debug keystore like the other layer apps.
+with the layer key like the other layer apps (the `dev.mandel.layer-signing`
+plugin re-signs every APK; see the monorepo's `docs/signing.md`).
 
 ## Changes to upstream files
 
@@ -14,8 +15,8 @@ Keep these few, so `git subtree pull` merges cleanly. Each is marked `layer fork
 
 | File | Change |
 |---|---|
-| `settings.gradle.kts` | at the end: `include(":layer")`; build scans never published (they carry local paths) |
-| `app/build.gradle.kts` | `applicationId = "dev.mandel.voice"`; `implementation(projects.layer)` |
+| `settings.gradle.kts` | at the end: `include(":layer")`; build scans never published (they carry local paths); `includeBuild("../../tools/layer-signing")` in `pluginManagement` |
+| `app/build.gradle.kts` | `applicationId = "dev.mandel.voice"`; `implementation(projects.layer)`; plugin `dev.mandel.layer-signing` |
 | `app/src/main/res/xml/shortcuts.xml` | launcher shortcut targets `dev.mandel.voice` |
 
 ## New files

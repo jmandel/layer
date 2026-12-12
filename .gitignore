@@ -2,3 +2,11 @@ android/app/libs/*.aar
 .claude/
 .kotlin/
 android/vault/libs/*.aar
+tools/layer-signing/build/
+tools/layer-signing/.gradle/
+# Signing secrets live in ~/.config/layer-signing (docs/signing.md), never here.
+*.p12
+*.jks
+*.keystore
+layer-signing/password
+lineage*.bin

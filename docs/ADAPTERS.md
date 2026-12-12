@@ -52,9 +52,14 @@ client's code.
   `forks/antennapod/layer/client/build.gradle` and Voice's `layer` module).
 - **Identity.** Give a fork its own `applicationId` and name (`dev.mandel.*`,
   "… L") so it installs beside the upstream app, which stays as the fallback.
-- **Signing.** Sign with the same key as the layer app (the debug keystore,
-  for now). The provider is guarded by a signature permission. The client's
-  manifest requests it and declares package visibility.
+- **Signing.** Sign with the layer key, like every app here: add
+  `includeBuild(".../tools/layer-signing")` to the build's settings
+  `pluginManagement` and `id("dev.mandel.layer-signing")` to the app module's
+  `plugins`, and keep minSdk ≥ 28. The plugin re-signs every APK with the key
+  in `~/.config/layer-signing` plus its rotation lineage, and fails the build
+  if the key is missing ([signing.md](signing.md)). The provider is guarded by
+  a signature permission. The client's manifest requests it and declares
+  package visibility.
 - **On screen.** Attach a `LayerSession` to every activity, and call
   `session.active()` from `dispatchTouchEvent`. A fork can attach to every
   activity from `ActivityLifecycleCallbacks` without editing upstream
@@ -270,7 +275,7 @@ podcast episodes): their state waits in the layer.
 
 - [ ] What syncs, what stays per device, what's a woodear helper
 - [ ] Collections and shapes (§2); ids stable across devices
-- [ ] Client wired, own app id, same signing key, `LayerSession` on every activity
+- [ ] Client wired, own app id, layer signing plugin, `LayerSession` on every activity
 - [ ] Namespaces declared in the manifest (with `_meta.coll/<prefix>`)
 - [ ] Secrets (passwords, TOTP seeds, tokens) sealed with a vault, not just layer encryption (§3)
 - [ ] `describe` for deletable collections; Undo in the app

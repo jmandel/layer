@@ -10,8 +10,10 @@ android {
 
     buildTypes {
         debug {
-            // Same id for debug builds: these are the builds that get installed,
-            // signed with ~/.android/debug.keystore like the layer app.
+            // Same id for debug builds: these are the builds that get installed.
+            // Every variant is re-signed with the layer key + lineage by the
+            // dev.mandel.layer-signing plugin (app/build.gradle; the monorepo's
+            // docs/signing.md); the layer's provider only admits that key.
             applicationIdSuffix = null
             resValue "string", "app_name", "AntennaPod L"
             resValue "string", "provider_authority", "dev.mandel.antennapod.provider"
@@ -19,7 +21,7 @@ android {
         release {
             resValue "string", "app_name", "AntennaPod L"
             resValue "string", "provider_authority", "dev.mandel.antennapod.provider"
-            // The layer's provider only admits apps signed with the layer app's key.
+            // Any key will do here: dev.mandel.layer-signing re-signs the APK.
             signingConfig signingConfigs.debug
         }
     }
