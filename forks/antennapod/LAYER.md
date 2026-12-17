@@ -1,13 +1,19 @@
 # AntennaPod L: the layer fork
 
-Upstream AntennaPod 3.13.0 (`git subtree`, squashed) with three additions:
+Upstream AntennaPod 3.13.0 (`git subtree`, squashed) with these additions:
 
 - **Layer sync**: subscriptions, episode progress and the queue are kept in
   the layer (see the monorepo's DESIGN.md), so both phones and woodear share
   them.
-- **User agent setting**: Settings → Downloads → User agent: AntennaPod
-  default, none, or a desktop Chrome string. Some podcast hosts insert
-  different (or fewer) ads depending on the user agent.
+- **User agent setting**: Settings → Downloads → User agent. Default: no
+  User-Agent header, retried once with AntennaPod's if the server refuses.
+  Simplecast (NYT, Freakonomics, NPR) then serves the file without ads.
+  Applies to feed refreshes, downloads, images and streaming (below).
+- **Inserted-audio removal**: after an MP3 download, ads the host spliced into
+  the file are cut out when the stream shows unambiguously where they are
+  (below). Settings → Downloads → Remove inserted audio, on by default.
+- **Position-sync guard**: synced positions carry the duration of the file they
+  were measured in and only apply to a file of about the same length.
 - **Media browser progress**: episode items from the media browser carry
   played state and position (below), for Nightstand and Android Auto.
 
@@ -21,7 +27,11 @@ AntennaPod needs JDK 21 and its own Gradle (9.x, AGP 9). From `forks/antennapod`
     echo "sdk.dir=$HOME/Android/Sdk" > local.properties   # once
     JAVA_HOME=/usr/lib/jvm/java-21-openjdk ./gradlew :app:assembleFreeDebug
     # → app/build/outputs/apk/free/debug/app-free-debug.apk
-    JAVA_HOME=/usr/lib/jvm/java-21-openjdk ./gradlew :layer:sync:testFreeDebugUnitTest
+    JAVA_HOME=/usr/lib/jvm/java-21-openjdk ./gradlew :layer:sync:testFreeDebugUnitTest \
+        :layer:adcut:test :net:common:testFreeDebugUnitTest
+
+To measure the cutter on files: `javac -d out layer/adcut/src/main/java/dev/mandel/antennapod/adcut/*.java`,
+then `java -cp out dev.mandel.antennapod.adcut.Main FILE...` (prints the plan) or `... Main cut IN OUT`.
 
 Debug builds are the ones to install. Like every layer app, each APK is
 re-signed with the layer key plus its rotation lineage by the
@@ -39,21 +49,151 @@ New, fork-only:
 | `layer/client/build.gradle` | Builds `android/client` (the shared layer client library) from its sources in place, with this project's AGP 9 and built-in Kotlin. Its own build file targets the main `android/` build (AGP 8, separate Kotlin plugin), so the fork can't include it directly; only this build file is fork-specific, the code isn't copied. |
 | `layer/sync/` | The sync bridge (Kotlin, package `dev.mandel.antennapod.layer`): `LayerSync` (passes, triggers, applying changes), `Merge.kt` (three-way merge, sort keys; pure, unit-tested), `Store.kt` (record ids, per-collection base files), `LayerSyncQueue` (hook, below), `Screens` (on-screen sync). |
 | `layer/fork.gradle` | Application id, app name, provider authority, minSdk 29 (the client library's), debug signing for release (re-signed by the plugin anyway), and the `:layer:sync` dependency. |
-| `net/common/.../UserAgentChoiceInterceptor.java` | The user-agent setting. |
+| `net/common/.../UserAgentChoiceInterceptor.java` | The user-agent setting and its fallback (application interceptor + `Apply` network interceptor); test `UserAgentChoiceInterceptorTest` |
+| `layer/adcut/` | Inserted-audio removal, plain Java (no Android): `Mp3Stream` (frame parser), `InsertedAudio` (the heuristic), `XingTag`, `Id3`, `AdRemover` (atomic rewrite), `Main` (command line for measuring); `AdRemoverTest` |
+| `net/download/service/.../episode/InsertedAudioStep.java` | Runs `AdRemover` on a finished download and words the download-log line |
 | `LAYER.md` | This file. |
 
 Upstream files touched (each a line or a few):
 
 | File | Change |
 |---|---|
-| `settings.gradle` | `include ':layer:client'`, `include ':layer:sync'`; `includeBuild('../../tools/layer-signing')` in `pluginManagement` |
+| `settings.gradle` | `include ':layer:client'`, `include ':layer:sync'`, `include ':layer:adcut'`; `includeBuild('../../tools/layer-signing')` in `pluginManagement` |
 | `app/build.gradle` | `apply from: "../layer/fork.gradle"` at the end; plugin `dev.mandel.layer-signing` |
 | `app/.../ClientConfigurator.java` | `SynchronizationQueue.setInstance(LayerSync.start(context, new SynchronizationQueueImpl(context)))` (+ import) |
-| `net/common/.../AntennapodHttpClient.java` | adds `UserAgentChoiceInterceptor` as a network interceptor |
-| `storage/preferences/.../UserPreferences.java` | `PREF_USER_AGENT`, `getUserAgentMode()` |
-| `ui/preferences/res/xml/preferences_downloads.xml`, `res/values/arrays.xml` | the list preference and its values |
-| `ui/i18n/res/values/strings.xml` | five English strings (no translations) |
+| `net/common/.../AntennapodHttpClient.java` | adds `UserAgentChoiceInterceptor` (application) and `UserAgentChoiceInterceptor.Apply` (network) |
+| `storage/preferences/.../UserPreferences.java` | `PREF_USER_AGENT`, `getUserAgentMode()` (default `auto`), `PREF_REMOVE_INSERTED_AUDIO`, `isRemoveInsertedAudio()` |
+| `ui/preferences/res/xml/preferences_downloads.xml`, `res/values/arrays.xml` | the user-agent list (with `auto`) and the inserted-audio switch |
+| `ui/i18n/res/values/strings.xml` | English strings for both settings and the download-log lines (no translations) |
+| `net/download/service/build.gradle`, `.../MediaDownloadedHandler.java` | depends on `:layer:adcut`; runs `InsertedAudioStep` before size and duration are read, puts its line into the download result |
+| `app/.../DownloadLogDetailsDialog.java` | shows a successful download's detail line (what was cut) |
+| `playback/service/.../ExoPlayerUtils.java`, `playback/service/build.gradle`, `gradle/libs.versions.toml` | streaming goes through `OkHttpDataSource` on AntennaPod's OkHttp client (without its HTTP cache), so it gets the user-agent setting, proxy and fallback; adds `media3-datasource-okhttp` |
 | `playback/base/.../MediaItemAdapter.java` | progress extras on browse items (next section) |
+
+## User agent
+
+`UserAgentChoiceInterceptor` modes (`prefUserAgent`):
+
+| Value | Sends | Fallback |
+|---|---|---|
+| `auto` (default) | no User-Agent header | if a GET/HEAD gets an HTTP status ≥ 400 or a 2xx `text/html` page, sent once more with AntennaPod's agent |
+| `default` | `AntennaPod/<version>` | none |
+| `none` | no header | none |
+| `browser` | desktop Chrome string | none |
+
+The application interceptor tags the request with the chosen agent (a typed
+OkHttp tag, kept across redirects); the network interceptor `Apply` sets or
+removes the header after OkHttp's bridge would have added `okhttp/…`. Podcast
+Index requests keep AntennaPod's agent. Streaming uses the same client, so it
+follows the setting too (`ExoPlayerUtils`; the legacy `ExoPlayerWrapper`, used
+only by the disabled pre-Media3 player, still sends AntennaPod's agent).
+
+Measured 2026-12-17 (curl, one location; table below): without a User-Agent,
+simplecast's stitcher (NYT, Freakonomics, and NPR, whose enclosures redirect to
+npr.simplecastaudio.com) serves the ad-free file (= the RSS enclosure length;
+its redirect URL carries base64 `p_f_skip=u`). libsyn answers 400
+`missing User-Agent` and buzzsprout's CloudFront 403 with an HTML page; the
+fallback covers both. Megaphone, acast, anchor, podbean, blubrry and a
+podtrac-only host serve the same audio either way; art19 and omny insert ads
+for both, just different ones.
+
+## Inserted-audio removal
+
+Hosts that insert ads at download time copy whole MP3 frames of separately
+encoded files into the programme. `layer/adcut` finds them from the encoded
+stream alone (no decoding) and copies every other byte to a new file: no
+re-encode, ID3 tag and trailing tags kept, `.adcut.tmp` beside the file,
+fsync, rename. `MediaDownloadedHandler` runs it before it measures size and
+duration, so FeedMedia gets the new values; the download log entry (Downloads →
+log → entry) says what was cut, e.g. `Removed 4 inserted pieces, 508 s in all:
+0:00 +137.6 s (frames 0-5269), …`, or why candidates were left alone. Logcat
+tag `InsertedAudio` has every decision with its timing.
+
+Parser (`Mp3Stream`): skips an ID3v2 tag, finds the first frame as a chain of
+three valid headers, follows frame lengths (MPEG 1/2/2.5 Layer III, CRC),
+resyncs over junk (it belongs to the next frame), keeps a truncated last frame
+and ID3v1/APE as trailing bytes. Refuses Layer I/II, free-format bitrate and
+VBRI. Time is the sum of per-frame sample counts (1152 / 576), never bytes, so
+VBR is timed exactly. A leading Xing/Info frame isn't audio; after a cut its
+frame count, byte count and TOC are rewritten and a LAME tag's CRC recomputed
+(the LAME "music CRC" is left as is).
+
+Heuristic (`InsertedAudio`, thresholds in `Rules`):
+
+1. Fingerprint each frame by the header bits one encoder run keeps constant:
+   everything but bitrate, padding and mode extension (version, layer, CRC,
+   sample rate, channel mode, private / copyright / original, emphasis).
+2. The programme is the fingerprint with the most duration. If its frames
+   change bitrate at most 40 times it's constant-bitrate and the bitrate joins
+   the fingerprint.
+3. Candidate spans: maximal runs of frames that aren't programme.
+4. Cut all of them, or none. Nothing is cut if any of these fails:
+   - the programme holds ≥ 75 % of the duration (so ≤ 25 % is cut);
+   - every span lasts 5 s to 5 min;
+   - every span starts at the beginning of the audio or with
+     main_data_begin = 0 (a fresh encoder's empty bit reservoir);
+   - a span at the very start is followed by a programme frame with
+     main_data_begin = 0 (the programme's own first frame);
+   - the ID3 tag has no CHAP, CTOC, TLEN, SYLT or ETCO frame (their times
+     would be wrong afterwards).
+
+Bit reservoir: inserted pieces always start with main_data_begin = 0, but the
+programme frame after a mid-roll usually doesn't (simplecast: 129 bytes). The
+host cut the programme at a frame boundary, so that frame's audio data starts
+in the programme frame before the ad; removing the ad puts the two back
+together and the back-reference is valid again. Nothing needs patching.
+
+Verified against frame-hash ground truth (the ad-free file fetched without a
+User-Agent): on all four simplecast/NPR episodes the spans cut are exactly the
+inserted spans (The Daily: plus 3 silent frames at one boundary that hash the
+same as programme silence), and the cut file equals the ad-free download frame
+for frame except one silent 26 ms frame missing at each mid-roll, which the
+host's stitched file already lacks.
+
+### Corpus (2026-12-17)
+
+One episode per host, fetched with no User-Agent and with `AntennaPod/3.13.0`
+(a second AntennaPod fetch when the sizes differed; it was byte-identical each
+time). "Ads" = seconds not present in the other variant(s), by frame hashes.
+
+| Host | Episode | No UA | AntennaPod UA | Heuristic on the AntennaPod file | False cuts |
+|---|---|---|---|---|---|
+| simplecast (NYT) | Ezra Klein Show, Obama | 0 s | 246 s, 4 spans | cut exactly the 4 spans | none |
+| simplecast (NYT) | The Daily, Jacky Liang | 0 s | 261 s, 4 spans | cut exactly the 4 spans (+3 silent frames) | none |
+| simplecast | Freakonomics 699 | 0 s | 508 s, 4 spans | cut exactly the 4 spans | none |
+| NPR → simplecast | Planet Money, gift guides | 0 s | 249 s, 4 spans | cut exactly the 4 spans | none |
+| omny → Triton | Stuff You Should Know | ~9 min for both; 60 s unique | ~9 min for both; 89 s unique | not cut (TLEN in tag; without that check: refused, a 4.4 s intro/outro in every variant has its own fingerprint) | none |
+| art19 | Art of Manliness | ~7 min for both; 60 s unique | ~7 min for both; 45 s unique | nothing found (ads have the programme's fingerprint) | none |
+| megaphone | Today, Explained | same file (~159 s over RSS duration, likely ads for all) | same | nothing found | none |
+| megaphone (anchor feed) | Astrum Space | same file (~229 s over RSS) | same | refused (single odd frames at each stitched piece) | none |
+| libsyn | WW2 Podcast 331 | HTTP 400 | ~210 s over RSS, mid-stream ID3 tags | not cut (TLEN; stream alone finds nothing) | none |
+| buzzsprout | Masters and Matches | HTTP 403 (HTML) | no ads | nothing found | none |
+| acast | The Bugle | same file | same | nothing found | none |
+| anchor (CloudFront) | Daily Scaries | same file | same | nothing found | none |
+| podbean | Morning Brew | same file | same | nothing found | none |
+| blubrry | Sky Tour (VBR) | same file | same | nothing found | none |
+| podtrac → own host | Linux Lads (VBR) | same file | same | nothing found | none |
+
+All files were MPEG-1 Layer III, CBR except the two VBR ones; every ad span
+had the programme's bitrate, sample rate and channel mode. The only header
+difference anywhere was simplecast's `original` bit (0 on ads, 1 on the
+programme). So in practice: on simplecast/NPR, no User-Agent already avoids
+the ads, and the cutter is the backstop when the fallback had to send
+AntennaPod's agent (or the setting says so). On the other hosts the ads are
+indistinguishable from the programme in the stream and are left in.
+
+## Position-sync guard
+
+Episode records carry `dur`: the duration (ms) of the file `pos` was measured
+in, written whenever `pos` is (0 when unknown). A remote position is applied
+only if the local duration is within ±60 s of the record's `dur`, or either is
+unknown (records written before this change have no `dur`). Otherwise the
+local position stays, nothing is written back (so two phones with different
+files don't ping-pong), and `LayerSync` logs `kept local position of …`. If
+this phone then plays on, its own position goes to the layer with its own
+`dur`, as before. Played marks and `playedAt` are not guarded. `dur` is never
+applied locally or kept in the base. Logic in `Merge.episode` (unit-tested in
+`MergeTest`); older app versions merge `dur` like any other field and ignore it.
 
 ## Media browser progress
 
@@ -112,7 +252,7 @@ length fit (`Keys`).
 | Collection | Id | Fields |
 |---|---|---|
 | `antennapod.feed` | hash(feed URL) | `url`, `title`, `archived` (bool). Delete = unsubscribed. |
-| `antennapod.ep.<feed id>` | hash("g:"+GUID), else hash("u:"+media URL) | `pos` (ms), `played` (bool), `playedAt` (ms, the history date). Never deleted. |
+| `antennapod.ep.<feed id>` | hash("g:"+GUID), else hash("u:"+media URL) | `pos` (ms), `played` (bool), `playedAt` (ms, the history date), `dur` (ms, the file `pos` is in; see Position-sync guard). Never deleted. |
 | `antennapod.queue` | `<feed id>.<episode id>` | `sort` (sort key), `title`, `podcast`. Delete = removed from queue. |
 
 - Episodes are one collection per podcast so each `list` stays small (Binder
@@ -211,8 +351,14 @@ Conflicts can only be in the upstream files listed above. Then check:
   unsubscribe plus a new subscription: the other phone re-subscribes under the
   new URL (losing its downloads of that podcast); progress carries over from
   the phone that saw the redirect.
-- Streaming playback (ExoPlayer) still uses AntennaPod's user agent; the
-  setting covers feed refreshes, episode downloads and images.
+- Inserted-audio removal is MP3 only and only finds ads whose header flags
+  differ from the programme's (simplecast/NPR today). Art19, omny, megaphone
+  and libsyn ads match the programme and stay in. Files with ID3 chapters or
+  TLEN are left alone. A stream (not downloaded) episode keeps its ads.
+- Inserted-audio removal and the no-User-Agent default are not yet tested on a
+  phone (only unit tests and the corpus on woodear).
+- The position guard only compares durations: two files of the same length
+  with ads in different places would still exchange positions.
 - No in-app sync status or link to the layer's Trash yet.
 
 ## Verified on device (2026-12-11)

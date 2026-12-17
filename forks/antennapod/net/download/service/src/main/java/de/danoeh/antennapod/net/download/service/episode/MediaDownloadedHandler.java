@@ -9,6 +9,7 @@ import androidx.annotation.NonNull;
 import de.danoeh.antennapod.model.MediaMetadataRetrieverCompat;
 import de.danoeh.antennapod.model.feed.Feed;
 import de.danoeh.antennapod.net.sync.serviceinterface.SynchronizationQueue;
+import de.danoeh.antennapod.storage.preferences.UserPreferences;
 import de.danoeh.antennapod.ui.chapters.ChapterUtils;
 import org.apache.commons.lang3.StringUtils;
 
@@ -53,6 +54,12 @@ public class MediaDownloadedHandler implements Runnable {
         boolean broadcastUnreadStateUpdate = media.getItem() != null && media.getItem().isNew();
         media.setDownloaded(true, System.currentTimeMillis());
         media.setLocalFileUrl(request.getDestination());
+        String insertedAudio = UserPreferences.isRemoveInsertedAudio()
+                ? InsertedAudioStep.run(context, new File(request.getDestination())) : null;
+        if (insertedAudio != null) {
+            updatedStatus = new DownloadResult(updatedStatus.getTitle(), updatedStatus.getFeedfileId(),
+                    updatedStatus.getFeedfileType(), true, DownloadError.SUCCESS, insertedAudio);
+        }
         media.setSize(new File(request.getDestination()).length());
         media.checkEmbeddedPicture(); // enforce check
 

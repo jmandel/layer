@@ -106,9 +106,17 @@
   date (`antennapod.ep.<feed>`) and the queue with sort keys
   (`antennapod.queue`) by a three-way merge against a per-collection base;
   hooks AntennaPod's `SynchronizationQueue` + EventBus events. Plus a
-  User-Agent setting (default / none / desktop Chrome) for feeds and
-  downloads. Build: JDK 21, `./gradlew :app:assembleFreeDebug`. Unit tests
-  cover the merge, sort keys and list ordering. The client gained
+  User-Agent setting for feeds, downloads and streaming, default no header
+  with one retry as AntennaPod on HTTP errors / HTML (simplecast/NPR then
+  serve the ad-free file; libsyn and buzzsprout refuse without one); MP3
+  inserted-audio removal after download (`layer/adcut`: header-flag
+  fingerprint + bit-reservoir resets, all-or-nothing; on a 15-host corpus it
+  cut exactly the inserted spans on all 4 simplecast/NPR episodes, nothing
+  elsewhere, no programme cut); episode records carry `dur` and positions
+  only apply between files within ±60 s. Build: JDK 21, `./gradlew
+  :app:assembleFreeDebug`. Unit tests cover the merge (incl. the duration
+  guard), sort keys, list ordering, the cutter and the user-agent fallback.
+  Ad removal and no-UA default not yet tried on a phone. The client gained
   `LayerClient.batch` (provider method `batch`; falls back to per-record calls
   on an older layer app). Not yet verified on device.
 - [~] 5. Voice L — `forks/voice` (subtree of Voice 26.12.5, `dev.mandel.voice`,

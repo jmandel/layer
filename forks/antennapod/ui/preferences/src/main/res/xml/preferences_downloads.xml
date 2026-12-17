@@ -57,6 +57,11 @@
                 android:key="prefUserAgent"
                 android:title="@string/pref_user_agent_title"
                 android:summary="@string/pref_user_agent_sum"
-                android:defaultValue="default"/>
+                android:defaultValue="auto"/>
+        <SwitchPreferenceCompat
+                android:defaultValue="true"
+                android:key="prefRemoveInsertedAudio"
+                android:summary="@string/pref_remove_inserted_audio_sum"
+                android:title="@string/pref_remove_inserted_audio_title"/>
     </PreferenceCategory>
 </PreferenceScreen>

@@ -110,6 +110,7 @@ public abstract class UserPreferences {
     private static final String PREF_PROXY_USER = "prefProxyUser";
     private static final String PREF_PROXY_PASSWORD = "prefProxyPassword";
     public static final String PREF_USER_AGENT = "prefUserAgent";
+    public static final String PREF_REMOVE_INSERTED_AUDIO = "prefRemoveInsertedAudio";
 
     // Services
     private static final String PREF_GPODNET_NOTIFICATIONS = "pref_gpodnet_notifications";
@@ -615,7 +616,11 @@ public abstract class UserPreferences {
     }
 
     public static String getUserAgentMode() {
-        return prefs.getString(PREF_USER_AGENT, "default");
+        return prefs.getString(PREF_USER_AGENT, "auto");
+    }
+
+    public static boolean isRemoveInsertedAudio() {
+        return prefs.getBoolean(PREF_REMOVE_INSERTED_AUDIO, true);
     }
 
     public static ProxyConfig getProxyConfig() {

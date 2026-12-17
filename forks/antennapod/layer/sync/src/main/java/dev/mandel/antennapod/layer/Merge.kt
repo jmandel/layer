@@ -11,8 +11,55 @@ typealias Fields = Map<String, Any>
  * nothing is written back: that's what keeps changes from echoing.
  */
 object Merge {
-    /** [toLayer]: fields to write to the layer; [toLocal]: fields to apply to the app; [result]: the new base. */
-    data class Outcome(val result: Fields, val toLayer: Fields, val toLocal: Fields)
+    /**
+     * [toLayer]: fields to write to the layer; [toLocal]: fields to apply to the app; [result]: the new base.
+     * [held]: a remote position was not applied because it belongs to a different-length file.
+     */
+    data class Outcome(val result: Fields, val toLayer: Fields, val toLocal: Fields, val held: Boolean = false)
+
+    /** Field of an episode record: the duration (ms) of the file the record's `pos` was measured in. */
+    const val DURATION = "dur"
+
+    /** Two files whose durations differ by more than this don't share positions. */
+    const val DURATION_TOLERANCE_MS = 60_000L
+
+    /**
+     * Whether a position measured in a file of [remoteDuration] ms can be applied to this
+     * device's file of [localDuration] ms. Unknown durations (null, 0: records from older
+     * versions, episodes not downloaded and without a feed duration) don't block it.
+     */
+    fun sameTimeline(localDuration: Long, remoteDuration: Long?): Boolean =
+        remoteDuration == null || remoteDuration <= 0 || localDuration <= 0 ||
+            kotlin.math.abs(localDuration - remoteDuration) <= DURATION_TOLERANCE_MS
+
+    /**
+     * Merge an episode record. Like [fields], plus the [DURATION] guard: hosts that insert
+     * ads at download time give each device a different file, so a position only crosses
+     * between files of about the same length. A remote position from a different-length
+     * file is neither applied nor overwritten (unless this device's position changed, which
+     * goes to the layer as usual), so two devices with different files don't ping-pong.
+     * Whenever `pos` goes to the layer, [DURATION] goes with it ([localDuration], 0 if unknown).
+     * [DURATION] is never applied locally and isn't kept in the base.
+     */
+    fun episode(
+        local: Fields,
+        localDuration: Long,
+        base: Fields?,
+        remote: Fields?,
+        defaults: Fields,
+        first: Boolean,
+        keepLocal: Set<String> = emptySet(),
+        remoteNewer: Boolean = false,
+    ): Outcome {
+        val remoteDuration = remote?.get(DURATION) as? Long
+        val r = remote?.minus(DURATION)
+        val mismatch = r != null && r.containsKey("pos") && !sameTimeline(localDuration, remoteDuration)
+        val o = fields(local, base?.minus(DURATION), r, defaults, first, keepLocal, remoteNewer,
+            ignoreRemote = if (mismatch) setOf("pos") else emptySet())
+        val toLayer = if ("pos" in o.toLayer) o.toLayer + (DURATION to localDuration.coerceAtLeast(0L)) else o.toLayer
+        val held = mismatch && (r.orEmpty()["pos"] ?: defaults["pos"]) != (local["pos"] ?: defaults["pos"])
+        return Outcome(o.result, toLayer, o.toLocal, held)
+    }
 
     /**
      * Merge one record field by field. [remote] null means the layer has no
@@ -20,7 +67,9 @@ object Merge {
      * stand and are written. On a collection's [first] sync the layer wins
      * wherever it has a value, so importing old data on a second phone can't
      * overwrite newer progress. Fields in [keepLocal] always keep the app's
-     * value (e.g. the position of the episode that is playing).
+     * value (e.g. the position of the episode that is playing). Fields in
+     * [ignoreRemote] keep the app's value too, but are written only if the app
+     * changed them since base.
      */
     fun fields(
         local: Fields,
@@ -30,6 +79,7 @@ object Merge {
         first: Boolean,
         keepLocal: Set<String> = emptySet(),
         remoteNewer: Boolean = false,
+        ignoreRemote: Set<String> = emptySet(),
     ): Outcome {
         val names = defaults.keys + local.keys + base.orEmpty().keys + remote.orEmpty().keys
         val result = mutableMapOf<String, Any>()
@@ -41,7 +91,7 @@ object Merge {
             val b = base?.get(f) ?: d
             val r = remote?.get(f) ?: d
             val v = when {
-                f in keepLocal || remote == null -> l
+                f in keepLocal || f in ignoreRemote || remote == null -> l
                 first -> if (remote.containsKey(f)) r else l
                 // Both sides changed since they last agreed: the newer one wins
                 // (for episodes, the later playedAt), not automatically this device.
@@ -50,7 +100,7 @@ object Merge {
                 else -> r
             } ?: continue
             if (v != d) result[f] = v
-            if (v != r) toLayer[f] = v
+            if (v != r && (f !in ignoreRemote || (!first && l != b))) toLayer[f] = v
             if (v != l) toLocal[f] = v
         }
         return Outcome(result, toLayer, toLocal)
