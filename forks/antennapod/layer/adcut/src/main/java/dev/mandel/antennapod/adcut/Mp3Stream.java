@@ -35,13 +35,18 @@ public final class Mp3Stream {
     final int[] length;
     final int[] header;
     final int[] mainDataBegin;
+    /** Bytes of the frame's own audio data (from part2_3_length in its side information). */
+    final int[] mainDataBytes;
+    /** Whether the frame carries LAME's padding pattern ("LAME…" / "UUUU") in unused bytes. */
+    final boolean[] filler;
     /** Index of a leading Xing/Info frame, or -1. Not audio. */
     public final int infoFrame;
     /** Bytes skipped between frames while resyncing. */
     public final long junkBytes;
 
     private Mp3Stream(String unsupported, int audioStart, int audioEnd, int count, int[] offset, int[] length,
-                      int[] header, int[] mainDataBegin, int infoFrame, long junkBytes) {
+                      int[] header, int[] mainDataBegin, int[] mainDataBytes, boolean[] filler, int infoFrame,
+                      long junkBytes) {
         this.unsupported = unsupported;
         this.audioStart = audioStart;
         this.audioEnd = audioEnd;
@@ -50,12 +55,14 @@ public final class Mp3Stream {
         this.length = length;
         this.header = header;
         this.mainDataBegin = mainDataBegin;
+        this.mainDataBytes = mainDataBytes;
+        this.filler = filler;
         this.infoFrame = infoFrame;
         this.junkBytes = junkBytes;
     }
 
     static Mp3Stream unsupported(String why) {
-        return new Mp3Stream(why, 0, 0, 0, null, null, null, null, -1, 0);
+        return new Mp3Stream(why, 0, 0, 0, null, null, null, null, null, null, -1, 0);
     }
 
     public int offset(int i) {
@@ -79,8 +86,22 @@ public final class Mp3Stream {
         return header[i];
     }
 
+    public boolean filler(int i) {
+        return filler[i];
+    }
+
     public int mainDataBegin(int i) {
         return mainDataBegin[i];
+    }
+
+    /**
+     * Bytes at the end of frame i that its own audio data doesn't use, when its data starts in
+     * the frame itself (main_data_begin 0): room the next frame's data may start in.
+     */
+    public int spareBytes(int i) {
+        int h = header[i];
+        int payload = length[i] - sideInfoOffset(h) - sideInfoLength(h);
+        return Math.max(0, payload - mainDataBytes[i]);
     }
 
     public int sampleRate(int i) {
@@ -242,6 +263,8 @@ public final class Mp3Stream {
         int[] length = new int[cap];
         int[] header = new int[cap];
         int[] mdb = new int[cap];
+        int[] dataBytes = new int[cap];
+        boolean[] fill = new boolean[cap];
         int count = 0;
         long junk = 0;
         pos = first;
@@ -271,6 +294,8 @@ public final class Mp3Stream {
                 length = Arrays.copyOf(length, cap);
                 header = Arrays.copyOf(header, cap);
                 mdb = Arrays.copyOf(mdb, cap);
+                dataBytes = Arrays.copyOf(dataBytes, cap);
+                fill = Arrays.copyOf(fill, cap);
             }
             offset[count] = pos;
             length[count] = len;
@@ -280,6 +305,10 @@ public final class Mp3Stream {
                 int v = ((b.get(s) & 0xFF) << 8) | (b.get(s + 1) & 0xFF);
                 mdb[count] = isMpeg1(h) ? v >>> 7 : v >>> 8;
             }
+            if (s + sideInfoLength(h) <= n) {
+                dataBytes[count] = (mainDataBits(b, s, h) + 7) / 8;
+            }
+            fill[count] = hasFiller(b, pos + 4, pos + len);
             count++;
             pos += len;
             end = pos;
@@ -291,7 +320,51 @@ public final class Mp3Stream {
         if (info < 0 && XingTag.isVbriFrame(b, offset[0], length[0])) {
             return unsupported("VBRI header");
         }
-        return new Mp3Stream(null, audioStart, end, count, offset, length, header, mdb, info, junk);
+        return new Mp3Stream(null, audioStart, end, count, offset, length, header, mdb, dataBytes, fill, info,
+                junk);
+    }
+
+    private static boolean hasFiller(ByteBuffer b, int from, int to) {
+        for (int p = from; p + 4 <= to; p++) {
+            int v = b.getInt(p);
+            if (v == 0x55555555 || v == 0x4C414D45) { // "UUUU", "LAME"
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** Sum of part2_3_length over the frame's granules and channels. */
+    static int mainDataBits(ByteBuffer b, int sideInfo, int h) {
+        boolean mono = channelMode(h) == 3;
+        int channels = mono ? 1 : 2;
+        int bit;
+        int granules;
+        int block;
+        if (isMpeg1(h)) {
+            bit = mono ? 18 : 20;
+            granules = 2;
+            block = 59;
+        } else {
+            bit = mono ? 9 : 10;
+            granules = 1;
+            block = 63;
+        }
+        int sum = 0;
+        for (int g = 0; g < granules * channels; g++) {
+            sum += bits(b, sideInfo, bit, 12);
+            bit += block;
+        }
+        return sum;
+    }
+
+    private static int bits(ByteBuffer b, int base, int bit, int count) {
+        int v = 0;
+        for (int k = 0; k < count; k++) {
+            int p = bit + k;
+            v = (v << 1) | ((b.get(base + p / 8) >>> (7 - p % 8)) & 1);
+        }
+        return v;
     }
 
     private static boolean chainOfAny(ByteBuffer b, int pos) {

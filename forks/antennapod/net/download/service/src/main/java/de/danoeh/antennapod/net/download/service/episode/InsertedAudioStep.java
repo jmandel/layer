@@ -14,7 +14,8 @@ import dev.mandel.antennapod.adcut.InsertedAudio;
 /**
  * Layer fork: removes audio a podcast host spliced into a downloaded MP3
  * (dynamic ad insertion), see the adcut module and LAYER.md. Returns a line for
- * the download log, or null when there was nothing to report.
+ * the download log, or null when there was nothing to report. The feed's duration
+ * (0 if unknown) confirms or vetoes a cut.
  */
 final class InsertedAudioStep {
     private static final String TAG = "InsertedAudio";
@@ -22,10 +23,12 @@ final class InsertedAudioStep {
     private InsertedAudioStep() {
     }
 
-    static String run(Context context, File file) {
+    static String run(Context context, File file, int feedDurationMs) {
         try {
             long t0 = System.currentTimeMillis();
-            AdRemover.Result result = AdRemover.process(file, new InsertedAudio.Rules());
+            InsertedAudio.Rules rules = new InsertedAudio.Rules();
+            rules.expectedSeconds = Math.max(0, feedDurationMs) / 1000.0;
+            AdRemover.Result result = AdRemover.process(file, rules);
             InsertedAudio.Plan plan = result.plan;
             Log.i(TAG, file.getName() + ": " + plan + " (" + (System.currentTimeMillis() - t0) + " ms)");
             if (result.changed) {

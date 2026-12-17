@@ -109,10 +109,12 @@
   User-Agent setting for feeds, downloads and streaming, default no header
   with one retry as AntennaPod on HTTP errors / HTML (simplecast/NPR then
   serve the ad-free file; libsyn and buzzsprout refuse without one); MP3
-  inserted-audio removal after download (`layer/adcut`: header-flag
-  fingerprint + bit-reservoir resets, all-or-nothing; on a 15-host corpus it
-  cut exactly the inserted spans on all 4 simplecast/NPR episodes, nothing
-  elsewhere, no programme cut); episode records carry `dur` and positions
+  inserted-audio removal after download (`layer/adcut`, three all-or-nothing
+  rules: reservoir-free runs for Omny, header fingerprint for simplecast,
+  reset-bounded pre/post-roll for Acast/art19 checked against the feed's
+  duration; TLEN rewritten. Validated against 5-copy truth on 18 episodes:
+  exact on simplecast and Omny, pre/post-roll only on Acast/art19, zero
+  programme frames cut); episode records carry `dur` and positions
   only apply between files within ±60 s. Build: JDK 21, `./gradlew
   :app:assembleFreeDebug`. Unit tests cover the merge (incl. the duration
   guard), sort keys, list ordering, the cutter and the user-agent fallback.

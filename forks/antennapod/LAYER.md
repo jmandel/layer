@@ -31,7 +31,8 @@ AntennaPod needs JDK 21 and its own Gradle (9.x, AGP 9). From `forks/antennapod`
         :layer:adcut:test :net:common:testFreeDebugUnitTest
 
 To measure the cutter on files: `javac -d out layer/adcut/src/main/java/dev/mandel/antennapod/adcut/*.java`,
-then `java -cp out dev.mandel.antennapod.adcut.Main FILE...` (prints the plan) or `... Main cut IN OUT`.
+then `java -cp out dev.mandel.antennapod.adcut.Main [--expected SECONDS] FILE...` (prints the plan)
+or `... Main [--expected SECONDS] cut IN OUT`; `--expected` is the feed's duration.
 
 Debug builds are the ones to install. Like every layer app, each APK is
 re-signed with the layer key plus its rotation lineage by the
@@ -65,7 +66,7 @@ Upstream files touched (each a line or a few):
 | `storage/preferences/.../UserPreferences.java` | `PREF_USER_AGENT`, `getUserAgentMode()` (default `auto`), `PREF_REMOVE_INSERTED_AUDIO`, `isRemoveInsertedAudio()` |
 | `ui/preferences/res/xml/preferences_downloads.xml`, `res/values/arrays.xml` | the user-agent list (with `auto`) and the inserted-audio switch |
 | `ui/i18n/res/values/strings.xml` | English strings for both settings and the download-log lines (no translations) |
-| `net/download/service/build.gradle`, `.../MediaDownloadedHandler.java` | depends on `:layer:adcut`; runs `InsertedAudioStep` before size and duration are read, puts its line into the download result |
+| `net/download/service/build.gradle`, `.../MediaDownloadedHandler.java` | depends on `:layer:adcut`; runs `InsertedAudioStep` with the feed's duration before size and duration are read, puts its line into the download result |
 | `app/.../DownloadLogDetailsDialog.java` | shows a successful download's detail line (what was cut) |
 | `playback/service/.../ExoPlayerUtils.java`, `playback/service/build.gradle`, `gradle/libs.versions.toml` | streaming goes through `OkHttpDataSource` on AntennaPod's OkHttp client (without its HTTP cache), so it gets the user-agent setting, proxy and fallback; adds `media3-datasource-okhttp` |
 | `playback/base/.../MediaItemAdapter.java` | progress extras on browse items (next section) |
@@ -118,24 +119,53 @@ VBR is timed exactly. A leading Xing/Info frame isn't audio; after a cut its
 frame count, byte count and TOC are rewritten and a LAME tag's CRC recomputed
 (the LAME "music CRC" is left as is).
 
-Heuristic (`InsertedAudio`, thresholds in `Rules`):
+Heuristic (`InsertedAudio`, thresholds in `Rules`). Three rules, each from
+a different stitching signature; the first that yields a clean plan wins, and
+a rule cuts all of its spans or none. Common limits on every plan:
 
-1. Fingerprint each frame by the header bits one encoder run keeps constant:
-   everything but bitrate, padding and mode extension (version, layer, CRC,
-   sample rate, channel mode, private / copyright / original, emphasis).
-2. The programme is the fingerprint with the most duration. If its frames
-   change bitrate at most 40 times it's constant-bitrate and the bitrate joins
-   the fingerprint.
-3. Candidate spans: maximal runs of frames that aren't programme.
-4. Cut all of them, or none. Nothing is cut if any of these fails:
-   - the programme holds ≥ 75 % of the duration (so ≤ 25 % is cut);
-   - every span lasts 5 s to 5 min;
-   - every span starts at the beginning of the audio or with
-     main_data_begin = 0 (a fresh encoder's empty bit reservoir);
-   - a span at the very start is followed by a programme frame with
-     main_data_begin = 0 (the programme's own first frame);
-   - the ID3 tag has no CHAP, CTOC, TLEN, SYLT or ETCO frame (their times
-     would be wrong afterwards).
+- at most 25 % of the duration is cut, every span lasts at least 5 s;
+- the ID3 tag has no CHAP, CTOC, SYLT or ETCO frame (their times would be
+  wrong afterwards); a TLEN frame is rewritten to the new length in place
+  (zero-padded digits), or renamed to `XLEN` if it can't be;
+- if the feed gives a duration (`itunes:duration`, FeedMedia's duration before
+  the download overwrites it), the plan must leave at least that minus 30 s.
+
+1. **Reservoir-free runs** (Omny/Triton). The programme's encoder uses the bit
+   reservoir: main_data_begin (mdb) = 0 on 0 % of its frames. The inserted
+   pieces were encoded without it: mdb = 0 on ~100 % of their frames. A run is
+   ≥ 1 s of frames with the same flags where ≥ 95 % have mdb = 0 (gaps of up
+   to 2 frames allowed). Outside the runs, at most 0.1 % of frames may have
+   mdb = 0. Boundaries are exact: if the frame after a run continues
+   with mdb equal to the last zero frame's spare bytes (its size minus header,
+   side info and its own audio data), that last zero frame is the first frame
+   of a freshly started programme encode and stays (Cautionary Tales: 217 =
+   217; a programme piece continuing an earlier encode points further back,
+   129 vs 250 spare). Omny's 4.36 s opening/closing sting has its own flags
+   (channel mode/original bit) and uses the reservoir, so it is never part of
+   a run. Spans up to 10 min.
+2. **Header fingerprint** (simplecast). Fingerprint each frame by the header
+   bits one encoder run keeps constant (all but bitrate, padding and mode
+   extension). The programme is the fingerprint with the most duration; if
+   its frames change bitrate at most 40 times it's constant-bitrate and the
+   bitrate joins the fingerprint. Spans are the maximal runs of other frames.
+   The programme must hold ≥ 75 %, every span must start at the beginning of
+   the audio or with mdb = 0, and a span at the very start must be followed
+   by a programme frame with mdb = 0. Spans up to 10 min (The Adventure Zone
+   has a 309.9 s ad block).
+3. **Reset-bounded pre/post-roll** (Acast, art19). Flags and reservoir use
+   match, but every spliced piece starts with a fresh encoder (mdb = 0),
+   which a continuous encode practically never writes. "Rare" resets: at most
+   0.1 % of frames and at most one per 60 s of audio; resets less than 1 s
+   after the previous boundary (trailing silence, where Acast writes ~10) are
+   joined into the segment before. Segments ≥ 5 min are programme; so is a
+   shorter segment whose encoder signature matches the longest segment's:
+   mean mdb within 15 %, and, when ≥ 10 % of the programme's frames carry
+   LAME's padding pattern, its padded share within 5 points (or a quarter of
+   the programme's). Pieces < 5 s next to the programme (Acast's 2.3 s pads)
+   stay. Only what lies before the first and after the last programme
+   segment is cut, never mid-rolls, spans ≤ 5 min, and only when the feed's
+   duration is known (≥ half the file). The signature can only keep more:
+   when ads are encoded like the programme (Off Menu) nothing is cut.
 
 Bit reservoir: inserted pieces always start with main_data_begin = 0, but the
 programme frame after a mid-roll usually doesn't (simplecast: 129 bytes). The
@@ -150,7 +180,7 @@ same as programme silence), and the cut file equals the ad-free download frame
 for frame except one silent 26 ms frame missing at each mid-roll, which the
 host's stitched file already lacks.
 
-### Corpus (2026-12-17)
+### Corpus (2026-12-17, first version of the heuristic: fingerprint only)
 
 One episode per host, fetched with no User-Agent and with `AntennaPod/3.13.0`
 (a second AntennaPod fetch when the sizes differed; it was byte-identical each
@@ -181,6 +211,45 @@ programme). So in practice: on simplecast/NPR, no User-Agent already avoids
 the ads, and the cutter is the backstop when the fallback had to send
 AntennaPod's agent (or the setting says so). On the other hosts the ads are
 indistinguishable from the programme in the stream and are left in.
+
+### Multi-copy validation (2026-12-17, current rules)
+
+Each episode fetched 5 times (no UA, AntennaPod, Apple Podcasts, Overcast,
+Chrome UAs); duplicates dropped. Truth: frames are programme where all copies
+carry them in the same order (simplecast/Acast: anchor frames; Omny: matched
+segments). An ad every copy got in the same slot looks like programme to that
+method; every such span the cutter removed was transcribed (faster-whisper):
+all were ads (Lowe's, WeatherTech, Vizio, Dude Wipes, ChatGPT, Base44, Apple
+gift card, T-Mobile, Wayfair, ...), and the Omny results leave exactly the
+feed's duration plus the two 4.36 s stings. The table counts them as inserted.
+Seconds are for the AntennaPod-UA copy; "copies" summarises the others.
+
+| Episode (host, rule) | Inserted | Cut | False | Missed | Other copies |
+|---|---|---|---|---|---|
+| Cautionary Tales (Omny, reservoir) | 468.9 | 468.9 | 0 | 0 | 5/5 exact, stings kept |
+| Stuff You Should Know (Omny, reservoir) | 416.5 | 416.4 | 0 | 0 | 5/5 exact |
+| Behind the Bastards (Omny, reservoir) | 821.8 | 821.8 | 0 | 0 | 5/5; 1 shared silent frame at one edge |
+| Revisionist History (Omny, reservoir; no AP copy, `none`) | 484.5 | 484.5 | 0 | 0 | 4/4 exact |
+| Unexplained (Omny, reservoir) | 407.6 | 0 | 0 | 407.6 | 4 refused (25-27 % > 25 %), apple copy cut 739.4/739.4 |
+| Cooking Issues (Acast, resets) | 203.4 | 203.4 | 0 | 0 | 4 copies miss 33-98 s (post-roll ad with programme-like mdb) |
+| Off Menu (Acast, resets) | 307.9 | 176.1 | 0 | 131.8 | mid-rolls stay; apple copy nothing (ads encoded like programme) |
+| Football Ramble (Acast, resets) | 472.9 | 251.8 | 0 | 221.1 | 60-251 s cut, 0 false |
+| Totally Football (Acast, resets) | 454.2 | 87.3 | 0 | 366.9 | 60-316 s cut, 0 false |
+| The Bugle (Acast) | 0 | 0 | 0 | 0 | 5 identical copies, no DAI |
+| Art of Manliness (art19, resets) | 289.7 | 121.0 | 0 | 168.7 | 151-191 s cut, 0 false |
+| The Daily (simplecast, fingerprint) | 261.0 | 261.0 | 0 | 0 | 4/4 exact; no-UA copy ad-free |
+| Freakonomics (simplecast) | 503.6 | 503.6 | 0 | 0 | 4/4 exact |
+| 99% Invisible (simplecast) | 323.3 | 323.3 | 0 | 0 | 3/3 exact |
+| JJHO (simplecast) | 372.2 | 372.2 | 0 | 0 | 3/3 exact |
+| Sawbones (simplecast) | 319.3 | 319.3 | 0 | 0 | 2/2 exact |
+| The Adventure Zone (simplecast) | 424.1 | 424.1 | 0 | 0 | incl. the 309.9 s block |
+| Rest Is History (megaphone) | 0 | 0 | 0 | 0 | copies differ by 15-30 s; refused |
+
+Signals by host: Omny ads are reservoir-free with 10-13 % LAME padding; art19
+ads carry 45-48 % LAME padding against the programme's 0.1-5.6 %, reset at
+each piece and never change flags, so rule 3 applies; megaphone shows no
+reservoir-free runs and few resets, and its fingerprint candidates are
+single odd frames, so nothing is cut there.
 
 ## Position-sync guard
 
@@ -351,10 +420,15 @@ Conflicts can only be in the upstream files listed above. Then check:
   unsubscribe plus a new subscription: the other phone re-subscribes under the
   new URL (losing its downloads of that podcast); progress carries over from
   the phone that saw the redirect.
-- Inserted-audio removal is MP3 only and only finds ads whose header flags
-  differ from the programme's (simplecast/NPR today). Art19, omny, megaphone
-  and libsyn ads match the programme and stay in. Files with ID3 chapters or
-  TLEN are left alone. A stream (not downloaded) episode keeps its ads.
+- Inserted-audio removal is MP3 only. It finds simplecast/NPR ads exactly,
+  Omny ads exactly (unless they exceed 25 % of the file), and only the
+  pre/post-roll of Acast and art19 (mid-rolls stay; when ads are encoded like
+  the programme nothing is cut). Megaphone and libsyn ads stay in. Files with
+  ID3 chapters are left alone. A stream (not downloaded) episode keeps its
+  ads.
+- Rule 3 trusts the feed's duration. If an episode was streamed before it
+  was downloaded, FeedMedia may already hold the stitched length; then the
+  check is weaker (it can only veto, so at worst the rule's own limits apply).
 - Inserted-audio removal and the no-User-Agent default are not yet tested on a
   phone (only unit tests and the corpus on woodear).
 - The position guard only compares durations: two files of the same length

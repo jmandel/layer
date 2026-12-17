@@ -55,7 +55,8 @@ public class MediaDownloadedHandler implements Runnable {
         media.setDownloaded(true, System.currentTimeMillis());
         media.setLocalFileUrl(request.getDestination());
         String insertedAudio = UserPreferences.isRemoveInsertedAudio()
-                ? InsertedAudioStep.run(context, new File(request.getDestination())) : null;
+                ? InsertedAudioStep.run(context, new File(request.getDestination()), media.getDuration())
+                : null;
         if (insertedAudio != null) {
             updatedStatus = new DownloadResult(updatedStatus.getTitle(), updatedStatus.getFeedfileId(),
                     updatedStatus.getFeedfileType(), true, DownloadError.SUCCESS, insertedAudio);

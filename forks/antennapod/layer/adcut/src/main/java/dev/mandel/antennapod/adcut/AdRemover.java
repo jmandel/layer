@@ -94,7 +94,12 @@ public final class AdRemover {
                 drop[i] = true;
             }
         }
-        out.write(slice(b, 0, s.audioStart));
+        byte[] head = new byte[s.audioStart];
+        ByteBuffer tag = b.duplicate();
+        tag.position(0);
+        tag.get(head);
+        Id3.setLength(head, Math.round(1000 * (plan.totalSeconds - plan.cutSeconds())));
+        out.write(ByteBuffer.wrap(head));
         int from = s.infoFrame == 0 ? 1 : 0;
         if (s.infoFrame == 0) {
             int kept = 0;
