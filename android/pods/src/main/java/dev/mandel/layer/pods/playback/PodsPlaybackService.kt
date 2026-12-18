@@ -310,8 +310,14 @@ class PodsPlaybackService : MediaLibraryService() {
         publishUiState()
     }
 
-    fun currentPlayingMediaId(): String? =
-        if (::exoPlayer.isInitialized && exoPlayer.isPlaying) currentEpisode?.mediaId else null
+    /**
+     * Media id of the episode playing right now, or null. Safe from any thread
+     * (PodsLayerSync calls it on its own executor): ExoPlayer may only be touched
+     * on the main thread, so this reads a snapshot refreshed by [publishUiState].
+     */
+    fun currentPlayingMediaId(): String? = playingMediaIdSnapshot
+
+    @Volatile private var playingMediaIdSnapshot: String? = null
 
     // -------------------------------------------------------------------------
     // Core Playback Setup
@@ -577,10 +583,13 @@ class PodsPlaybackService : MediaLibraryService() {
         val sleepRem = sleepEndAtMs?.let { (it - System.currentTimeMillis()).coerceAtLeast(0L) }
         val chapters = if (ep != null) app.repo.getChapters(ep.feedId, ep.id) else emptyList()
 
+        val playing = ::exoPlayer.isInitialized && exoPlayer.isPlaying
+        playingMediaIdSnapshot = if (playing) ep?.mediaId else null
+
         val ui = PlaybackStateUi(
             episode = ep?.copy(positionMs = pos, programmeDurationMs = dur),
             feed = feed,
-            isPlaying = ::exoPlayer.isInitialized && exoPlayer.isPlaying,
+            isPlaying = playing,
             isBuffering = ::forwardingPlayer.isInitialized && forwardingPlayer.playbackState == Player.STATE_BUFFERING,
             positionMs = pos,
             durationMs = dur,
