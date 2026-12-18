@@ -343,8 +343,17 @@ final class NightSession implements ClockGestures.Actions {
         clearWriting();
         if (heardOnTouch != null) choose(heardOnTouch);
         else if (count == 1 && !dismissPrompt) togglePlay(!choosingOnTouch);
-        else if (count > 1 && !choosingOnTouch) skip((count == 2 ? 1 : -1) * settings.skipSeconds() * 1000L);
+        else if (count > 1 && !choosingOnTouch) {
+            skip(skipDeltaMs(count, settings.skipSeconds(), settings.skipBackSeconds()));
+        }
         heardOnTouch = null;
+    }
+
+    /** Seek delta in milliseconds for multi-tap counts: 2 skips forward, 3+ skips back. */
+    static long skipDeltaMs(int tapCount, int forwardSeconds, int backSeconds) {
+        if (tapCount == 2) return forwardSeconds * 1000L;
+        if (tapCount >= 3) return -backSeconds * 1000L;
+        return 0L;
     }
 
     @Override public void cancelTouch() {

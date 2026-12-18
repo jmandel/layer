@@ -112,8 +112,10 @@ class Settings {
                     "volume cap in percent; dragging never goes above it"),
             Field.num("minMinutesLeft", "Skip episodes with less left than", 15, 0, 60,
                     "minutes; episodes with less remaining are passed over when picking one (0 = never)"),
-            Field.num("skipSeconds", "Double/triple-tap skips", 30, 10, 120,
-                    "seconds forward (double-tap) or back (triple-tap)"),
+            Field.num("skipSeconds", "Double-tap skips forward", 30, 10, 120,
+                    "seconds forward on double-tap"),
+            Field.num("skipBackSeconds", "Triple-tap skips back", 10, 5, 60,
+                    "seconds back on triple-tap (shorter than forward so you can step back after an overshoot)"),
             Field.text("clockColor", "Clock color", "#8B0000",
                     "clock color as #RRGGBB at full brightness; dark reds are easiest on night vision"),
             Field.num("clockBrightness", "Clock brightness", 80, 5, 100,
@@ -138,21 +140,28 @@ class Settings {
 
     Settings(Context ctx) {
         p = ctx.getSharedPreferences("settings", Context.MODE_PRIVATE);
-        policy = load();
+        policy = load(readStored());
+    }
+
+    Settings(JSONObject stored) {
+        p = null;
+        policy = load(stored == null ? new JSONObject() : stored);
+    }
+
+    private JSONObject readStored() {
+        try {
+            return new JSONObject(p.getString("policy", "{}"));
+        } catch (JSONException e) {
+            return new JSONObject();
+        }
     }
 
     /** The stored policy with every field present; fills in defaults and earlier per-key settings. */
-    private JSONObject load() {
-        JSONObject stored;
-        try {
-            stored = new JSONObject(p.getString("policy", "{}"));
-        } catch (JSONException e) {
-            stored = new JSONObject();
-        }
+    private JSONObject load(JSONObject stored) {
         JSONObject out = new JSONObject();
         for (Field f : FIELDS) {
             Object v = stored.opt(f.key);
-            if (v == null) v = legacy(f);
+            if (v == null && p != null) v = legacy(f);
             Object ok = v == null ? f.def : f.check(v);
             put(out, f.key, ok instanceof Error ? f.def : ok);
         }
@@ -173,6 +182,7 @@ class Settings {
     int maxVolumePct() { return policy.optInt("maxVolumePct"); }
     int minMinutesLeft() { return policy.optInt("minMinutesLeft"); }
     int skipSeconds() { return policy.optInt("skipSeconds"); }
+    int skipBackSeconds() { return policy.optInt("skipBackSeconds"); }
     int clockColor() { return android.graphics.Color.parseColor(policy.optString("clockColor")); }
     int clockBrightness() { return policy.optInt("clockBrightness"); }
     int clockWeight() { return policy.optInt("clockWeight"); }
@@ -195,7 +205,7 @@ class Settings {
     }
 
     private void save() {
-        p.edit().putString("policy", policy.toString()).apply();
+        if (p != null) p.edit().putString("policy", policy.toString()).apply();
     }
 
     /** The policy as pretty JSON, tagged with its kind and version. */

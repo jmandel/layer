@@ -7,7 +7,7 @@ very low volume. No buttons to press, nothing out loud, no vibration.
 - **Turn on the Bose:** plays the newest unfinished *Spilled Milk* episode
   with at least 15 minutes left (an in-progress one resumes), at volume 2/25.
 - **Tap** to pause or resume the same episode, including one already playing when Nightstand opens.
-- **Double-tap:** forward 30 s. **Triple-tap:** back 30 s.
+- **Double-tap:** forward 30 s. **Triple-tap:** back 10 s.
 - **Hold one finger still anywhere for half a second, then slide sideways.**
   Volume changes as you move. Right is louder and left is quieter. The default cap is 20%.
   You can adjust the volume while a show name is being read. Spoken names use the same media volume and cap.

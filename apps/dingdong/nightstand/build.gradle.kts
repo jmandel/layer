@@ -20,6 +20,7 @@ android {
         java.setSrcDirs(listOf("src"))
         res.setSrcDirs(listOf("res"))
     }
+    sourceSets["test"].java.setSrcDirs(listOf("test"))
 
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_11
@@ -29,4 +30,7 @@ android {
 
 dependencies {
     implementation("com.google.mlkit:digital-ink-recognition:19.0.0")
+    testImplementation("junit:junit:4.13.2")
+    // android.jar's org.json is stubs; unit tests need the real one.
+    testImplementation("org.json:json:20240303")
 }

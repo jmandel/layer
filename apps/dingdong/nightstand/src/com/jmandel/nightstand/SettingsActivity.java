@@ -94,8 +94,10 @@ public class SettingsActivity extends Activity {
         heading("Episodes and skipping");
         slider("Skip episodes with less left than", 0, 60, 5, settings.minMinutesLeft(),
                 v -> v == 0 ? "never skip" : v + " min", v -> settings.set("minMinutesLeft", v));
-        slider("Double/triple-tap skips", 10, 120, 5, settings.skipSeconds(),
+        slider("Double-tap skips forward", 10, 120, 5, settings.skipSeconds(),
                 v -> v + " s", v -> settings.set("skipSeconds", v));
+        slider("Triple-tap skips back", 5, 60, 5, settings.skipBackSeconds(),
+                v -> v + " s", v -> settings.set("skipBackSeconds", v));
 
         clockSection();
 
