@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
@@ -26,16 +27,19 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import dev.mandel.layer.MainActivity
+import dev.mandel.layer.remote.adb.Mdns
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
-/** Hosts [RemoteDoorScreen]: live state, the clock, and the trips to Android's settings. */
+/** Hosts [RemoteDoorScreen]: live state, the clock, runtime permissions, and Android settings handoffs. */
 class RemoteDoorActivity : ComponentActivity() {
     private var tick by mutableLongStateOf(0L)
     private var refreshing by mutableStateOf(false)
+
+    private enum class PendingPermissionAction { PAIR, START_HELPER, LOCAL_NET_ONLY }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
@@ -49,6 +53,7 @@ class RemoteDoorActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        RemoteDoorController.updateLocalNetworkPermission(Mdns.needsLocalNetworkPermission(this))
         // Back from Settings, or after a restart: is the helper really there?
         RemoteDoorController.refreshHelperStatus(this)
     }
@@ -74,20 +79,98 @@ class RemoteDoorActivity : ComponentActivity() {
         // Reread on every state change too, so a just-opened door never counts from a stale clock.
         val nowMs = remember(state, tick) { System.currentTimeMillis() }
         var askCode by rememberSaveable { mutableStateOf(false) }
+        var askHelperPort by rememberSaveable { mutableStateOf(false) }
         var askStop by rememberSaveable { mutableStateOf(false) }
+        var pendingAction by remember { mutableStateOf<PendingPermissionAction?>(null) }
+        var askedLocalNetOnce by rememberSaveable { mutableStateOf(false) }
 
-        fun beginPairing() {
-            // Without notifications there is nowhere to reply, so type the code here instead.
-            if (PairingNotificationReceiver.showPrompt(this)) openWirelessDebugging() else askCode = true
-        }
-        val askNotifications = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { beginPairing() }
-        val pair: () -> Unit = {
-            if (Build.VERSION.SDK_INT >= 33 &&
-                checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-            ) {
-                askNotifications.launch(Manifest.permission.POST_NOTIFICATIONS)
+        fun beginPairingAfterPerms() {
+            val missingLocalNet = Mdns.needsLocalNetworkPermission(this)
+            RemoteDoorController.updateLocalNetworkPermission(missingLocalNet)
+            if (missingLocalNet) {
+                RemoteDoorController.setNotice(
+                    "Local network permission is off. Allow it so Layer can find Wireless debugging automatically, or enter the code and port manually.",
+                )
+                askCode = true
             } else {
-                beginPairing()
+                // Without notifications there is nowhere to reply, so type the code here instead.
+                if (PairingNotificationReceiver.showPrompt(this)) openWirelessDebugging() else askCode = true
+            }
+        }
+
+        fun beginStartHelperAfterPerms() {
+            val missingLocalNet = Mdns.needsLocalNetworkPermission(this)
+            RemoteDoorController.updateLocalNetworkPermission(missingLocalNet)
+            if (missingLocalNet) {
+                RemoteDoorController.setNotice(
+                    "Local network permission is off. Allow it to find Wireless debugging automatically, or enter the port shown on the Wireless debugging screen.",
+                )
+                askHelperPort = true
+            } else {
+                RemoteDoorController.startHelper(this)
+            }
+        }
+
+        val askPerms = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+            val missingLocalNet = Mdns.needsLocalNetworkPermission(this)
+            RemoteDoorController.updateLocalNetworkPermission(missingLocalNet)
+            val action = pendingAction
+            pendingAction = null
+            when (action) {
+                PendingPermissionAction.PAIR -> beginPairingAfterPerms()
+                PendingPermissionAction.START_HELPER -> beginStartHelperAfterPerms()
+                PendingPermissionAction.LOCAL_NET_ONLY -> {
+                    if (!missingLocalNet) {
+                        RemoteDoorController.clearNotice()
+                    } else {
+                        RemoteDoorController.setNotice(
+                            "Local network permission is still off. Open App info to allow it, or enter the port manually.",
+                        )
+                    }
+                }
+                null -> Unit
+            }
+        }
+
+        val pair: () -> Unit = {
+            val needed = buildList {
+                if (Build.VERSION.SDK_INT >= 33 &&
+                    checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+                ) {
+                    add(Manifest.permission.POST_NOTIFICATIONS)
+                }
+                if (Mdns.needsLocalNetworkPermission(this@RemoteDoorActivity)) {
+                    add(Mdns.PERMISSION_ACCESS_LOCAL_NETWORK)
+                }
+            }
+            if (needed.isNotEmpty()) {
+                if (Mdns.PERMISSION_ACCESS_LOCAL_NETWORK in needed) askedLocalNetOnce = true
+                pendingAction = PendingPermissionAction.PAIR
+                askPerms.launch(needed.toTypedArray())
+            } else {
+                beginPairingAfterPerms()
+            }
+        }
+
+        val startHelper: () -> Unit = {
+            if (Mdns.needsLocalNetworkPermission(this)) {
+                askedLocalNetOnce = true
+                pendingAction = PendingPermissionAction.START_HELPER
+                askPerms.launch(arrayOf(Mdns.PERMISSION_ACCESS_LOCAL_NETWORK))
+            } else {
+                RemoteDoorController.startHelper(this)
+            }
+        }
+
+        val requestLocalNetwork: () -> Unit = {
+            if (Mdns.needsLocalNetworkPermission(this)) {
+                if (!askedLocalNetOnce || shouldShowRequestPermissionRationale(Mdns.PERMISSION_ACCESS_LOCAL_NETWORK)) {
+                    askedLocalNetOnce = true
+                    pendingAction = PendingPermissionAction.LOCAL_NET_ONLY
+                    askPerms.launch(arrayOf(Mdns.PERMISSION_ACCESS_LOCAL_NETWORK))
+                } else {
+                    openAppSettings()
+                }
             }
         }
 
@@ -101,25 +184,38 @@ class RemoteDoorActivity : ComponentActivity() {
             onSelectDuration = { RemoteDoorController.selectDuration(this, it) },
             onPair = pair,
             onEnterCode = { askCode = true },
-            onStartHelper = { RemoteDoorController.startHelper(this) },
+            onStartHelper = startHelper,
+            onStartHelperWithPort = { askHelperPort = true },
             onStopHelper = { askStop = true },
             onOpenWirelessDebugging = ::openWirelessDebugging,
             onOpenLayer = { startActivity(Intent(this, MainActivity::class.java)) },
+            onRequestLocalNetwork = requestLocalNetwork,
             onDismissNotice = RemoteDoorController::clearNotice,
             refreshing = refreshing,
         )
 
         if (askCode) {
             PairingCodeDialog(
-                onPair = { code ->
+                onPair = { code, portOverride ->
                     askCode = false
                     val app = applicationContext
-                    RemoteDoorController.pairWithCode(app, code) { r ->
+                    RemoteDoorController.pairWithCode(app, code, portOverride) { r ->
                         if (r.isSuccess) PairingNotificationReceiver.cancel(app)
                     }
                 },
                 onOpenWirelessDebugging = ::openWirelessDebugging,
                 onDismiss = { askCode = false },
+                portRequired = state.localNetworkPermissionMissing,
+            )
+        }
+        if (askHelperPort) {
+            HelperPortDialog(
+                onStart = { port ->
+                    askHelperPort = false
+                    RemoteDoorController.startHelper(applicationContext, portOverride = port)
+                },
+                onOpenWirelessDebugging = ::openWirelessDebugging,
+                onDismiss = { askHelperPort = false },
             )
         }
         if (askStop) {
@@ -144,6 +240,12 @@ class RemoteDoorActivity : ComponentActivity() {
                 refreshing = false
             }
         }
+    }
+
+    private fun openAppSettings() {
+        val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", packageName, null))
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        runCatching { startActivity(intent) }
     }
 
     /**

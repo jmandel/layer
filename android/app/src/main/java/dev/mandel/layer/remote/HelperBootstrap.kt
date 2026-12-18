@@ -64,23 +64,75 @@ object HelperBootstrap {
         return hex
     }
 
-    /** Pairs Layer's RSA-2048 ADB key with Wireless Debugging using the 6-digit pairing code. */
+    /**
+     * Parses an optional port string (either a bare port like `36949` or `host:port` like
+     * `100.92.187.79:36949`). Blank input returns null; invalid non-blank input throws.
+     */
+    fun parseOptionalPort(raw: String): Int? {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return null
+        val portText = if (trimmed.contains(':')) trimmed.substringAfterLast(':').trim() else trimmed
+        val port = portText.toIntOrNull()
+        require(port != null && port in 1..65535) {
+            "Enter a valid port number (1–65535), or leave Port blank to find it automatically."
+        }
+        return port
+    }
+
+    /**
+     * Pairs Layer's RSA-2048 ADB key with Wireless Debugging using the 6-digit pairing code.
+     * When [portOverride] is provided, connects straight to `127.0.0.1:<portOverride>` with zero mDNS.
+     */
     @Throws(Exception::class)
-    fun pair(ctx: Context, code: String): String {
+    fun pair(ctx: Context, code: String, portOverride: Int? = null): String {
+        val key = AdbKey.load(keyDir(ctx))
+        val guid = pairWith(
+            code = code,
+            portOverride = portOverride,
+            discoverPorts = { Mdns.ports(ctx, Mdns.PAIRING, 6_000) },
+            performPair = { port, cleanCode ->
+                Pairing.pair(key, "127.0.0.1", port, cleanCode).also { g ->
+                    Log.i(TAG, "paired with $g on port $port" + if (portOverride != null) " (manual port)" else "")
+                }
+            },
+        )
+        prefs(ctx).edit().putBoolean(KEY_PAIRED, true).apply()
+        return guid
+    }
+
+    /** Core pairing logic decoupled from Android Context / sockets for JVM unit testing. */
+    @Throws(Exception::class)
+    internal fun pairWith(
+        code: String,
+        portOverride: Int?,
+        discoverPorts: () -> List<Int>,
+        performPair: (port: Int, code: String) -> String,
+    ): String {
         val trimmed = code.trim()
         require(trimmed.matches(Regex("\\d{6}"))) { "Enter the 6-digit pairing code from Wireless debugging." }
-        val key = AdbKey.load(keyDir(ctx))
-        val ports = Mdns.ports(ctx, Mdns.PAIRING, 6_000)
+        if (portOverride != null) {
+            require(portOverride in 1..65535) {
+                "Enter a valid port number (1–65535), or leave Port blank to find it automatically."
+            }
+            return try {
+                performPair(portOverride, trimmed)
+            } catch (e: ConnectException) {
+                throw IOException(
+                    "Could not reach Wireless debugging on port $portOverride. Keep the pairing dialog open and check the port number.",
+                    e,
+                )
+            }
+        }
+        val ports = discoverPorts()
         if (ports.isEmpty()) {
-            throw IOException("No pairing dialog found. Open Wireless debugging -> Pair device with pairing code, and keep it open.")
+            throw IOException(
+                "No pairing dialog found. Open Wireless debugging -> Pair device with pairing code, and keep it open — or enter the port manually.",
+            )
         }
         var last: Exception? = null
         for (port in ports) {
             try {
-                val guid = Pairing.pair(key, "127.0.0.1", port, trimmed)
-                prefs(ctx).edit().putBoolean(KEY_PAIRED, true).apply()
-                Log.i(TAG, "paired with $guid on port $port")
-                return guid
+                return performPair(port, trimmed)
             } catch (e: ConnectException) {
                 last = e
             }
@@ -96,13 +148,15 @@ object HelperBootstrap {
     }
 
     fun pingAt(port: Int, token: String): Pair<Int, Int>? {
+        val deadline = System.currentTimeMillis() + 2_000L
         return try {
             openAuthenticatedSocket(port, token, connectTimeoutMs = 400, readTimeoutMs = 2_000).use { s ->
                 val out = s.getOutputStream()
                 val inp = DataInputStream(BufferedInputStream(s.getInputStream()))
                 DoorFrame.write(out, DoorFrame(DoorFrame.TYPE_REQ_OPEN, 1, """{"op":"ping"}""".toByteArray(StandardCharsets.UTF_8)))
                 var version = 0
-                while (true) {
+                var frames = 0
+                while (frames++ < 32 && System.currentTimeMillis() < deadline) {
                     val f = DoorFrame.read(inp)
                     if (f.type == DoorFrame.TYPE_STDOUT) {
                         val obj = JSONObject(String(f.payload, StandardCharsets.UTF_8))
@@ -112,7 +166,6 @@ object HelperBootstrap {
                         return if (obj.optInt("exit", 1) == 0 && version > 0) port to version else null
                     }
                 }
-                @Suppress("UNREACHABLE_CODE")
                 null
             }
         } catch (_: Exception) {
@@ -141,16 +194,24 @@ object HelperBootstrap {
      * alive across home Wi-Fi, foreign Wi-Fi, and 5G/LTE.
      */
     @Throws(Exception::class)
-    fun startHelper(ctx: Context): Int {
+    fun startHelper(ctx: Context, portOverride: Int? = null): Int {
         ping(ctx)?.let { (port, ver) ->
             if (ver == HELPER_VERSION) return port
             stopHelper(ctx)
         }
 
         val key = AdbKey.load(keyDir(ctx))
-        val ports = Mdns.ports(ctx, Mdns.CONNECT, 5_000)
-        if (ports.isEmpty()) {
-            throw IOException("Wireless debugging is off. Turn it on briefly in Developer options (requires Wi-Fi) and try again.")
+        val ports = if (portOverride != null) {
+            require(portOverride in 1..65535) {
+                "Enter a valid port number (1–65535), or leave Port blank to find it automatically."
+            }
+            listOf(portOverride)
+        } else {
+            val found = Mdns.ports(ctx, Mdns.CONNECT, 5_000)
+            if (found.isEmpty()) {
+                throw IOException("Wireless debugging is off. Turn it on briefly in Developer options (requires Wi-Fi), or enter the port shown on the Wireless debugging screen.")
+            }
+            found
         }
 
         val jarBytes = ctx.assets.open(ASSET_JAR).use { it.readBytes() }

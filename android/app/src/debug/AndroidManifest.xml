@@ -9,5 +9,10 @@
             android:exported="true"
             android:label="Remote access preview"
             android:theme="@style/LayerNoBar" />
+        <activity
+            android:name=".HomePreviewActivity"
+            android:exported="true"
+            android:label="Layer home preview"
+            android:theme="@style/LayerNoBar" />
     </application>
 </manifest>

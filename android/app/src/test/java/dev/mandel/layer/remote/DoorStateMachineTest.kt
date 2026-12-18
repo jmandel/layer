@@ -89,4 +89,27 @@ class DoorStateMachineTest {
         }
         assertTrue(threw)
     }
+
+    @Test
+    fun pairingFeedbackProgressAndErrorsAreConsistent() {
+        val autoProgress = DoorStateMachine.pairingProgressNotice(null)
+        assertTrue(DoorStateMachine.isProgressNotice(autoProgress))
+        assertTrue(autoProgress.contains("Wireless debugging"))
+
+        val manualProgress = DoorStateMachine.pairingProgressNotice(36949)
+        assertTrue(DoorStateMachine.isProgressNotice(manualProgress))
+        assertTrue(manualProgress.contains("36949"))
+
+        assertFalse(DoorStateMachine.isProgressNotice("Paired. You can now start the local helper."))
+        assertFalse(DoorStateMachine.isProgressNotice(null))
+
+        assertEquals(
+            "Pairing failed. Check the code and try again.",
+            DoorStateMachine.pairingFailureNotice("  "),
+        )
+        assertEquals(
+            "Wrong pairing code",
+            DoorStateMachine.pairingFailureNotice("Wrong pairing code"),
+        )
+    }
 }
