@@ -21,6 +21,17 @@ class PlayTargetReceiver : BroadcastReceiver() {
         if (app != null) {
             val ctrl = app.controllerImpl
             when (action) {
+                PlayTarget.ACTION_PAUSE -> {
+                    // Explicit Pause (H9): NEVER starts audio or foreground service, even if widget icon was stale.
+                    ctrl.pause()
+                    context.sendBroadcast(Intent(PlayTarget.ACTION_WIDGETS_CHANGED).setPackage(context.packageName))
+                    return
+                }
+                PlayTarget.ACTION_PLAY -> {
+                    // Explicit Play (H9): only starts/resumes playback, never toggles into pause.
+                    ctrl.resumeOrPlay(preferForegroundService = true)
+                    return
+                }
                 PlayTarget.ACTION_TOGGLE_PLAY -> {
                     if (PodsPlaybackService.instance != null || ctrl.playbackCoordinator.shouldToggleToPause()) {
                         ctrl.togglePlayPause()
@@ -30,16 +41,12 @@ class PlayTargetReceiver : BroadcastReceiver() {
                     return
                 }
                 PlayTarget.ACTION_SKIP_FORWARD -> {
-                    if (PodsPlaybackService.instance != null) {
-                        ctrl.skipForward(30_000L)
-                        return
-                    }
+                    ctrl.skipForward(30_000L)
+                    return
                 }
                 PlayTarget.ACTION_SKIP_BACKWARD -> {
-                    if (PodsPlaybackService.instance != null) {
-                        ctrl.skipBackward(10_000L)
-                        return
-                    }
+                    ctrl.skipBackward(10_000L)
+                    return
                 }
                 PlayTarget.ACTION_PLAY_TARGET -> {
                     val target = PlayTarget.decode(intent.getStringExtra(PlayTarget.EXTRA_TARGET))
@@ -49,6 +56,12 @@ class PlayTargetReceiver : BroadcastReceiver() {
                     }
                 }
             }
+        }
+
+        if (action == PlayTarget.ACTION_PAUSE) {
+            // Never start foreground service just to pause a dead service.
+            context.sendBroadcast(Intent(PlayTarget.ACTION_WIDGETS_CHANGED).setPackage(context.packageName))
+            return
         }
 
         val svcIntent = Intent(context, PodsPlaybackService::class.java).apply {

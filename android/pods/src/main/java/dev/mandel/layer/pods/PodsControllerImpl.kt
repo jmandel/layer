@@ -11,9 +11,13 @@ import dev.mandel.layer.client.LayerSession
 import dev.mandel.layer.pods.db.FeedShellInput
 import dev.mandel.layer.pods.db.PodsLocalPrefs
 import dev.mandel.layer.pods.db.PodsRepository
+import dev.mandel.layer.pods.download.EpisodeDownloadPatch
 import dev.mandel.layer.pods.download.EpisodeDownloader
 import dev.mandel.layer.pods.download.PredictiveCacheManager
 import dev.mandel.layer.pods.model.Chapter
+import dev.mandel.layer.pods.model.DeleteDownloadsResult
+import dev.mandel.layer.pods.model.DownloadOrigin
+import dev.mandel.layer.pods.model.DownloadState
 import dev.mandel.layer.pods.model.Episode
 import dev.mandel.layer.pods.model.EpisodeDetailState
 import dev.mandel.layer.pods.model.EpisodeDisplayPrefs
@@ -24,7 +28,9 @@ import dev.mandel.layer.pods.model.FeedViewMode
 import dev.mandel.layer.pods.model.HomeState
 import dev.mandel.layer.pods.model.PlayTarget
 import dev.mandel.layer.pods.model.PlaybackStateUi
+import dev.mandel.layer.pods.model.PlayedUndoSnapshot
 import dev.mandel.layer.pods.model.PodsController
+import dev.mandel.layer.pods.model.PodsStateCache
 import dev.mandel.layer.pods.model.PredictedEpisode
 import dev.mandel.layer.pods.model.PredictionsState
 import dev.mandel.layer.pods.model.SearchFilter
@@ -36,22 +42,29 @@ import dev.mandel.layer.pods.refresh.RefreshEngine
 import dev.mandel.layer.pods.rss.OpmlParser
 import dev.mandel.layer.pods.sync.Keys
 import dev.mandel.layer.pods.sync.PodsLayerSync
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.filterNot
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onStart
+import kotlinx.coroutines.flow.onSubscription
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.concurrent.ConcurrentHashMap
 
 class PodsControllerImpl(
     private val context: Context,
@@ -88,42 +101,20 @@ class PodsControllerImpl(
     private val _episodeDisplayPrefs = MutableStateFlow(localPrefs.episodeDisplayPrefs)
     override val episodeDisplayPrefs: StateFlow<EpisodeDisplayPrefs> = _episodeDisplayPrefs.asStateFlow()
 
-    // Lightweight bounded LRU caches for <1 ms zero-disk optimistic play resolution on the UI thread
-    private val cacheLock = Any()
-    private val feedCache = object : LinkedHashMap<String, Feed>(128, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Feed>?): Boolean = size > 500
-    }
-    private val episodeCache = object : LinkedHashMap<String, Episode>(256, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Episode>?): Boolean = size > 2_000
-    }
+    // Lock-free synchronous cache for zero-frame push/Back (M12), H4 download patching, and C5 Undo
+    internal val stateCache = PodsStateCache()
+    private val showCollectorJobs = ConcurrentHashMap<String, Job>()
 
-    private fun cacheFeeds(feeds: List<Feed>) = synchronized(cacheLock) {
-        for (f in feeds) feedCache[f.id] = f
-    }
+    // C5: 6-second cancellable hold on auto-delete sweeps after Mark Played
+    private val pendingAutoDeleteSweeps = ConcurrentHashMap<String, Job>()
 
-    private fun cacheFeed(feed: Feed) = synchronized(cacheLock) {
-        feedCache[feed.id] = feed
-    }
-
-    private fun cacheEpisodes(episodes: List<Episode>) = synchronized(cacheLock) {
-        for (ep in episodes) episodeCache[ep.mediaId] = ep
-    }
-
-    private fun cacheEpisode(ep: Episode) = synchronized(cacheLock) {
-        episodeCache[ep.mediaId] = ep
-    }
-
-    private fun lookupCachedEpisode(feedId: String, episodeId: String): Pair<Episode?, Feed?> {
-        val mediaId = "$feedId.$episodeId"
-        val (cachedEp, cachedFeed) = synchronized(cacheLock) {
-            episodeCache[mediaId] to feedCache[feedId]
-        }
-        val ep = cachedEp ?: repo.getEpisode(feedId, episodeId)?.also(::cacheEpisode)
-        val feed = cachedFeed ?: repo.getFeed(feedId)?.also(::cacheFeed)
-        return ep to feed
-    }
+    // H10: Pending sleep timer applied if PodsPlaybackService starts later
+    @Volatile
+    private var pendingSleepTimerMinutes: Int? = null
 
     init {
+        playbackCoordinator.applyOptimisticSpeed(localPrefs.playbackSpeed)
+
         scope.launch {
             reloadSnapshots()
             val unfetched = repo.getUnfetchedFeedIds()
@@ -153,6 +144,18 @@ class PodsControllerImpl(
             }
         }
         scope.launch {
+            combine(refreshEngine.feedStates, refreshEngine.progress) { fs, rp -> fs to rp }
+                .collect { (fs, rp) ->
+                    stateCache.patchRefreshStates(fs, rp)
+                }
+        }
+        // H4: Patch live download progress directly into memory caches & shared showFlows (zero SQLite re-query!)
+        scope.launch {
+            downloader.episodePatches.collect { patch ->
+                stateCache.patchDownload(patch)
+            }
+        }
+        scope.launch {
             predictiveCache.status.collect { cs ->
                 _predictionsState.update { it.copy(cacheStatus = cs) }
             }
@@ -164,9 +167,9 @@ class PodsControllerImpl(
         val archived = repo.getArchivedFeeds()
         val predictions = repo.computePredictions(maxResults = 40)
 
-        cacheFeeds(rawActiveFeeds)
-        cacheFeeds(archived)
-        cacheEpisodes(predictions.map { it.episode })
+        stateCache.putFeeds(rawActiveFeeds)
+        stateCache.putFeeds(archived)
+        stateCache.putEpisodes(predictions.map { it.episode })
 
         predictiveCache.refreshStatus()
 
@@ -205,33 +208,114 @@ class PodsControllerImpl(
         }
     }
 
-    override fun observeShow(feedId: String): Flow<ShowDetailState?> =
-        combine(
-            repo.changes
-                .filterNot { tables -> tables.size == 1 && PodsRepository.TABLE_PROGRESS in tables }
-                .onStart { emit(emptySet()) }
-                .conflate(),
-            refreshEngine.feedStates.map { it[feedId] }.distinctUntilChanged(),
-            refreshEngine.progress,
-        ) { _, feedFetch, rp ->
-            withContext(Dispatchers.IO) {
-                val feed = repo.getFeed(feedId) ?: return@withContext null
-                val prefs = repo.getFeedPrefs(feedId)
-                val eps = repo.getEpisodesForFeed(feedId, limit = 1000)
-                cacheFeed(feed)
-                cacheEpisodes(eps)
-                val isRefreshing = feedFetch?.isRefreshing == true ||
-                    (rp.active && rp.currentTitle == feed.title)
-                val lastFetchError = if (isRefreshing) null else (feedFetch?.lastFetchError ?: feed.lastError)
-                ShowDetailState(
-                    feed = feed,
-                    prefs = prefs,
-                    episodes = eps,
-                    isRefreshing = isRefreshing,
-                    lastFetchError = lastFetchError,
-                )
+    internal fun consumePendingSleepTimer(): Int? {
+        val v = pendingSleepTimerMinutes
+        pendingSleepTimerMinutes = null
+        return v
+    }
+
+    /** Media IDs currently protected from auto-delete sweeps (in 6 s Undo window OR actively playing local file). */
+    internal fun protectedAutoDeleteMediaIds(): Set<String> {
+        val out = HashSet<String>(pendingAutoDeleteSweeps.keys)
+        PodsPlaybackService.instance?.currentLoadedMediaId()?.let { mediaId ->
+            if (PodsPlaybackService.instance?.isUsingLocalFile(mediaId) == true) {
+                out.add(mediaId)
             }
-        }.distinctUntilChanged()
+        }
+        return out
+    }
+
+    // -------------------------------------------------------------------------
+    // Zero-Frame Synchronous Peeks & Shared Live Observation (M12 + H4)
+    // -------------------------------------------------------------------------
+
+    override fun peekShow(feedId: String): ShowDetailState? =
+        stateCache.peekShow(
+            feedId = feedId,
+            homeFeeds = _homeState.value.feeds,
+            archivedFeeds = _archivedFeeds.value,
+            feedFetch = refreshEngine.feedStates.value[feedId],
+            refreshProgress = refreshEngine.progress.value,
+        )
+
+    override fun peekEpisode(feedId: String, episodeId: String): EpisodeDetailState? =
+        stateCache.peekEpisode(
+            feedId = feedId,
+            episodeId = episodeId,
+            predictions = _predictionsState.value.predictions,
+            playback = playbackState.value,
+            homeFeeds = _homeState.value.feeds,
+            archivedFeeds = _archivedFeeds.value,
+            builder = ::buildEpisodeDetailState,
+        )
+
+    override fun observeShow(feedId: String): Flow<ShowDetailState?> {
+        val shared = stateCache.getOrCreateShowFlow(feedId) { peekShow(feedId) }
+        return shared.onSubscription {
+            ensureShowCollectorStarted(feedId, shared)
+        }
+    }
+
+    private fun ensureShowCollectorStarted(feedId: String, flow: MutableStateFlow<ShowDetailState?>) {
+        showCollectorJobs.compute(feedId) { _, existing ->
+            if (existing != null && existing.isActive) return@compute existing
+            scope.launch {
+                try {
+                    refreshShowFromDb(feedId)
+                    val watcher = launch {
+                        repo.changes
+                            .filterNot { tables ->
+                                tables.size == 1 && (
+                                    PodsRepository.TABLE_PROGRESS in tables ||
+                                        PodsRepository.TABLE_DOWNLOAD_PROGRESS in tables
+                                    )
+                            }
+                            .conflate()
+                            .collect { refreshShowFromDb(feedId) }
+                    }
+                    try {
+                        flow.subscriptionCount
+                            .map { it == 0 }
+                            .distinctUntilChanged()
+                            .collectLatest { idle ->
+                                if (idle) {
+                                    delay(SHOW_COLLECTOR_IDLE_TIMEOUT_MS)
+                                    if (flow.subscriptionCount.value == 0) {
+                                        throw CancellationException("Idle show collector for $feedId")
+                                    }
+                                }
+                            }
+                    } finally {
+                        watcher.cancel()
+                    }
+                } catch (_: CancellationException) {
+                    // Normal idle teardown; showCache stays hot for instant re-entry
+                } finally {
+                    showCollectorJobs.remove(feedId, coroutineContext[Job])
+                }
+            }
+        }
+    }
+
+    private suspend fun refreshShowFromDb(feedId: String) = withContext(Dispatchers.IO) {
+        val feed = repo.getFeed(feedId) ?: return@withContext
+        val prefs = repo.getFeedPrefs(feedId)
+        val eps = repo.getEpisodesForFeed(feedId, limit = 1000)
+        val feedFetch = refreshEngine.feedStates.value[feedId]
+        val rp = refreshEngine.progress.value
+        val isRefreshing = feedFetch?.isRefreshing == true ||
+            (rp.active && rp.currentTitle == feed.title)
+        val lastFetchError = if (isRefreshing) null else (feedFetch?.lastFetchError ?: feed.lastError)
+        stateCache.putShow(
+            ShowDetailState(
+                feed = feed,
+                prefs = prefs,
+                episodes = eps,
+                isRefreshing = isRefreshing,
+                lastFetchError = lastFetchError,
+            ),
+        )
+    }
 
     private data class EpisodeDbSnapshot(
         val episode: Episode,
@@ -243,6 +327,9 @@ class PodsControllerImpl(
     override fun observeEpisode(feedId: String, episodeId: String): Flow<EpisodeDetailState?> =
         combine(
             repo.changes
+                .filterNot { tables ->
+                    tables.size == 1 && PodsRepository.TABLE_DOWNLOAD_PROGRESS in tables
+                }
                 .onStart { emit(emptySet()) }
                 .conflate()
                 .map {
@@ -251,16 +338,20 @@ class PodsControllerImpl(
                         val feed = repo.getFeed(feedId) ?: return@withContext null
                         val chapters = repo.getChapters(feedId, episodeId)
                         val showNotesHtml = repo.getShowNotesHtml(feedId, episodeId)
-                        cacheFeed(feed)
-                        cacheEpisode(ep)
+                        stateCache.putEpisodeDetails(ep, feed, chapters, showNotesHtml)
                         EpisodeDbSnapshot(ep, feed, chapters, showNotesHtml)
                     }
                 },
+            downloader.episodePatches
+                .filter { it.feedId == feedId && it.episodeId == episodeId }
+                .map<EpisodeDownloadPatch, EpisodeDownloadPatch?> { it }
+                .onStart { emit(null) },
             playbackState,
-        ) { snap, pb ->
+        ) { snap, _, pb ->
             if (snap == null) return@combine null
+            val liveEp = stateCache.getEpisode(feedId, episodeId) ?: snap.episode
             buildEpisodeDetailState(
-                episode = snap.episode,
+                episode = liveEp,
                 feed = snap.feed,
                 storedChapters = snap.chapters,
                 showNotesHtml = snap.showNotesHtml,
@@ -268,8 +359,10 @@ class PodsControllerImpl(
             )
         }.distinctUntilChanged()
 
-    override fun getEpisodeChapters(feedId: String, episodeId: String): List<Chapter> =
-        repo.getChapters(feedId, episodeId)
+    override fun getEpisodeChapters(feedId: String, episodeId: String): List<Chapter> {
+        val cached = stateCache.getChapters(feedId, episodeId)
+        return if (cached.isNotEmpty()) cached else repo.getChapters(feedId, episodeId)
+    }
 
     override fun observeSearch(
         query: Flow<String>,
@@ -289,8 +382,8 @@ class PodsControllerImpl(
         ) { q, f, _ ->
             withContext(Dispatchers.IO) {
                 repo.search(q, f).also { res ->
-                    cacheFeeds(res.feeds)
-                    cacheEpisodes(res.episodes)
+                    stateCache.putFeeds(res.feeds)
+                    stateCache.putEpisodes(res.episodes)
                 }
             }
         }
@@ -418,6 +511,30 @@ class PodsControllerImpl(
         dispatchPlayToService(target, seq, startPositionOverrideMs, preferForegroundService)
     }
 
+    /** Explicit Play/Resume (H9): starts or resumes playback; never pauses if already playing. */
+    internal fun resumeOrPlay(preferForegroundService: Boolean = false) {
+        if (playbackCoordinator.shouldToggleToPause()) return
+        val cur = playbackState.value
+        val curEp = cur.episode
+        val svc = PodsPlaybackService.instance
+        if (curEp != null && svc != null && svc.isReadyToResumeImmediately(curEp.mediaId)) {
+            val seq = playbackCoordinator.beginPlayRequest(
+                episode = curEp,
+                feed = cur.feed,
+                alreadyReady = true,
+            )
+            svc.resumeImmediately(seq)
+        } else if (curEp != null) {
+            play(
+                target = PlayTarget.SpecificEpisode(curEp.feedId, curEp.id),
+                startPositionOverrideMs = cur.positionMs.takeIf { it > 0L },
+                preferForegroundService = preferForegroundService,
+            )
+        } else {
+            play(PlayTarget.Resume, preferForegroundService = preferForegroundService)
+        }
+    }
+
     override fun playEpisode(feedId: String, episodeId: String) {
         play(PlayTarget.SpecificEpisode(feedId, episodeId))
     }
@@ -463,25 +580,20 @@ class PodsControllerImpl(
             pause()
             return
         }
-        val cur = playbackState.value
-        val curEp = cur.episode
-        val svc = PodsPlaybackService.instance
-        if (curEp != null && svc != null && svc.isReadyToResumeImmediately(curEp.mediaId)) {
-            val seq = playbackCoordinator.beginPlayRequest(
-                episode = curEp,
-                feed = cur.feed,
-                alreadyReady = true,
-            )
-            svc.resumeImmediately(seq)
-        } else if (curEp != null) {
-            playEpisode(curEp.feedId, curEp.id)
-        } else {
-            play(PlayTarget.Resume)
-        }
+        resumeOrPlay(preferForegroundService = false)
     }
 
     private fun resolveOptimisticTarget(target: PlayTarget): Pair<Episode?, Feed?> = when (target) {
-        is PlayTarget.SpecificEpisode -> lookupCachedEpisode(target.feedId, target.episodeId)
+        is PlayTarget.SpecificEpisode -> {
+            val ep = stateCache.getEpisode(target.feedId, target.episodeId)
+                ?: _predictionsState.value.predictions.firstOrNull {
+                    it.episode.feedId == target.feedId && it.episode.id == target.episodeId
+                }?.episode
+            val feed = stateCache.getFeed(target.feedId)
+                ?: _homeState.value.feeds.firstOrNull { it.id == target.feedId }
+                ?: _archivedFeeds.value.firstOrNull { it.id == target.feedId }
+            ep to feed
+        }
         PlayTarget.Resume -> {
             val cur = playbackState.value
             if (cur.episode != null) cur.episode to cur.feed
@@ -501,7 +613,8 @@ class PodsControllerImpl(
                 is PlayTarget.NextUnplayed -> target.feedId
                 else -> ""
             }
-            val feed = synchronized(cacheLock) { feedCache[feedId] }
+            val feed = stateCache.getFeed(feedId)
+                ?: _homeState.value.feeds.firstOrNull { it.id == feedId }
             null to feed
         }
     }
@@ -548,19 +661,50 @@ class PodsControllerImpl(
     override fun seekTo(programmePositionMs: Long) {
         val clamped = programmePositionMs.coerceAtLeast(0L)
         playbackCoordinator.applyOptimisticPosition(clamped)
-        PodsPlaybackService.instance?.seekToProgramme(clamped)
+        val svc = PodsPlaybackService.instance
+        if (svc != null) {
+            svc.seekToProgramme(clamped)
+        } else {
+            persistPositionWhenServiceDead(clamped)
+        }
     }
 
     override fun skipForward(deltaMs: Long) {
-        val next = playbackState.value.positionMs + deltaMs
+        val cur = playbackState.value
+        val dur = cur.durationMs
+        val rawNext = cur.positionMs + deltaMs
+        val next = if (dur > 0L) rawNext.coerceAtMost(dur) else rawNext
         playbackCoordinator.applyOptimisticPosition(next)
-        PodsPlaybackService.instance?.skipForward(deltaMs)
+        val svc = PodsPlaybackService.instance
+        if (svc != null) {
+            svc.skipForward(deltaMs)
+        } else {
+            persistPositionWhenServiceDead(next)
+        }
     }
 
     override fun skipBackward(deltaMs: Long) {
         val next = (playbackState.value.positionMs - deltaMs).coerceAtLeast(0L)
         playbackCoordinator.applyOptimisticPosition(next)
-        PodsPlaybackService.instance?.skipBackward(deltaMs)
+        val svc = PodsPlaybackService.instance
+        if (svc != null) {
+            svc.skipBackward(deltaMs)
+        } else {
+            persistPositionWhenServiceDead(next)
+        }
+    }
+
+    private fun persistPositionWhenServiceDead(positionMs: Long) {
+        val ep = playbackState.value.episode ?: return
+        scope.launch {
+            repo.updateEpisodeProgress(
+                feedId = ep.feedId,
+                episodeId = ep.id,
+                positionMs = positionMs,
+                programmeDurationMs = ep.effectiveDurationMs,
+            )
+            layerSync.schedulePass(delayMs = 2_000L)
+        }
     }
 
     override fun undoLastAdSkip() {
@@ -568,41 +712,226 @@ class PodsControllerImpl(
     }
 
     override fun setPlaybackSpeed(speed: Float) {
-        PodsPlaybackService.instance?.setPlaybackSpeed(speed)
+        val clamped = speed.coerceIn(0.5f, 3.0f)
+        localPrefs.playbackSpeed = clamped
+        playbackCoordinator.applyOptimisticSpeed(clamped)
+        PodsPlaybackService.instance?.setPlaybackSpeed(clamped)
     }
 
     override fun setSleepTimer(minutes: Int?) {
-        PodsPlaybackService.instance?.setSleepTimer(minutes)
+        playbackCoordinator.applyOptimisticSleepTimer(minutes)
+        val svc = PodsPlaybackService.instance
+        if (svc != null) {
+            pendingSleepTimerMinutes = null
+            svc.setSleepTimer(minutes)
+        } else {
+            pendingSleepTimerMinutes = minutes
+        }
+    }
+
+    override fun dismissMiniPlayer() {
+        pendingSleepTimerMinutes = null
+        val seq = playbackCoordinator.clearSession()
+        val svc = PodsPlaybackService.instance
+        if (svc != null) {
+            svc.clearSession(seq)
+        } else {
+            runCatching {
+                context.sendBroadcast(Intent(PlayTarget.ACTION_WIDGETS_CHANGED).setPackage(context.packageName))
+            }
+        }
     }
 
     // -------------------------------------------------------------------------
-    // Episodes & Downloads
+    // Episodes & Downloads (C4 + C5 + M10 + M11)
     // -------------------------------------------------------------------------
 
     override fun markPlayed(episodes: List<Pair<String, String>>, played: Boolean) {
-        scope.launch {
-            repo.markEpisodesPlayed(episodes, played)
-            if (played) {
-                repo.sweepAutoDeleteDownloads()
+        markPlayedWithSnapshots(episodes, played)
+    }
+
+    override fun markPlayedWithSnapshot(
+        feedId: String,
+        episodeId: String,
+        played: Boolean,
+    ): PlayedUndoSnapshot? =
+        markPlayedWithSnapshots(listOf(feedId to episodeId), played).firstOrNull()
+
+    override fun markPlayedWithSnapshots(
+        episodes: List<Pair<String, String>>,
+        played: Boolean,
+    ): List<PlayedUndoSnapshot> {
+        if (episodes.isEmpty()) return emptyList()
+        val now = System.currentTimeMillis()
+        // Lock-free synchronous snapshot from memory cache (<1 ms, zero main-thread DB I/O!)
+        val snapshots = episodes.map { (feedId, epId) ->
+            val cached = stateCache.getEpisode(feedId, epId)
+                ?: playbackState.value.episode?.takeIf { it.feedId == feedId && it.id == epId }
+            PlayedUndoSnapshot(
+                feedId = feedId,
+                episodeId = epId,
+                played = cached?.played ?: !played,
+                positionMs = cached?.positionMs ?: 0L,
+                playedAt = cached?.playedAt ?: 0L,
+                completedAt = cached?.completedAt ?: 0L,
+            )
+        }
+
+        // Optimistically patch in-memory caches immediately on Frame 0
+        stateCache.patchPlayed(episodes, played, now)
+
+        // Hold auto-delete sweep for 6 seconds (cancellable on restorePlayedState — C5)
+        if (played) {
+            for ((feedId, epId) in episodes) {
+                val mediaId = Keys.queueId(feedId, epId)
+                pendingAutoDeleteSweeps.remove(mediaId)?.cancel()
+                pendingAutoDeleteSweeps[mediaId] = scope.launch {
+                    try {
+                        delay(UNDO_AUTO_DELETE_HOLD_MS)
+                    } finally {
+                        pendingAutoDeleteSweeps.remove(mediaId)
+                    }
+                    repo.sweepAutoDeleteDownloads(excludeMediaIds = protectedAutoDeleteMediaIds())
+                    predictiveCache.refreshStatus()
+                }
             }
+        } else {
+            for ((feedId, epId) in episodes) {
+                pendingAutoDeleteSweeps.remove(Keys.queueId(feedId, epId))?.cancel()
+            }
+        }
+
+        scope.launch {
+            repo.markEpisodesPlayed(episodes, played, now = now)
+            predictiveCache.refreshStatus()
+            layerSync.schedulePass()
+        }
+        return snapshots
+    }
+
+    override fun restorePlayedState(snapshot: PlayedUndoSnapshot) {
+        restorePlayedStates(listOf(snapshot))
+    }
+
+    override fun restorePlayedStates(snapshots: List<PlayedUndoSnapshot>) {
+        if (snapshots.isEmpty()) return
+        // Cancel pending 6-second auto-delete sweeps immediately so Undo NEVER loses a file!
+        for (s in snapshots) {
+            pendingAutoDeleteSweeps.remove(Keys.queueId(s.feedId, s.episodeId))?.cancel()
+        }
+        // Optimistically restore exact played/position state in memory on Frame 0
+        stateCache.restorePlayed(snapshots)
+
+        scope.launch {
+            repo.restorePlayedStates(snapshots)
             predictiveCache.refreshStatus()
             layerSync.schedulePass()
         }
     }
 
     override fun enqueueDownloads(episodes: List<Pair<String, String>>) {
+        if (episodes.isEmpty()) return
+        for ((feedId, epId) in episodes) {
+            downloader.cancelRegistry.clearCancelled(Keys.queueId(feedId, epId))
+            val cur = stateCache.getEpisode(feedId, epId)
+            if (cur == null || cur.downloadState != DownloadState.DOWNLOADED) {
+                stateCache.patchDownload(
+                    EpisodeDownloadPatch(
+                        feedId = feedId,
+                        episodeId = epId,
+                        state = DownloadState.QUEUED,
+                        progress = 0f,
+                        origin = DownloadOrigin.MANUAL,
+                    ),
+                )
+            }
+        }
         scope.launch {
             downloader.enqueue(episodes)
             predictiveCache.refreshStatus()
         }
     }
 
-    override fun deleteDownloads(episodes: List<Pair<String, String>>) {
+    override fun cancelDownload(feedId: String, episodeId: String) {
+        // C4: Synchronous lock-free OkHttp Call.cancel() + immediate memory state reset (<1 ms)
+        downloader.cancelImmediate(feedId, episodeId)
+        stateCache.patchDownload(
+            EpisodeDownloadPatch(
+                feedId = feedId,
+                episodeId = episodeId,
+                state = DownloadState.NONE,
+                progress = 0f,
+                localPath = null,
+                origin = DownloadOrigin.NONE,
+            ),
+        )
         scope.launch {
-            downloader.deleteDownloads(episodes)
+            downloader.cancelDownload(feedId, episodeId)
             predictiveCache.refreshStatus()
         }
     }
+
+    override fun deleteDownloads(episodes: List<Pair<String, String>>): DeleteDownloadsResult {
+        if (episodes.isEmpty()) return DeleteDownloadsResult(deletedCount = 0)
+        val svc = PodsPlaybackService.instance
+        val pb = playbackState.value
+        val deletable = mutableListOf<Pair<String, String>>()
+        var skippedPlaying = 0
+
+        for ((feedId, epId) in episodes) {
+            val mediaId = Keys.queueId(feedId, epId)
+            val activelyPlaying = pb.isPlaying || pb.isLoading
+            // M10: Refuse deleting a local file actively being read by ExoPlayer while playing;
+            // if paused, cleanly release the local file handle so Resume falls back to streaming.
+            val isPlayingLocal = activelyPlaying && (
+                svc?.isUsingLocalFile(mediaId) == true ||
+                    (pb.episode?.mediaId == mediaId && !pb.episode.localPath.isNullOrBlank())
+                )
+            if (isPlayingLocal) {
+                skippedPlaying++
+            } else {
+                if (svc?.isUsingLocalFile(mediaId) == true) {
+                    svc.releaseLocalFileHandleIfPaused(mediaId)
+                }
+                deletable += feedId to epId
+                // C4: Immediately cancel any active OkHttp Call and reset memory state on Frame 0
+                downloader.cancelImmediate(feedId, epId)
+                stateCache.patchDownload(
+                    EpisodeDownloadPatch(
+                        feedId = feedId,
+                        episodeId = epId,
+                        state = DownloadState.NONE,
+                        progress = 0f,
+                        localPath = null,
+                        origin = DownloadOrigin.NONE,
+                    ),
+                )
+            }
+        }
+
+        if (deletable.isNotEmpty()) {
+            scope.launch {
+                downloader.deleteDownloads(deletable)
+                predictiveCache.refreshStatus()
+            }
+        }
+
+        val message = when {
+            skippedPlaying > 0 && deletable.isEmpty() ->
+                "Pause before deleting the currently playing download"
+            skippedPlaying > 0 ->
+                "Deleted ${deletable.size}; kept currently playing download"
+            else -> null
+        }
+        return DeleteDownloadsResult(
+            deletedCount = deletable.size,
+            skippedPlayingCount = skippedPlaying,
+            message = message,
+        )
+    }
+
+    override fun countPlayedDownloads(feedId: String): Int =
+        stateCache.countPlayedDownloadsIfCached(feedId) ?: repo.countPlayedDownloads(feedId)
 
     override fun estimateDownloadBytes(episodes: List<Pair<String, String>>): Long =
         repo.estimateDownloadBytes(episodes)
@@ -628,11 +957,12 @@ class PodsControllerImpl(
     }
 
     override fun updateFeedPrefs(prefs: FeedPrefs) {
+        stateCache.putFeedPrefs(prefs)
         scope.launch {
             repo.upsertFeedPrefs(prefs)
             layerSync.pushFeedPrefs(prefs)
             refreshEngine.scheduleNextWake()
-            repo.sweepAutoDeleteDownloads()
+            repo.sweepAutoDeleteDownloads(excludeMediaIds = protectedAutoDeleteMediaIds())
         }
     }
 
@@ -728,6 +1058,9 @@ class PodsControllerImpl(
         )
 
     companion object {
+        private const val UNDO_AUTO_DELETE_HOLD_MS = 6_000L
+        private const val SHOW_COLLECTOR_IDLE_TIMEOUT_MS = 5_000L
+
         internal fun buildEpisodeDetailState(
             episode: Episode,
             feed: Feed,

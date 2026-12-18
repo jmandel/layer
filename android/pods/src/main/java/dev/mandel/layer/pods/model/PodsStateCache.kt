@@ -1,0 +1,391 @@
+package dev.mandel.layer.pods.model
+
+import dev.mandel.layer.pods.download.EpisodeDownloadPatch
+import kotlinx.coroutines.flow.MutableStateFlow
+import java.util.concurrent.ConcurrentHashMap
+
+/**
+ * Lock-free in-memory cache powering Frame-0 synchronous `peekShow` / `peekEpisode`,
+ * shared per-feed `StateFlow<ShowDetailState?>`, in-memory download progress patching (H4),
+ * stale-while-revalidate during refreshes, and optimistic Played/Undo updates (C5).
+ *
+ * Pure JVM (zero Android/SQLite dependencies) so every invariant is deterministically unit-testable.
+ */
+class PodsStateCache(
+    private val maxCachedShows: Int = 48,
+    private val maxCachedEpisodes: Int = 3_000,
+) {
+    private val feeds = ConcurrentHashMap<String, Feed>()
+    private val episodes = ConcurrentHashMap<String, Episode>()
+    private val feedPrefs = ConcurrentHashMap<String, FeedPrefs>()
+    private val chapters = ConcurrentHashMap<String, List<Chapter>>()
+    private val showNotes = ConcurrentHashMap<String, String>()
+    private val shows = ConcurrentHashMap<String, ShowDetailState>()
+    private val showAccessOrder = ConcurrentHashMap<String, Long>()
+    private val showFlows = ConcurrentHashMap<String, MutableStateFlow<ShowDetailState?>>()
+    private var accessCounter = java.util.concurrent.atomic.AtomicLong(0L)
+
+    fun putFeeds(list: List<Feed>) {
+        for (f in list) {
+            feeds[f.id] = f
+            shows[f.id]?.let { existing ->
+                val updated = existing.copy(feed = f)
+                shows[f.id] = updated
+                showFlows[f.id]?.value = updated
+            }
+        }
+    }
+
+    fun putFeed(feed: Feed) {
+        feeds[feed.id] = feed
+        shows[feed.id]?.let { existing ->
+            val updated = existing.copy(feed = feed)
+            shows[feed.id] = updated
+            showFlows[feed.id]?.value = updated
+        }
+    }
+
+    fun putFeedPrefs(prefs: FeedPrefs) {
+        feedPrefs[prefs.feedId] = prefs
+        shows[prefs.feedId]?.let { existing ->
+            val updated = existing.copy(prefs = prefs)
+            shows[prefs.feedId] = updated
+            showFlows[prefs.feedId]?.value = updated
+        }
+    }
+
+    fun putEpisodes(list: List<Episode>) {
+        for (ep in list) {
+            episodes[ep.mediaId] = ep
+        }
+        trimEpisodesIfNeeded()
+    }
+
+    fun putEpisode(ep: Episode) {
+        episodes[ep.mediaId] = ep
+        trimEpisodesIfNeeded()
+    }
+
+    fun putEpisodeDetails(
+        episode: Episode,
+        feed: Feed,
+        episodeChapters: List<Chapter>,
+        showNotesHtml: String,
+    ) {
+        feeds[feed.id] = feed
+        episodes[episode.mediaId] = episode
+        if (episodeChapters.isNotEmpty()) {
+            chapters[episode.mediaId] = episodeChapters
+        }
+        if (showNotesHtml.isNotEmpty()) {
+            showNotes[episode.mediaId] = showNotesHtml
+        }
+        trimEpisodesIfNeeded()
+    }
+
+    fun putShow(state: ShowDetailState) {
+        feeds[state.feed.id] = state.feed
+        feedPrefs[state.feed.id] = state.prefs
+        val previous = shows[state.feed.id]
+        // Stale-while-revalidate: never wipe painted episodes while a refresh is in progress
+        val mergedEpisodes = if (state.episodes.isEmpty() && state.isRefreshing && previous != null && previous.episodes.isNotEmpty()) {
+            previous.episodes
+        } else {
+            state.episodes
+        }
+        val merged = if (mergedEpisodes !== state.episodes) state.copy(episodes = mergedEpisodes) else state
+        for (ep in merged.episodes) {
+            episodes[ep.mediaId] = ep
+        }
+        shows[merged.feed.id] = merged
+        showAccessOrder[merged.feed.id] = accessCounter.incrementAndGet()
+        showFlows[merged.feed.id]?.value = merged
+        trimShowsIfNeeded()
+        trimEpisodesIfNeeded()
+    }
+
+    fun getOrCreateShowFlow(feedId: String, initialProvider: () -> ShowDetailState?): MutableStateFlow<ShowDetailState?> =
+        showFlows.computeIfAbsent(feedId) {
+            showAccessOrder[feedId] = accessCounter.incrementAndGet()
+            MutableStateFlow(initialProvider())
+        }.also { flow ->
+            if (flow.value == null) {
+                initialProvider()?.let { flow.value = it }
+            }
+        }
+
+    fun getFeed(feedId: String): Feed? = feeds[feedId]
+
+    fun getEpisode(feedId: String, episodeId: String): Episode? {
+        val mediaId = "$feedId.$episodeId"
+        episodes[mediaId]?.let { return it }
+        return shows[feedId]?.episodes?.firstOrNull { it.id == episodeId }
+    }
+
+    fun getChapters(feedId: String, episodeId: String): List<Chapter> =
+        chapters["$feedId.$episodeId"].orEmpty()
+
+    fun getShowNotes(feedId: String, episodeId: String): String =
+        showNotes["$feedId.$episodeId"].orEmpty()
+
+    /**
+     * Synchronous, lock-free Frame-0 peek for ShowPage.
+     * - Returns cached [ShowDetailState] if present (with latest refresh state overlaid).
+     * - Otherwise synthesizes an initial [ShowDetailState] from [homeFeeds]/[archivedFeeds] +
+     *   any cached episodes for [feedId], so a known feed NEVER yields `null` on Frame 0!
+     */
+    fun peekShow(
+        feedId: String,
+        homeFeeds: List<Feed>,
+        archivedFeeds: List<Feed>,
+        feedFetch: FeedFetchState?,
+        refreshProgress: RefreshProgress,
+    ): ShowDetailState? {
+        showAccessOrder[feedId] = accessCounter.incrementAndGet()
+        val cached = shows[feedId]
+        if (cached != null) {
+            val latestFeed = feeds[feedId] ?: cached.feed
+            val latestPrefs = feedPrefs[feedId] ?: cached.prefs
+            val isRefreshing = feedFetch?.isRefreshing == true ||
+                (refreshProgress.active && refreshProgress.currentTitle == latestFeed.title)
+            val lastErr = if (isRefreshing) null else (feedFetch?.lastFetchError ?: latestFeed.lastError)
+            return if (
+                latestFeed != cached.feed ||
+                latestPrefs != cached.prefs ||
+                isRefreshing != cached.isRefreshing ||
+                lastErr != cached.lastFetchError
+            ) {
+                cached.copy(
+                    feed = latestFeed,
+                    prefs = latestPrefs,
+                    isRefreshing = isRefreshing,
+                    lastFetchError = lastErr,
+                )
+            } else {
+                cached
+            }
+        }
+
+        val feed = feeds[feedId]
+            ?: homeFeeds.firstOrNull { it.id == feedId }
+            ?: archivedFeeds.firstOrNull { it.id == feedId }
+            ?: return null
+        val prefs = feedPrefs[feedId] ?: FeedPrefs(feedId = feedId)
+        val cachedEps = episodes.values
+            .filter { it.feedId == feedId }
+            .sortedWith(compareByDescending<Episode> { it.publishedAt }.thenByDescending { it.id })
+        val isRefreshing = feedFetch?.isRefreshing == true ||
+            (refreshProgress.active && refreshProgress.currentTitle == feed.title)
+        val lastErr = if (isRefreshing) null else (feedFetch?.lastFetchError ?: feed.lastError)
+        return ShowDetailState(
+            feed = feed,
+            prefs = prefs,
+            episodes = cachedEps,
+            isRefreshing = isRefreshing,
+            lastFetchError = lastErr,
+        )
+    }
+
+    /**
+     * Synchronous, lock-free Frame-0 peek for EpisodePage.
+     * Searches playback state, `showCache`, `episodeCache`, and `predictions` so an opened
+     * episode NEVER yields `null` on Frame 0, immediately showing `episode.summary` while
+     * `showNotesHtml` and chapters hydrate off-main!
+     */
+    fun peekEpisode(
+        feedId: String,
+        episodeId: String,
+        predictions: List<PredictedEpisode>,
+        playback: PlaybackStateUi,
+        homeFeeds: List<Feed> = emptyList(),
+        archivedFeeds: List<Feed> = emptyList(),
+        builder: (Episode, Feed, List<Chapter>, String, PlaybackStateUi) -> EpisodeDetailState,
+    ): EpisodeDetailState? {
+        val mediaId = "$feedId.$episodeId"
+        val ep = episodes[mediaId]
+            ?: shows[feedId]?.episodes?.firstOrNull { it.id == episodeId }
+            ?: playback.episode?.takeIf { it.feedId == feedId && it.id == episodeId }
+            ?: predictions.firstOrNull { it.episode.feedId == feedId && it.episode.id == episodeId }?.episode
+            ?: return null
+        val feed = shows[feedId]?.feed
+            ?: feeds[feedId]
+            ?: playback.feed?.takeIf { it.id == feedId }
+            ?: predictions.firstOrNull { it.feed.id == feedId }?.feed
+            ?: homeFeeds.firstOrNull { it.id == feedId }
+            ?: archivedFeeds.firstOrNull { it.id == feedId }
+            ?: Feed(
+                id = feedId,
+                url = "",
+                title = ep.showTitle,
+                imageUrl = ep.imageUrl,
+            )
+        val cachedChapters = chapters[mediaId].orEmpty()
+        val cachedNotes = showNotes[mediaId].orEmpty()
+        return builder(ep, feed, cachedChapters, cachedNotes, playback)
+    }
+
+    /**
+     * H4: Patches download state/progress directly into in-memory `episodeCache`, `showCache`,
+     * and `showFlows` without re-querying SQLite.
+     */
+    fun patchDownload(patch: EpisodeDownloadPatch) {
+        val mediaId = "${patch.feedId}.${patch.episodeId}"
+        episodes.computeIfPresent(mediaId) { _, ep -> applyDownloadPatch(ep, patch) }
+        shows.computeIfPresent(patch.feedId) { _, state ->
+            val idx = state.episodes.indexOfFirst { it.id == patch.episodeId }
+            if (idx < 0) return@computeIfPresent state
+            val updatedList = state.episodes.toMutableList()
+            val patched = applyDownloadPatch(updatedList[idx], patch)
+            updatedList[idx] = patched
+            episodes[mediaId] = patched
+            val next = state.copy(episodes = updatedList)
+            showFlows[patch.feedId]?.value = next
+            next
+        }
+    }
+
+    /**
+     * Stale-while-revalidate: flips `isRefreshing` and `lastFetchError` on cached shows
+     * without ever clearing existing `episodes`.
+     */
+    fun patchRefreshStates(
+        feedStates: Map<String, FeedFetchState>,
+        refreshProgress: RefreshProgress,
+    ) {
+        for ((feedId, existing) in shows) {
+            val feedFetch = feedStates[feedId]
+            val isRefreshing = feedFetch?.isRefreshing == true ||
+                (refreshProgress.active && refreshProgress.currentTitle == existing.feed.title)
+            val lastErr = if (isRefreshing) null else (feedFetch?.lastFetchError ?: existing.feed.lastError)
+            if (isRefreshing != existing.isRefreshing || lastErr != existing.lastFetchError) {
+                val updated = existing.copy(isRefreshing = isRefreshing, lastFetchError = lastErr)
+                shows[feedId] = updated
+                showFlows[feedId]?.value = updated
+            }
+        }
+    }
+
+    /** Optimistically patches played state in memory on Frame 0 (zero DB wait). */
+    fun patchPlayed(
+        targets: List<Pair<String, String>>,
+        played: Boolean,
+        now: Long,
+    ) {
+        val byFeed = targets.groupBy({ it.first }, { it.second })
+        for ((feedId, epIds) in byFeed) {
+            val idSet = epIds.toHashSet()
+            for (epId in idSet) {
+                episodes.computeIfPresent("$feedId.$epId") { _, ep ->
+                    ep.copy(
+                        played = played,
+                        playedAt = now,
+                        completedAt = if (played) now else 0L,
+                        positionMs = if (!played) 0L else ep.positionMs,
+                    )
+                }
+            }
+            shows.computeIfPresent(feedId) { _, state ->
+                var changed = false
+                val updatedList = state.episodes.map { ep ->
+                    if (ep.id in idSet) {
+                        changed = true
+                        val nextEp = ep.copy(
+                            played = played,
+                            playedAt = now,
+                            completedAt = if (played) now else 0L,
+                            positionMs = if (!played) 0L else ep.positionMs,
+                        )
+                        episodes[nextEp.mediaId] = nextEp
+                        nextEp
+                    } else ep
+                }
+                if (!changed) state
+                else state.copy(episodes = updatedList).also { showFlows[feedId]?.value = it }
+            }
+        }
+    }
+
+    /** Optimistically restores exact `(played, positionMs, playedAt, completedAt)` in memory on Undo (C5). */
+    fun restorePlayed(snapshots: List<PlayedUndoSnapshot>) {
+        val byFeed = snapshots.groupBy { it.feedId }
+        for ((feedId, list) in byFeed) {
+            val map = list.associateBy { it.episodeId }
+            for (s in list) {
+                episodes.computeIfPresent("${s.feedId}.${s.episodeId}") { _, ep ->
+                    ep.copy(
+                        played = s.played,
+                        positionMs = s.positionMs.coerceAtLeast(0L),
+                        playedAt = s.playedAt,
+                        completedAt = s.completedAt,
+                    )
+                }
+            }
+            shows.computeIfPresent(feedId) { _, state ->
+                var changed = false
+                val updatedList = state.episodes.map { ep ->
+                    val s = map[ep.id]
+                    if (s != null) {
+                        changed = true
+                        val nextEp = ep.copy(
+                            played = s.played,
+                            positionMs = s.positionMs.coerceAtLeast(0L),
+                            playedAt = s.playedAt,
+                            completedAt = s.completedAt,
+                        )
+                        episodes[nextEp.mediaId] = nextEp
+                        nextEp
+                    } else ep
+                }
+                if (!changed) state
+                else state.copy(episodes = updatedList).also { showFlows[feedId]?.value = it }
+            }
+        }
+    }
+
+    fun countPlayedDownloadsIfCached(feedId: String): Int? =
+        shows[feedId]?.episodes?.count { it.played && it.downloadState == DownloadState.DOWNLOADED }
+
+    private fun applyDownloadPatch(ep: Episode, patch: EpisodeDownloadPatch): Episode =
+        if (patch.state == DownloadState.NONE) {
+            ep.copy(
+                downloadState = DownloadState.NONE,
+                downloadProgress = 0f,
+                localPath = null,
+                downloadOrigin = DownloadOrigin.NONE,
+            )
+        } else {
+            ep.copy(
+                downloadState = patch.state,
+                downloadProgress = patch.progress.coerceIn(0f, 1f),
+                localPath = patch.localPath ?: ep.localPath,
+                downloadOrigin = patch.origin ?: ep.downloadOrigin,
+                fileSizeBytes = patch.fileSizeBytes?.takeIf { it > 0L } ?: ep.fileSizeBytes,
+            )
+        }
+
+    private fun trimShowsIfNeeded() {
+        if (shows.size <= maxCachedShows) return
+        val evictCandidates = showAccessOrder.entries
+            .filter { (fid, _) -> (showFlows[fid]?.subscriptionCount?.value ?: 0) == 0 }
+            .sortedBy { it.value }
+        val toDrop = (shows.size - maxCachedShows).coerceAtLeast(0)
+        for ((fid, _) in evictCandidates.take(toDrop)) {
+            shows.remove(fid)
+            showFlows.remove(fid)
+            showAccessOrder.remove(fid)
+        }
+    }
+
+    private fun trimEpisodesIfNeeded() {
+        if (episodes.size <= maxCachedEpisodes) return
+        val activeIds = HashSet<String>()
+        for (state in shows.values) {
+            for (ep in state.episodes) activeIds.add(ep.mediaId)
+        }
+        val iter = episodes.keys.iterator()
+        while (episodes.size > maxCachedEpisodes && iter.hasNext()) {
+            val key = iter.next()
+            if (key !in activeIds) iter.remove()
+        }
+    }
+}

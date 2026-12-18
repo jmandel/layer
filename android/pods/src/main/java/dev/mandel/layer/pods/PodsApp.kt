@@ -105,7 +105,10 @@ class PodsApp : Application(), PodsController.Provider {
         layerSync = PodsLayerSync(
             context = this,
             repo = repo,
-            currentlyPlayingMediaId = { PodsPlaybackService.instance?.currentPlayingMediaId() },
+            currentlyPlayingMediaId = {
+                PodsPlaybackService.instance?.currentLoadedMediaId()
+                    ?: if (::controllerImpl.isInitialized) controllerImpl.playbackState.value.episode?.mediaId else null
+            },
             onNewSubscriptionsFromLayer = { newFeedIds ->
                 controllerImpl.refreshFeedIds(newFeedIds)
             },

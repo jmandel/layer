@@ -1,10 +1,12 @@
 package dev.mandel.layer.pods.ui
 
+import android.os.SystemClock
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -13,6 +15,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -23,6 +26,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.QueueMusic
 import androidx.compose.material.icons.filled.Bedtime
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Forward30
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
@@ -68,32 +72,48 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.mandel.layer.pods.model.Chapter
+import dev.mandel.layer.pods.model.Episode
 import dev.mandel.layer.pods.model.PlaybackStateUi
+import kotlinx.coroutines.delay
+import kotlin.math.abs
+
+private class LivePosRef { var lastMs: Long = 0L }
 
 /**
- * Programme-time position, advancing every frame between the controller's
- * updates (so the hairline and scrubber glide instead of ticking).
+ * Programme-time position, advancing every frame on a monotonic clock between
+ * controller updates without 500 ms backward micro-jumps (P3).
  */
 @Composable
-fun rememberLivePosition(p: PlaybackStateUi): State<Long> = produceState(p.positionMs, p.positionMs, p.isPlaying, p.speed, p.episode?.id) {
-    val base = p.positionMs
-    val t0 = System.currentTimeMillis()
-    value = base
-    if (!p.isPlaying || p.isBuffering) return@produceState
-    while (true) withFrameMillis {
-        val v = base + ((System.currentTimeMillis() - t0) * p.speed).toLong()
-        value = if (p.durationMs > 0) v.coerceAtMost(p.durationMs) else v
+fun rememberLivePosition(p: PlaybackStateUi): State<Long> {
+    val ref = remember(p.episode?.mediaId) { LivePosRef().also { it.lastMs = p.positionMs } }
+    return produceState(p.positionMs, p.positionMs, p.isPlaying, p.isBuffering, p.speed, p.episode?.mediaId) {
+        val reported = p.positionMs
+        // Ignore small (<550 ms) poll jitter behind our extrapolated position while playing; honor real seeks immediately.
+        val base = if (p.isPlaying && !p.isBuffering && reported < ref.lastMs && ref.lastMs - reported < 550L) {
+            ref.lastMs
+        } else {
+            reported
+        }
+        val t0 = SystemClock.elapsedRealtime()
+        ref.lastMs = base
+        value = base
+        if (!p.isPlaying || p.isBuffering) return@produceState
+        while (true) withFrameMillis {
+            val v = base + ((SystemClock.elapsedRealtime() - t0) * p.speed).toLong()
+            val clamped = if (p.durationMs > 0) v.coerceAtMost(p.durationMs) else v
+            ref.lastMs = clamped
+            value = clamped
+        }
     }
 }
 
 private fun PlaybackStateUi.duration(): Long = if (durationMs > 0) durationMs else episode?.effectiveDurationMs ?: 0L
 
 /**
- * The one persistent bottom bar. Left-thumb first: the 48 dp ⏸/▶ sits at the
+ * The one persistent bottom bar. Left-thumb first: the 52 dp ⏸/▶ sits at the
  * far left (a ring spins round it while a play is connecting, probing for ads
  * or buffering), then art + title + live status (tap opens the full player),
- * then −10 / +30 on the right. The 2 dp hairline on top is progress, or an
- * indeterminate sweep while loading.
+ * then −10 / +30 on the right — or a dismiss ✕ when paused/ended (P9).
  */
 @Composable
 fun MiniPlayer(a: Actions, p: PlaybackStateUi) {
@@ -103,36 +123,47 @@ fun MiniPlayer(a: Actions, p: PlaybackStateUi) {
     val pos = rememberLivePosition(p)
     val dur = p.duration()
     val loading = Fmt.loading(p)
+    val canDismiss = !p.isPlaying && !p.isLoading && !p.isBuffering
     val subtitle by remember(p, pos) { derivedStateOf { Fmt.miniSubtitle(p, pos.value, dur) } }
     Surface(color = MaterialTheme.colorScheme.surfaceContainer, tonalElevation = 2.dp) {
         Column(Modifier.navigationBarsPadding()) {
             if (loading) Hairline(true, null, track = MaterialTheme.colorScheme.surfaceContainerHighest)
             else ProgressHairline(pos, dur)
-            Row(
-                Modifier.fillMaxWidth().height(64.dp).padding(start = 6.dp, end = 2.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                PlayPauseButton(a, p, loading)
+            BoxWithConstraints(Modifier.fillMaxWidth()) {
+                val wide = maxWidth >= 500.dp
                 Row(
-                    Modifier.weight(1f).fillMaxHeight().clip(RoundedCornerShape(12.dp))
-                        .clickable(onClickLabel = "Open player") { a.vm.overlay = Overlay.Player }
-                        .padding(horizontal = 6.dp, vertical = 10.dp),
+                    Modifier.fillMaxWidth().height(64.dp).padding(start = 6.dp, end = 2.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Artwork(ep.imageUrl, p.feed?.title ?: ep.showTitle, Modifier.fillMaxHeight().aspectRatio(1f), fallbackUrl = p.feed?.imageUrl)
-                    Spacer(Modifier.width(10.dp))
-                    Column(Modifier.weight(1f)) {
-                        Text(ep.title, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        Text(
-                            subtitle, style = MaterialTheme.typography.bodyMedium,
-                            color = if (loading) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1, overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
-                        )
+                    PlayPauseButton(a, p, loading)
+                    Row(
+                        Modifier.weight(1f).fillMaxHeight().clip(RoundedCornerShape(12.dp))
+                            .clickable(onClickLabel = "Open player") { a.vm.overlay = Overlay.Player }
+                            .padding(horizontal = 6.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Artwork(ep.imageUrl, p.feed?.title ?: ep.showTitle, Modifier.fillMaxHeight().aspectRatio(1f), fallbackUrl = p.feed?.imageUrl)
+                        Spacer(Modifier.width(10.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(ep.title, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(
+                                subtitle, style = MaterialTheme.typography.bodyMedium,
+                                color = if (loading) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                            )
+                        }
+                    }
+                    if (!canDismiss || wide) {
+                        IconButton(onClick = { a.tick(); a.c.skipBackward() }) { Icon(Icons.Filled.Replay10, "Back 10 seconds") }
+                    }
+                    if (!canDismiss || wide || !ep.played) {
+                        IconButton(onClick = { a.tick(); a.c.skipForward() }) { Icon(Icons.Filled.Forward30, "Forward 30 seconds") }
+                    }
+                    if (canDismiss) {
+                        IconButton(onClick = { a.tick(); a.c.dismissMiniPlayer() }) { Icon(Icons.Filled.Close, "Dismiss player") }
                     }
                 }
-                IconButton(onClick = { a.tick(); a.c.skipBackward() }) { Icon(Icons.Filled.Replay10, "Back 10 seconds") }
-                IconButton(onClick = { a.tick(); a.c.skipForward() }) { Icon(Icons.Filled.Forward30, "Forward 30 seconds") }
             }
         }
     }
@@ -182,41 +213,76 @@ fun PlayerSheet(a: Actions) {
     val listState = rememberLazyListState()
 
     ModalBottomSheet(onDismissRequest = { a.dismiss() }, sheetState = sheet, containerColor = MaterialTheme.colorScheme.surfaceContainerLow) {
-        LazyColumn(state = listState, modifier = Modifier.fillMaxWidth()) {
-            item(key = "art") {
-                Box(Modifier.fillMaxWidth().padding(top = 4.dp, bottom = 16.dp), contentAlignment = Alignment.Center) {
-                    Artwork(
-                        ep.imageUrl, p.feed?.title ?: ep.showTitle, Modifier.fillMaxWidth(0.66f).aspectRatio(1f), RoundedCornerShape(10),
-                        fallbackUrl = p.feed?.imageUrl, size = dev.mandel.layer.pods.art.ArtworkCache.LARGE,
-                    )
+        // M8: Two-pane layout on unfolded Fold / landscape so transport controls are never pushed off-screen.
+        BoxWithConstraints(Modifier.fillMaxWidth()) {
+            val twoPane = Fmt.playerTwoPane(maxWidth.value, maxHeight.value)
+            val artSize = Fmt.playerArtSizeDp(maxWidth.value, maxHeight.value, twoPane).dp
+            if (twoPane) {
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Box(
+                        Modifier.weight(0.42f).navigationBarsPadding().padding(end = 12.dp, top = 8.dp, bottom = 16.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Artwork(
+                            ep.imageUrl, p.feed?.title ?: ep.showTitle, Modifier.size(artSize), RoundedCornerShape(10),
+                            fallbackUrl = p.feed?.imageUrl, size = dev.mandel.layer.pods.art.ArtworkCache.LARGE,
+                        )
+                    }
+                    LazyColumn(state = listState, modifier = Modifier.weight(0.58f)) {
+                        item(key = "titles") { PlayerTitles(a, p, ep) }
+                        item(key = "scrub") { Scrubber(a, p) }
+                        item(key = "transport") { Transport(a, p) }
+                        item(key = "chips") { Chips(a, p, chaptersOpen) { chaptersOpen = !chaptersOpen } }
+                        if (chaptersOpen && p.chapters.isNotEmpty()) {
+                            item(key = "chapters") { Chapters(a, p) }
+                        }
+                        item(key = "end") { Spacer(Modifier.navigationBarsPadding().height(16.dp)) }
+                    }
+                }
+            } else {
+                LazyColumn(state = listState, modifier = Modifier.fillMaxWidth()) {
+                    item(key = "art") {
+                        Box(Modifier.fillMaxWidth().padding(top = 4.dp, bottom = 12.dp), contentAlignment = Alignment.Center) {
+                            Artwork(
+                                ep.imageUrl, p.feed?.title ?: ep.showTitle, Modifier.size(artSize), RoundedCornerShape(10),
+                                fallbackUrl = p.feed?.imageUrl, size = dev.mandel.layer.pods.art.ArtworkCache.LARGE,
+                            )
+                        }
+                    }
+                    item(key = "titles") { PlayerTitles(a, p, ep) }
+                    item(key = "scrub") { Scrubber(a, p) }
+                    item(key = "transport") { Transport(a, p) }
+                    item(key = "chips") { Chips(a, p, chaptersOpen) { chaptersOpen = !chaptersOpen } }
+                    if (chaptersOpen && p.chapters.isNotEmpty()) {
+                        item(key = "chapters") { Chapters(a, p) }
+                    }
+                    item(key = "end") { Spacer(Modifier.navigationBarsPadding().height(16.dp)) }
                 }
             }
-            item(key = "titles") {
-                Column(Modifier.fillMaxWidth().padding(horizontal = 24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                    Text(
-                        ep.title, style = MaterialTheme.typography.titleLarge, textAlign = TextAlign.Center, maxLines = 2, overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.clip(RoundedCornerShape(8.dp)).clickable(onClickLabel = "Open episode") { a.openEpisode(ep) }.padding(4.dp),
-                    )
-                    Text(
-                        p.feed?.title ?: ep.showTitle, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.primary,
-                        maxLines = 1, overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.clip(RoundedCornerShape(8.dp)).clickable(onClickLabel = "Open show") { a.dismiss(); a.openShow(ep.feedId) }.padding(4.dp),
-                    )
-                    val status = if (Fmt.loading(p)) Fmt.miniSubtitle(p, 0L, 0L) else ""
-                    Text(
-                        status, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary, maxLines = 1,
-                        modifier = Modifier.height(20.dp).semantics { liveRegion = LiveRegionMode.Polite },
-                    )
-                }
-            }
-            item(key = "scrub") { Scrubber(a, p) }
-            item(key = "transport") { Transport(a, p) }
-            item(key = "chips") { Chips(a, p, chaptersOpen) { chaptersOpen = !chaptersOpen } }
-            if (chaptersOpen && p.chapters.isNotEmpty()) {
-                item(key = "chapters") { Chapters(a, p) }
-            }
-            item(key = "end") { Spacer(Modifier.navigationBarsPadding().height(16.dp)) }
         }
+    }
+}
+
+@Composable
+private fun PlayerTitles(a: Actions, p: PlaybackStateUi, ep: Episode) {
+    Column(Modifier.fillMaxWidth().padding(horizontal = 24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+        Text(
+            ep.title, style = MaterialTheme.typography.titleLarge, textAlign = TextAlign.Center, maxLines = 2, overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.clip(RoundedCornerShape(8.dp)).clickable(onClickLabel = "Open episode") { a.openEpisode(ep) }.padding(4.dp),
+        )
+        Text(
+            p.feed?.title ?: ep.showTitle, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.primary,
+            maxLines = 1, overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.clip(RoundedCornerShape(8.dp)).clickable(onClickLabel = "Open show") { a.dismiss(); a.openShow(ep.feedId) }.padding(4.dp),
+        )
+        val status = if (Fmt.loading(p)) Fmt.miniSubtitle(p, 0L, 0L) else ""
+        Text(
+            status, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary, maxLines = 1,
+            modifier = Modifier.height(20.dp).semantics { liveRegion = LiveRegionMode.Polite },
+        )
     }
 }
 
@@ -225,8 +291,19 @@ fun PlayerSheet(a: Actions) {
 private fun Scrubber(a: Actions, p: PlaybackStateUi) {
     val live by rememberLivePosition(p)
     val dur = p.duration()
-    var dragging by remember { mutableStateOf<Float?>(null) }
-    val pos = dragging?.toLong() ?: live
+    var dragging by remember(p.episode?.mediaId) { mutableStateOf<Float?>(null) }
+    // Hold released thumb position until ExoPlayer reports the seek target so the scrubber never snaps back for 1 frame (P4).
+    var pendingSeek by remember(p.episode?.mediaId) { mutableStateOf<Long?>(null) }
+    LaunchedEffect(pendingSeek, p.positionMs) {
+        val target = pendingSeek ?: return@LaunchedEffect
+        if (abs(p.positionMs - target) <= 1_500L) {
+            pendingSeek = null
+        } else {
+            delay(1_500L)
+            pendingSeek = null
+        }
+    }
+    val pos = dragging?.toLong() ?: pendingSeek ?: live
     Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
         currentChapter(p.chapters, pos)?.let {
             Text(
@@ -237,7 +314,14 @@ private fun Scrubber(a: Actions, p: PlaybackStateUi) {
         Slider(
             value = pos.toFloat().coerceIn(0f, dur.toFloat().coerceAtLeast(1f)),
             onValueChange = { dragging = it },
-            onValueChangeFinished = { dragging?.let { a.c.seekTo(it.toLong()) }; dragging = null },
+            onValueChangeFinished = {
+                val target = dragging?.toLong()
+                if (target != null) {
+                    pendingSeek = target
+                    a.c.seekTo(target)
+                }
+                dragging = null
+            },
             valueRange = 0f..dur.toFloat().coerceAtLeast(1f),
             enabled = dur > 0,
             modifier = Modifier.semantics { contentDescription = "Position ${Fmt.clock(pos)} of ${Fmt.clock(dur)}" },
@@ -332,10 +416,11 @@ private fun Chapters(a: Actions, p: PlaybackStateUi) {
         for (ch in p.chapters) {
             val here = ch == cur
             Row(
-                Modifier.fillMaxWidth()
+                Modifier.fillMaxWidth().heightIn(min = 48.dp)
                     .background(if (here) MaterialTheme.colorScheme.secondaryContainer else androidx.compose.ui.graphics.Color.Transparent)
                     .clickable { a.tick(); a.c.seekTo(ch.startMs) }
                     .padding(horizontal = 24.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(ch.title, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis,
                     fontWeight = if (here) FontWeight.SemiBold else FontWeight.Normal)

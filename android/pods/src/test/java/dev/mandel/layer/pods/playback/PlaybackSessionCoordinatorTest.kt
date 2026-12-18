@@ -242,4 +242,50 @@ class PlaybackSessionCoordinatorTest {
         assertEquals(1_800_000L, otherDetail.durationMs)
         assertEquals(storedChapters, otherDetail.chapters)
     }
+
+    @Test
+    fun seekingStageSetsSeekingStatusAndClearsCleanly() {
+        val coord = PlaybackSessionCoordinator()
+        val seq = coord.beginPlayRequest(epA, feed, alreadyReady = true)
+        assertNull(coord.state.value.statusText)
+
+        coord.onLoadStage(seq, PlaybackLoadStage.SEEKING)
+        assertEquals("Seeking…", coord.state.value.statusText)
+        assertTrue(coord.state.value.isBuffering)
+        assertTrue(coord.state.value.isLoading)
+
+        coord.onLoadStage(seq, PlaybackLoadStage.IDLE)
+        assertNull(coord.state.value.statusText)
+        assertFalse(coord.state.value.isBuffering)
+        assertFalse(coord.state.value.isLoading)
+    }
+
+    @Test
+    fun serviceDestroyedPublishesPausedStateAndClearSessionDismissesMiniPlayer() {
+        val coord = PlaybackSessionCoordinator()
+        coord.applyOptimisticSpeed(1.5f)
+        coord.applyOptimisticSleepTimer(15)
+        coord.beginPlayRequest(epA, feed, alreadyReady = true)
+        assertTrue(coord.state.value.isPlaying)
+        assertEquals(1.5f, coord.state.value.speed, 0.001f)
+        assertEquals(15 * 60_000L, coord.state.value.sleepTimerRemainingMs)
+
+        // Service destroyed -> cleanly paused, preserving episode & speed (H9/H10)
+        coord.onServiceDestroyed()
+        val afterDestroy = coord.state.value
+        assertFalse(afterDestroy.isPlaying)
+        assertFalse(afterDestroy.isLoading)
+        assertFalse(afterDestroy.isBuffering)
+        assertNull(afterDestroy.statusText)
+        assertEquals(epA.id, afterDestroy.episode?.id)
+        assertEquals(1.5f, afterDestroy.speed, 0.001f)
+
+        // Dismiss mini-player -> clears episode while retaining preferred speed (P9)
+        coord.clearSession()
+        val dismissed = coord.state.value
+        assertNull(dismissed.episode)
+        assertNull(dismissed.feed)
+        assertFalse(dismissed.isPlaying)
+        assertEquals(1.5f, dismissed.speed, 0.001f)
+    }
 }

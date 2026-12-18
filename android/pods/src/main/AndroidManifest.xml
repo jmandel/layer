@@ -75,6 +75,8 @@
             <intent-filter>
                 <action android:name="dev.mandel.layer.pods.ACTION_PLAY_TARGET" />
                 <action android:name="dev.mandel.layer.pods.ACTION_TOGGLE_PLAY" />
+                <action android:name="dev.mandel.layer.pods.ACTION_PLAY" />
+                <action android:name="dev.mandel.layer.pods.ACTION_PAUSE" />
                 <action android:name="dev.mandel.layer.pods.ACTION_SKIP_FORWARD" />
                 <action android:name="dev.mandel.layer.pods.ACTION_SKIP_BACKWARD" />
             </intent-filter>

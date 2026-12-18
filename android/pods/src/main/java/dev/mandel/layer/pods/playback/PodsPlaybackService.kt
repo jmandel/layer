@@ -127,6 +127,19 @@ class PodsPlaybackService : MediaLibraryService() {
             .setHandleAudioBecomingNoisy(true)
             .setWakeMode(C.WAKE_MODE_NETWORK)
             .build()
+        exoPlayer.playbackParameters = PlaybackParameters(app.localPrefs.playbackSpeed)
+        app.controllerImpl.consumePendingSleepTimer()?.let { pendingMinutes ->
+            when {
+                pendingMinutes < 0 -> {
+                    sleepEndAtMs = null
+                    sleepAtEndOfEpisode = true
+                }
+                pendingMinutes > 0 -> {
+                    sleepAtEndOfEpisode = false
+                    sleepEndAtMs = System.currentTimeMillis() + pendingMinutes * 60_000L
+                }
+            }
+        }
 
         val skipCtrl = AdSkipController(exoPlayer, adProcessor as? CrossfadeAudioProcessor).apply {
             setSkipListener { span ->
@@ -219,6 +232,15 @@ class PodsPlaybackService : MediaLibraryService() {
                     playTarget(target, effectiveSeq, startPos)
                 }
             }
+            PlayTarget.ACTION_PLAY -> {
+                app.controllerImpl.resumeOrPlay(preferForegroundService = startedFg)
+            }
+            PlayTarget.ACTION_PAUSE -> {
+                if (startedFg) {
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                }
+                pauseImmediately()
+            }
             PlayTarget.ACTION_TOGGLE_PLAY -> {
                 if (startedFg && coordinator.shouldToggleToPause()) {
                     stopForeground(STOP_FOREGROUND_REMOVE)
@@ -255,6 +277,9 @@ class PodsPlaybackService : MediaLibraryService() {
     override fun onDestroy() {
         persistCurrentPosition(force = true)
         main.removeCallbacksAndMessages(null)
+        playingMediaIdSnapshot = null
+        loadedMediaIdSnapshot = null
+        playingLocalPathSnapshot = null
         app.adCutEngine.cancelActiveProbe(null)
         (app.adCutEngine as? AdCutPlaybackEngine)?.attachSkipController(null, null)
         adSkipController?.clear()
@@ -265,6 +290,10 @@ class PodsPlaybackService : MediaLibraryService() {
         exoPlayer.release()
         ioExec.shutdown()
         if (instance === this) instance = null
+        coordinator.onServiceDestroyed()
+        runCatching {
+            sendBroadcast(Intent(PlayTarget.ACTION_WIDGETS_CHANGED).setPackage(packageName))
+        }
         super.onDestroy()
     }
 
@@ -477,13 +506,76 @@ class PodsPlaybackService : MediaLibraryService() {
     }
 
     /**
-     * Media id of the episode playing right now, or null. Safe from any thread
-     * (PodsLayerSync calls it on its own executor): ExoPlayer may only be touched
-     * on the main thread, so this reads a snapshot refreshed by [publishUiState].
+     * Media id of the episode playing right now, or null. Safe from any thread.
      */
     fun currentPlayingMediaId(): String? = playingMediaIdSnapshot
 
+    /**
+     * Media id of the episode currently loaded in the player (even while paused!), or null.
+     * Used by `PodsLayerSync` (M15) and download-delete guard (M10).
+     */
+    fun currentLoadedMediaId(): String? = loadedMediaIdSnapshot
+
+    /** True when ExoPlayer currently has a local downloaded file open for [mediaId] (M10). */
+    fun isUsingLocalFile(mediaId: String): Boolean =
+        loadedMediaIdSnapshot == mediaId && playingLocalPathSnapshot != null
+
+    /**
+     * Releases ExoPlayer's open local file handle when paused so deleting a paused episode's
+     * download succeeds cleanly and subsequent Resume seamlessly falls back to streaming.
+     */
+    fun releaseLocalFileHandleIfPaused(mediaId: String) = runOnMainImmediate {
+        if (loadedMediaIdSnapshot == mediaId && playingLocalPathSnapshot != null && !coordinator.isDesiredPlaying()) {
+            playingLocalPathSnapshot = null
+            episodeReachedReady = false
+            if (::exoPlayer.isInitialized) {
+                exoPlayer.playWhenReady = false
+                exoPlayer.stop()
+                exoPlayer.clearMediaItems()
+            }
+            currentEpisode = currentEpisode?.copy(
+                downloadState = dev.mandel.layer.pods.model.DownloadState.NONE,
+                localPath = null,
+                downloadProgress = 0f,
+            )
+            publishUiState()
+        }
+    }
+
+    /** Dismisses the current playback session & clears mini-player state (P9). */
+    fun clearSession(seq: Long = coordinator.clearSession()) = runOnMainImmediate {
+        activePlaySeq = seq
+        loadStage = PlaybackLoadStage.IDLE
+        playingMediaIdSnapshot = null
+        loadedMediaIdSnapshot = null
+        playingLocalPathSnapshot = null
+        currentEpisode = null
+        currentFeed = null
+        currentChapters = emptyList()
+        currentPlan = AdCutPlan.EMPTY
+        episodeReachedReady = false
+        undoBypassCut = null
+        lastSkippedCut = null
+        sleepEndAtMs = null
+        sleepAtEndOfEpisode = false
+        if (::forwardingPlayer.isInitialized) {
+            forwardingPlayer.probingPreRoll = false
+        }
+        if (::exoPlayer.isInitialized) {
+            exoPlayer.playWhenReady = false
+            exoPlayer.stop()
+            exoPlayer.clearMediaItems()
+        }
+        app.adCutEngine.cancelActiveProbe(null)
+        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+        runCatching {
+            sendBroadcast(Intent(PlayTarget.ACTION_WIDGETS_CHANGED).setPackage(packageName))
+        }
+    }
+
     @Volatile private var playingMediaIdSnapshot: String? = null
+    @Volatile private var loadedMediaIdSnapshot: String? = null
+    @Volatile private var playingLocalPathSnapshot: String? = null
 
     // -------------------------------------------------------------------------
     // Core Playback Setup
@@ -517,6 +609,8 @@ class PodsPlaybackService : MediaLibraryService() {
         currentEpisode = ep
         currentFeed = feed
         currentChapters = chapters
+        loadedMediaIdSnapshot = ep.mediaId
+        playingLocalPathSnapshot = localFile?.absolutePath
         currentPlan = AdCutPlan.EMPTY
         undoBypassCut = null
         lastSkippedCut = null
@@ -537,7 +631,9 @@ class PodsPlaybackService : MediaLibraryService() {
         val isCancelled = { !coordinator.isRequestActive(seq) }
         val onStageChanged: (PlaybackLoadStage) -> Unit = { stage ->
             main.post {
-                if (activePlaySeq == seq && coordinator.isRequestActive(seq)) {
+                val allowSeeking = stage == PlaybackLoadStage.SEEKING ||
+                    (stage == PlaybackLoadStage.IDLE && loadStage == PlaybackLoadStage.SEEKING)
+                if (activePlaySeq == seq && (coordinator.isRequestActive(seq) || allowSeeking)) {
                     loadStage = stage
                     coordinator.onLoadStage(seq, stage)
                 }
@@ -718,6 +814,7 @@ class PodsPlaybackService : MediaLibraryService() {
         exoPlayer.pause()
         loadStage = PlaybackLoadStage.IDLE
         playingMediaIdSnapshot = null
+        playingLocalPathSnapshot = null
         currentEpisode = ep.copy(positionMs = 0L, programmeDurationMs = dur, played = true)
         val now = System.currentTimeMillis()
         ioExec.execute {
@@ -731,7 +828,7 @@ class PodsPlaybackService : MediaLibraryService() {
             )
             app.controllerImpl.onEpisodePlayedAsync(ep.feedId, ep.id, completed = true)
             app.layerSync.schedulePass(delayMs = 500L)
-            app.repo.sweepAutoDeleteDownloads()
+            app.repo.sweepAutoDeleteDownloads(excludeMediaIds = app.controllerImpl.protectedAutoDeleteMediaIds())
         }
 
         if (sleepAtEndOfEpisode) {

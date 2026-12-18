@@ -20,6 +20,10 @@ interface PodsController {
     val archivedFeeds: StateFlow<List<Feed>>
     val episodeDisplayPrefs: StateFlow<EpisodeDisplayPrefs>
 
+    /** Synchronous, lock-free Frame-0 peek for ShowPage (never touches SQLite). */
+    fun peekShow(feedId: String): ShowDetailState?
+    /** Synchronous, lock-free Frame-0 peek for EpisodePage (never touches SQLite). */
+    fun peekEpisode(feedId: String, episodeId: String): EpisodeDetailState?
     fun observeShow(feedId: String): Flow<ShowDetailState?>
     fun observeEpisode(feedId: String, episodeId: String): Flow<EpisodeDetailState?>
     fun getEpisodeChapters(feedId: String, episodeId: String): List<Chapter>
@@ -65,11 +69,26 @@ interface PodsController {
     fun setPlaybackSpeed(speed: Float)
     /** Set sleep timer in minutes; null cancels; -1 means end of current episode. */
     fun setSleepTimer(minutes: Int?)
+    /** Dismisses the mini-player when playback is paused/ended (clears current episode from player UI). */
+    fun dismissMiniPlayer()
 
     // Episodes & Downloads
     fun markPlayed(episodes: List<Pair<String, String>>, played: Boolean)
+    /** Marks a single episode played/unplayed and returns a lossless Undo snapshot synchronously. */
+    fun markPlayedWithSnapshot(feedId: String, episodeId: String, played: Boolean): PlayedUndoSnapshot?
+    /** Marks multiple episodes played/unplayed and returns lossless Undo snapshots synchronously. */
+    fun markPlayedWithSnapshots(episodes: List<Pair<String, String>>, played: Boolean): List<PlayedUndoSnapshot>
+    /** Restores exact `(played, positionMs, playedAt, completedAt)` and cancels any pending auto-delete sweep. */
+    fun restorePlayedState(snapshot: PlayedUndoSnapshot)
+    /** Batch-restores exact played state snapshots and cancels pending auto-delete sweeps. */
+    fun restorePlayedStates(snapshots: List<PlayedUndoSnapshot>)
     fun enqueueDownloads(episodes: List<Pair<String, String>>)
-    fun deleteDownloads(episodes: List<Pair<String, String>>)
+    /** Immediately cancels an active or queued download (aborts OkHttp Call, resets state to NONE). */
+    fun cancelDownload(feedId: String, episodeId: String)
+    /** Deletes downloads / cancels in-flight downloads, refusing to delete the file actively played by ExoPlayer. */
+    fun deleteDownloads(episodes: List<Pair<String, String>>): DeleteDownloadsResult
+    /** Count of played downloaded episodes for a feed (used to confirm "Immediately after play" auto-delete). */
+    fun countPlayedDownloads(feedId: String): Int
     fun estimateDownloadBytes(episodes: List<Pair<String, String>>): Long
 
     // Feeds & Preferences

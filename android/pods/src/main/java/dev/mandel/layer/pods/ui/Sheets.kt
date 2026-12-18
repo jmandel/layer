@@ -1,5 +1,6 @@
 package dev.mandel.layer.pods.ui
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
@@ -10,12 +11,12 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -58,24 +59,30 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.core.text.HtmlCompat
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -94,6 +101,9 @@ import dev.mandel.layer.pods.model.FeedPrefs
 import dev.mandel.layer.pods.model.PredictiveCacheStatus
 import dev.mandel.layer.pods.model.UserAgentMode
 import dev.mandel.layer.pods.widget.PodsShortcuts
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 
 @Composable
 private fun SheetItem(icon: ImageVector, title: String, detail: String? = null, tint: Color = Color.Unspecified, onClick: () -> Unit) = ListItem(
@@ -109,12 +119,13 @@ private fun SheetItem(icon: ImageVector, title: String, detail: String? = null, 
 @Composable
 fun EpisodeSheet(a: Actions, opened: Episode, fromShow: Boolean, predicted: Boolean = false) {
     val ctx = LocalContext.current
-    // Live, so a download that finishes (or a position that moves) while the sheet is up shows the right actions.
-    val live by remember(opened.mediaId) { a.c.observeEpisode(opened.feedId, opened.id) }.collectAsState(null)
+    // Live + seeded synchronously, so actions stay right if a download finishes while open (H6, M12).
+    val live by remember(opened.mediaId) { a.c.observeEpisode(opened.feedId, opened.id) }
+        .collectAsState(initial = remember(opened.mediaId) { a.c.peekEpisode(opened.feedId, opened.id) })
     val ep = live?.episode ?: opened
     val playback by a.c.playbackState.collectAsState()
     val home by a.c.homeState.collectAsState()
-    val feed = home.feeds.firstOrNull { it.id == ep.feedId } ?: a.c.getFeedSnapshot(ep.feedId)
+    val feed = live?.feed ?: home.feeds.firstOrNull { it.id == ep.feedId } ?: a.c.getFeedSnapshot(ep.feedId)
     val current = playback.episode?.let { it.id == ep.id && it.feedId == ep.feedId } == true
     val now = rememberMinute()
     val pair = listOf(ep.feedId to ep.id)
@@ -136,7 +147,7 @@ fun EpisodeSheet(a: Actions, opened: Episode, fromShow: Boolean, predicted: Bool
                     )
                 }
             }
-            val summary = remember(ep.summary) { HtmlCompat.fromHtml(ep.summary, HtmlCompat.FROM_HTML_MODE_COMPACT).toString().trim() }
+            val summary = rememberSnippet(ep.summary)
             if (summary.isNotEmpty()) {
                 var expanded by remember { mutableStateOf(false) }
                 Text(
@@ -147,7 +158,7 @@ fun EpisodeSheet(a: Actions, opened: Episode, fromShow: Boolean, predicted: Bool
             }
             HorizontalDivider(Modifier.padding(vertical = 4.dp))
             when {
-                current && playback.isPlaying -> SheetItem(Icons.Filled.Pause, "Pause") { done { a.c.togglePlayPause() } }
+                current && (playback.isPlaying || playback.isLoading) -> SheetItem(Icons.Filled.Pause, "Pause") { done { a.togglePlayPause() } }
                 ep.isInProgress -> SheetItem(Icons.Filled.PlayArrow, "Resume", Fmt.left(ep)) { done { a.play(ep) } }
                 else -> SheetItem(Icons.Filled.PlayArrow, "Play", Fmt.words(ep.effectiveDurationMs).ifEmpty { null }) { done { a.play(ep) } }
             }
@@ -156,16 +167,19 @@ fun EpisodeSheet(a: Actions, opened: Episode, fromShow: Boolean, predicted: Bool
             }
             when (ep.downloadState) {
                 DownloadState.DOWNLOADED -> SheetItem(Icons.Filled.Delete, if (ep.isAutoCached) "Remove from cache" else "Delete download", if (ep.fileSizeBytes > 0) Fmt.bytes(ep.fileSizeBytes) else null) {
-                    done { a.c.deleteDownloads(pair) }
+                    done { a.deleteDownload(ep) }
                 }
-                DownloadState.DOWNLOADING, DownloadState.QUEUED -> SheetItem(Icons.Filled.Delete, "Cancel download") { done { a.c.deleteDownloads(pair) } }
+                DownloadState.DOWNLOADING, DownloadState.QUEUED -> SheetItem(Icons.Filled.Delete, "Cancel download") { done { a.cancelDownload(ep) } }
+                DownloadState.FAILED -> SheetItem(Icons.Filled.Refresh, "Retry download", if (ep.fileSizeBytes > 0) Fmt.bytes(ep.fileSizeBytes) else null) {
+                    done { a.c.enqueueDownloads(pair); a.snack("Retrying download") }
+                }
                 else -> SheetItem(Icons.Filled.Download, "Download", if (ep.fileSizeBytes > 0) Fmt.bytes(ep.fileSizeBytes) else null) {
-                    done { a.c.enqueueDownloads(pair) }
+                    done { a.c.enqueueDownloads(pair); a.snack("Downloading…") }
                 }
             }
-            if (ep.played) SheetItem(Icons.Filled.RadioButtonUnchecked, "Mark unplayed") { done { a.c.markPlayed(pair, false) } }
+            if (ep.played) SheetItem(Icons.Filled.RadioButtonUnchecked, "Mark unplayed") { done { a.markPlayed(ep, false) } }
             else SheetItem(Icons.Filled.CheckCircle, "Mark played") {
-                done { a.c.markPlayed(pair, true); a.snack("Marked played", "Undo") { a.c.markPlayed(pair, false) } }
+                done { a.markPlayed(ep, true) }
             }
             if (predicted) SheetItem(Icons.Filled.DoNotDisturbOn, "Not now", "Hide it from For You; Pods learns from this") {
                 done { a.c.dismissPrediction(ep.feedId, ep.id); a.snack("Hidden from For You") }
@@ -189,8 +203,13 @@ fun EpisodeSheet(a: Actions, opened: Episode, fromShow: Boolean, predicted: Bool
 @Composable
 fun ShowSettingsSheet(a: Actions, feedId: String) {
     val ctx = LocalContext.current
-    val state by remember(feedId) { a.c.observeShow(feedId) }.collectAsState(null)
+    val state by remember(feedId) { a.c.observeShow(feedId) }
+        .collectAsState(initial = remember(feedId) { a.c.peekShow(feedId) })
     val s = state
+    var confirmImmediateDelete by remember(feedId) { mutableStateOf(false) }
+    val playedDownloads by produceState(0, feedId, s?.episodes) {
+        value = withContext(Dispatchers.IO) { runCatching { a.c.countPlayedDownloads(feedId) }.getOrDefault(0) }
+    }
     // A light scrim, so display changes are visible on the list behind the sheet.
     ModalBottomSheet(onDismissRequest = { a.dismiss() }, scrimColor = MaterialTheme.colorScheme.scrim.copy(alpha = 0.16f)) {
         if (s == null) { Spacer(Modifier.height(120.dp)); return@ModalBottomSheet }
@@ -226,7 +245,14 @@ fun ShowSettingsSheet(a: Actions, feedId: String) {
                 SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
                     opts.forEachIndexed { i, (p, label) ->
                         SegmentedButton(
-                            selected = prefs.autoDeletePolicy == p, onClick = { set(prefs.copy(autoDeletePolicy = p)) },
+                            selected = prefs.autoDeletePolicy == p,
+                            onClick = {
+                                if (p == AutoDeletePolicy.IMMEDIATE && prefs.autoDeletePolicy != AutoDeletePolicy.IMMEDIATE && playedDownloads > 0) {
+                                    confirmImmediateDelete = true
+                                } else {
+                                    set(prefs.copy(autoDeletePolicy = p))
+                                }
+                            },
                             shape = SegmentedButtonDefaults.itemShape(i, opts.size),
                         ) { Text(label, maxLines = 1) }
                     }
@@ -270,7 +296,7 @@ fun ShowSettingsSheet(a: Actions, feedId: String) {
             else SheetItem(Icons.Filled.Archive, "Archive", "Hide from the list; keeps syncing") {
                 a.c.setFeedArchived(feedId, true)
                 a.dismiss()
-                a.vm.back()
+                if ((a.vm.top as? Screen.Show)?.feedId == feedId) a.vm.back()
                 a.snack("Archived ${s.feed.title}", "Undo") { a.c.setFeedArchived(feedId, false) }
             }
             SheetItem(Icons.Filled.Delete, "Unsubscribe", tint = MaterialTheme.colorScheme.error) {
@@ -279,6 +305,20 @@ fun ShowSettingsSheet(a: Actions, feedId: String) {
                 if ((a.vm.top as? Screen.Show)?.feedId == feedId) a.vm.back()
                 a.snack("Unsubscribed from ${s.feed.title}", "Undo") { a.c.restoreFeed(feedId) }
             }
+        }
+        if (confirmImmediateDelete) {
+            AlertDialog(
+                onDismissRequest = { confirmImmediateDelete = false },
+                title = { Text("Delete played downloads?") },
+                text = { Text(Fmt.autoDeleteConfirmBody(playedDownloads)) },
+                confirmButton = {
+                    TextButton(onClick = {
+                        confirmImmediateDelete = false
+                        set(prefs.copy(autoDeletePolicy = AutoDeletePolicy.IMMEDIATE))
+                    }) { Text("Delete & switch") }
+                },
+                dismissButton = { TextButton(onClick = { confirmImmediateDelete = false }) { Text("Cancel") } },
+            )
         }
     }
 }
@@ -378,8 +418,16 @@ fun AppSettingsSheet(a: Actions) {
                     home.sync.granted -> "On" + if (home.sync.lastOkAt > 0) " · synced " + Fmt.ago(home.sync.lastOkAt, System.currentTimeMillis()) + " ago" else ""
                     else -> "Share shows and positions through Layer"
                 },
-            ) { a.dismiss(); if (home.sync.granted) a.c.triggerLayerSync() else a.act.requestLayer() }
-            SheetItem(Icons.Filled.Refresh, "Check all shows now") { a.dismiss(); a.c.refreshAll(expedited = true) }
+            ) {
+                a.dismiss()
+                if (home.sync.granted) { a.c.triggerLayerSync(); a.snack("Syncing with Layer…") }
+                else a.act.requestLayer()
+            }
+            SheetItem(Icons.Filled.Refresh, "Check all shows now") {
+                a.dismiss()
+                a.c.refreshAll(expedited = true)
+                a.snack("Checking all shows…")
+            }
             Text(
                 "Version ${BuildConfig.VERSION_NAME}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(horizontal = 24.dp, vertical = 8.dp),
@@ -394,11 +442,19 @@ private val BUDGETS = listOf(1L, 2L, 5L, 10L, 20L).map { it * GIB }
 /**
  * Smart Cache (Wi-Fi + charging): on/off, how full it is against the budget,
  * a reminder that your own downloads are separate, budget chips, and the
- * last run with Optimize now / Clear cache.
+ * last run with Optimize now / Clear cache (inline status so feedback is never
+ * hidden behind the sheet scrim, M2).
  */
 @Composable
 private fun SmartCacheSection(a: Actions, s: PredictiveCacheStatus) {
     val now = rememberMinute()
+    var inlineStatus by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(inlineStatus) {
+        if (inlineStatus != null) {
+            delay(4_000L)
+            inlineStatus = null
+        }
+    }
     Column(Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 8.dp)) {
         Row(
             Modifier.fillMaxWidth().clickable { a.c.setPredictiveCacheEnabled(!s.enabled) },
@@ -442,12 +498,20 @@ private fun SmartCacheSection(a: Actions, s: PredictiveCacheStatus) {
             Spacer(Modifier.height(8.dp))
             Row(verticalAlignment = Alignment.CenterVertically) {
                 FilledTonalButton(enabled = s.enabled && !s.isRunning, onClick = {
-                    a.tick(); a.c.runPredictiveCacheNow(); a.snack("Optimizing Smart Cache…")
+                    a.tick(); a.c.runPredictiveCacheNow(); inlineStatus = "Optimizing Smart Cache…"
                 }) { Text(if (s.isRunning) "Optimizing…" else "Optimize now") }
                 Spacer(Modifier.width(8.dp))
                 TextButton(enabled = s.cachedCount > 0 || s.usedBytes > 0, onClick = {
-                    a.c.clearPredictiveCache(); a.snack("Cleared Smart Cache · your downloads were kept")
+                    a.tick(); a.c.clearPredictiveCache(); inlineStatus = "Cleared Smart Cache · your downloads were kept"
                 }) { Text("Clear cache") }
+            }
+            AnimatedVisibility(visible = inlineStatus != null) {
+                inlineStatus?.let { msg ->
+                    Text(
+                        msg, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.padding(top = 6.dp).semantics { liveRegion = LiveRegionMode.Polite },
+                    )
+                }
             }
         }
     }
@@ -458,10 +522,11 @@ private fun SmartCacheSection(a: Actions, s: PredictiveCacheStatus) {
 private fun StorageBar(fraction: Float) {
     val track = MaterialTheme.colorScheme.surfaceContainerHighest
     val fill = MaterialTheme.colorScheme.tertiary
-    val shown by animateFloatAsState(fraction.coerceIn(0f, 1f), tween(300), label = "storage")
+    val shownState = animateFloatAsState(fraction.coerceIn(0f, 1f), tween(300), label = "storage")
     Canvas(Modifier.fillMaxWidth().height(8.dp)) {
         val r = CornerRadius(size.height / 2)
         drawRoundRect(track, cornerRadius = r)
+        val shown = shownState.value
         if (shown > 0f) drawRoundRect(fill, size = Size((size.width * shown).coerceAtLeast(size.height), size.height), cornerRadius = r)
     }
 }
@@ -469,22 +534,28 @@ private fun StorageBar(fraction: Float) {
 @Composable
 fun AddByUrlDialog(a: Actions) {
     var url by remember { mutableStateOf("") }
+    val focusRequester = remember { FocusRequester() }
+    LaunchedEffect(Unit) { focusRequester.requestFocus() }
+    fun submit() {
+        val trimmed = url.trim()
+        if (trimmed.isEmpty()) return
+        val u = if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) trimmed else "https://$trimmed"
+        a.dismiss()
+        a.act.subscribe(u)
+    }
     AlertDialog(
         onDismissRequest = { a.dismiss() },
         title = { Text("Add a show") },
         text = {
             OutlinedTextField(
                 url, { url = it }, label = { Text("Feed address") }, singleLine = true,
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, autoCorrect = false),
-                modifier = Modifier.imePadding(),
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, autoCorrect = false, imeAction = ImeAction.Done),
+                keyboardActions = KeyboardActions(onDone = { submit() }),
+                modifier = Modifier.fillMaxWidth().focusRequester(focusRequester),
             )
         },
         confirmButton = {
-            TextButton(enabled = url.isNotBlank(), onClick = {
-                val u = url.trim().let { if (it.startsWith("http")) it else "https://$it" }
-                a.dismiss()
-                a.act.subscribe(u)
-            }) { Text("Add") }
+            TextButton(enabled = url.isNotBlank(), onClick = { submit() }) { Text("Add") }
         },
         dismissButton = { TextButton(onClick = { a.dismiss() }) { Text("Cancel") } },
     )

@@ -3,11 +3,11 @@
     <string name="widget_show_tile_label">Show</string>
     <string name="widget_show_tile_description">One tap plays a show\'s latest episode</string>
     <string name="widget_now_strip_label">Now playing</string>
-    <string name="widget_now_strip_description">What\'s playing and what\'s up next</string>
+    <string name="widget_now_strip_description">What\'s playing, with play/pause and skip</string>
     <string name="widget_play">Play</string>
     <string name="widget_pause">Pause</string>
     <string name="widget_skip_forward">Skip forward 30 seconds</string>
     <string name="widget_skip_back">Back 10 seconds</string>
     <string name="widget_nothing">Nothing playing</string>
-    <string name="widget_tap_to_start">Tap to start your queue</string>
+    <string name="widget_tap_to_start">Tap to resume listening</string>
 </resources>

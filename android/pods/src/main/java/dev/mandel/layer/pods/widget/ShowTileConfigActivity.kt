@@ -42,7 +42,7 @@ import dev.mandel.layer.pods.ui.PodsTheme
 import dev.mandel.layer.pods.ui.TwoLineRow
 import dev.mandel.layer.pods.ui.UnplayedBadge
 
-/** What a show tile plays: a show's latest or next unplayed, or Up Next / Resume / Suggested. */
+/** What a show tile plays: a show's latest or next unplayed, or Resume / Suggested. */
 class ShowTileConfigActivity : ComponentActivity() {
     private var widgetId = AppWidgetManager.INVALID_APPWIDGET_ID
 

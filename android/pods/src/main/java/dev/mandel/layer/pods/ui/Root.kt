@@ -3,11 +3,8 @@ package dev.mandel.layer.pods.ui
 import android.view.HapticFeedbackConstants
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.core.tween
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.slideInHorizontally
-import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -36,6 +33,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -59,14 +57,49 @@ class Actions(val act: MainActivity, private val haptic: () -> Unit) {
         c.togglePlayPause()
     }
 
-    fun openShow(feedId: String) { vm.clearSearch(); vm.open(Screen.Show(feedId)) }
+    /** Search query & scroll stay intact so Search → Show/Episode → Back returns right where you were. */
+    fun openShow(feedId: String) { vm.open(Screen.Show(feedId)) }
     /** Rows open the episode page (search stays, so Back returns to the results). */
     fun openEpisode(ep: Episode) = openEpisode(ep.feedId, ep.id)
     fun openEpisode(feedId: String, episodeId: String) { vm.overlay = null; vm.open(Screen.EpisodeDetail(feedId, episodeId)) }
     /** The show title on an episode page: back to the show if we came from it. */
-    fun openShowFromEpisode(feedId: String) { vm.clearSearch(); vm.openShowFrom(feedId) }
+    fun openShowFromEpisode(feedId: String) { vm.openShowFrom(feedId) }
     fun episodeSheet(ep: Episode, fromShow: Boolean, predicted: Boolean = false) { haptic(); vm.overlay = Overlay.EpisodeActions(ep, fromShow, predicted) }
     fun appSettings() { vm.overlay = Overlay.AppSettings }
+
+    /** Lossless single-episode Mark played / unplayed with snapshot Undo (C5). */
+    fun markPlayed(ep: Episode, played: Boolean) {
+        haptic()
+        val snap = c.markPlayedWithSnapshot(ep.feedId, ep.id, played)
+        if (played) {
+            snack("Marked played", if (snap != null) "Undo" else null) {
+                snap?.let { c.restorePlayedState(it) }
+            }
+        }
+    }
+
+    /** Lossless multi-episode Mark played / unplayed with batch snapshot Undo (C5). */
+    fun markPlayedBatch(pairs: List<Pair<String, String>>, played: Boolean) {
+        if (pairs.isEmpty()) return
+        haptic()
+        val snaps = c.markPlayedWithSnapshots(pairs, played)
+        val label = (if (played) "Marked played" else "Marked unplayed") + if (pairs.size > 1) " (${pairs.size})" else ""
+        snack(label, if (snaps.isNotEmpty()) "Undo" else null) { c.restorePlayedStates(snaps) }
+    }
+
+    /** Immediately cancels an active or queued download (C4). */
+    fun cancelDownload(ep: Episode) {
+        haptic()
+        c.cancelDownload(ep.feedId, ep.id)
+        snack("Download cancelled")
+    }
+
+    /** Deletes a downloaded episode, respecting the currently-playing guard (M10). */
+    fun deleteDownload(ep: Episode) {
+        haptic()
+        val res = c.deleteDownloads(listOf(ep.feedId to ep.id))
+        snack(Fmt.deleteDownloadMessage(res, ep.isAutoCached))
+    }
 
     /** Promote a Smart Cache copy to a download the cache never evicts. */
     fun pin(ep: Episode) {
@@ -85,6 +118,7 @@ fun PodsRoot(act: MainActivity) {
     val vm = act.vm
     val c = act.controller
     val view = LocalView.current
+    val focusManager = LocalFocusManager.current
     val a = remember(act) { Actions(act) { view.performHapticFeedback(HapticFeedbackConstants.CONFIRM) } }
     // Root only cares whether something is loaded (and errors), not every position tick.
     val pb = c.playbackState.collectAsState()
@@ -100,7 +134,18 @@ fun PodsRoot(act: MainActivity) {
     }
     LaunchedEffect(playbackError) { playbackError?.let { a.snack(it) } }
 
-    BackHandler(enabled = vm.selecting || vm.stack.size > 1 || vm.searching || vm.tab != HomeTab.FEEDS) { vm.back() }
+    BackHandler(enabled = vm.selecting || vm.stack.size > 1 || vm.searching || vm.searchFocused || vm.tab != HomeTab.FEEDS) {
+        if (vm.top == Screen.Home && vm.searchFocused && !vm.searching) {
+            focusManager.clearFocus()
+            vm.searchFocused = false
+        } else if (vm.top == Screen.Home && vm.searching) {
+            vm.back()
+            focusManager.clearFocus()
+            vm.searchFocused = false
+        } else {
+            vm.back()
+        }
+    }
 
     val selectingHere = vm.selecting && (vm.top as? Screen.Show)?.feedId == vm.selectionFeed
     val bar = selectingHere || hasEpisode
@@ -122,26 +167,25 @@ fun PodsRoot(act: MainActivity) {
     // Surface (not a bare background) so text and icons get onBackground as their content colour.
     Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) { Column(Modifier.fillMaxSize().imePadding()) {
         Box(Modifier.weight(1f).fillMaxWidth()) {
+            // Instant zero-dip transition + opaque per-screen Surface: zero black flashes on push or Back.
             AnimatedContent(
                 targetState = stack,
                 contentKey = { it.last() },
-                transitionSpec = {
-                    val forward = targetState.size > initialState.size
-                    (slideInHorizontally(tween(220)) { w -> if (forward) w / 5 else -w / 5 } + fadeIn(tween(220)))
-                        .togetherWith(slideOutHorizontally(tween(180)) { w -> if (forward) -w / 8 else w / 8 } + fadeOut(tween(150)))
-                },
+                transitionSpec = { EnterTransition.None togetherWith ExitTransition.None },
                 label = "screen",
             ) { st ->
                 val s = st.last()
                 val key = s.toString()
                 live += key
                 saved.SaveableStateProvider(key) {
-                    val bottom = PaddingValues(bottom = listBottom)
-                    when (s) {
-                        Screen.Home -> HomeScreen(a, bottom)
-                        is Screen.Show -> ShowScreen(a, s.feedId, bottom)
-                        is Screen.EpisodeDetail -> EpisodeScreen(a, s.feedId, s.episodeId, bottom)
-                        Screen.Archived -> ArchivedScreen(a, bottom)
+                    Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+                        val bottom = PaddingValues(bottom = listBottom)
+                        when (s) {
+                            Screen.Home -> HomeScreen(a, bottom)
+                            is Screen.Show -> ShowScreen(a, s.feedId, bottom)
+                            is Screen.EpisodeDetail -> EpisodeScreen(a, s.feedId, s.episodeId, bottom)
+                            Screen.Archived -> ArchivedScreen(a, bottom)
+                        }
                     }
                 }
             }

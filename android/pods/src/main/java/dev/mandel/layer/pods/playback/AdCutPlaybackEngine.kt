@@ -275,7 +275,26 @@ class AdCutPlaybackEngine(
         val extractorsFactory = indexedExtractorsFactory(
             indexSupplier = { streamStore.peek(url)?.frameIndex() },
             estimatedDurationUsSupplier = { streamStore.peek(url)?.estimatedTotalDurationUs() ?: 0L },
-            seekIndexSupplier = { timeUs -> streamStore.peek(url)?.awaitFrameIndexForTimeUs(timeUs, 5_000L) },
+            seekIndexSupplier = { timeUs ->
+                val done = AtomicBoolean(false)
+                val showedSeeking = AtomicBoolean(false)
+                val notice = Runnable {
+                    if (!done.get() && !isCancelled()) {
+                        showedSeeking.set(true)
+                        onStageChanged(PlaybackLoadStage.SEEKING)
+                    }
+                }
+                main.postDelayed(notice, SEEK_STATUS_DELAY_MS)
+                try {
+                    streamStore.peek(url)?.awaitFrameIndexForTimeUs(timeUs, 5_000L)
+                } finally {
+                    done.set(true)
+                    main.removeCallbacks(notice)
+                    if (showedSeeking.get() && !isCancelled()) {
+                        onStageChanged(PlaybackLoadStage.IDLE)
+                    }
+                }
+            },
         )
         val mediaItem = PodsPlaybackService.buildPlayableMediaItem(episode, null, uri)
         return ProgressiveMediaSource.Factory(streamDataSourceFactory, extractorsFactory)
@@ -591,6 +610,7 @@ class AdCutPlaybackEngine(
     companion object {
         private const val TAG = "PodsAdCut"
         private const val KEEP_STREAM_FILES = 3
+        private const val SEEK_STATUS_DELAY_MS = 150L
 
         /** Sidecar `.adcut.json` path storing the settled [EditMap] next to a downloaded audio file. */
         fun sidecarFor(audioFile: File): File =

@@ -20,6 +20,9 @@ what's verified, and the linked docs go deeper.
   device key.
 - **Small forks.** A fork only reads and writes through the layer, so its
   patch stays easy to rebase.
+- **Instant, honest UI.** Our own apps answer every tap within a frame, show what
+  they already know before refetching, and never flash blank or black; the
+  rules and review checklist are in [docs/UX_MANIFESTO.md](docs/UX_MANIFESTO.md).
 
 ## Shape
 

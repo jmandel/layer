@@ -32,6 +32,7 @@ import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.RadioButtonUnchecked
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
@@ -91,9 +92,13 @@ private sealed interface Load {
  */
 @Composable
 fun EpisodeScreen(a: Actions, feedId: String, episodeId: String, bottom: PaddingValues) {
+    // Seed synchronously from memory so Frame 0 already draws art, title, metadata & summary (zero null flash).
+    val initial = remember(feedId, episodeId) {
+        a.c.peekEpisode(feedId, episodeId)?.let { Load.Ready(it) } ?: Load.Loading
+    }
     val load by remember(feedId, episodeId) {
         a.c.observeEpisode(feedId, episodeId).map { s -> if (s == null) Load.Missing else Load.Ready(s) }
-    }.collectAsState(Load.Loading)
+    }.collectAsState(initial)
     // Play state comes from the same flow as the bottom bar, so the page and the bar flip in the same frame.
     val playback by a.c.playbackState.collectAsState()
 
@@ -227,12 +232,8 @@ private fun ActionRow(a: Actions, ep: Episode, current: Boolean, playing: Boolea
             }
             Spacer(Modifier.width(8.dp))
             DownloadAction(a, ep, pair)
-            if (ep.played) ActionTile(Icons.Filled.RadioButtonUnchecked, "Unplayed") { a.tick(); a.c.markPlayed(pair, false) }
-            else ActionTile(Icons.Filled.CheckCircle, "Played") {
-                a.tick()
-                a.c.markPlayed(pair, true)
-                a.snack("Marked played", "Undo") { a.c.markPlayed(pair, false) }
-            }
+            if (ep.played) ActionTile(Icons.Filled.RadioButtonUnchecked, "Unplayed") { a.markPlayed(ep, false) }
+            else ActionTile(Icons.Filled.CheckCircle, "Played") { a.markPlayed(ep, true) }
         }
         Text(
             status.orEmpty(), style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary, maxLines = 1,
@@ -248,18 +249,20 @@ private fun DownloadAction(a: Actions, ep: Episode, pair: List<Pair<String, Stri
         ep.downloadState == DownloadState.DOWNLOADING || ep.downloadState == DownloadState.QUEUED ->
             ActionTile(Icons.Filled.Close, if (ep.downloadState == DownloadState.QUEUED) "Waiting" else Fmt.percent(ep.downloadProgress), "Cancel download",
                 progress = if (ep.downloadState == DownloadState.DOWNLOADING) ep.downloadProgress else null) {
-                a.tick(); a.c.deleteDownloads(pair)
+                a.cancelDownload(ep)
             }
         ep.isAutoCached -> {
             ActionTile(Icons.Filled.PushPin, "Keep", "Keep download, Smart Cache won't remove it") { a.pin(ep) }
-            ActionTile(Icons.Filled.Delete, "Remove", "Remove from cache") { a.tick(); a.c.deleteDownloads(pair) }
+            ActionTile(Icons.Filled.Delete, "Remove", "Remove from cache") { a.deleteDownload(ep) }
         }
         ep.downloadState == DownloadState.DOWNLOADED ->
-            ActionTile(Icons.Filled.Delete, "Delete", "Delete download") {
-                a.tick(); a.c.deleteDownloads(pair); a.snack("Download deleted")
+            ActionTile(Icons.Filled.Delete, "Delete", "Delete download") { a.deleteDownload(ep) }
+        ep.downloadState == DownloadState.FAILED ->
+            ActionTile(Icons.Filled.Refresh, "Retry", "Retry download") {
+                a.tick(); a.c.enqueueDownloads(pair); a.snack("Retrying download")
             }
         else -> ActionTile(Icons.Filled.Download, if (ep.fileSizeBytes > 0) Fmt.bytes(ep.fileSizeBytes) else "Download", "Download") {
-            a.tick(); a.c.enqueueDownloads(pair)
+            a.tick(); a.c.enqueueDownloads(pair); a.snack("Downloading…")
         }
     }
 }
@@ -268,7 +271,7 @@ private fun DownloadAction(a: Actions, ep: Episode, pair: List<Pair<String, Stri
 @Composable
 private fun ActionTile(icon: ImageVector, label: String, description: String = label, progress: Float? = null, onClick: () -> Unit) {
     Column(
-        Modifier.widthIn(min = 64.dp).clip(RoundedCornerShape(12.dp))
+        Modifier.widthIn(min = 64.dp).heightIn(min = 56.dp).clip(RoundedCornerShape(12.dp))
             .clickable(role = Role.Button, onClick = onClick)
             .semantics { contentDescription = description }
             .padding(horizontal = 4.dp, vertical = 4.dp),
@@ -337,10 +340,15 @@ private fun ShowNotes(a: Actions, s: EpisodeDetailState, current: Boolean, playi
     // The latest play state for timestamp taps, without re-parsing the notes when it changes.
     val state = remember { PlayRef() }
     state.current = current; state.playing = playing
-    val notes by produceState<AnnotatedString?>(null, s.showNotesHtml, ep.summary, styles) {
-        value = withContext(Dispatchers.Default) {
+    // Frame 0: show plain summary immediately if available (no main-thread HTML parsing), then upgrade in place.
+    val initialPlain = remember(ep.mediaId) {
+        Snippets.peek(ep.summary)?.takeIf { it.isNotEmpty() }?.let { AnnotatedString(it) }
+    }
+    val notes by produceState<AnnotatedString?>(initialPlain, s.showNotesHtml, ep.summary, styles) {
+        val parsed = withContext(Dispatchers.Default) {
             buildNotes(s.showNotesHtml, ep.summary, styles, stamp) { ms -> seekOrPlay(a, ep, ms, state.current, state.playing) }
         }
+        value = parsed
     }
     val text = notes
     when {

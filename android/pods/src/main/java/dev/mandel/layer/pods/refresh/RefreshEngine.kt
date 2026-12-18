@@ -52,7 +52,10 @@ class RefreshEngine(
             override fun getFeedPrefs(feedId: String): FeedPrefs = repo.getFeedPrefs(feedId)
             override fun fetchAndApply(feed: Feed): SingleFeedRefreshResult = refreshOne(feed)
             override fun sweepAfterBulkRefresh() {
-                repo.sweepAutoDeleteDownloads()
+                val protected = (context.applicationContext as? PodsApp)
+                    ?.let { app -> runCatching { app.controllerImpl.protectedAutoDeleteMediaIds() }.getOrNull() }
+                    .orEmpty()
+                repo.sweepAutoDeleteDownloads(excludeMediaIds = protected)
             }
             override fun scheduleNextWake() {
                 this@RefreshEngine.scheduleNextWake()

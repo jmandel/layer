@@ -82,4 +82,27 @@ class MergeAndKeysTest {
         )
         assertEquals(listOf("f4"), thirdBatch)
     }
+
+    @Test
+    fun loadedEpisodePositionIsProtectedFromSyncOverwriteEvenWhenPaused() {
+        val loadedMediaId = Keys.queueId("feed1", "ep1")
+        val keepLoaded = PodsLayerSync.keepLocalFieldsForEpisode(loadedMediaId, "feed1", "ep1")
+        val keepOther = PodsLayerSync.keepLocalFieldsForEpisode(loadedMediaId, "feed1", "ep2")
+
+        assertEquals(setOf("pos"), keepLoaded)
+        assertEquals(emptySet<String>(), keepOther)
+
+        // Even when remote has a slightly newer playedAt right after local Pause, loaded episode keeps local position!
+        val outcome = Merge.fields(
+            local = mapOf("pos" to 420_000L, "played" to false, "playedAt" to 1_000L),
+            base = mapOf("pos" to 400_000L, "played" to false, "playedAt" to 900L),
+            remote = mapOf("pos" to 380_000L, "played" to false, "playedAt" to 1_100L),
+            defaults = mapOf("pos" to 0L, "played" to false, "playedAt" to 0L),
+            first = false,
+            keepLocal = keepLoaded,
+            remoteNewer = true,
+        )
+        assertEquals(420_000L, outcome.result["pos"])
+        assertTrue(!outcome.toLocal.containsKey("pos"))
+    }
 }

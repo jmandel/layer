@@ -69,7 +69,6 @@ class MainActivity : ComponentActivity() {
             PlayTarget.ACTION_PLAY_TARGET -> PlayTarget.decode(intent.getStringExtra(PlayTarget.EXTRA_TARGET))?.let {
                 controller.play(it)
                 if (it is PlayTarget.Latest) PodsShortcuts.reportUsed(this, it.feedId)
-                vm.open(Screen.Home)
             }
             Intent.ACTION_VIEW -> intent.data?.let { subscribeLink(it) }
         }

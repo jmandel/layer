@@ -15,6 +15,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.OfflineBolt
 import androidx.compose.material.icons.filled.OfflinePin
 import androidx.compose.material.icons.filled.Pause
@@ -28,6 +29,7 @@ import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -50,6 +52,8 @@ import dev.mandel.layer.pods.model.Episode
 import dev.mandel.layer.pods.model.EpisodeDisplayPrefs
 import dev.mandel.layer.pods.model.Feed
 import dev.mandel.layer.pods.model.PodsController
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 /**
  * Just what a list row needs from playback: which episode, and whether a tap
@@ -137,16 +141,28 @@ fun RowPlayButton(fraction: Float, playing: Boolean, loading: Boolean, title: St
 }
 
 /**
- * Whether an episode plays offline, and why: a bolt for Smart Cache (tap to
- * keep it for good), a pinned check for a download you chose, a ring while
- * downloading, nothing when it streams.
+ * Whether an episode plays offline, and why: a bolt for Smart Cache, a pinned
+ * check for a download you chose, a ring while downloading/queued, an error
+ * mark if a download failed, nothing when it streams.
  */
 @Composable
 fun OfflineBadge(ep: Episode, onPin: (() -> Unit)?) {
     when {
-        ep.downloadState == DownloadState.DOWNLOADING || ep.downloadState == DownloadState.QUEUED ->
+        ep.downloadState == DownloadState.QUEUED ->
             Box(Modifier.size(28.dp), contentAlignment = Alignment.Center) {
-                CircularProgressIndicator(progress = { ep.downloadProgress }, modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+            }
+        ep.downloadState == DownloadState.DOWNLOADING ->
+            Box(Modifier.size(28.dp), contentAlignment = Alignment.Center) {
+                if (ep.downloadProgress > 0f) {
+                    CircularProgressIndicator(progress = { ep.downloadProgress }, modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                } else {
+                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                }
+            }
+        ep.downloadState == DownloadState.FAILED ->
+            Box(Modifier.size(28.dp), contentAlignment = Alignment.Center) {
+                Icon(Icons.Filled.ErrorOutline, "Download failed", Modifier.size(20.dp), tint = MaterialTheme.colorScheme.error)
             }
         ep.isAutoCached -> Box(
             Modifier.size(28.dp).clip(CircleShape)
@@ -160,6 +176,25 @@ fun OfflineBadge(ep: Episode, onPin: (() -> Unit)?) {
         }
         else -> {}
     }
+}
+
+/**
+ * Live progress ring strictly for the ONE currently-playing row (P6) so non-playing
+ * rows never subscribe to position ticks (preserving H2). Quantized to 0.5% steps.
+ */
+@Composable
+fun LiveRowPlayButton(a: Actions, ep: Episode, playing: Boolean, loading: Boolean) {
+    val pb = a.c.playbackState.collectAsState()
+    val fraction by remember(pb, ep.mediaId, ep.effectiveDurationMs) {
+        derivedStateOf {
+            val p = pb.value
+            if (p.episode?.mediaId == ep.mediaId) {
+                val d = if (p.durationMs > 0) p.durationMs else ep.effectiveDurationMs
+                if (d > 0) ((p.positionMs.toFloat() / d).coerceIn(0f, 1f) * 200f).toInt() / 200f else ep.progressFraction
+            } else ep.progressFraction
+        }
+    }
+    RowPlayButton(fraction, playing, loading, ep.title) { a.play(ep) }
 }
 
 /**
@@ -180,7 +215,7 @@ fun EpisodeRow(
     /** This is the current episode and a play is in flight (connecting, probing, buffering). */
     loading: Boolean = false,
 ) {
-    val snippet = if (display.descriptionLines > 0) Snippets.of(ep.summary) else ""
+    val snippet = if (display.descriptionLines > 0) rememberSnippet(ep.summary) else ""
     TwoLineRow(
         title = ep.title, subtitle = subtitle, modifier = modifier,
         tinted = selected, dim = ep.played && !current,
@@ -212,18 +247,44 @@ fun EpisodeRow(
         OfflineBadge(ep, onPin = null)
         Spacer(Modifier.width(4.dp))
         val isPlaying = current && playing
-        if (interactive) RowPlayButton(ep.progressFraction, isPlaying, current && loading, ep.title) { a.play(ep) }
-        else Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) { PlayRing(ep.progressFraction, playing = isPlaying) }
+        when {
+            !interactive -> Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) { PlayRing(ep.progressFraction, playing = isPlaying) }
+            current -> LiveRowPlayButton(a, ep, isPlaying, loading)
+            else -> RowPlayButton(ep.progressFraction, false, false, ep.title) { a.play(ep) }
+        }
     }
+}
+
+/** Parses HTML snippets off the main thread (H3); plain text & cache hits return synchronously on Frame 0. */
+@Composable
+fun rememberSnippet(summary: String): String {
+    val fast = remember(summary) { Snippets.peek(summary) }
+    if (fast != null) return fast
+    val parsed by produceState("", summary) {
+        value = withContext(Dispatchers.Default) { Snippets.of(summary) }
+    }
+    return parsed
 }
 
 /**
  * Episode descriptions as one plain paragraph for row snippets. Feeds often
- * ship HTML; [HtmlCompat] does the real parsing, once per text (LRU), so
- * scrolling back over rows never re-parses.
+ * ship HTML; [HtmlCompat] does the real parsing off-main, once per text (LRU),
+ * so scrolling back over rows never re-parses.
  */
 object Snippets {
     private val cache = LruCache<String, String>(512)
+
+    /** Memory hit or plain-text fast path (no HTML tags/entities); safe on the main thread. */
+    fun peek(summary: String): String? {
+        if (summary.isBlank()) return ""
+        cache.get(summary)?.let { return it }
+        if (summary.indexOf('<') < 0 && summary.indexOf('&') < 0) {
+            val clean = summary.replace('\uFFFC', ' ').replace(WS, " ").trim()
+            cache.put(summary, clean)
+            return clean
+        }
+        return null
+    }
 
     fun of(summary: String): String {
         if (summary.isBlank()) return ""

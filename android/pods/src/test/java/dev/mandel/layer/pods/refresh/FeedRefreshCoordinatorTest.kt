@@ -177,4 +177,55 @@ class FeedRefreshCoordinatorTest {
         assertEquals(listOf("https://a/cover.jpg"), discovered[0].first)
         assertEquals(listOf("https://a/ep1.jpg"), discovered[0].second)
     }
+
+    @Test
+    fun concurrentRefreshAllCallsJoinInFlightPassWithoutResettingProgress() = runBlocking {
+        val f1Entered = CountDownLatch(1)
+        val releaseF1 = CountDownLatch(1)
+        val feeds = listOf(
+            Feed(id = "f1", url = "https://a/rss", title = "Show 1"),
+            Feed(id = "f2", url = "https://b/rss", title = "Show 2"),
+            Feed(id = "f3", url = "https://c/rss", title = "Show 3"),
+        )
+        val backend = FakeBackend(feeds) { feed ->
+            if (feed.id == "f1") {
+                f1Entered.countDown()
+                releaseF1.await(3, TimeUnit.SECONDS)
+            }
+            SingleFeedRefreshResult(newEpisodeIds = listOf("${feed.id}-ep1"))
+        }
+        val coord = FeedRefreshCoordinator(backend, onAutoDownloadCandidates = {}, concurrency = 2)
+
+        val progressSamples = mutableListOf<Int>()
+        val collector = launch(Dispatchers.Default) {
+            coord.progress.collect { p ->
+                if (p.active) progressSamples += p.completed
+            }
+        }
+
+        val first = async(Dispatchers.Default) { coord.refreshFeeds(null) }
+        assertTrue(f1Entered.await(2, TimeUnit.SECONDS))
+
+        // Second refreshAll while first is still active MUST join the same pass (M4)
+        val second = async(Dispatchers.Default) { coord.refreshFeeds(null) }
+        releaseF1.countDown()
+
+        assertEquals(3, first.await())
+        assertEquals(3, second.await())
+        collector.cancel()
+
+        // Each feed was fetched exactly once (no overlapping second 79-feed pass!)
+        assertEquals(1, backend.fetchCounts["f1"]?.get())
+        assertEquals(1, backend.fetchCounts["f2"]?.get())
+        assertEquals(1, backend.fetchCounts["f3"]?.get())
+        assertEquals(1, backend.sweepCount.get())
+
+        // Progress never jumped backward during the active run
+        for (i in 1 until progressSamples.size) {
+            assertTrue(
+                "Progress must be monotonic: $progressSamples",
+                progressSamples[i] >= progressSamples[i - 1],
+            )
+        }
+    }
 }

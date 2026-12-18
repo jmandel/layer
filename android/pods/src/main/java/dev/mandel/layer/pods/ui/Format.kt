@@ -1,5 +1,6 @@
 package dev.mandel.layer.pods.ui
 
+import dev.mandel.layer.pods.model.DeleteDownloadsResult
 import dev.mandel.layer.pods.model.DownloadState
 import dev.mandel.layer.pods.model.Episode
 import dev.mandel.layer.pods.model.EpisodeDisplayPrefs
@@ -209,8 +210,8 @@ object Fmt {
         else -> "Play"
     }
 
-    /** Loading means a tap is in flight: the bar shows the status and a ring spins round ⏸. */
-    fun loading(p: PlaybackStateUi): Boolean = p.isLoading || (p.isBuffering && p.isPlaying)
+    /** Loading means a tap or seek is in flight: the bar shows the status and a ring spins round ⏸. */
+    fun loading(p: PlaybackStateUi): Boolean = p.isLoading || (p.isBuffering && (p.isPlaying || !p.statusText.isNullOrBlank()))
 
     /**
      * Mini-player second line: live status while loading ("Connecting…",
@@ -425,5 +426,30 @@ object Fmt {
     fun speed(s: Float): String {
         val r = (s * 100).roundToInt() / 100f
         return (if (r == r.toInt().toFloat()) r.toInt().toString() else r.toString().trimEnd('0')) + "×"
+    }
+
+    /** Full player uses two side-by-side panes on unfolded Fold (~673 dp) or compact landscape. */
+    fun playerTwoPane(widthDp: Float, heightDp: Float): Boolean =
+        widthDp >= 580f || (widthDp >= 480f && heightDp < 540f)
+
+    /** Cap full-player artwork by both width and available height so transport controls never clip off-screen. */
+    fun playerArtSizeDp(widthDp: Float, heightDp: Float, twoPane: Boolean): Float = if (twoPane) {
+        minOf(widthDp * 0.36f, (heightDp - 96f).coerceAtLeast(140f), 280f).coerceAtLeast(140f)
+    } else {
+        minOf(widthDp * 0.62f, (heightDp * 0.34f).coerceAtLeast(140f), 280f).coerceAtLeast(140f)
+    }
+
+    /** Feedback after deleting a download, accounting for the active-playback guard (M10). */
+    fun deleteDownloadMessage(res: DeleteDownloadsResult, isAutoCached: Boolean): String = when {
+        res.skippedPlayingCount > 0 -> res.message?.takeIf { it.isNotBlank() } ?: "Pause playback before deleting the playing episode"
+        res.deletedCount > 0 -> if (isAutoCached) "Removed from cache" else "Download deleted"
+        else -> res.message?.takeIf { it.isNotBlank() } ?: "Download removed"
+    }
+
+    /** Confirmation copy when switching a show's auto-delete policy to "Right away" while played downloads exist. */
+    fun autoDeleteConfirmBody(playedDownloadCount: Int): String = if (playedDownloadCount == 1) {
+        "This will immediately delete 1 played download for this show."
+    } else {
+        "This will immediately delete ${count(playedDownloadCount)} played downloads for this show."
     }
 }

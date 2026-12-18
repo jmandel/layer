@@ -286,7 +286,7 @@ class PodsLayerSync(
         val allIds = localTouched.keys + baseRecs.orEmpty().keys + remoteRecs.keys
         if (allIds.isEmpty()) return
 
-        val playingMediaId = currentlyPlayingMediaId()
+        val loadedMediaId = currentlyPlayingMediaId()
         val writes = mutableListOf<LayerClient.Write>()
         val newBase = mutableMapOf<String, Fields>()
         val epUpdates = mutableListOf<LayerEpisodeStateUpdate>()
@@ -309,7 +309,7 @@ class PodsLayerSync(
 
             val localPlayedAt = (localFields["playedAt"] as? Long) ?: 0L
             val remotePlayedAt = (remote?.get("playedAt") as? Long) ?: 0L
-            val keepLocal = if (playingMediaId == Keys.queueId(feedId, epId)) setOf("pos") else emptySet()
+            val keepLocal = keepLocalFieldsForEpisode(loadedMediaId, feedId, epId)
 
             val outcome = Merge.fields(
                 local = localFields,
@@ -351,6 +351,7 @@ class PodsLayerSync(
                     programmeDurationMs = dur,
                     title = title,
                     publishedAt = pub,
+                    expectedLocalPlayedAt = localEp?.playedAt ?: 0L,
                 )
             }
         }
@@ -422,6 +423,21 @@ class PodsLayerSync(
             val m = e.message?.lowercase().orEmpty()
             return m.contains("unavailable")
         }
+
+        /**
+         * Protects the currently loaded episode's position (whether playing OR paused!)
+         * from being overwritten by a concurrent Layer sync pass (M15).
+         */
+        internal fun keepLocalFieldsForEpisode(
+            loadedMediaId: String?,
+            feedId: String,
+            episodeId: String,
+        ): Set<String> =
+            if (loadedMediaId != null && loadedMediaId == Keys.queueId(feedId, episodeId)) {
+                setOf("pos")
+            } else {
+                emptySet()
+            }
 
         /**
          * Selects feeds that need an eager post-Layer-import RSS refresh:

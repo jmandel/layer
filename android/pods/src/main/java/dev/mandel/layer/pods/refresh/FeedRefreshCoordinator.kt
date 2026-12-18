@@ -61,6 +61,8 @@ class FeedRefreshCoordinator(
     private val workScope = CoroutineScope(SupervisorJob() + dispatcher)
     private val inFlightLock = Any()
     private val inFlight = HashMap<String, Deferred<SingleFeedRefreshResult>>()
+    private val bulkLock = Any()
+    private var activeFullRefresh: Deferred<Int>? = null
     private val lastSuccessAt = ConcurrentHashMap<String, Long>()
     private val activeBulkRuns = AtomicInteger(0)
 
@@ -101,9 +103,36 @@ class FeedRefreshCoordinator(
 
     /**
      * Bulk refresh of [feedIds] (or all active non-archived feeds when null).
+     * Calling `refreshFeeds(null)` while a full refresh is already active joins the in-flight pass
+     * instead of starting a second overlapping pass (M4).
      * Feeds already fetched on-demand after this bulk pass started are skipped without double-fetching.
      */
     suspend fun refreshFeeds(feedIds: List<String>? = null): Int = withContext(dispatcher) {
+        if (feedIds == null) {
+            val shared = synchronized(bulkLock) {
+                val existing = activeFullRefresh
+                if (existing != null && existing.isActive) {
+                    existing
+                } else {
+                    workScope.async(start = CoroutineStart.LAZY) {
+                        runBulkRefresh(feedIds = null)
+                    }.also { d ->
+                        activeFullRefresh = d
+                        d.invokeOnCompletion {
+                            synchronized(bulkLock) {
+                                if (activeFullRefresh === d) activeFullRefresh = null
+                            }
+                        }
+                    }
+                }
+            }
+            shared.start()
+            return@withContext shared.await()
+        }
+        runBulkRefresh(feedIds)
+    }
+
+    private suspend fun runBulkRefresh(feedIds: List<String>?): Int {
         val all = backend.getAllActiveFeeds()
         val targets = if (feedIds == null) {
             all
@@ -113,7 +142,7 @@ class FeedRefreshCoordinator(
         }
         if (targets.isEmpty()) {
             backend.scheduleNextWake()
-            return@withContext 0
+            return 0
         }
 
         val bulkStartMs = clockMs()
@@ -154,7 +183,8 @@ class FeedRefreshCoordinator(
                             }
                             val done = completed.incrementAndGet()
                             _progress.update { cur ->
-                                cur.copy(completed = done.coerceAtMost(cur.total.coerceAtLeast(done)))
+                                val nextCompleted = maxOf(cur.completed, done)
+                                cur.copy(completed = nextCompleted.coerceAtMost(cur.total.coerceAtLeast(nextCompleted)))
                             }
                         }
                     }
@@ -174,7 +204,7 @@ class FeedRefreshCoordinator(
 
         backend.sweepAfterBulkRefresh()
         backend.scheduleNextWake()
-        totalNew.get()
+        return totalNew.get()
     }
 
     private suspend fun fetchDeduplicated(feed: Feed): SingleFeedRefreshResult {

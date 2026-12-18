@@ -1,0 +1,217 @@
+package dev.mandel.layer.pods.model
+
+import dev.mandel.layer.pods.PodsControllerImpl
+import dev.mandel.layer.pods.download.EpisodeDownloadPatch
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class PodsStateCacheTest {
+
+    private val feed = Feed(
+        id = "f1",
+        url = "https://example.com/rss",
+        title = "Hard Fork",
+        imageUrl = "https://example.com/cover.jpg",
+    )
+
+    private val ep1 = Episode(
+        id = "ep1",
+        feedId = "f1",
+        mediaUrl = "https://cdn.example.com/1.mp3",
+        title = "Episode One",
+        showTitle = "Hard Fork",
+        summary = "Plain summary available immediately on Frame 0.",
+        publishedAt = 2_000L,
+        durationMs = 3_600_000L,
+        positionMs = 123_456L,
+        played = false,
+        playedAt = 1_500L,
+        completedAt = 0L,
+    )
+
+    private val ep2 = Episode(
+        id = "ep2",
+        feedId = "f1",
+        mediaUrl = "https://cdn.example.com/2.mp3",
+        title = "Episode Two",
+        showTitle = "Hard Fork",
+        summary = "Second episode summary.",
+        publishedAt = 1_000L,
+        durationMs = 1_800_000L,
+    )
+
+    @Test
+    fun peekShowSynthesizesKnownFeedBeforeDbLoadAndNeverReturnsNull() {
+        val cache = PodsStateCache()
+        val peeked = cache.peekShow(
+            feedId = "f1",
+            homeFeeds = listOf(feed),
+            archivedFeeds = emptyList(),
+            feedFetch = FeedFetchState(isRefreshing = true),
+            refreshProgress = RefreshProgress(),
+        )
+        assertNotNull(peeked)
+        assertEquals("Hard Fork", peeked!!.feed.title)
+        assertTrue(peeked.isRefreshing)
+        assertTrue(peeked.episodes.isEmpty())
+
+        // Unknown feed returns null cleanly
+        assertNull(
+            cache.peekShow(
+                feedId = "unknown",
+                homeFeeds = listOf(feed),
+                archivedFeeds = emptyList(),
+                feedFetch = null,
+                refreshProgress = RefreshProgress(),
+            ),
+        )
+    }
+
+    @Test
+    fun staleWhileRevalidateKeepsEpisodesPaintedDuringRefresh() {
+        val cache = PodsStateCache()
+        val initial = ShowDetailState(
+            feed = feed,
+            prefs = FeedPrefs("f1"),
+            episodes = listOf(ep1, ep2),
+            isRefreshing = false,
+        )
+        cache.putShow(initial)
+        val flow = cache.getOrCreateShowFlow("f1") { null }
+
+        // Flip refreshing on via patchRefreshStates: episodes MUST remain intact
+        cache.patchRefreshStates(
+            feedStates = mapOf("f1" to FeedFetchState(isRefreshing = true)),
+            refreshProgress = RefreshProgress(active = true, completed = 1, total = 10, currentTitle = "Hard Fork"),
+        )
+        assertTrue(flow.value!!.isRefreshing)
+        assertEquals(2, flow.value!!.episodes.size)
+
+        // Even if a transient DB read reports empty while refreshing, previous episodes stay painted
+        cache.putShow(
+            ShowDetailState(
+                feed = feed,
+                prefs = FeedPrefs("f1"),
+                episodes = emptyList(),
+                isRefreshing = true,
+            ),
+        )
+        assertEquals(2, flow.value!!.episodes.size)
+        assertTrue(flow.value!!.isRefreshing)
+
+        val peeked = cache.peekShow(
+            feedId = "f1",
+            homeFeeds = listOf(feed),
+            archivedFeeds = emptyList(),
+            feedFetch = FeedFetchState(isRefreshing = true),
+            refreshProgress = RefreshProgress(),
+        )
+        assertEquals(2, peeked!!.episodes.size)
+        assertTrue(peeked.isRefreshing)
+    }
+
+    @Test
+    fun peekEpisodeNeverReturnsNullAndRetainsSummaryOnFrame0() {
+        val cache = PodsStateCache()
+        cache.putShow(ShowDetailState(feed = feed, prefs = FeedPrefs("f1"), episodes = listOf(ep1)))
+
+        val detail = cache.peekEpisode(
+            feedId = "f1",
+            episodeId = "ep1",
+            predictions = emptyList(),
+            playback = PlaybackStateUi(),
+            builder = PodsControllerImpl::buildEpisodeDetailState,
+        )
+        assertNotNull(detail)
+        assertEquals("Episode One", detail!!.episode.title)
+        assertEquals("Plain summary available immediately on Frame 0.", detail.episode.summary)
+        assertEquals("Hard Fork", detail.feed.title)
+        assertEquals("", detail.showNotesHtml)
+
+        // Also resolves from predictions even if show was never opened!
+        val cache2 = PodsStateCache()
+        val predDetail = cache2.peekEpisode(
+            feedId = "f1",
+            episodeId = "ep2",
+            predictions = listOf(PredictedEpisode(ep2, feed, score = 0.9f, reason = "New")),
+            playback = PlaybackStateUi(),
+            builder = PodsControllerImpl::buildEpisodeDetailState,
+        )
+        assertNotNull(predDetail)
+        assertEquals("Episode Two", predDetail!!.episode.title)
+        assertEquals("Second episode summary.", predDetail.episode.summary)
+    }
+
+    @Test
+    fun patchDownloadUpdatesShowFlowAndEpisodeCacheInMemoryWithoutDb() {
+        val cache = PodsStateCache()
+        cache.putShow(ShowDetailState(feed = feed, prefs = FeedPrefs("f1"), episodes = listOf(ep1, ep2)))
+        val flow = cache.getOrCreateShowFlow("f1") { null }
+
+        cache.patchDownload(
+            EpisodeDownloadPatch(
+                feedId = "f1",
+                episodeId = "ep1",
+                state = DownloadState.DOWNLOADING,
+                progress = 0.42f,
+                origin = DownloadOrigin.MANUAL,
+            ),
+        )
+        val patchedEp = flow.value!!.episodes.first { it.id == "ep1" }
+        assertEquals(DownloadState.DOWNLOADING, patchedEp.downloadState)
+        assertEquals(0.42f, patchedEp.downloadProgress, 0.001f)
+        assertEquals(DownloadOrigin.MANUAL, patchedEp.downloadOrigin)
+        assertEquals(0.42f, cache.getEpisode("f1", "ep1")!!.downloadProgress, 0.001f)
+
+        // Instant cancel resets to NONE with null localPath
+        cache.patchDownload(
+            EpisodeDownloadPatch(
+                feedId = "f1",
+                episodeId = "ep1",
+                state = DownloadState.NONE,
+                progress = 0f,
+                localPath = null,
+                origin = DownloadOrigin.NONE,
+            ),
+        )
+        val cancelledEp = flow.value!!.episodes.first { it.id == "ep1" }
+        assertEquals(DownloadState.NONE, cancelledEp.downloadState)
+        assertEquals(0f, cancelledEp.downloadProgress, 0.001f)
+        assertNull(cancelledEp.localPath)
+        assertEquals(DownloadOrigin.NONE, cancelledEp.downloadOrigin)
+    }
+
+    @Test
+    fun patchPlayedAndRestorePlayedLosslesslyPreservesPositionAndTimestamps() {
+        val cache = PodsStateCache()
+        cache.putShow(ShowDetailState(feed = feed, prefs = FeedPrefs("f1"), episodes = listOf(ep1)))
+        val flow = cache.getOrCreateShowFlow("f1") { null }
+
+        val snap = PlayedUndoSnapshot(
+            feedId = ep1.feedId,
+            episodeId = ep1.id,
+            played = ep1.played,
+            positionMs = ep1.positionMs,
+            playedAt = ep1.playedAt,
+            completedAt = ep1.completedAt,
+        )
+
+        cache.patchPlayed(listOf("f1" to "ep1"), played = true, now = 9_999L)
+        val marked = flow.value!!.episodes.first()
+        assertTrue(marked.played)
+        assertEquals(9_999L, marked.playedAt)
+        assertEquals(9_999L, marked.completedAt)
+
+        // Restore exact snapshot -> original positionMs, played, playedAt, completedAt all restored!
+        cache.restorePlayed(listOf(snap))
+        val restored = flow.value!!.episodes.first()
+        assertFalse(restored.played)
+        assertEquals(123_456L, restored.positionMs)
+        assertEquals(1_500L, restored.playedAt)
+        assertEquals(0L, restored.completedAt)
+    }
+}

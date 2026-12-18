@@ -12,6 +12,7 @@ import dev.mandel.layer.pods.model.DownloadState
 import dev.mandel.layer.pods.model.Episode
 import dev.mandel.layer.pods.model.Feed
 import dev.mandel.layer.pods.model.FeedPrefs
+import dev.mandel.layer.pods.model.PlayedUndoSnapshot
 import dev.mandel.layer.pods.model.PredictedEpisode
 import dev.mandel.layer.pods.model.SearchFilter
 import dev.mandel.layer.pods.model.SearchResults
@@ -53,6 +54,12 @@ data class LayerEpisodeStateUpdate(
     val programmeDurationMs: Long = 0L,
     val title: String? = null,
     val publishedAt: Long = 0L,
+    /**
+     * Compare-and-set guard on local `played_at`: when non-null, if SQLite's current `played_at`
+     * has advanced past this value (e.g., local playback paused concurrently), play/position fields
+     * are NOT overwritten by this sync update.
+     */
+    val expectedLocalPlayedAt: Long? = null,
 )
 
 /**
@@ -699,32 +706,40 @@ class PodsRepository(private val helper: PodsDbHelper) {
                 val showTitle = d.rawQuery("SELECT title FROM feeds WHERE id = ?", arrayOf(feedId)).use {
                     if (it.moveToFirst()) it.getString(0) else ""
                 }
-                val existingMeta = HashMap<String, Pair<String, Long>>()
+                val existingMeta = HashMap<String, Triple<String, Long, Long>>()
                 d.rawQuery(
-                    "SELECT id, title, published_at FROM episodes WHERE feed_id = ?",
+                    "SELECT id, title, published_at, played_at FROM episodes WHERE feed_id = ?",
                     arrayOf(feedId),
                 ).use { c ->
                     while (c.moveToNext()) {
-                        existingMeta[c.getString(0)] = c.getString(1) to c.getLong(2)
+                        existingMeta[c.getString(0)] = Triple(c.getString(1), c.getLong(2), c.getLong(3))
                     }
                 }
                 var maxPlayedAt = 0L
                 for (u in updates) {
                     val existing = existingMeta[u.episodeId]
                     if (existing != null) {
-                        val (curTitle, curPub) = existing
+                        val (curTitle, curPub, curPlayedAt) = existing
+                        val staleConcurrentWrite = u.expectedLocalPlayedAt != null && curPlayedAt > u.expectedLocalPlayedAt
+                        val staleRemote = curPlayedAt > 0L && u.playedAt > 0L && curPlayedAt > u.playedAt
+                        val applyPlayState = !staleConcurrentWrite && !staleRemote
                         val cv = ContentValues().apply {
-                            put("position_ms", u.positionMs.coerceAtLeast(0L))
-                            put("played", if (u.played) 1 else 0)
-                            if (u.playedAt > 0L) put("played_at", u.playedAt)
-                            if (u.played) put("completed_at", if (u.playedAt > 0L) u.playedAt else System.currentTimeMillis())
+                            if (applyPlayState) {
+                                put("position_ms", u.positionMs.coerceAtLeast(0L))
+                                put("played", if (u.played) 1 else 0)
+                                if (u.playedAt > 0L) put("played_at", u.playedAt)
+                                if (u.played) put("completed_at", if (u.playedAt > 0L) u.playedAt else System.currentTimeMillis())
+                            }
                             if (u.programmeDurationMs > 0L) put("programme_duration_ms", u.programmeDurationMs)
                             if (!u.title.isNullOrBlank() && (curTitle.isBlank() || curTitle == "Archived episode")) {
                                 put("title", u.title)
                             }
                             if (u.publishedAt > 0L && curPub == 0L) put("published_at", u.publishedAt)
                         }
-                        d.update("episodes", cv, "feed_id = ? AND id = ?", arrayOf(feedId, u.episodeId))
+                        if (cv.size() > 0) {
+                            d.update("episodes", cv, "feed_id = ? AND id = ?", arrayOf(feedId, u.episodeId))
+                        }
+                        if (applyPlayState && u.playedAt > maxPlayedAt) maxPlayedAt = u.playedAt
                     } else {
                         // Layer history row before RSS arrives (or aged out of RSS): store with media_url=""
                         // so applyParsedFeed preserves played/position/duration state once RSS arrives.
@@ -743,12 +758,12 @@ class PodsRepository(private val helper: PodsDbHelper) {
                             put("download_origin", DownloadOrigin.NONE.wire)
                         }
                         d.insertWithOnConflict("episodes", null, cv, SQLiteDatabase.CONFLICT_IGNORE)
-                        existingMeta[u.episodeId] = resolvedTitle to u.publishedAt
+                        existingMeta[u.episodeId] = Triple(resolvedTitle, u.publishedAt, u.playedAt)
                         if (!u.title.isNullOrBlank()) {
                             upsertFtsLocked(d, feedId, u.episodeId, resolvedTitle, "", showTitle)
                         }
+                        if (u.playedAt > maxPlayedAt) maxPlayedAt = u.playedAt
                     }
-                    if (u.playedAt > maxPlayedAt) maxPlayedAt = u.playedAt
                 }
                 if (maxPlayedAt > 0L) {
                     d.execSQL(
@@ -821,6 +836,55 @@ class PodsRepository(private val helper: PodsDbHelper) {
             }
         }
         notifyTables(TABLE_EPISODES, TABLE_FEEDS)
+    }
+
+    fun getPlayedUndoSnapshot(feedId: String, episodeId: String): PlayedUndoSnapshot? = synchronized(lock) {
+        rdb().rawQuery(
+            "SELECT played, position_ms, played_at, completed_at FROM episodes WHERE feed_id = ? AND id = ?",
+            arrayOf(feedId, episodeId),
+        ).use { c ->
+            if (!c.moveToFirst()) return@synchronized null
+            PlayedUndoSnapshot(
+                feedId = feedId,
+                episodeId = episodeId,
+                played = c.getInt(0) != 0,
+                positionMs = c.getLong(1),
+                playedAt = c.getLong(2),
+                completedAt = c.getLong(3),
+            )
+        }
+    }
+
+    fun restorePlayedStates(snapshots: List<PlayedUndoSnapshot>) {
+        if (snapshots.isEmpty()) return
+        synchronized(lock) {
+            val d = db()
+            d.beginTransaction()
+            try {
+                for (s in snapshots) {
+                    val cv = ContentValues().apply {
+                        put("played", if (s.played) 1 else 0)
+                        put("position_ms", s.positionMs.coerceAtLeast(0L))
+                        put("played_at", s.playedAt)
+                        put("completed_at", s.completedAt)
+                    }
+                    d.update("episodes", cv, "feed_id = ? AND id = ?", arrayOf(s.feedId, s.episodeId))
+                }
+                d.setTransactionSuccessful()
+            } finally {
+                d.endTransaction()
+            }
+        }
+        notifyTables(TABLE_EPISODES, TABLE_FEEDS)
+    }
+
+    fun countPlayedDownloads(feedId: String): Int = synchronized(lock) {
+        rdb().rawQuery(
+            "SELECT COUNT(*) FROM episodes WHERE feed_id = ? AND played = 1 AND download_state = ?",
+            arrayOf(feedId, DownloadState.DOWNLOADED.code.toString()),
+        ).use { c ->
+            if (c.moveToFirst()) c.getInt(0) else 0
+        }
     }
 
     fun updateDownloadState(
@@ -1026,7 +1090,10 @@ class PodsRepository(private val helper: PodsDbHelper) {
      * Deletes downloaded files eligible under each show's `AutoDeletePolicy` (IMMEDIATE, AFTER_24H, NEVER)
      * plus trims downloads beyond `keepCount` for shows with `autoDownload` enabled.
      */
-    fun sweepAutoDeleteDownloads(now: Long = System.currentTimeMillis()): Int {
+    fun sweepAutoDeleteDownloads(
+        now: Long = System.currentTimeMillis(),
+        excludeMediaIds: Set<String> = emptySet(),
+    ): Int {
         val toDelete = mutableListOf<Triple<String, String, String>>() // feedId, epId, localPath
         synchronized(lock) {
             val prefs = getAllFeedPrefs()
@@ -1041,6 +1108,7 @@ class PodsRepository(private val helper: PodsDbHelper) {
                 while (c.moveToNext()) {
                     val feedId = c.getString(0)
                     val epId = c.getString(1)
+                    if (Keys.queueId(feedId, epId) in excludeMediaIds) continue
                     val path = c.getString(2) ?: continue
                     val played = c.getInt(3) != 0
                     val completedAt = c.getLong(4).takeIf { it > 0L } ?: c.getLong(5)
@@ -1083,7 +1151,7 @@ class PodsRepository(private val helper: PodsDbHelper) {
                 e.position_ms, e.played, e.played_at, e.file_size_bytes,
                 e.download_state, e.local_path, e.download_progress,
                 e.ad_cut_count, e.ad_cut_total_ms, e.download_origin,
-                e.season, e.episode_number
+                e.season, e.episode_number, e.completed_at
             FROM episodes e
             LEFT JOIN feeds f ON f.id = e.feed_id
             $whereClause
@@ -1119,6 +1187,7 @@ class PodsRepository(private val helper: PodsDbHelper) {
             positionMs = c.getLong(11),
             played = c.getInt(12) != 0,
             playedAt = c.getLong(13),
+            completedAt = if (c.columnCount > 23) c.getLong(23) else 0L,
             fileSizeBytes = c.getLong(14),
             downloadState = dlState,
             downloadOrigin = dlOrigin,
@@ -1186,7 +1255,7 @@ class PodsRepository(private val helper: PodsDbHelper) {
                         e.position_ms, e.played, e.played_at, e.file_size_bytes,
                         e.download_state, e.local_path, e.download_progress,
                         e.ad_cut_count, e.ad_cut_total_ms, e.download_origin,
-                        e.season, e.episode_number
+                        e.season, e.episode_number, e.completed_at
                     FROM episodes_fts fts
                     JOIN episodes e ON e.feed_id = fts.feed_id AND e.id = fts.ep_id
                     LEFT JOIN feeds f ON f.id = e.feed_id
@@ -1404,7 +1473,7 @@ class PodsRepository(private val helper: PodsDbHelper) {
                 e.position_ms, e.played, e.played_at, e.file_size_bytes,
                 e.download_state, e.local_path, e.download_progress,
                 e.ad_cut_count, e.ad_cut_total_ms, e.download_origin,
-                e.season, e.episode_number
+                e.season, e.episode_number, e.completed_at
             FROM episodes e
             INNER JOIN feeds f ON f.id = e.feed_id
             WHERE f.deleted = 0 AND f.archived = 0
@@ -1429,7 +1498,7 @@ class PodsRepository(private val helper: PodsDbHelper) {
                 e.position_ms, e.played, e.played_at, e.file_size_bytes,
                 e.download_state, e.local_path, e.download_progress,
                 e.ad_cut_count, e.ad_cut_total_ms, e.download_origin,
-                e.season, e.episode_number
+                e.season, e.episode_number, e.completed_at
             FROM episodes e
             LEFT JOIN feeds f ON f.id = e.feed_id
             WHERE e.feed_id = ?

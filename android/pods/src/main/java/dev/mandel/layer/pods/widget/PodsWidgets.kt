@@ -80,15 +80,17 @@ object PodsWidgets {
     private fun isMetered(app: Context): Boolean =
         (app.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager)?.isActiveNetworkMetered ?: true
 
+    private data class StripKey(val mediaId: String?, val isPlaying: Boolean, val isLoading: Boolean, val isBuffering: Boolean)
+
     @OptIn(FlowPreview::class)
     fun install(app: Application) {
         if (installed) return
         installed = true
         val c = PodsController.from(app)
-        // Now strip: what's loaded and whether it plays (nothing plays next: no queue, no autoplay).
+        // Now strip: redraw immediately (zero 250 ms debounce) whenever playing/loading/episode flips (H9).
         scope.launch {
-            c.playbackState.map { Triple(it.episode?.mediaId, it.isPlaying, it.isBuffering) }.distinctUntilChanged()
-                .debounce(250)
+            c.playbackState.map { StripKey(it.episode?.mediaId, it.isPlaying, it.isLoading, it.isBuffering) }
+                .distinctUntilChanged()
                 .collect { updateStrips(app) }
         }
         // Show tiles: art, unplayed dots, which show "Suggested"/"Resume" resolves to.
@@ -226,23 +228,32 @@ object PodsWidgets {
         val bmp = art(ctx, ep?.imageUrl?.takeIf { it.isNotBlank() } ?: feed?.imageUrl)
         if (bmp != null) v.setImageViewBitmap(R.id.strip_art, bmp) else v.setImageViewResource(R.id.strip_art, R.drawable.widget_art_placeholder)
 
+        val active = p?.isPlaying == true || p?.isLoading == true
         if (ep != null && p != null) {
             v.setTextViewText(R.id.strip_title, ep.title)
             val dur = if (p.durationMs > 0) p.durationMs else ep.effectiveDurationMs
-            val left = if (dur > 0) Fmt.words(dur - p.positionMs) + " left" else ""
-            v.setTextViewText(R.id.strip_subtitle, listOf(feed?.title ?: ep.showTitle, left).filter { it.isNotBlank() }.joinToString(" · "))
+            val sub = if (Fmt.loading(p)) {
+                p.statusText?.takeIf { it.isNotBlank() } ?: if (p.isLoading) "Connecting…" else "Buffering…"
+            } else {
+                val left = if (dur > 0) Fmt.words(dur - p.positionMs) + " left" else ""
+                listOf(feed?.title ?: ep.showTitle, left).filter { it.isNotBlank() }.joinToString(" · ")
+            }
+            v.setTextViewText(R.id.strip_subtitle, sub)
         } else {
             v.setTextViewText(R.id.strip_title, ctx.getString(R.string.widget_nothing))
             v.setTextViewText(R.id.strip_subtitle, ctx.getString(R.string.widget_tap_to_start))
         }
 
-        val playing = p?.isPlaying == true
-        v.setImageViewResource(R.id.strip_play_icon, if (playing) R.drawable.ic_pause else R.drawable.ic_play)
-        v.setContentDescription(R.id.strip_play, ctx.getString(if (playing) R.string.widget_pause else R.string.widget_play))
+        // H9: Send explicit PAUSE or PLAY matching the drawn icon (never TOGGLE from a stale Pause icon!).
+        v.setImageViewResource(R.id.strip_play_icon, if (active) R.drawable.ic_pause else R.drawable.ic_play)
+        v.setContentDescription(R.id.strip_play, ctx.getString(if (active) R.string.widget_pause else R.string.widget_play))
         val flags = PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-        val toggle = if (ep != null) PlayTarget.togglePlayBroadcast(ctx)
-        else PlayTarget.broadcastIntent(ctx, PlayTarget.Resume)
-        v.setOnClickPendingIntent(R.id.strip_play, PendingIntent.getBroadcast(ctx, 1, toggle, flags))
+        val (reqCode, actionIntent) = when {
+            active -> 10 to PlayTarget.pauseBroadcast(ctx)
+            ep != null -> 11 to PlayTarget.playBroadcast(ctx)
+            else -> 12 to PlayTarget.broadcastIntent(ctx, PlayTarget.Resume)
+        }
+        v.setOnClickPendingIntent(R.id.strip_play, PendingIntent.getBroadcast(ctx, reqCode, actionIntent, flags))
         v.setOnClickPendingIntent(R.id.strip_skip, PendingIntent.getBroadcast(ctx, 2, PlayTarget.skipForwardBroadcast(ctx), flags))
         v.setViewVisibility(R.id.strip_skip, if (ep != null) View.VISIBLE else View.GONE)
         v.setOnClickPendingIntent(R.id.strip_art, openApp(ctx))

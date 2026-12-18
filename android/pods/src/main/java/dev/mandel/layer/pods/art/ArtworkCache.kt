@@ -11,6 +11,8 @@ import android.graphics.Paint
 import android.graphics.RectF
 import android.graphics.Shader
 import android.util.LruCache
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
@@ -18,15 +20,20 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.Call
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Show and episode artwork, normalised once to a [SIZE]×[SIZE] square and kept
@@ -46,13 +53,70 @@ import java.util.concurrent.TimeUnit
  */
 class ArtworkCache private constructor(context: Context) {
     private val dir = File(context.applicationContext.cacheDir, "art").apply { mkdirs() }
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelismCompat(4))
-    private val inFlight = ConcurrentHashMap<String, Deferred<Bitmap?>>()
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    /** LIFO concurrency gate for on-screen loads so rows visible after a fast fling load first (M13). */
+    private val loadGate = LifoGate(permits = 4)
+    private val inFlightLock = Any()
+    private val inFlight = ConcurrentHashMap<String, LoadEntry>()
     /** Background disk warming ([prefetch]): its own narrow lane, so on-screen loads never wait behind it. */
     private val prefetchScope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelismCompat(PREFETCH_PARALLELISM))
     private val prefetching: MutableSet<String> = ConcurrentHashMap.newKeySet()
     /** URL → time of the last failure; retried after [RETRY_AFTER_MS]. */
     private val failed = ConcurrentHashMap<String, Long>()
+
+    private class LoadEntry(
+        val deferred: Deferred<Bitmap?>,
+        val waiters: AtomicInteger,
+        val activeCall: AtomicReference<Call?>,
+    )
+
+    private class LifoGate(permits: Int) {
+        private val lock = Any()
+        private var available = permits
+        private val waiters = ArrayDeque<CompletableDeferred<Unit>>()
+
+        suspend fun <T> withPermit(block: suspend () -> T): T {
+            val waiter: CompletableDeferred<Unit>? = synchronized(lock) {
+                if (available > 0) {
+                    available--
+                    null
+                } else {
+                    CompletableDeferred<Unit>().also { waiters.addLast(it) }
+                }
+            }
+            if (waiter != null) {
+                try {
+                    waiter.await()
+                } catch (e: CancellationException) {
+                    waiter.cancel()
+                    val removed = synchronized(lock) { waiters.remove(waiter) }
+                    if (!removed && waiter.isCompleted && !waiter.isCancelled) {
+                        release()
+                    }
+                    throw e
+                }
+            }
+            return try {
+                block()
+            } finally {
+                release()
+            }
+        }
+
+        private fun release() {
+            while (true) {
+                val next = synchronized(lock) {
+                    val w = waiters.removeLastOrNull()
+                    if (w == null) {
+                        available++
+                        return
+                    }
+                    w
+                }
+                if (next.complete(Unit)) return
+            }
+        }
+    }
 
     private val memory = object : LruCache<String, Bitmap>(memoryBudgetBytes()) {
         override fun sizeOf(key: String, value: Bitmap) = value.allocationByteCount
@@ -72,22 +136,59 @@ class ArtworkCache private constructor(context: Context) {
     /**
      * Memory → disk → network. Null when there is no art or it can't be fetched.
      * [size] is [SIZE] for rows, widgets and shortcuts; the full player asks for [LARGE].
+     *
+     * Cancellable and LIFO-prioritized: scrolling past a row cancels its unawaited load
+     * (and active OkHttp call) so rows currently on screen load immediately (M13).
      */
     suspend fun load(url: String?, size: Int = SIZE): Bitmap? {
         if (url.isNullOrBlank()) return null
         val k = key(url, size)
         memory.get(k)?.let { return it }
         failed[url]?.let { if (System.currentTimeMillis() - it < RETRY_AFTER_MS) return null }
-        val job = inFlight.computeIfAbsent(k) { _ ->
-            scope.async {
-                try {
-                    fetch(url, size)
-                } finally {
-                    inFlight.remove(k)
+        val entry = synchronized(inFlightLock) {
+            val existing = inFlight[k]
+            if (existing != null && !existing.deferred.isCancelled) {
+                existing.waiters.incrementAndGet()
+                existing
+            } else {
+                val callRef = AtomicReference<Call?>(null)
+                val waiters = AtomicInteger(1)
+                lateinit var created: LoadEntry
+                val deferred = scope.async {
+                    try {
+                        loadGate.withPermit {
+                            currentCoroutineContext().ensureActive()
+                            fetch(url, size, callRef)
+                        }
+                    } finally {
+                        callRef.set(null)
+                        synchronized(inFlightLock) {
+                            if (inFlight[k] === created) inFlight.remove(k)
+                        }
+                    }
+                }
+                created = LoadEntry(deferred, waiters, callRef)
+                inFlight[k] = created
+                created
+            }
+        }
+        var cancelled = false
+        return try {
+            entry.deferred.await()
+        } catch (e: CancellationException) {
+            cancelled = true
+            throw e
+        } finally {
+            if (entry.waiters.decrementAndGet() <= 0 && cancelled) {
+                synchronized(inFlightLock) {
+                    if (inFlight[k] === entry && entry.waiters.get() <= 0) {
+                        inFlight.remove(k)
+                        entry.activeCall.getAndSet(null)?.cancel()
+                        entry.deferred.cancel()
+                    }
                 }
             }
         }
-        return job.await()
     }
 
     /** For AppWidgetProvider / shortcut code running off the main thread. */
@@ -96,16 +197,24 @@ class ArtworkCache private constructor(context: Context) {
 
     private fun key(url: String, size: Int) = if (size == SIZE) url else "$size:$url"
 
-    private fun fetch(url: String, size: Int): Bitmap? {
+    private fun fetch(url: String, size: Int, callRef: AtomicReference<Call?>): Bitmap? {
         val k = key(url, size)
         val file = fileFor(url, size)
         if (file.exists()) {
             BitmapFactory.decodeFile(file.path)?.let { memory.put(k, it); return it }
             file.delete() // unreadable: refetch
         }
-        val bmp = runCatching { download(url, size) }.getOrNull()
+        var wasCancelled = false
+        val bmp = try {
+            download(url, size, callRef)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            wasCancelled = callRef.get()?.isCanceled() == true
+            null
+        }
         if (bmp == null) {
-            failed[url] = System.currentTimeMillis()
+            if (!wasCancelled) failed[url] = System.currentTimeMillis()
             return null
         }
         failed.remove(url)
@@ -118,16 +227,19 @@ class ArtworkCache private constructor(context: Context) {
         return bmp
     }
 
-    private fun download(url: String, size: Int): Bitmap? {
+    private fun download(url: String, size: Int, callRef: AtomicReference<Call?>): Bitmap? {
         val tmp = File.createTempFile("art", ".src", dir)
+        val call = http.newCall(Request.Builder().url(url).build())
+        callRef.set(call)
         try {
-            http.newCall(Request.Builder().url(url).build()).execute().use { r ->
+            call.execute().use { r ->
                 if (!r.isSuccessful) return null
                 val body = r.body ?: return null
                 body.byteStream().use { input -> tmp.outputStream().use { input.copyTo(it) } }
             }
             return decodeSquare(tmp, size)
         } finally {
+            callRef.compareAndSet(call, null)
             tmp.delete()
         }
     }

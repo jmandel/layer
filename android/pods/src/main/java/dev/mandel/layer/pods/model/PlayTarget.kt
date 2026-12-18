@@ -25,6 +25,8 @@ sealed interface PlayTarget {
     companion object {
         const val ACTION_PLAY_TARGET = "dev.mandel.layer.pods.ACTION_PLAY_TARGET"
         const val ACTION_TOGGLE_PLAY = "dev.mandel.layer.pods.ACTION_TOGGLE_PLAY"
+        const val ACTION_PLAY = "dev.mandel.layer.pods.ACTION_PLAY"
+        const val ACTION_PAUSE = "dev.mandel.layer.pods.ACTION_PAUSE"
         const val ACTION_SKIP_FORWARD = "dev.mandel.layer.pods.ACTION_SKIP_FORWARD"
         const val ACTION_SKIP_BACKWARD = "dev.mandel.layer.pods.ACTION_SKIP_BACKWARD"
         const val ACTION_WIDGETS_CHANGED = "dev.mandel.layer.pods.ACTION_WIDGETS_CHANGED"
@@ -62,6 +64,14 @@ sealed interface PlayTarget {
 
         fun togglePlayBroadcast(context: Context): Intent =
             Intent(ACTION_TOGGLE_PLAY)
+                .setClassName(context, "dev.mandel.layer.pods.playback.PlayTargetReceiver")
+
+        fun playBroadcast(context: Context): Intent =
+            Intent(ACTION_PLAY)
+                .setClassName(context, "dev.mandel.layer.pods.playback.PlayTargetReceiver")
+
+        fun pauseBroadcast(context: Context): Intent =
+            Intent(ACTION_PAUSE)
                 .setClassName(context, "dev.mandel.layer.pods.playback.PlayTargetReceiver")
 
         fun skipForwardBroadcast(context: Context): Intent =

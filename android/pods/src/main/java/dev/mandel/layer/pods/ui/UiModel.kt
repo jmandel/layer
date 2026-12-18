@@ -49,10 +49,11 @@ class UiModel : ViewModel() {
     /** Feeds (the default home) or For You (predicted episodes). */
     var tab by mutableStateOf(HomeTab.FEEDS)
 
-    // Scroll positions survive opening a show and switching tabs (both dispose the list).
+    // Scroll positions survive opening a show, searching and switching tabs (all dispose the list).
     val feedList = LazyListState()
     val feedGrid = LazyGridState()
     val forYouList = LazyListState()
+    val searchList = LazyListState()
     /** The sort the Feeds pane last drew, so only a *change* jumps back to the top. */
     var seenSort: FeedSortMode? = null
 

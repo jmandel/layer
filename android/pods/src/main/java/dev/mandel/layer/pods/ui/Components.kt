@@ -23,13 +23,10 @@ import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.aspectRatio
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -38,6 +35,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Clear
@@ -67,14 +65,15 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -122,20 +121,21 @@ fun Artwork(
     // Large art starts from the row-sized copy (already in memory) and sharpens when the big one lands.
     var bmp by remember(first, size) { mutableStateOf<Bitmap?>(cache.peek(first, size) ?: if (size != ArtworkCache.SIZE) cache.peek(first) else null) }
     val hadIt = remember(first, size) { bmp != null }
-    LaunchedEffect(first, size) {
+    LaunchedEffect(first, fallbackUrl, size) {
         if (size != ArtworkCache.SIZE && cache.peek(first, size) == null) {
-            if (bmp == null) bmp = cache.load(first)
-            cache.load(first, size)?.let { bmp = it }
+            if (bmp == null) bmp = cache.load(first) ?: if (first != fallbackUrl) cache.load(fallbackUrl) else null
+            val large = cache.load(first, size) ?: if (first != fallbackUrl) cache.load(fallbackUrl, size) else null
+            if (large != null) bmp = large
             return@LaunchedEffect
         }
         if (bmp == null) bmp = cache.load(first) ?: if (first != fallbackUrl) cache.load(fallbackUrl) else null
     }
-    val alpha by animateFloatAsState(if (bmp != null) 1f else 0f, tween(if (hadIt) 0 else 180), label = "art")
+    val alphaState = animateFloatAsState(if (bmp != null) 1f else 0f, tween(if (hadIt) 0 else 180), label = "art")
     Box(modifier.clip(shape)) {
         LetterTile(title, Modifier.fillMaxSize())
         bmp?.let { b ->
             val img = remember(b) { b.asImageBitmap() }
-            Image(img, null, Modifier.fillMaxSize().alpha(alpha), contentScale = ContentScale.Crop)
+            Image(img, null, Modifier.fillMaxSize().graphicsLayer { alpha = alphaState.value }, contentScale = ContentScale.Crop)
         }
     }
 }
@@ -165,19 +165,20 @@ private fun LetterTile(title: String, modifier: Modifier) {
 @Composable
 fun Hairline(active: Boolean, fraction: Float?, modifier: Modifier = Modifier, track: Color = Color.Transparent) {
     val fill = MaterialTheme.colorScheme.primary
-    val shown by animateFloatAsState((fraction ?: 0f).coerceIn(0f, 1f), tween(250), label = "hairline")
-    val sweep = if (active && fraction == null) {
+    // Read animation values strictly inside Canvas draw scope (zero recompositions per frame).
+    val shownState = animateFloatAsState((fraction ?: 0f).coerceIn(0f, 1f), tween(250), label = "hairline")
+    val sweepState = if (active && fraction == null) {
         val t = rememberInfiniteTransition(label = "sweep")
-        t.animateFloat(0f, 1f, infiniteRepeatable(tween(1100, easing = LinearEasing), RepeatMode.Restart), label = "x").value
-    } else 0f
+        t.animateFloat(0f, 1f, infiniteRepeatable(tween(1100, easing = LinearEasing), RepeatMode.Restart), label = "x")
+    } else null
     Canvas(modifier.fillMaxWidth().height(2.dp)) {
         if (track != Color.Transparent) drawRect(track)
         if (!active) return@Canvas
         if (fraction != null) {
-            drawRect(fill, size = Size(size.width * shown, size.height))
+            drawRect(fill, size = Size(size.width * shownState.value, size.height))
         } else {
             val w = size.width * 0.3f
-            val x = (size.width + w) * sweep - w
+            val x = (size.width + w) * (sweepState?.value ?: 0f) - w
             drawRect(fill, topLeft = androidx.compose.ui.geometry.Offset(x, 0f), size = Size(w, size.height))
         }
     }
@@ -194,6 +195,7 @@ fun PillSearch(
     /** Some shows have never loaded: tint ⟳ so the fix is obvious. */
     attention: Boolean = false,
 ) {
+    val focusManager = LocalFocusManager.current
     TextField(
         value = query,
         onValueChange = onChange,
@@ -210,14 +212,14 @@ fun PillSearch(
         shape = RoundedCornerShape(28.dp),
         colors = TextFieldDefaults.colors(focusedIndicatorColor = Color.Transparent, unfocusedIndicatorColor = Color.Transparent),
         keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.None, autoCorrect = false, imeAction = ImeAction.Search),
+        keyboardActions = KeyboardActions(onSearch = { focusManager.clearFocus() }),
     )
 }
 
 /**
- * Every list row has this shape (Codes): a square art exactly as tall as two
- * text lines (so art forms an even column and grows with the text size), a
- * title over one subtitle line, and a trailing slot. [tinted] rows are the
- * "now" cluster: surfaceContainerHigh with a semibold title.
+ * Every list row has this shape (Codes): a square 48 dp art, a title over one
+ * subtitle line, and a trailing slot, with a single-pass min height (no
+ * IntrinsicSize double-measure). [tinted] rows are the "now" / selected cluster.
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -246,33 +248,25 @@ fun TwoLineRow(
     ) {
         Row(
             Modifier.fillMaxWidth()
-                .padding(start = 16.dp, end = 16.dp, top = 6.dp, bottom = if (below != null) 2.dp else 6.dp)
-                .height(IntrinsicSize.Min),
+                .heightIn(min = 60.dp)
+                .padding(start = 16.dp, end = 16.dp, top = 6.dp, bottom = if (below != null) 2.dp else 6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            // At very large text sizes the art stops growing, so titles keep their room.
-            leading(Modifier.heightIn(max = 56.dp).fillMaxHeight().aspectRatio(1f))
+            leading(Modifier.size(48.dp))
             Spacer(Modifier.width(12.dp))
-            Box(Modifier.weight(1f).alpha(if (dim) 0.62f else 1f), contentAlignment = Alignment.CenterStart) {
-                // Invisible two-line stand-in: every row is two lines tall.
-                Column(Modifier.alpha(0f).clearAndSetSemantics {}) {
-                    Text(" ", style = MaterialTheme.typography.bodyLarge, maxLines = 1)
-                    Text(" ", style = MaterialTheme.typography.bodyMedium, maxLines = 1)
-                }
-                Column {
-                    Text(
-                        title, style = MaterialTheme.typography.bodyLarge,
-                        fontWeight = if (tinted) FontWeight.SemiBold else FontWeight.Normal,
-                        maxLines = 1, overflow = TextOverflow.Ellipsis,
-                    )
-                    if (subtitleStyled != null) Text(
-                        subtitleStyled, style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                    ) else if (subtitle.isNotEmpty()) Text(
-                        subtitle, style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                    )
-                }
+            Column(Modifier.weight(1f).alpha(if (dim) 0.62f else 1f)) {
+                Text(
+                    title, style = MaterialTheme.typography.bodyLarge,
+                    fontWeight = if (tinted) FontWeight.SemiBold else FontWeight.Normal,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis,
+                )
+                if (subtitleStyled != null) Text(
+                    subtitleStyled, style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                ) else if (subtitle.isNotEmpty()) Text(
+                    subtitle, style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                )
             }
             Spacer(Modifier.width(8.dp))
             trailing()
@@ -340,15 +334,15 @@ fun PaneState(
     }
 }
 
-/** ⟳ that spins while [spinning]; [attention] tints it primary when tapping it would help. */
+/** ⟳ that spins while [spinning] in graphicsLayer (zero recompositions/frame); [attention] tints it primary when tapping it would help. */
 @Composable
 fun RefreshIcon(spinning: Boolean, attention: Boolean = false, description: String = if (spinning) "Refreshing" else "Refresh") {
-    val angle = if (spinning) {
+    val angleState = if (spinning) {
         val t = rememberInfiniteTransition(label = "spin")
-        t.animateFloat(0f, 360f, infiniteRepeatable(tween(900, easing = LinearEasing)), label = "a").value
-    } else 0f
+        t.animateFloat(0f, 360f, infiniteRepeatable(tween(900, easing = LinearEasing)), label = "a")
+    } else null
     Icon(
-        Icons.Filled.Refresh, description, Modifier.rotate(angle),
+        Icons.Filled.Refresh, description, Modifier.graphicsLayer { rotationZ = angleState?.value ?: 0f },
         tint = if (attention && !spinning) MaterialTheme.colorScheme.primary else LocalContentColor.current,
     )
 }

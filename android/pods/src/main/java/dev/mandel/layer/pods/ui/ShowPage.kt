@@ -13,11 +13,13 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -73,7 +75,7 @@ import kotlinx.coroutines.withContext
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ShowScreen(a: Actions, feedId: String, bottom: PaddingValues) {
-    val state by remember(feedId) { a.c.observeShow(feedId) }.collectAsState(null)
+    val state by remember(feedId) { a.c.observeShow(feedId) }.collectAsState(initial = remember(feedId) { a.c.peekShow(feedId) })
     val now = rememberNowPlaying(a.c)
     val display by a.c.episodeDisplayPrefs.collectAsState()
     val minute = rememberMinute()
@@ -96,12 +98,12 @@ fun ShowScreen(a: Actions, feedId: String, bottom: PaddingValues) {
         }
         val selecting = vm.selecting && vm.selectionFeed == feedId
         val listState = rememberLazyListState()
-        PullToRefreshBox(isRefreshing = false, onRefresh = refresh) {
+        PullToRefreshBox(isRefreshing = s.isRefreshing, onRefresh = refresh) {
             LazyColumn(state = listState, contentPadding = bottom, modifier = Modifier.fillMaxSize()) {
                 val error = s.lastFetchError ?: s.feed.lastError
                 when (Fmt.showBody(s.episodes.size, s.isRefreshing, s.feed.lastRefreshAt, error)) {
                     ShowBody.LIST -> {}
-                    ShowBody.LOADING -> item(key = "state") {
+                    ShowBody.LOADING -> item(key = "state", contentType = "state") {
                         PaneState(
                             "Loading episodes…", Fmt.host(s.feed.url).ifEmpty { "Fetching feed" },
                             Modifier.fillParentMaxSize(0.7f).fillMaxWidth(), spinner = true,
@@ -109,20 +111,20 @@ fun ShowScreen(a: Actions, feedId: String, bottom: PaddingValues) {
                             action = if (s.isRefreshing) null else "Refresh", onAction = refresh,
                         )
                     }
-                    ShowBody.ERROR -> item(key = "state") {
+                    ShowBody.ERROR -> item(key = "state", contentType = "state") {
                         PaneState(
                             "Couldn't load episodes", Fmt.fetchError(error.orEmpty()),
                             Modifier.fillParentMaxSize(0.7f).fillMaxWidth(), action = "Retry", primary = true, onAction = refresh,
                         )
                     }
-                    ShowBody.EMPTY -> item(key = "state") {
+                    ShowBody.EMPTY -> item(key = "state", contentType = "state") {
                         PaneState(
                             "No episodes found", "The feed loaded but lists no episodes",
                             Modifier.fillParentMaxSize(0.7f).fillMaxWidth(), action = "Refresh", onAction = refresh,
                         )
                     }
                 }
-                items(s.episodes, key = { it.id }) { ep ->
+                items(s.episodes, key = { it.id }, contentType = { "episode" }) { ep ->
                     EpisodeRow(
                         a, ep, s.feed.imageUrl, s.feed.title, minute, now.isCurrent(ep), now.playing, display,
                         selecting = selecting, selected = selecting && ep.id in vm.selected,
@@ -199,7 +201,7 @@ private fun ShowHeader(a: Actions, s: ShowDetailState?, feedId: String, onRefres
 /** Replaces the mini-player while selecting, so bottom bars never stack. */
 @Composable
 fun SelectionBar(a: Actions, feedId: String) {
-    val state by remember(feedId) { a.c.observeShow(feedId) }.collectAsState(null)
+    val state by remember(feedId) { a.c.observeShow(feedId) }.collectAsState(initial = remember(feedId) { a.c.peekShow(feedId) })
     val vm = a.vm
     val eps = state?.episodes.orEmpty()
     val chosen = eps.filter { it.id in vm.selected }
@@ -214,15 +216,11 @@ fun SelectionBar(a: Actions, feedId: String) {
             BarAction(Icons.Filled.Download, "Download") {
                 val todo = chosen.filter { it.downloadState != DownloadState.DOWNLOADED }.map { it.feedId to it.id }
                 if (todo.size > 5) vm.overlay = Overlay.ConfirmDownload(feedId, todo, all = false)
-                else { a.c.enqueueDownloads(todo); a.snack(if (todo.size == 1) "Downloading 1 episode" else "Downloading ${todo.size} episodes") }
+                else if (todo.isNotEmpty()) { a.c.enqueueDownloads(todo); a.snack(if (todo.size == 1) "Downloading 1 episode" else "Downloading ${todo.size} episodes") }
                 vm.clearSelection()
             }
             BarAction(if (allPlayed) Icons.Filled.RemoveDone else Icons.Filled.DoneAll, if (allPlayed) "Unplayed" else "Played") {
-                a.c.markPlayed(pairs, !allPlayed)
-                a.snack(
-                    (if (allPlayed) "Marked unplayed" else "Marked played") + if (pairs.size > 1) " (${pairs.size})" else "",
-                    "Undo",
-                ) { a.c.markPlayed(pairs, allPlayed) }
+                a.markPlayedBatch(pairs, !allPlayed)
                 vm.clearSelection()
             }
             BarAction(Icons.Filled.Downloading, "All") {
@@ -235,7 +233,11 @@ fun SelectionBar(a: Actions, feedId: String) {
 
 @Composable
 private fun BarAction(icon: ImageVector, label: String, onClick: () -> Unit) {
-    TextButton(onClick = onClick, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)) {
+    TextButton(
+        onClick = onClick,
+        modifier = Modifier.heightIn(min = 48.dp).widthIn(min = 48.dp),
+        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+    ) {
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
             Icon(icon, null, Modifier.size(22.dp))
             Text(label, style = MaterialTheme.typography.labelSmall, maxLines = 1)

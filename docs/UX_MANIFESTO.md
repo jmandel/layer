@@ -1,0 +1,207 @@
+# Layer UX manifesto
+
+These are the rules for every app in this repo: Codes, Pass, Layer, Pods,
+Nightstand and anything added later. [DESIGN.md](../DESIGN.md) says what the
+system guarantees about keys and data. This page says what the person holding
+the phone is promised. That person is one user, often using one hand, on a
+Pixel Fold that is sometimes folded (about 360 dp wide) and sometimes open
+(about 673 dp).
+
+Each rule comes from a bug we actually shipped. Use the checklists as a
+code-review rubric: if a change breaks a rule, fix it before merging, or
+write down why the rule doesn't apply.
+
+---
+
+## 1. Every interaction responds within one frame (<16 ms)
+
+A tap changes something visible on the next frame. Network and disk work may
+take longer, but the UI shows truthful live status from frame 0 (for example
+"Connecting…" → "Fetching stream…" → "Buffering…"). A tap must never look
+ignored, and the app must never wait silently.
+
+*Lessons:* Pause in Pods took seconds for two reasons:
+- The service checked `isPlaying`, which is false while buffering, so a Pause
+  tapped during loading actually called `play()`.
+- Every position save ran on the main thread under the repository lock.
+
+Layer's "Apps with access" stuttered while scrolling because it parsed JSON
+and made PackageManager IPC calls on the UI thread.
+
+- [ ] Click handlers only update in-memory state (optimistic) and dispatch
+      work. They never touch the database, a provider, IPC, the file system
+      or `runBlocking`.
+- [ ] HTML parsing, regex over large text, JSON decoding and bitmap decoding
+      run off the main thread (`withContext(Dispatchers.Default/IO)` or
+      `produceState`), never inside composition.
+- [ ] Transport state comes from intent, not from the player's settled
+      state. Pause checks `playWhenReady`, and the glyph shows what a tap
+      will do *now*.
+- [ ] Every wait longer than about 150 ms has visible status: a hairline,
+      a ring, or a status line in words.
+
+## 2. Best information first (stale-while-revalidate everywhere)
+
+If the app knows anything, it shows it on frame 0. It never flashes blank and
+never says "no data" while stale or partial data exists in memory or on disk.
+Refreshing never removes what is already on screen.
+
+*Lessons:*
+- `collectAsState(null)` on the show and episode pages drew an empty header
+  for one frame on every push and every Back.
+- An earlier refresh path replaced the episode list with a full-screen
+  spinner.
+
+- [ ] Drill-down screens seed their first frame synchronously:
+      `collectAsState(initial = remember(key) { controller.peekX(key) })`.
+      A list row already holds enough (title, art, summary) to draw the next
+      page.
+- [ ] While refreshing, keep the previous results visible under the 2 dp
+      ambient hairline and the spinning ⟳. Full-pane spinners are only for
+      when nothing at all is known.
+- [ ] Enrich in place: summary → full show notes, row art → large art,
+      cached episodes → freshly fetched episodes. Each upgrade replaces
+      content of the same size, with no layout shift.
+- [ ] An empty state always says why (loading, failed with Retry, or truly
+      empty) and offers the one action that fixes it.
+
+## 3. Zero black frames, zero layout jumps, zero occlusion
+
+Every screen paints an opaque surface on its first frame. Navigation never
+passes through the window background. Persistent bars push content up
+instead of covering it. Scroll position survives a round trip. Lists never
+move under the user's thumb.
+
+*Lessons:*
+- The `fadeIn togetherWith fadeOut` screen transition showed the dark window
+  through both half-transparent screens, so every push and every Back flashed
+  black on the Fold.
+- A 5 s progress save re-sorted Home and re-ranked For You while Josh was
+  scrolling.
+- Show → Episode → Back lost the list position.
+
+- [ ] Screens are wrapped in an opaque `Surface(color = background)`. Screen
+      changes are an instant cut, or a slide in which neither surface is
+      ever transparent. Never use alpha crossfades between whole screens.
+- [ ] Persistent bars (mini-player, selection bar) are siblings of the
+      content in a `Column`, and the content gets `weight(1f)`. Insets
+      (`imePadding`, navigation bars) are applied exactly once.
+- [ ] Every stack entry keeps its own state: `rememberSaveableStateHolder()`
+      keyed per entry, plus hoisted `LazyListState`s for lists that get
+      disposed (tabs, search).
+- [ ] Data churn never scrolls or reorders the list under the thumb. Jump to
+      the top only when the list is already at index 0, offset 0. Position
+      ticks use their own change channel that does not reload lists.
+- [ ] Reserve space for things that come and go (status lines, hairlines),
+      or animate their size, so the content below doesn't jump.
+
+## 4. Safe affordances, instant and reversible control
+
+Tapping content inspects or navigates. Side effects (sound, downloads,
+deletes, pins) happen only through an explicit, labelled control. Pause,
+Stop and Cancel take effect immediately and cancel the work already in
+flight. Destructive actions offer an Undo that loses nothing.
+
+*Lessons:*
+- Tapping an episode row used to start audio.
+- Tapping artwork started multi-select, right where the left thumb lands.
+- A one-tap pin bolt sat 6 dp from Play.
+- "Cancel download" came back as "Download failed" 250 ms later.
+- Undo after "Mark played" reset the position to 0:00, and under the
+  "Right away" policy it also deleted the file.
+- A stale widget Pause button sent TOGGLE and *started* playback.
+- Codes got this right: delete is immediate, with Undo and "Recently
+  deleted".
+
+- [ ] Row tap opens; ▶ plays; long-press opens the action sheet. Select only
+      from long-press → Select.
+- [ ] Undo restores a snapshot of the exact previous state (position,
+      played time, file), not the inverse operation. Hold irreversible
+      follow-ups (for example auto-delete) until Undo has expired.
+- [ ] Cancel really cancels: the in-flight request is cancelled, every
+      buffer checks for cancellation, and a cancel is recorded as "none",
+      not as a failure.
+- [ ] Remote controls (widgets, notifications, shortcuts) send the explicit
+      action the drawn icon promises (PLAY/PAUSE), never a toggle based on
+      what they think the state is.
+- [ ] Confirm before an action that deletes data the user didn't directly
+      select, for example switching to "Right away" when played downloads
+      exist.
+- [ ] Feedback appears where the user is looking. A snackbar must not
+      appear under a bottom sheet; show the status inside the sheet.
+
+## 5. Physical thumb and Fold ergonomics
+
+Primary transport sits bottom-left, where a left thumb rests. Every target
+is at least 48 dp with safe spacing between targets. Layouts adapt between
+the cover screen and the open Fold (and landscape) without pushing controls
+off the screen.
+
+*Lessons:*
+- The full-player art took 66% of a 640 dp sheet, which pushed Play/Pause
+  below the screen on the open Fold.
+- Segmented pills and chips were 36–42 dp tall.
+
+- [ ] Use `Modifier.minimumInteractiveComponentSize()` or `heightIn(min = 48.dp)`
+      on every clickable, including chips, pills, chapter rows and ring
+      buttons (pad the hit box even when the visual is smaller).
+- [ ] Screens with a large hero (art) switch to two panes at
+      `maxWidth >= 600.dp` or a compact height. Otherwise, size the hero
+      from the space left after the controls, never from width alone.
+- [ ] The left side of persistent bars is for the most frequent action
+      (⏸/▶). Rarer actions go right or into a menu.
+- [ ] Test every screen at 360 dp and 673 dp wide, and in landscape, before
+      calling it done.
+
+## 6. One place for every setting, zero speculative bloat
+
+Each control lives in exactly one place, next to the thing it changes, with
+a live preview. Show system status only when the user can act on it. Cut
+features nobody asked for.
+
+*Lessons:*
+- Episode display settings once existed in two sheets.
+- Pods removed Up Next, the queue and autoplay entirely because they were
+  not wanted. Nightstand's `subscriptions` and `recent` browse nodes stayed,
+  because another app depends on them.
+
+- [ ] Before adding a toggle, find the existing home for it. Global and
+      per-show settings sit together in one sheet, with the live list
+      visible behind a light scrim.
+- [ ] Status rows ("Sync failing", "3 shows haven't loaded") come with a
+      one-tap fix, or they are not shown.
+- [ ] Deleting a feature means deleting its UI, its strings, its widget
+      text and its API, while leaving data that other apps read untouched.
+
+## 7. Battery-conscious, local-first anticipation
+
+On charge and Wi-Fi, prepare metadata, artwork and the content the user is
+likely to play offline, so that opening the app feels instant and works
+offline. Don't spend battery or a metered connection on speculation.
+
+- [ ] Artwork, feeds and predicted episodes are warmed on disk by
+      background workers (unmetered + charging for anything large). On-screen
+      loads have priority over warming, and loads for rows that scrolled
+      away are cancelled (LIFO).
+- [ ] Memory caches return synchronously (`peek`). Disk caches are read off
+      the main thread. The network is the last resort and never blocks a
+      frame.
+- [ ] Background work is idempotent and cheap when nothing changed, and it
+      never makes visible state jump while the user is looking.
+
+---
+
+## Red flags reviewers can grep for
+
+| Pattern | Usually means |
+|---|---|
+| `collectAsState(null)` / `collectAsState(initial = null)` on a screen | a blank first frame (§2) |
+| `fadeIn(` … `fadeOut(` in a screen-level `AnimatedContent` | a black dip on navigation (§3) |
+| `PullToRefreshBox(isRefreshing = false` | a fake spinner that ignores the real refresh state (§1) |
+| `repo.` / `runBlocking` / `HtmlCompat` / `Json` in a `@Composable` or click lambda | work on the main thread (§1) |
+| `scrollToItem(0)` triggered by data changes | the list jumping under the thumb (§3) |
+| `heightIn(min = 3x.dp)` / `size(28.dp)` on something clickable | a target under 48 dp (§5) |
+| `markPlayed(…, false)` used as Undo | Undo that loses data (§4) |
+| `TOGGLE` in a widget or notification intent | a stale icon that does the opposite of what it shows (§4) |
+| `fillMaxWidth(0.66f).aspectRatio(1f)` on hero art | controls pushed off the screen when unfolded (§5) |
+| `a.snack(` inside a `ModalBottomSheet` | feedback hidden behind the scrim (§4) |

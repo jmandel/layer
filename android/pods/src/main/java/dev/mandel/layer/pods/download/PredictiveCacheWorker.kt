@@ -15,6 +15,8 @@ import dev.mandel.layer.pods.db.PodsRepository
 import dev.mandel.layer.pods.model.DownloadOrigin
 import dev.mandel.layer.pods.model.DownloadState
 import dev.mandel.layer.pods.model.PredictiveCacheStatus
+import dev.mandel.layer.pods.playback.PodsPlaybackService
+import dev.mandel.layer.pods.sync.Keys
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -208,6 +210,8 @@ class PredictiveCacheManager(
     }
 
     private fun evictSingleAutoEntry(entry: CachePlanner.CachedEntry) {
+        // Never evict the episode actively loaded by ExoPlayer (M10)
+        if (PodsPlaybackService.instance?.currentLoadedMediaId() == Keys.queueId(entry.feedId, entry.episodeId)) return
         // Double-check origin in SQLite right before deleting so a concurrent pinDownload() is never overwritten
         val fresh = repo.getEpisode(entry.feedId, entry.episodeId)
         if (fresh != null && fresh.downloadOrigin == DownloadOrigin.MANUAL) return

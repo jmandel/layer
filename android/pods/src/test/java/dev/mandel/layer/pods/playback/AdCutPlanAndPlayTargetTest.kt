@@ -83,5 +83,9 @@ class AdCutPlanAndPlayTargetTest {
         }
         // Legacy saved widget/shortcut target "queue" safely decodes to Resume
         assertEquals(PlayTarget.Resume, PlayTarget.decode("queue"))
+        // Explicit widget actions are distinct from toggle (H9)
+        assertTrue(PlayTarget.ACTION_PLAY != PlayTarget.ACTION_PAUSE)
+        assertTrue(PlayTarget.ACTION_PLAY != PlayTarget.ACTION_TOGGLE_PLAY)
+        assertTrue(PlayTarget.ACTION_PAUSE != PlayTarget.ACTION_TOGGLE_PLAY)
     }
 }

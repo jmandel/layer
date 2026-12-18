@@ -151,6 +151,7 @@ data class Episode(
     val positionMs: Long = 0L,
     val played: Boolean = false,
     val playedAt: Long = 0L,
+    val completedAt: Long = 0L,
     val fileSizeBytes: Long = 0L,
     val downloadState: DownloadState = DownloadState.NONE,
     val downloadOrigin: DownloadOrigin = DownloadOrigin.NONE,
@@ -332,4 +333,19 @@ data class EpisodeDetailState(
     val statusText: String? = null,
     val positionMs: Long = episode.positionMs,
     val durationMs: Long = episode.effectiveDurationMs,
+)
+
+data class PlayedUndoSnapshot(
+    val feedId: String,
+    val episodeId: String,
+    val played: Boolean,
+    val positionMs: Long,
+    val playedAt: Long,
+    val completedAt: Long,
+)
+
+data class DeleteDownloadsResult(
+    val deletedCount: Int,
+    val skippedPlayingCount: Int = 0,
+    val message: String? = null,
 )

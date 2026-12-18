@@ -1,14 +1,12 @@
 package dev.mandel.layer.pods.ui
 
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.slideInHorizontally
-import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.LocalIndication
@@ -35,6 +33,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
@@ -74,6 +73,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.semantics.Role
@@ -140,16 +143,12 @@ fun HomeScreen(a: Actions, bottom: PaddingValues) {
 
         AnimatedContent(
             targetState = if (home.feeds.isEmpty()) HomeTab.FEEDS else vm.tab,
-            transitionSpec = {
-                val forward = targetState == HomeTab.FOR_YOU
-                (slideInHorizontally(tween(200)) { w -> if (forward) w / 6 else -w / 6 } + fadeIn(tween(200)))
-                    .togetherWith(slideOutHorizontally(tween(160)) { w -> if (forward) -w / 10 else w / 10 } + fadeOut(tween(120)))
-            },
+            transitionSpec = { EnterTransition.None togetherWith ExitTransition.None },
             label = "tab",
         ) { tab ->
             when (tab) {
                 HomeTab.FEEDS -> FeedsPane(a, home, now, bottom)
-                HomeTab.FOR_YOU -> ForYouPane(a, predictions, now, bottom)
+                HomeTab.FOR_YOU -> ForYouPane(a, predictions, home.refresh.active || predictions.isRefreshing, now, bottom)
             }
         }
     }
@@ -216,46 +215,75 @@ private fun ControlsRow(a: Actions, home: HomeState, p: PredictionsState) {
     }
 }
 
-/** A row of segments in one rounded track; the selected one fills with secondaryContainer. */
+/** A row of segments in one rounded track; the selected one fills with secondaryContainer. Each segment has a >=48 dp touch target. */
 @Composable
 private fun <T> SegPill(
     options: List<T>, selected: T, onSelect: (T) -> Unit, label: (T) -> String,
     compact: Boolean = false, content: @Composable (T, Boolean) -> Unit,
 ) {
-    Row(
-        Modifier.clip(CircleShape).background(MaterialTheme.colorScheme.surfaceContainerHigh).padding(3.dp),
-        verticalAlignment = Alignment.CenterVertically,
+    val trackColor = MaterialTheme.colorScheme.surfaceContainerHigh
+    Box(
+        Modifier.heightIn(min = 48.dp)
+            .drawBehind {
+                val trackH = 42.dp.toPx().coerceAtMost(size.height)
+                val top = (size.height - trackH) / 2f
+                drawRoundRect(
+                    color = trackColor,
+                    topLeft = Offset(0f, top),
+                    size = Size(size.width, trackH),
+                    cornerRadius = CornerRadius(trackH / 2f),
+                )
+            },
+        contentAlignment = Alignment.Center,
     ) {
-        for (o in options) {
-            val sel = o == selected
-            val bg by animateColorAsState(if (sel) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent, tween(180), label = "seg")
-            Row(
-                Modifier.clip(CircleShape).background(bg)
-                    .selectable(selected = sel, role = Role.Tab, onClick = { onSelect(o) })
-                    .semantics { contentDescription = label(o) }
-                    .heightIn(min = 36.dp)
-                    .padding(horizontal = if (compact) 10.dp else 14.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) { content(o, sel) }
+        Row(Modifier.padding(horizontal = 3.dp), verticalAlignment = Alignment.CenterVertically) {
+            for (o in options) {
+                val sel = o == selected
+                val bg by animateColorAsState(if (sel) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent, tween(180), label = "seg")
+                Box(
+                    Modifier
+                        .heightIn(min = 48.dp)
+                        .widthIn(min = 48.dp)
+                        .clip(CircleShape)
+                        .selectable(selected = sel, role = Role.Tab, onClick = { onSelect(o) })
+                        .semantics { contentDescription = label(o) },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Row(
+                        Modifier
+                            .height(36.dp)
+                            .clip(CircleShape)
+                            .background(bg)
+                            .padding(horizontal = if (compact) 10.dp else 14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) { content(o, sel) }
+                }
+            }
         }
     }
 }
 
-/** "A–Z ▾": one tap opens the four sorts; the current one is checked. */
+/** "A–Z ▾": one tap opens the four sorts; the current one is checked. 48 dp touch target around a sleek 42 dp chip. */
 @Composable
 private fun SortChip(mode: FeedSortMode, onSort: (FeedSortMode) -> Unit) {
     var open by remember { mutableStateOf(false) }
     Box {
-        Row(
-            Modifier.clip(CircleShape).background(MaterialTheme.colorScheme.surfaceContainerHigh)
+        Box(
+            Modifier.heightIn(min = 48.dp).widthIn(min = 48.dp)
+                .clip(CircleShape)
                 .clickable(onClickLabel = "Change sort") { open = true }
-                .semantics { contentDescription = "Sorted ${mode.label}" }
-                .heightIn(min = 42.dp).padding(start = 12.dp, end = 14.dp),
-            verticalAlignment = Alignment.CenterVertically,
+                .semantics { contentDescription = "Sorted ${mode.label}" },
+            contentAlignment = Alignment.Center,
         ) {
-            Icon(Icons.AutoMirrored.Filled.Sort, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
-            Spacer(Modifier.width(6.dp))
-            Text(mode.label, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurface, maxLines = 1)
+            Row(
+                Modifier.height(42.dp).clip(CircleShape).background(MaterialTheme.colorScheme.surfaceContainerHigh)
+                    .padding(start = 12.dp, end = 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(Icons.AutoMirrored.Filled.Sort, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                Spacer(Modifier.width(6.dp))
+                Text(mode.label, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurface, maxLines = 1)
+            }
         }
         DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
             for (m in FeedSortMode.entries) DropdownMenuItem(
@@ -275,10 +303,10 @@ private fun SortChip(mode: FeedSortMode, onSort: (FeedSortMode) -> Unit) {
 private fun FeedsPane(a: Actions, home: HomeState, now: Long, bottom: PaddingValues) {
     val vm = a.vm
     if (home.feeds.isEmpty()) {
-        LazyColumn(contentPadding = bottom, modifier = Modifier.fillMaxSize()) { item(key = "welcome") { Welcome(a, home) } }
+        LazyColumn(contentPadding = bottom, modifier = Modifier.fillMaxSize()) { item(key = "welcome", contentType = "welcome") { Welcome(a, home) } }
         return
     }
-    // A new sort starts at the top; otherwise stay pinned there when a reorder moves the head.
+    // A new sort starts at the top; otherwise only keep pinned to 0 when strictly at index 0, offset 0 (M6).
     LaunchedEffect(home.sortMode) {
         val changed = vm.seenSort != null && vm.seenSort != home.sortMode
         vm.seenSort = home.sortMode
@@ -287,11 +315,15 @@ private fun FeedsPane(a: Actions, home: HomeState, now: Long, bottom: PaddingVal
     val head = home.feeds.firstOrNull()?.id
     LaunchedEffect(head) {
         if (home.viewMode == FeedViewMode.TILES) {
-            if (vm.feedGrid.firstVisibleItemIndex <= 3 && !vm.feedGrid.isScrollInProgress) vm.feedGrid.scrollToItem(0)
-        } else if (vm.feedList.firstVisibleItemIndex <= 3 && !vm.feedList.isScrollInProgress) vm.feedList.scrollToItem(0)
+            if (vm.feedGrid.firstVisibleItemIndex == 0 && vm.feedGrid.firstVisibleItemScrollOffset == 0 && !vm.feedGrid.isScrollInProgress) {
+                vm.feedGrid.scrollToItem(0)
+            }
+        } else if (vm.feedList.firstVisibleItemIndex == 0 && vm.feedList.firstVisibleItemScrollOffset == 0 && !vm.feedList.isScrollInProgress) {
+            vm.feedList.scrollToItem(0)
+        }
     }
     val showAccess = !home.sync.granted && home.sync.available
-    PullToRefreshBox(isRefreshing = false, onRefresh = { a.tick(); a.c.refreshAll(expedited = true) }) {
+    PullToRefreshBox(isRefreshing = home.refresh.active, onRefresh = { a.tick(); a.c.refreshAll(expedited = true) }) {
         when (home.viewMode) {
             FeedViewMode.TILES -> BoxWithConstraints(Modifier.fillMaxSize()) {
                 val cols = Fmt.tileColumns(maxWidth.value)
@@ -300,15 +332,15 @@ private fun FeedsPane(a: Actions, home: HomeState, now: Long, bottom: PaddingVal
                     contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 6.dp, bottom = bottom.calculateBottomPadding()),
                     horizontalArrangement = Arrangement.spacedBy(12.dp), verticalArrangement = Arrangement.spacedBy(14.dp),
                 ) {
-                    if (showAccess) item(key = "access", span = { GridItemSpan(maxLineSpan) }) { AccessCard(a, Modifier) }
-                    items(home.feeds, key = { "t-" + it.id }) { f -> FeedTile(a, f, Modifier.animateItem()) }
-                    item(key = "footer", span = { GridItemSpan(maxLineSpan) }) { Footer(a, home, Modifier.padding(top = 4.dp)) }
+                    if (showAccess) item(key = "access", span = { GridItemSpan(maxLineSpan) }, contentType = "access") { AccessCard(a, Modifier) }
+                    items(home.feeds, key = { "t-" + it.id }, contentType = { "tile" }) { f -> FeedTile(a, f, Modifier.animateItem()) }
+                    item(key = "footer", span = { GridItemSpan(maxLineSpan) }, contentType = "footer") { Footer(a, home, Modifier.padding(top = 4.dp)) }
                 }
             }
             FeedViewMode.LIST -> LazyColumn(state = vm.feedList, contentPadding = bottom, modifier = Modifier.fillMaxSize()) {
-                if (showAccess) item(key = "access") { AccessCard(a, Modifier.padding(horizontal = 12.dp, vertical = 6.dp)) }
-                items(home.feeds, key = { "f-" + it.id }) { f -> ShowRow(a, f, now, Modifier.animateItem()) }
-                item(key = "footer") { Footer(a, home, Modifier.padding(horizontal = 8.dp)) }
+                if (showAccess) item(key = "access", contentType = "access") { AccessCard(a, Modifier.padding(horizontal = 12.dp, vertical = 6.dp)) }
+                items(home.feeds, key = { "f-" + it.id }, contentType = { "show" }) { f -> ShowRow(a, f, now, Modifier.animateItem()) }
+                item(key = "footer", contentType = "footer") { Footer(a, home, Modifier.padding(horizontal = 8.dp)) }
             }
         }
     }
@@ -396,19 +428,19 @@ private fun SearchList(a: Actions, r: SearchResults, home: HomeState, now: Long,
     val feedsById = remember(home.feeds) { home.feeds.associateBy { it.id } }
     val playing = rememberNowPlaying(a.c)
     val display by a.c.episodeDisplayPrefs.collectAsState()
-    LazyColumn(contentPadding = bottom, modifier = Modifier.fillMaxSize()) {
+    LazyColumn(state = a.vm.searchList, contentPadding = bottom, modifier = Modifier.fillMaxSize()) {
         if (r.feeds.isEmpty() && r.episodes.isEmpty() && (r.query == a.vm.query.trim() || r.query == a.vm.query)) {
-            item { Notice("No matches", if (a.vm.query.isBlank()) "No episodes match these filters" else "Nothing matches \"${a.vm.query}\"") }
+            item(key = "empty", contentType = "notice") { Notice("No matches", if (a.vm.query.isBlank()) "No episodes match these filters" else "Nothing matches \"${a.vm.query}\"") }
         }
-        items(r.feeds, key = { "sf-" + it.id }) { f -> ShowRow(a, f, now) }
+        items(r.feeds, key = { "sf-" + it.id }, contentType = { "show" }) { f -> ShowRow(a, f, now) }
         if (r.episodes.isNotEmpty()) {
-            item(key = "eps") {
+            item(key = "eps", contentType = "header") {
                 Text(
                     "Episodes", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 4.dp),
                 )
             }
-            items(r.episodes, key = { "se-" + it.mediaId }) { ep ->
+            items(r.episodes, key = { "se-" + it.mediaId }, contentType = { "episode" }) { ep ->
                 val feed = feedsById[ep.feedId]
                 EpisodeRow(
                     a, ep, feed?.imageUrl, feed?.title ?: ep.showTitle, now, playing.isCurrent(ep), playing.playing, display,

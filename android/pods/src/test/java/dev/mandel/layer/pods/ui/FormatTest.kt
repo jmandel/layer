@@ -1,5 +1,6 @@
 package dev.mandel.layer.pods.ui
 
+import dev.mandel.layer.pods.model.DeleteDownloadsResult
 import dev.mandel.layer.pods.model.DownloadState
 import dev.mandel.layer.pods.model.Episode
 import dev.mandel.layer.pods.model.EpisodeDisplayPrefs
@@ -310,5 +311,39 @@ class FormatTest {
         assertEquals("a\nb", tidy("a\nb"))
         assertEquals("a b", tidy("a\uFFFC b"))
         assertEquals("", tidy(" \n\uFFFC "))
+    }
+
+    @Test fun playerLayoutAdaptsToFoldAndLandscape() {
+        // Fold cover screen (360×780): single pane, art fits without pushing transport off-screen.
+        assertEquals(false, Fmt.playerTwoPane(360f, 780f))
+        val coverArt = Fmt.playerArtSizeDp(360f, 780f, twoPane = false)
+        assertEquals(true, coverArt in 140f..240f)
+        // Unfolded Fold (~673×740) and landscape phone (~780×360): two-pane side-by-side.
+        assertEquals(true, Fmt.playerTwoPane(673f, 740f))
+        assertEquals(true, Fmt.playerTwoPane(780f, 360f))
+        val landscapeArt = Fmt.playerArtSizeDp(780f, 360f, twoPane = true)
+        assertEquals(true, landscapeArt <= 264f)
+    }
+
+    @Test fun deleteDownloadMessageRespectsPlayingGuard() {
+        val guarded = DeleteDownloadsResult(deletedCount = 0, skippedPlayingCount = 1, message = "Can't delete while playing")
+        assertEquals("Can't delete while playing", Fmt.deleteDownloadMessage(guarded, isAutoCached = false))
+        assertEquals(
+            "Pause playback before deleting the playing episode",
+            Fmt.deleteDownloadMessage(DeleteDownloadsResult(deletedCount = 0, skippedPlayingCount = 1), isAutoCached = false),
+        )
+        assertEquals("Download deleted", Fmt.deleteDownloadMessage(DeleteDownloadsResult(deletedCount = 1), isAutoCached = false))
+        assertEquals("Removed from cache", Fmt.deleteDownloadMessage(DeleteDownloadsResult(deletedCount = 1), isAutoCached = true))
+    }
+
+    @Test fun autoDeleteConfirmBodyPluralizes() {
+        assertEquals("This will immediately delete 1 played download for this show.", Fmt.autoDeleteConfirmBody(1))
+        assertEquals("This will immediately delete 5 played downloads for this show.", Fmt.autoDeleteConfirmBody(5))
+    }
+
+    @Test fun seekingStatusCountsAsLoadingWhileBuffering() {
+        val seeking = PlaybackStateUi(episode = e, isPlaying = false, isBuffering = true, statusText = "Seeking…")
+        assertEquals(true, Fmt.loading(seeking))
+        assertEquals("Seeking…", Fmt.miniSubtitle(seeking, 0, hour))
     }
 }

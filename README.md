@@ -29,7 +29,8 @@ Merging is last-writer-wins per field.
 | `skills/` | Agent skills, e.g. `skills/phone-transfer` (adb playbook for adding or replacing a phone, incl. joining it to the layer) |
 | `apps/` | Our own apps that don't use the layer yet, kept here so they can grow into it: `apps/dingdong` (DingDong alerts) and `apps/nightstand` (Nightstand screensaver, which reads AntennaPod L's media browser) |
 
-[DESIGN.md](DESIGN.md) covers the design; [docs/ADAPTERS.md](docs/ADAPTERS.md) explains how to add an app. [STATE.md](STATE.md) tracks what's
+[DESIGN.md](DESIGN.md) covers the design; [docs/ADAPTERS.md](docs/ADAPTERS.md) explains how to add an app;
+[docs/UX_MANIFESTO.md](docs/UX_MANIFESTO.md) is the UX bar every app's UI is reviewed against. [STATE.md](STATE.md) tracks what's
 built and verified.
 
 This is personal software. It's built for one person's devices, and it's

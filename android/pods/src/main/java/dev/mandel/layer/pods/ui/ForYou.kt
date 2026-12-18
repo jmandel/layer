@@ -2,14 +2,17 @@ package dev.mandel.layer.pods.ui
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
@@ -45,22 +48,22 @@ import dev.mandel.layer.pods.model.PredictionsState
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun ForYouPane(a: Actions, p: PredictionsState, now: Long, bottom: PaddingValues) {
+fun ForYouPane(a: Actions, p: PredictionsState, refreshing: Boolean, now: Long, bottom: PaddingValues) {
     val playing = rememberNowPlaying(a.c)
-    PullToRefreshBox(isRefreshing = false, onRefresh = { a.tick(); a.c.refreshAll(expedited = true) }) {
+    PullToRefreshBox(isRefreshing = refreshing, onRefresh = { a.tick(); a.c.refreshAll(expedited = true) }) {
         LazyColumn(state = a.vm.forYouList, contentPadding = bottom, modifier = Modifier.fillMaxSize()) {
-            if (p.predictions.isEmpty()) item(key = "empty") {
+            if (p.predictions.isEmpty()) item(key = "empty", contentType = "empty") {
                 Notice(
                     if (p.isRefreshing) "Thinking…" else "Nothing to suggest yet",
                     "Pods learns on this phone from what you play and when. Listen to a few episodes and your next ones show up here.",
                 )
             }
-            items(p.predictions, key = { "p-" + it.episode.mediaId }) { pe ->
+            items(p.predictions, key = { "p-" + it.episode.mediaId }, contentType = { "prediction" }) { pe ->
                 val ep = pe.episode
                 val current = playing.isCurrent(ep)
-                PredictionRow(a, pe, current && playing.playing, current && playing.loading, ep.progressFraction, Modifier.animateItem())
+                PredictionRow(a, pe, current, current && playing.playing, current && playing.loading, ep.progressFraction, Modifier.animateItem())
             }
-            if (p.predictions.isNotEmpty()) item(key = "hint") {
+            if (p.predictions.isNotEmpty()) item(key = "hint", contentType = "hint") {
                 Text(
                     "Ranked on this phone from what you play and when. Long-press for Keep or Not now.",
                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -72,7 +75,7 @@ fun ForYouPane(a: Actions, p: PredictionsState, now: Long, bottom: PaddingValues
 }
 
 @Composable
-private fun PredictionRow(a: Actions, p: PredictedEpisode, playing: Boolean, loading: Boolean, fraction: Float, modifier: Modifier) {
+private fun PredictionRow(a: Actions, p: PredictedEpisode, current: Boolean, playing: Boolean, loading: Boolean, fraction: Float, modifier: Modifier) {
     val ep = p.episode
     val reasonColor = MaterialTheme.colorScheme.primary
     val show = p.feed.title.ifBlank { ep.showTitle }
@@ -93,28 +96,35 @@ private fun PredictionRow(a: Actions, p: PredictedEpisode, playing: Boolean, loa
     ) {
         OfflineBadge(ep, onPin = null)
         Spacer(Modifier.width(4.dp))
-        RowPlayButton(fraction, playing, loading, ep.title) { a.play(ep) }
+        if (current) LiveRowPlayButton(a, ep, playing, loading)
+        else RowPlayButton(fraction, playing, loading, ep.title) { a.play(ep) }
     }
 }
 
-/** "14 cached · 1.8 / 5 GB" in the controls row; one tap opens Smart Cache settings. */
+/** "14 cached · 1.8 / 5 GB" in the controls row; one tap opens Smart Cache settings. 48 dp touch target. */
 @Composable
 fun CachePill(p: PredictionsState, modifier: Modifier = Modifier, onClick: () -> Unit) {
     val s = p.cacheStatus
     val text = Fmt.cachePill(s)
-    Row(
-        modifier.clip(CircleShape).background(MaterialTheme.colorScheme.surfaceContainerHigh)
+    Box(
+        modifier.heightIn(min = 48.dp).widthIn(min = 48.dp)
+            .clip(CircleShape)
             .clickable(onClickLabel = "Smart Cache settings", onClick = onClick)
-            .semantics { contentDescription = "Smart Cache, $text" }
-            .heightIn(min = 42.dp).padding(start = 10.dp, end = 14.dp),
-        verticalAlignment = Alignment.CenterVertically,
+            .semantics { contentDescription = "Smart Cache, $text" },
+        contentAlignment = Alignment.Center,
     ) {
-        if (s.isRunning) CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)
-        else Icon(
-            Icons.Filled.OfflineBolt, null, Modifier.size(18.dp),
-            tint = if (s.enabled) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-        Spacer(Modifier.width(6.dp))
-        Text(text, style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Row(
+            Modifier.height(42.dp).clip(CircleShape).background(MaterialTheme.colorScheme.surfaceContainerHigh)
+                .padding(start = 10.dp, end = 14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (s.isRunning) CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)
+            else Icon(
+                Icons.Filled.OfflineBolt, null, Modifier.size(18.dp),
+                tint = if (s.enabled) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(Modifier.width(6.dp))
+            Text(text, style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
     }
 }

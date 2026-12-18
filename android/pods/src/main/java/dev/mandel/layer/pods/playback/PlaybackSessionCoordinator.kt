@@ -21,6 +21,7 @@ enum class PlaybackLoadStage(val statusText: String?) {
     FETCHING_STREAM("Fetching stream…"),
     SCANNING_ADS("Scanning for ads…"),
     BUFFERING("Buffering…"),
+    SEEKING("Seeking…"),
 }
 
 /**
@@ -159,8 +160,33 @@ class PlaybackSessionCoordinator {
     /** Called when an external MediaSession client (Bluetooth/notification/Auto) pauses playback. */
     fun onExternalPause(): Long = pauseImmediately()
 
-    /** Advances live loading status text if [seq] is still active. */
+    /** Advances live loading status text if [seq] is still active (or updates SEEKING even when paused). */
     fun onLoadStage(seq: Long, stage: PlaybackLoadStage) = synchronized(lock) {
+        if (stage == PlaybackLoadStage.SEEKING) {
+            if (seq != activeSeq) return
+            currentStage = stage
+            _state.update { cur ->
+                cur.copy(
+                    isBuffering = true,
+                    isLoading = true,
+                    statusText = stage.statusText,
+                    error = null,
+                )
+            }
+            return
+        }
+        if (stage == PlaybackLoadStage.IDLE && currentStage == PlaybackLoadStage.SEEKING) {
+            if (seq != activeSeq) return
+            currentStage = PlaybackLoadStage.IDLE
+            _state.update { cur ->
+                cur.copy(
+                    isBuffering = false,
+                    isLoading = false,
+                    statusText = null,
+                )
+            }
+            return
+        }
         if (!isRequestActive(seq)) return
         currentStage = stage
         val loading = stage != PlaybackLoadStage.IDLE
@@ -172,6 +198,50 @@ class PlaybackSessionCoordinator {
                 statusText = stage.statusText,
                 error = null,
             )
+        }
+    }
+
+    /** Publishes a cleanly paused state when [PodsPlaybackService] is destroyed (H9/H10). */
+    fun onServiceDestroyed() = synchronized(lock) {
+        requestSeq.incrementAndGet()
+        activeSeq = requestSeq.get()
+        desiredPlaying = false
+        currentStage = PlaybackLoadStage.IDLE
+        _state.update { cur ->
+            cur.copy(
+                isPlaying = false,
+                isBuffering = false,
+                isLoading = false,
+                statusText = null,
+            )
+        }
+    }
+
+    /** Dismisses the mini-player and clears the current episode while keeping preferred playback speed (P9). */
+    fun clearSession(): Long = synchronized(lock) {
+        val seq = requestSeq.incrementAndGet()
+        activeSeq = seq
+        desiredPlaying = false
+        currentStage = PlaybackLoadStage.IDLE
+        val speed = _state.value.speed
+        _state.value = PlaybackStateUi(speed = speed)
+        seq
+    }
+
+    /** Optimistically updates playback speed synchronously (works even when service is dead — H10). */
+    fun applyOptimisticSpeed(speed: Float) = synchronized(lock) {
+        val clamped = speed.coerceIn(0.5f, 3.0f)
+        _state.update { it.copy(speed = clamped) }
+    }
+
+    /** Optimistically updates sleep timer synchronously (works even when service is dead — H10). */
+    fun applyOptimisticSleepTimer(minutes: Int?) = synchronized(lock) {
+        _state.update { cur ->
+            when {
+                minutes == null -> cur.copy(sleepTimerRemainingMs = null, sleepAtEndOfEpisode = false)
+                minutes < 0 -> cur.copy(sleepTimerRemainingMs = null, sleepAtEndOfEpisode = true)
+                else -> cur.copy(sleepTimerRemainingMs = minutes * 60_000L, sleepAtEndOfEpisode = false)
+            }
         }
     }
 
