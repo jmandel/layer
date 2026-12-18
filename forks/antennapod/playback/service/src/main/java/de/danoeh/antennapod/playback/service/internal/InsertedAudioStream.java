@@ -70,16 +70,15 @@ public final class InsertedAudioStream {
                     new File(context.getCacheDir(), "adcut-stream"),
                     KEEP_FILES,
                     line -> Log.i(TAG, line),
-                    (stream, editMap, settled) -> MAIN.post(() -> onEditMapUpdated(stream, editMap, settled)));
+                    (stream, editMap, settled) -> MAIN.post(() -> onEditMapUpdated(stream)));
         }
         return store;
     }
 
-    private static void onEditMapUpdated(EpisodeStreamStore.EpisodeStream stream,
-                                         EditMap editMap, boolean settled) {
+    private static void onEditMapUpdated(EpisodeStreamStore.EpisodeStream stream) {
         AdSkipController ctrl = skipController;
         if (ctrl != null) {
-            ctrl.updateEditMap(stream.url, editMap, settled);
+            ctrl.updateEditMap(stream.url, stream.editMap(), stream.isDurationSettled());
         }
     }
 
@@ -227,12 +226,11 @@ public final class InsertedAudioStream {
                     outcome = stream.awaitInitialProbe(MAX_PROBE_MS);
                     if (outcome == EpisodeStreamStore.ProbeOutcome.STREAM) {
                         final EpisodeStreamStore.EpisodeStream bound = stream;
-                        final EditMap initial = bound.editMap();
-                        final boolean settled = bound.isDurationSettled();
                         MAIN.post(() -> {
                             AdSkipController ctrl = skipController;
                             if (ctrl != null) {
-                                ctrl.bindEpisode(mediaId, url, initial, settled, bound::bypassSpan);
+                                ctrl.bindEpisode(mediaId, url,
+                                        bound.editMap(), bound.isDurationSettled(), bound::bypassSpan);
                             }
                         });
                     }

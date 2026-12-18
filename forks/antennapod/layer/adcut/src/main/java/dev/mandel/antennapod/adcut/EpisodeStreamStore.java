@@ -438,17 +438,22 @@ public final class EpisodeStreamStore {
                         return ProbeOutcome.PASS;
                     }
                     // Stage 2: wait for PreRollProbe to classify (~1 s of audio) and, if
-                    // LIKELY_PREROLL, hold up to deadline until pre-roll resolves.
+                    // LIKELY_PREROLL, hold up to stage2Deadline until pre-roll resolves.
+                    // Even when Stage 1 (multi-hop DAI redirect or large ID3 cover art) exceeded
+                    // maxProbeMs, allow a brief post-sync window (up to min(maxProbeMs, 1500 ms))
+                    // so fast body bytes can resolve a 0:00 pre-roll before audio starts.
+                    long stage2Deadline = Math.max(deadline,
+                            System.currentTimeMillis() + Math.min(maxProbeMs, 1_500L));
                     while (!complete && failure == null && !cancelled && !notMp3) {
                         StreamingMp3Analyzer.PreRollProbe probe = analyzer.preRollProbe();
                         if (probe == StreamingMp3Analyzer.PreRollProbe.LIKELY_CLEAN
                                 || probe == StreamingMp3Analyzer.PreRollProbe.RESOLVED) {
                             break;
                         }
-                        if (System.currentTimeMillis() >= deadline) {
+                        if (System.currentTimeMillis() >= stage2Deadline) {
                             break;
                         }
-                        waitUntil(deadline);
+                        waitUntil(stage2Deadline);
                     }
                 } catch (InterruptedException e) {
                     throw new InterruptedIOException();

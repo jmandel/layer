@@ -355,11 +355,8 @@ public class EpisodeStreamStoreTest {
             long elapsed = System.currentTimeMillis() - t0;
             assertTrue("probe should wait for the first frames, took " + elapsed, elapsed >= 1_000);
             assertTrue("store must stay usable", s.usable());
-            long deadline = System.currentTimeMillis() + 5_000;
-            while (s.editMap().isEmpty() && System.currentTimeMillis() < deadline) {
-                Thread.sleep(50);
-            }
-            assertFalse("pre-roll must still be found after a slow start", s.editMap().isEmpty());
+            assertFalse("Stage 2 post-sync window should resolve 0:00 pre-roll before playback starts",
+                    s.editMap().isEmpty());
         } finally {
             server.stop(0);
         }

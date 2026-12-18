@@ -472,8 +472,9 @@ public final class StreamingMp3Analyzer {
         if (n - first < 38) { // ~1.0 s at 44.1 kHz
             return;
         }
-        // If an active span at the start is already confirmed, pre-roll is resolved!
-        if (!editMap.activeSpans.isEmpty() && editMap.activeSpans.get(0).startUs <= 2_000_000L) {
+        // If an active span near the start is already confirmed (allowing for short network stings
+        // such as Omny/iHeart's 4.36 s opener), pre-roll is resolved!
+        if (!editMap.activeSpans.isEmpty() && editMap.activeSpans.get(0).startUs <= 15_000_000L) {
             preRollProbe = PreRollProbe.RESOLVED;
             return;
         }
@@ -490,8 +491,10 @@ public final class StreamingMp3Analyzer {
                 && estimatedTotalSeconds > rules.expectedSeconds + 15.0;
         if (reservoirFreeLead || longerThanFeed) {
             preRollProbe = PreRollProbe.LIKELY_PREROLL;
-            // If we've parsed > 350 s without detecting a leading cut, pre-roll is absent.
-            if (index.durationSeconds() > Math.max(rules.programmePieceSeconds + 30.0, 330.0)) {
+            // Rule 3 needs pre-roll (up to maxSpanSeconds) + programmePieceSeconds before it can
+            // confirm a leading cut; don't mark RESOLVED prematurely while fast bytes are arriving.
+            double noPreRollCeiling = rules.maxSpanSeconds + rules.programmePieceSeconds + 30.0;
+            if (index.durationSeconds() > noPreRollCeiling) {
                 preRollProbe = PreRollProbe.RESOLVED;
             }
         } else {
@@ -573,7 +576,7 @@ public final class StreamingMp3Analyzer {
                     }
                     runs.add(new int[] {a, b});
                 }
-            } else {
+            } else if (index.startSecondsAt(b) - index.startSecondsAt(a) <= rules.maxCleanSpanSeconds) {
                 openFrom = Math.min(openFrom, a);
             }
             i = Math.max(b, a + 1);
@@ -633,7 +636,9 @@ public final class StreamingMp3Analyzer {
         }
         int progFlags = argmax(byFlags);
         double progFlagSec = byFlags.getOrDefault(progFlags, 0.0);
-        if (progFlagSec < 60.0 || progFlagSec < rules.minProgrammeShare * parsedSec) {
+        // Require the dominant fingerprint to hold >50% of the parsed prefix (and >=60 s);
+        // validateProvisionalSpans enforces minProgrammeShare against effectiveTotal.
+        if (progFlagSec < 60.0 || progFlagSec <= 0.50 * parsedSec) {
             return null;
         }
 

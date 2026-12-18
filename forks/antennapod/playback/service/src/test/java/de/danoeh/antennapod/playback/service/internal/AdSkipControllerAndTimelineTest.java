@@ -307,4 +307,26 @@ public class AdSkipControllerAndTimelineTest {
         SeekMap.SeekPoints beyond = seekMap.getSeekPoints(25 * S);
         assertEquals(999_999L, beyond.first.position);
     }
+
+    @Test
+    public void staleBindForSupersededEpisodeDoesNotHijackCurrentPlayback() {
+        FakeEngine eng = new FakeEngine();
+        eng.item = new MediaItem.Builder().setMediaId("2").setUri("https://x/ep2.mp3").build();
+        eng.positionMs = 10_000L;
+        AdSkipController ctrl = new AdSkipController(eng, null);
+
+        EditMap ep2Map = EditMap.of(Collections.singletonList(new EditMap.Span(60 * S, 120 * S, "r1", false)));
+        ctrl.bindEpisode("2", "https://x/ep2.mp3", ep2Map, true, null);
+        assertEquals("2", ctrl.getActiveMediaId());
+        assertEquals(ep2Map, ctrl.getEditMap());
+
+        // Late probe callback from previously tapped episode 1 must be ignored
+        EditMap ep1Map = EditMap.of(Collections.singletonList(new EditMap.Span(0, 90 * S, "r1", true)));
+        ctrl.bindEpisode("1", "https://x/ep1.mp3", ep1Map, false, null);
+
+        assertEquals("2", ctrl.getActiveMediaId());
+        assertEquals(ep2Map, ctrl.getEditMap());
+        assertTrue(ctrl.isDurationSettled());
+        assertTrue(eng.seeks.isEmpty());
+    }
 }

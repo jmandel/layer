@@ -261,6 +261,69 @@ public class StreamingMp3AnalyzerTest {
         assertEquals(-1L, idx.findByteOffsetForTimeUs(200_000_000L));
     }
 
+    @Test
+    public void omnyStingBeforePreRollResolvesProbeImmediatelyWhenCutDetected() {
+        // 4.5s reservoir-using sting + 90s reservoir-free pre-roll + 300s programme (Omny/iHeart pattern)
+        Enc sting = new Enc().original(0).seed(5);
+        byte[] s0 = new Builder().id3("TIT2").run(sting, AdRemoverTest.framesFor(4.5), 129, 129).build();
+        byte[] pre = new Builder().run(AD_RES, AdRemoverTest.framesFor(90), 0, 0).build();
+        byte[] prog = new Builder().run(PROG, AdRemoverTest.framesFor(300), 129, 129).build();
+        long totalLen = (long) s0.length + pre.length + prog.length;
+
+        InsertedAudio.Rules rules = new InsertedAudio.Rules();
+        rules.expectedSeconds = 305;
+        StreamingMp3Analyzer a = new StreamingMp3Analyzer(rules, totalLen, true);
+        feedInChunks(a, s0, 4096);
+        assertEquals(StreamingMp3Analyzer.PreRollProbe.LIKELY_PREROLL, a.preRollProbe());
+        feedInChunks(a, pre, 4096);
+        feedInChunks(a, slice(prog, 0, prog.length / 8), 4096); // ~37s programme -> ~131s parsed total
+        assertEquals(1, a.editMap().activeSpans.size());
+        assertEquals(4.5, a.editMap().activeSpans.get(0).startUs / 1e6, 0.5);
+        assertEquals("probe must resolve immediately once sting+pre-roll is detected",
+                StreamingMp3Analyzer.PreRollProbe.RESOLVED, a.preRollProbe());
+    }
+
+    @Test
+    public void rule2LongPreRollDetectsOnceProgrammeExceedsHalfParsedPrefix() {
+        // 150s pre-roll + 1800s programme: should detect once ~160s of programme arrives (~310s), not 600s
+        byte[] pre = new Builder().id3("TIT2").run(AD_FP, AdRemoverTest.framesFor(150), 0, 300).build();
+        byte[] prog = new Builder().run(PROG, AdRemoverTest.framesFor(1800), 0, 129).build();
+        long totalLen = (long) pre.length + prog.length;
+
+        InsertedAudio.Rules rules = new InsertedAudio.Rules();
+        rules.expectedSeconds = 1800;
+        StreamingMp3Analyzer a = new StreamingMp3Analyzer(rules, totalLen, true);
+        feedInChunks(a, pre, 8192);
+        // Feed 175s of programme (~325s parsed total, < 600s)
+        feedInChunks(a, slice(prog, 0, (int) ((long) prog.length * 175 / 1800)), 8192);
+        assertEquals(1, a.editMap().activeSpans.size());
+        assertEquals(150.0, a.editMap().activeSpans.get(0).endUs / 1e6, 1.0);
+        assertEquals(StreamingMp3Analyzer.PreRollProbe.RESOLVED, a.preRollProbe());
+    }
+
+    @Test
+    public void rule3LongPreRollDoesNotMarkProbeResolvedBeforeProgrammeSegmentCompletes() {
+        // 120s pre-roll + 600s programme: Rule 3 needs 120 + 300 = 420s parsed
+        byte[] pre = new Builder().run(PROG, AdRemoverTest.framesFor(120), 0, 400).build();
+        byte[] prog = new Builder().run(PROG, AdRemoverTest.framesFor(600), 0, 129).build();
+        long totalLen = (long) pre.length + prog.length;
+
+        InsertedAudio.Rules rules = new InsertedAudio.Rules();
+        rules.expectedSeconds = 600;
+        StreamingMp3Analyzer a = new StreamingMp3Analyzer(rules, totalLen, true);
+        feedInChunks(a, pre, 8192);
+        // At 360s parsed (120s pre-roll + 240s prog), probe must still be LIKELY_PREROLL
+        int cut1 = (int) ((long) prog.length * 240 / 600);
+        int cut2 = (int) ((long) prog.length * 315 / 600);
+        feedInChunks(a, slice(prog, 0, cut1), 8192);
+        assertEquals(StreamingMp3Analyzer.PreRollProbe.LIKELY_PREROLL, a.preRollProbe());
+        // After 315s prog (~435s parsed), Rule 3 detects the 120s pre-roll and resolves probe
+        feedInChunks(a, slice(prog, cut1, cut2), 8192);
+        assertEquals(1, a.editMap().activeSpans.size());
+        assertEquals(120.0, a.editMap().activeSpans.get(0).endUs / 1e6, 1.0);
+        assertEquals(StreamingMp3Analyzer.PreRollProbe.RESOLVED, a.preRollProbe());
+    }
+
     private static byte[] slice(byte[] src, int from, int to) {
         byte[] out = new byte[to - from];
         System.arraycopy(src, from, out, 0, out.length);

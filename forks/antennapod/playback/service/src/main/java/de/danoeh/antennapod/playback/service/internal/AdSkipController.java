@@ -169,6 +169,14 @@ public final class AdSkipController {
     public void bindEpisode(@Nullable String mediaId, @Nullable String mediaUrl,
                             @NonNull EditMap initialMap, boolean settled,
                             @Nullable BypassCallback callback) {
+        if (mediaUrl != null) {
+            MediaItem current = engine.getCurrentMediaItem();
+            String currentUrl = current != null && current.localConfiguration != null
+                    ? current.localConfiguration.uri.toString() : null;
+            if (currentUrl != null && !mediaUrl.equals(currentUrl)) {
+                return;
+            }
+        }
         cancelMessages();
         EditMap prev = editMap;
         activeMediaId = mediaId;
