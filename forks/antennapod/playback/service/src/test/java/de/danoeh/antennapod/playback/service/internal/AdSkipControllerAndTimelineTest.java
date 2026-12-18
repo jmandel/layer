@@ -196,6 +196,23 @@ public class AdSkipControllerAndTimelineTest {
     }
 
     @Test
+    public void skipLandsPastSubMillisecondSpanEndAndDoesNotRepeat() {
+        FakeEngine eng = new FakeEngine();
+        eng.item = new MediaItem.Builder().setMediaId("7").setUri("https://x/e.mp3").build();
+        eng.positionMs = 4_400L;
+        AdSkipController ctrl = new AdSkipController(eng, null);
+        ctrl.bindEpisode("7", "https://x/e.mp3", EditMap.EMPTY, false, null);
+
+        EditMap map = EditMap.of(Collections.singletonList(
+                new EditMap.Span(4_362_449L, 115_356_735L, "r1", false)));
+        ctrl.updateEditMap("https://x/e.mp3", map, false);
+        ctrl.updateEditMap("https://x/e.mp3", map, true);
+        ctrl.onPlayerPositionOrStateChanged();
+
+        assertEquals(Collections.singletonList(115_357L), eng.seeks);
+    }
+
+    @Test
     public void pendingResumeAlignsPastPreRollOnBind() {
         FakeEngine eng = new FakeEngine();
         eng.item = new MediaItem.Builder().setMediaId("8").setUri("https://x/r.mp3").build();

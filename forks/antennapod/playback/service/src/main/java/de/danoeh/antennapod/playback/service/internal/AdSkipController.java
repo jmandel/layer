@@ -397,7 +397,7 @@ public final class AdSkipController {
         if (postRoll) {
             targetMs = origDurMs;
         } else {
-            targetMs = span.endMs();
+            targetMs = (span.endUs + 999) / 1000;
         }
         lastSkippedSpan = span;
         lastSkipWallMs = engine.elapsedRealtimeMs();
