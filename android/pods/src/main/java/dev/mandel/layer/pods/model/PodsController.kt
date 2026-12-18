@@ -17,11 +17,12 @@ interface PodsController {
     val homeState: StateFlow<HomeState>
     val predictionsState: StateFlow<PredictionsState>
     val playbackState: StateFlow<PlaybackStateUi>
-    val queue: StateFlow<List<Episode>>
     val archivedFeeds: StateFlow<List<Feed>>
     val episodeDisplayPrefs: StateFlow<EpisodeDisplayPrefs>
 
     fun observeShow(feedId: String): Flow<ShowDetailState?>
+    fun observeEpisode(feedId: String, episodeId: String): Flow<EpisodeDetailState?>
+    fun getEpisodeChapters(feedId: String, episodeId: String): List<Chapter>
     fun observeSearch(query: Flow<String>, filters: Flow<Set<SearchFilter>>): Flow<SearchResults>
 
     // Synchronous snapshots for AppWidgetProvider & launcher shortcuts (safe on background/widget threads)
@@ -50,6 +51,12 @@ interface PodsController {
     // Playback
     fun play(target: PlayTarget)
     fun playEpisode(feedId: String, episodeId: String)
+    /** Plays the episode starting at [positionMs] (or seeks & plays if already loaded). */
+    fun playEpisodeAt(feedId: String, episodeId: String, positionMs: Long)
+    /** If this episode is currently loaded, toggles play/pause instantly; otherwise starts playing immediately. */
+    fun playOrToggleEpisode(feedId: String, episodeId: String)
+    /** Immediately pauses playback and cancels any in-flight connect/probe request (<16 ms). */
+    fun pause()
     fun togglePlayPause()
     fun seekTo(programmePositionMs: Long)
     fun skipForward(deltaMs: Long = 30_000L)
@@ -58,12 +65,6 @@ interface PodsController {
     fun setPlaybackSpeed(speed: Float)
     /** Set sleep timer in minutes; null cancels; -1 means end of current episode. */
     fun setSleepTimer(minutes: Int?)
-
-    // Queue
-    fun addToQueue(episodes: List<Pair<String, String>>, playNext: Boolean = false)
-    fun removeFromQueue(feedId: String, episodeId: String)
-    fun moveQueueItem(fromIndex: Int, toIndex: Int)
-    fun clearQueue()
 
     // Episodes & Downloads
     fun markPlayed(episodes: List<Pair<String, String>>, played: Boolean)

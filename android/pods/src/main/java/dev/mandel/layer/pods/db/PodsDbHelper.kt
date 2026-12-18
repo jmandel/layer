@@ -10,7 +10,7 @@ import android.database.sqlite.SQLiteOpenHelper
  */
 object PodsDbSchema {
     const val DB_NAME = "pods.db"
-    const val DB_VERSION = 3
+    const val DB_VERSION = 4
 
     val V1_STATEMENTS: List<String> = listOf(
         """
@@ -152,6 +152,16 @@ object PodsDbSchema {
     )
 
     val V3_CREATE_STATEMENTS: List<String> = V2_CREATE_STATEMENTS + MIGRATE_V2_TO_V3_STATEMENTS
+
+    /**
+     * Clean v3 -> v4 additive migration:
+     * - Adds untruncated raw HTML show notes column (`show_notes_html`) for EpisodePage.
+     */
+    val MIGRATE_V3_TO_V4_STATEMENTS: List<String> = listOf(
+        "ALTER TABLE episodes ADD COLUMN show_notes_html TEXT NOT NULL DEFAULT ''",
+    )
+
+    val V4_CREATE_STATEMENTS: List<String> = V3_CREATE_STATEMENTS + MIGRATE_V3_TO_V4_STATEMENTS
 }
 
 class PodsDbHelper(context: Context, name: String? = DB_NAME) :
@@ -164,7 +174,7 @@ class PodsDbHelper(context: Context, name: String? = DB_NAME) :
     }
 
     override fun onCreate(db: SQLiteDatabase) {
-        for (sql in PodsDbSchema.V3_CREATE_STATEMENTS) {
+        for (sql in PodsDbSchema.V4_CREATE_STATEMENTS) {
             db.execSQL(sql)
         }
     }
@@ -177,6 +187,11 @@ class PodsDbHelper(context: Context, name: String? = DB_NAME) :
         }
         if (oldVersion < 3) {
             for (sql in PodsDbSchema.MIGRATE_V2_TO_V3_STATEMENTS) {
+                db.execSQL(sql)
+            }
+        }
+        if (oldVersion < 4) {
+            for (sql in PodsDbSchema.MIGRATE_V3_TO_V4_STATEMENTS) {
                 db.execSQL(sql)
             }
         }

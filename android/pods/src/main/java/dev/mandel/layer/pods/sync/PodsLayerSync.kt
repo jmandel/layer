@@ -12,7 +12,6 @@ import dev.mandel.layer.client.LayerError
 import dev.mandel.layer.pods.db.FeedShellInput
 import dev.mandel.layer.pods.db.LayerEpisodeStateUpdate
 import dev.mandel.layer.pods.db.PodsRepository
-import dev.mandel.layer.pods.db.QueueEntryRow
 import dev.mandel.layer.pods.db.UsageRecord
 import dev.mandel.layer.pods.model.AutoDeletePolicy
 import dev.mandel.layer.pods.model.FeedPrefs
@@ -28,8 +27,9 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Bidirectional Layer sync engine for Pods:
- * - Shares `antennapod.feed`, `antennapod.ep.<feedId>` (with additive `t`, `pub`, `dur`),
- *   and `antennapod.queue` via a one-time `LayerClient.requestAccess("antennapod.", write = true)` grant.
+ * - Shares `antennapod.feed` and `antennapod.ep.<feedId>` (with additive `t`, `pub`, `dur`)
+ *   via a one-time `LayerClient.requestAccess("antennapod.", write = true)` grant.
+ *   (`antennapod.queue` is intentionally ignored and left untouched in Layer.)
  * - Owns `pods.usage` (`<feedId>~<deviceTag>`) and `pods.feedpref` (`<feedId>`).
  * - Applies rules-timeline duration-delta handoff safety (`Merge.adjustPositionForDurationDelta`).
  */
@@ -71,7 +71,7 @@ class PodsLayerSync(
         if (!observing) {
             observing = true
             val cr = app.contentResolver
-            for (coll in listOf(Keys.COLL_FEED, Keys.COLL_QUEUE, Keys.COLL_USAGE, Keys.COLL_FEEDPREF)) {
+            for (coll in listOf(Keys.COLL_FEED, Keys.COLL_USAGE, Keys.COLL_FEEDPREF)) {
                 runCatching { cr.registerContentObserver(LayerClient.uri(coll), false, observer) }
             }
         }
@@ -97,7 +97,7 @@ class PodsLayerSync(
                 client.requestAccess(
                     prefix = "antennapod.",
                     write = true,
-                    reason = "Sync podcast subscriptions, playback progress, and queue with AntennaPod L",
+                    reason = "Sync podcast subscriptions and playback progress with AntennaPod L",
                 )
                 refreshStatusLocked(grantedOverride = null)
             } catch (e: LayerError) {
@@ -190,7 +190,6 @@ class PodsLayerSync(
             for (feed in allFeeds) {
                 syncFeedEpisodesLocked(feed.id)
             }
-            syncQueueLocked()
         } catch (e: LayerError) {
             val unavail = isUnavailableError(e)
             Log.w(TAG, "sync pass failed: ${e.message}")
@@ -360,80 +359,6 @@ class PodsLayerSync(
             repo.upsertLayerEpisodeStatesBatch(feedId, epUpdates)
         }
         if (writes.isNotEmpty()) client.batch(writes)
-        base.save(coll, newBase, baseRecs)
-    }
-
-    private fun syncQueueLocked() {
-        val coll = Keys.COLL_QUEUE
-        val remoteObj = runCatching { client.list(coll) }.getOrNull() ?: return
-        val remoteRecs = LayerJson.records(remoteObj)
-        val baseRecs = base.load(coll)
-        val first = baseRecs == null
-
-        val localRows = repo.getQueueEntries()
-        val localById = localRows.associateBy { it.queueId }
-        val allIds = localById.keys + baseRecs.orEmpty().keys + remoteRecs.keys
-
-        val members = mutableSetOf<String>()
-        for (id in allIds) {
-            if (Merge.present(id in localById, baseRecs?.containsKey(id) == true, id in remoteRecs, first)) {
-                members += id
-            }
-        }
-
-        val currentKeys = mutableMapOf<String, String>()
-        for (id in members) {
-            val k = (remoteRecs[id]?.get("sort") as? String)
-                ?: (baseRecs?.get(id)?.get("sort") as? String)
-            if (!k.isNullOrEmpty()) currentKeys[id] = k
-        }
-        val baseKeys = baseRecs.orEmpty().mapNotNull { (id, f) ->
-            (f["sort"] as? String)?.let { id to it }
-        }.toMap()
-
-        val resolvedKeys = ListOrder.keys(
-            localOrder = localRows.map { it.queueId },
-            members = members,
-            keys = currentKeys,
-            baseKeys = baseKeys,
-            first = first,
-        )
-
-        val writes = mutableListOf<LayerClient.Write>()
-        val newBase = mutableMapOf<String, Fields>()
-        val finalRows = mutableListOf<QueueEntryRow>()
-
-        // Deletes
-        for (id in remoteRecs.keys) {
-            if (id !in members) writes += LayerClient.Write(coll, id, null)
-        }
-
-        for (id in ListOrder.order(resolvedKeys)) {
-            val (feedId, epId) = Keys.parseQueueId(id) ?: continue
-            val sort = resolvedKeys.getValue(id)
-            val localRow = localById[id]
-            val remote = remoteRecs[id]
-            val title = localRow?.title?.takeIf { it.isNotBlank() }
-                ?: (remote?.get("title") as? String).orEmpty()
-            val podcast = localRow?.podcast?.takeIf { it.isNotBlank() }
-                ?: (remote?.get("podcast") as? String).orEmpty()
-
-            val fields = buildMap<String, Any> {
-                put("sort", sort)
-                if (title.isNotEmpty()) put("title", title)
-                if (podcast.isNotEmpty()) put("podcast", podcast)
-            }
-            newBase[id] = fields
-            if (remote == null || remote["sort"] != sort || (title.isNotEmpty() && remote["title"] != title)) {
-                writes += LayerClient.Write(coll, id, LayerJson.obj(fields))
-            }
-            finalRows += QueueEntryRow(feedId, epId, sort, title, podcast)
-        }
-
-        if (writes.isNotEmpty()) client.batch(writes)
-        if (finalRows.map { it.queueId to it.sortKey } != localRows.map { it.queueId to it.sortKey }) {
-            repo.replaceQueueFromSync(finalRows)
-        }
         base.save(coll, newBase, baseRecs)
     }
 

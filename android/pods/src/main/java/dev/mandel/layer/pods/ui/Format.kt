@@ -6,6 +6,7 @@ import dev.mandel.layer.pods.model.EpisodeDisplayPrefs
 import dev.mandel.layer.pods.model.Feed
 import dev.mandel.layer.pods.model.FeedSortMode
 import dev.mandel.layer.pods.model.HomeState
+import dev.mandel.layer.pods.model.PlaybackStateUi
 import dev.mandel.layer.pods.model.PredictedEpisode
 import dev.mandel.layer.pods.model.PredictiveCacheStatus
 import java.text.NumberFormat
@@ -178,6 +179,123 @@ object Fmt {
     }
 
     fun adsShort(n: Int) = if (n == 1) "1 ad removed" else "$n ads removed"
+
+    /** Full date for the episode page: "Dec 17, 2026" (always with the year: it's the record, not a glance). */
+    fun fullDate(t: Long, zone: ZoneId = ZoneId.systemDefault()): String =
+        if (t <= 0) "" else Instant.ofEpochMilli(t).atZone(zone).format(DateTimeFormatter.ofPattern("MMM d, yyyy", Locale.getDefault()))
+
+    /**
+     * Episode page metadata, one fact per entry: date, length (or what's left),
+     * "S2 E14", size, ads removed. Every fact shows here regardless of the row
+     * display prefs: this page is where you look things up.
+     */
+    fun episodeDetailMeta(ep: Episode, zone: ZoneId = ZoneId.systemDefault()): List<String> = buildList {
+        fullDate(ep.publishedAt, zone).takeIf { it.isNotEmpty() }?.let { add(it) }
+        val d = ep.effectiveDurationMs
+        when {
+            ep.isInProgress && d > 0 -> add("${words(d - ep.positionMs)} left of ${words(d)}")
+            d > 0 -> add(words(d))
+        }
+        if (ep.played) add("Played")
+        episodeNumber(ep.season, ep.episodeNumber).takeIf { it.isNotEmpty() }?.let { add(it) }
+        if (ep.fileSizeBytes > 0) add(bytes(ep.fileSizeBytes))
+        if (ep.adCutCount > 0) add(adSummary(ep.adCutCount, ep.adCutTotalMs))
+    }
+
+    /** The big button on the episode page: what a tap does right now. */
+    fun playLabel(ep: Episode, current: Boolean, playing: Boolean): String = when {
+        current && playing -> "Pause"
+        current || ep.isInProgress -> "Resume"
+        else -> "Play"
+    }
+
+    /** Loading means a tap is in flight: the bar shows the status and a ring spins round ⏸. */
+    fun loading(p: PlaybackStateUi): Boolean = p.isLoading || (p.isBuffering && p.isPlaying)
+
+    /**
+     * Mini-player second line: live status while loading ("Connecting…",
+     * "Scanning for ads…"), then "Show · 23 min left".
+     */
+    fun miniSubtitle(p: PlaybackStateUi, positionMs: Long, durationMs: Long): String {
+        val ep = p.episode ?: return ""
+        val show = p.feed?.title?.takeIf { it.isNotBlank() } ?: ep.showTitle
+        return when {
+            loading(p) -> p.statusText?.takeIf { it.isNotBlank() } ?: if (p.isLoading) "Connecting…" else "Buffering…"
+            p.canUndoAdSkip -> "Ad skipped"
+            durationMs > 0 -> listOf(show, words(durationMs - positionMs) + " left").filter { it.isNotBlank() }.joinToString(" · ")
+            else -> show
+        }
+    }
+
+    /** A bare web address in plain-text notes, as [start, end) plus the URL to open. */
+    data class Link(val start: Int, val end: Int, val url: String)
+
+    /**
+     * Web addresses in plain text (show notes from feeds that ship no HTML).
+     * Trailing sentence punctuation and an unbalanced closing bracket stay text.
+     */
+    fun links(text: String): List<Link> = URL.findAll(text).mapNotNull { m ->
+        var end = m.range.last + 1
+        while (end > m.range.first && text[end - 1] in ".,;:!?'\"") end--
+        if (end > m.range.first && text[end - 1] == ')' && text.substring(m.range.first, end).count { it == '(' } < text.substring(m.range.first, end).count { it == ')' }) end--
+        val raw = text.substring(m.range.first, end)
+        if (raw.length < 4 || '.' !in raw) return@mapNotNull null
+        Link(m.range.first, end, if (raw.startsWith("http", ignoreCase = true)) raw else "https://$raw")
+    }.toList()
+
+    /** A timestamp in show notes ("12:34", "1:02:03") as [start, end) and where it points. */
+    data class Stamp(val start: Int, val end: Int, val ms: Long)
+
+    /**
+     * Timestamps in notes ("(12:34) Interview", "1:02:03 – Outro"). Minutes
+     * and seconds must be two digits after a colon, so ratios and times of
+     * day like "3:1" don't match; anything glued to other digits or colons is skipped.
+     */
+    fun timestamps(text: String): List<Stamp> = STAMP.findAll(text).mapNotNull { m ->
+        val parts = m.value.split(':').map { it.toLong() }
+        val (h, mm, ss) = if (parts.size == 3) Triple(parts[0], parts[1], parts[2]) else Triple(0L, parts[0], parts[1])
+        if (ss >= 60 || (parts.size == 3 && mm >= 60)) return@mapNotNull null
+        Stamp(m.range.first, m.range.last + 1, ((h * 60 + mm) * 60 + ss) * 1000)
+    }.toList()
+
+    private val STAMP = Regex("""(?<![\d:.])(?:\d{1,2}:)?\d{1,2}:\d{2}(?![\d:])""")
+
+    /**
+     * Which characters of HTML-rendered notes to keep: no image placeholders
+     * (U+FFFC), no run of more than one blank line, no leading or trailing
+     * whitespace. Ranges (not a new string) so links and styles survive.
+     */
+    fun tidyRanges(text: String): List<IntRange> {
+        val keep = BooleanArray(text.length) { text[it] != '\uFFFC' }
+        // Collapse: within a whitespace run holding 3+ newlines, keep just the first two newlines.
+        var i = 0
+        while (i < text.length) {
+            if (!text[i].isWhitespace() && text[i] != '\uFFFC') { i++; continue }
+            var j = i
+            while (j < text.length && (text[j].isWhitespace() || text[j] == '\uFFFC')) j++
+            val newlines = (i until j).count { text[it] == '\n' }
+            if (newlines >= 2) {
+                var kept = 0
+                for (k in i until j) keep[k] = text[k] == '\n' && kept++ < 2
+            }
+            i = j
+        }
+        // Trim both ends.
+        var a = 0
+        while (a < text.length && (!keep[a] || text[a].isWhitespace())) keep[a++] = false
+        var b = text.length - 1
+        while (b >= a && (!keep[b] || text[b].isWhitespace())) keep[b--] = false
+        val out = mutableListOf<IntRange>()
+        var start = -1
+        for (k in text.indices) {
+            if (keep[k] && start < 0) start = k
+            if (!keep[k] && start >= 0) { out += start until k; start = -1 }
+        }
+        if (start >= 0) out += start until text.length
+        return out
+    }
+
+    private val URL = Regex("""(?i)\b(?:https?://|www\.)[^\s<>"]+""")
 
     /** Player: "2 ads removed · 3:40". Empty when nothing was cut. */
     fun adSummary(count: Int, totalMs: Long): String =

@@ -82,7 +82,12 @@ interface AdCutEngine {
         dataSourceFactory: DataSource.Factory,
         onProbingChanged: (Boolean) -> Unit,
         onPlanUpdated: (AdCutPlan) -> Unit,
+        onStageChanged: (PlaybackLoadStage) -> Unit = {},
+        isCancelled: () -> Boolean = { false },
     ): MediaSource? = null
+
+    /** Cancels any in-flight stream probe for [url] (or the currently active probe if null). */
+    fun cancelActiveProbe(url: String? = null) {}
 
     /** Analyze a freshly downloaded raw audio file non-destructively and return its [AdCutPlan]. */
     fun analyzeDownloadedFile(

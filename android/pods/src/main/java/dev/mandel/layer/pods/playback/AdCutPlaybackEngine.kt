@@ -33,6 +33,7 @@ import dev.mandel.layer.pods.model.AdCutSegment
 import dev.mandel.layer.pods.model.Episode
 import dev.mandel.layer.pods.model.FeedPrefs
 import dev.mandel.layer.pods.model.UserAgentMode
+import okhttp3.Call
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -40,6 +41,8 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.IOException
 import java.io.InputStream
+import java.io.InterruptedIOException
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Unified non-destructive ad-unsplicing engine backed by shared `:adcut` & `:adcut-media3`
@@ -65,6 +68,9 @@ class AdCutPlaybackEngine(
 
     @Volatile
     private var activePlanCallback: ((urlOrPath: String, plan: AdCutPlan) -> Unit)? = null
+
+    @Volatile
+    private var activeProbeStream: EpisodeStreamStore.EpisodeStream? = null
 
     private val streamStore: EpisodeStreamStore by lazy {
         EpisodeStreamStore(
@@ -96,6 +102,17 @@ class AdCutPlaybackEngine(
 
     override fun createAudioProcessor(): CrossfadeAudioProcessor = CrossfadeAudioProcessor()
 
+    override fun cancelActiveProbe(url: String?) {
+        val current = activeProbeStream
+        if (current != null && (url == null || current.url == url)) {
+            runCatching { current.cancel() }
+            if (activeProbeStream === current) activeProbeStream = null
+        }
+        if (url != null) {
+            runCatching { streamStore.peek(url)?.cancel() }
+        }
+    }
+
     override fun createMediaSource(
         context: Context,
         episode: Episode,
@@ -104,12 +121,32 @@ class AdCutPlaybackEngine(
         dataSourceFactory: DataSource.Factory,
         onProbingChanged: (Boolean) -> Unit,
         onPlanUpdated: (AdCutPlan) -> Unit,
+        onStageChanged: (PlaybackLoadStage) -> Unit,
+        isCancelled: () -> Boolean,
     ): MediaSource? {
+        if (isCancelled()) return null
         val localFile = episode.localPath?.let(::File)?.takeIf { it.exists() && it.length() > 0L }
         return if (localFile != null) {
-            createLocalFileMediaSource(localFile, episode, prefs, cachedEditMapJson, dataSourceFactory, onPlanUpdated)
+            createLocalFileMediaSource(
+                file = localFile,
+                episode = episode,
+                prefs = prefs,
+                cachedEditMapJson = cachedEditMapJson,
+                dataSourceFactory = dataSourceFactory,
+                onPlanUpdated = onPlanUpdated,
+                onStageChanged = onStageChanged,
+                isCancelled = isCancelled,
+            )
         } else if (episode.mediaUrl.startsWith("http")) {
-            createStreamMediaSource(episode, prefs, dataSourceFactory, onProbingChanged, onPlanUpdated)
+            createStreamMediaSource(
+                episode = episode,
+                prefs = prefs,
+                passthroughFactory = dataSourceFactory,
+                onProbingChanged = onProbingChanged,
+                onPlanUpdated = onPlanUpdated,
+                onStageChanged = onStageChanged,
+                isCancelled = isCancelled,
+            )
         } else {
             null
         }
@@ -122,6 +159,8 @@ class AdCutPlaybackEngine(
         cachedEditMapJson: String?,
         dataSourceFactory: DataSource.Factory,
         onPlanUpdated: (AdCutPlan) -> Unit,
+        onStageChanged: (PlaybackLoadStage) -> Unit,
+        isCancelled: () -> Boolean,
     ): MediaSource {
         val uri = Uri.fromFile(file)
         val uriStr = uri.toString()
@@ -133,17 +172,24 @@ class AdCutPlaybackEngine(
 
         // Bind cached EditMap immediately if available; otherwise analyze raw bytes off-thread
         if (initialEditMap != null) {
+            onStageChanged(PlaybackLoadStage.BUFFERING)
             main.post {
+                if (isCancelled()) return@post
                 skipController?.bindEpisode(episode.mediaId, uriStr, initialEditMap, true, null)
                 onPlanUpdated(editMapToPlan(initialEditMap, episode.durationMs))
             }
+        } else {
+            onStageChanged(PlaybackLoadStage.SCANNING_ADS)
         }
         Thread({
+            if (isCancelled()) return@Thread
             val res = analyzeFileInternal(file, episode.durationMs)
+            if (isCancelled()) return@Thread
             localIndexRef[0] = res.frameIndex
             if (res.rawDurationUs > 0L) estDurUsRef[0] = res.rawDurationUs
             val finalMap = initialEditMap ?: res.editMap
             main.post {
+                if (isCancelled()) return@post
                 skipController?.bindEpisode(episode.mediaId, uriStr, finalMap, true, null)
                 onPlanUpdated(editMapToPlan(finalMap, res.rawDurationUs / 1000L))
             }
@@ -165,16 +211,35 @@ class AdCutPlaybackEngine(
         passthroughFactory: DataSource.Factory,
         onProbingChanged: (Boolean) -> Unit,
         onPlanUpdated: (AdCutPlan) -> Unit,
+        onStageChanged: (PlaybackLoadStage) -> Unit,
+        isCancelled: () -> Boolean,
     ): MediaSource {
         val url = episode.mediaUrl
         val uri = Uri.parse(url)
         val clientNoCache = httpClient.newBuilder().cache(null).build()
+        val probingActive = AtomicBoolean(false)
         val sourceFactory = EpisodeStreamStore.SourceFactory { targetUrl ->
-            OkHttpStreamSource(clientNoCache, targetUrl, prefs.userAgent)
+            OkHttpStreamSource(
+                client = clientNoCache,
+                url = targetUrl,
+                uaMode = prefs.userAgent,
+                onHeadersReceived = {
+                    if (probingActive.get() && !isCancelled()) {
+                        onStageChanged(PlaybackLoadStage.SCANNING_ADS)
+                    }
+                },
+            )
         }
 
         // Open eagerly to overlap TCP/TLS/redirect + warm-cache check with ExoPlayer.prepare()
-        streamStore.open(url, episode.title, sourceFactory, episode.durationMs / 1000.0, isMetered())
+        val warm = streamStore.peek(url)
+        if (warm != null && warm.isIndexReady) {
+            onStageChanged(PlaybackLoadStage.BUFFERING)
+        } else if (!isCancelled()) {
+            onStageChanged(PlaybackLoadStage.FETCHING_STREAM)
+        }
+        val opened = streamStore.open(url, episode.title, sourceFactory, episode.durationMs / 1000.0, isMetered())
+        activeProbeStream = opened
 
         val streamDataSourceFactory = DataSource.Factory {
             PodsStreamDataSource(
@@ -186,9 +251,14 @@ class AdCutPlaybackEngine(
                 isMetered = isMetered(),
                 passthroughFactory = passthroughFactory,
                 sourceFactory = sourceFactory,
+                probingActive = probingActive,
+                isCancelled = isCancelled,
+                onActiveStream = { s -> activeProbeStream = s },
+                onStageChanged = onStageChanged,
                 onProbingChanged = onProbingChanged,
                 onBound = { bound ->
                     main.post {
+                        if (isCancelled()) return@post
                         skipController?.bindEpisode(
                             episode.mediaId,
                             url,
@@ -310,6 +380,10 @@ class AdCutPlaybackEngine(
         private val isMetered: Boolean,
         private val passthroughFactory: DataSource.Factory,
         private val sourceFactory: EpisodeStreamStore.SourceFactory,
+        private val probingActive: AtomicBoolean,
+        private val isCancelled: () -> Boolean,
+        private val onActiveStream: (EpisodeStreamStore.EpisodeStream?) -> Unit,
+        private val onStageChanged: (PlaybackLoadStage) -> Unit,
         private val onProbingChanged: (Boolean) -> Unit,
         private val onBound: (EpisodeStreamStore.EpisodeStream) -> Unit,
     ) : DataSource {
@@ -327,25 +401,49 @@ class AdCutPlaybackEngine(
         }
 
         override fun open(dataSpec: DataSpec): Long {
+            if (isCancelled()) throw InterruptedIOException("Playback cancelled")
             this.dataSpec = dataSpec
             if (outcome == null) {
                 if (url != dataSpec.uri.toString()) {
                     outcome = EpisodeStreamStore.ProbeOutcome.PASS
                 } else {
+                    probingActive.set(true)
                     onProbingChanged(true)
                     try {
+                        val existing = streamStore.peek(url)
+                        if (existing != null && existing.sequentialWritten() > 0L) {
+                            onStageChanged(PlaybackLoadStage.SCANNING_ADS)
+                        } else {
+                            onStageChanged(PlaybackLoadStage.FETCHING_STREAM)
+                        }
                         val s = streamStore.open(url, name, sourceFactory, feedDurationMs / 1000.0, isMetered)
                         stream = s
+                        onActiveStream(s)
+                        if (isCancelled()) {
+                            s.cancel()
+                            throw InterruptedIOException("Playback cancelled")
+                        }
+                        if (s.sequentialWritten() > 0L && !s.isIndexReady) {
+                            onStageChanged(PlaybackLoadStage.SCANNING_ADS)
+                        }
                         val res = s.awaitInitialProbe(EpisodeStreamStore.DEFAULT_MAX_PROBE_MS)
+                        if (isCancelled()) {
+                            throw InterruptedIOException("Playback cancelled")
+                        }
                         outcome = res
                         if (res == EpisodeStreamStore.ProbeOutcome.STREAM) {
                             onBound(s)
                         }
                     } finally {
+                        probingActive.set(false)
                         onProbingChanged(false)
+                        if (!isCancelled()) {
+                            onStageChanged(PlaybackLoadStage.BUFFERING)
+                        }
                     }
                 }
             }
+            if (isCancelled()) throw InterruptedIOException("Playback cancelled")
             if (outcome == EpisodeStreamStore.ProbeOutcome.PASS) {
                 return openDelegate(dataSpec)
             }
@@ -415,7 +513,10 @@ class AdCutPlaybackEngine(
         private val client: OkHttpClient,
         private val url: String,
         private val uaMode: UserAgentMode,
+        private val onHeadersReceived: () -> Unit = {},
     ) : EpisodeStreamStore.Source {
+        @Volatile
+        private var activeCall: Call? = null
         private var response: Response? = null
         private var stream: InputStream? = null
 
@@ -427,7 +528,9 @@ class AdCutPlaybackEngine(
                 req.header("Range", "bytes=$position-")
                 if (ifRange != null) req.header("If-Range", ifRange)
             }
-            val resp = client.newCall(req.build()).execute()
+            val call = client.newCall(req.build())
+            activeCall = call
+            val resp = call.execute()
             response = resp
             val code = resp.code
             if (code >= 400) {
@@ -439,6 +542,7 @@ class AdCutPlaybackEngine(
                 throw IOException("empty response body")
             }
             stream = body.byteStream()
+            onHeadersReceived()
             val contentLength = body.contentLength()
             val totalLength = parseTotalLength(resp.header("Content-Range"), code, position, contentLength)
             val acceptRanges = resp.header("Accept-Ranges")
@@ -457,6 +561,8 @@ class AdCutPlaybackEngine(
         override fun read(b: ByteArray, off: Int, len: Int): Int = stream!!.read(b, off, len)
 
         override fun close() {
+            activeCall?.cancel()
+            activeCall = null
             response?.close()
             response = null
             stream = null

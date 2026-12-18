@@ -85,16 +85,13 @@ object PodsWidgets {
         if (installed) return
         installed = true
         val c = PodsController.from(app)
-        // Now strip: what's loaded, whether it plays, and what's next.
+        // Now strip: what's loaded and whether it plays (nothing plays next: no queue, no autoplay).
         scope.launch {
-            combine(
-                c.playbackState.map { Triple(it.episode?.mediaId, it.isPlaying, it.isBuffering) }.distinctUntilChanged(),
-                c.queue.map { q -> q.take(2).map { it.mediaId } }.distinctUntilChanged(),
-            ) { a, b -> a to b }
+            c.playbackState.map { Triple(it.episode?.mediaId, it.isPlaying, it.isBuffering) }.distinctUntilChanged()
                 .debounce(250)
                 .collect { updateStrips(app) }
         }
-        // Show tiles: art, unplayed dots, which show "Suggested"/"Up next" resolves to.
+        // Show tiles: art, unplayed dots, which show "Suggested"/"Resume" resolves to.
         scope.launch {
             combine(
                 c.homeState.map { h -> h.feeds.map { Triple(it.id, it.unplayedCount, it.imageUrl) } },
@@ -148,7 +145,6 @@ object PodsWidgets {
             is PlayTarget.Latest -> Resolved(c.getFeedSnapshot(t.feedId), null)
             is PlayTarget.NextUnplayed -> Resolved(c.getFeedSnapshot(t.feedId), null)
             is PlayTarget.SpecificEpisode -> Resolved(c.getFeedSnapshot(t.feedId), null)
-            PlayTarget.Queue -> c.queue.value.firstOrNull().let { e -> Resolved(e?.let { c.getFeedSnapshot(it.feedId) }, e) }
             PlayTarget.Resume -> c.getPlaybackSnapshot().let { p ->
                 val e = p.episode ?: c.getTopSuggestedSnapshot(3).firstOrNull { it.episode.isInProgress }?.episode
                 Resolved(p.feed ?: e?.let { c.getFeedSnapshot(it.feedId) }, e)
@@ -161,7 +157,6 @@ object PodsWidgets {
         is PlayTarget.Latest -> "Latest"
         is PlayTarget.NextUnplayed -> "Next unplayed"
         is PlayTarget.SpecificEpisode -> "Episode"
-        PlayTarget.Queue -> "Up next"
         PlayTarget.Resume -> "Resume"
         PlayTarget.Suggested -> "Suggested now"
     }
@@ -225,26 +220,17 @@ object PodsWidgets {
     fun renderStrip(ctx: Context): RemoteViews {
         val c = PodsController.from(ctx)
         val p = runCatching { c.getPlaybackSnapshot() }.getOrNull()
-        val queue = runCatching { c.queue.value }.getOrDefault(emptyList())
         val ep = p?.episode
         val v = RemoteViews(ctx.packageName, R.layout.widget_now_strip)
-        val next: Episode? = queue.firstOrNull { ep == null || it.mediaId != ep.mediaId }
-        val shown = ep ?: next
-        val feed = p?.feed ?: shown?.let { c.getFeedSnapshot(it.feedId) }
-        val bmp = art(ctx, shown?.imageUrl?.takeIf { it.isNotBlank() } ?: feed?.imageUrl)
+        val feed = p?.feed ?: ep?.let { c.getFeedSnapshot(it.feedId) }
+        val bmp = art(ctx, ep?.imageUrl?.takeIf { it.isNotBlank() } ?: feed?.imageUrl)
         if (bmp != null) v.setImageViewBitmap(R.id.strip_art, bmp) else v.setImageViewResource(R.id.strip_art, R.drawable.widget_art_placeholder)
 
-        if (shown != null) {
-            v.setTextViewText(R.id.strip_title, shown.title)
-            val left = if (ep != null) {
-                val dur = if (p.durationMs > 0) p.durationMs else ep.effectiveDurationMs
-                if (dur > 0) Fmt.words(dur - p.positionMs) + " left" else ""
-            } else "Up next"
-            val nextLine = if (ep != null && next != null) "Next: " + next.title else null
-            v.setTextViewText(
-                R.id.strip_subtitle,
-                nextLine ?: listOf(feed?.title ?: shown.showTitle, left).filter { it.isNotBlank() }.joinToString(" · "),
-            )
+        if (ep != null && p != null) {
+            v.setTextViewText(R.id.strip_title, ep.title)
+            val dur = if (p.durationMs > 0) p.durationMs else ep.effectiveDurationMs
+            val left = if (dur > 0) Fmt.words(dur - p.positionMs) + " left" else ""
+            v.setTextViewText(R.id.strip_subtitle, listOf(feed?.title ?: ep.showTitle, left).filter { it.isNotBlank() }.joinToString(" · "))
         } else {
             v.setTextViewText(R.id.strip_title, ctx.getString(R.string.widget_nothing))
             v.setTextViewText(R.id.strip_subtitle, ctx.getString(R.string.widget_tap_to_start))
@@ -255,7 +241,7 @@ object PodsWidgets {
         v.setContentDescription(R.id.strip_play, ctx.getString(if (playing) R.string.widget_pause else R.string.widget_play))
         val flags = PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         val toggle = if (ep != null) PlayTarget.togglePlayBroadcast(ctx)
-        else PlayTarget.broadcastIntent(ctx, if (queue.isNotEmpty()) PlayTarget.Queue else PlayTarget.Resume)
+        else PlayTarget.broadcastIntent(ctx, PlayTarget.Resume)
         v.setOnClickPendingIntent(R.id.strip_play, PendingIntent.getBroadcast(ctx, 1, toggle, flags))
         v.setOnClickPendingIntent(R.id.strip_skip, PendingIntent.getBroadcast(ctx, 2, PlayTarget.skipForwardBroadcast(ctx), flags))
         v.setViewVisibility(R.id.strip_skip, if (ep != null) View.VISIBLE else View.GONE)

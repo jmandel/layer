@@ -22,7 +22,6 @@ import dev.mandel.layer.pods.refresh.RefreshPlanner
 import dev.mandel.layer.pods.rss.ParsedEpisode
 import dev.mandel.layer.pods.rss.ParsedFeed
 import dev.mandel.layer.pods.sync.Keys
-import dev.mandel.layer.pods.sync.SortKeys
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
@@ -31,16 +30,6 @@ import org.json.JSONObject
 import java.io.File
 import java.time.ZoneId
 import java.util.Locale
-
-data class QueueEntryRow(
-    val feedId: String,
-    val episodeId: String,
-    val sortKey: String,
-    val title: String,
-    val podcast: String,
-) {
-    val queueId: String get() = Keys.queueId(feedId, episodeId)
-}
 
 data class CacheUsageSummary(
     val autoUsedBytes: Long = 0L,
@@ -217,6 +206,7 @@ class PodsRepository(private val helper: PodsDbHelper) {
                             put("media_url", ep.mediaUrl)
                             put("title", ep.title)
                             put("summary", ep.summary)
+                            put("show_notes_html", ep.showNotesHtml)
                             put("image_url", ep.imageUrl)
                             put("published_at", ep.publishedAt)
                             put("duration_ms", ep.durationMs)
@@ -233,6 +223,7 @@ class PodsRepository(private val helper: PodsDbHelper) {
                             if (ep.mediaUrl.isNotEmpty()) put("media_url", ep.mediaUrl)
                             if (ep.title.isNotEmpty()) put("title", ep.title)
                             if (ep.summary.isNotEmpty()) put("summary", ep.summary)
+                            if (ep.showNotesHtml.isNotEmpty()) put("show_notes_html", ep.showNotesHtml)
                             if (ep.imageUrl.isNotEmpty()) put("image_url", ep.imageUrl)
                             if (ep.publishedAt > 0L) put("published_at", ep.publishedAt)
                             if (ep.durationMs > 0L) put("duration_ms", ep.durationMs)
@@ -468,7 +459,6 @@ class PodsRepository(private val helper: PodsDbHelper) {
                     SELECT COUNT(*) FROM episodes e
                     WHERE e.feed_id = f.id AND e.media_url != '' AND e.played = 0 AND (
                         e.position_ms > 10000
-                        OR EXISTS (SELECT 1 FROM queue_entries q WHERE q.feed_id = e.feed_id AND q.ep_id = e.id)
                         OR e.published_at > MAX(
                             COALESCE((SELECT MAX(p.published_at) FROM episodes p WHERE p.feed_id = f.id AND p.played = 1), 0),
                             CASE WHEN f.added_at > 0 AND NOT EXISTS (SELECT 1 FROM episodes p2 WHERE p2.feed_id = f.id AND p2.played = 1)
@@ -799,7 +789,11 @@ class PodsRepository(private val helper: PodsDbHelper) {
                 arrayOf<Any>(now, feedId),
             )
         }
-        notifyTables(TABLE_EPISODES, TABLE_FEEDS)
+        if (played != null) {
+            notifyTables(TABLE_EPISODES, TABLE_FEEDS)
+        } else {
+            notifyTables(TABLE_PROGRESS)
+        }
     }
 
     fun markEpisodesPlayed(
@@ -991,6 +985,13 @@ class PodsRepository(private val helper: PodsDbHelper) {
         jsonToChapters(raw)
     }
 
+    fun getShowNotesHtml(feedId: String, episodeId: String): String = synchronized(lock) {
+        rdb().rawQuery(
+            "SELECT show_notes_html FROM episodes WHERE feed_id = ? AND id = ?",
+            arrayOf(feedId, episodeId),
+        ).use { if (it.moveToFirst()) it.getString(0).orEmpty() else "" }
+    }
+
     fun saveChapters(feedId: String, episodeId: String, chapters: List<Chapter>) {
         if (chapters.isEmpty()) return
         synchronized(lock) {
@@ -1074,7 +1075,6 @@ class PodsRepository(private val helper: PodsDbHelper) {
     ): List<Episode> {
         val whereClause = if (where != null) "WHERE $where" else ""
         val orderClause = if (orderBy != null) "ORDER BY $orderBy" else ""
-        val queueRank = getQueueRankMapLocked()
         val sql = """
             SELECT
                 e.id, e.feed_id, e.guid, e.media_url, e.title, COALESCE(f.title, ''),
@@ -1093,16 +1093,15 @@ class PodsRepository(private val helper: PodsDbHelper) {
         val out = mutableListOf<Episode>()
         rdb().rawQuery(sql, args).use { c ->
             while (c.moveToNext()) {
-                out += cursorToEpisode(c, queueRank)
+                out += cursorToEpisode(c)
             }
         }
         return out
     }
 
-    private fun cursorToEpisode(c: Cursor, queueRank: Map<String, Int>): Episode {
+    private fun cursorToEpisode(c: Cursor): Episode {
         val id = c.getString(0)
         val feedId = c.getString(1)
-        val qIdx = queueRank[Keys.queueId(feedId, id)] ?: -1
         val dlState = DownloadState.fromCode(c.getInt(15))
         val dlOrigin = if (dlState == DownloadState.NONE) DownloadOrigin.NONE else DownloadOrigin.fromWire(c.getString(20))
         return Episode(
@@ -1127,8 +1126,6 @@ class PodsRepository(private val helper: PodsDbHelper) {
             downloadProgress = c.getFloat(17),
             adCutCount = c.getInt(18),
             adCutTotalMs = c.getLong(19),
-            inQueue = qIdx >= 0,
-            queueIndex = qIdx,
             season = if (c.isNull(21)) null else c.getInt(21),
             episodeNumber = if (c.isNull(22)) null else c.getInt(22),
         )
@@ -1180,7 +1177,6 @@ class PodsRepository(private val helper: PodsDbHelper) {
             if (ftsQuery.isEmpty()) {
                 emptyList()
             } else {
-                val queueRank = getQueueRankMapLocked()
                 val filterSql = whereParts.joinToString(" AND ")
                 val sql = """
                     SELECT
@@ -1201,7 +1197,7 @@ class PodsRepository(private val helper: PodsDbHelper) {
                 val out = mutableListOf<Episode>()
                 runCatching {
                     rdb().rawQuery(sql, arrayOf(ftsQuery) + args).use { c ->
-                        while (c.moveToNext()) out += cursorToEpisode(c, queueRank)
+                        while (c.moveToNext()) out += cursorToEpisode(c)
                     }
                 }
                 out
@@ -1233,177 +1229,6 @@ class PodsRepository(private val helper: PodsDbHelper) {
             put("show_title", showTitle)
         }
         d.insert("episodes_fts", null, cv)
-    }
-
-    // -------------------------------------------------------------------------
-    // Queue
-    // -------------------------------------------------------------------------
-
-    fun getQueueEntries(): List<QueueEntryRow> = synchronized(lock) {
-        val out = mutableListOf<QueueEntryRow>()
-        rdb().rawQuery(
-            "SELECT feed_id, ep_id, sort_key, title, podcast FROM queue_entries ORDER BY sort_key ASC, feed_id ASC, ep_id ASC",
-            null,
-        ).use { c ->
-            while (c.moveToNext()) {
-                out += QueueEntryRow(
-                    feedId = c.getString(0),
-                    episodeId = c.getString(1),
-                    sortKey = c.getString(2),
-                    title = c.getString(3),
-                    podcast = c.getString(4),
-                )
-            }
-        }
-        out
-    }
-
-    fun getQueue(): List<Episode> = synchronized(lock) {
-        val entries = getQueueEntries()
-        if (entries.isEmpty()) return emptyList()
-        val out = mutableListOf<Episode>()
-        entries.forEachIndexed { idx, row ->
-            val ep = getEpisode(row.feedId, row.episodeId)
-            if (ep != null) {
-                out += ep.copy(inQueue = true, queueIndex = idx)
-            } else {
-                // Pending queue entry whose RSS hasn't loaded yet
-                out += Episode(
-                    id = row.episodeId,
-                    feedId = row.feedId,
-                    mediaUrl = "",
-                    title = row.title.ifBlank { "Queued episode" },
-                    showTitle = row.podcast,
-                    inQueue = true,
-                    queueIndex = idx,
-                )
-            }
-        }
-        out
-    }
-
-    fun addToQueue(episodes: List<Pair<String, String>>, playNext: Boolean = false) {
-        if (episodes.isEmpty()) return
-        synchronized(lock) {
-            val d = db()
-            val current = getQueueEntries()
-            val existingIds = current.map { it.queueId }.toHashSet()
-            val toAdd = episodes.filter { Keys.queueId(it.first, it.second) !in existingIds }
-            if (toAdd.isEmpty()) return
-
-            val keys = if (playNext) {
-                val firstKey = current.firstOrNull()?.sortKey
-                SortKeys.spread(null, firstKey, toAdd.size)
-            } else {
-                val lastKey = current.lastOrNull()?.sortKey
-                SortKeys.spread(lastKey, null, toAdd.size)
-            }
-
-            d.beginTransaction()
-            try {
-                toAdd.forEachIndexed { idx, (feedId, epId) ->
-                    val ep = getEpisode(feedId, epId)
-                    val cv = ContentValues().apply {
-                        put("feed_id", feedId)
-                        put("ep_id", epId)
-                        put("sort_key", keys[idx])
-                        put("title", ep?.title.orEmpty())
-                        put("podcast", ep?.showTitle.orEmpty())
-                    }
-                    d.insertWithOnConflict("queue_entries", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
-                }
-                d.setTransactionSuccessful()
-            } finally {
-                d.endTransaction()
-            }
-        }
-        notifyTables(TABLE_QUEUE)
-    }
-
-    fun removeFromQueue(feedId: String, episodeId: String) {
-        synchronized(lock) {
-            db().delete("queue_entries", "feed_id = ? AND ep_id = ?", arrayOf(feedId, episodeId))
-        }
-        notifyTables(TABLE_QUEUE)
-    }
-
-    fun moveQueueItem(fromIndex: Int, toIndex: Int) {
-        synchronized(lock) {
-            val entries = getQueueEntries().toMutableList()
-            if (fromIndex !in entries.indices || toIndex !in entries.indices || fromIndex == toIndex) return
-            val item = entries.removeAt(fromIndex)
-            entries.add(toIndex, item)
-            val prevKey = entries.getOrNull(toIndex - 1)?.sortKey
-            val nextKey = entries.getOrNull(toIndex + 1)?.sortKey
-            val newKey = if (prevKey != null && nextKey != null && prevKey >= nextKey) {
-                // Rebalance cleanly if keys collided
-                val fresh = SortKeys.spread(null, null, entries.size)
-                val d = db()
-                d.beginTransaction()
-                try {
-                    entries.forEachIndexed { idx, row ->
-                        val cv = ContentValues().apply { put("sort_key", fresh[idx]) }
-                        d.update("queue_entries", cv, "feed_id = ? AND ep_id = ?", arrayOf(row.feedId, row.episodeId))
-                    }
-                    d.setTransactionSuccessful()
-                } finally {
-                    d.endTransaction()
-                }
-                null
-            } else {
-                SortKeys.between(prevKey, nextKey)
-            }
-            if (newKey != null) {
-                val cv = ContentValues().apply { put("sort_key", newKey) }
-                db().update("queue_entries", cv, "feed_id = ? AND ep_id = ?", arrayOf(item.feedId, item.episodeId))
-            }
-        }
-        notifyTables(TABLE_QUEUE)
-    }
-
-    fun clearQueue() {
-        synchronized(lock) {
-            db().delete("queue_entries", null, null)
-        }
-        notifyTables(TABLE_QUEUE)
-    }
-
-    fun replaceQueueFromSync(entries: List<QueueEntryRow>) {
-        synchronized(lock) {
-            val d = db()
-            d.beginTransaction()
-            try {
-                d.delete("queue_entries", null, null)
-                for (row in entries) {
-                    val cv = ContentValues().apply {
-                        put("feed_id", row.feedId)
-                        put("ep_id", row.episodeId)
-                        put("sort_key", row.sortKey)
-                        put("title", row.title)
-                        put("podcast", row.podcast)
-                    }
-                    d.insertWithOnConflict("queue_entries", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
-                }
-                d.setTransactionSuccessful()
-            } finally {
-                d.endTransaction()
-            }
-        }
-        notifyTables(TABLE_QUEUE)
-    }
-
-    private fun getQueueRankMapLocked(): Map<String, Int> {
-        val out = HashMap<String, Int>()
-        var idx = 0
-        rdb().rawQuery(
-            "SELECT feed_id, ep_id FROM queue_entries ORDER BY sort_key ASC, feed_id ASC, ep_id ASC",
-            null,
-        ).use { c ->
-            while (c.moveToNext()) {
-                out[Keys.queueId(c.getString(0), c.getString(1))] = idx++
-            }
-        }
-        return out
     }
 
     // -------------------------------------------------------------------------
@@ -1570,7 +1395,6 @@ class PodsRepository(private val helper: PodsDbHelper) {
      * Compact episode loader omitting large `summary` text so prediction stays fast even on huge archives.
      */
     private fun getCompactEpisodesByActiveFeedsLocked(): Map<String, List<Episode>> {
-        val queueRank = getQueueRankMapLocked()
         val out = HashMap<String, MutableList<Episode>>()
         val sql = """
             SELECT
@@ -1588,7 +1412,7 @@ class PodsRepository(private val helper: PodsDbHelper) {
         """.trimIndent()
         rdb().rawQuery(sql, null).use { c ->
             while (c.moveToNext()) {
-                val ep = cursorToEpisode(c, queueRank)
+                val ep = cursorToEpisode(c)
                 out.getOrPut(ep.feedId) { mutableListOf() }.add(ep)
             }
         }
@@ -1596,7 +1420,6 @@ class PodsRepository(private val helper: PodsDbHelper) {
     }
 
     private fun getCompactEpisodesForActiveFeed(feedId: String): List<Episode> = synchronized(lock) {
-        val queueRank = getQueueRankMapLocked()
         val out = mutableListOf<Episode>()
         val sql = """
             SELECT
@@ -1613,7 +1436,7 @@ class PodsRepository(private val helper: PodsDbHelper) {
             ORDER BY e.published_at DESC
         """.trimIndent()
         rdb().rawQuery(sql, arrayOf(feedId)).use { c ->
-            while (c.moveToNext()) out += cursorToEpisode(c, queueRank)
+            while (c.moveToNext()) out += cursorToEpisode(c)
         }
         out
     }
@@ -1645,7 +1468,7 @@ class PodsRepository(private val helper: PodsDbHelper) {
         const val TABLE_FEEDS = "feeds"
         const val TABLE_EPISODES = "episodes"
         const val TABLE_FEED_PREFS = "feed_prefs"
-        const val TABLE_QUEUE = "queue"
+        const val TABLE_PROGRESS = "progress"
         const val TABLE_USAGE = "usage"
         const val TABLE_PREDICTOR = "predictor"
         const val TABLE_DOWNLOAD_PROGRESS = "download_progress"

@@ -19,9 +19,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.PlaylistAdd
-import androidx.compose.material.icons.automirrored.filled.PlaylistPlay
-import androidx.compose.material.icons.filled.PlaylistRemove
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AddToHomeScreen
 import androidx.compose.material.icons.filled.Archive
@@ -110,8 +107,11 @@ private fun SheetItem(icon: ImageVector, title: String, detail: String? = null, 
 /** Long-press on any episode. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun EpisodeSheet(a: Actions, ep: Episode, fromShow: Boolean, predicted: Boolean = false) {
+fun EpisodeSheet(a: Actions, opened: Episode, fromShow: Boolean, predicted: Boolean = false) {
     val ctx = LocalContext.current
+    // Live, so a download that finishes (or a position that moves) while the sheet is up shows the right actions.
+    val live by remember(opened.mediaId) { a.c.observeEpisode(opened.feedId, opened.id) }.collectAsState(null)
+    val ep = live?.episode ?: opened
     val playback by a.c.playbackState.collectAsState()
     val home by a.c.homeState.collectAsState()
     val feed = home.feeds.firstOrNull { it.id == ep.feedId } ?: a.c.getFeedSnapshot(ep.feedId)
@@ -154,11 +154,6 @@ fun EpisodeSheet(a: Actions, ep: Episode, fromShow: Boolean, predicted: Boolean 
             if (ep.isAutoCached) SheetItem(Icons.Filled.PushPin, "Keep download", "Smart Cache saved this; keep it so it's never removed") {
                 done { a.pin(ep) }
             }
-            if (!current) SheetItem(Icons.AutoMirrored.Filled.PlaylistPlay, "Play next") {
-                done { a.c.addToQueue(pair, playNext = true); a.snack("Playing next") }
-            }
-            if (ep.inQueue) SheetItem(Icons.Filled.PlaylistRemove, "Remove from Up Next") { done { a.c.removeFromQueue(ep.feedId, ep.id) } }
-            else SheetItem(Icons.AutoMirrored.Filled.PlaylistAdd, "Add to Up Next") { done { a.c.addToQueue(pair); a.snack("Added to Up Next") } }
             when (ep.downloadState) {
                 DownloadState.DOWNLOADED -> SheetItem(Icons.Filled.Delete, if (ep.isAutoCached) "Remove from cache" else "Delete download", if (ep.fileSizeBytes > 0) Fmt.bytes(ep.fileSizeBytes) else null) {
                     done { a.c.deleteDownloads(pair) }
@@ -381,7 +376,7 @@ fun AppSettingsSheet(a: Actions) {
                 when {
                     !home.sync.available -> "Needs the Layer app"
                     home.sync.granted -> "On" + if (home.sync.lastOkAt > 0) " · synced " + Fmt.ago(home.sync.lastOkAt, System.currentTimeMillis()) + " ago" else ""
-                    else -> "Share shows, positions and queue through Layer"
+                    else -> "Share shows and positions through Layer"
                 },
             ) { a.dismiss(); if (home.sync.granted) a.c.triggerLayerSync() else a.act.requestLayer() }
             SheetItem(Icons.Filled.Refresh, "Check all shows now") { a.dismiss(); a.c.refreshAll(expedited = true) }

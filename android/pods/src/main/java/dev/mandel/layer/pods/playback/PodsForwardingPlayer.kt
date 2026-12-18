@@ -21,6 +21,8 @@ class PodsForwardingPlayer(
     player: Player,
     private val adSkipController: AdSkipController? = null,
     private val onExternalMediaItemSelected: ((mediaId: String, startPositionMs: Long) -> Boolean)? = null,
+    private val onExternalPlay: (() -> Unit)? = null,
+    private val onExternalPause: (() -> Unit)? = null,
 ) : ForwardingPlayer(player) {
 
     @Volatile
@@ -62,6 +64,26 @@ class PodsForwardingPlayer(
             return
         }
         super.setMediaItem(mediaItem, startPositionMs)
+    }
+
+    override fun play() {
+        onExternalPlay?.invoke()
+        super.play()
+    }
+
+    override fun pause() {
+        onExternalPause?.invoke()
+        super.setPlayWhenReady(false)
+        super.pause()
+    }
+
+    override fun setPlayWhenReady(playWhenReady: Boolean) {
+        if (!playWhenReady) {
+            onExternalPause?.invoke()
+        } else {
+            onExternalPlay?.invoke()
+        }
+        super.setPlayWhenReady(playWhenReady)
     }
 
     override fun getPlaybackState(): Int {
@@ -118,12 +140,54 @@ class PodsForwardingPlayer(
         super.seekTo(mediaItemIndex, rawTarget)
     }
 
+    override fun getAvailableCommands(): Player.Commands {
+        val base = super.getAvailableCommands()
+        if (!base.contains(Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM)) return base
+        return base.buildUpon()
+            .addAll(
+                Player.COMMAND_SEEK_BACK,
+                Player.COMMAND_SEEK_FORWARD,
+                Player.COMMAND_SEEK_TO_PREVIOUS,
+                Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM,
+                Player.COMMAND_SEEK_TO_NEXT,
+                Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM,
+            )
+            .build()
+    }
+
+    override fun isCommandAvailable(command: Int): Boolean {
+        if (command == Player.COMMAND_SEEK_TO_PREVIOUS ||
+            command == Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM ||
+            command == Player.COMMAND_SEEK_TO_NEXT ||
+            command == Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM
+        ) {
+            return super.isCommandAvailable(Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM)
+        }
+        return super.isCommandAvailable(command)
+    }
+
     override fun seekForward() {
         seekTo(currentPosition + 30_000L)
     }
 
     override fun seekBack() {
         seekTo((currentPosition - 10_000L).coerceAtLeast(0L))
+    }
+
+    override fun seekToNext() {
+        seekForward()
+    }
+
+    override fun seekToNextMediaItem() {
+        seekForward()
+    }
+
+    override fun seekToPrevious() {
+        seekBack()
+    }
+
+    override fun seekToPreviousMediaItem() {
+        seekBack()
     }
 
     /** Seeks raw player directly (used only by explicit "Undo ad skip"). */

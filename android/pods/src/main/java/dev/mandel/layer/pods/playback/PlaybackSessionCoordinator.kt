@@ -1,0 +1,323 @@
+package dev.mandel.layer.pods.playback
+
+import androidx.media3.common.Player
+import dev.mandel.layer.pods.model.Chapter
+import dev.mandel.layer.pods.model.Episode
+import dev.mandel.layer.pods.model.Feed
+import dev.mandel.layer.pods.model.PlaybackStateUi
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import java.util.concurrent.atomic.AtomicLong
+
+/**
+ * Ordered live loading stages surfaced in [PlaybackStateUi.statusText] between
+ * tapping Play and audio reaching `Player.STATE_READY` + `isPlaying`.
+ */
+enum class PlaybackLoadStage(val statusText: String?) {
+    IDLE(null),
+    CONNECTING("Connecting…"),
+    FETCHING_STREAM("Fetching stream…"),
+    SCANNING_ADS("Scanning for ads…"),
+    BUFFERING("Buffering…"),
+}
+
+/**
+ * Pure, thread-safe playback state & request-cancellation coordinator shared between
+ * `PodsControllerImpl`, `PodsPlaybackService`, `AdCutPlaybackEngine`, and `PodsForwardingPlayer`.
+ *
+ * Guarantees:
+ * - **Immediate optimistic UI (<16 ms):** [beginPlayRequest] synchronously updates [state] on the
+ *   calling thread with `isPlaying = true, isLoading = true, statusText = "Connecting…"` before
+ *   any service startup, SQLite query, or HTTP request executes.
+ * - **Instantaneous pause (<16 ms):** [pauseImmediately] synchronously increments the monotonic
+ *   request sequence and flips [state] to `isPlaying = false, isBuffering = false, isLoading = false,
+ *   statusText = null`. Every in-flight service intent, IO load, and ad-cut probe checks
+ *   [isRequestActive] so audio can never start after Pause was tapped.
+ * - **Truthful live loading progression:** [onLoadStage] advances `statusText` through
+ *   `"Connecting…"` → `"Fetching stream…"` → `"Scanning for ads…"` → `"Buffering…"` → `null`.
+ */
+class PlaybackSessionCoordinator {
+
+    private val _state = MutableStateFlow(PlaybackStateUi())
+    val state: StateFlow<PlaybackStateUi> = _state.asStateFlow()
+
+    private val requestSeq = AtomicLong(0L)
+    private val lock = Any()
+
+    @Volatile
+    private var activeSeq: Long = 0L
+
+    @Volatile
+    private var desiredPlaying: Boolean = false
+
+    @Volatile
+    private var currentStage: PlaybackLoadStage = PlaybackLoadStage.IDLE
+
+    fun currentSeq(): Long = requestSeq.get()
+
+    /** True only if [seq] is still the latest request AND the user still wants playback active. */
+    fun isRequestActive(seq: Long): Boolean =
+        seq > 0L && seq == requestSeq.get() && desiredPlaying
+
+    fun isDesiredPlaying(): Boolean = desiredPlaying
+
+    /** True whenever tapping Play/Pause should immediately pause/cancel rather than start playback. */
+    fun shouldToggleToPause(): Boolean {
+        val s = _state.value
+        return desiredPlaying || s.isPlaying || s.isLoading || s.isBuffering
+    }
+
+    /**
+     * Begins a new play request synchronously on the calling thread, returning its monotonic token.
+     */
+    fun beginPlayRequest(
+        episode: Episode?,
+        feed: Feed?,
+        chapters: List<Chapter>? = null,
+        startPositionOverrideMs: Long? = null,
+        alreadyReady: Boolean = false,
+    ): Long = synchronized(lock) {
+        val seq = requestSeq.incrementAndGet()
+        activeSeq = seq
+        desiredPlaying = true
+        val stage = if (alreadyReady) PlaybackLoadStage.IDLE else PlaybackLoadStage.CONNECTING
+        currentStage = stage
+
+        _state.update { cur ->
+            if (episode != null) {
+                val sameEp = cur.episode?.mediaId == episode.mediaId
+                val startPos = startPositionOverrideMs?.coerceAtLeast(0L)
+                    ?: if (sameEp && cur.positionMs > 0L) cur.positionMs
+                    else if (episode.played) 0L
+                    else episode.positionMs.coerceAtLeast(0L)
+                val dur = episode.effectiveDurationMs.takeIf { it > 0L }
+                    ?: if (sameEp) cur.durationMs else 0L
+                val resolvedFeed = feed ?: if (sameEp) cur.feed else null
+                cur.copy(
+                    episode = episode.copy(positionMs = startPos, programmeDurationMs = dur),
+                    feed = resolvedFeed,
+                    isPlaying = true,
+                    isBuffering = !alreadyReady,
+                    isLoading = !alreadyReady,
+                    statusText = stage.statusText,
+                    positionMs = startPos,
+                    durationMs = dur,
+                    chapters = chapters ?: if (sameEp) cur.chapters else emptyList(),
+                    adCutCount = if (sameEp) maxOf(cur.adCutCount, episode.adCutCount) else episode.adCutCount,
+                    adCutTotalMs = if (sameEp) maxOf(cur.adCutTotalMs, episode.adCutTotalMs) else episode.adCutTotalMs,
+                    adCutSegments = if (sameEp) cur.adCutSegments else emptyList(),
+                    canUndoAdSkip = false,
+                    lastSkippedAdLabel = null,
+                    error = null,
+                )
+            } else {
+                cur.copy(
+                    isPlaying = true,
+                    isBuffering = !alreadyReady,
+                    isLoading = !alreadyReady,
+                    statusText = stage.statusText,
+                    error = null,
+                )
+            }
+        }
+        seq
+    }
+
+    /**
+     * Synchronously cancels any active play/connect/probe request and flips UI state to paused.
+     */
+    fun pauseImmediately(): Long = synchronized(lock) {
+        val seq = requestSeq.incrementAndGet()
+        activeSeq = seq
+        desiredPlaying = false
+        currentStage = PlaybackLoadStage.IDLE
+        _state.update { cur ->
+            cur.copy(
+                isPlaying = false,
+                isBuffering = false,
+                isLoading = false,
+                statusText = null,
+            )
+        }
+        seq
+    }
+
+    /** Called when an external MediaSession client (Bluetooth/notification/Auto) resumes playback. */
+    fun onExternalPlay(): Long = synchronized(lock) {
+        val seq = requestSeq.incrementAndGet()
+        activeSeq = seq
+        desiredPlaying = true
+        val s = _state.value
+        if (s.episode != null && !s.isPlaying) {
+            _state.update { it.copy(isPlaying = true, error = null) }
+        }
+        seq
+    }
+
+    /** Called when an external MediaSession client (Bluetooth/notification/Auto) pauses playback. */
+    fun onExternalPause(): Long = pauseImmediately()
+
+    /** Advances live loading status text if [seq] is still active. */
+    fun onLoadStage(seq: Long, stage: PlaybackLoadStage) = synchronized(lock) {
+        if (!isRequestActive(seq)) return
+        currentStage = stage
+        val loading = stage != PlaybackLoadStage.IDLE
+        _state.update { cur ->
+            cur.copy(
+                isPlaying = true,
+                isBuffering = loading,
+                isLoading = loading,
+                statusText = stage.statusText,
+                error = null,
+            )
+        }
+    }
+
+    /** Fills in episode/feed/chapters resolved off-thread if [seq] is still active. */
+    fun onEpisodeResolved(
+        seq: Long,
+        episode: Episode,
+        feed: Feed?,
+        chapters: List<Chapter>,
+        startPositionOverrideMs: Long? = null,
+    ) = synchronized(lock) {
+        if (!isRequestActive(seq)) return
+        _state.update { cur ->
+            val sameEp = cur.episode?.mediaId == episode.mediaId
+            val pos = startPositionOverrideMs?.coerceAtLeast(0L)
+                ?: if (sameEp && cur.positionMs > 0L) cur.positionMs
+                else if (episode.played) 0L
+                else episode.positionMs.coerceAtLeast(0L)
+            val dur = episode.effectiveDurationMs.takeIf { it > 0L }
+                ?: if (sameEp) cur.durationMs else 0L
+            val loading = currentStage != PlaybackLoadStage.IDLE
+            cur.copy(
+                episode = episode.copy(positionMs = pos, programmeDurationMs = dur),
+                feed = feed ?: cur.feed,
+                isPlaying = true,
+                isBuffering = loading,
+                isLoading = loading,
+                statusText = currentStage.statusText,
+                positionMs = pos,
+                durationMs = dur,
+                chapters = chapters,
+                adCutCount = maxOf(cur.adCutCount, episode.adCutCount),
+                adCutTotalMs = maxOf(cur.adCutTotalMs, episode.adCutTotalMs),
+                error = null,
+            )
+        }
+    }
+
+    /** Optimistically reflects a user seek/skip immediately on the calling thread. */
+    fun applyOptimisticPosition(positionMs: Long) = synchronized(lock) {
+        val clamped = positionMs.coerceAtLeast(0L)
+        _state.update { cur ->
+            val dur = cur.durationMs
+            val target = if (dur > 0L) clamped.coerceAtMost(dur) else clamped
+            cur.copy(
+                positionMs = target,
+                episode = cur.episode?.copy(positionMs = target),
+            )
+        }
+    }
+
+    /**
+     * Reconciles a service-side ExoPlayer snapshot with the coordinator's monotonic [activeSeq]
+     * and [desiredPlaying] intent. Stale callbacks from superseded/cancelled requests are dropped
+     * so UI never flickers back to Playing or Connecting after an instant Pause or episode switch.
+     */
+    fun updateFromService(
+        seq: Long,
+        snapshot: PlaybackStateUi,
+        playerPlayWhenReady: Boolean,
+        playerIsPlaying: Boolean,
+        playerPlaybackState: Int,
+        probingPreRoll: Boolean,
+        loadStage: PlaybackLoadStage,
+    ) = synchronized(lock) {
+        if (seq != activeSeq) {
+            // A newer user action (pause or another play) superseded this callback.
+            if (!desiredPlaying) {
+                // Keep UI strictly paused; only refresh position/metadata if same episode.
+                val cur = _state.value
+                if (cur.episode != null && snapshot.episode?.mediaId == cur.episode.mediaId) {
+                    _state.value = snapshot.copy(
+                        isPlaying = false,
+                        isBuffering = false,
+                        isLoading = false,
+                        statusText = null,
+                        error = null,
+                    )
+                }
+            }
+            return
+        }
+
+        if (snapshot.error != null) {
+            desiredPlaying = false
+            currentStage = PlaybackLoadStage.IDLE
+            _state.value = snapshot.copy(
+                isPlaying = false,
+                isBuffering = false,
+                isLoading = false,
+                statusText = null,
+            )
+            return
+        }
+
+        if (playerPlaybackState == Player.STATE_ENDED) {
+            desiredPlaying = false
+            currentStage = PlaybackLoadStage.IDLE
+            _state.value = snapshot.copy(
+                isPlaying = false,
+                isBuffering = false,
+                isLoading = false,
+                statusText = null,
+            )
+            return
+        }
+
+        if (!desiredPlaying || !playerPlayWhenReady) {
+            if (!playerPlayWhenReady) {
+                desiredPlaying = false
+            }
+            currentStage = PlaybackLoadStage.IDLE
+            _state.value = snapshot.copy(
+                isPlaying = false,
+                isBuffering = false,
+                isLoading = false,
+                statusText = null,
+            )
+            return
+        }
+
+        if (playerIsPlaying && playerPlaybackState == Player.STATE_READY && !probingPreRoll) {
+            currentStage = PlaybackLoadStage.IDLE
+            _state.value = snapshot.copy(
+                isPlaying = true,
+                isBuffering = false,
+                isLoading = false,
+                statusText = null,
+            )
+            return
+        }
+
+        // User wants playback and player is still connecting, fetching, scanning ads, or buffering.
+        val effectiveStage = when {
+            loadStage != PlaybackLoadStage.IDLE -> loadStage
+            probingPreRoll -> PlaybackLoadStage.SCANNING_ADS
+            playerPlaybackState == Player.STATE_BUFFERING -> PlaybackLoadStage.BUFFERING
+            currentStage != PlaybackLoadStage.IDLE -> currentStage
+            else -> PlaybackLoadStage.CONNECTING
+        }
+        currentStage = effectiveStage
+        _state.value = snapshot.copy(
+            isPlaying = true,
+            isBuffering = true,
+            isLoading = true,
+            statusText = effectiveStage.statusText,
+        )
+    }
+}

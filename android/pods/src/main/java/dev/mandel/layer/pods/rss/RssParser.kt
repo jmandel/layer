@@ -27,6 +27,7 @@ data class ParsedEpisode(
     val mediaUrl: String,
     val title: String,
     val summary: String,
+    val showNotesHtml: String = "",
     val imageUrl: String,
     val publishedAt: Long,
     val durationMs: Long,
@@ -93,7 +94,10 @@ object RssParser {
         var itemMediaUrl = ""
         var itemTitle = ""
         var itemSummary = ""
+        var itemSummaryRaw = ""
         var itemDescription = ""
+        var itemDescriptionRaw = ""
+        var itemContentEncodedRaw = ""
         var itemImageUrl = ""
         var itemPubDate = 0L
         var itemDurationMs = 0L
@@ -116,7 +120,10 @@ object RssParser {
                         itemMediaUrl = ""
                         itemTitle = ""
                         itemSummary = ""
+                        itemSummaryRaw = ""
                         itemDescription = ""
+                        itemDescriptionRaw = ""
+                        itemContentEncodedRaw = ""
                         itemImageUrl = ""
                         itemPubDate = 0L
                         itemDurationMs = 0L
@@ -212,12 +219,23 @@ object RssParser {
                                 depth--
                             }
                             local == "summary" && prefix == "itunes" -> {
-                                val s = cleanHtml(safeNextText(parser))
+                                val raw = safeNextText(parser).trim()
+                                if (raw.isNotEmpty() && itemSummaryRaw.isEmpty()) itemSummaryRaw = raw
+                                val s = cleanHtml(raw)
                                 if (s.isNotEmpty()) itemSummary = s
                                 depth--
                             }
-                            local == "description" || (local == "encoded" && prefix == "content") -> {
-                                val d = cleanHtml(safeNextText(parser))
+                            local == "encoded" && (prefix == "content" || parser.namespace?.contains("content") == true) -> {
+                                val raw = safeNextText(parser).trim()
+                                if (raw.isNotEmpty()) itemContentEncodedRaw = raw
+                                val d = cleanHtml(raw)
+                                if (d.isNotEmpty() && itemDescription.isEmpty()) itemDescription = d
+                                depth--
+                            }
+                            local == "description" -> {
+                                val raw = safeNextText(parser).trim()
+                                if (raw.isNotEmpty() && itemDescriptionRaw.isEmpty()) itemDescriptionRaw = raw
+                                val d = cleanHtml(raw)
                                 if (d.isNotEmpty() && itemDescription.isEmpty()) itemDescription = d
                                 depth--
                             }
@@ -249,6 +267,9 @@ object RssParser {
                             val epId = Keys.episode(itemGuid, itemMediaUrl)
                             if (epId != null) {
                                 val finalChapters = finalizeChapters(itemChapters, itemDurationMs)
+                                val rawShowNotes = itemContentEncodedRaw
+                                    .ifEmpty { itemDescriptionRaw }
+                                    .ifEmpty { itemSummaryRaw }
                                 episodes.add(
                                     ParsedEpisode(
                                         id = epId,
@@ -256,6 +277,7 @@ object RssParser {
                                         mediaUrl = itemMediaUrl,
                                         title = itemTitle.ifEmpty { "Untitled episode" },
                                         summary = (itemSummary.ifEmpty { itemDescription }).take(1200),
+                                        showNotesHtml = rawShowNotes,
                                         imageUrl = itemImageUrl.ifEmpty { feedImageUrl },
                                         publishedAt = itemPubDate,
                                         durationMs = itemDurationMs,

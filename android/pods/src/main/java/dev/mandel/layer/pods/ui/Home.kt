@@ -31,7 +31,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -361,7 +360,7 @@ private fun Welcome(a: Actions, home: HomeState) = Column(Modifier.fillMaxWidth(
     Text("Your shows, without the ads", style = MaterialTheme.typography.titleLarge)
     Spacer(Modifier.height(8.dp))
     Text(
-        if (home.sync.available) "Pods shares your AntennaPod subscriptions, positions and queue through Layer, so either app picks up where the other left off."
+        if (home.sync.available) "Pods shares your AntennaPod subscriptions, positions and played episodes through Layer, so either app picks up where the other left off."
         else "Layer isn't on this phone. Import an OPML export (or feeds.tsv), or add a show by its feed address.",
         style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
     )
@@ -385,7 +384,7 @@ private fun Welcome(a: Actions, home: HomeState) = Column(Modifier.fillMaxWidth(
 private fun AccessCard(a: Actions, modifier: Modifier) = OutlinedCard(modifier.fillMaxWidth()) {
     Row(Modifier.padding(start = 16.dp, end = 8.dp, top = 8.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
         Text(
-            "Sync positions and queue with AntennaPod", style = MaterialTheme.typography.bodyMedium,
+            "Sync positions with AntennaPod", style = MaterialTheme.typography.bodyMedium,
             modifier = Modifier.weight(1f),
         )
         TextButton(onClick = { a.act.requestLayer() }) { Text("Allow") }
@@ -395,9 +394,9 @@ private fun AccessCard(a: Actions, modifier: Modifier) = OutlinedCard(modifier.f
 @Composable
 private fun SearchList(a: Actions, r: SearchResults, home: HomeState, now: Long, bottom: PaddingValues) {
     val feedsById = remember(home.feeds) { home.feeds.associateBy { it.id } }
-    val playback by a.c.playbackState.collectAsState()
+    val playing = rememberNowPlaying(a.c)
     val display by a.c.episodeDisplayPrefs.collectAsState()
-    LazyColumn(contentPadding = bottom, modifier = Modifier.fillMaxSize().imePadding()) {
+    LazyColumn(contentPadding = bottom, modifier = Modifier.fillMaxSize()) {
         if (r.feeds.isEmpty() && r.episodes.isEmpty() && (r.query == a.vm.query.trim() || r.query == a.vm.query)) {
             item { Notice("No matches", if (a.vm.query.isBlank()) "No episodes match these filters" else "Nothing matches \"${a.vm.query}\"") }
         }
@@ -411,9 +410,9 @@ private fun SearchList(a: Actions, r: SearchResults, home: HomeState, now: Long,
             }
             items(r.episodes, key = { "se-" + it.mediaId }) { ep ->
                 val feed = feedsById[ep.feedId]
-                val current = playback.episode?.let { it.id == ep.id && it.feedId == ep.feedId } == true
                 EpisodeRow(
-                    a, ep, feed?.imageUrl, feed?.title ?: ep.showTitle, now, current, playback.isPlaying, display,
+                    a, ep, feed?.imageUrl, feed?.title ?: ep.showTitle, now, playing.isCurrent(ep), playing.playing, display,
+                    loading = playing.loading,
                     subtitle = listOf(feed?.title ?: ep.showTitle, Fmt.episodeMeta(ep, now, display = display)).filter { it.isNotBlank() }.joinToString(" · "),
                     selecting = false, selected = false, onSelect = null, fromShow = false,
                 )

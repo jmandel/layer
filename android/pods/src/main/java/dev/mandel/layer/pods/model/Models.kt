@@ -158,8 +158,6 @@ data class Episode(
     val downloadProgress: Float = 0f,
     val adCutCount: Int = 0,
     val adCutTotalMs: Long = 0L,
-    val inQueue: Boolean = false,
-    val queueIndex: Int = -1,
     val season: Int? = null,
     val episodeNumber: Int? = null,
 ) {
@@ -242,6 +240,8 @@ data class PlaybackStateUi(
     val feed: Feed? = null,
     val isPlaying: Boolean = false,
     val isBuffering: Boolean = false,
+    val isLoading: Boolean = false,
+    val statusText: String? = null,
     val positionMs: Long = 0L,
     val durationMs: Long = 0L,
     val speed: Float = 1.0f,
@@ -319,4 +319,17 @@ data class ShowDetailState(
     val episodes: List<Episode>,
     val isRefreshing: Boolean = false,
     val lastFetchError: String? = null,
+)
+
+data class EpisodeDetailState(
+    val episode: Episode,
+    val feed: Feed,
+    val chapters: List<Chapter> = emptyList(),
+    val showNotesHtml: String = "",
+    val isCurrent: Boolean = false,
+    val isPlaying: Boolean = false,
+    val isLoading: Boolean = false,
+    val statusText: String? = null,
+    val positionMs: Long = episode.positionMs,
+    val durationMs: Long = episode.effectiveDurationMs,
 )

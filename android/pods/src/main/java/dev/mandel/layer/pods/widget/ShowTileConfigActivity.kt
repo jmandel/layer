@@ -47,7 +47,7 @@ class ShowTileConfigActivity : ComponentActivity() {
     private var widgetId = AppWidgetManager.INVALID_APPWIDGET_ID
 
     enum class Mode(val label: String, val perShow: Boolean) {
-        LATEST("Latest", true), NEXT("Next unplayed", true), QUEUE("Up next", false), RESUME("Resume", false), SUGGESTED("Suggested", false)
+        LATEST("Latest", true), NEXT("Next unplayed", true), RESUME("Resume", false), SUGGESTED("Suggested", false)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -77,7 +77,6 @@ class ShowTileConfigActivity : ComponentActivity() {
         val home by c.homeState.collectAsState()
         val initial = when (current) {
             is PlayTarget.NextUnplayed -> Mode.NEXT
-            PlayTarget.Queue -> Mode.QUEUE
             PlayTarget.Resume -> Mode.RESUME
             PlayTarget.Suggested -> Mode.SUGGESTED
             else -> Mode.LATEST
@@ -112,7 +111,6 @@ class ShowTileConfigActivity : ComponentActivity() {
                 } else {
                     Text(
                         when (mode) {
-                            Mode.QUEUE -> "Plays the top of Up Next and shows its art."
                             Mode.RESUME -> "Picks up whatever you were last listening to, on any device."
                             else -> "Plays what you usually listen to at this hour of the week; the art follows along."
                         },
@@ -120,7 +118,7 @@ class ShowTileConfigActivity : ComponentActivity() {
                         modifier = Modifier.padding(20.dp),
                     )
                     Button(
-                        onClick = { save(when (mode) { Mode.QUEUE -> PlayTarget.Queue; Mode.RESUME -> PlayTarget.Resume; else -> PlayTarget.Suggested }) },
+                        onClick = { save(if (mode == Mode.RESUME) PlayTarget.Resume else PlayTarget.Suggested) },
                         modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp),
                     ) { Text("Add tile") }
                 }

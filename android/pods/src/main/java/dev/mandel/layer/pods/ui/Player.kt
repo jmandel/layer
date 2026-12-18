@@ -1,8 +1,8 @@
 package dev.mandel.layer.pods.ui
 
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
@@ -17,15 +18,11 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyListState
-import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.QueueMusic
 import androidx.compose.material.icons.filled.Bedtime
-import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.DragHandle
 import androidx.compose.material.icons.filled.Forward30
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
@@ -38,7 +35,6 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledIconButton
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -47,36 +43,31 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.key
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.toMutableStateList
 import androidx.compose.runtime.withFrameMillis
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.shadow
-import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.zIndex
 import dev.mandel.layer.pods.model.Chapter
-import dev.mandel.layer.pods.model.Episode
 import dev.mandel.layer.pods.model.PlaybackStateUi
 
 /**
@@ -97,53 +88,92 @@ fun rememberLivePosition(p: PlaybackStateUi): State<Long> = produceState(p.posit
 
 private fun PlaybackStateUi.duration(): Long = if (durationMs > 0) durationMs else episode?.effectiveDurationMs ?: 0L
 
-/** 64 dp, the same geometry as a row, with a 2 dp progress hairline on top. Tap opens the player. */
+/**
+ * The one persistent bottom bar. Left-thumb first: the 48 dp ⏸/▶ sits at the
+ * far left (a ring spins round it while a play is connecting, probing for ads
+ * or buffering), then art + title + live status (tap opens the full player),
+ * then −10 / +30 on the right. The 2 dp hairline on top is progress, or an
+ * indeterminate sweep while loading.
+ */
 @Composable
 fun MiniPlayer(a: Actions, p: PlaybackStateUi) {
     val ep = p.episode ?: return
-    val pos by rememberLivePosition(p)
+    // The live position is read only where it's drawn (hairline) or when the words change
+    // (a minute), so the bar doesn't recompose every frame while playing.
+    val pos = rememberLivePosition(p)
     val dur = p.duration()
+    val loading = Fmt.loading(p)
+    val subtitle by remember(p, pos) { derivedStateOf { Fmt.miniSubtitle(p, pos.value, dur) } }
     Surface(color = MaterialTheme.colorScheme.surfaceContainer, tonalElevation = 2.dp) {
         Column(Modifier.navigationBarsPadding()) {
-            Hairline(true, if (dur > 0) pos.toFloat() / dur else 0f, track = MaterialTheme.colorScheme.surfaceContainerHighest)
+            if (loading) Hairline(true, null, track = MaterialTheme.colorScheme.surfaceContainerHighest)
+            else ProgressHairline(pos, dur)
             Row(
-                Modifier.fillMaxWidth().height(64.dp).clickable(onClickLabel = "Open player") { a.vm.overlay = Overlay.Player }
-                    .padding(start = 16.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
+                Modifier.fillMaxWidth().height(64.dp).padding(start = 6.dp, end = 2.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Artwork(ep.imageUrl, p.feed?.title ?: ep.showTitle, Modifier.fillMaxHeight().aspectRatio(1f), fallbackUrl = p.feed?.imageUrl)
-                Spacer(Modifier.width(12.dp))
-                Column(Modifier.weight(1f)) {
-                    Text(ep.title, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    val sub = when {
-                        p.isBuffering -> "Loading…"
-                        p.canUndoAdSkip -> "Ad skipped"
-                        dur > 0 -> listOf(p.feed?.title ?: ep.showTitle, Fmt.words(dur - pos) + " left").filter { it.isNotBlank() }.joinToString(" · ")
-                        else -> p.feed?.title ?: ep.showTitle
+                PlayPauseButton(a, p, loading)
+                Row(
+                    Modifier.weight(1f).fillMaxHeight().clip(RoundedCornerShape(12.dp))
+                        .clickable(onClickLabel = "Open player") { a.vm.overlay = Overlay.Player }
+                        .padding(horizontal = 6.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Artwork(ep.imageUrl, p.feed?.title ?: ep.showTitle, Modifier.fillMaxHeight().aspectRatio(1f), fallbackUrl = p.feed?.imageUrl)
+                    Spacer(Modifier.width(10.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(ep.title, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(
+                            subtitle, style = MaterialTheme.typography.bodyMedium,
+                            color = if (loading) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1, overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                        )
                     }
-                    Text(sub, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
-                PlayPauseButton(a, p, Modifier.size(48.dp))
+                IconButton(onClick = { a.tick(); a.c.skipBackward() }) { Icon(Icons.Filled.Replay10, "Back 10 seconds") }
                 IconButton(onClick = { a.tick(); a.c.skipForward() }) { Icon(Icons.Filled.Forward30, "Forward 30 seconds") }
             }
         }
     }
 }
 
+/** 2 dp progress over the bar; position is read in the draw phase only. */
 @Composable
-private fun PlayPauseButton(a: Actions, p: PlaybackStateUi, modifier: Modifier) {
-    IconButton(onClick = { a.tick(); a.c.togglePlayPause() }, modifier = modifier) {
-        if (p.isBuffering) CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp)
-        else Icon(if (p.isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow, if (p.isPlaying) "Pause" else "Play", Modifier.size(30.dp))
+private fun ProgressHairline(pos: State<Long>, dur: Long) {
+    val fill = MaterialTheme.colorScheme.primary
+    val track = MaterialTheme.colorScheme.surfaceContainerHighest
+    Canvas(Modifier.fillMaxWidth().height(2.dp)) {
+        drawRect(track)
+        if (dur > 0) drawRect(fill, size = Size(size.width * (pos.value.toFloat() / dur).coerceIn(0f, 1f), size.height))
     }
 }
 
-/** Full player: art, programme-time scrubber, transport, speed/sleep/chapters, then Up Next. */
+/**
+ * ⏸/▶ as a filled 44 dp disc in a 52 dp target, with an indeterminate ring
+ * round it while loading. The glyph is what a tap does *now*: it shows ⏸ the
+ * moment Play is tapped (so Pause works mid-connect) and ▶ the moment Pause is.
+ */
+@Composable
+private fun PlayPauseButton(a: Actions, p: PlaybackStateUi, loading: Boolean) {
+    val playing = p.isPlaying || p.isLoading
+    Box(Modifier.size(52.dp), contentAlignment = Alignment.Center) {
+        if (loading) CircularProgressIndicator(Modifier.fillMaxSize(), strokeWidth = 2.5.dp)
+        FilledIconButton(onClick = { a.togglePlayPause() }, modifier = Modifier.size(44.dp)) {
+            Icon(if (playing) Icons.Filled.Pause else Icons.Filled.PlayArrow, if (playing) "Pause" else "Play", Modifier.size(28.dp))
+        }
+    }
+}
+
+/**
+ * Full player: art, titles (the episode title opens its page: notes and
+ * chapters), live status while loading, programme-time scrubber, transport,
+ * speed/sleep/chapters. Nothing plays after this episode ends.
+ */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun PlayerSheet(a: Actions) {
     val p by a.c.playbackState.collectAsState()
-    val queue by a.c.queue.collectAsState()
     val sheet = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val ep = p.episode
     LaunchedEffect(ep == null) { if (ep == null) a.dismiss() }
@@ -163,12 +193,19 @@ fun PlayerSheet(a: Actions) {
             }
             item(key = "titles") {
                 Column(Modifier.fillMaxWidth().padding(horizontal = 24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                    Text(ep.title, style = MaterialTheme.typography.titleLarge, textAlign = TextAlign.Center, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        ep.title, style = MaterialTheme.typography.titleLarge, textAlign = TextAlign.Center, maxLines = 2, overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.clip(RoundedCornerShape(8.dp)).clickable(onClickLabel = "Open episode") { a.openEpisode(ep) }.padding(4.dp),
+                    )
                     Text(
                         p.feed?.title ?: ep.showTitle, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.primary,
                         maxLines = 1, overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.clickable(onClickLabel = "Open show") { a.dismiss(); a.openShow(ep.feedId) }.padding(4.dp),
+                        modifier = Modifier.clip(RoundedCornerShape(8.dp)).clickable(onClickLabel = "Open show") { a.dismiss(); a.openShow(ep.feedId) }.padding(4.dp),
+                    )
+                    val status = if (Fmt.loading(p)) Fmt.miniSubtitle(p, 0L, 0L) else ""
+                    Text(
+                        status, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary, maxLines = 1,
+                        modifier = Modifier.height(20.dp).semantics { liveRegion = LiveRegionMode.Polite },
                     )
                 }
             }
@@ -178,24 +215,6 @@ fun PlayerSheet(a: Actions) {
             if (chaptersOpen && p.chapters.isNotEmpty()) {
                 item(key = "chapters") { Chapters(a, p) }
             }
-            item(key = "upnext") {
-                HorizontalDivider(Modifier.padding(top = 12.dp))
-                Row(Modifier.fillMaxWidth().padding(start = 24.dp, end = 12.dp, top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text("Up next", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
-                    if (queue.isNotEmpty()) TextButton(onClick = {
-                        val saved = queue.map { it.feedId to it.id }
-                        a.c.clearQueue()
-                        a.snack("Cleared Up Next", "Undo") { a.c.addToQueue(saved) }
-                    }) { Text("Clear") }
-                }
-            }
-            if (queue.isEmpty()) item(key = "qempty") {
-                Text(
-                    "Long-press any episode → Add to Up Next.", style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(horizontal = 24.dp, vertical = 12.dp),
-                )
-            }
-            queueItems(a, queue, listState)
             item(key = "end") { Spacer(Modifier.navigationBarsPadding().height(16.dp)) }
         }
     }
@@ -254,9 +273,12 @@ private fun Transport(a: Actions, p: PlaybackStateUi) {
         IconButton(onClick = { a.tick(); a.c.skipBackward() }, modifier = Modifier.size(64.dp)) {
             Icon(Icons.Filled.Replay10, "Back 10 seconds", Modifier.size(36.dp))
         }
-        FilledIconButton(onClick = { a.tick(); a.c.togglePlayPause() }, modifier = Modifier.size(80.dp)) {
-            if (p.isBuffering) CircularProgressIndicator(Modifier.size(32.dp), strokeWidth = 3.dp, color = MaterialTheme.colorScheme.onPrimary)
-            else Icon(if (p.isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow, if (p.isPlaying) "Pause" else "Play", Modifier.size(44.dp))
+        val playing = p.isPlaying || p.isLoading
+        Box(Modifier.size(92.dp), contentAlignment = Alignment.Center) {
+            if (Fmt.loading(p)) CircularProgressIndicator(Modifier.fillMaxSize(), strokeWidth = 3.dp)
+            FilledIconButton(onClick = { a.togglePlayPause() }, modifier = Modifier.size(80.dp)) {
+                Icon(if (playing) Icons.Filled.Pause else Icons.Filled.PlayArrow, if (playing) "Pause" else "Play", Modifier.size(44.dp))
+            }
         }
         IconButton(onClick = { a.tick(); a.c.skipForward() }, modifier = Modifier.size(64.dp)) {
             Icon(Icons.Filled.Forward30, "Forward 30 seconds", Modifier.size(36.dp))
@@ -318,75 +340,6 @@ private fun Chapters(a: Actions, p: PlaybackStateUi) {
                 Text(ch.title, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis,
                     fontWeight = if (here) FontWeight.SemiBold else FontWeight.Normal)
                 Text(Fmt.clock(ch.startMs), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
-        }
-    }
-}
-
-/**
- * Up Next with drag-to-reorder by the handle. The list reorders locally while
- * dragging and commits one move to the controller on release.
- */
-private fun androidx.compose.foundation.lazy.LazyListScope.queueItems(a: Actions, queue: List<Episode>, listState: LazyListState) {
-    item(key = "queue") { QueueList(a, queue, listState) }
-}
-
-@Composable
-private fun QueueList(a: Actions, queue: List<Episode>, listState: LazyListState) {
-    // Inside the sheet's LazyColumn the queue is short (tens, not thousands): a plain Column keeps drag math simple.
-    val items = remember(queue) { queue.toMutableStateList() }
-    var dragKey by remember { mutableStateOf<String?>(null) }
-    var dragFrom by remember { mutableStateOf(-1) }
-    var offset by remember { mutableFloatStateOf(0f) }
-    val heights = remember { HashMap<String, Int>() }
-    Column(Modifier.fillMaxWidth()) {
-        for (ep in items) key(ep.mediaId) {
-            // key(): the row's composition (and its drag gesture) moves with the item when the list reorders.
-            val key = ep.mediaId
-            val dragging = key == dragKey
-            Box(
-                Modifier
-                    .zIndex(if (dragging) 1f else 0f)
-                    .graphicsLayer { translationY = if (dragging) offset else 0f }
-                    .then(if (dragging) Modifier.shadow(6.dp) else Modifier)
-                    .background(MaterialTheme.colorScheme.surfaceContainerLow)
-                    .onSizeChanged { heights[key] = it.height },
-            ) {
-                TwoLineRow(
-                    title = ep.title,
-                    subtitle = listOf(ep.showTitle, if (ep.isInProgress) Fmt.left(ep) else Fmt.words(ep.effectiveDurationMs)).filter { it.isNotBlank() }.joinToString(" · "),
-                    onClick = { a.play(ep) }, onLongClick = { a.episodeSheet(ep, fromShow = false) },
-                    leading = { m -> Artwork(ep.imageUrl, ep.showTitle, m) },
-                ) {
-                    IconButton(onClick = { a.c.removeFromQueue(ep.feedId, ep.id) }) { Icon(Icons.Filled.Close, "Remove from Up Next", Modifier.size(20.dp)) }
-                    Icon(
-                        Icons.Filled.DragHandle, "Drag to reorder",
-                        Modifier.size(40.dp).padding(8.dp).pointerInput(key, queue) {
-                            detectDragGestures(
-                                onDragStart = { dragKey = key; dragFrom = items.indexOfFirst { it.mediaId == key }; offset = 0f; a.tick() },
-                                onDragEnd = {
-                                    val to = items.indexOfFirst { it.mediaId == key }
-                                    if (dragFrom >= 0 && to >= 0 && to != dragFrom) a.c.moveQueueItem(dragFrom, to)
-                                    dragKey = null; offset = 0f
-                                },
-                                onDragCancel = { dragKey = null; offset = 0f; items.clear(); items.addAll(queue) },
-                            ) { change, amount ->
-                                change.consume()
-                                offset += amount.y
-                                val idx = items.indexOfFirst { it.mediaId == key }
-                                val h = heights[key] ?: return@detectDragGestures
-                                if (offset > h / 2f && idx < items.lastIndex) {
-                                    val next = heights[items[idx + 1].mediaId] ?: h
-                                    items.add(idx + 1, items.removeAt(idx)); offset -= next
-                                } else if (offset < -h / 2f && idx > 0) {
-                                    val prev = heights[items[idx - 1].mediaId] ?: h
-                                    items.add(idx - 1, items.removeAt(idx)); offset += prev
-                                }
-                            }
-                        },
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
             }
         }
     }

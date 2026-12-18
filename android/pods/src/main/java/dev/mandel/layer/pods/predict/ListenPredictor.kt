@@ -39,7 +39,6 @@ object ListenPredictor {
         val showAffinity: Double,
         val orderFit: Double,
         val freshness: Double,
-        val queueBoost: Double,
     )
 
     data class PredictorWeights(
@@ -49,7 +48,6 @@ object ListenPredictor {
         val showAffinity: Double = 1.50,
         val orderFit: Double = 1.90,
         val freshness: Double = 1.30,
-        val queueBoost: Double = 2.00,
     ) {
         fun logit(f: FeatureVector): Double =
             bias +
@@ -57,8 +55,7 @@ object ListenPredictor {
                 timeSlotAffinity * f.timeSlotAffinity +
                 showAffinity * f.showAffinity +
                 orderFit * f.orderFit +
-                freshness * f.freshness +
-                queueBoost * f.queueBoost
+                freshness * f.freshness
 
         fun score(f: FeatureVector): Float = sigmoid(logit(f)).toFloat().coerceIn(0f, 1f)
 
@@ -91,7 +88,6 @@ object ListenPredictor {
                 showAffinity = stepFeature(showAffinity, p.showAffinity, features.showAffinity),
                 orderFit = stepFeature(orderFit, p.orderFit, features.orderFit),
                 freshness = stepFeature(freshness, p.freshness, features.freshness),
-                queueBoost = stepFeature(queueBoost, p.queueBoost, features.queueBoost),
             )
         }
 
@@ -102,7 +98,6 @@ object ListenPredictor {
             KEY_SHOW_AFFINITY to showAffinity,
             KEY_ORDER_FIT to orderFit,
             KEY_FRESHNESS to freshness,
-            KEY_QUEUE_BOOST to queueBoost,
         )
 
         companion object {
@@ -112,7 +107,6 @@ object ListenPredictor {
             const val KEY_SHOW_AFFINITY = "show_affinity"
             const val KEY_ORDER_FIT = "order_fit"
             const val KEY_FRESHNESS = "freshness"
-            const val KEY_QUEUE_BOOST = "queue_boost"
 
             const val MIN_BIAS = -5.0
             const val MAX_BIAS = 1.0
@@ -131,7 +125,6 @@ object ListenPredictor {
                     showAffinity = (map[KEY_SHOW_AFFINITY] ?: d.showAffinity).coerceIn(MIN_FEATURE_WEIGHT, MAX_FEATURE_WEIGHT),
                     orderFit = (map[KEY_ORDER_FIT] ?: d.orderFit).coerceIn(MIN_FEATURE_WEIGHT, MAX_FEATURE_WEIGHT),
                     freshness = (map[KEY_FRESHNESS] ?: d.freshness).coerceIn(MIN_FEATURE_WEIGHT, MAX_FEATURE_WEIGHT),
-                    queueBoost = (map[KEY_QUEUE_BOOST] ?: d.queueBoost).coerceIn(MIN_FEATURE_WEIGHT, MAX_FEATURE_WEIGHT),
                 )
             }
         }
@@ -173,11 +166,11 @@ object ListenPredictor {
             val showAff = computeShowAffinity(feed, episodes, usages, now)
 
             // Collect unique candidates for this feed:
-            // all in-progress + all queued + top 3 unplayed in detected show order
+            // all in-progress + top 3 unplayed in detected show order
             val candidateMap = LinkedHashMap<String, Episode>()
             for (ep in episodes) {
                 if (ep.played || ep.mediaUrl.isBlank() || ep.mediaId in dismissedMediaIds) continue
-                if (isInProgressCandidate(ep) || ep.inQueue) {
+                if (isInProgressCandidate(ep)) {
                     candidateMap[ep.mediaId] = ep
                 }
             }
@@ -215,14 +208,14 @@ object ListenPredictor {
         }
 
         // Apply gentle per-feed diversity decay for secondary unplayed episodes from the same show
-        // (never penalize in-progress or explicitly queued items)
+        // (never penalize in-progress items)
         val sortedRaw = allScored.sortedWith(
             compareByDescending<ScoredCandidate> { it.rawScore }
                 .thenByDescending { it.episode.publishedAt },
         )
         val feedExtraCount = HashMap<String, Int>()
         val finalList = sortedRaw.map { c ->
-            val adjustedScore = if (c.features.inProgress > 0.0 || c.features.queueBoost > 0.0) {
+            val adjustedScore = if (c.features.inProgress > 0.0) {
                 c.rawScore
             } else {
                 val seen = feedExtraCount[c.feed.id] ?: 0
@@ -518,20 +511,12 @@ object ListenPredictor {
 
         val freshness = computeFreshness(episode.publishedAt, feed.medianGapHours, now)
 
-        val queueBoost = if (episode.inQueue) {
-            val idx = episode.queueIndex.coerceAtLeast(0).coerceAtMost(10)
-            (1.0 - 0.5 * (idx / 10.0)).coerceIn(0.5, 1.0)
-        } else {
-            0.0
-        }
-
         return FeatureVector(
             inProgress = inProg,
             timeSlotAffinity = timeSlotAffinity,
             showAffinity = showAffinity,
             orderFit = orderFit,
             freshness = freshness,
-            queueBoost = queueBoost,
         )
     }
 
@@ -550,8 +535,6 @@ object ListenPredictor {
                 "In progress"
             }
         }
-        if (f.queueBoost >= 0.95) return "Up next in queue"
-        if (f.queueBoost > 0.0) return "In your queue"
         if (pattern == OrderPattern.SERIALIZED && f.orderFit >= 0.9) return "Next in series"
         if (f.timeSlotAffinity >= 0.50) return describeTimeSlot(now, zone)
         if (f.freshness >= 0.65 && f.showAffinity >= 0.50) return "New · top show"

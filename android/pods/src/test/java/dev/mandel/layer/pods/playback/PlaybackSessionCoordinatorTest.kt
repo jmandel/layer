@@ -1,0 +1,245 @@
+package dev.mandel.layer.pods.playback
+
+import androidx.media3.common.Player
+import dev.mandel.layer.pods.PodsControllerImpl
+import dev.mandel.layer.pods.model.Chapter
+import dev.mandel.layer.pods.model.Episode
+import dev.mandel.layer.pods.model.Feed
+import dev.mandel.layer.pods.model.PlaybackStateUi
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class PlaybackSessionCoordinatorTest {
+
+    private val feed = Feed(
+        id = "f1",
+        url = "https://example.com/rss",
+        title = "Hard Fork",
+        imageUrl = "https://example.com/art.jpg",
+    )
+
+    private val epA = Episode(
+        id = "epA",
+        feedId = "f1",
+        mediaUrl = "https://cdn.example.com/a.mp3",
+        title = "Episode A",
+        showTitle = "Hard Fork",
+        durationMs = 3_600_000L,
+        positionMs = 45_000L,
+    )
+
+    private val epB = Episode(
+        id = "epB",
+        feedId = "f1",
+        mediaUrl = "https://cdn.example.com/b.mp3",
+        title = "Episode B",
+        showTitle = "Hard Fork",
+        durationMs = 1_800_000L,
+        positionMs = 0L,
+    )
+
+    @Test
+    fun beginPlayRequestSetsOptimisticConnectingStateSynchronously() {
+        val coord = PlaybackSessionCoordinator()
+
+        val seq = coord.beginPlayRequest(epA, feed)
+        val s = coord.state.value
+
+        assertTrue(seq > 0L)
+        assertTrue(coord.isRequestActive(seq))
+        assertTrue(coord.shouldToggleToPause())
+        assertEquals(epA.id, s.episode?.id)
+        assertEquals(feed.id, s.feed?.id)
+        assertTrue(s.isPlaying)
+        assertTrue(s.isBuffering)
+        assertTrue(s.isLoading)
+        assertEquals("Connecting…", s.statusText)
+        assertEquals(45_000L, s.positionMs)
+        assertEquals(3_600_000L, s.durationMs)
+    }
+
+    @Test
+    fun liveStatusTextProgressesThroughStagesAndClearsWhenReadyAndPlaying() {
+        val coord = PlaybackSessionCoordinator()
+        val seq = coord.beginPlayRequest(epA, feed)
+        assertEquals("Connecting…", coord.state.value.statusText)
+
+        coord.onLoadStage(seq, PlaybackLoadStage.FETCHING_STREAM)
+        assertEquals("Fetching stream…", coord.state.value.statusText)
+        assertTrue(coord.state.value.isLoading)
+        assertTrue(coord.state.value.isPlaying)
+
+        coord.onLoadStage(seq, PlaybackLoadStage.SCANNING_ADS)
+        assertEquals("Scanning for ads…", coord.state.value.statusText)
+        assertTrue(coord.state.value.isLoading)
+
+        coord.onLoadStage(seq, PlaybackLoadStage.BUFFERING)
+        assertEquals("Buffering…", coord.state.value.statusText)
+        assertTrue(coord.state.value.isLoading)
+
+        // ExoPlayer reaches STATE_READY & isPlaying = true
+        coord.updateFromService(
+            seq = seq,
+            snapshot = coord.state.value.copy(positionMs = 46_000L),
+            playerPlayWhenReady = true,
+            playerIsPlaying = true,
+            playerPlaybackState = Player.STATE_READY,
+            probingPreRoll = false,
+            loadStage = PlaybackLoadStage.IDLE,
+        )
+        val ready = coord.state.value
+        assertTrue(ready.isPlaying)
+        assertFalse(ready.isBuffering)
+        assertFalse(ready.isLoading)
+        assertNull(ready.statusText)
+        assertEquals(46_000L, ready.positionMs)
+    }
+
+    @Test
+    fun instantPauseMidConnectCancelsInFlightPlayAndBlocksStaleCallbacks() {
+        val coord = PlaybackSessionCoordinator()
+        val playSeq = coord.beginPlayRequest(epA, feed)
+        coord.onLoadStage(playSeq, PlaybackLoadStage.SCANNING_ADS)
+        assertTrue(coord.shouldToggleToPause())
+
+        // User taps Pause while still scanning for ads!
+        val pauseSeq = coord.pauseImmediately()
+        assertTrue(pauseSeq > playSeq)
+        assertFalse(coord.isRequestActive(playSeq))
+        assertFalse(coord.isDesiredPlaying())
+        assertFalse(coord.shouldToggleToPause())
+
+        val paused = coord.state.value
+        assertFalse(paused.isPlaying)
+        assertFalse(paused.isBuffering)
+        assertFalse(paused.isLoading)
+        assertNull(paused.statusText)
+        assertEquals(epA.id, paused.episode?.id)
+
+        // Stale stage callback, episode resolution, and READY/isPlaying from old playSeq are ignored
+        coord.onLoadStage(playSeq, PlaybackLoadStage.BUFFERING)
+        coord.onEpisodeResolved(playSeq, epA, feed, emptyList())
+        coord.updateFromService(
+            seq = playSeq,
+            snapshot = PlaybackStateUi(episode = epA, feed = feed, isPlaying = true, positionMs = 45_500L, durationMs = 3_600_000L),
+            playerPlayWhenReady = true,
+            playerIsPlaying = true,
+            playerPlaybackState = Player.STATE_READY,
+            probingPreRoll = false,
+            loadStage = PlaybackLoadStage.IDLE,
+        )
+
+        val afterStale = coord.state.value
+        assertFalse(afterStale.isPlaying)
+        assertFalse(afterStale.isBuffering)
+        assertFalse(afterStale.isLoading)
+        assertNull(afterStale.statusText)
+    }
+
+    @Test
+    fun switchingEpisodeMidProbeSupersedesOlderRequest() {
+        val coord = PlaybackSessionCoordinator()
+        val seqA = coord.beginPlayRequest(epA, feed)
+        val seqB = coord.beginPlayRequest(epB, feed)
+
+        assertFalse(coord.isRequestActive(seqA))
+        assertTrue(coord.isRequestActive(seqB))
+        assertEquals(epB.id, coord.state.value.episode?.id)
+        assertEquals("Connecting…", coord.state.value.statusText)
+
+        // Late callback from Ep A cannot overwrite Ep B
+        coord.updateFromService(
+            seq = seqA,
+            snapshot = PlaybackStateUi(episode = epA, feed = feed, isPlaying = true),
+            playerPlayWhenReady = true,
+            playerIsPlaying = true,
+            playerPlaybackState = Player.STATE_READY,
+            probingPreRoll = false,
+            loadStage = PlaybackLoadStage.IDLE,
+        )
+        assertEquals(epB.id, coord.state.value.episode?.id)
+        assertEquals("Connecting…", coord.state.value.statusText)
+    }
+
+    @Test
+    fun stateEndedStopsCleanlyWithMetadataPreservedAndZeroAutoplay() {
+        val coord = PlaybackSessionCoordinator()
+        val seq = coord.beginPlayRequest(epA, feed)
+
+        coord.updateFromService(
+            seq = seq,
+            snapshot = PlaybackStateUi(episode = epA.copy(positionMs = 0L, played = true), feed = feed, positionMs = 0L, durationMs = 3_600_000L),
+            playerPlayWhenReady = false,
+            playerIsPlaying = false,
+            playerPlaybackState = Player.STATE_ENDED,
+            probingPreRoll = false,
+            loadStage = PlaybackLoadStage.IDLE,
+        )
+        val ended = coord.state.value
+        assertFalse(ended.isPlaying)
+        assertFalse(ended.isLoading)
+        assertFalse(ended.isBuffering)
+        assertNull(ended.statusText)
+        assertFalse(coord.isDesiredPlaying())
+        assertEquals(epA.id, ended.episode?.id)
+        assertEquals(0L, ended.positionMs)
+    }
+
+    @Test
+    fun buildEpisodeDetailStateReflectsLivePlaybackChaptersAndShowNotes() {
+        val storedChapters = listOf(Chapter(title = "Intro", startMs = 0L, endMs = 60_000L))
+        val liveChapters = listOf(
+            Chapter(title = "Intro", startMs = 0L, endMs = 60_000L),
+            Chapter(title = "Deep Dive", startMs = 60_000L, endMs = 600_000L),
+        )
+        val notesHtml = "<p>Full <a href=\"https://example.com\">show notes</a></p>"
+
+        val loadingPlayback = PlaybackStateUi(
+            episode = epA,
+            feed = feed,
+            isPlaying = true,
+            isBuffering = true,
+            isLoading = true,
+            statusText = "Scanning for ads…",
+            positionMs = 120_000L,
+            durationMs = 3_500_000L,
+            chapters = liveChapters,
+        )
+
+        // Matching episode receives live playing/loading/statusText/chapters/position
+        val activeDetail = PodsControllerImpl.buildEpisodeDetailState(
+            episode = epA,
+            feed = feed,
+            storedChapters = storedChapters,
+            showNotesHtml = notesHtml,
+            playback = loadingPlayback,
+        )
+        assertTrue(activeDetail.isCurrent)
+        assertTrue(activeDetail.isPlaying)
+        assertTrue(activeDetail.isLoading)
+        assertEquals("Scanning for ads…", activeDetail.statusText)
+        assertEquals(120_000L, activeDetail.positionMs)
+        assertEquals(3_500_000L, activeDetail.durationMs)
+        assertEquals(liveChapters, activeDetail.chapters)
+        assertEquals(notesHtml, activeDetail.showNotesHtml)
+
+        // Different episode stays inactive with its own stored position & chapters
+        val otherDetail = PodsControllerImpl.buildEpisodeDetailState(
+            episode = epB,
+            feed = feed,
+            storedChapters = storedChapters,
+            showNotesHtml = notesHtml,
+            playback = loadingPlayback,
+        )
+        assertFalse(otherDetail.isCurrent)
+        assertFalse(otherDetail.isPlaying)
+        assertFalse(otherDetail.isLoading)
+        assertNull(otherDetail.statusText)
+        assertEquals(0L, otherDetail.positionMs)
+        assertEquals(1_800_000L, otherDetail.durationMs)
+        assertEquals(storedChapters, otherDetail.chapters)
+    }
+}

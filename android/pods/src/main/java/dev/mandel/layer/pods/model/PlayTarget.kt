@@ -11,7 +11,6 @@ sealed interface PlayTarget {
     data class Latest(val feedId: String) : PlayTarget
     data class NextUnplayed(val feedId: String) : PlayTarget
     data class SpecificEpisode(val feedId: String, val episodeId: String) : PlayTarget
-    data object Queue : PlayTarget
     data object Resume : PlayTarget
     data object Suggested : PlayTarget
 
@@ -19,7 +18,6 @@ sealed interface PlayTarget {
         is Latest -> "latest:$feedId"
         is NextUnplayed -> "next:$feedId"
         is SpecificEpisode -> "ep:$feedId:$episodeId"
-        Queue -> "queue"
         Resume -> "resume"
         Suggested -> "suggested"
     }
@@ -35,8 +33,7 @@ sealed interface PlayTarget {
         fun decode(raw: String?): PlayTarget? {
             if (raw.isNullOrBlank()) return null
             return when {
-                raw == "queue" -> Queue
-                raw == "resume" -> Resume
+                raw == "resume" || raw == "queue" -> Resume
                 raw == "suggested" -> Suggested
                 raw.startsWith("latest:") -> raw.removePrefix("latest:").takeIf { it.isNotEmpty() }?.let(::Latest)
                 raw.startsWith("next:") -> raw.removePrefix("next:").takeIf { it.isNotEmpty() }?.let(::NextUnplayed)

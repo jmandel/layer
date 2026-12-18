@@ -61,6 +61,47 @@ class RssAndOpmlParserTest {
     }
 
     @Test
+    fun preservesUntruncatedRawShowNotesHtmlPreferringContentEncoded() {
+        val longBody = "<p>Intro with <a href=\"https://example.com/ref\">link</a>.</p>" +
+            "<p>" + "Detailed show note text. ".repeat(100) + "</p>"
+        val xml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <rss version="2.0"
+                 xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd"
+                 xmlns:content="http://purl.org/rss/1.0/modules/content/">
+              <channel>
+                <title>Notes Show</title>
+                <item>
+                  <title>Ep 1</title>
+                  <guid>n1</guid>
+                  <enclosure url="https://cdn.example.com/1.mp3" type="audio/mpeg" />
+                  <itunes:summary>Short summary</itunes:summary>
+                  <description>&lt;p&gt;Description fallback&lt;/p&gt;</description>
+                  <content:encoded><![CDATA[$longBody]]></content:encoded>
+                </item>
+                <item>
+                  <title>Ep 2</title>
+                  <guid>n2</guid>
+                  <enclosure url="https://cdn.example.com/2.mp3" type="audio/mpeg" />
+                  <description><![CDATA[<p>See <a href="https://example.org">site</a></p>]]></description>
+                </item>
+              </channel>
+            </rss>
+        """.trimIndent()
+
+        val feed = RssParser.parse(xml)
+        assertEquals(2, feed.episodes.size)
+        val ep1 = feed.episodes[0]
+        assertEquals("Short summary", ep1.summary)
+        assertEquals(longBody, ep1.showNotesHtml)
+        assertTrue(ep1.showNotesHtml.length > 1200)
+        assertTrue(ep1.showNotesHtml.contains("<a href=\"https://example.com/ref\">link</a>"))
+
+        val ep2 = feed.episodes[1]
+        assertEquals("<p>See <a href=\"https://example.org\">site</a></p>", ep2.showNotesHtml)
+    }
+
+    @Test
     fun parsesOpmlAndFeedsTsv() {
         val opml = """
             <opml version="2.0">

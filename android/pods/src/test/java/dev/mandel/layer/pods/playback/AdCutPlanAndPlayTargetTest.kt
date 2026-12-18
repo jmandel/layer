@@ -75,12 +75,13 @@ class AdCutPlanAndPlayTargetTest {
             PlayTarget.Latest("feed123"),
             PlayTarget.NextUnplayed("feed123"),
             PlayTarget.SpecificEpisode("feed123", "ep456"),
-            PlayTarget.Queue,
             PlayTarget.Resume,
             PlayTarget.Suggested,
         )
         for (t in targets) {
             assertEquals(t, PlayTarget.decode(t.encode()))
         }
+        // Legacy saved widget/shortcut target "queue" safely decodes to Resume
+        assertEquals(PlayTarget.Resume, PlayTarget.decode("queue"))
     }
 }

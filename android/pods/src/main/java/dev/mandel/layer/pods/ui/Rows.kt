@@ -24,6 +24,11 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -31,6 +36,9 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -41,6 +49,26 @@ import dev.mandel.layer.pods.model.DownloadState
 import dev.mandel.layer.pods.model.Episode
 import dev.mandel.layer.pods.model.EpisodeDisplayPrefs
 import dev.mandel.layer.pods.model.Feed
+import dev.mandel.layer.pods.model.PodsController
+
+/**
+ * Just what a list row needs from playback: which episode, and whether a tap
+ * on its ▶ would pause. Derived, so position ticks (every frame, every 500 ms)
+ * never recompose a list; only a change of episode or play state does.
+ */
+@Immutable
+data class NowPlaying(val mediaId: String?, val playing: Boolean, val loading: Boolean) {
+    fun isCurrent(ep: Episode) = mediaId == ep.mediaId
+}
+
+@Composable
+fun rememberNowPlaying(c: PodsController): NowPlaying {
+    val p = c.playbackState.collectAsState()
+    val now by remember(p) {
+        derivedStateOf { p.value.let { NowPlaying(it.episode?.mediaId, it.isPlaying || it.isLoading, Fmt.loading(it)) } }
+    }
+    return now
+}
 
 /** A show in List mode (and in search): art, title, activity line, unplayed count. Tap opens it. */
 @Composable
@@ -74,13 +102,15 @@ fun CountBadge(n: Int, modifier: Modifier = Modifier, onArt: Boolean = false) = 
         .padding(horizontal = if (onArt) 6.dp else 7.dp, vertical = if (onArt) 1.dp else 2.dp),
 )
 
-/** Play/pause glyph inside a progress ring: how far in, and what a tap does. */
+/** Play/pause glyph inside a progress ring: how far in, and what a tap does. [loading] spins the ring. */
 @Composable
-fun PlayRing(fraction: Float, playing: Boolean, size: Dp = 36.dp) {
+fun PlayRing(fraction: Float, playing: Boolean, size: Dp = 36.dp, loading: Boolean = false) {
     val track = MaterialTheme.colorScheme.outlineVariant
     val fill = MaterialTheme.colorScheme.primary
     Box(Modifier.size(size), contentAlignment = Alignment.Center) {
-        Canvas(Modifier.fillMaxSize()) {
+        if (loading) {
+            CircularProgressIndicator(Modifier.fillMaxSize(), strokeWidth = 2.5.dp, trackColor = track)
+        } else Canvas(Modifier.fillMaxSize()) {
             val w = 2.5.dp.toPx()
             val inset = w / 2
             val arcSize = Size(this.size.width - w, this.size.height - w)
@@ -89,6 +119,21 @@ fun PlayRing(fraction: Float, playing: Boolean, size: Dp = 36.dp) {
         }
         Icon(if (playing) Icons.Filled.Pause else Icons.Filled.PlayArrow, null, Modifier.size(size * 0.55f), tint = fill)
     }
+}
+
+/**
+ * A row's explicit ▶/⏸: a full 48 dp target around the progress ring, so
+ * the one thing that makes sound is a deliberate tap (the rest of the row
+ * opens the episode page).
+ */
+@Composable
+fun RowPlayButton(fraction: Float, playing: Boolean, loading: Boolean, title: String, onClick: () -> Unit) {
+    Box(
+        Modifier.size(48.dp).clip(CircleShape)
+            .clickable(role = Role.Button, onClickLabel = if (playing) "Pause" else "Play", onClick = onClick)
+            .semantics { contentDescription = (if (playing) "Pause " else "Play ") + title },
+        contentAlignment = Alignment.Center,
+    ) { PlayRing(fraction, playing, loading = loading) }
 }
 
 /**
@@ -118,7 +163,8 @@ fun OfflineBadge(ep: Episode, onPin: (() -> Unit)?) {
 }
 
 /**
- * One episode: on a show page, in search, in the archive. Tap plays; long-press is the action sheet.
+ * One episode: on a show page, in search, in the archive. Tap opens the
+ * episode page; the ▶ button plays (or pauses); long-press is the action sheet.
  * [display] is the global Episode display prefs (number, date, size, art, description lines).
  * Non-[interactive] rows are previews: they draw, but taps do nothing.
  */
@@ -131,6 +177,8 @@ fun EpisodeRow(
     selecting: Boolean, selected: Boolean, onSelect: (() -> Unit)?, fromShow: Boolean,
     modifier: Modifier = Modifier,
     interactive: Boolean = true,
+    /** This is the current episode and a play is in flight (connecting, probing, buffering). */
+    loading: Boolean = false,
 ) {
     val snippet = if (display.descriptionLines > 0) Snippets.of(ep.summary) else ""
     TwoLineRow(
@@ -141,16 +189,16 @@ fun EpisodeRow(
             when {
                 !interactive -> {}
                 selecting && onSelect != null -> onSelect()
-                current -> a.vm.overlay = Overlay.Player
-                else -> a.play(ep)
+                else -> a.openEpisode(ep)
             }
         },
         onLongClick = if (interactive) ({ a.episodeSheet(ep, fromShow) }) else null,
-        onClickLabel = if (selecting) "Select" else if (current) "Open player" else "Play",
+        onClickLabel = if (selecting) "Select" else "Open episode",
         leading = { m ->
             SelectableArt(
                 if (display.showEpisodeArt) ep.imageUrl else null, feedArt, showTitle, selected, selecting, m,
-                onSelect.takeIf { interactive },
+                // Selecting starts from long-press → Select, never from a stray tap on the art.
+                onSelect.takeIf { interactive && selecting },
             )
         },
         below = if (snippet.isEmpty()) null else ({
@@ -160,9 +208,12 @@ fun EpisodeRow(
             )
         }),
     ) {
-        OfflineBadge(ep, onPin = if (selecting || !interactive) null else ({ a.pin(ep) }))
-        Spacer(Modifier.width(6.dp))
-        PlayRing(ep.progressFraction, playing = current && playing)
+        // Indicator only: "Keep" is on the episode page and the long-press sheet, away from ▶.
+        OfflineBadge(ep, onPin = null)
+        Spacer(Modifier.width(4.dp))
+        val isPlaying = current && playing
+        if (interactive) RowPlayButton(ep.progressFraction, isPlaying, current && loading, ep.title) { a.play(ep) }
+        else Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) { PlayRing(ep.progressFraction, playing = isPlaying) }
     }
 }
 
@@ -189,7 +240,7 @@ object Snippets {
     private val WS = Regex("""\s+""")
 }
 
-/** Art that turns into a check when selected; tapping the art starts selecting. */
+/** Art that turns into a check when selected; while selecting, tapping it toggles. */
 @Composable
 private fun SelectableArt(
     url: String?, fallback: String?, title: String, selected: Boolean, selecting: Boolean,

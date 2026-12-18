@@ -19,6 +19,8 @@ enum class HomeTab(val label: String) { FEEDS("Feeds"), FOR_YOU("For You") }
 sealed interface Screen {
     data object Home : Screen
     data class Show(val feedId: String) : Screen
+    /** One episode: notes, chapters, actions. Rows open it; their ▶ button plays instead. */
+    data class EpisodeDetail(val feedId: String, val episodeId: String) : Screen
     data object Archived : Screen
 }
 
@@ -87,7 +89,20 @@ class UiModel : ViewModel() {
 
     fun open(s: Screen) {
         clearSelection()
-        if (s == Screen.Home) { stack.clear(); stack.add(Screen.Home) } else stack.add(s)
+        when {
+            s == Screen.Home -> { stack.clear(); stack.add(Screen.Home) }
+            s == top -> {} // a double tap doesn't stack the same page twice
+            else -> stack.add(s)
+        }
+    }
+
+    /**
+     * A show from an episode page: when that show is the page just below, go
+     * back to it (keeping its scroll) instead of stacking a second copy.
+     */
+    fun openShowFrom(feedId: String) {
+        val below = stack.getOrNull(stack.lastIndex - 1)
+        if (top is Screen.EpisodeDetail && below == Screen.Show(feedId)) back() else open(Screen.Show(feedId))
     }
 
     /** Back: selection first, then search, then the screen stack, then For You → Feeds. False when there's nothing to undo here. */

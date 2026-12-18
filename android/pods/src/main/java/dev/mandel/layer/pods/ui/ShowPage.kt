@@ -23,7 +23,6 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.automirrored.filled.PlaylistAdd
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DoneAll
 import androidx.compose.material.icons.filled.Download
@@ -63,8 +62,9 @@ import kotlinx.coroutines.withContext
 
 /**
  * One show: a compact header (art, cadence, ⟳, settings) over every episode we
- * have ever seen for it, newest first. Tap plays, long-press acts, tapping
- * the art selects (the selection bar takes the mini-player's place).
+ * have ever seen for it, newest first. Tap opens the episode, ▶ plays,
+ * long-press acts (incl. Select; the selection bar then takes the
+ * mini-player's place).
  *
  * Never blank: opening a show asks for its feed if it has never loaded, and
  * an empty list always says why (loading, failed with Retry, or truly empty
@@ -74,9 +74,9 @@ import kotlinx.coroutines.withContext
 @Composable
 fun ShowScreen(a: Actions, feedId: String, bottom: PaddingValues) {
     val state by remember(feedId) { a.c.observeShow(feedId) }.collectAsState(null)
-    val playback by a.c.playbackState.collectAsState()
+    val now = rememberNowPlaying(a.c)
     val display by a.c.episodeDisplayPrefs.collectAsState()
-    val now = rememberMinute()
+    val minute = rememberMinute()
     val vm = a.vm
     val s = state
     val refresh = { a.tick(); a.c.refreshFeed(feedId) }
@@ -123,11 +123,11 @@ fun ShowScreen(a: Actions, feedId: String, bottom: PaddingValues) {
                     }
                 }
                 items(s.episodes, key = { it.id }) { ep ->
-                    val current = playback.episode?.let { it.id == ep.id && it.feedId == ep.feedId } == true
                     EpisodeRow(
-                        a, ep, s.feed.imageUrl, s.feed.title, now, current, playback.isPlaying, display,
+                        a, ep, s.feed.imageUrl, s.feed.title, minute, now.isCurrent(ep), now.playing, display,
                         selecting = selecting, selected = selecting && ep.id in vm.selected,
                         onSelect = { a.tick(); vm.toggleSelect(feedId, ep.id) }, fromShow = true,
+                        loading = now.loading,
                     )
                 }
             }
@@ -215,11 +215,6 @@ fun SelectionBar(a: Actions, feedId: String) {
                 val todo = chosen.filter { it.downloadState != DownloadState.DOWNLOADED }.map { it.feedId to it.id }
                 if (todo.size > 5) vm.overlay = Overlay.ConfirmDownload(feedId, todo, all = false)
                 else { a.c.enqueueDownloads(todo); a.snack(if (todo.size == 1) "Downloading 1 episode" else "Downloading ${todo.size} episodes") }
-                vm.clearSelection()
-            }
-            BarAction(Icons.AutoMirrored.Filled.PlaylistAdd, "Queue") {
-                a.c.addToQueue(pairs)
-                a.snack(if (pairs.size == 1) "Added to Up Next" else "Added ${pairs.size} to Up Next")
                 vm.clearSelection()
             }
             BarAction(if (allPlayed) Icons.Filled.RemoveDone else Icons.Filled.DoneAll, if (allPlayed) "Unplayed" else "Played") {

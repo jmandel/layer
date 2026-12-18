@@ -40,13 +40,13 @@ import dev.mandel.layer.pods.model.PredictionsState
 
 /**
  * For You: what the on-device predictor thinks you'll play next, best first.
- * Tap plays at once; the bolt/pin says it's ready offline; long-press has
- * "Keep download" and "Not now" (which teaches the predictor).
+ * Tap opens the episode, ▶ plays at once; the bolt/pin says it's ready
+ * offline; long-press has "Keep download" and "Not now" (which teaches the predictor).
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ForYouPane(a: Actions, p: PredictionsState, now: Long, bottom: PaddingValues) {
-    val playback by a.c.playbackState.collectAsState()
+    val playing = rememberNowPlaying(a.c)
     PullToRefreshBox(isRefreshing = false, onRefresh = { a.tick(); a.c.refreshAll(expedited = true) }) {
         LazyColumn(state = a.vm.forYouList, contentPadding = bottom, modifier = Modifier.fillMaxSize()) {
             if (p.predictions.isEmpty()) item(key = "empty") {
@@ -57,13 +57,12 @@ fun ForYouPane(a: Actions, p: PredictionsState, now: Long, bottom: PaddingValues
             }
             items(p.predictions, key = { "p-" + it.episode.mediaId }) { pe ->
                 val ep = pe.episode
-                val current = playback.episode?.let { it.id == ep.id && it.feedId == ep.feedId } == true
-                val fraction = if (current && playback.durationMs > 0) (playback.positionMs.toFloat() / playback.durationMs).coerceIn(0f, 1f) else ep.progressFraction
-                PredictionRow(a, pe, current && playback.isPlaying, fraction, Modifier.animateItem())
+                val current = playing.isCurrent(ep)
+                PredictionRow(a, pe, current && playing.playing, current && playing.loading, ep.progressFraction, Modifier.animateItem())
             }
             if (p.predictions.isNotEmpty()) item(key = "hint") {
                 Text(
-                    "Ranked on this phone from what you play and when. Long-press for Not now.",
+                    "Ranked on this phone from what you play and when. Long-press for Keep or Not now.",
                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
                 )
@@ -73,7 +72,7 @@ fun ForYouPane(a: Actions, p: PredictionsState, now: Long, bottom: PaddingValues
 }
 
 @Composable
-private fun PredictionRow(a: Actions, p: PredictedEpisode, playing: Boolean, fraction: Float, modifier: Modifier) {
+private fun PredictionRow(a: Actions, p: PredictedEpisode, playing: Boolean, loading: Boolean, fraction: Float, modifier: Modifier) {
     val ep = p.episode
     val reasonColor = MaterialTheme.colorScheme.primary
     val show = p.feed.title.ifBlank { ep.showTitle }
@@ -87,14 +86,14 @@ private fun PredictionRow(a: Actions, p: PredictedEpisode, playing: Boolean, fra
     TwoLineRow(
         title = ep.title, subtitle = Fmt.predictionLine(p), subtitleStyled = styled, modifier = modifier,
         description = "${ep.title}, ${Fmt.predictionLine(p)}, ${Fmt.offline(ep)}",
-        onClick = { a.play(ep) },
+        onClick = { a.openEpisode(ep) },
         onLongClick = { a.episodeSheet(ep, fromShow = false, predicted = true) },
-        onClickLabel = if (playing) "Pause" else "Play",
+        onClickLabel = "Open episode",
         leading = { m -> Artwork(ep.imageUrl, show, m, fallbackUrl = p.feed.imageUrl) },
     ) {
-        OfflineBadge(ep, onPin = { a.pin(ep) })
-        Spacer(Modifier.width(6.dp))
-        PlayRing(fraction, playing = playing)
+        OfflineBadge(ep, onPin = null)
+        Spacer(Modifier.width(4.dp))
+        RowPlayButton(fraction, playing, loading, ep.title) { a.play(ep) }
     }
 }
 

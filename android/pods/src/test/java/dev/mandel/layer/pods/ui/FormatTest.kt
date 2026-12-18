@@ -8,6 +8,7 @@ import dev.mandel.layer.pods.model.DownloadOrigin
 import dev.mandel.layer.pods.model.FeedSortMode
 import dev.mandel.layer.pods.model.FeedViewMode
 import dev.mandel.layer.pods.model.HomeState
+import dev.mandel.layer.pods.model.PlaybackStateUi
 import dev.mandel.layer.pods.model.LayerSyncState
 import dev.mandel.layer.pods.model.PredictedEpisode
 import dev.mandel.layer.pods.model.PredictiveCacheStatus
@@ -252,5 +253,62 @@ class FormatTest {
         val imported = HomeState(feeds = (1..79).map { feed.copy(id = "f$it") })
         assertEquals(HomeStatus("79 shows haven't loaded yet", action = "Refresh"), Fmt.homeStatus(imported, now, zone))
         assertEquals(HomeStatus("1 show hasn't loaded yet", action = "Refresh"), Fmt.homeStatus(home.copy(feeds = home.feeds + feed.copy(id = "f3")), now, zone))
+    }
+
+    // ---- episode page, mini-player, show notes ----
+
+    private val e = Episode(id = "e1", feedId = "f1", mediaUrl = "https://x/e1.mp3", title = "Ep", showTitle = "Up First", publishedAt = now - 2 * day)
+
+    @Test fun episodeDetailMetaListsEveryFact() {
+        val full = e.copy(durationMs = 62 * min, season = 2, episodeNumber = 14, fileSizeBytes = 48L * 1024 * 1024, adCutCount = 2, adCutTotalMs = 220_000)
+        assertEquals(listOf("Dec 15, 2026", "1 h 2 min", "S2 E14", "48 MB", "2 ads removed · 3:40"), Fmt.episodeDetailMeta(full, zone))
+        val started = full.copy(positionMs = 30 * min, season = null, episodeNumber = null, fileSizeBytes = 0, adCutCount = 0)
+        assertEquals(listOf("Dec 15, 2026", "32 min left of 1 h 2 min"), Fmt.episodeDetailMeta(started, zone))
+        assertEquals(listOf("Played"), Fmt.episodeDetailMeta(e.copy(publishedAt = 0, played = true), zone))
+    }
+
+    @Test fun playLabelSaysWhatATapDoes() {
+        assertEquals("Play", Fmt.playLabel(e, current = false, playing = false))
+        assertEquals("Resume", Fmt.playLabel(e.copy(durationMs = hour, positionMs = 20 * min), current = false, playing = false))
+        assertEquals("Resume", Fmt.playLabel(e, current = true, playing = false))
+        assertEquals("Pause", Fmt.playLabel(e, current = true, playing = true))
+    }
+
+    @Test fun miniSubtitleShowsLiveStatusWhileLoading() {
+        val p = PlaybackStateUi(episode = e, isPlaying = true, isLoading = true, statusText = "Scanning for ads…")
+        assertEquals(true, Fmt.loading(p))
+        assertEquals("Scanning for ads…", Fmt.miniSubtitle(p, 0, hour))
+        assertEquals("Connecting…", Fmt.miniSubtitle(p.copy(statusText = null), 0, hour))
+        // Buffering mid-play also counts as loading; a paused, buffered player does not.
+        val buffering = PlaybackStateUi(episode = e, isPlaying = true, isBuffering = true)
+        assertEquals("Buffering…", Fmt.miniSubtitle(buffering, 0, hour))
+        assertEquals(false, Fmt.loading(buffering.copy(isPlaying = false)))
+        // Playing: show and time left.
+        assertEquals("Up First · 40 min left", Fmt.miniSubtitle(PlaybackStateUi(episode = e, isPlaying = true), 20 * min, hour))
+        assertEquals("Ad skipped", Fmt.miniSubtitle(PlaybackStateUi(episode = e, isPlaying = true, canUndoAdSkip = true), 20 * min, hour))
+    }
+
+    @Test fun linksInPlainNotes() {
+        val t = "Sponsor: https://example.com/deal. More at www.npr.org/upfirst, or (see https://en.wikipedia.org/wiki/Foo_(bar))."
+        val l = Fmt.links(t)
+        assertEquals(listOf("https://example.com/deal", "https://www.npr.org/upfirst", "https://en.wikipedia.org/wiki/Foo_(bar)"), l.map { it.url })
+        assertEquals("https://example.com/deal", t.substring(l[0].start, l[0].end))
+        assertEquals("www.npr.org/upfirst", t.substring(l[1].start, l[1].end))
+        assertEquals(emptyList<Fmt.Link>(), Fmt.links("no links here, just text"))
+    }
+
+    @Test fun timestampsInNotes() {
+        val t = "(0:00) Intro\n12:34 Interview\n1:02:03 Outro · ratio 3:1 · v1.2:30 · 99:75"
+        assertEquals(listOf(0L, (12 * 60 + 34) * 1000L, ((60 + 2) * 60 + 3) * 1000L), Fmt.timestamps(t).map { it.ms })
+        val first = Fmt.timestamps(t)[1]
+        assertEquals("12:34", t.substring(first.start, first.end))
+    }
+
+    @Test fun tidyRangesDropsImagesAndBlankRuns() {
+        fun tidy(s: String) = Fmt.tidyRanges(s).joinToString("") { s.substring(it.first, it.last + 1) }
+        assertEquals("Hello\n\nWorld", tidy("\n \uFFFC\nHello\n\n\n \n\nWorld\n\n"))
+        assertEquals("a\nb", tidy("a\nb"))
+        assertEquals("a b", tidy("a\uFFFC b"))
+        assertEquals("", tidy(" \n\uFFFC "))
     }
 }

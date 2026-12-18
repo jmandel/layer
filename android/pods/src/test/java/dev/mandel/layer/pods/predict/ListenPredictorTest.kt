@@ -197,7 +197,7 @@ class ListenPredictorTest {
     }
 
     @Test
-    fun ranksInProgressAndQueueAtTopAndRespectsDismissals() {
+    fun ranksInProgressAtTopAndRespectsDismissals() {
         val now = ZonedDateTime.of(2026, 12, 18, 8, 0, 0, 0, zone).toInstant().toEpochMilli()
         val f1 = Feed(id = "f1", url = "u1", title = "Show 1", medianGapHours = 168.0)
         val f2 = Feed(id = "f2", url = "u2", title = "Show 2", medianGapHours = 168.0)
@@ -207,9 +207,9 @@ class ListenPredictorTest {
             id = "e1", feedId = "f1", mediaUrl = "https://f1/1.mp3", title = "Halfway",
             publishedAt = now - 3 * dayMs, durationMs = 3_600_000L, positionMs = 2_520_000L, playedAt = now - hourMs,
         )
-        val queued = Episode(
-            id = "e2", feedId = "f2", mediaUrl = "https://f2/2.mp3", title = "Queued",
-            publishedAt = now - 2 * dayMs, durationMs = 1_800_000L, inQueue = true, queueIndex = 0,
+        val fresh = Episode(
+            id = "e2", feedId = "f2", mediaUrl = "https://f2/2.mp3", title = "Fresh",
+            publishedAt = now - 2 * hourMs, durationMs = 1_800_000L,
         )
         val dismissed = Episode(
             id = "e3", feedId = "f3", mediaUrl = "https://f3/3.mp3", title = "Dismissed",
@@ -218,7 +218,7 @@ class ListenPredictorTest {
 
         val preds = ListenPredictor.predict(
             feeds = listOf(f1, f2, f3),
-            episodesByFeed = mapOf("f1" to listOf(inProg), "f2" to listOf(queued), "f3" to listOf(dismissed)),
+            episodesByFeed = mapOf("f1" to listOf(inProg), "f2" to listOf(fresh), "f3" to listOf(dismissed)),
             usageByFeed = emptyMap(),
             dismissedMediaIds = setOf(dismissed.mediaId),
             now = now,
@@ -229,7 +229,7 @@ class ListenPredictorTest {
         assertEquals("e1", preds[0].episode.id)
         assertEquals("In progress · 18m left", preds[0].reason)
         assertEquals("e2", preds[1].episode.id)
-        assertEquals("Up next in queue", preds[1].reason)
+        assertFalse(preds[1].reason.contains("queue", ignoreCase = true))
         assertFalse(preds.any { it.episode.id == "e3" })
     }
 
@@ -241,7 +241,6 @@ class ListenPredictorTest {
             showAffinity = 0.8,
             orderFit = 1.0,
             freshness = 0.7,
-            queueBoost = 0.0,
         )
         val w0 = ListenPredictor.PredictorWeights.DEFAULT
         val s0 = w0.score(features)
@@ -263,7 +262,7 @@ class ListenPredictorTest {
         }
         for (w in listOf(wHi, wLo)) {
             assertTrue(w.bias in ListenPredictor.PredictorWeights.MIN_BIAS..ListenPredictor.PredictorWeights.MAX_BIAS)
-            for (v in listOf(w.inProgress, w.timeSlotAffinity, w.showAffinity, w.orderFit, w.freshness, w.queueBoost)) {
+            for (v in listOf(w.inProgress, w.timeSlotAffinity, w.showAffinity, w.orderFit, w.freshness)) {
                 assertTrue("weight $v out of bounds", v in ListenPredictor.PredictorWeights.MIN_FEATURE_WEIGHT..ListenPredictor.PredictorWeights.MAX_FEATURE_WEIGHT)
             }
             // Round-trip through SQLite map

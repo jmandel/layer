@@ -195,4 +195,38 @@ class DbMigrationTest {
             db.delete()
         }
     }
+
+    @Test
+    fun migrateV3ToV4AddsShowNotesHtmlColumnWithoutLosingRows() {
+        val db = File.createTempFile("pods-v4-", ".db")
+        try {
+            val v3Sql = buildString {
+                for (stmt in PodsDbSchema.V3_CREATE_STATEMENTS) {
+                    append(stmt).append(";\n")
+                }
+                append(
+                    """
+                    INSERT INTO feeds(id, url, title, added_at) VALUES ('f1', 'https://a/rss', 'Show', 1000);
+                    INSERT INTO episodes(feed_id, id, media_url, title, summary)
+                    VALUES ('f1', 'ep1', 'https://a/1.mp3', 'Ep 1', 'Plain summary');
+                    """.trimIndent(),
+                )
+            }
+            runSqlite(db, v3Sql)
+
+            runSqlite(db, PodsDbSchema.MIGRATE_V3_TO_V4_STATEMENTS.joinToString(";\n") + ";\n")
+
+            val before = runSqlite(db, "SELECT id, summary, show_notes_html FROM episodes WHERE id = 'ep1';")
+            assertEquals("ep1|Plain summary|", before)
+
+            runSqlite(
+                db,
+                "UPDATE episodes SET show_notes_html = '<p>Full <a href=\"https://example.com\">notes</a></p>' WHERE id = 'ep1';",
+            )
+            val after = runSqlite(db, "SELECT show_notes_html FROM episodes WHERE id = 'ep1';")
+            assertEquals("<p>Full <a href=\"https://example.com\">notes</a></p>", after)
+        } finally {
+            db.delete()
+        }
+    }
 }
