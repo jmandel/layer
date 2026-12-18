@@ -182,11 +182,19 @@ fun PodsRoot(act: MainActivity) {
     // What the right half picks from while nothing is opened; ids only, so refresh ticks don't reach Root.
     val home = c.homeState.collectAsState()
     val feeds by remember { derivedStateOf { home.value.feeds.map { it.id } } }
+    val recent = c.recentState.collectAsState()
+    val recentScreens by remember {
+        derivedStateOf {
+            val (started, done) = recentSections(recent.value.episodes)
+            (started + done).map { Screen.EpisodeDetail(it.episode.feedId, it.episode.id) }
+        }
+    }
     val predictions = c.predictionsState.collectAsState()
     val predicted by remember {
         derivedStateOf { predictions.value.predictions.map { Screen.EpisodeDetail(it.episode.feedId, it.episode.id) } }
     }
     val playingFeed by remember { derivedStateOf { pb.value.episode?.feedId } }
+    val playingEpisode by remember { derivedStateOf { pb.value.episode?.let { Screen.EpisodeDetail(it.feedId, it.id) } } }
 
     // The gesture bar's height, minus whatever the keyboard already covers (imePadding below takes that).
     val navPad = WindowInsets.navigationBars.exclude(WindowInsets.ime).asPaddingValues().calculateBottomPadding()
@@ -199,7 +207,7 @@ fun PodsRoot(act: MainActivity) {
     Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) { BoxWithConstraints(Modifier.fillMaxSize().imePadding()) {
         val split = Split.isSplit(maxWidth.value)
         val stack = vm.stack.toList()
-        val panes = if (split) vm.panes(feeds, predicted, playingFeed) else null
+        val panes = if (split) vm.panes(feeds, predicted, playingFeed, recentScreens, playingEpisode) else null
         val left = panes?.left
         val main = if (panes != null) panes.right else stack.last()
         SideEffect {

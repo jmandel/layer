@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
@@ -47,7 +48,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.Sort
 import androidx.compose.material.icons.automirrored.rounded.ViewList
-import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.GridView
@@ -114,9 +114,10 @@ fun rememberMinute(): Long {
 }
 
 /**
- * Home: the pill search, one compact controls row (Feeds | For You, then
- * sort + Tiles/List, or the Smart Cache pill), and the chosen pane. Typing
- * replaces both panes with search across shows and every episode.
+ * Home: the pill search, the three-tab pill (Feeds | Recent | For You) with
+ * the current tab's controls (sort + Tiles/List on Feeds, Smart Cache pill on
+ * For You, clean direct list on Recent), and the chosen pane. Typing replaces
+ * all panes with search across shows and every episode.
  * [detail] is what the right half shows when unfolded; its tile or row is marked.
  */
 @OptIn(FlowPreview::class)
@@ -124,6 +125,7 @@ fun rememberMinute(): Long {
 fun HomeScreen(a: Actions, bottom: PaddingValues, detail: Screen? = null) {
     val vm = a.vm
     val home by a.c.homeState.collectAsState()
+    val recent by a.c.recentState.collectAsState()
     val predictions by a.c.predictionsState.collectAsState()
     val now = rememberMinute()
 
@@ -204,6 +206,11 @@ fun HomeScreen(a: Actions, bottom: PaddingValues, detail: Screen? = null) {
                         else -> null
                     },
                 )
+                HomeTab.RECENT -> RecentPane(
+                    a, recent, now, bottom,
+                    onRefresh = refreshHome,
+                    detail = detail,
+                )
                 HomeTab.FOR_YOU -> ForYouPane(
                     a, predictions, home.refresh.active || predictions.isRefreshing, now, bottom,
                     onRefresh = refreshHome,
@@ -235,123 +242,119 @@ private fun FilterChips(vm: UiModel) {
 // ---- controls row ----
 
 /**
- * Feeds | For You on the left; the current pane's own controls on the right.
- * Under 380 dp (half a Fold, the narrowest phones) everything still fits one
- * line: tighter segments, and Tiles/List as one button that shows what a tap
- * switches to. Only the sort's label can give way, and only at large text.
+ * Three-tab pill (Feeds | Recent | For You) on its own equal-width row with the
+ * active tab's controls cleanly underneath; collapses onto a single row at >= 540 dp.
+ * Guarantees zero text clipping or squishing across 336 dp (half an unfolded Fold)
+ * and 360–412 dp (folded cover screen).
  */
 @Composable
 private fun ControlsRow(a: Actions, home: HomeState, p: PredictionsState) = BoxWithConstraints(Modifier.fillMaxWidth()) {
+    val pad = Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, top = 2.dp, bottom = 6.dp)
+    if (maxWidth >= 540.dp) Row(pad, verticalAlignment = Alignment.CenterVertically) {
+        HomeTabs(a, Modifier.width(320.dp))
+        Spacer(Modifier.width(12.dp))
+        Row(
+            Modifier.weight(1f),
+            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+            verticalAlignment = Alignment.CenterVertically,
+        ) { TabControls(a, home, p) }
+    } else Column(pad) {
+        HomeTabs(a, Modifier.fillMaxWidth())
+        if (a.vm.tab != HomeTab.RECENT) Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) { TabControls(a, home, p) }
+    }
+}
+
+@Composable
+private fun HomeTabs(a: Actions, modifier: Modifier) {
     val vm = a.vm
-    val narrow = maxWidth < 380.dp
-    Row(
-        Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, top = 2.dp, bottom = 6.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        SegPill(HomeTab.entries, vm.tab, { if (vm.tab != it) { a.tick(); vm.selectTab(it) } }, label = { it.label }, compact = narrow) { t, sel ->
-            if (t == HomeTab.FOR_YOU) Icon(
-                Icons.Rounded.AutoAwesome, null, Modifier.padding(end = if (narrow) 4.dp else 6.dp).size(16.dp),
-                tint = if (sel) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            Text(
-                t.label, style = MaterialTheme.typography.labelLarge, maxLines = 1,
-                color = if (sel) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
-        Spacer(Modifier.width(if (narrow) 6.dp else 8.dp))
-        Row(Modifier.weight(1f), horizontalArrangement = Arrangement.End, verticalAlignment = Alignment.CenterVertically) {
-            when (vm.tab) {
-                HomeTab.FEEDS -> if (narrow) {
-                    SortChip(home.sortMode, Modifier.weight(1f, fill = false), narrow = true) { a.tick(); a.c.setFeedSortMode(it) }
-                    Spacer(Modifier.width(2.dp))
-                    ViewModeButton(home.viewMode) { a.tick(); a.c.setFeedViewMode(it) }
-                } else {
-                    SortChip(home.sortMode) { a.tick(); a.c.setFeedSortMode(it) }
-                    Spacer(Modifier.width(8.dp))
-                    SegPill(FeedViewMode.entries, home.viewMode, { if (it != home.viewMode) { a.tick(); a.c.setFeedViewMode(it) } }, label = { it.label }, compact = true) { m, sel ->
-                        Icon(
-                            if (m == FeedViewMode.TILES) Icons.Rounded.GridView else Icons.AutoMirrored.Rounded.ViewList, null, Modifier.size(20.dp),
-                            tint = if (sel) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                }
-                HomeTab.FOR_YOU -> CachePill(p, short = narrow) { a.appSettings(focusSmartCache = true) }
+    SegPill(
+        HomeTab.entries, vm.tab, { if (vm.tab != it) { a.tick(); vm.selectTab(it) } },
+        label = { it.label }, modifier = modifier, fill = true, compact = true,
+    ) { t, sel ->
+        Text(
+            t.label, style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis,
+            color = if (sel) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+}
+
+@Composable
+private fun RowScope.TabControls(a: Actions, home: HomeState, p: PredictionsState) {
+    when (a.vm.tab) {
+        HomeTab.FEEDS -> {
+            // Only the sort label gives way, and only at very large text.
+            SortChip(home.sortMode, Modifier.weight(1f, fill = false)) { a.tick(); a.c.setFeedSortMode(it) }
+            SegPill(
+                FeedViewMode.entries, home.viewMode,
+                { if (it != home.viewMode) { a.tick(); a.c.setFeedViewMode(it) } },
+                label = { it.label }, compact = true,
+            ) { m, sel ->
+                Icon(
+                    if (m == FeedViewMode.TILES) Icons.Rounded.GridView else Icons.AutoMirrored.Rounded.ViewList,
+                    null, Modifier.size(20.dp),
+                    tint = if (sel) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
         }
+        HomeTab.RECENT -> {}
+        HomeTab.FOR_YOU -> CachePill(p) { a.appSettings(focusSmartCache = true) }
     }
 }
 
-/** Tiles/List as one 42 dp tonal disc in a 48 dp target; the glyph is the view a tap switches to. */
-@Composable
-private fun ViewModeButton(mode: FeedViewMode, onChange: (FeedViewMode) -> Unit) {
-    val other = if (mode == FeedViewMode.TILES) FeedViewMode.LIST else FeedViewMode.TILES
-    Box(
-        Modifier.size(48.dp).clip(CircleShape).clickable(role = Role.Button) { onChange(other) },
-        contentAlignment = Alignment.Center,
-    ) {
-        Box(
-            Modifier.size(42.dp).clip(CircleShape).background(MaterialTheme.colorScheme.surfaceContainerHigh),
-            contentAlignment = Alignment.Center,
-        ) {
-            Icon(
-                if (other == FeedViewMode.TILES) Icons.Rounded.GridView else Icons.AutoMirrored.Rounded.ViewList,
-                "Show as ${other.label.lowercase()}", Modifier.size(20.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
-    }
-}
-
-/** A row of segments in one rounded track; the selected one fills with secondaryContainer. Each segment has a >=48 dp touch target. */
+/** A row of segments in one rounded track; the selected one fills with secondaryContainer. Each segment has a >=48 dp touch target. [fill]: equal widths across [modifier]. */
 @Composable
 private fun <T> SegPill(
     options: List<T>, selected: T, onSelect: (T) -> Unit, label: (T) -> String,
-    compact: Boolean = false, content: @Composable (T, Boolean) -> Unit,
+    modifier: Modifier = Modifier, fill: Boolean = false, compact: Boolean = false,
+    content: @Composable (T, Boolean) -> Unit,
 ) {
     val trackColor = MaterialTheme.colorScheme.surfaceContainerHigh
-    Box(
-        Modifier.heightIn(min = 48.dp)
+    Row(
+        modifier.heightIn(min = 48.dp)
             .drawBehind {
                 val trackH = 42.dp.toPx().coerceAtMost(size.height)
-                val top = (size.height - trackH) / 2f
                 drawRoundRect(
                     color = trackColor,
-                    topLeft = Offset(0f, top),
+                    topLeft = Offset(0f, (size.height - trackH) / 2f),
                     size = Size(size.width, trackH),
                     cornerRadius = CornerRadius(trackH / 2f),
                 )
-            },
-        contentAlignment = Alignment.Center,
+            }
+            .padding(horizontal = 3.dp),
+        verticalAlignment = Alignment.CenterVertically,
     ) {
-        Row(Modifier.padding(horizontal = 3.dp), verticalAlignment = Alignment.CenterVertically) {
-            for (o in options) {
-                val sel = o == selected
-                val bg by animateColorAsState(if (sel) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent, tween(180), label = "seg")
-                Box(
-                    Modifier
-                        .heightIn(min = 48.dp)
-                        .widthIn(min = 48.dp)
+        for (o in options) {
+            val sel = o == selected
+            val bg by animateColorAsState(if (sel) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent, tween(180), label = "seg")
+            Box(
+                (if (fill) Modifier.weight(1f) else Modifier.widthIn(min = 48.dp))
+                    .heightIn(min = 48.dp)
+                    .clip(CircleShape)
+                    .selectable(selected = sel, role = Role.Tab, onClick = { onSelect(o) })
+                    .semantics { contentDescription = label(o) },
+                contentAlignment = Alignment.Center,
+            ) {
+                Row(
+                    (if (fill) Modifier.fillMaxWidth() else Modifier)
+                        .heightIn(min = 36.dp)
                         .clip(CircleShape)
-                        .selectable(selected = sel, role = Role.Tab, onClick = { onSelect(o) })
-                        .semantics { contentDescription = label(o) },
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Row(
-                        Modifier
-                            .height(36.dp)
-                            .clip(CircleShape)
-                            .background(bg)
-                            .padding(horizontal = if (compact) 10.dp else 14.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) { content(o, sel) }
-                }
+                        .background(bg)
+                        .padding(horizontal = if (compact) 10.dp else 14.dp),
+                    horizontalArrangement = Arrangement.Center,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) { content(o, sel) }
             }
         }
     }
 }
 
-/** "A–Z ▾": one tap opens the four sorts; the current one is checked. 48 dp touch target around a sleek 42 dp chip. */
+/** "A–Z": one tap opens the four sorts; the current one is checked. 48 dp touch target around a sleek 42 dp chip. */
 @Composable
-private fun SortChip(mode: FeedSortMode, modifier: Modifier = Modifier, narrow: Boolean = false, onSort: (FeedSortMode) -> Unit) {
+private fun SortChip(mode: FeedSortMode, modifier: Modifier = Modifier, onSort: (FeedSortMode) -> Unit) {
     var open by remember { mutableStateOf(false) }
     Box(modifier) {
         Box(
@@ -362,12 +365,12 @@ private fun SortChip(mode: FeedSortMode, modifier: Modifier = Modifier, narrow: 
             contentAlignment = Alignment.Center,
         ) {
             Row(
-                Modifier.height(42.dp).clip(CircleShape).background(MaterialTheme.colorScheme.surfaceContainerHigh)
-                    .padding(start = if (narrow) 10.dp else 12.dp, end = if (narrow) 10.dp else 14.dp),
+                Modifier.heightIn(min = 42.dp).clip(CircleShape).background(MaterialTheme.colorScheme.surfaceContainerHigh)
+                    .padding(start = 12.dp, end = 14.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Icon(Icons.AutoMirrored.Rounded.Sort, null, Modifier.size(if (narrow) 16.dp else 18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
-                Spacer(Modifier.width(if (narrow) 4.dp else 6.dp))
+                Icon(Icons.AutoMirrored.Rounded.Sort, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                Spacer(Modifier.width(6.dp))
                 Text(
                     mode.label, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurface,
                     maxLines = 1, overflow = TextOverflow.Ellipsis,

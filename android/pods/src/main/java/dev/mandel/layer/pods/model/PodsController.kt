@@ -15,6 +15,7 @@ import kotlinx.coroutines.flow.StateFlow
  */
 interface PodsController {
     val homeState: StateFlow<HomeState>
+    val recentState: StateFlow<RecentState>
     val predictionsState: StateFlow<PredictionsState>
     val playbackState: StateFlow<PlaybackStateUi>
     val downloadsState: StateFlow<DownloadsActivityState>
@@ -36,6 +37,7 @@ interface PodsController {
     // Synchronous snapshots for AppWidgetProvider & launcher shortcuts (safe on background/widget threads)
     fun getFeedSnapshot(feedId: String): Feed?
     fun getAllFeedsSnapshot(): List<Feed>
+    fun getRecentSnapshot(limit: Int = 3): List<RecentEpisode> = emptyList()
     fun getTopSuggestedSnapshot(limit: Int = 3): List<PredictedEpisode>
     fun getPlaybackSnapshot(): PlaybackStateUi
 

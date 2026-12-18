@@ -61,7 +61,7 @@ fun ForYouPane(
             if (p.predictions.isEmpty()) item(key = "empty", contentType = "empty") {
                 PaneState(
                     title = if (refreshing) "Updating suggestions…" else "Nothing to suggest yet",
-                    subtitle = "Pods learns on this phone from what you play and when. Listen to a few episodes and your next ones show up here.",
+                    subtitle = "Pods learns on this phone from what you play and when. Episodes you've already started are in Recent.",
                     modifier = Modifier.fillMaxWidth().fillParentMaxHeight(0.65f),
                     spinner = refreshing,
                 )
@@ -70,13 +70,13 @@ fun ForYouPane(
                 val ep = pe.episode
                 val current = playing.isCurrent(ep)
                 PredictionRow(
-                    a, pe, current, current && playing.playing, current && playing.loading, ep.progressFraction, Modifier.animateItem(),
+                    a, pe, current, current && playing.playing, current && playing.loading, Modifier.animateItem(),
                     active = detail == Screen.EpisodeDetail(ep.feedId, ep.id),
                 )
             }
             if (p.predictions.isNotEmpty()) item(key = "hint", contentType = "hint") {
                 Text(
-                    "Ranked on this phone from what you play and when. Long-press for Keep or Not now.",
+                    "Episodes you haven't started, ranked on this phone from what you play and when. Long-press for Keep or Not now.",
                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
                 )
@@ -87,7 +87,7 @@ fun ForYouPane(
 
 @Composable
 private fun PredictionRow(
-    a: Actions, p: PredictedEpisode, current: Boolean, playing: Boolean, loading: Boolean, fraction: Float, modifier: Modifier, active: Boolean,
+    a: Actions, p: PredictedEpisode, current: Boolean, playing: Boolean, loading: Boolean, modifier: Modifier, active: Boolean,
 ) {
     val ep = p.episode
     val reasonColor = MaterialTheme.colorScheme.primary
@@ -112,7 +112,7 @@ private fun PredictionRow(
             onCancel = { a.cancelDownload(ep) }, onRetry = { a.tick(); a.c.retryDownload(ep.feedId, ep.id) },
         )
         if (current) LiveRowPlayButton(a, ep, playing, loading)
-        else RowPlayButton(fraction, playing, loading, ep.title) { a.play(ep) }
+        else RowPlayButton(0f, playing, loading, ep.title) { a.play(ep) }
     }
 }
 

@@ -34,6 +34,7 @@ import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.RadioButtonUnchecked
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -41,10 +42,14 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -75,6 +80,7 @@ import dev.mandel.layer.pods.model.Episode
 import dev.mandel.layer.pods.model.EpisodeDetailState
 import dev.mandel.layer.pods.model.PlaybackStateUi
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
 
@@ -117,7 +123,7 @@ fun EpisodeScreen(a: Actions, feedId: String, episodeId: String, bottom: Padding
                 // Unfolded there's no page worth keeping on the right, so the show itself takes its place.
                 action = "Go to show", onAction = { if (beside == null) a.openShowFromEpisode(feedId, episodeId) else a.openShow(feedId) },
             )
-            is Load.Ready -> Body(a, l.s, playback, bottom)
+            is Load.Ready -> key(l.s.episode.mediaId) { Body(a, l.s, playback, bottom) }
         }
     }
 }
@@ -232,7 +238,8 @@ private fun Progress(ep: Episode, current: Boolean, p: PlaybackStateUi) {
 @Composable
 private fun ActionRow(a: Actions, ep: Episode, current: Boolean, playing: Boolean) = BoxWithConstraints(Modifier.fillMaxWidth()) {
     val half = Split.isHalfPane(maxWidth.value)
-    val tile = if (half) 52.dp else 64.dp
+    val tight = half || (ep.isAutoCached && maxWidth < 400.dp)
+    val tile = if (tight) 52.dp else 64.dp
     val pair = listOf(ep.feedId to ep.id)
     Row(
         Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
@@ -240,13 +247,13 @@ private fun ActionRow(a: Actions, ep: Episode, current: Boolean, playing: Boolea
     ) {
         Button(
             onClick = { a.play(ep) }, modifier = Modifier.weight(1f).heightIn(min = 56.dp),
-            contentPadding = if (half) PaddingValues(start = 10.dp, end = 14.dp) else PaddingValues(start = 16.dp, end = 20.dp),
+            contentPadding = if (tight) PaddingValues(start = 10.dp, end = 14.dp) else PaddingValues(start = 16.dp, end = 20.dp),
         ) {
             Icon(if (playing) Icons.Rounded.Pause else Icons.Rounded.PlayArrow, null, Modifier.size(26.dp))
-            Spacer(Modifier.width(if (half) 6.dp else 8.dp))
+            Spacer(Modifier.width(if (tight) 6.dp else 8.dp))
             val label = Fmt.playLabel(ep, current, playing)
             val extra = when {
-                playing || half && (ep.isAutoCached || ep.isInProgress) -> ""
+                playing || tight && (ep.isAutoCached || ep.isInProgress) -> ""
                 ep.isInProgress -> Fmt.left(ep)
                 !current -> Fmt.words(ep.effectiveDurationMs)
                 else -> ""
@@ -350,41 +357,85 @@ private fun seekOrPlay(a: Actions, ep: Episode, ms: Long, current: Boolean, play
     } else a.c.playEpisodeAt(ep.feedId, ep.id, ms)
 }
 
+/** Rendered notes and the exact sources they came from, so an old parse never speaks for new text. */
+private class ParsedNotes(val html: String, val summary: String, val text: AnnotatedString)
+
 /**
  * The full notes: the feed's HTML (paragraphs, lists, live links), or the
- * plain summary with its web addresses linked. Timestamps ("12:34") seek.
- * Parsed off the main thread, once per text, so opening a long page never janks.
+ * summary (HTML or plain) with its web addresses linked. Timestamps ("12:34") seek.
+ * Parsed off the main thread, once per source pair, so opening a long page never janks
+ * and never lies "no show notes" while SQLite or a feed refresh is still hydrating.
  */
 @Composable
 private fun ShowNotes(a: Actions, s: EpisodeDetailState, current: Boolean, playing: Boolean) {
     val ep = s.episode
+    val html = s.showNotesHtml
+    val summary = ep.summary
     val linkColor = MaterialTheme.colorScheme.primary
     val styles = remember(linkColor) { TextLinkStyles(SpanStyle(color = linkColor, textDecoration = TextDecoration.Underline)) }
     val stamp = remember(linkColor) { TextLinkStyles(SpanStyle(color = linkColor, fontWeight = FontWeight.Medium)) }
     // The latest play state for timestamp taps, without re-parsing the notes when it changes.
     val state = remember { PlayRef() }
     state.current = current; state.playing = playing
-    // Frame 0: show plain summary immediately if available (no main-thread HTML parsing), then upgrade in place.
-    val initialPlain = remember(ep.mediaId) {
-        Snippets.peek(ep.summary)?.takeIf { it.isNotEmpty() }?.let { AnnotatedString(it) }
-    }
-    val notes by produceState<AnnotatedString?>(initialPlain, s.showNotesHtml, ep.summary, styles) {
-        val parsed = withContext(Dispatchers.Default) {
-            buildNotes(s.showNotesHtml, ep.summary, styles, stamp) { ms -> seekOrPlay(a, ep, ms, state.current, state.playing) }
+
+    val parsed by produceState<ParsedNotes?>(null, html, summary, styles) {
+        value = withContext(Dispatchers.Default) {
+            ParsedNotes(
+                html,
+                summary,
+                buildNotes(html, summary, styles, stamp) { ms -> seekOrPlay(a, ep, ms, state.current, state.playing) },
+            )
         }
-        value = parsed
     }
-    val text = notes
-    when {
-        text == null -> Spacer(Modifier.height(48.dp))
-        text.isEmpty() -> Text(
+    val settled = parsed?.takeIf { it.html == html && it.summary == summary }?.text
+    val body = Fmt.showNotesBody(
+        html = html,
+        summary = summary,
+        parsed = settled,
+        loaded = s.showNotesLoaded,
+        refreshing = s.isFeedRefreshing,
+        lastRefreshAt = s.feed.lastRefreshAt,
+        canAutoRefresh = s.canAutoRefresh,
+        mediaUrl = ep.mediaUrl,
+    )
+    when (body) {
+        ShowNotesBody.CONTENT -> {
+            // The last rendered text stays up until its replacement is ready; before any, a bounded plain preview.
+            val rendered = settled ?: parsed?.text?.takeIf { it.isNotEmpty() }
+            val text = rendered ?: remember(html, summary) {
+                AnnotatedString(Fmt.notesPreview(html).ifEmpty { Fmt.notesPreview(summary) })
+            }
+            if (text.isEmpty()) Spacer(Modifier.height(48.dp))
+            else Text(
+                text, style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurface,
+                modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 16.dp),
+            )
+        }
+        // One call site, so going from local to feed loading never restarts the spinner.
+        ShowNotesBody.LOADING_LOCAL, ShowNotesBody.LOADING_FEED ->
+            NotesLoading(wait = body == ShowNotesBody.LOADING_LOCAL)
+        ShowNotesBody.EMPTY -> Text(
             "This episode has no show notes.", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
         )
-        else -> Text(
-            text, style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurface,
-            modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 16.dp),
-        )
+    }
+}
+
+/** [wait]: hold back 120 ms so a fast local WAL read never flashes. The height is reserved either way. */
+@Composable
+private fun NotesLoading(wait: Boolean) {
+    var elapsed by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) { delay(120); elapsed = true }
+    Row(
+        Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(horizontal = 16.dp)
+            .semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Polite },
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (!wait || elapsed) {
+            CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Spacer(Modifier.width(12.dp))
+            Text("Loading show notes…", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
     }
 }
 
@@ -393,22 +444,26 @@ private class PlayRef { var current = false; var playing = false }
 private fun buildNotes(
     html: String, summary: String, links: TextLinkStyles, stamps: TextLinkStyles, onStamp: (Long) -> Unit,
 ): AnnotatedString {
-    val base: AnnotatedString = when {
-        html.isNotBlank() && html.indexOf('<') >= 0 -> tidy(AnnotatedString.fromHtml(html, links))
-        else -> {
-            val plain = html.ifBlank { summary }.trim()
-            buildAnnotatedString {
-                append(plain)
-                for (l in Fmt.links(plain)) addLink(LinkAnnotation.Url(l.url, links), l.start, l.end)
-            }
-        }
-    }
+    val notes = renderNotes(html, links)
+    val base = if (notes.isNotEmpty()) notes else renderNotes(summary, links)
     if (base.isEmpty()) return base
     val ts = Fmt.timestamps(base.text).filter { t -> base.getLinkAnnotations(t.start, t.end).isEmpty() }
     if (ts.isEmpty()) return base
     return buildAnnotatedString {
         append(base)
         for (t in ts) addLink(LinkAnnotation.Clickable("t${t.ms}", stamps) { onStamp(t.ms) }, t.start, t.end)
+    }
+}
+
+/** HTML or plain text, with bare web addresses linked in both. */
+private fun renderNotes(raw: String, links: TextLinkStyles): AnnotatedString {
+    if (raw.isBlank()) return AnnotatedString("")
+    val text = if (Fmt.hasMarkup(raw)) tidy(AnnotatedString.fromHtml(Fmt.notesHtml(raw), links)) else AnnotatedString(raw.trim())
+    val bare = Fmt.links(text.text).filter { text.getLinkAnnotations(it.start, it.end).isEmpty() }
+    if (bare.isEmpty()) return text
+    return buildAnnotatedString {
+        append(text)
+        for (l in bare) addLink(LinkAnnotation.Url(l.url, links), l.start, l.end)
     }
 }
 

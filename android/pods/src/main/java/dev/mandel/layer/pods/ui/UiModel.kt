@@ -13,8 +13,8 @@ import dev.mandel.layer.pods.model.LibraryExportResult
 import dev.mandel.layer.pods.model.SearchFilter
 import kotlinx.coroutines.flow.MutableStateFlow
 
-/** Home's two destinations, switched from the controls row under the search pill. */
-enum class HomeTab(val label: String) { FEEDS("Feeds"), FOR_YOU("For You") }
+/** Home's three destinations, switched from the segmented pill under the search bar. */
+enum class HomeTab(val label: String) { FEEDS("Feeds"), RECENT("Recent"), FOR_YOU("For You") }
 
 /** Where the user is. Home is the app; the rest are one level deep. */
 sealed interface Screen {
@@ -66,10 +66,11 @@ class UiModel : ViewModel() {
     /** Two panes are showing; set by PodsRoot from the window width. */
     var split by mutableStateOf(false)
 
-    // What the right half last showed beside Feeds and beside For You, so it comes back
+    // What the right half last showed beside Feeds, Recent and For You, so it comes back
     // with its tab and holds still when the lists re-rank.
     private var heldShow: HeldShow? = null
     private var heldEpisode: Screen.EpisodeDetail? = null
+    private var heldRecentEpisode: Screen.EpisodeDetail? = null
 
     /** What's over the screen, bottom to top; only the top one is drawn. Back steps down one. */
     val overlayStack = mutableStateListOf<Overlay>()
@@ -99,7 +100,7 @@ class UiModel : ViewModel() {
 
     var snack by mutableStateOf<Snack?>(null)
 
-    /** Feeds (the default home) or For You (predicted episodes). */
+    /** Feeds (the default home), Recent (in-progress & played), or For You (unstarted predictions). */
     var tab by mutableStateOf(HomeTab.FEEDS)
         private set
 
@@ -113,6 +114,7 @@ class UiModel : ViewModel() {
     // Scroll positions survive opening a show, searching and switching tabs (all dispose the list).
     val feedList = LazyListState()
     val feedGrid = LazyGridState()
+    val recentList = LazyListState()
     val forYouList = LazyListState()
     val searchList = LazyListState()
     /** The sort the Feeds pane last drew, so only a *change* jumps back to the top. */
@@ -160,12 +162,29 @@ class UiModel : ViewModel() {
 
     // ---- the two halves ----
 
-    /** Both halves for the current stack. [feeds] in Home's order, [predicted] best first, [playing]: the loaded episode's show. */
-    fun panes(feeds: List<String>, predicted: List<Screen.EpisodeDetail>, playing: String?): SplitPanes =
-        Split.resolve(stack, tab, feeds, predicted, playing, heldShow, heldEpisode)
+    /** Both halves for the current stack. [feeds] in Home's order, [predicted] best first, [recent] in display order, [playing]: the loaded episode's show. */
+    fun panes(
+        feeds: List<String>,
+        predicted: List<Screen.EpisodeDetail>,
+        playing: String?,
+        recent: List<Screen.EpisodeDetail> = emptyList(),
+        playingEpisode: Screen.EpisodeDetail? = null,
+    ): SplitPanes = Split.resolve(
+        stack = stack,
+        tab = tab,
+        feeds = feeds,
+        predicted = predicted,
+        playing = playing,
+        heldShow = heldShow,
+        heldEpisode = heldEpisode,
+        recent = recent,
+        heldRecentEpisode = heldRecentEpisode,
+        playingEpisode = playingEpisode,
+    )
 
     /** Screens that may come back to the right half, so their scroll positions are kept. */
-    val held: List<Screen> get() = listOfNotNull(heldShow?.let { Screen.Show(it.feedId) }, heldEpisode)
+    val held: List<Screen>
+        get() = listOfNotNull(heldShow?.let { Screen.Show(it.feedId) }, heldEpisode, heldRecentEpisode).distinct()
 
     /** Remember what was just drawn on the right, so the next pick keeps it. */
     fun hold(right: Screen?, playing: String?) {
@@ -176,7 +195,11 @@ class UiModel : ViewModel() {
                     heldShow = HeldShow(right.feedId, guess = Split.isPicked(stack) && right.feedId != playing)
                 }
             }
-            is Screen.EpisodeDetail -> if (tab == HomeTab.FOR_YOU && Split.left(stack) == Screen.Home) heldEpisode = right
+            is Screen.EpisodeDetail -> if (Split.left(stack) == Screen.Home) when (tab) {
+                HomeTab.RECENT -> heldRecentEpisode = right
+                HomeTab.FOR_YOU -> heldEpisode = right
+                HomeTab.FEEDS -> {}
+            }
             else -> {}
         }
     }
@@ -246,6 +269,7 @@ class UiModel : ViewModel() {
         stack.removeAll { (it is Screen.Show && it.feedId == feedId) || (it is Screen.EpisodeDetail && it.feedId == feedId) }
         if (heldShow?.feedId == feedId) heldShow = null
         if (heldEpisode?.feedId == feedId) heldEpisode = null
+        if (heldRecentEpisode?.feedId == feedId) heldRecentEpisode = null
     }
 
     /** What Back steps out of: the left half, or the one screen. */

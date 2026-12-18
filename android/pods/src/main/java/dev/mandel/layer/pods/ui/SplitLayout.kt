@@ -60,20 +60,34 @@ object Split {
         }
     }
 
-    /** The episode beside For You when none was opened: the held one while it's still suggested, else the top pick. */
-    fun pickEpisode(held: Screen.EpisodeDetail?, predicted: List<Screen.EpisodeDetail>): Screen.EpisodeDetail? =
-        held?.takeIf { it in predicted } ?: predicted.firstOrNull()
+    /** The held episode while it's still listed or is the one playing, else the first. */
+    fun pickEpisode(
+        held: Screen.EpisodeDetail?,
+        listed: List<Screen.EpisodeDetail>,
+        playing: Screen.EpisodeDetail? = null,
+    ): Screen.EpisodeDetail? = held?.takeIf { it in listed || it == playing } ?: listed.firstOrNull()
 
     fun resolve(
-        stack: List<Screen>, tab: HomeTab,
-        feeds: List<String>, predicted: List<Screen.EpisodeDetail>, playing: String?,
-        heldShow: HeldShow? = null, heldEpisode: Screen.EpisodeDetail? = null,
+        stack: List<Screen>,
+        tab: HomeTab,
+        feeds: List<String>,
+        predicted: List<Screen.EpisodeDetail>,
+        playing: String?,
+        heldShow: HeldShow? = null,
+        heldEpisode: Screen.EpisodeDetail? = null,
+        recent: List<Screen.EpisodeDetail> = emptyList(),
+        heldRecentEpisode: Screen.EpisodeDetail? = null,
+        playingEpisode: Screen.EpisodeDetail? = null,
     ): SplitPanes {
         val top = stack.last()
+        val picked = if (top != Screen.Home || feeds.isEmpty()) null else when (tab) {
+            HomeTab.FEEDS -> null
+            HomeTab.RECENT -> pickEpisode(heldRecentEpisode, recent, playingEpisode)
+            HomeTab.FOR_YOU -> pickEpisode(heldEpisode, predicted, playingEpisode)
+        }
         val right = when {
             !isPicked(stack) -> top
-            // Home itself falls back to Feeds when there are no shows.
-            top == Screen.Home && tab == HomeTab.FOR_YOU && feeds.isNotEmpty() && predicted.isNotEmpty() -> pickEpisode(heldEpisode, predicted)
+            picked != null -> picked
             else -> pickShow(heldShow, playing, feeds)?.let { Screen.Show(it.feedId) }
         }
         return SplitPanes(left(stack), right)

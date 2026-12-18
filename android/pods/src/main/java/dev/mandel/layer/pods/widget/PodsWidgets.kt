@@ -153,8 +153,9 @@ object PodsWidgets {
             is PlayTarget.NextUnplayed -> Resolved(c.getFeedSnapshot(t.feedId), null)
             is PlayTarget.SpecificEpisode -> Resolved(c.getFeedSnapshot(t.feedId), null)
             PlayTarget.Resume -> c.getPlaybackSnapshot().let { p ->
-                val e = p.episode ?: c.getTopSuggestedSnapshot(3).firstOrNull { it.episode.isInProgress }?.episode
-                Resolved(p.feed ?: e?.let { c.getFeedSnapshot(it.feedId) }, e)
+                val recentInProg = c.getRecentSnapshot(5).firstOrNull { it.episode.isInProgress }
+                val e = p.episode ?: recentInProg?.episode ?: c.getTopSuggestedSnapshot(3).firstOrNull { it.episode.isInProgress }?.episode
+                Resolved(p.feed ?: recentInProg?.feed ?: e?.let { c.getFeedSnapshot(it.feedId) }, e)
             }
             PlayTarget.Suggested -> c.getTopSuggestedSnapshot(1).firstOrNull().let { Resolved(it?.feed, it?.episode) }
             is PlayTarget.Search -> Resolved(null, null)

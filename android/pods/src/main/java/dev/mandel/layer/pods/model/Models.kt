@@ -309,6 +309,17 @@ data class PredictionsState(
     val isRefreshing: Boolean = false,
 )
 
+data class RecentEpisode(
+    val episode: Episode,
+    val feed: Feed,
+)
+
+data class RecentState(
+    val episodes: List<RecentEpisode> = emptyList(),
+    val loaded: Boolean = false,
+    val isRefreshing: Boolean = false,
+)
+
 data class Chapter(
     val title: String,
     val startMs: Long,
@@ -517,6 +528,9 @@ data class EpisodeDetailState(
     val statusText: String? = null,
     val positionMs: Long = episode.positionMs,
     val durationMs: Long = episode.effectiveDurationMs,
+    val showNotesLoaded: Boolean = true,
+    val isFeedRefreshing: Boolean = false,
+    val canAutoRefresh: Boolean = true,
 )
 
 data class PlayedUndoSnapshot(

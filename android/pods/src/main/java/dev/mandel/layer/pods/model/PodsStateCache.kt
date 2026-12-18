@@ -22,6 +22,7 @@ class PodsStateCache(
     private var showDefaults: ShowDefaults = ShowDefaults.DEFAULT
     private val chapters = ConcurrentHashMap<String, List<Chapter>>()
     private val showNotes = ConcurrentHashMap<String, String>()
+    private val hydratedShowNotes = ConcurrentHashMap.newKeySet<String>()
     private val shows = ConcurrentHashMap<String, ShowDetailState>()
     private val showAccessOrder = ConcurrentHashMap<String, Long>()
     private val showFlows = ConcurrentHashMap<String, MutableStateFlow<ShowDetailState?>>()
@@ -107,15 +108,22 @@ class PodsStateCache(
 
     fun putEpisodes(list: List<Episode>) {
         for (ep in list) {
-            episodes[ep.mediaId] = ep
+            episodes.compute(ep.mediaId) { _, existing -> preserveSummary(existing, ep) }
         }
         trimEpisodesIfNeeded()
     }
 
     fun putEpisode(ep: Episode) {
-        episodes[ep.mediaId] = ep
+        episodes.compute(ep.mediaId) { _, existing -> preserveSummary(existing, ep) }
         trimEpisodesIfNeeded()
     }
+
+    private fun preserveSummary(existing: Episode?, incoming: Episode): Episode =
+        if (incoming.summary.isEmpty() && existing != null && existing.summary.isNotEmpty()) {
+            incoming.copy(summary = existing.summary)
+        } else {
+            incoming
+        }
 
     fun putEpisodeDetails(
         episode: Episode,
@@ -123,15 +131,23 @@ class PodsStateCache(
         episodeChapters: List<Chapter>,
         showNotesHtml: String,
     ) {
-        feeds[feed.id] = feed
+        feeds.putIfAbsent(feed.id, feed)
         episodes[episode.mediaId] = episode
         if (episodeChapters.isNotEmpty()) {
             chapters[episode.mediaId] = episodeChapters
         }
         if (showNotesHtml.isNotEmpty()) {
             showNotes[episode.mediaId] = showNotesHtml
+        } else {
+            showNotes.remove(episode.mediaId)
         }
+        hydratedShowNotes.add(episode.mediaId)
         trimEpisodesIfNeeded()
+    }
+
+    fun hasHydratedShowNotes(feedId: String, episodeId: String): Boolean {
+        val mediaId = "$feedId.$episodeId"
+        return mediaId in hydratedShowNotes || showNotes.containsKey(mediaId)
     }
 
     fun putShow(state: ShowDetailState) {
@@ -151,7 +167,7 @@ class PodsStateCache(
             state
         }
         for (ep in merged.episodes) {
-            episodes[ep.mediaId] = ep
+            episodes.compute(ep.mediaId) { _, existing -> preserveSummary(existing, ep) }
         }
         shows[merged.feed.id] = merged
         showAccessOrder[merged.feed.id] = accessCounter.incrementAndGet()
@@ -299,9 +315,11 @@ class PodsStateCache(
 
     /**
      * Synchronous, lock-free Frame-0 peek for EpisodePage.
-     * Searches playback state, `showCache`, `episodeCache`, and `predictions` so an opened
-     * episode NEVER yields `null` on Frame 0, immediately showing `episode.summary` while
-     * `showNotesHtml` and chapters hydrate off-main!
+     * Searches playback state, `showCache`, `episodeCache`, `recentEpisodes`, and `predictions` so an
+     * opened episode NEVER yields `null` on Frame 0, immediately showing `episode.summary` while
+     * `showNotesHtml` and chapters hydrate off-main, with truthful [EpisodeDetailState.showNotesLoaded]
+     * and [EpisodeDetailState.isFeedRefreshing] flags so EpisodePage never lies "no show notes" while
+     * loading or refreshing.
      */
     fun peekEpisode(
         feedId: String,
@@ -310,17 +328,22 @@ class PodsStateCache(
         playback: PlaybackStateUi,
         homeFeeds: List<Feed> = emptyList(),
         archivedFeeds: List<Feed> = emptyList(),
-        builder: (Episode, Feed, List<Chapter>, String, PlaybackStateUi) -> EpisodeDetailState,
+        recentEpisodes: List<RecentEpisode> = emptyList(),
+        feedFetch: FeedFetchState? = null,
+        refreshProgress: RefreshProgress = RefreshProgress(),
+        builder: (Episode, Feed, List<Chapter>, String, PlaybackStateUi, Boolean, Boolean, Boolean) -> EpisodeDetailState,
     ): EpisodeDetailState? {
         val mediaId = "$feedId.$episodeId"
         val ep = episodes[mediaId]
             ?: shows[feedId]?.episodes?.firstOrNull { it.id == episodeId }
             ?: playback.episode?.takeIf { it.feedId == feedId && it.id == episodeId }
+            ?: recentEpisodes.firstOrNull { it.episode.feedId == feedId && it.episode.id == episodeId }?.episode
             ?: predictions.firstOrNull { it.episode.feedId == feedId && it.episode.id == episodeId }?.episode
             ?: return null
         val feed = shows[feedId]?.feed
             ?: feeds[feedId]
             ?: playback.feed?.takeIf { it.id == feedId }
+            ?: recentEpisodes.firstOrNull { it.feed.id == feedId }?.feed
             ?: predictions.firstOrNull { it.feed.id == feedId }?.feed
             ?: homeFeeds.firstOrNull { it.id == feedId }
             ?: archivedFeeds.firstOrNull { it.id == feedId }
@@ -332,7 +355,13 @@ class PodsStateCache(
             )
         val cachedChapters = chapters[mediaId].orEmpty()
         val cachedNotes = showNotes[mediaId].orEmpty()
-        return builder(ep, feed, cachedChapters, cachedNotes, playback)
+        val showNotesLoaded = (mediaId in hydratedShowNotes) || cachedNotes.isNotEmpty()
+        val isFeedRefreshing = feedFetch?.isRefreshing == true ||
+            (refreshProgress.active && refreshProgress.currentTitle == feed.title)
+        val canAutoRefresh = (feedPrefs[feedId]?.autoRefresh ?: showDefaults.autoRefresh) &&
+            feed.lastError.isNullOrBlank() &&
+            feed.consecutiveMisses == 0
+        return builder(ep, feed, cachedChapters, cachedNotes, playback, showNotesLoaded, isFeedRefreshing, canAutoRefresh)
     }
 
     /**

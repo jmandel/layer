@@ -32,6 +32,14 @@ import kotlin.math.roundToInt
 /** The show page body: the episode list, or why there isn't one. */
 enum class ShowBody { LIST, LOADING, ERROR, EMPTY }
 
+/** The show notes section on EpisodePage: rendered notes, local/feed loading, or genuinely empty. */
+enum class ShowNotesBody { CONTENT, LOADING_LOCAL, LOADING_FEED, EMPTY }
+
+/** Recent row second line: [lead] is tinted (what's left to hear); [rest] is quiet. */
+data class RecentLine(val lead: String, val rest: String) {
+    val text: String get() = listOf(lead, rest).filter { it.isNotBlank() }.joinToString(" · ")
+}
+
 /** The home status line: [busy] lines are transient active progress; non-busy is whole-app offline only. */
 data class HomeStatus(val text: String, val busy: Boolean = false)
 
@@ -521,6 +529,113 @@ object Fmt {
     fun predictionLine(p: PredictedEpisode): String {
         val show = p.feed.title.ifBlank { p.episode.showTitle }
         return listOf(p.reason.trim(), show).filter { it.isNotBlank() }.distinct().joinToString(" · ")
+    }
+
+    /** Recent row second line: primary-tinted time left for in-progress, quiet played-ago for finished. */
+    fun recentLine(ep: Episode, show: String, playedAt: Long, now: Long, zone: ZoneId = ZoneId.systemDefault()): RecentLine =
+        if (!ep.played) RecentLine(left(ep).ifBlank { "In progress" }, show)
+        else RecentLine("", listOf(playedAgo(playedAt, now, zone), show).filter { it.isNotBlank() }.joinToString(" · "))
+
+    /** "Played just now", "Played 12 min ago", "Played 2 h ago", "Played 3 d ago", "Played Dec 2", or "Played". */
+    fun playedAgo(at: Long, now: Long, zone: ZoneId = ZoneId.systemDefault()): String {
+        if (at <= 0L) return "Played"
+        val rel = ago(at, now, zone)
+        return when {
+            rel.isEmpty() -> "Played"
+            rel == "now" -> "Played just now"
+            now - at < 7 * DAY -> "Played $rel ago"
+            else -> "Played $rel"
+        }
+    }
+
+    /**
+     * Truthful Show Notes state: never asserts absence while hydrating from SQLite or refreshing a feed.
+     * [parsed] is the rendered notes for the current [html]/[summary], or null while still parsing.
+     */
+    fun showNotesBody(
+        html: String,
+        summary: String,
+        parsed: CharSequence?,
+        loaded: Boolean,
+        refreshing: Boolean,
+        lastRefreshAt: Long,
+        canAutoRefresh: Boolean,
+        mediaUrl: String,
+    ): ShowNotesBody = when {
+        !parsed.isNullOrEmpty() -> ShowNotesBody.CONTENT
+        parsed == null && (html.isNotBlank() || summary.isNotBlank()) -> ShowNotesBody.CONTENT
+        !loaded -> ShowNotesBody.LOADING_LOCAL
+        refreshing || (lastRefreshAt <= 0L && canAutoRefresh && mediaUrl.isBlank()) -> ShowNotesBody.LOADING_FEED
+        else -> ShowNotesBody.EMPTY
+    }
+
+    private val HTML_TAG = Regex("<[a-zA-Z/!]")
+    private val HTML_ENTITY = Regex("&(#\\d+|#[xX][0-9a-fA-F]+|[a-zA-Z]+);")
+    private val NOTES_BLANK_RUN = Regex("[ \\n]*\\n[ \\n]*\\n[ \\n]*")
+
+    fun hasMarkup(s: String): Boolean = HTML_TAG.containsMatchIn(s) || HTML_ENTITY.containsMatchIn(s)
+
+    /** Text with HTML entities but no tags keeps its line breaks when read as HTML. */
+    fun notesHtml(raw: String): String = if (HTML_TAG.containsMatchIn(raw)) raw else raw.replace("\n", "<br>")
+
+    /** A cheap plain preview for Frame 0: one bounded pass, no HTML parser, no LRU cache gate. */
+    fun notesPreview(raw: String, max: Int = 1_500): String {
+        if (raw.isBlank()) return ""
+        if (!hasMarkup(raw)) return raw.trim()
+        val s = notesHtml(raw)
+        val out = StringBuilder()
+        var i = 0
+        while (i < s.length && out.length < max) {
+            val c = s[i]
+            val next = s.getOrNull(i + 1)
+            if (c == '<' && next != null && (next.isLetter() || next == '/' || next == '!')) {
+                val end = s.indexOf('>', i)
+                if (end < 0) break
+                when (s.substring(i + 1, end).trimStart('/').takeWhile { it.isLetterOrDigit() }.lowercase(Locale.ROOT)) {
+                    "p", "div", "ul", "ol", "blockquote", "h1", "h2", "h3", "h4", "h5", "h6" -> out.append("\n\n")
+                    "br", "li", "tr" -> out.append('\n')
+                }
+                i = end + 1
+                continue
+            }
+            if (c == '&') {
+                val end = s.indexOf(';', i)
+                val decoded = if (end in (i + 2)..(i + 9)) decodeEntity(s.substring(i + 1, end)) else null
+                if (decoded != null) {
+                    out.append(decoded)
+                    i = end + 1
+                    continue
+                }
+            }
+            if (!c.isWhitespace()) out.append(c)
+            else if (out.isNotEmpty() && !out.last().isWhitespace()) out.append(' ')
+            i++
+        }
+        return out.toString().replace(NOTES_BLANK_RUN, "\n\n").trim()
+    }
+
+    private fun decodeEntity(name: String): String? = when (name) {
+        "amp" -> "&"
+        "lt" -> "<"
+        "gt" -> ">"
+        "quot" -> "\""
+        "apos" -> "'"
+        "nbsp" -> " "
+        "lsquo" -> "‘"
+        "rsquo" -> "’"
+        "ldquo" -> "“"
+        "rdquo" -> "”"
+        "ndash" -> "–"
+        "mdash" -> "—"
+        "hellip" -> "…"
+        else -> {
+            val code = when {
+                name.startsWith("#x", ignoreCase = true) -> name.drop(2).toIntOrNull(16)
+                name.startsWith("#") -> name.drop(1).toIntOrNull()
+                else -> null
+            }
+            code?.takeIf { it > 0 && Character.isValidCodePoint(it) }?.let { String(Character.toChars(it)) }
+        }
     }
 
     /** Sort menu entries (the chip itself shows the short [FeedSortMode.label]). */

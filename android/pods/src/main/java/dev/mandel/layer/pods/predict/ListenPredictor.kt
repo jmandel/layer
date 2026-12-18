@@ -132,6 +132,13 @@ object ListenPredictor {
 
     /**
      * Ranks candidate unplayed & in-progress episodes across all active subscribed feeds.
+     *
+     * When [unstartedOnly] is `false` (default, used by Predictive Smart Cache), ranking is unified
+     * across BOTH partially-played (in-progress) and never-played episodes by predicted play probability.
+     * When [unstartedOnly] is `true` (used by the `For You` UI tab via [predictUnstarted]), only strictly
+     * unstarted episodes (`!played && positionMs == 0L`) are emitted, while full listening history
+     * (including played and in-progress episodes) still informs order detection, time-slot affinity,
+     * and show affinity.
      */
     fun predict(
         feeds: List<Feed>,
@@ -142,6 +149,7 @@ object ListenPredictor {
         now: Long = System.currentTimeMillis(),
         zone: ZoneId = ZoneId.systemDefault(),
         maxResults: Int = 40,
+        unstartedOnly: Boolean = false,
     ): List<PredictedEpisode> {
         if (feeds.isEmpty() || maxResults <= 0) return emptyList()
 
@@ -166,17 +174,21 @@ object ListenPredictor {
             val showAff = computeShowAffinity(feed, episodes, usages, now)
 
             // Collect unique candidates for this feed:
-            // all in-progress + top 3 unplayed in detected show order
+            // - Unified mode: all in-progress + top 3 unplayed in detected show order
+            // - Unstarted-only mode (For You): strictly !played && positionMs == 0L, top 3 in detected show order
             val candidateMap = LinkedHashMap<String, Episode>()
-            for (ep in episodes) {
-                if (ep.played || ep.mediaUrl.isBlank() || ep.mediaId in dismissedMediaIds) continue
-                if (isInProgressCandidate(ep)) {
-                    candidateMap[ep.mediaId] = ep
+            if (!unstartedOnly) {
+                for (ep in episodes) {
+                    if (ep.played || ep.mediaUrl.isBlank() || ep.mediaId in dismissedMediaIds) continue
+                    if (isInProgressCandidate(ep)) {
+                        candidateMap[ep.mediaId] = ep
+                    }
                 }
             }
             var addedOrdered = 0
             for (ep in orderInfo.orderedUnplayed) {
                 if (ep.played || ep.mediaUrl.isBlank() || ep.mediaId in dismissedMediaIds) continue
+                if (unstartedOnly && !isUnstartedCandidate(ep)) continue
                 if (ep.mediaId !in candidateMap) {
                     candidateMap[ep.mediaId] = ep
                     addedOrdered++
@@ -189,6 +201,7 @@ object ListenPredictor {
             var rankIdx = 0
             for (ep in orderInfo.orderedUnplayed) {
                 if (!ep.played && ep.mediaUrl.isNotBlank() && ep.mediaId !in dismissedMediaIds) {
+                    if (unstartedOnly && !isUnstartedCandidate(ep)) continue
                     orderRankById[ep.mediaId] = rankIdx++
                 }
             }
@@ -241,6 +254,35 @@ object ListenPredictor {
             )
             .take(maxResults)
     }
+
+    /**
+     * Strictly unstarted next-listen predictions (`!played && positionMs == 0L`) for the `For You` UI tab.
+     * Smart Cache continues to call [predict] (unified across both in-progress and unstarted episodes).
+     */
+    fun predictUnstarted(
+        feeds: List<Feed>,
+        episodesByFeed: Map<String, List<Episode>>,
+        usageByFeed: Map<String, List<UsageRecord>>,
+        dismissedMediaIds: Set<String> = emptySet(),
+        weights: PredictorWeights = PredictorWeights.DEFAULT,
+        now: Long = System.currentTimeMillis(),
+        zone: ZoneId = ZoneId.systemDefault(),
+        maxResults: Int = 40,
+    ): List<PredictedEpisode> = predict(
+        feeds = feeds,
+        episodesByFeed = episodesByFeed,
+        usageByFeed = usageByFeed,
+        dismissedMediaIds = dismissedMediaIds,
+        weights = weights,
+        now = now,
+        zone = zone,
+        maxResults = maxResults,
+        unstartedOnly = true,
+    )
+
+    /** True iff [ep] is strictly unstarted (never played, zero progress, playable URL). */
+    fun isUnstartedCandidate(ep: Episode): Boolean =
+        !ep.played && ep.positionMs == 0L && ep.mediaUrl.isNotBlank()
 
     /**
      * Extracts the [FeatureVector] for a single episode at [now], used for online weight updates

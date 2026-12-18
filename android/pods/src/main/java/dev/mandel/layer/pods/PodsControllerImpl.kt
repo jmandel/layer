@@ -44,6 +44,8 @@ import dev.mandel.layer.pods.model.PodsController
 import dev.mandel.layer.pods.model.PodsStateCache
 import dev.mandel.layer.pods.model.PredictedEpisode
 import dev.mandel.layer.pods.model.PredictionsState
+import dev.mandel.layer.pods.model.RecentEpisode
+import dev.mandel.layer.pods.model.RecentState
 import dev.mandel.layer.pods.model.SearchFilter
 import dev.mandel.layer.pods.model.SearchResults
 import dev.mandel.layer.pods.model.ShowDefaults
@@ -105,6 +107,9 @@ class PodsControllerImpl(
     )
     override val homeState: StateFlow<HomeState> = _homeState.asStateFlow()
 
+    private val _recentState = MutableStateFlow(RecentState())
+    override val recentState: StateFlow<RecentState> = _recentState.asStateFlow()
+
     private val _predictionsState = MutableStateFlow(
         PredictionsState(cacheStatus = predictiveCache.status.value),
     )
@@ -155,6 +160,7 @@ class PodsControllerImpl(
         scope.launch {
             bootstrapShowDefaultsFromDb()
             val activeFeeds = reloadHomeFeedsFast()
+            reloadRecentFast(preloadedFeeds = activeFeeds)
             reloadShowDefaultsSummaryFast()
             hydrateDownloadsFromDb()
             layerSync.start(initialPassDelayMs = if (activeFeeds.isEmpty()) 0L else 300L)
@@ -193,6 +199,7 @@ class PodsControllerImpl(
                         reloadShowDefaultsSummaryFast()
                     }
                     val activeFeeds = reloadHomeFeedsFast()
+                    reloadRecentFast(preloadedFeeds = activeFeeds)
                     schedulePredictionsRefresh(activeFeeds)
                 }
         }
@@ -201,8 +208,27 @@ class PodsControllerImpl(
                 Triple(r, d, s)
             }.collect { (r, d, s) ->
                 _homeState.update { it.copy(refresh = r, download = d, sync = s) }
+                _recentState.update { it.copy(isRefreshing = r.active) }
                 _predictionsState.update { it.copy(isRefreshing = r.active) }
             }
+        }
+        // Keep Recent in sync when the user pauses/switches playback (never on 5s position ticks while scrolling!)
+        scope.launch {
+            var prevMediaId: String? = null
+            var prevPlaying = false
+            playbackState
+                .map { Triple(it.episode?.mediaId, it.isPlaying, it.isLoading) }
+                .distinctUntilChanged()
+                .collect { (mediaId, playing, _) ->
+                    val episodeChanged = mediaId != null && mediaId != prevMediaId
+                    val pausedAfterPlaying = prevPlaying && !playing
+                    prevMediaId = mediaId
+                    prevPlaying = playing
+                    if (episodeChanged || pausedAfterPlaying) {
+                        delay(150L) // let persistCurrentPosition finish committing
+                        reloadRecentFast(preloadedFeeds = _homeState.value.feeds.takeIf { it.isNotEmpty() })
+                    }
+                }
         }
         scope.launch {
             combine(refreshEngine.feedStates, refreshEngine.progress) { fs, rp -> fs to rp }
@@ -220,6 +246,7 @@ class PodsControllerImpl(
                     return@collect
                 }
                 stateCache.patchDownload(patch)
+                patchRecentDownload(patch)
                 downloadTracker.onPatch(patch, ::resolveDownloadQueueMetaIo)
             }
         }
@@ -311,8 +338,34 @@ class PodsControllerImpl(
         }
     }
 
+    private fun reloadRecentFast(preloadedFeeds: List<Feed>? = null) {
+        val recent = runCatching {
+            repo.getRecentlyPlayedWithFeeds(limit = RECENT_LIMIT, preloadedFeeds = preloadedFeeds)
+        }.getOrDefault(emptyList())
+        stateCache.putEpisodes(recent.map { it.episode })
+        _recentState.update { cur ->
+            cur.copy(
+                episodes = recent,
+                loaded = true,
+            )
+        }
+    }
+
+    private fun patchRecentDownload(patch: EpisodeDownloadPatch) {
+        val mediaId = Keys.queueId(patch.feedId, patch.episodeId)
+        _recentState.update { cur ->
+            val idx = cur.episodes.indexOfFirst { it.episode.mediaId == mediaId }
+            if (idx < 0) return@update cur
+            val updated = cur.episodes.toMutableList()
+            val item = updated[idx]
+            val patchedEp = stateCache.getEpisode(patch.feedId, patch.episodeId) ?: item.episode
+            updated[idx] = item.copy(episode = patchedEp)
+            cur.copy(episodes = updated)
+        }
+    }
+
     private fun reloadPredictions(preloadedFeeds: List<Feed>? = null) {
-        val predictions = repo.computePredictions(maxResults = 40, preloadedFeeds = preloadedFeeds)
+        val predictions = repo.computeUnstartedPredictions(maxResults = 40, preloadedFeeds = preloadedFeeds)
         stateCache.putEpisodes(predictions.map { it.episode })
         _predictionsState.update { cur ->
             cur.copy(
@@ -418,6 +471,9 @@ class PodsControllerImpl(
             playback = playbackState.value,
             homeFeeds = _homeState.value.feeds,
             archivedFeeds = _archivedFeeds.value,
+            recentEpisodes = _recentState.value.episodes,
+            feedFetch = refreshEngine.feedStates.value[feedId],
+            refreshProgress = refreshEngine.progress.value,
             builder = ::buildEpisodeDetailState,
         )
 
@@ -513,40 +569,70 @@ class PodsControllerImpl(
         val feed: Feed,
         val chapters: List<Chapter>,
         val showNotesHtml: String,
+        val autoRefresh: Boolean,
     )
 
     override fun observeEpisode(feedId: String, episodeId: String): Flow<EpisodeDetailState?> =
         combine(
             repo.changes
                 .filterNot { tables ->
-                    tables.size == 1 && PodsRepository.TABLE_DOWNLOAD_PROGRESS in tables
+                    tables.size == 1 && (
+                        PodsRepository.TABLE_DOWNLOAD_PROGRESS in tables ||
+                            PodsRepository.TABLE_PROGRESS in tables
+                        )
                 }
                 .onStart { emit(emptySet()) }
                 .conflate()
                 .map {
                     withContext(Dispatchers.IO) {
-                        val ep = repo.getEpisode(feedId, episodeId) ?: return@withContext null
-                        val feed = repo.getFeed(feedId) ?: return@withContext null
-                        val chapters = repo.getChapters(feedId, episodeId)
-                        val showNotesHtml = repo.getShowNotesHtml(feedId, episodeId)
-                        stateCache.putEpisodeDetails(ep, feed, chapters, showNotesHtml)
-                        EpisodeDbSnapshot(ep, feed, chapters, showNotesHtml)
+                        val row = repo.getEpisodeDetail(feedId, episodeId) ?: return@withContext null
+                        val mergedFeed = stateCache.getFeed(feedId)?.copy(
+                            title = row.feed.title,
+                            imageUrl = row.feed.imageUrl,
+                            lastRefreshAt = row.feed.lastRefreshAt,
+                            lastError = row.feed.lastError,
+                            author = row.feed.author,
+                            description = row.feed.description,
+                        ) ?: row.feed
+                        stateCache.putEpisodeDetails(row.episode, mergedFeed, row.chapters, row.showNotesHtml)
+                        if (row.showNotesHtml.isBlank() && row.episode.summary.isBlank() &&
+                            row.autoRefresh &&
+                            (row.feed.lastRefreshAt <= 0L || row.episode.mediaUrl.isBlank()) &&
+                            refreshEngine.feedStates.value[feedId]?.isRefreshing != true
+                        ) {
+                            scope.launch { refreshEngine.ensureFeedLoaded(feedId) }
+                        }
+                        EpisodeDbSnapshot(row.episode, mergedFeed, row.chapters, row.showNotesHtml, row.autoRefresh)
                     }
                 },
             downloader.episodePatches
                 .filter { it.feedId == feedId && it.episodeId == episodeId }
                 .map<EpisodeDownloadPatch, EpisodeDownloadPatch?> { it }
                 .onStart { emit(null) },
+            refreshEngine.feedStates
+                .map { it[feedId] }
+                .distinctUntilChanged(),
+            refreshEngine.progress
+                .map { it.active to it.currentTitle }
+                .distinctUntilChanged(),
             playbackState,
-        ) { snap, _, pb ->
+        ) { snap, _, feedFetch, rp, pb ->
             if (snap == null) return@combine null
             val liveEp = stateCache.getEpisode(feedId, episodeId) ?: snap.episode
+            val isFeedRefreshing = feedFetch?.isRefreshing == true ||
+                (rp.first && rp.second == snap.feed.title)
+            val canAutoRefresh = snap.autoRefresh &&
+                snap.feed.lastError.isNullOrBlank() &&
+                snap.feed.consecutiveMisses == 0
             buildEpisodeDetailState(
                 episode = liveEp,
                 feed = snap.feed,
                 storedChapters = snap.chapters,
                 showNotesHtml = snap.showNotesHtml,
                 playback = pb,
+                showNotesLoaded = true,
+                isFeedRefreshing = isFeedRefreshing,
+                canAutoRefresh = canAutoRefresh,
             )
         }.distinctUntilChanged()
 
@@ -588,10 +674,16 @@ class PodsControllerImpl(
     override fun getAllFeedsSnapshot(): List<Feed> =
         FeedSortMode.sortFeeds(repo.getAllFeeds(includeArchived = false), localPrefs.feedSortMode)
 
+    override fun getRecentSnapshot(limit: Int): List<RecentEpisode> {
+        val cached = _recentState.value
+        if (cached.loaded) return cached.episodes.take(limit)
+        return repo.getRecentlyPlayedWithFeeds(limit = limit)
+    }
+
     override fun getTopSuggestedSnapshot(limit: Int): List<PredictedEpisode> {
         val cached = _predictionsState.value.predictions
         if (cached.isNotEmpty()) return cached.take(limit)
-        return repo.computePredictions(maxResults = limit)
+        return repo.computeUnstartedPredictions(maxResults = limit)
     }
 
     override fun getPlaybackSnapshot(): PlaybackStateUi = playbackState.value
@@ -794,9 +886,12 @@ class PodsControllerImpl(
             val cur = playbackState.value
             if (cur.episode != null) cur.episode to cur.feed
             else {
-                val top = _predictionsState.value.predictions.firstOrNull { it.episode.isInProgress }
-                    ?: _predictionsState.value.predictions.firstOrNull()
-                top?.episode to top?.feed
+                val recentInProg = _recentState.value.episodes.firstOrNull { it.episode.isInProgress }
+                if (recentInProg != null) recentInProg.episode to recentInProg.feed
+                else {
+                    val top = _predictionsState.value.predictions.firstOrNull()
+                    top?.episode to top?.feed
+                }
             }
         }
         PlayTarget.Suggested -> {
@@ -1751,6 +1846,7 @@ class PodsControllerImpl(
         private const val SHOW_COLLECTOR_IDLE_TIMEOUT_MS = 5_000L
         private const val PHASE2_STARTUP_DELAY_MS = 600L
         private const val PREDICTIONS_DEBOUNCE_MS = 350L
+        private const val RECENT_LIMIT = 200
         internal const val PREWARM_SHOW_LIMIT = 20
 
         internal fun selectPrewarmFeedIds(
@@ -1794,6 +1890,9 @@ class PodsControllerImpl(
             storedChapters: List<Chapter>,
             showNotesHtml: String,
             playback: PlaybackStateUi,
+            showNotesLoaded: Boolean = true,
+            isFeedRefreshing: Boolean = false,
+            canAutoRefresh: Boolean = true,
         ): EpisodeDetailState {
             val isCurrent = playback.episode?.feedId == episode.feedId && playback.episode.id == episode.id
             val chapters = if (isCurrent && playback.chapters.isNotEmpty()) playback.chapters else storedChapters
@@ -1810,6 +1909,9 @@ class PodsControllerImpl(
                 statusText = if (isCurrent) playback.statusText else null,
                 positionMs = position,
                 durationMs = duration,
+                showNotesLoaded = showNotesLoaded,
+                isFeedRefreshing = isFeedRefreshing,
+                canAutoRefresh = canAutoRefresh,
             )
         }
 

@@ -388,4 +388,57 @@ class PodsStateCacheTest {
         assertTrue(flow2.value!!.effectivePrefs.autoRefresh)
         assertEquals("Timeout", flow2.value!!.lastFetchError)
     }
+
+    @Test
+    fun compactPredictionPutNeverClobbersNonEmptySummaryAndTracksShowNotesHydration() {
+        val cache = PodsStateCache()
+        cache.putShow(ShowDetailState(feed = feed, prefs = FeedPrefs("f1"), episodes = listOf(ep1)))
+
+        // Compact prediction episode arrives with empty summary — MUST NOT wipe cached summary!
+        cache.putEpisodes(listOf(ep1.copy(summary = "")))
+        assertEquals(
+            "Plain summary available immediately on Frame 0.",
+            cache.getEpisode("f1", "ep1")!!.summary,
+        )
+
+        // Frame-0 peekEpisode before DB hydration reports showNotesLoaded = false & live isFeedRefreshing
+        val beforeHydrate = cache.peekEpisode(
+            feedId = "f1",
+            episodeId = "ep1",
+            predictions = emptyList(),
+            playback = PlaybackStateUi(),
+            feedFetch = FeedFetchState(isRefreshing = true),
+            builder = PodsControllerImpl::buildEpisodeDetailState,
+        )
+        assertNotNull(beforeHydrate)
+        assertFalse("Before DB hydration, showNotesLoaded must be false", beforeHydrate!!.showNotesLoaded)
+        assertTrue("Active feed refresh must surface on Frame-0 peek", beforeHydrate.isFeedRefreshing)
+
+        // After DB hydration (even with genuinely empty showNotesHtml), showNotesLoaded becomes true
+        cache.putEpisodeDetails(ep1, feed, emptyList(), showNotesHtml = "")
+        val afterEmptyHydrate = cache.peekEpisode(
+            feedId = "f1",
+            episodeId = "ep1",
+            predictions = emptyList(),
+            playback = PlaybackStateUi(),
+            builder = PodsControllerImpl::buildEpisodeDetailState,
+        )
+        assertTrue(afterEmptyHydrate!!.showNotesLoaded)
+        assertFalse(afterEmptyHydrate.isFeedRefreshing)
+        assertEquals("", afterEmptyHydrate.showNotesHtml)
+
+        // Also resolves from recentEpisodes when show was never opened
+        val cache2 = PodsStateCache()
+        val recentDetail = cache2.peekEpisode(
+            feedId = "f1",
+            episodeId = "ep2",
+            predictions = emptyList(),
+            playback = PlaybackStateUi(),
+            recentEpisodes = listOf(RecentEpisode(ep2, feed)),
+            builder = PodsControllerImpl::buildEpisodeDetailState,
+        )
+        assertNotNull(recentDetail)
+        assertEquals("Episode Two", recentDetail!!.episode.title)
+        assertFalse(recentDetail.showNotesLoaded)
+    }
 }

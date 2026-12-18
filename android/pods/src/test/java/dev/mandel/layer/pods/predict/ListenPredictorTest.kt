@@ -269,4 +269,80 @@ class ListenPredictorTest {
             assertEquals(w, ListenPredictor.PredictorWeights.fromMap(w.toMap()))
         }
     }
+
+    @Test
+    fun predictUnstartedStrictlyExcludesPartiallyPlayedWhileUnifiedPredictIncludesBothForSmartCache() {
+        val now = ZonedDateTime.of(2026, 12, 18, 9, 0, 0, 0, zone).toInstant().toEpochMilli()
+        val f1 = Feed(id = "f1", url = "u1", title = "Serialized Show", medianGapHours = 168.0)
+        val f2 = Feed(id = "f2", url = "u2", title = "Daily Show", medianGapHours = 24.0)
+
+        // Serialized show: ep1 played, ep2 in progress (25 min), ep3 tiny touch (5s), ep4 & ep5 strictly unstarted
+        val f1Eps = listOf(
+            Episode(
+                id = "s1", feedId = "f1", mediaUrl = "https://f1/1.mp3", title = "Ep 1",
+                publishedAt = now - 50 * dayMs, durationMs = 3_600_000L, played = true, playedAt = now - 4 * dayMs,
+            ),
+            Episode(
+                id = "s2", feedId = "f1", mediaUrl = "https://f1/2.mp3", title = "Ep 2 In Progress",
+                publishedAt = now - 40 * dayMs, durationMs = 3_600_000L, positionMs = 1_500_000L, playedAt = now - hourMs,
+            ),
+            Episode(
+                id = "s3", feedId = "f1", mediaUrl = "https://f1/3.mp3", title = "Ep 3 Touched 5s",
+                publishedAt = now - 30 * dayMs, durationMs = 3_600_000L, positionMs = 5_000L, playedAt = now - 2 * hourMs,
+            ),
+            Episode(
+                id = "s4", feedId = "f1", mediaUrl = "https://f1/4.mp3", title = "Ep 4 Unstarted",
+                publishedAt = now - 20 * dayMs, durationMs = 3_600_000L, positionMs = 0L, played = false,
+            ),
+            Episode(
+                id = "s5", feedId = "f1", mediaUrl = "https://f1/5.mp3", title = "Ep 5 Unstarted",
+                publishedAt = now - 10 * dayMs, durationMs = 3_600_000L, positionMs = 0L, played = false,
+            ),
+        )
+        // Daily show: one in-progress, one brand-new unstarted
+        val f2Eps = listOf(
+            Episode(
+                id = "d1", feedId = "f2", mediaUrl = "https://f2/1.mp3", title = "Yesterday Partial",
+                publishedAt = now - dayMs, durationMs = 1_200_000L, positionMs = 600_000L, playedAt = now - 3 * hourMs,
+            ),
+            Episode(
+                id = "d2", feedId = "f2", mediaUrl = "https://f2/2.mp3", title = "Today Fresh",
+                publishedAt = now - hourMs, durationMs = 1_200_000L, positionMs = 0L, played = false,
+            ),
+        )
+
+        val feeds = listOf(f1, f2)
+        val byFeed = mapOf("f1" to f1Eps, "f2" to f2Eps)
+
+        // 1. For You (predictUnstarted): STRICTLY !played && positionMs == 0L!
+        val forYou = ListenPredictor.predictUnstarted(
+            feeds = feeds,
+            episodesByFeed = byFeed,
+            usageByFeed = emptyMap(),
+            now = now,
+            zone = zone,
+        )
+        assertTrue("For You should have unstarted predictions", forYou.isNotEmpty())
+        for (p in forYou) {
+            assertFalse("For You must never include played episodes (${p.episode.id})", p.episode.played)
+            assertEquals("For You must strictly require positionMs == 0L (${p.episode.id})", 0L, p.episode.positionMs)
+        }
+        assertFalse(forYou.any { it.episode.id == "s2" || it.episode.id == "s3" || it.episode.id == "d1" })
+        assertTrue(forYou.any { it.episode.id == "s4" })
+        assertTrue(forYou.any { it.episode.id == "d2" })
+
+        // 2. Smart Cache (unified predict): MUST include BOTH in-progress AND unstarted ranked by probability!
+        val unified = ListenPredictor.predict(
+            feeds = feeds,
+            episodesByFeed = byFeed,
+            usageByFeed = emptyMap(),
+            now = now,
+            zone = zone,
+        )
+        assertTrue("Unified Smart Cache ranking must include in-progress s2", unified.any { it.episode.id == "s2" })
+        assertTrue("Unified Smart Cache ranking must include in-progress d1", unified.any { it.episode.id == "d1" })
+        assertTrue("Unified Smart Cache ranking must include unstarted d2", unified.any { it.episode.id == "d2" })
+        // In-progress episodes outrank unstarted episodes by default weights
+        assertTrue("Top unified pick should be in-progress", unified.first().episode.isInProgress)
+    }
 }

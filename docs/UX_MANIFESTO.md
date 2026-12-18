@@ -81,6 +81,14 @@ Refreshing never removes what is already on screen.
       long background sync, refresh, or prediction writes. Foreground drill-down
       reads must complete in milliseconds even while background sync or bulk
       refresh is active.
+- [ ] **Never assert absence while loading or hydrating**: never display a
+      negative conclusion ("This episode has no show notes.", "No episodes
+      found", "Nothing to suggest") until local SQLite hydration AND any active
+      network refresh for that record have finished and confirmed empty. Carry
+      explicit `loaded` and `isRefreshing` flags in detail/list state so
+      Frame-0 peeks upgrade smoothly in place (e.g., plain summary → rich HTML
+      show notes) or show a calm inline `"Loading…"` indicator (with a 120 ms
+      anti-flash delay for sub-10 ms local WAL reads).
 - [ ] An empty state always says why (loading, failed with Retry, or truly
       empty) and offers the one action that fixes it.
 
@@ -376,3 +384,4 @@ broken or unfinished.
 | Synthesizing partial `peek` lists from sparse RAM caches or showing un-delayed spinners for local WAL reads | 1–2 item fragment flash or 1-frame spinner flash before 3 ms local hydration (§2) |
 | Rendering raw `Throwable.message` / stored `lastError` directly in UI without a plain-English mapper | `XmlPullParser` / `CLEARTEXT` / Java exception jargon leaking to users (§6) |
 | `sync.granted` or `sync.available` read directly in UI code | a surface that disagrees about whether Layer is there (§11) |
+| Showing `"No show notes"` / empty text from `text.isEmpty()` without checking `loaded` & `isRefreshing` | lying to the user while local DB or RSS refresh is still hydrating (§2) |

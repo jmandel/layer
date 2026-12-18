@@ -754,4 +754,82 @@ class FormatTest {
             Fmt.globalImmediateDeleteConfirmBody(12, 640L * 1024L * 1024L),
         )
     }
+
+    // ---- truthful show notes & recent tab ----
+
+    private fun notesBody(
+        html: String = "",
+        summary: String = "",
+        parsed: String? = null,
+        loaded: Boolean = true,
+        refreshing: Boolean = false,
+        lastRefreshAt: Long = 1L,
+        canAutoRefresh: Boolean = true,
+        mediaUrl: String = "https://cdn/ep.mp3",
+    ) = Fmt.showNotesBody(html, summary, parsed, loaded, refreshing, lastRefreshAt, canAutoRefresh, mediaUrl)
+
+    @Test fun showNotesBodyNeverLiesWhileLoadingOrRefreshing() {
+        // Non-empty HTML or summary is always CONTENT even while local hydration is still running
+        assertEquals(ShowNotesBody.CONTENT, notesBody(html = "<p>Notes</p>"))
+        assertEquals(ShowNotesBody.CONTENT, notesBody(summary = "Summary on Frame 0", loaded = false))
+        assertEquals(ShowNotesBody.CONTENT, notesBody(parsed = "Rendered notes", loaded = false))
+
+        // Blank notes while local SQLite hasn't hydrated -> LOADING_LOCAL (never EMPTY!)
+        assertEquals(ShowNotesBody.LOADING_LOCAL, notesBody(loaded = false, refreshing = false))
+        assertEquals(ShowNotesBody.LOADING_LOCAL, notesBody(loaded = false, refreshing = true))
+
+        // Blank notes after local hydration while feed is refreshing or unfetched stub -> LOADING_FEED
+        assertEquals(ShowNotesBody.LOADING_FEED, notesBody(parsed = "", loaded = true, refreshing = true))
+        assertEquals(ShowNotesBody.LOADING_FEED, notesBody(parsed = "", loaded = true, lastRefreshAt = 0L, mediaUrl = ""))
+
+        // Genuinely empty ONLY when hydrated, not refreshing, and not awaiting an initial stub fetch
+        assertEquals(ShowNotesBody.EMPTY, notesBody(parsed = "", loaded = true, refreshing = false))
+        assertEquals(ShowNotesBody.EMPTY, notesBody(parsed = "", loaded = true, lastRefreshAt = 0L, mediaUrl = "", canAutoRefresh = false))
+        assertEquals(ShowNotesBody.EMPTY, notesBody(parsed = "", loaded = true, lastRefreshAt = 0L))
+        // Image-only HTML that parses to empty falls through cleanly to EMPTY when hydrated & idle
+        assertEquals(ShowNotesBody.EMPTY, notesBody(html = "<img src='x'/>", parsed = "", loaded = true, refreshing = false))
+    }
+
+    @Test fun notesPreviewDecodesMarkupAndEntitiesForFrameZero() {
+        assertEquals("Plain text", Fmt.notesPreview("  Plain text  "))
+        assertEquals("A & B\n\nC", Fmt.notesPreview("<p>A &amp; B</p><p>C</p>"))
+        assertEquals("Hello — world’s best\nLine two", Fmt.notesPreview("Hello &mdash; world&rsquo;s best\nLine two"))
+        assertEquals("", Fmt.notesPreview("   "))
+    }
+
+    @Test fun recentLineAndSectionsFormatInProgressAndPlayedCleanly() {
+        val inProg = ep.copy(positionMs = 16 * min, played = false, playedAt = now - 20 * min)
+        val startedNoDur = ep.copy(durationMs = 0L, positionMs = 30_000L, played = false, playedAt = now - 30 * min)
+        val done2h = ep.copy(id = "e2", played = true, playedAt = now - 2 * hour)
+        val doneJustNow = ep.copy(id = "e3", played = true, playedAt = now - 20_000L)
+        val doneOld = ep.copy(id = "e4", played = true, playedAt = now - 15 * day)
+
+        val l1 = Fmt.recentLine(inProg, "The Allusionist", inProg.playedAt, now, zone)
+        assertEquals("24 min left", l1.lead)
+        assertEquals("The Allusionist", l1.rest)
+        assertEquals("24 min left · The Allusionist", l1.text)
+
+        val l2 = Fmt.recentLine(startedNoDur, "The Allusionist", startedNoDur.playedAt, now, zone)
+        assertEquals("In progress", l2.lead)
+        assertEquals("In progress · The Allusionist", l2.text)
+
+        val l3 = Fmt.recentLine(done2h, "The Allusionist", done2h.playedAt, now, zone)
+        assertEquals("", l3.lead)
+        assertEquals("Played 2 h ago · The Allusionist", l3.text)
+
+        assertEquals("Played just now", Fmt.playedAgo(doneJustNow.playedAt, now, zone))
+        assertEquals("Played Dec 2", Fmt.playedAgo(doneOld.playedAt, now, zone))
+        assertEquals("Played", Fmt.playedAgo(0L, now, zone))
+
+        // recentSections puts in-progress first, then played, preserving latest-first order within each
+        val mixed = listOf(
+            dev.mandel.layer.pods.model.RecentEpisode(doneJustNow, feed),
+            dev.mandel.layer.pods.model.RecentEpisode(inProg, feed),
+            dev.mandel.layer.pods.model.RecentEpisode(done2h, feed),
+            dev.mandel.layer.pods.model.RecentEpisode(startedNoDur.copy(id = "e5"), feed),
+        )
+        val (started, done) = recentSections(mixed)
+        assertEquals(listOf("e1", "e5"), started.map { it.episode.id })
+        assertEquals(listOf("e3", "e2"), done.map { it.episode.id })
+    }
 }

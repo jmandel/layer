@@ -391,4 +391,43 @@ class SplitLayoutTest {
         assertEquals(1463, SnackbarSpot.maxWidth(pane = 2400, gutter = 29, cap = 1463))
         assertEquals(0, SnackbarSpot.maxWidth(pane = 20, gutter = 29, cap = 1463))
     }
+
+    @Test fun recentTabPicksAndHoldsRecentEpisodeAndForYouKeepsPlayingEpisode() {
+        val recentPicks = listOf(EpisodeDetail("a", "r1"), EpisodeDetail("b", "r2"))
+        assertEquals(
+            SplitPanes(Home, recentPicks[0]),
+            Split.resolve(listOf(Home), HomeTab.RECENT, feeds, picks, playing = null, recent = recentPicks),
+        )
+        // Empty Recent falls back to the show
+        assertEquals(
+            SplitPanes(Home, Show("a")),
+            Split.resolve(listOf(Home), HomeTab.RECENT, feeds, picks, playing = null, recent = emptyList()),
+        )
+
+        // Unfolded: tapping Play on a For You episode removes it from unstarted `predicted`,
+        // yet the right pane MUST stay on that playing episode instead of jumping away!
+        val vm = unfolded()
+        vm.selectTab(HomeTab.FOR_YOU)
+        val first = vm.panes(feeds, picks, playing = null, recent = recentPicks, playingEpisode = null)
+        vm.hold(first.right, null)
+        assertEquals(picks[0], first.right)
+        // picks[0] just started playing and left unstarted `picks`
+        val afterPlay = vm.panes(feeds, picks.drop(1), playing = picks[0].feedId, recent = recentPicks, playingEpisode = picks[0])
+        assertEquals(picks[0], afterPlay.right)
+
+        // Recent tab keeps its own held episode independent of For You, and Back returns to Feeds
+        vm.selectTab(HomeTab.RECENT)
+        val rec = vm.panes(feeds, picks, playing = null, recent = recentPicks, playingEpisode = null)
+        vm.hold(rec.right, null)
+        assertEquals(recentPicks[0], rec.right)
+        vm.openEpisode("b", "r2", besideHome = true)
+        vm.hold(EpisodeDetail("b", "r2"), null)
+        assertTrue(vm.back())
+        assertEquals(HomeTab.FEEDS, vm.tab)
+        vm.selectTab(HomeTab.RECENT)
+        assertEquals(
+            EpisodeDetail("b", "r2"),
+            vm.panes(feeds, picks, playing = null, recent = recentPicks, playingEpisode = null).right,
+        )
+    }
 }

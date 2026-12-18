@@ -532,4 +532,69 @@ class DbMigrationTest {
             db.delete()
         }
     }
+
+    @Test
+    fun episodeDetailAndRecentlyPlayedQueriesUseIndexesAndExcludeMarkedUnplayed() {
+        val db = File.createTempFile("pods-recent-detail-", ".db")
+        try {
+            val now = 1_760_000_000_000L
+            val setup = buildString {
+                for (stmt in PodsDbSchema.V7_CREATE_STATEMENTS) {
+                    append(stmt).append(";\n")
+                }
+                append(
+                    """
+                    INSERT INTO feeds(id, url, title, image_url, last_refresh_at)
+                    VALUES ('f1', 'https://allusionist/rss', 'The Allusionist', 'https://art/1.jpg', $now);
+                    INSERT INTO feeds(id, url, title, image_url, archived, last_refresh_at)
+                    VALUES ('f_arch', 'https://arch/rss', 'Archived Show', '', 1, $now);
+                    INSERT INTO feed_prefs(feed_id, auto_refresh) VALUES ('f1', 0);
+
+                    -- In-progress episode listened most recently (t = now - 1000)
+                    INSERT INTO episodes(feed_id, id, media_url, title, summary, show_notes_html, published_at, duration_ms, position_ms, played, played_at)
+                    VALUES ('f1', 'ep_prog', 'https://a/p.mp3', 'Allusionist Ep', 'Summary text', '<p>Full HTML notes</p>', ${now - 50000}, 1800000, 600000, 0, ${now - 1000});
+
+                    -- Completed episode listened earlier (t = now - 2000)
+                    INSERT INTO episodes(feed_id, id, media_url, title, published_at, duration_ms, position_ms, played, played_at, completed_at)
+                    VALUES ('f1', 'ep_done', 'https://a/d.mp3', 'Completed Ep', ${now - 60000}, 1800000, 1800000, 1, ${now - 2000}, ${now - 2000});
+
+                    -- Explicitly marked unplayed (played = 0, position_ms = 0, played_at = now!) -> MUST BE EXCLUDED from Recent!
+                    INSERT INTO episodes(feed_id, id, media_url, title, published_at, duration_ms, position_ms, played, played_at)
+                    VALUES ('f1', 'ep_unplayed_mark', 'https://a/u.mp3', 'Marked Unplayed', ${now - 70000}, 1800000, 0, 0, $now);
+
+                    -- Unplayable Layer stub (media_url = '') -> MUST BE EXCLUDED from Recent!
+                    INSERT INTO episodes(feed_id, id, media_url, title, published_at, duration_ms, position_ms, played, played_at)
+                    VALUES ('f1', 'ep_stub', '', 'Stub', ${now - 80000}, 1800000, 500000, 0, ${now - 500});
+
+                    -- Episode in archived show -> MUST BE EXCLUDED from Recent!
+                    INSERT INTO episodes(feed_id, id, media_url, title, published_at, duration_ms, position_ms, played, played_at)
+                    VALUES ('f_arch', 'ep_arch', 'https://a/a.mp3', 'Arch Ep', ${now - 40000}, 1800000, 300000, 0, ${now - 100});
+                    """.trimIndent(),
+                )
+            }
+            runSqlite(db, setup)
+
+            // 1. Verify EPISODE_DETAIL_SQL uses primary key index and returns show_notes_html + effective auto_refresh = 0
+            val detailSql = PodsDbSchema.EPISODE_DETAIL_SQL
+                .replaceFirst("?", "'f1'")
+                .replaceFirst("?", "'ep_prog'") + ";"
+            val detailPlan = runSqlite(db, "EXPLAIN QUERY PLAN $detailSql")
+            assertTrue("EPISODE_DETAIL_SQL must use primary key index, got: $detailPlan", detailPlan.contains("SEARCH e USING INDEX sqlite_autoindex_episodes_1"))
+            val detailFields = runSqlite(db, detailSql).split("|")
+            assertEquals("EPISODE_DETAIL_SQL should return 43 columns", 43, detailFields.size)
+            assertEquals("ep_prog", detailFields[0])
+            assertEquals("<p>Full HTML notes</p>", detailFields[24])
+            assertEquals("The Allusionist", detailFields[28])
+            assertEquals("0", detailFields[42]) // per-show auto_refresh override = 0
+
+            // 2. Verify RECENTLY_PLAYED_EPISODES_SQL uses idx_episodes_played_at, orders DESC, excludes marked-unplayed/stub/archived
+            val recentSql = PodsDbSchema.RECENTLY_PLAYED_EPISODES_SQL.replace("?", "50") + ";"
+            val recentPlan = runSqlite(db, "EXPLAIN QUERY PLAN $recentSql")
+            assertTrue("RECENTLY_PLAYED_EPISODES_SQL must use idx_episodes_played_at, got: $recentPlan", recentPlan.contains("idx_episodes_played_at"))
+            val recentIds = runSqlite(db, recentSql).lines().filter { it.isNotBlank() }.map { it.substringBefore("|") }
+            assertEquals(listOf("ep_prog", "ep_done"), recentIds)
+        } finally {
+            db.delete()
+        }
+    }
 }
