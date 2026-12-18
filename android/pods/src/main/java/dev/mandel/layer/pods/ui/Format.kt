@@ -25,8 +25,8 @@ import kotlin.math.roundToInt
 /** The show page body: the episode list, or why there isn't one. */
 enum class ShowBody { LIST, LOADING, ERROR, EMPTY }
 
-/** The home status line: [busy] lines are progress; [action] is a one-tap fix ("Retry", "Refresh"). */
-data class HomeStatus(val text: String, val action: String? = null, val busy: Boolean = false)
+/** The home status line: [busy] lines are transient active progress; non-busy is whole-app offline only. */
+data class HomeStatus(val text: String, val busy: Boolean = false)
 
 /** Quiet Layer sync status row in App Settings: [action] is non-null ONLY when user action is needed. */
 data class LayerSyncStatusUi(
@@ -629,13 +629,16 @@ object Fmt {
     }
 
     /**
-     * The line under the home hairline: live refresh progress first ("Fetching feeds · 12 / 79 · Up First"),
-     * then problems (offline, failed refresh), then shows that have never loaded. Null when all is well.
+     * The line under the home hairline: ONLY transient active progress
+     * ("Fetching feeds · 12 / 79 · Up First") or whole-app Layer sync offline
+     * ("Layer sync offline · last synced 2 h ago").
+     *
+     * Never displays persistent individual-feed errors or dead/unfetched feed counts —
+     * per-show issues live quietly inside that show's own page (UX Manifesto §6).
      */
     fun homeStatus(home: HomeState, now: Long, zone: ZoneId = ZoneId.systemDefault()): HomeStatus? {
         val r = home.refresh
         val s = home.sync
-        val unfetched = home.feeds.count { it.lastRefreshAt <= 0L }
         return when {
             r.active -> HomeStatus(
                 listOfNotNull(
@@ -646,16 +649,17 @@ object Fmt {
                 busy = true,
             )
             s.granted && s.stale -> HomeStatus(
-                "Offline · last synced " + if (s.lastOkAt <= 0L) "never" else ago(s.lastOkAt, now, zone).let { if (it == "now") "just now" else if (now - s.lastOkAt < 7 * DAY) "$it ago" else it },
-            )
-            r.lastError != null -> HomeStatus("Couldn't refresh · " + fetchError(r.lastError), action = "Retry")
-            unfetched > 0 -> HomeStatus(
-                (if (unfetched == 1) "1 show hasn't" else "${count(unfetched)} shows haven't") + " loaded yet",
-                action = "Refresh",
+                "Layer sync offline · last synced " + if (s.lastOkAt <= 0L) "never" else ago(s.lastOkAt, now, zone).let {
+                    if (it == "now") "just now" else if (now - s.lastOkAt < 7 * DAY) "$it ago" else it
+                },
             )
             else -> null
         }
     }
+
+    /** Transient snackbar copy when a manual Home refresh fails on every single feed (whole-app offline). */
+    fun homeRefreshFailedMessage(refresh: dev.mandel.layer.pods.model.RefreshProgress): String? =
+        if (refresh.allFailed) "Couldn't refresh shows · Check your connection" else null
 
     /** Speed chip: "1×", "1.2×". */
     fun speed(s: Float): String {

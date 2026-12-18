@@ -65,6 +65,18 @@ Refreshing never removes what is already on screen.
 - [ ] Enrich in place: summary → full show notes, row art → large art,
       cached episodes → freshly fetched episodes. Each upgrade replaces
       content of the same size, with no layout shift.
+- [ ] **Partial `peek` stubs never masquerade as a complete loaded list**:
+      when an in-memory cache holds only a subset of items (for example 1–3
+      predicted episodes before SQLite hydration finishes), mark it
+      unhydrated (`episodesLoaded = false`), sweep the 2 dp hairline while
+      local hydration runs, keep scroll anchored at row 0 if the user hasn't
+      scrolled, and disable "All" bulk actions until hydration completes.
+- [ ] **Non-blocking local hydration (WAL reads never stall behind writes)**:
+      enable SQLite WAL with `beginTransactionNonExclusive()` on write
+      transactions and never wrap read-only queries in the same JVM mutex as
+      long background sync, refresh, or prediction writes. Foreground drill-down
+      reads must complete in milliseconds even while background sync or bulk
+      refresh is active.
 - [ ] An empty state always says why (loading, failed with Retry, or truly
       empty) and offers the one action that fixes it.
 
@@ -189,8 +201,16 @@ features nobody asked for.
       (adding/managing feeds, App Settings) belong one tap away in top-level
       home chrome, never buried beneath an unbounded list or hidden inside a
       secondary tab's status pill.
-- [ ] Status rows ("Sync failing", "3 shows haven't loaded") come with a
-      one-tap fix, or they are not shown.
+- [ ] **Quiet global chrome, scoped source errors**: dead, paused, or
+      temporarily down individual sources (feeds, endpoints, accounts) must
+      never nag persistently in the main Home header. Keep global chrome quiet
+      unless work is actively running or the whole app is offline; scope
+      per-source failures quietly inside that source's own page with a 1-tap
+      "Pause updates" (or silence) action alongside Retry, and respect failure
+      backoff on startup and background wakes.
+- [ ] Status rows ("Layer sync offline") appear globally only when whole-app
+      status is affected or work is actively running; per-source errors stay
+      inside their own screen.
 - [ ] **Cut orphaned controls and plumbing jargon**: deleting a feature means
       deleting its UI, strings, widget text and API (e.g. removing "End of
       episode" sleep when there is no autoplay), and never leaking internal
@@ -216,6 +236,16 @@ offline. Don't spend battery or a metered connection on speculation.
       updates on completed or temporary feeds cleanly — zero background
       retries, zero error banners, 100% of local content preserved and
       playable offline, with on-demand manual refresh still available.
+- [ ] **Smart manual refresh**: Home pull-to-refresh and header refresh check
+      only sources with a non-negligible empirical probability of having
+      updated since their last fetch (skipping recently checked, deeply
+      backed-off, and long-dormant sources), offering an explicit "Check all"
+      override when nothing is expected; per-source pull-to-refresh always
+      checks unconditionally.
+- [ ] **Realistic cold-start & scale regression tests**: every Layer app must
+      ship automated regression tests covering cold-start local hydration under
+      concurrent background write load, realistic large datasets (30k+ rows /
+      100+ MB), and permanently failing / backed-off sources.
 - [ ] **No arbitrary list caps**: never silently truncate a user's feeds or
       episode history (e.g. hardcoded `40`/`500`/`1000` limits); back
       virtualized lists with indexed SQLite queries all the way to the true
@@ -306,3 +336,7 @@ before deploying.
 | Hardcoded `LIMIT 40` / `LIMIT 1000` on user history lists | silent truncation instead of indexed virtualization (§7) |
 | Item actions placed below a global section in a sheet | split local/global scopes (§6) |
 | Shipping UI changes without inspecting folded + unfolded screenshots | squished layouts, off-center pills, and misaligned rails (§10) |
+| Individual source error / dead-feed count in Home header | persistent global nagging instead of quiet per-source handling (§6) |
+| Single global `synchronized(lock)` wrapping both SQLite reads & writes | foreground hydration stalled behind background sync/refresh writes (§2) |
+| `DELETE FROM *_fts WHERE col = ?` (without `MATCH`) inside a loop | O(N × table_size) full FTS table scan locking DB for tens of seconds (§2) |
+| Rendering partial `peek` items without `episodesLoaded` hairline / anchor | truncated-feed illusion or scroll jump on hydration (§2) |

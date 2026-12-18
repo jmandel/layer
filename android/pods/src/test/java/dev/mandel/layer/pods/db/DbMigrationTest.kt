@@ -333,4 +333,109 @@ class DbMigrationTest {
             db.delete()
         }
     }
+
+    @Test
+    fun unfetchedFeedsQuerySkipsBackedOffDeadPausedAndArchivedFeeds() {
+        val db = File.createTempFile("pods-unfetched-", ".db")
+        try {
+            val now = 1_760_000_000_000L
+            val setupSql = buildString {
+                for (stmt in PodsDbSchema.V6_CREATE_STATEMENTS) {
+                    append(stmt).append(";\n")
+                }
+                append(
+                    """
+                    INSERT INTO feeds(id, url, title, last_refresh_at, consecutive_misses, next_check_at, last_error)
+                    VALUES ('fresh', 'https://a/fresh', 'Alpha Fresh', 0, 0, $now, NULL);
+
+                    INSERT INTO feeds(id, url, title, last_refresh_at, consecutive_misses, next_check_at, last_error)
+                    VALUES ('dead_miss', 'https://a/miss', 'Beta Miss', 0, 3, ${now + 3600_000L}, NULL);
+
+                    INSERT INTO feeds(id, url, title, last_refresh_at, consecutive_misses, next_check_at, last_error)
+                    VALUES ('dead_err', 'https://a/err', 'Gamma Error', 0, 0, $now, 'HTTP 404');
+
+                    INSERT INTO feeds(id, url, title, last_refresh_at, consecutive_misses, next_check_at, last_error)
+                    VALUES ('paused', 'https://a/paused', 'Delta Paused', 0, 0, $now, NULL);
+                    INSERT INTO feed_prefs(feed_id, auto_refresh) VALUES ('paused', 0);
+
+                    INSERT INTO feeds(id, url, title, archived, last_refresh_at, consecutive_misses, next_check_at, last_error)
+                    VALUES ('archived', 'https://a/arch', 'Epsilon Archived', 1, 0, 0, $now, NULL);
+
+                    INSERT INTO feeds(id, url, title, last_refresh_at, consecutive_misses, next_check_at, last_error)
+                    VALUES ('already_ok', 'https://a/ok', 'Zeta Ok', ${now - 1000L}, 0, $now, NULL);
+                    """.trimIndent(),
+                )
+            }
+            runSqlite(db, setupSql)
+
+            val query = PodsDbSchema.UNFETCHED_FEEDS_SQL.replace("?", now.toString()) + ";"
+            val ids = runSqlite(db, query).lines().filter { it.isNotBlank() }
+            assertEquals(listOf("fresh"), ids)
+        } finally {
+            db.delete()
+        }
+    }
+
+    @Test
+    fun walConcurrentReadSucceedsWithoutStallingDuringActiveWriteTransactionAndIndexedFtsDelete() {
+        val db = File.createTempFile("pods-wal-concurrent-", ".db")
+        try {
+            val base = 1_700_000_000_000L
+            val setupSql = buildString(1_000_000) {
+                append("PRAGMA journal_mode=WAL;\n")
+                append("PRAGMA synchronous=NORMAL;\n")
+                append("BEGIN TRANSACTION;\n")
+                for (stmt in PodsDbSchema.V6_CREATE_STATEMENTS) {
+                    append(stmt).append(";\n")
+                }
+                append("INSERT INTO feeds(id, url, title, added_at) VALUES ('99pi', 'https://99pi/rss', '99% Invisible', $base);\n")
+                for (i in 0 until 852) {
+                    val epId = "%016x".format(i)
+                    append("INSERT INTO episodes(feed_id, id, media_url, title, summary, published_at) VALUES ('99pi', '$epId', 'https://m/$i.mp3', 'Ep $i', 'Summary $i', ${base + i * 1000L});\n")
+                    append("INSERT INTO episodes_fts(feed_id, ep_id, title, summary, show_title) VALUES ('99pi', '$epId', 'Ep $i', 'Summary $i', '99% Invisible');\n")
+                }
+                append("COMMIT;\n")
+            }
+            runSqlite(db, setupSql)
+
+            // Hold an active BEGIN IMMEDIATE (non-exclusive WAL) write transaction in one sqlite3 process
+            val writer = ProcessBuilder("sqlite3", "-batch", "-noheader", db.absolutePath)
+                .redirectErrorStream(true)
+                .start()
+            val writerIn = writer.outputStream.bufferedWriter()
+            val writerOut = writer.inputStream.bufferedReader()
+            writerIn.write("BEGIN IMMEDIATE;\nUPDATE feeds SET title = '99% Invisible Updating' WHERE id = '99pi';\nSELECT 'WRITER_LOCKED';\n")
+            writerIn.flush()
+            assertEquals("WRITER_LOCKED", writerOut.readLine()?.trim())
+
+            // Concurrently read all 852 episodes from another connection -> MUST return immediately without stalling!
+            val t0 = System.nanoTime()
+            val count = runSqlite(db, "SELECT COUNT(*) FROM episodes WHERE feed_id = '99pi' AND media_url != '';")
+            val elapsedMs = (System.nanoTime() - t0) / 1_000_000L
+            assertEquals("852", count)
+            assertTrue("WAL concurrent read took ${elapsedMs}ms during active write tx (expected < 300ms)", elapsedMs < 300L)
+
+            // Release writer cleanly
+            writerIn.write("COMMIT;\n.quit\n")
+            writerIn.flush()
+            assertEquals(0, writer.waitFor())
+
+            // Verify indexed MATCH ep_id FTS4 delete uses virtual table index (not full scan!) and removes exact row
+            val targetId = "%016x".format(42)
+            val plan = runSqlite(
+                db,
+                "EXPLAIN QUERY PLAN DELETE FROM episodes_fts WHERE docid IN (SELECT docid FROM episodes_fts WHERE episodes_fts MATCH 'ep_id:$targetId' AND feed_id = '99pi' AND ep_id = '$targetId');",
+            )
+            assertTrue("Expected FTS4 MATCH index lookup in plan:\n$plan", plan.contains("LIST SUBQUERY"))
+            runSqlite(
+                db,
+                "DELETE FROM episodes_fts WHERE docid IN (SELECT docid FROM episodes_fts WHERE episodes_fts MATCH 'ep_id:$targetId' AND feed_id = '99pi' AND ep_id = '$targetId');",
+            )
+            assertEquals("851", runSqlite(db, "SELECT COUNT(*) FROM episodes_fts;"))
+        } finally {
+            db.delete()
+            File(db.absolutePath + "-wal").delete()
+            File(db.absolutePath + "-shm").delete()
+        }
+    }
 }

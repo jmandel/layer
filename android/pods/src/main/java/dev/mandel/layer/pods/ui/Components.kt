@@ -41,6 +41,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Clear
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
@@ -194,8 +195,6 @@ fun Hairline(active: Boolean, fraction: Float?, modifier: Modifier = Modifier, t
 fun PillSearch(
     query: String, count: Int, refreshing: Boolean, modifier: Modifier,
     onFocus: (Boolean) -> Unit, onRefresh: () -> Unit, onChange: (String) -> Unit,
-    /** Some shows have never loaded: tint ⟳ so the fix is obvious. */
-    attention: Boolean = false,
 ) {
     val focusManager = LocalFocusManager.current
     TextField(
@@ -207,7 +206,7 @@ fun PillSearch(
         trailingIcon = {
             if (query.isNotEmpty()) IconButton(onClick = { onChange("") }) { Icon(Icons.Rounded.Clear, "Clear search") }
             else IconButton(onClick = onRefresh) {
-                RefreshIcon(refreshing, attention, if (refreshing) "Refreshing" else "Refresh all shows")
+                RefreshIcon(refreshing, if (refreshing) "Refreshing" else "Refresh shows")
             }
         },
         singleLine = true,
@@ -287,18 +286,17 @@ fun TwoLineRow(
 }
 
 /**
- * The home status line: progress, a problem, or shows still to load, with an
- * optional one-tap fix. Slides open and shut (keeping its last words while it
- * closes) so the list below never jumps.
+ * The home status line: transient active progress or whole-app offline only.
+ * Slides open and shut (keeping its last words while it closes) so the list below never jumps.
  */
 @Composable
-fun HomeStatusLine(status: HomeStatus?, onAction: () -> Unit) {
+fun HomeStatusLine(status: HomeStatus?) {
     var last by remember { mutableStateOf(status) }
     if (status != null) last = status
     AnimatedVisibility(visible = status != null, enter = expandVertically() + fadeIn(), exit = shrinkVertically() + fadeOut()) {
         val st = last ?: return@AnimatedVisibility
         Row(
-            Modifier.fillMaxWidth().heightIn(min = 32.dp).padding(start = 16.dp, end = 8.dp)
+            Modifier.fillMaxWidth().heightIn(min = 32.dp).padding(horizontal = 16.dp)
                 .semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Polite },
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -307,21 +305,20 @@ fun HomeStatusLine(status: HomeStatus?, onAction: () -> Unit) {
                 color = if (st.busy) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f),
             )
-            if (st.action != null) TextButton(onClick = onAction, contentPadding = PaddingValues(horizontal = 12.dp)) {
-                Text(st.action, style = MaterialTheme.typography.labelLarge)
-            }
         }
     }
 }
 
 /**
  * Centred status for an empty pane: an optional spinner, a title, a quiet
- * subtitle, and an optional one-tap action ([primary] fills it).
+ * subtitle, and optional one-tap actions ([primary] fills the main button;
+ * [secondaryAction] sits quietly underneath with a 48 dp target).
  */
 @Composable
 fun PaneState(
     title: String, subtitle: String, modifier: Modifier = Modifier, spinner: Boolean = false,
     action: String? = null, primary: Boolean = false, onAction: () -> Unit = {},
+    secondaryAction: String? = null, onSecondary: () -> Unit = {},
 ) = Column(
     modifier.padding(horizontal = 32.dp, vertical = 24.dp).semantics(mergeDescendants = true) {},
     horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center,
@@ -341,21 +338,29 @@ fun PaneState(
     }
     if (action != null) {
         Spacer(Modifier.height(16.dp))
-        if (primary) FilledTonalButton(onClick = onAction) { Text(action) }
-        else TextButton(onClick = onAction) { Text(action) }
+        if (primary) FilledTonalButton(onClick = onAction, modifier = Modifier.heightIn(min = 48.dp)) { Text(action) }
+        else TextButton(onClick = onAction, modifier = Modifier.heightIn(min = 48.dp)) { Text(action) }
+    }
+    if (secondaryAction != null) {
+        Spacer(Modifier.height(4.dp))
+        TextButton(
+            onClick = onSecondary,
+            modifier = Modifier.heightIn(min = 48.dp),
+            colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.onSurfaceVariant),
+        ) { Text(secondaryAction) }
     }
 }
 
-/** ⟳ that spins while [spinning] in graphicsLayer (zero recompositions/frame); [attention] tints it primary when tapping it would help. */
+/** ⟳ that spins while [spinning] in graphicsLayer (zero recompositions/frame). */
 @Composable
-fun RefreshIcon(spinning: Boolean, attention: Boolean = false, description: String = if (spinning) "Refreshing" else "Refresh") {
+fun RefreshIcon(spinning: Boolean, description: String = if (spinning) "Refreshing" else "Refresh") {
     val angleState = if (spinning) {
         val t = rememberInfiniteTransition(label = "spin")
         t.animateFloat(0f, 360f, infiniteRepeatable(tween(900, easing = LinearEasing)), label = "a")
     } else null
     Icon(
         Icons.Rounded.Refresh, description, Modifier.graphicsLayer { rotationZ = angleState?.value ?: 0f },
-        tint = if (attention && !spinning) MaterialTheme.colorScheme.primary else LocalContentColor.current,
+        tint = LocalContentColor.current,
     )
 }
 

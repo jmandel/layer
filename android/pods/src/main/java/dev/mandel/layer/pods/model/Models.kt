@@ -290,8 +290,11 @@ data class RefreshProgress(
     val total: Int = 0,
     val currentTitle: String? = null,
     val lastError: String? = null,
+    val succeededCount: Int = 0,
+    val failedCount: Int = 0,
 ) {
     val fraction: Float get() = if (total > 0) (completed.toFloat() / total.toFloat()).coerceIn(0f, 1f) else 0f
+    val allFailed: Boolean get() = !active && total > 0 && failedCount == total && succeededCount == 0
 }
 
 data class DownloadProgress(

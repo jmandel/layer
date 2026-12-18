@@ -9,6 +9,8 @@ import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -39,6 +41,7 @@ import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.Clear
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -52,6 +55,7 @@ import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
 import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -103,7 +107,26 @@ fun ShowScreen(a: Actions, feedId: String, bottom: PaddingValues, showBack: Bool
     val minute = rememberMinute()
     val vm = a.vm
     val s = state
-    val refresh = { a.tick(); a.c.refreshFeed(feedId) }
+    val autoRefresh = s?.prefs?.autoRefresh ?: true
+    val refresh = {
+        a.tick()
+        val paused = s?.prefs?.autoRefresh == false
+        a.c.refreshFeed(
+            feedId = feedId,
+            onError = if (paused) ({ err -> a.snack("Couldn't refresh · ${Fmt.fetchError(err)}") }) else null,
+        )
+    }
+    val pauseUpdates = {
+        s?.let { current ->
+            a.tick()
+            a.c.updateFeedPrefs(current.prefs.copy(autoRefresh = false))
+            a.snack("Updates paused", "Undo") {
+                val latestPrefs = a.c.peekShow(feedId)?.prefs ?: current.prefs
+                a.c.updateFeedPrefs(latestPrefs.copy(autoRefresh = true), refreshAfter = true)
+            }
+        }
+        Unit
+    }
     var searchOpen by rememberSaveable(feedId) { mutableStateOf(false) }
     var searchQuery by rememberSaveable(feedId) { mutableStateOf("") }
     val searchFocusRequester = remember { FocusRequester() }
@@ -131,7 +154,6 @@ fun ShowScreen(a: Actions, feedId: String, bottom: PaddingValues, showBack: Bool
         }
     }
 
-    val autoRefresh = s?.prefs?.autoRefresh ?: true
     val error = if (!autoRefresh) null else s?.let { it.lastFetchError ?: it.feed.lastError }
     val body = s?.let { Fmt.showBody(it.episodes.size, it.isRefreshing, it.feed.lastRefreshAt, error, it.episodesLoaded, autoRefresh) }
 
@@ -167,7 +189,7 @@ fun ShowScreen(a: Actions, feedId: String, bottom: PaddingValues, showBack: Bool
                 showTitle = s?.feed?.title.orEmpty(),
                 query = searchQuery,
                 matchCount = filteredEpisodes.size,
-                totalCount = allEpisodes.size,
+                totalCount = if (s?.episodesLoaded == true) allEpisodes.size else 0,
                 focusRequester = searchFocusRequester,
                 onChange = { searchQuery = it },
                 onClearOrClose = {
@@ -175,9 +197,9 @@ fun ShowScreen(a: Actions, feedId: String, bottom: PaddingValues, showBack: Bool
                 },
             )
         }
-        // One indicator per fact: show the 2 dp hairline only when refreshing over existing episodes;
-        // when empty and loading, the single centered spinner owns the loading indicator.
-        Hairline(active = s?.isRefreshing == true && body == ShowBody.LIST, fraction = null)
+        // One indicator per fact: show the 2 dp hairline while refreshing OR while hydrating full
+        // SQLite episodes over a partial peekShow stub (never mistake 1-3 cached episodes for a complete feed!).
+        Hairline(active = (s?.isRefreshing == true || s?.episodesLoaded == false) && body == ShowBody.LIST, fraction = null)
         if (s == null) {
             PaneState("Loading show…", "", Modifier.fillMaxWidth().weight(1f), spinner = true)
             return@Column
@@ -186,10 +208,18 @@ fun ShowScreen(a: Actions, feedId: String, bottom: PaddingValues, showBack: Bool
         var lastBanner by remember(feedId) { mutableStateOf("") }
         if (bannerError != null) lastBanner = bannerError
         AnimatedVisibility(bannerError != null, enter = expandVertically() + fadeIn(), exit = shrinkVertically() + fadeOut()) {
-            ErrorBanner(Fmt.fetchError(lastBanner), onRetry = refresh)
+            ErrorBanner(Fmt.fetchError(lastBanner), onRetry = refresh, onPause = pauseUpdates)
         }
         val selecting = vm.selecting && vm.selectionFeed == feedId
         val listState = rememberLazyListState()
+        // Keep the top anchored when hydrating full SQLite episodes around a partial peekShow stub.
+        val firstEpisodeId = filteredEpisodes.firstOrNull()?.id
+        DisposableEffect(firstEpisodeId) {
+            if (listState.firstVisibleItemIndex == 0 && listState.firstVisibleItemScrollOffset == 0) {
+                listState.requestScrollToItem(0)
+            }
+            onDispose {}
+        }
         LaunchedEffect(searchQuery) {
             if (searchOpen) listState.scrollToItem(0)
         }
@@ -213,7 +243,7 @@ fun ShowScreen(a: Actions, feedId: String, bottom: PaddingValues, showBack: Bool
             val isFiltering = searchOpen && searchQuery.isNotBlank()
             LazyColumn(state = listState, contentPadding = bottom, modifier = Modifier.fillMaxSize()) {
                 when {
-                    isFiltering && filteredEpisodes.isEmpty() -> item(key = "no-match", contentType = "state") {
+                    isFiltering && s.episodesLoaded && filteredEpisodes.isEmpty() -> item(key = "no-match", contentType = "state") {
                         PaneState(
                             title = "No matching episodes",
                             subtitle = "Nothing in ${s.feed.title} matches \"${searchQuery.trim()}\"",
@@ -239,12 +269,18 @@ fun ShowScreen(a: Actions, feedId: String, bottom: PaddingValues, showBack: Bool
                             action = "Retry",
                             primary = true,
                             onAction = refresh,
+                            secondaryAction = "Pause updates",
+                            onSecondary = pauseUpdates,
                         )
                     }
                     body == ShowBody.EMPTY -> item(key = "state", contentType = "state") {
                         PaneState(
-                            title = "No episodes found",
-                            subtitle = "This feed doesn't list any playable episodes yet.",
+                            title = if (autoRefresh) "No episodes found" else "No episodes yet",
+                            subtitle = if (autoRefresh) {
+                                "This feed doesn't list any playable episodes yet."
+                            } else {
+                                "Updates are paused for this show."
+                            },
                             modifier = Modifier.fillMaxWidth().fillParentMaxHeight(0.65f),
                             action = "Refresh",
                             onAction = refresh,
@@ -317,23 +353,40 @@ private fun ShowSearchBar(
     }
 }
 
-/** A refresh failed but older episodes are still here: say so quietly, one tap to retry. */
+/** A refresh failed but older episodes are still here: say so quietly, one tap to retry or pause updates. */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun ErrorBanner(message: String, onRetry: () -> Unit) = Surface(color = MaterialTheme.colorScheme.surfaceContainerHigh) {
-    Row(
-        Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp).semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Polite },
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Icon(Icons.Rounded.ErrorOutline, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.error)
-        Spacer(Modifier.width(10.dp))
-        Text(
-            "Couldn't refresh · $message", style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f).padding(vertical = 8.dp),
-        )
-        TextButton(onClick = onRetry) { Text("Retry") }
+private fun ErrorBanner(message: String, onRetry: () -> Unit, onPause: () -> Unit) =
+    Surface(color = MaterialTheme.colorScheme.surfaceContainerHigh) {
+        Column(Modifier.fillMaxWidth().padding(top = 10.dp)) {
+            Row(
+                Modifier.padding(horizontal = 16.dp).semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Polite },
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(Icons.Rounded.ErrorOutline, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                Spacer(Modifier.width(10.dp))
+                Text(
+                    "Couldn't refresh · $message",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+            FlowRow(
+                Modifier.fillMaxWidth().padding(horizontal = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.End),
+            ) {
+                TextButton(
+                    onClick = onPause,
+                    modifier = Modifier.heightIn(min = 48.dp),
+                    colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.onSurfaceVariant),
+                ) { Text("Pause updates") }
+                TextButton(onClick = onRetry, modifier = Modifier.heightIn(min = 48.dp)) { Text("Retry") }
+            }
+        }
     }
-}
 
 @Composable
 private fun ShowHeader(
@@ -383,7 +436,7 @@ private fun ShowHeader(
             )
         }
         if (selecting && s != null) {
-            TextButton(onClick = { vm.selectAll(feedId, s.episodes.map { it.id }) }) { Text("All") }
+            TextButton(enabled = s.episodesLoaded, onClick = { vm.selectAll(feedId, s.episodes.map { it.id }) }) { Text("All") }
         } else {
             IconButton(onClick = onToggleSearch) {
                 Icon(
@@ -422,7 +475,7 @@ fun SelectionBar(a: Actions, feedId: String) {
                 a.markPlayedBatch(pairs, !allPlayed)
                 vm.clearSelection()
             }
-            BarAction(Icons.Rounded.Downloading, "All") {
+            BarAction(Icons.Rounded.Downloading, "All", enabled = state?.episodesLoaded == true) {
                 val todo = eps.filter { it.downloadState != DownloadState.DOWNLOADED }.map { it.feedId to it.id }
                 vm.overlay = Overlay.ConfirmDownload(feedId, todo, all = true)
             }
@@ -431,9 +484,10 @@ fun SelectionBar(a: Actions, feedId: String) {
 }
 
 @Composable
-private fun BarAction(icon: ImageVector, label: String, onClick: () -> Unit) {
+private fun BarAction(icon: ImageVector, label: String, enabled: Boolean = true, onClick: () -> Unit) {
     TextButton(
         onClick = onClick,
+        enabled = enabled,
         modifier = Modifier.heightIn(min = 48.dp).widthIn(min = 48.dp),
         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
     ) {

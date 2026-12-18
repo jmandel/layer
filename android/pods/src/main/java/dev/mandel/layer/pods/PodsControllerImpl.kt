@@ -306,8 +306,10 @@ class PodsControllerImpl(
     }
 
     private fun ensureShowCollectorStarted(feedId: String, flow: MutableStateFlow<ShowDetailState?>) {
+        var startedNew = false
         showCollectorJobs.compute(feedId) { _, existing ->
             if (existing != null && existing.isActive) return@compute existing
+            startedNew = true
             scope.launch {
                 try {
                     refreshShowFromDb(feedId)
@@ -344,6 +346,9 @@ class PodsControllerImpl(
                 }
             }
         }
+        if (!startedNew && !stateCache.hasLoadedShow(feedId)) {
+            scope.launch { refreshShowFromDb(feedId) }
+        }
     }
 
     private suspend fun refreshShowFromDb(feedId: String) = withContext(Dispatchers.IO) {
@@ -355,7 +360,8 @@ class PodsControllerImpl(
         var isRefreshing = feedFetch?.isRefreshing == true ||
             (rp.active && rp.currentTitle == feed.title)
         val shouldAutoRefresh = prefs.autoRefresh && eps.isEmpty() && !isRefreshing &&
-            (feed.lastRefreshAt <= 0L || refreshEngine.canAutoRefreshEmpty(feedId))
+            feed.lastError.isNullOrBlank() &&
+            ((feed.lastRefreshAt <= 0L && feed.consecutiveMisses == 0) || refreshEngine.canAutoRefreshEmpty(feedId))
         if (shouldAutoRefresh) {
             refreshEngine.markRefreshingPending(feedId)
             isRefreshing = true
@@ -1206,13 +1212,28 @@ class PodsControllerImpl(
         }
     }
 
+    override fun refreshLikelyUpdated(onNothingDue: () -> Unit) {
+        scope.launch {
+            val ids = refreshEngine.getLikelyUpdatedFeedIds()
+            if (ids.isEmpty()) {
+                main.post(onNothingDue)
+            } else {
+                refreshEngine.refreshFeeds(ids)
+            }
+        }
+    }
+
     override fun ensureFeedLoaded(feedId: String) {
         val peeked = peekShow(feedId)
         if (peeked != null && !peeked.prefs.autoRefresh) return
+        if (peeked != null && (!peeked.feed.lastError.isNullOrBlank() || peeked.feed.consecutiveMisses > 0) && peeked.episodes.isEmpty()) {
+            return
+        }
         val shouldMarkPending = peeked != null &&
             peeked.episodes.isEmpty() &&
             !peeked.isRefreshing &&
-            (peeked.feed.lastRefreshAt <= 0L || (peeked.episodesLoaded && refreshEngine.canAutoRefreshEmpty(feedId)))
+            ((peeked.feed.lastRefreshAt <= 0L && peeked.feed.consecutiveMisses == 0) ||
+                (peeked.episodesLoaded && refreshEngine.canAutoRefreshEmpty(feedId)))
         if (shouldMarkPending) {
             refreshEngine.markRefreshingPending(feedId)
             stateCache.markRefreshing(feedId)
@@ -1220,16 +1241,24 @@ class PodsControllerImpl(
         scope.launch { refreshEngine.ensureFeedLoaded(feedId) }
     }
 
-    override fun refreshFeed(feedId: String) {
+    override fun refreshFeed(feedId: String, onError: ((String) -> Unit)?) {
         refreshEngine.markRefreshingPending(feedId)
         stateCache.markRefreshing(feedId)
-        scope.launch { refreshEngine.refreshSingleFeed(feedId, forceUnconditional = true) }
+        scope.launch {
+            val res = refreshEngine.refreshSingleFeed(feedId, forceUnconditional = true)
+            if (res.error != null && onError != null) {
+                main.post { onError(res.error) }
+            }
+        }
     }
 
-    override fun updateFeedPrefs(prefs: FeedPrefs) {
+    override fun updateFeedPrefs(prefs: FeedPrefs, refreshAfter: Boolean) {
         stateCache.putFeedPrefs(prefs)
         if (!prefs.autoRefresh) {
             refreshEngine.clearFeedError(prefs.feedId, refreshBulkError = false)
+        } else if (refreshAfter) {
+            refreshEngine.markRefreshingPending(prefs.feedId)
+            stateCache.markRefreshing(prefs.feedId)
         }
         scope.launch {
             repo.upsertFeedPrefs(prefs)
@@ -1239,6 +1268,9 @@ class PodsControllerImpl(
             layerSync.pushFeedPrefs(prefs)
             refreshEngine.scheduleNextWake()
             repo.sweepAutoDeleteDownloads(excludeMediaIds = protectedAutoDeleteMediaIds())
+            if (refreshAfter && prefs.autoRefresh) {
+                refreshEngine.refreshSingleFeed(prefs.feedId, forceUnconditional = true)
+            }
         }
     }
 

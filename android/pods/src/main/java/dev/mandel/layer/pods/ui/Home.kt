@@ -130,7 +130,27 @@ fun HomeScreen(a: Actions, bottom: PaddingValues, detail: Screen? = null) {
     val now = rememberMinute()
 
     Column(Modifier.fillMaxSize()) {
-        val refreshAll = { a.tick(); a.c.refreshAll(expedited = true) }
+        var userTriggeredRefresh by remember { mutableStateOf(false) }
+        var wasRefreshing by remember { mutableStateOf(home.refresh.active) }
+        LaunchedEffect(home.refresh.active, home.refresh.failedCount, home.refresh.succeededCount) {
+            if (wasRefreshing && !home.refresh.active && userTriggeredRefresh) {
+                userTriggeredRefresh = false
+                Fmt.homeRefreshFailedMessage(home.refresh)?.let { a.snack(it) }
+            }
+            wasRefreshing = home.refresh.active
+        }
+        val refreshHome: () -> Unit = {
+            a.tick()
+            userTriggeredRefresh = true
+            a.c.refreshLikelyUpdated {
+                userTriggeredRefresh = false
+                a.snack("No new episodes expected", "Check all") {
+                    a.tick()
+                    userTriggeredRefresh = true
+                    a.c.refreshAll(expedited = true)
+                }
+            }
+        }
         val status = Fmt.homeStatus(home, now)
         val activeTab = if (home.feeds.isEmpty()) HomeTab.FEEDS else vm.tab
         val forYouEmptyRefreshing = !vm.searching && activeTab == HomeTab.FOR_YOU && predictions.predictions.isEmpty() && (home.refresh.active || predictions.isRefreshing)
@@ -145,8 +165,8 @@ fun HomeScreen(a: Actions, bottom: PaddingValues, detail: Screen? = null) {
             PillSearch(
                 query = vm.query, count = home.totalFeedCount.takeIf { it > 0 } ?: home.feeds.size,
                 refreshing = false, modifier = Modifier.weight(1f),
-                onFocus = { vm.searchFocused = it }, onRefresh = refreshAll,
-                onChange = vm::updateQuery, attention = status?.action != null && !home.refresh.active,
+                onFocus = { vm.searchFocused = it }, onRefresh = refreshHome,
+                onChange = vm::updateQuery,
             )
             Spacer(Modifier.width(4.dp))
             IconButton(
@@ -161,7 +181,7 @@ fun HomeScreen(a: Actions, bottom: PaddingValues, detail: Screen? = null) {
             }
         }
         ActivityHairline(home, suppressRefresh = forYouEmptyRefreshing)
-        HomeStatusLine(status, onAction = refreshAll)
+        HomeStatusLine(status)
         if (vm.searchFocused || vm.searching) FilterChips(vm)
         else if (home.feeds.isNotEmpty()) ControlsRow(a, home, predictions)
 
@@ -179,13 +199,18 @@ fun HomeScreen(a: Actions, bottom: PaddingValues, detail: Screen? = null) {
             when (tab) {
                 HomeTab.FEEDS -> FeedsPane(
                     a, home, now, bottom,
+                    onRefresh = refreshHome,
                     activeFeed = when (detail) {
                         is Screen.Show -> detail.feedId
                         is Screen.EpisodeDetail -> detail.feedId
                         else -> null
                     },
                 )
-                HomeTab.FOR_YOU -> ForYouPane(a, predictions, home.refresh.active || predictions.isRefreshing, now, bottom, detail)
+                HomeTab.FOR_YOU -> ForYouPane(
+                    a, predictions, home.refresh.active || predictions.isRefreshing, now, bottom,
+                    onRefresh = refreshHome,
+                    detail = detail,
+                )
             }
         }
     }
@@ -366,7 +391,7 @@ private fun SortChip(mode: FeedSortMode, modifier: Modifier = Modifier, narrow: 
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun FeedsPane(a: Actions, home: HomeState, now: Long, bottom: PaddingValues, activeFeed: String?) {
+private fun FeedsPane(a: Actions, home: HomeState, now: Long, bottom: PaddingValues, onRefresh: () -> Unit, activeFeed: String?) {
     val vm = a.vm
     if (home.feeds.isEmpty()) {
         LazyColumn(contentPadding = bottom, modifier = Modifier.fillMaxSize()) {
@@ -396,7 +421,7 @@ private fun FeedsPane(a: Actions, home: HomeState, now: Long, bottom: PaddingVal
     val pullState = rememberPullToRefreshState()
     PullToRefreshBox(
         isRefreshing = home.refresh.active,
-        onRefresh = { a.tick(); a.c.refreshAll(expedited = true) },
+        onRefresh = onRefresh,
         state = pullState,
         indicator = {
             // One Indicator Per Fact: only show pull-drag feedback before refresh starts;

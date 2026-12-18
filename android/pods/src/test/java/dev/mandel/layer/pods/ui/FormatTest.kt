@@ -249,24 +249,43 @@ class FormatTest {
         assertEquals(HomeStatus("Fetching feeds…", busy = true), Fmt.homeStatus(home.copy(refresh = RefreshProgress(active = true)), now, zone))
     }
 
-    @Test fun homeStatusProblemsAndUnloaded() {
+    @Test fun homeStatusQuietForIndividualFeedErrorsAndDeadUnfetchedFeeds() {
         assertEquals(null, Fmt.homeStatus(home, now, zone))
+        // Individual/dead feed errors NEVER nag persistently in the Home header
         assertEquals(
-            HomeStatus("Couldn't refresh · No network", action = "Retry"),
-            Fmt.homeStatus(home.copy(refresh = RefreshProgress(lastError = "No network")), now, zone),
+            null,
+            Fmt.homeStatus(
+                home.copy(
+                    feeds = home.feeds + feed.copy(id = "dead", lastRefreshAt = 0L, lastError = "CLEARTEXT not permitted", consecutiveMisses = 5),
+                    refresh = RefreshProgress(lastError = "CLEARTEXT not permitted", total = 76, completed = 76, succeededCount = 73, failedCount = 3),
+                ),
+                now,
+                zone,
+            ),
         )
+        // Even unfetched feeds (lastRefreshAt = 0) never create a permanent Home header banner
+        val imported = HomeState(feeds = (1..79).map { feed.copy(id = "f$it") })
+        assertEquals(null, Fmt.homeStatus(imported, now, zone))
+
+        // Whole-app Layer sync offline DOES show quietly
         assertEquals(
-            HomeStatus("Offline · last synced 2 h ago"),
+            HomeStatus("Layer sync offline · last synced 2 h ago"),
             Fmt.homeStatus(home.copy(sync = LayerSyncState(granted = true, stale = true, lastOkAt = now - 2 * hour)), now, zone),
         )
         assertEquals(
-            HomeStatus("Offline · last synced Dec 2"),
+            HomeStatus("Layer sync offline · last synced Dec 2"),
             Fmt.homeStatus(home.copy(sync = LayerSyncState(granted = true, stale = true, lastOkAt = now - 15 * day)), now, zone),
         )
-        // Fresh from a Layer import: nothing fetched yet, and no refresh running → an obvious one-tap fix.
-        val imported = HomeState(feeds = (1..79).map { feed.copy(id = "f$it") })
-        assertEquals(HomeStatus("79 shows haven't loaded yet", action = "Refresh"), Fmt.homeStatus(imported, now, zone))
-        assertEquals(HomeStatus("1 show hasn't loaded yet", action = "Refresh"), Fmt.homeStatus(home.copy(feeds = home.feeds + feed.copy(id = "f3")), now, zone))
+
+        // Transient snackbar copy triggers ONLY when every single feed in a manual refresh failed
+        assertEquals(
+            null,
+            Fmt.homeRefreshFailedMessage(RefreshProgress(active = false, total = 76, completed = 76, succeededCount = 73, failedCount = 3)),
+        )
+        assertEquals(
+            "Couldn't refresh shows · Check your connection",
+            Fmt.homeRefreshFailedMessage(RefreshProgress(active = false, total = 12, completed = 12, succeededCount = 0, failedCount = 12, lastError = "Unable to resolve host")),
+        )
     }
 
     // ---- episode page, mini-player, show notes ----

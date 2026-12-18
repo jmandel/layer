@@ -161,6 +161,12 @@ class FeedRefreshCoordinator(
             clearPendingRefreshing(feedId)
             return@withContext false
         }
+        // Respect prior failure / backoff: don't auto-hammer dead feeds on every open.
+        // The user can still pull-to-refresh or tap Retry explicitly.
+        if (!hasPlayable && (!feed.lastError.isNullOrBlank() || feed.consecutiveMisses > 0)) {
+            clearPendingRefreshing(feedId)
+            return@withContext false
+        }
         if (!neverFetched && !hasPlayable && !canAutoRefreshEmpty(feedId)) {
             clearPendingRefreshing(feedId)
             return@withContext false
@@ -217,6 +223,9 @@ class FeedRefreshCoordinator(
         val bulkStartMs = clockMs()
         val completed = AtomicInteger(0)
         val totalNew = AtomicInteger(0)
+        val succeededCount = AtomicInteger(0)
+        val failedCount = AtomicInteger(0)
+        val firstRunError = java.util.concurrent.atomic.AtomicReference<String?>(null)
         val sem = Semaphore(concurrency)
         val bulkDepth = activeBulkRuns.incrementAndGet()
 
@@ -246,9 +255,17 @@ class FeedRefreshCoordinator(
                             val alreadyFresh = (lastSuccessAt[feed.id] ?: 0L) >= bulkStartMs
                             if (!alreadyFresh) {
                                 val result = fetchDeduplicated(feed)
+                                if (result.error == null) {
+                                    succeededCount.incrementAndGet()
+                                } else {
+                                    failedCount.incrementAndGet()
+                                    firstRunError.compareAndSet(null, result.error)
+                                }
                                 if (result.newEpisodeIds.isNotEmpty()) {
                                     totalNew.addAndGet(result.newEpisodeIds.size)
                                 }
+                            } else {
+                                succeededCount.incrementAndGet()
                             }
                             val done = completed.incrementAndGet()
                             _progress.update { cur ->
@@ -261,12 +278,16 @@ class FeedRefreshCoordinator(
             }
         } finally {
             if (activeBulkRuns.decrementAndGet() == 0) {
+                val ok = succeededCount.get()
+                val fail = failedCount.get()
                 _progress.value = RefreshProgress(
                     active = false,
                     completed = targets.size,
                     total = targets.size,
                     currentTitle = null,
-                    lastError = backend.firstFeedError(),
+                    lastError = if (ok == 0 && fail > 0) firstRunError.get() else null,
+                    succeededCount = ok,
+                    failedCount = fail,
                 )
             }
         }

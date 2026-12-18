@@ -109,11 +109,18 @@ interface PodsController {
 
     // Feeds & Preferences
     fun refreshAll(expedited: Boolean = true)
+    /**
+     * Refreshes only feeds with a non-negligible probability (>= 5%) of having updated since last
+     * fetch. Invokes [onNothingDue] on the main thread if 0 feeds qualify right now.
+     */
+    fun refreshLikelyUpdated(onNothingDue: () -> Unit = {}) {
+        refreshAll(expedited = true)
+    }
     /** Auto-triggers a high-priority single-feed fetch if the feed has never been fetched or has no playable episodes (deduplicated per feedId). */
     fun ensureFeedLoaded(feedId: String)
     /** Forces an immediate high-priority single-feed fetch, bypassing any background bulk refresh queue (deduplicated per feedId). */
-    fun refreshFeed(feedId: String)
-    fun updateFeedPrefs(prefs: FeedPrefs)
+    fun refreshFeed(feedId: String, onError: ((String) -> Unit)? = null)
+    fun updateFeedPrefs(prefs: FeedPrefs, refreshAfter: Boolean = false)
     fun setFeedArchived(feedId: String, archived: Boolean)
     fun unsubscribeFeed(feedId: String)
     fun restoreFeed(feedId: String)

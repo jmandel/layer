@@ -118,6 +118,10 @@ class RefreshEngine(
         return refreshFeeds(due.map { it.feedId })
     }
 
+    /** Returns IDs of active feeds with non-negligible probability (>= 5%) of having updated since last fetch. */
+    fun getLikelyUpdatedFeedIds(now: Long = System.currentTimeMillis()): List<String> =
+        RefreshPlanner.likelyUpdatedFeeds(repo.getFeedScheduleInputs(), now).map { it.feedId }
+
     private fun refreshOne(feed: Feed, forceUnconditional: Boolean = false): SingleFeedRefreshResult {
         val prefs = repo.getFeedPrefs(feed.id)
         val existingPlayableCount = if (repo.hasPlayableEpisodes(feed.id)) 1 else 0

@@ -341,9 +341,17 @@ class FeedRefreshCoordinatorTest {
         backend.playable["ok"] = true
         val coord = FeedRefreshCoordinator(backend, onAutoDownloadCandidates = {})
 
-        // First: while autoRefresh=true, error appears on feedStates & bulk progress
+        // First: while autoRefresh=true and one other feed succeeds, error stays scoped to feedStates (NOT global Home progress!)
         coord.refreshFeeds(null)
         assertEquals("Connection refused", coord.feedStates.value["rr"]?.lastFetchError)
+        assertNull(coord.progress.value.lastError)
+        assertFalse(coord.progress.value.allFailed)
+        assertEquals(1, coord.progress.value.succeededCount)
+        assertEquals(1, coord.progress.value.failedCount)
+
+        // When EVERY targeted feed fails (e.g. phone offline), allFailed = true and lastError is populated
+        coord.refreshFeeds(listOf("rr"))
+        assertTrue(coord.progress.value.allFailed)
         assertEquals("Connection refused", coord.progress.value.lastError)
 
         // Pause auto-refresh & clear error
@@ -361,10 +369,27 @@ class FeedRefreshCoordinatorTest {
         assertEquals(fetchesBefore, backend.fetchCounts["rr"]?.get() ?: 0)
         assertNull(coord.progress.value.lastError)
 
-        // Explicit manual pull-to-refresh still runs on demand, without polluting persistent error banner
+        // Explicit manual pull-to-refresh still runs on demand, returning error to UI without polluting persistent banner
         val manual = coord.refreshSingleFeed("rr", forceUnconditional = true)
         assertEquals("Connection refused", manual.error)
         assertEquals(fetchesBefore + 1, backend.fetchCounts["rr"]?.get())
         assertNull(coord.feedStates.value["rr"]?.lastFetchError)
+    }
+
+    @Test
+    fun ensureFeedLoadedSkipsPermanentlyFailingDeadFeedInsteadOfHammering() = runBlocking {
+        val dead = Feed(
+            id = "kuow",
+            url = "http://www.kuow.org/rss",
+            title = "Morning Edition",
+            lastRefreshAt = 0L,
+            consecutiveMisses = 5,
+            lastError = "CLEARTEXT not permitted",
+        )
+        val backend = FakeBackend(listOf(dead)) { SingleFeedRefreshResult(error = "CLEARTEXT not permitted") }
+        val coord = FeedRefreshCoordinator(backend, onAutoDownloadCandidates = {})
+
+        assertFalse(coord.ensureFeedLoaded("kuow"))
+        assertEquals(null, backend.fetchCounts["kuow"])
     }
 }

@@ -176,7 +176,8 @@ class PodsStateCache(
             showAccessOrder[feedId] = accessCounter.incrementAndGet()
             MutableStateFlow(initialProvider())
         }.also { flow ->
-            if (flow.value == null) {
+            val cur = flow.value
+            if (cur == null || (!cur.episodesLoaded && shows[feedId]?.episodesLoaded == true)) {
                 initialProvider()?.let { flow.value = it }
             }
         }

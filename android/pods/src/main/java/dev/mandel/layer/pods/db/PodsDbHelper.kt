@@ -192,6 +192,24 @@ object PodsDbSchema {
     val V6_CREATE_STATEMENTS: List<String> = V5_CREATE_STATEMENTS + MIGRATE_V5_TO_V6_STATEMENTS
 
     /**
+     * Active (non-deleted, non-archived, auto-refreshing) feeds that have NEVER been attempted yet
+     * (`last_refresh_at = 0`, `consecutive_misses = 0`, no recorded `last_error`) and are due now.
+     * Dead/failing feeds with backoff are intentionally excluded so cold launch never hammers them.
+     */
+    const val UNFETCHED_FEEDS_SQL = """
+        SELECT f.id FROM feeds f
+        LEFT JOIN feed_prefs p ON p.feed_id = f.id
+        WHERE f.deleted = 0
+          AND f.archived = 0
+          AND f.last_refresh_at = 0
+          AND COALESCE(p.auto_refresh, 1) != 0
+          AND f.consecutive_misses = 0
+          AND (f.last_error IS NULL OR f.last_error = '')
+          AND (f.next_check_at <= 0 OR f.next_check_at <= ?)
+        ORDER BY LOWER(f.title) ASC
+    """
+
+    /**
      * Builds the indexed single-watermark feed summary query used by [PodsRepository].
      * Kept in [PodsDbSchema] so JVM unit tests execute the exact SQL against 32k+ rows.
      */

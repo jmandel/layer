@@ -51,12 +51,20 @@ import dev.mandel.layer.pods.model.PredictionsState
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun ForYouPane(a: Actions, p: PredictionsState, refreshing: Boolean, now: Long, bottom: PaddingValues, detail: Screen? = null) {
+fun ForYouPane(
+    a: Actions,
+    p: PredictionsState,
+    refreshing: Boolean,
+    now: Long,
+    bottom: PaddingValues,
+    onRefresh: () -> Unit = { a.tick(); a.c.refreshLikelyUpdated() },
+    detail: Screen? = null,
+) {
     val playing = rememberNowPlaying(a.c)
     val pullState = rememberPullToRefreshState()
     PullToRefreshBox(
         isRefreshing = refreshing,
-        onRefresh = { a.tick(); a.c.refreshAll(expedited = true) },
+        onRefresh = onRefresh,
         state = pullState,
         indicator = {
             if (!refreshing) {

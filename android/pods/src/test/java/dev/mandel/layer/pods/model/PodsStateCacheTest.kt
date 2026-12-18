@@ -266,4 +266,67 @@ class PodsStateCacheTest {
         assertEquals(1_500L, restored.playedAt)
         assertEquals(0L, restored.completedAt)
     }
+
+    @Test
+    fun partialPredictionStubHydratesToFullEpisodeListAndNeverStaysPartial() {
+        val cache = PodsStateCache()
+        val ninetyNine = feed.copy(id = "99pi", title = "99% Invisible", lastRefreshAt = 5_000L, episodeCount = 852)
+        val predicted = ep1.copy(id = "ep-pred", feedId = "99pi", title = "Predicted Ep")
+        // Phase 2 startup predictions put ONLY 1 episode of 99% Invisible into RAM
+        cache.putFeeds(listOf(ninetyNine))
+        cache.putEpisodes(listOf(predicted))
+
+        // Frame-0 peek returns the 1 predicted episode marked episodesLoaded = false (NOT complete!)
+        val flow = cache.getOrCreateShowFlow("99pi") {
+            cache.peekShow("99pi", listOf(ninetyNine), emptyList(), null, RefreshProgress())
+        }
+        assertEquals(1, flow.value!!.episodes.size)
+        assertFalse("Partial prediction stub must have episodesLoaded=false", flow.value!!.episodesLoaded)
+
+        // Full SQLite hydration puts all 50 episodes (simulating 852) with episodesLoaded = true
+        val fullList = (1..50).map { i ->
+            ep1.copy(id = "ep-$i", feedId = "99pi", title = "Episode $i", publishedAt = i * 1_000L)
+        }
+        cache.putShow(
+            ShowDetailState(
+                feed = ninetyNine,
+                prefs = FeedPrefs("99pi"),
+                episodes = fullList,
+                episodesLoaded = true,
+            ),
+        )
+        assertTrue(cache.hasLoadedShow("99pi"))
+        assertTrue(flow.value!!.episodesLoaded)
+        assertEquals(50, flow.value!!.episodes.size)
+
+        // Subsequent peekShow & getOrCreateShowFlow both return the full hydrated 50-episode list
+        val peekedAfter = cache.peekShow("99pi", listOf(ninetyNine), emptyList(), null, RefreshProgress())
+        assertTrue(peekedAfter!!.episodesLoaded)
+        assertEquals(50, peekedAfter.episodes.size)
+    }
+
+    @Test
+    fun pausingAutoRefreshClearsShowErrorSynchronously() {
+        val cache = PodsStateCache()
+        val broken = feed.copy(id = "kuow", title = "Morning Edition", lastError = "CLEARTEXT not permitted", consecutiveMisses = 5)
+        cache.putShow(
+            ShowDetailState(
+                feed = broken,
+                prefs = FeedPrefs("kuow", autoRefresh = true),
+                episodes = emptyList(),
+                lastFetchError = "CLEARTEXT not permitted",
+                episodesLoaded = true,
+            ),
+        )
+        val flow = cache.getOrCreateShowFlow("kuow") {
+            cache.peekShow("kuow", listOf(broken), emptyList(), null, RefreshProgress())
+        }
+        assertEquals("CLEARTEXT not permitted", flow.value!!.lastFetchError)
+
+        cache.putFeedPrefs(FeedPrefs("kuow", autoRefresh = false))
+        assertFalse(flow.value!!.prefs.autoRefresh)
+        assertNull(flow.value!!.lastFetchError)
+        assertNull(flow.value!!.feed.lastError)
+        assertEquals(0, flow.value!!.feed.consecutiveMisses)
+    }
 }
