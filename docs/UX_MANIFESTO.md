@@ -65,12 +65,16 @@ Refreshing never removes what is already on screen.
 - [ ] Enrich in place: summary → full show notes, row art → large art,
       cached episodes → freshly fetched episodes. Each upgrade replaces
       content of the same size, with no layout shift.
-- [ ] **Partial `peek` stubs never masquerade as a complete loaded list**:
-      when an in-memory cache holds only a subset of items (for example 1–3
-      predicted episodes before SQLite hydration finishes), mark it
-      unhydrated (`episodesLoaded = false`), sweep the 2 dp hairline while
-      local hydration runs, keep scroll anchored at row 0 if the user hasn't
-      scrolled, and disable "All" bulk actions until hydration completes.
+- [ ] **Never flash partial RAM fragments or sub-100 ms local-read spinners**:
+      a synchronous `peek` must never paint a 1–2 item partial fragment (for
+      example predicted or playing episodes cached in RAM) that jumps to the
+      full list a few milliseconds later. Pre-warm complete hot lists off-main
+      so frequent opens hit RAM on Frame 0; for uncached local WAL reads
+      (~2–5 ms), return an empty unhydrated shell (`episodesLoaded = false`)
+      and wait ~120 ms before showing a centered loading spinner so opening a
+      local screen is a single calm, jump-free paint (while slow network
+      fetches still show the spinner cleanly after 120 ms). Disable "All" bulk
+      actions until hydration completes.
 - [ ] **Non-blocking local hydration (WAL reads never stall behind writes)**:
       enable SQLite WAL with `beginTransactionNonExclusive()` on write
       transactions and never wrap read-only queries in the same JVM mutex as
@@ -216,6 +220,12 @@ features nobody asked for.
       episode" sleep when there is no autoplay), and never leaking internal
       storage/namespace names into user copy (e.g. "Sync with AntennaPod" when
       Layer syncs automatically) while leaving shared data keys untouched.
+- [ ] **Never show raw exception, parser, or protocol strings to users**:
+      never display `Throwable.message`, XML parser traces (`Attr.value missing…`,
+      `START_TAG`), `CLEARTEXT`, or stack jargon directly in UI. Detect
+      malformed/HTML responses at fetch time AND map both new and previously
+      stored errors into calm plain-English explanations at display time,
+      backed by unit tests with real ugly exception strings.
 
 ## 7. Battery-conscious, local-first anticipation
 
@@ -339,4 +349,5 @@ before deploying.
 | Individual source error / dead-feed count in Home header | persistent global nagging instead of quiet per-source handling (§6) |
 | Single global `synchronized(lock)` wrapping both SQLite reads & writes | foreground hydration stalled behind background sync/refresh writes (§2) |
 | `DELETE FROM *_fts WHERE col = ?` (without `MATCH`) inside a loop | O(N × table_size) full FTS table scan locking DB for tens of seconds (§2) |
-| Rendering partial `peek` items without `episodesLoaded` hairline / anchor | truncated-feed illusion or scroll jump on hydration (§2) |
+| Synthesizing partial `peek` lists from sparse RAM caches or showing un-delayed spinners for local WAL reads | 1–2 item fragment flash or 1-frame spinner flash before 3 ms local hydration (§2) |
+| Rendering raw `Throwable.message` / stored `lastError` directly in UI without a plain-English mapper | `XmlPullParser` / `CLEARTEXT` / Java exception jargon leaking to users (§6) |

@@ -82,7 +82,10 @@ import androidx.compose.ui.unit.dp
 import dev.mandel.layer.pods.model.DownloadState
 import dev.mandel.layer.pods.model.ShowDetailState
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+
+private const val SHOW_LOADING_SPINNER_DELAY_MS = 120L
 
 /**
  * One show: a compact header (art, cadence, settings) over every episode we
@@ -157,17 +160,34 @@ fun ShowScreen(a: Actions, feedId: String, bottom: PaddingValues, showBack: Bool
     val error = if (!autoRefresh) null else s?.let { it.lastFetchError ?: it.feed.lastError }
     val body = s?.let { Fmt.showBody(it.episodes.size, it.isRefreshing, it.feed.lastRefreshAt, error, it.episodesLoaded, autoRefresh) }
 
-    // Off-main real-time filtering across ALL episodes in this feed (zero main-thread jank).
-    val allEpisodes = s?.episodes.orEmpty()
-    val filteredEpisodes by produceState(initialValue = allEpisodes, allEpisodes, searchQuery, minute) {
-        value = if (searchQuery.isBlank()) {
-            allEpisodes
+    // Classic 120 ms anti-flash delay for local WAL hydration (~3 ms) so cold-tapping an uncached
+    // show paints the full list on the next frame with zero spinner flash and zero partial-list flash.
+    val delaySpinner = s != null && body != null && Fmt.shouldDelayShowSpinner(body, s.episodesLoaded, s.feed.lastRefreshAt)
+    var spinnerDelayElapsed by remember(feedId) { mutableStateOf(false) }
+    LaunchedEffect(feedId, body, delaySpinner) {
+        if (body != ShowBody.LOADING) {
+            spinnerDelayElapsed = false
+        } else if (!delaySpinner) {
+            spinnerDelayElapsed = true
         } else {
-            withContext(Dispatchers.Default) {
+            spinnerDelayElapsed = false
+            delay(SHOW_LOADING_SPINNER_DELAY_MS)
+            spinnerDelayElapsed = true
+        }
+    }
+    val showLoadingSpinner = body == ShowBody.LOADING && (!delaySpinner || spinnerDelayElapsed)
+
+    // Off-main real-time filtering across ALL episodes in this feed (zero main-thread jank, and zero
+    // 1-frame produceState lag when searchQuery is blank).
+    val allEpisodes = s?.episodes.orEmpty()
+    val searchMatches by produceState(initialValue = allEpisodes, allEpisodes, searchQuery, minute) {
+        if (searchQuery.isNotBlank()) {
+            value = withContext(Dispatchers.Default) {
                 Fmt.filterShowEpisodes(allEpisodes, searchQuery, now = minute)
             }
         }
     }
+    val filteredEpisodes = if (searchQuery.isBlank()) allEpisodes else searchMatches
 
     Column(Modifier.fillMaxSize()) {
         ShowHeader(
@@ -253,13 +273,15 @@ fun ShowScreen(a: Actions, feedId: String, bottom: PaddingValues, showBack: Bool
                         )
                     }
                     body == ShowBody.LIST || body == null -> {}
-                    body == ShowBody.LOADING -> item(key = "state", contentType = "state") {
-                        PaneState(
-                            title = "Loading episodes…",
-                            subtitle = Fmt.host(s.feed.url).ifEmpty { "Fetching feed" },
-                            modifier = Modifier.fillMaxWidth().fillParentMaxHeight(0.65f),
-                            spinner = true,
-                        )
+                    body == ShowBody.LOADING -> if (showLoadingSpinner) {
+                        item(key = "state", contentType = "state") {
+                            PaneState(
+                                title = "Loading episodes…",
+                                subtitle = Fmt.host(s.feed.url).ifEmpty { "Fetching feed" },
+                                modifier = Modifier.fillMaxWidth().fillParentMaxHeight(0.65f),
+                                spinner = true,
+                            )
+                        }
                     }
                     body == ShowBody.ERROR -> item(key = "state", contentType = "state") {
                         PaneState(

@@ -199,8 +199,9 @@ class PodsStateCache(
     /**
      * Synchronous, lock-free Frame-0 peek for ShowPage.
      * - Returns cached [ShowDetailState] if present (with latest refresh state overlaid).
-     * - Otherwise synthesizes an initial [ShowDetailState] from [homeFeeds]/[archivedFeeds] +
-     *   any cached episodes for [feedId], so a known feed NEVER yields `null` on Frame 0!
+     * - Otherwise synthesizes an initial [ShowDetailState] shell from [homeFeeds]/[archivedFeeds]
+     *   with `episodes = emptyList(), episodesLoaded = false` — NEVER leaking 1–2 partial cached
+     *   episodes from predictions/playback that would flash before SQLite hydration completes.
      */
     fun peekShow(
         feedId: String,
@@ -239,16 +240,13 @@ class PodsStateCache(
             ?: archivedFeeds.firstOrNull { it.id == feedId }
             ?: return null
         val prefs = feedPrefs[feedId] ?: FeedPrefs(feedId = feedId)
-        val cachedEps = episodes.values
-            .filter { it.feedId == feedId }
-            .sortedWith(compareByDescending<Episode> { it.publishedAt }.thenByDescending { it.id })
         val isRefreshing = feedFetch?.isRefreshing == true ||
             (refreshProgress.active && refreshProgress.currentTitle == feed.title)
         val lastErr = if (isRefreshing || !prefs.autoRefresh) null else (feedFetch?.lastFetchError ?: feed.lastError)
         return ShowDetailState(
             feed = feed,
             prefs = prefs,
-            episodes = cachedEps,
+            episodes = emptyList(),
             isRefreshing = isRefreshing,
             lastFetchError = lastErr,
             episodesLoaded = false,

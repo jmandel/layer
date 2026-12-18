@@ -231,9 +231,65 @@ class FormatTest {
         assertEquals("", Fmt.host(""))
     }
 
+    @Test fun shouldDelayShowSpinnerSuppressesLocalHydrationFlash() {
+        // Cold tap on uncached show (!episodesLoaded): always delay 120 ms so 3 ms WAL load never flashes spinner
+        assertEquals(true, Fmt.shouldDelayShowSpinner(ShowBody.LOADING, episodesLoaded = false, fetchedAt = now))
+        assertEquals(true, Fmt.shouldDelayShowSpinner(ShowBody.LOADING, episodesLoaded = false, fetchedAt = 0L))
+        // Hydrated previously-fetched empty show refreshing: delay 120 ms
+        assertEquals(true, Fmt.shouldDelayShowSpinner(ShowBody.LOADING, episodesLoaded = true, fetchedAt = now))
+        // Hydrated brand-new unfetched show (fetchedAt == 0): show spinner immediately
+        assertEquals(false, Fmt.shouldDelayShowSpinner(ShowBody.LOADING, episodesLoaded = true, fetchedAt = 0L))
+        // Non-loading states never delay
+        assertEquals(false, Fmt.shouldDelayShowSpinner(ShowBody.LIST, episodesLoaded = true, fetchedAt = now))
+        assertEquals(false, Fmt.shouldDelayShowSpinner(ShowBody.ERROR, episodesLoaded = true, fetchedAt = 0L))
+    }
+
     @Test fun fetchErrors() {
-        assertEquals("Unable to resolve host \"feeds.npr.org\"", Fmt.fetchError("java.net.UnknownHostException: Unable to resolve host \"feeds.npr.org\"\n\tat foo"))
-        assertEquals("HTTP 404", Fmt.fetchError("HTTP 404"))
+        // KUOW exact All Things Considered stored XmlPullParser HTML failure
+        assertEquals(
+            "This link opens a web page, not a podcast feed",
+            Fmt.fetchError("Attr.value missing f. crossorigin (position:START_TAG <link rel='preconnect' href='https://www.kuow.org'>@1:240)"),
+        )
+        assertEquals(
+            "This link opens a web page, not a podcast feed",
+            Fmt.fetchError("<!DOCTYPE html><html><head><title>404</title></head></html>"),
+        )
+        // KUOW exact Morning Edition / Weekend Edition Sunday cleartext error
+        assertEquals(
+            "This feed uses an insecure http:// address",
+            Fmt.fetchError("java.net.UnknownServiceException: CLEARTEXT communication to www.kuow.org not permitted by network security policy"),
+        )
+        // Non-HTML raw XML parser error
+        assertEquals(
+            "This podcast feed has an error and can't be read",
+            Fmt.fetchError("org.xmlpull.v1.XmlPullParserException: expected: END_TAG {null}item (position:END_TAG </channel>@12:10)"),
+        )
+        // Network, TLS, timeout, HTTP status codes
+        assertEquals(
+            "No connection, or the server is unavailable",
+            Fmt.fetchError("java.net.UnknownHostException: Unable to resolve host \"feeds.npr.org\"\n\tat foo"),
+        )
+        assertEquals(
+            "The server took too long to respond",
+            Fmt.fetchError("java.net.SocketTimeoutException: failed to connect to feeds.npr.org after 10000ms"),
+        )
+        assertEquals(
+            "A secure connection to the server failed",
+            Fmt.fetchError("javax.net.ssl.SSLHandshakeException: Chain validation failed"),
+        )
+        assertEquals(
+            "The connection to the server failed",
+            Fmt.fetchError("java.net.ConnectException: Failed to connect to example.com/1.2.3.4:443"),
+        )
+        assertEquals("No feed found at this address (404)", Fmt.fetchError("HTTP 404"))
+        assertEquals("Feed is no longer available (410)", Fmt.fetchError("HTTP 410"))
+        assertEquals("This feed is private or blocking access", Fmt.fetchError("HTTP 403"))
+        assertEquals("The server asked to wait before trying again", Fmt.fetchError("HTTP 429"))
+        assertEquals("The server is having problems (503)", Fmt.fetchError("HTTP 503"))
+        assertEquals("The feed came back empty", Fmt.fetchError("Empty response"))
+        // Already human-readable error passes through cleanly
+        assertEquals("This link opens a web page, not a podcast feed", Fmt.fetchError("This link opens a web page, not a podcast feed"))
+        assertEquals("Download failed", Fmt.fetchError("Download failed"))
         assertEquals("Unknown error", Fmt.fetchError("  "))
         val long = Fmt.fetchError("x".repeat(200))
         assertEquals(80, long.length)
@@ -585,7 +641,7 @@ class FormatTest {
         assertEquals(null, unavailable.action)
 
         val errored = Fmt.layerSyncStatus(LayerSyncState(granted = true, available = true, error = "java.io.IOException: timeout"), now, zone)
-        assertEquals(LayerSyncStatusUi("Layer sync paused", "timeout", action = "Retry", isError = true), errored)
+        assertEquals(LayerSyncStatusUi("Layer sync paused", "The server took too long to respond", action = "Retry", isError = true), errored)
 
         val stale = Fmt.layerSyncStatus(LayerSyncState(granted = true, available = true, stale = true, lastOkAt = now - 2 * hour), now, zone)
         assertEquals(LayerSyncStatusUi("Layer sync · offline", "Last synced 2 h ago", action = "Retry", isError = false), stale)

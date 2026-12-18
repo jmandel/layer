@@ -621,10 +621,113 @@ object Fmt {
         else -> ShowBody.EMPTY
     }
 
-    /** One line for a fetch failure: first line only, no exception class prefix, at most ~80 chars. */
+    /**
+     * Anti-flash rule for the centered show spinner: delay 120 ms whenever we are still hydrating
+     * local SQLite (`!episodesLoaded`, ~3 ms on WAL) or refreshing a previously fetched show
+     * (`fetchedAt > 0L`), so local opens paint the complete episode list on the next frame with
+     * zero spinner flash while slow network fetches still show the spinner after 120 ms.
+     */
+    fun shouldDelayShowSpinner(body: ShowBody, episodesLoaded: Boolean, fetchedAt: Long): Boolean =
+        body == ShowBody.LOADING && (!episodesLoaded || fetchedAt > 0L)
+
+    private val EXCEPTION_CLASS_PREFIX = Regex("""^([a-z]+\.)+[A-Za-z]*(Exception|Error):\s*""")
+    private val HTTP_STATUS_CODE = Regex("""(?i)\bHTTP\s+(\d{3})\b""")
+
+    /**
+     * One calm, plain-English line for a fetch or parser error (at most ~80 chars).
+     * Translates raw `XmlPullParser`, `CLEARTEXT`, HTTP status, and socket errors — including
+     * already-stored `last_error` strings in SQLite — without leading "Couldn't" / "Failed to"
+     * so it reads cleanly both standalone and after "Couldn't refresh · <msg>".
+     */
     fun fetchError(e: String): String {
-        val line = e.lineSequence().firstOrNull { it.isNotBlank() }?.trim().orEmpty()
-        val msg = line.replace(Regex("""^([a-z]+\.)+[A-Za-z]*(Exception|Error):\s*"""), "").ifBlank { "Unknown error" }
+        val raw = e.lineSequence().firstOrNull { it.isNotBlank() }?.trim().orEmpty()
+        if (raw.isEmpty()) return "Unknown error"
+        val cleaned = raw.replace(EXCEPTION_CLASS_PREFIX, "").trim()
+        val low = raw.lowercase(Locale.ROOT)
+
+        // 1. Explicit HTTP status codes first (404/403/5xx often carry HTML bodies)
+        HTTP_STATUS_CODE.find(cleaned)?.let { m ->
+            return when (val code = m.groupValues[1].toIntOrNull()) {
+                404 -> "No feed found at this address (404)"
+                410 -> "Feed is no longer available (410)"
+                401, 403 -> "This feed is private or blocking access"
+                429 -> "The server asked to wait before trying again"
+                in 500..599 -> "The server is having problems ($code)"
+                else -> cleaned.take(80)
+            }
+        }
+
+        // 2. Android cleartext http:// policy
+        if ("cleartext" in low) {
+            return "This feed uses an insecure http:// address"
+        }
+
+        // 3. HTML web page returned instead of RSS (including stored XmlPullParser failures on HTML)
+        val hasHtmlMarker = "<!doctype html" in low ||
+            "<html" in low ||
+            "<head" in low ||
+            "<body" in low ||
+            "<meta " in low ||
+            "<script" in low ||
+            "text/html" in low ||
+            "crossorigin" in low ||
+            "preconnect" in low ||
+            "stylesheet" in low ||
+            "attr.value missing" in low
+        if (hasHtmlMarker) {
+            return "This link opens a web page, not a podcast feed"
+        }
+
+        // 4. Other raw XML parser errors without HTML markers
+        val hasXmlParserMarker = "xmlpullparser" in low ||
+            "start_tag" in low ||
+            "end_tag" in low ||
+            "unexpected token" in low ||
+            "unterminated entity" in low ||
+            ("unterminated" in low && "xml" in low) ||
+            ("expected:" in low && "position:" in low) ||
+            "not well-formed" in low ||
+            "content is not allowed in prolog" in low
+        if (hasXmlParserMarker) {
+            return "This podcast feed has an error and can't be read"
+        }
+
+        // 5. Network / TLS / connectivity errors
+        if (
+            "unknownhostexception" in low ||
+            "unable to resolve host" in low ||
+            "no address associated with hostname" in low ||
+            "no route to host" in low ||
+            "network is unreachable" in low
+        ) {
+            return "No connection, or the server is unavailable"
+        }
+        if ("sockettimeoutexception" in low || "timed out" in low || "timeout" in low) {
+            return "The server took too long to respond"
+        }
+        if (
+            "sslhandshakeexception" in low ||
+            "sslexception" in low ||
+            "certpathvalidatorexception" in low ||
+            "certificateexception" in low ||
+            "trust anchor" in low
+        ) {
+            return "A secure connection to the server failed"
+        }
+        if (
+            "connectexception" in low ||
+            "connection refused" in low ||
+            "connection reset" in low ||
+            "failed to connect" in low ||
+            "unexpected end of stream" in low
+        ) {
+            return "The connection to the server failed"
+        }
+        if (cleaned.equals("Empty response", ignoreCase = true)) {
+            return "The feed came back empty"
+        }
+
+        val msg = cleaned.ifBlank { "Unknown error" }
         return if (msg.length > 80) msg.take(79).trimEnd() + "…" else msg
     }
 

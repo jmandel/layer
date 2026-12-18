@@ -268,20 +268,32 @@ class PodsStateCacheTest {
     }
 
     @Test
-    fun partialPredictionStubHydratesToFullEpisodeListAndNeverStaysPartial() {
+    fun peekShowNeverLeaksPartialEpisodeFragmentsWhenShowUnhydrated() {
         val cache = PodsStateCache()
         val ninetyNine = feed.copy(id = "99pi", title = "99% Invisible", lastRefreshAt = 5_000L, episodeCount = 852)
-        val predicted = ep1.copy(id = "ep-pred", feedId = "99pi", title = "Predicted Ep")
-        // Phase 2 startup predictions put ONLY 1 episode of 99% Invisible into RAM
+        val pred1 = ep1.copy(id = "ep-pred-1", feedId = "99pi", title = "Predicted Ep 1")
+        val pred2 = ep2.copy(id = "ep-pred-2", feedId = "99pi", title = "Predicted Ep 2")
+        // Phase 2 startup predictions put ONLY 2 episodes of 99% Invisible into RAM
         cache.putFeeds(listOf(ninetyNine))
-        cache.putEpisodes(listOf(predicted))
+        cache.putEpisodes(listOf(pred1, pred2))
 
-        // Frame-0 peek returns the 1 predicted episode marked episodesLoaded = false (NOT complete!)
+        // Frame-0 peekShow MUST NOT fabricate a 1-2 episode fragment that flashes before SQLite hydration!
         val flow = cache.getOrCreateShowFlow("99pi") {
             cache.peekShow("99pi", listOf(ninetyNine), emptyList(), null, RefreshProgress())
         }
-        assertEquals(1, flow.value!!.episodes.size)
-        assertFalse("Partial prediction stub must have episodesLoaded=false", flow.value!!.episodesLoaded)
+        assertTrue("Unhydrated peekShow must return emptyList instead of partial 1-2 ep fragment", flow.value!!.episodes.isEmpty())
+        assertFalse("Unhydrated peekShow must have episodesLoaded=false", flow.value!!.episodesLoaded)
+
+        // Meanwhile, peekEpisode STILL resolves those cached episodes synchronously on Frame 0!
+        val epDetail = cache.peekEpisode(
+            feedId = "99pi",
+            episodeId = "ep-pred-1",
+            predictions = emptyList(),
+            playback = PlaybackStateUi(),
+            builder = PodsControllerImpl::buildEpisodeDetailState,
+        )
+        assertNotNull(epDetail)
+        assertEquals("Predicted Ep 1", epDetail!!.episode.title)
 
         // Full SQLite hydration puts all 50 episodes (simulating 852) with episodesLoaded = true
         val fullList = (1..50).map { i ->
@@ -303,6 +315,34 @@ class PodsStateCacheTest {
         val peekedAfter = cache.peekShow("99pi", listOf(ninetyNine), emptyList(), null, RefreshProgress())
         assertTrue(peekedAfter!!.episodesLoaded)
         assertEquals(50, peekedAfter.episodes.size)
+    }
+
+    @Test
+    fun selectPrewarmFeedIdsPrioritizesPlayingPredictedRecentThenSortedHome() {
+        val fPlay = feed.copy(id = "play", title = "Playing", lastListenAt = 100L)
+        val fPred1 = feed.copy(id = "pred1", title = "Predicted 1", lastListenAt = 200L)
+        val fPred2 = feed.copy(id = "pred2", title = "Predicted 2", lastListenAt = 0L)
+        val fRecent1 = feed.copy(id = "recent1", title = "Recent 1", lastListenAt = 900L)
+        val fRecent2 = feed.copy(id = "recent2", title = "Recent 2", lastListenAt = 500L)
+        val fHome1 = feed.copy(id = "home1", title = "Home 1", lastListenAt = 0L)
+        val fHome2 = feed.copy(id = "home2", title = "Home 2", lastListenAt = 0L)
+        val active = listOf(fPlay, fPred1, fPred2, fRecent1, fRecent2, fHome1, fHome2)
+        val sortedHome = listOf(fHome1, fHome2, fPred1, fPlay)
+        val predictions = listOf(
+            PredictedEpisode(ep1.copy(feedId = "pred1"), fPred1, score = 0.95f, reason = "New"),
+            PredictedEpisode(ep2.copy(feedId = "pred1"), fPred1, score = 0.90f, reason = "Dup feed"),
+            PredictedEpisode(ep1.copy(feedId = "pred2"), fPred2, score = 0.80f, reason = "New"),
+            PredictedEpisode(ep1.copy(feedId = "archived"), feed.copy(id = "archived"), score = 0.99f, reason = "Archived"),
+        )
+
+        val picked = PodsControllerImpl.selectPrewarmFeedIds(
+            playingFeedId = "play",
+            predictions = predictions,
+            activeFeeds = active,
+            sortedHomeFeeds = sortedHome,
+            limit = 6,
+        )
+        assertEquals(listOf("play", "pred1", "pred2", "recent1", "recent2", "home1"), picked)
     }
 
     @Test

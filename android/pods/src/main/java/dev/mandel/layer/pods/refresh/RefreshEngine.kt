@@ -29,6 +29,11 @@ import dev.mandel.layer.pods.rss.RssParser
 import kotlinx.coroutines.flow.StateFlow
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.Response
+import okio.BufferedSource
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 
 /**
@@ -133,7 +138,9 @@ class RefreshEngine(
         )
 
         return try {
-            http.newCall(request).execute().use { resp ->
+            executeWithCleartextHttpsFallback(request) { req ->
+                http.newCall(req).execute()
+            }.use { resp ->
                 when (resp.code) {
                     304 -> {
                         if (prefs.autoRefresh) {
@@ -147,7 +154,13 @@ class RefreshEngine(
                             if (prefs.autoRefresh) repo.recordFeedRefreshMiss(feed.id, error = "Empty response")
                             return SingleFeedRefreshResult(error = "Empty response")
                         }
-                        val parsed = body.byteStream().use { RssParser.parse(it) }
+                        val source = body.source()
+                        val htmlError = inspectResponseForHtml(resp.header("Content-Type"), source)
+                        if (htmlError != null) {
+                            if (prefs.autoRefresh) repo.recordFeedRefreshMiss(feed.id, error = htmlError)
+                            return SingleFeedRefreshResult(error = htmlError)
+                        }
+                        val parsed = source.inputStream().use { RssParser.parse(it) }
                         val newEps = repo.applyParsedFeed(
                             feedId = feed.id,
                             feedUrl = feed.url,
@@ -269,12 +282,94 @@ class RefreshEngine(
         const val UA_ANTENNAPOD = "AntennaPod/3.13.0"
         const val UA_CHROME =
             "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        internal const val HTML_FEED_ERROR = "This link opens a web page, not a podcast feed"
+        private const val HTML_SNIFF_BYTES = 2048L
 
         fun resolveUserAgent(mode: UserAgentMode): String? = when (mode) {
             UserAgentMode.AUTO -> UA_ANTENNAPOD
             UserAgentMode.ANTENNAPOD -> UA_ANTENNAPOD
             UserAgentMode.CHROME -> UA_CHROME
             UserAgentMode.NONE -> null
+        }
+
+        /**
+         * Returns true when a 2xx feed response is actually an HTML web page (either via
+         * `Content-Type` or leading document markup) so we never feed HTML into `XmlPullParser`.
+         */
+        internal fun looksLikeHtml(contentType: String?, headUtf8: String): Boolean {
+            val ct = contentType?.substringBefore(';')?.trim()?.lowercase(Locale.ROOT).orEmpty()
+            if (ct == "text/html" || ct == "application/xhtml+xml") return true
+            var s = headUtf8.trimStart('\uFEFF', ' ', '\t', '\r', '\n')
+            repeat(4) {
+                when {
+                    s.startsWith("<?xml", ignoreCase = true) -> {
+                        val end = s.indexOf("?>")
+                        if (end < 0) return@repeat
+                        s = s.substring(end + 2).trimStart(' ', '\t', '\r', '\n')
+                    }
+                    s.startsWith("<!--") -> {
+                        val end = s.indexOf("-->")
+                        if (end < 0) return@repeat
+                        s = s.substring(end + 3).trimStart(' ', '\t', '\r', '\n')
+                    }
+                    else -> return@repeat
+                }
+            }
+            val low = s.lowercase(Locale.ROOT)
+            if (low.startsWith("<!doctype html")) return true
+            if (low.startsWith("<html") && (low.length == 5 || low[5].isWhitespace() || low[5] == '>')) return true
+            return false
+        }
+
+        /**
+         * Peeks up to [HTML_SNIFF_BYTES] from [source] without consuming it, returning
+         * [HTML_FEED_ERROR] if the response looks like HTML or `null` if it may be parsed as XML.
+         */
+        internal fun inspectResponseForHtml(contentType: String?, source: BufferedSource): String? {
+            source.request(HTML_SNIFF_BYTES)
+            val available = minOf(source.buffer.size, HTML_SNIFF_BYTES)
+            val head = if (available > 0L) source.peek().readByteString(available).utf8() else ""
+            return if (looksLikeHtml(contentType, head)) HTML_FEED_ERROR else null
+        }
+
+        internal fun upgradeHttpToHttps(request: Request): Request? {
+            val urlStr = request.url.toString()
+            if (!urlStr.startsWith("http://", ignoreCase = true)) return null
+            val upgraded = "https://" + urlStr.substring("http://".length)
+            return request.newBuilder().url(upgraded).build()
+        }
+
+        internal fun isCleartextError(t: Throwable): Boolean {
+            var cur: Throwable? = t
+            while (cur != null) {
+                if (cur.message.orEmpty().contains("CLEARTEXT", ignoreCase = true)) return true
+                cur = cur.cause
+            }
+            return false
+        }
+
+        /**
+         * Executes [request], automatically retrying over `https://` when Android's cleartext
+         * network security policy blocks an `http://` feed address.
+         */
+        internal fun executeWithCleartextHttpsFallback(
+            request: Request,
+            executor: (Request) -> Response,
+        ): Response {
+            return try {
+                executor(request)
+            } catch (t: Throwable) {
+                if (!isCleartextError(t)) throw t
+                val httpsReq = upgradeHttpToHttps(request) ?: throw t
+                try {
+                    executor(httpsReq)
+                } catch (httpsErr: Throwable) {
+                    if (httpsErr is UnknownHostException || httpsErr is SocketTimeoutException) {
+                        throw httpsErr
+                    }
+                    throw t
+                }
+            }
         }
 
         /**

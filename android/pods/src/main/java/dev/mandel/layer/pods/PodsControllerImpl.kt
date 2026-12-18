@@ -141,6 +141,7 @@ class PodsControllerImpl(
             delay(PHASE2_STARTUP_DELAY_MS)
             yield()
             reloadPredictions(preloadedFeeds = activeFeeds)
+            prewarmLikelyShows(activeFeeds)
             runCatching { predictiveCache.refreshStatus() }
             yield()
             runCatching { refreshEngine.scheduleNextWake() }
@@ -239,6 +240,47 @@ class PodsControllerImpl(
             cur.copy(
                 predictions = predictions,
                 cacheStatus = predictiveCache.status.value,
+            )
+        }
+    }
+
+    /**
+     * Phase 2 startup pre-warm: hydrates the top likely-opened shows (playing, predicted,
+     * recently listened, first screen of sorted Home feeds) off-main via non-blocking WAL reads
+     * so tapping any frequent show hits RAM in 0 ms with the complete episode list on Frame 0.
+     */
+    private suspend fun prewarmLikelyShows(activeFeeds: List<Feed>) {
+        val candidateIds = selectPrewarmFeedIds(
+            playingFeedId = playbackState.value.episode?.feedId,
+            predictions = _predictionsState.value.predictions,
+            activeFeeds = activeFeeds,
+            sortedHomeFeeds = _homeState.value.feeds,
+            limit = PREWARM_SHOW_LIMIT,
+        )
+        if (candidateIds.isEmpty()) return
+        val feedsById = activeFeeds.associateBy { it.id }
+        val allPrefs = runCatching { repo.getAllFeedPrefs() }.getOrDefault(emptyMap())
+        for (feedId in candidateIds) {
+            yield()
+            if (stateCache.hasLoadedShow(feedId)) continue
+            val feed = feedsById[feedId] ?: continue
+            val prefs = allPrefs[feedId] ?: FeedPrefs(feedId = feedId)
+            val eps = runCatching { repo.getEpisodesForFeed(feedId) }.getOrNull() ?: continue
+            if (eps.isEmpty() && feed.lastRefreshAt <= 0L && feed.lastError.isNullOrBlank()) continue
+            val feedFetch = refreshEngine.feedStates.value[feedId]
+            val rp = refreshEngine.progress.value
+            val isRefreshing = feedFetch?.isRefreshing == true ||
+                (rp.active && rp.currentTitle == feed.title)
+            val lastFetchError = if (isRefreshing || !prefs.autoRefresh) null else (feedFetch?.lastFetchError ?: feed.lastError)
+            stateCache.putShowIfAbsent(
+                ShowDetailState(
+                    feed = feed,
+                    prefs = prefs,
+                    episodes = eps,
+                    isRefreshing = isRefreshing,
+                    lastFetchError = lastFetchError,
+                    episodesLoaded = true,
+                ),
             )
         }
     }
@@ -1372,6 +1414,42 @@ class PodsControllerImpl(
         private const val SHOW_COLLECTOR_IDLE_TIMEOUT_MS = 5_000L
         private const val PHASE2_STARTUP_DELAY_MS = 600L
         private const val PREDICTIONS_DEBOUNCE_MS = 350L
+        internal const val PREWARM_SHOW_LIMIT = 20
+
+        internal fun selectPrewarmFeedIds(
+            playingFeedId: String?,
+            predictions: List<PredictedEpisode>,
+            activeFeeds: List<Feed>,
+            sortedHomeFeeds: List<Feed>,
+            limit: Int = PREWARM_SHOW_LIMIT,
+        ): List<String> {
+            if (limit <= 0) return emptyList()
+            val activeIds = activeFeeds.asSequence().map { it.id }.toHashSet()
+            val out = LinkedHashSet<String>(limit * 2)
+            fun offer(id: String?) {
+                if (out.size < limit && !id.isNullOrBlank() && id in activeIds) {
+                    out.add(id)
+                }
+            }
+            offer(playingFeedId)
+            for (p in predictions) {
+                if (out.size >= limit) break
+                offer(p.feed.id)
+            }
+            if (out.size < limit) {
+                activeFeeds.asSequence()
+                    .filter { it.lastListenAt > 0L }
+                    .sortedByDescending { it.lastListenAt }
+                    .forEach { offer(it.id) }
+            }
+            if (out.size < limit) {
+                for (f in sortedHomeFeeds) {
+                    if (out.size >= limit) break
+                    offer(f.id)
+                }
+            }
+            return out.toList()
+        }
 
         internal fun buildEpisodeDetailState(
             episode: Episode,

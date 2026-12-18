@@ -3,20 +3,30 @@ package dev.mandel.layer.pods.refresh
 import dev.mandel.layer.pods.model.Feed
 import dev.mandel.layer.pods.model.FeedPrefs
 import dev.mandel.layer.pods.model.UserAgentMode
+import dev.mandel.layer.pods.rss.RssParser
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.Protocol
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
+import okio.Buffer
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.net.UnknownHostException
+import java.net.UnknownServiceException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import javax.net.ssl.SSLHandshakeException
 
 class FeedRefreshCoordinatorTest {
 
@@ -391,5 +401,97 @@ class FeedRefreshCoordinatorTest {
 
         assertFalse(coord.ensureFeedLoaded("kuow"))
         assertEquals(null, backend.fetchCounts["kuow"])
+    }
+
+    @Test
+    fun refreshEngineDetectsHtmlResponsesWithoutConsumingValidRssStreams() {
+        // 1. text/html Content-Type is rejected cleanly even before inspecting XML
+        val htmlBuf1 = Buffer().writeUtf8("<html><body>Not a podcast</body></html>")
+        assertEquals(
+            RefreshEngine.HTML_FEED_ERROR,
+            RefreshEngine.inspectResponseForHtml("text/html; charset=utf-8", htmlBuf1),
+        )
+
+        // 2. <!doctype html> or <html> body caught even when Content-Type is text/plain or missing
+        val htmlBuf2 = Buffer().writeUtf8("\uFEFF  \n<!-- cache -->\n<!DOCTYPE html>\n<html lang=\"en\"><head><link rel='preconnect' crossorigin></head></html>")
+        assertEquals(
+            RefreshEngine.HTML_FEED_ERROR,
+            RefreshEngine.inspectResponseForHtml("text/plain", htmlBuf2),
+        )
+
+        // 3. Valid RSS feed containing HTML inside <description> is NOT flagged AND stream stays intact for RssParser!
+        val rssXml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <rss version="2.0"><channel>
+              <title>Good Show</title>
+              <item>
+                <guid>ep-1</guid>
+                <title>Episode 1</title>
+                <description><![CDATA[<p>See <a href="https://example.com">notes</a></p>]]></description>
+                <enclosure url="https://cdn.example.com/1.mp3" type="audio/mpeg" length="12345" />
+              </item>
+            </channel></rss>
+        """.trimIndent()
+        val rssBuf = Buffer().writeUtf8(rssXml)
+        assertNull(RefreshEngine.inspectResponseForHtml("application/rss+xml; charset=utf-8", rssBuf))
+        val parsed = RssParser.parse(rssBuf.inputStream())
+        assertEquals("Good Show", parsed.title)
+        assertEquals(1, parsed.episodes.size)
+        assertEquals("Episode 1", parsed.episodes.first().title)
+    }
+
+    @Test
+    fun refreshEngineAutoRetriesHttpsWhenCleartextBlocked() {
+        val httpReq = Request.Builder().url("http://www.kuow.org/feeds/morning-edition").build()
+        val seenUrls = mutableListOf<String>()
+
+        // 1. Cleartext blocked -> automatically retries https:// and succeeds
+        val okResp = RefreshEngine.executeWithCleartextHttpsFallback(httpReq) { req ->
+            seenUrls += req.url.toString()
+            if (req.url.scheme == "http") {
+                throw UnknownServiceException("CLEARTEXT communication to www.kuow.org not permitted by network security policy")
+            }
+            Response.Builder()
+                .request(req)
+                .protocol(Protocol.HTTP_1_1)
+                .code(200)
+                .message("OK")
+                .body("<rss/>".toResponseBody("application/rss+xml".toMediaType()))
+                .build()
+        }
+        assertEquals(200, okResp.code)
+        assertEquals(
+            listOf("http://www.kuow.org/feeds/morning-edition", "https://www.kuow.org/feeds/morning-edition"),
+            seenUrls,
+        )
+
+        // 2. If host does not support HTTPS (SSL error), preserve the original cleartext error
+        var thrown: Throwable? = null
+        try {
+            RefreshEngine.executeWithCleartextHttpsFallback(httpReq) { req ->
+                if (req.url.scheme == "http") {
+                    throw UnknownServiceException("CLEARTEXT communication to old.example.com not permitted")
+                }
+                throw SSLHandshakeException("Handshake failed")
+            }
+        } catch (t: Throwable) {
+            thrown = t
+        }
+        assertTrue(thrown is UnknownServiceException)
+        assertTrue(thrown!!.message!!.contains("CLEARTEXT"))
+
+        // 3. If offline (UnknownHostException on https retry), surface the connectivity error
+        var offlineThrown: Throwable? = null
+        try {
+            RefreshEngine.executeWithCleartextHttpsFallback(httpReq) { req ->
+                if (req.url.scheme == "http") {
+                    throw UnknownServiceException("CLEARTEXT communication to www.kuow.org not permitted")
+                }
+                throw UnknownHostException("Unable to resolve host \"www.kuow.org\"")
+            }
+        } catch (t: Throwable) {
+            offlineThrown = t
+        }
+        assertTrue(offlineThrown is UnknownHostException)
     }
 }
