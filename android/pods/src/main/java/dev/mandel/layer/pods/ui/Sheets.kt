@@ -17,8 +17,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.text.KeyboardActions
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
@@ -45,7 +43,6 @@ import androidx.compose.material.icons.rounded.CloudDone
 import androidx.compose.material.icons.rounded.CloudOff
 import androidx.compose.material.icons.rounded.FileOpen
 import androidx.compose.material.icons.rounded.FileUpload
-import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.OfflineBolt
 import androidx.compose.material.icons.rounded.Smartphone
 import androidx.compose.material.icons.rounded.Sync
@@ -64,7 +61,6 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.ModalBottomSheetProperties
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.rememberModalBottomSheetState
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
@@ -83,8 +79,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
-import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
@@ -95,8 +89,6 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.ImeAction
-import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -868,7 +860,7 @@ private fun ExportOption(title: String, detail: String, count: String?, selected
 
 /**
  * App Settings (opened from the Home top-row Settings button or For You's Smart Cache pill):
- * Feeds & Library first (Defaults for all shows, Add feed by URL, Export and Import library, Archived shows,
+ * Feeds & Library first (Defaults for all shows, Add show, Export and Import library, Archived shows,
  * Downloads while there are any), then Smart Cache (Charging + Wi-Fi), then quiet Layer sync status
  * (action only when access needed or errored).
  */
@@ -902,9 +894,7 @@ private fun AppSettingsPage(a: Actions, focusSmartCache: Boolean) {
         SheetItem(Icons.Rounded.Layers, "Defaults for all shows", Fmt.showDefaultsSummaryLine(defaults), chevron = true) {
             a.pushOverlay(Overlay.GlobalDefaults())
         }
-        SheetItem(Icons.Rounded.Link, "Add feed by URL", "Paste an RSS or podcast feed address") {
-            a.vm.overlay = Overlay.AddByUrl
-        }
+        SheetItem(Icons.Rounded.Add, "Add show", "Search by name, or paste an address") { a.addShow() }
         SheetItem(Icons.Rounded.FileUpload, "Export library", "Feeds list or full backup", chevron = true) {
             a.pushOverlay(Overlay.ExportLibrary)
         }
@@ -1104,34 +1094,4 @@ private fun StorageBar(fraction: Float) {
         val shown = shownState.value
         if (shown > 0f) drawRoundRect(fill, size = Size((size.width * shown).coerceAtLeast(size.height), size.height), cornerRadius = r)
     }
-}
-
-@Composable
-fun AddByUrlDialog(a: Actions) {
-    var url by remember { mutableStateOf("") }
-    val focusRequester = remember { FocusRequester() }
-    LaunchedEffect(Unit) { focusRequester.requestFocus() }
-    fun submit() {
-        val trimmed = url.trim()
-        if (trimmed.isEmpty()) return
-        val u = if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) trimmed else "https://$trimmed"
-        a.dismiss()
-        a.act.subscribe(u)
-    }
-    AlertDialog(
-        onDismissRequest = { a.dismiss() },
-        title = { Text("Add a show") },
-        text = {
-            OutlinedTextField(
-                url, { url = it }, label = { Text("Feed address") }, singleLine = true,
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, autoCorrect = false, imeAction = ImeAction.Done),
-                keyboardActions = KeyboardActions(onDone = { submit() }),
-                modifier = Modifier.fillMaxWidth().focusRequester(focusRequester),
-            )
-        },
-        confirmButton = {
-            TextButton(enabled = url.isNotBlank(), onClick = { submit() }) { Text("Add") }
-        },
-        dismissButton = { TextButton(onClick = { a.dismiss() }) { Text("Cancel") } },
-    )
 }

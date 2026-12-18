@@ -27,7 +27,7 @@ import java.util.concurrent.Executors
 /**
  * The one activity. Opens to Home; launcher shortcuts and widgets arrive here
  * with [PlayTarget.ACTION_PLAY_TARGET] (play at once, stay on Home with the
- * mini-player), and podcast:// links subscribe.
+ * mini-player), and podcast:// links open Add show with the address filled in.
  */
 class MainActivity : ComponentActivity() {
     val vm: UiModel by viewModels()
@@ -85,12 +85,12 @@ class MainActivity : ComponentActivity() {
                 val query = intent.getStringExtra(SearchManager.QUERY)?.trim().orEmpty()
                 controller.play(if (query.isEmpty()) PlayTarget.Resume else PlayTarget.Search(query))
             }
-            Intent.ACTION_VIEW -> intent.data?.let { subscribeLink(it) }
+            Intent.ACTION_VIEW -> intent.data?.let { openShowLink(it) }
         }
     }
 
-    /** podcast://host/feed, pcast://…, itpc://… → https://host/feed. */
-    private fun subscribeLink(uri: Uri) {
+    /** podcast://host/feed, pcast://…, itpc://… → https://host/feed. Any web page can send one, so adding it stays a tap. */
+    private fun openShowLink(uri: Uri) {
         val raw = uri.toString()
         val rest = raw.substringAfter("://", "")
         val url = when {
@@ -98,14 +98,7 @@ class MainActivity : ComponentActivity() {
             rest.isNotBlank() -> "https://$rest"
             else -> return
         }
-        subscribe(url)
-    }
-
-    fun subscribe(url: String) {
-        vm.snack = Snack("Adding $url…")
-        controller.subscribeUrl(url.trim()) { r ->
-            main.post { vm.snack = Snack(r.fold({ "Added ${it.title}" }, { "Couldn't add: ${it.message}" })) }
-        }
+        vm.openOverlay(Overlay.AddShow(url))
     }
 
     /** A Pods backup, OPML or feeds.tsv. Which one is read from the content, since files are rarely labelled right. */

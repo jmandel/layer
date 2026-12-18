@@ -7,9 +7,12 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import dev.mandel.layer.pods.model.AddShowResult
 import dev.mandel.layer.pods.model.Episode
 import dev.mandel.layer.pods.model.FeedSortMode
 import dev.mandel.layer.pods.model.LibraryExportResult
+import dev.mandel.layer.pods.model.PodsController
 import dev.mandel.layer.pods.model.SearchFilter
 import kotlinx.coroutines.flow.MutableStateFlow
 
@@ -45,7 +48,8 @@ sealed interface Overlay {
     data class GlobalDefaults(val fromFeedId: String? = null) : SettingsPage
     /** Feeds list or full backup, from App Settings. */
     data object ExportLibrary : SettingsPage
-    data object AddByUrl : Overlay
+    /** Find a show to add. [initialQuery]: what was typed on Home, or the address from a podcast:// link. */
+    data class AddShow(val initialQuery: String = "") : Overlay
     data class ConfirmDownload(val feedId: String, val episodes: List<Pair<String, String>>, val all: Boolean) : Overlay
 }
 
@@ -83,15 +87,48 @@ class UiModel : ViewModel() {
     /** Open [o] by itself, over nothing but the screen. */
     fun openOverlay(o: Overlay) {
         if (overlayStack.toList() != listOf(o)) { overlayStack.clear(); overlayStack.add(o) }
+        settleAddShow()
     }
 
     /** Open [o] over the current overlay, which Back returns to. A double tap doesn't stack the same page twice. */
     fun pushOverlay(o: Overlay) { if (overlay != o) overlayStack.add(o) }
 
     /** Back to the overlay below, or to the screen. False when nothing was open. */
-    fun popOverlay(): Boolean = overlayStack.removeLastOrNull() != null
+    fun popOverlay(): Boolean {
+        val had = overlayStack.removeLastOrNull() != null
+        settleAddShow()
+        return had
+    }
 
-    fun dismissOverlays() { overlayStack.clear() }
+    fun dismissOverlays() { overlayStack.clear(); settleAddShow() }
+
+    private var addShow: AddShowModel? = null
+
+    /** The state behind [o]: the same one after a fold or rotation, a new one for each opening. */
+    fun addShowModel(o: Overlay.AddShow, c: PodsController): AddShowModel =
+        addShow?.takeIf { it.opened == o } ?: AddShowModel(
+            o, viewModelScope,
+            find = { c.searchPodcasts(it) },
+            add = { url, title, art -> c.addShowByUrl(url, title, art) },
+            onAdded = { showAdded(it, c) },
+        ).also { addShow?.close(); addShow = it }
+
+    /** However the sheet went away, what it was doing stops. */
+    private fun settleAddShow() {
+        val m = addShow ?: return
+        if (m.opened !in overlayStack) { m.close(); addShow = null }
+    }
+
+    private fun showAdded(r: AddShowResult.Success, c: PodsController) {
+        dismissOverlays()
+        openShow(r.feed.id)
+        snack = when {
+            !r.alreadySubscribed -> Snack("Added ${r.feed.title}")
+            // It isn't on Home, so say where it is and offer to bring it back.
+            r.feed.archived -> Snack(Fmt.inLibrary(r.feed), "Restore") { c.setFeedArchived(r.feed.id, false) }
+            else -> Snack(Fmt.inLibrary(r.feed))
+        }
+    }
 
     /** An export is being prepared, so its button waits. */
     var exporting by mutableStateOf(false)

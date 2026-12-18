@@ -47,8 +47,8 @@ class OverlayStackTest {
         vm.pushOverlay(Overlay.ExportLibrary)
         vm.pushOverlay(Overlay.ExportLibrary)
         assertEquals(listOf(Overlay.AppSettings(), Overlay.ExportLibrary), vm.overlayStack.toList())
-        vm.overlay = Overlay.AddByUrl
-        assertEquals(listOf<Overlay>(Overlay.AddByUrl), vm.overlayStack.toList())
+        vm.overlay = Overlay.AddShow()
+        assertEquals(listOf<Overlay>(Overlay.AddShow()), vm.overlayStack.toList())
         vm.overlay = null
         assertTrue(vm.overlayStack.isEmpty())
     }

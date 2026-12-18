@@ -278,6 +278,7 @@ class PodsRepository(private val helper: PodsDbHelper) {
         lastModified: String?,
         now: Long = System.currentTimeMillis(),
         zone: ZoneId = ZoneId.systemDefault(),
+        unarchiveAndRestore: Boolean = false,
     ): List<String> {
         val newEpIds = mutableListOf<String>()
         synchronized(writeLock) {
@@ -430,7 +431,17 @@ class PodsRepository(private val helper: PodsDbHelper) {
                     put("pub_hist_json", doubleArrayToJson(cadence.pubHist))
                     put("cadence_summary", cadence.summary)
                     putNull("last_error")
-                    if (existingFeed == null) put("added_at", now)
+                    if (unarchiveAndRestore) {
+                        put("deleted", 0)
+                        put("archived", 0)
+                    }
+                    if (existingFeed == null) {
+                        put("added_at", now)
+                        if (!unarchiveAndRestore) {
+                            put("deleted", 0)
+                            put("archived", 0)
+                        }
+                    }
                 }
                 if (existingFeed == null) {
                     d.insertWithOnConflict("feeds", null, feedCv, SQLiteDatabase.CONFLICT_REPLACE)

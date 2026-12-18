@@ -132,6 +132,7 @@ class PodsApp : Application(), PodsController.Provider {
             refreshEngine = refreshEngine,
             downloader = downloader,
             predictiveCache = predictiveCache,
+            http = httpClient,
         )
 
         // All SQLite, WorkManager, and Layer Binder startup runs off-main inside controllerImpl's

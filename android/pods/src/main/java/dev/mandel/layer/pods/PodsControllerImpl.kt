@@ -8,6 +8,7 @@ import android.os.Looper
 import androidx.core.content.ContextCompat
 import dev.mandel.layer.client.LayerClient
 import dev.mandel.layer.client.LayerSession
+import dev.mandel.layer.pods.art.ArtworkCache
 import dev.mandel.layer.pods.backup.PodsBackup
 import dev.mandel.layer.pods.db.FeedShellInput
 import dev.mandel.layer.pods.db.PodsLocalPrefs
@@ -16,6 +17,7 @@ import dev.mandel.layer.pods.download.DownloadQueueTracker
 import dev.mandel.layer.pods.download.EpisodeDownloadPatch
 import dev.mandel.layer.pods.download.EpisodeDownloader
 import dev.mandel.layer.pods.download.PredictiveCacheManager
+import dev.mandel.layer.pods.model.AddShowResult
 import dev.mandel.layer.pods.model.AutoDeletePolicy
 import dev.mandel.layer.pods.model.Chapter
 import dev.mandel.layer.pods.model.DeleteDownloadsResult
@@ -40,6 +42,7 @@ import dev.mandel.layer.pods.model.PlayTarget
 import dev.mandel.layer.pods.model.PlaybackStateUi
 import dev.mandel.layer.pods.model.PlayedDownloadsStats
 import dev.mandel.layer.pods.model.PlayedUndoSnapshot
+import dev.mandel.layer.pods.model.PodcastSearchResult
 import dev.mandel.layer.pods.model.PodsController
 import dev.mandel.layer.pods.model.PodsStateCache
 import dev.mandel.layer.pods.model.PredictedEpisode
@@ -55,7 +58,13 @@ import dev.mandel.layer.pods.model.SleepTimerPresets
 import dev.mandel.layer.pods.playback.PlaybackSessionCoordinator
 import dev.mandel.layer.pods.playback.PodsPlaybackService
 import dev.mandel.layer.pods.refresh.RefreshEngine
+import dev.mandel.layer.pods.rss.AddShowBackend
+import dev.mandel.layer.pods.rss.AddShowService
+import dev.mandel.layer.pods.rss.FeedValidator
 import dev.mandel.layer.pods.rss.OpmlParser
+import dev.mandel.layer.pods.rss.ParsedFeed
+import dev.mandel.layer.pods.rss.PodcastSearchClient
+import okhttp3.OkHttpClient
 import dev.mandel.layer.pods.sync.Keys
 import dev.mandel.layer.pods.sync.PodsLayerSync
 import kotlinx.coroutines.CancellationException
@@ -63,7 +72,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -92,7 +103,81 @@ class PodsControllerImpl(
     private val refreshEngine: RefreshEngine,
     private val downloader: EpisodeDownloader,
     private val predictiveCache: PredictiveCacheManager,
+    private val http: OkHttpClient = OkHttpClient(),
 ) : PodsController {
+
+    private val addShowBackend = object : AddShowBackend {
+        override fun getAllSubscribedFeeds(): List<Feed> =
+            repo.getAllFeeds(includeArchived = true, includeDeleted = false)
+
+        override fun saveValidatedFeed(
+            feedId: String,
+            feedUrl: String,
+            parsed: ParsedFeed,
+            etag: String?,
+            lastModified: String?,
+        ): Feed {
+            repo.applyParsedFeed(
+                feedId = feedId,
+                feedUrl = feedUrl,
+                parsed = parsed,
+                etag = etag,
+                lastModified = lastModified,
+                unarchiveAndRestore = true,
+            )
+            val savedFeed = repo.getFeed(feedId)!!
+            val defaults = repo.getShowDefaults()
+            val prefs = repo.getFeedPrefs(feedId)
+            val episodes = repo.getEpisodesForFeed(feedId)
+            stateCache.putFeeds(listOf(savedFeed))
+            stateCache.putShow(
+                ShowDetailState(
+                    feed = savedFeed,
+                    prefs = prefs,
+                    episodes = episodes,
+                    isRefreshing = false,
+                    lastFetchError = null,
+                    episodesLoaded = true,
+                    defaults = defaults,
+                ),
+            )
+            reloadHomeFeedsFast()
+            return savedFeed
+        }
+
+        override fun onFeedAdded(feed: Feed, parsed: ParsedFeed) {
+            layerSync.schedulePass(delayMs = 0L)
+            refreshEngine.scheduleNextWake()
+            val artCache = ArtworkCache.get(context)
+            val feedArt = listOfNotNull(feed.imageUrl.takeIf { it.isNotBlank() })
+            if (feedArt.isNotEmpty()) {
+                artCache.prefetch(feedArt, listOf(ArtworkCache.SIZE, ArtworkCache.TILE))
+            }
+            val epArt = parsed.episodes.asSequence()
+                .map { it.imageUrl }
+                .filter { it.isNotBlank() && it != feed.imageUrl }
+                .distinct()
+                .take(12)
+                .toList()
+            if (epArt.isNotEmpty()) {
+                artCache.prefetch(epArt, listOf(ArtworkCache.SIZE))
+            }
+        }
+    }
+
+    /** Executes an OkHttp [Request] and aborts the call immediately if [job] is cancelled. */
+    private fun executeCancellable(job: Job?, request: okhttp3.Request): okhttp3.Response {
+        val call = http.newCall(request)
+        val handle = job?.invokeOnCompletion { if (job.isCancelled) call.cancel() }
+        return try {
+            call.execute()
+        } catch (t: Throwable) {
+            if (job?.isCancelled == true) throw CancellationException("Request cancelled", t)
+            throw t
+        } finally {
+            handle?.dispose()
+        }
+    }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val main = Handler(Looper.getMainLooper())
@@ -1619,17 +1704,30 @@ class PodsControllerImpl(
         }
     }
 
-    override fun subscribeUrl(url: String, onResult: (Result<Feed>) -> Unit) {
-        scope.launch {
-            val res = runCatching {
-                val normalized = normalizeFeedUrl(url)
-                val feed = repo.upsertFeedShell(url = normalized, title = normalized)
-                refreshEngine.refreshSingleFeed(feed.id)
-                layerSync.schedulePass()
-                repo.getFeed(feed.id) ?: feed
-            }
-            main.post { onResult(res) }
+    override suspend fun searchPodcasts(query: String): Result<List<PodcastSearchResult>> =
+        withContext(Dispatchers.IO) {
+            val job = currentCoroutineContext()[Job]
+            val client = PodcastSearchClient { req -> executeCancellable(job, req) }
+            client.search(query)
         }
+
+    override suspend fun addShowByUrl(
+        rawUrl: String,
+        fallbackTitle: String?,
+        fallbackArtworkUrl: String?,
+    ): AddShowResult = withContext(Dispatchers.IO) {
+        val ctx = currentCoroutineContext()
+        val job = ctx[Job]
+        val service = AddShowService(
+            validator = FeedValidator { req -> executeCancellable(job, req) },
+            backend = addShowBackend,
+        )
+        service.addShow(
+            rawUrl = rawUrl,
+            fallbackTitle = fallbackTitle,
+            fallbackArtworkUrl = fallbackArtworkUrl,
+            beforePersist = { ctx.ensureActive() },
+        )
     }
 
     override fun importOpml(xmlContent: String, onResult: (Result<Int>) -> Unit) {
@@ -1913,16 +2011,6 @@ class PodsControllerImpl(
                 isFeedRefreshing = isFeedRefreshing,
                 canAutoRefresh = canAutoRefresh,
             )
-        }
-
-        private fun normalizeFeedUrl(raw: String): String {
-            val t = raw.trim()
-            return when {
-                t.startsWith("podcast://", ignoreCase = true) -> "https://" + t.substring("podcast://".length)
-                t.startsWith("pcast://", ignoreCase = true) -> "https://" + t.substring("pcast://".length)
-                t.startsWith("itpc://", ignoreCase = true) -> "https://" + t.substring("itpc://".length)
-                else -> t
-            }
         }
     }
 }

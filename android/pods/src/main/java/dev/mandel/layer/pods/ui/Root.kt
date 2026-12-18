@@ -95,6 +95,7 @@ class Actions(val act: MainActivity, private val clearFocus: () -> Unit, private
     private fun leaveField() { if (vm.split) clearFocus() }
     fun episodeSheet(ep: Episode, fromShow: Boolean, predicted: Boolean = false) { haptic(); vm.overlay = Overlay.EpisodeActions(ep, fromShow, predicted) }
     fun appSettings(focusSmartCache: Boolean = false) { vm.openOverlay(Overlay.AppSettings(focusSmartCache)) }
+    fun addShow(query: String = "") { haptic(); vm.openOverlay(Overlay.AddShow(query)) }
     /** Open a page on top of the current one; [backOverlay] returns here. */
     fun pushOverlay(o: Overlay) = vm.pushOverlay(o)
     fun backOverlay() { vm.popOverlay() }
@@ -280,7 +281,7 @@ fun PodsRoot(act: MainActivity) {
         is Overlay.EpisodeActions -> EpisodeSheet(a, o.episode, o.fromShow, o.predicted)
         // One branch for every settings page: the sheet stays up while its pages change.
         is Overlay.SettingsPage -> SettingsSheet(a, o)
-        Overlay.AddByUrl -> AddByUrlDialog(a)
+        is Overlay.AddShow -> AddShowSheet(a, o)
         is Overlay.ConfirmDownload -> ConfirmDownloadDialog(a, o)
     }
 }

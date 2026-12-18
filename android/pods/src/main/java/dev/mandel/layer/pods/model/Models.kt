@@ -586,3 +586,37 @@ data class LibraryImportResult(
     val feedPrefsUpdated: Int,
     val defaultsUpdated: Boolean,
 )
+
+/** One podcast returned by the Apple Podcasts / iTunes directory search. */
+data class PodcastSearchResult(
+    val title: String,
+    val author: String,
+    val feedUrl: String,
+    val artworkUrl: String,
+    val episodeCount: Int,
+    val genre: String = "",
+)
+
+/** Outcome of validating and subscribing to a podcast URL or search result. */
+sealed interface AddShowResult {
+    data class Success(
+        val feed: Feed,
+        val alreadySubscribed: Boolean = false,
+    ) : AddShowResult
+
+    /**
+     * Platform links without a public RSS feed (e.g. Spotify) resolve to candidate directory results
+     * so the user can confirm and add the right show in 1 tap — never silently subscribed.
+     */
+    data class SearchMatches(
+        val query: String,
+        val results: List<PodcastSearchResult>,
+        val message: String,
+    ) : AddShowResult
+
+    data class Failure(
+        val message: String,
+        val canSuggestSearch: Boolean = false,
+        val suggestedSearchQuery: String? = null,
+    ) : AddShowResult
+}

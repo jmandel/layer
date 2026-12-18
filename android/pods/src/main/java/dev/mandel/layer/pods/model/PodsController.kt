@@ -136,7 +136,17 @@ interface PodsController {
     fun setFeedArchived(feedId: String, archived: Boolean)
     fun unsubscribeFeed(feedId: String)
     fun restoreFeed(feedId: String)
-    fun subscribeUrl(url: String, onResult: (Result<Feed>) -> Unit = {})
+    /** Searches Apple Podcasts / iTunes directory for shows matching [query]. */
+    suspend fun searchPodcasts(query: String): Result<List<PodcastSearchResult>> = Result.success(emptyList())
+    /**
+     * Validates [rawUrl] (following redirects, cleartext HTTPS fallback, and HTML RSS auto-discovery),
+     * verifies it yields a playable podcast feed, and persists feed + episodes atomically ONLY on success.
+     */
+    suspend fun addShowByUrl(
+        rawUrl: String,
+        fallbackTitle: String? = null,
+        fallbackArtworkUrl: String? = null,
+    ): AddShowResult = AddShowResult.Failure("Not available")
     fun importOpml(xmlContent: String, onResult: (Result<Int>) -> Unit = {})
     fun importFeedsTsv(tsvContent: String, onResult: (Result<Int>) -> Unit = {})
 

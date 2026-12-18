@@ -234,6 +234,14 @@ features nobody asked for.
       malformed/HTML responses at fetch time AND map both new and previously
       stored errors into calm plain-English explanations at display time,
       backed by unit tests with real ugly exception strings.
+- [ ] **Validate external sources before persisting — never report "OK" for a
+      broken ghost item**: when adding a feed, endpoint, or external source by
+      URL or directory lookup, fetch, follow redirects/HTML auto-discovery, and
+      parse it to verify it yields usable content *before* writing anything to
+      local SQLite or Layer. On failure, persist zero rows, keep the Add flow
+      open with a calm plain-English explanation and a helpful fallback (e.g.,
+      1-tap "Search for it"), and on success persist the complete parsed item
+      atomically so the destination screen opens with zero empty-shell flash.
 
 ## 7. Battery-conscious, local-first anticipation
 
@@ -385,3 +393,4 @@ broken or unfinished.
 | Rendering raw `Throwable.message` / stored `lastError` directly in UI without a plain-English mapper | `XmlPullParser` / `CLEARTEXT` / Java exception jargon leaking to users (§6) |
 | `sync.granted` or `sync.available` read directly in UI code | a surface that disagrees about whether Layer is there (§11) |
 | Showing `"No show notes"` / empty text from `text.isEmpty()` without checking `loaded` & `isRefreshing` | lying to the user while local DB or RSS refresh is still hydrating (§2) |
+| Inserting a feed/source shell row before fetching & parsing succeeds | reporting "OK" for a broken 0-episode iconless ghost item (§6) |

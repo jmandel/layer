@@ -19,6 +19,7 @@ import dev.mandel.layer.pods.model.LibraryExportResult
 import dev.mandel.layer.pods.model.LibraryExportStats
 import dev.mandel.layer.pods.model.LibraryImportResult
 import dev.mandel.layer.pods.model.PlaybackStateUi
+import dev.mandel.layer.pods.model.PodcastSearchResult
 import dev.mandel.layer.pods.model.PredictedEpisode
 import dev.mandel.layer.pods.model.PredictiveCacheStatus
 import dev.mandel.layer.pods.model.ShowDefaults
@@ -975,6 +976,25 @@ object Fmt {
     fun globalImmediateDeleteConfirmBody(count: Int, totalBytes: Long): String =
         (if (count == 1) "1 played download" else "${Fmt.count(count)} played downloads") +
             (if (totalBytes > 0L) " (${bytes(totalBytes)})" else "") + " across shows using defaults."
+
+    // ---- add show ----
+
+    /** The line under the Add show field: "Checking feed…", "Searching…", "12 shows", or "" with nothing to say. */
+    fun addShowStatus(checking: Boolean, searching: Boolean, found: Int): String = when {
+        checking -> "Checking feed…"
+        searching -> "Searching…"
+        found > 0 -> shows(found)
+        else -> ""
+    }
+
+    /** "Walter Isaacson · 74 episodes"; the genre stands in for a missing author, and an unknown count is left out. */
+    fun searchResultSubtitle(s: PodcastSearchResult): String = listOf(
+        s.author.ifBlank { s.genre }.trim(),
+        if (s.episodeCount > 0) episodes(s.episodeCount) else "",
+    ).filter { it.isNotEmpty() }.joinToString(" · ")
+
+    /** For a show that's already here. */
+    fun inLibrary(f: Feed): String = if (f.archived) "In your archived shows" else "Already in your library"
 
     // ---- export & import ----
 

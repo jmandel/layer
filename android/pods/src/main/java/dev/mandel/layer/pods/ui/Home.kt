@@ -48,6 +48,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.Sort
 import androidx.compose.material.icons.automirrored.rounded.ViewList
+import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.GridView
@@ -243,14 +244,14 @@ private fun FilterChips(vm: UiModel) {
 
 /**
  * Three-tab pill (Feeds | Recent | For You) on its own equal-width row with the
- * active tab's controls cleanly underneath; collapses onto a single row at >= 540 dp.
+ * active tab's controls cleanly underneath; collapses onto a single row at >= 640 dp.
  * Guarantees zero text clipping or squishing across 336 dp (half an unfolded Fold)
  * and 360–412 dp (folded cover screen).
  */
 @Composable
 private fun ControlsRow(a: Actions, home: HomeState, p: PredictionsState) = BoxWithConstraints(Modifier.fillMaxWidth()) {
     val pad = Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, top = 2.dp, bottom = 6.dp)
-    if (maxWidth >= 540.dp) Row(pad, verticalAlignment = Alignment.CenterVertically) {
+    if (maxWidth >= 640.dp) Row(pad, verticalAlignment = Alignment.CenterVertically) {
         HomeTabs(a, Modifier.width(320.dp))
         Spacer(Modifier.width(12.dp))
         Row(
@@ -288,20 +289,35 @@ private fun RowScope.TabControls(a: Actions, home: HomeState, p: PredictionsStat
         HomeTab.FEEDS -> {
             // Only the sort label gives way, and only at very large text.
             SortChip(home.sortMode, Modifier.weight(1f, fill = false)) { a.tick(); a.c.setFeedSortMode(it) }
-            SegPill(
-                FeedViewMode.entries, home.viewMode,
-                { if (it != home.viewMode) { a.tick(); a.c.setFeedViewMode(it) } },
-                label = { it.label }, compact = true,
-            ) { m, sel ->
-                Icon(
-                    if (m == FeedViewMode.TILES) Icons.Rounded.GridView else Icons.AutoMirrored.Rounded.ViewList,
-                    null, Modifier.size(20.dp),
-                    tint = if (sel) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                AddShowButton { a.addShow() }
+                Spacer(Modifier.width(4.dp))
+                SegPill(
+                    FeedViewMode.entries, home.viewMode,
+                    { if (it != home.viewMode) { a.tick(); a.c.setFeedViewMode(it) } },
+                    label = { it.label }, compact = true,
+                ) { m, sel ->
+                    Icon(
+                        if (m == FeedViewMode.TILES) Icons.Rounded.GridView else Icons.AutoMirrored.Rounded.ViewList,
+                        null, Modifier.size(20.dp),
+                        tint = if (sel) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
             }
         }
         HomeTab.RECENT -> {}
         HomeTab.FOR_YOU -> CachePill(p) { a.appSettings(focusSmartCache = true) }
+    }
+}
+
+/** A 42 dp circle matching the chips beside it, in a 48 dp target. */
+@Composable
+private fun AddShowButton(onClick: () -> Unit) = Box(
+    Modifier.size(48.dp).clip(CircleShape).clickable(role = Role.Button, onClick = onClick),
+    contentAlignment = Alignment.Center,
+) {
+    Box(Modifier.size(42.dp).background(MaterialTheme.colorScheme.surfaceContainerHigh, CircleShape), contentAlignment = Alignment.Center) {
+        Icon(Icons.Rounded.Add, "Add show", Modifier.size(20.dp), tint = MaterialTheme.colorScheme.primary)
     }
 }
 
@@ -501,7 +517,7 @@ private fun Welcome(a: Actions, home: HomeState, modifier: Modifier = Modifier) 
     )
     Spacer(Modifier.height(8.dp))
     Text(
-        "Add a show by its feed address, or bring your shows from another podcast app.",
+        "Find a show by name, or bring your shows from another podcast app.",
         style = MaterialTheme.typography.bodyMedium,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
         textAlign = TextAlign.Center,
@@ -509,8 +525,8 @@ private fun Welcome(a: Actions, home: HomeState, modifier: Modifier = Modifier) 
     )
     Spacer(Modifier.height(24.dp))
     val buttonModifier = Modifier.widthIn(max = 320.dp).fillMaxWidth().heightIn(min = 48.dp)
-    FilledTonalButton(onClick = { a.vm.overlay = Overlay.AddByUrl }, modifier = buttonModifier) {
-        Text("Add by URL")
+    FilledTonalButton(onClick = { a.addShow() }, modifier = buttonModifier) {
+        Text("Add a show")
     }
     Spacer(Modifier.height(10.dp))
     OutlinedButton(onClick = { a.act.startLibraryImport() }, modifier = buttonModifier) {
@@ -599,17 +615,35 @@ private fun SearchList(a: Actions, r: SearchResults, home: HomeState, now: Long,
     val feedsById = remember(home.feeds) { home.feeds.associateBy { it.id } }
     val playing = rememberNowPlaying(a.c)
     val display by a.c.episodeDisplayPrefs.collectAsState()
+    // With a filter on, the show may well be in the library, so there's nothing to offer.
+    val canAdd = a.vm.filters.isEmpty()
     LazyColumn(state = a.vm.searchList, contentPadding = bottom, modifier = Modifier.fillMaxSize()) {
         if (r.feeds.isEmpty() && r.episodes.isEmpty() && (r.query == a.vm.query.trim() || r.query == a.vm.query)) {
             item(key = "empty", contentType = "notice") {
                 PaneState(
                     title = "No matches",
-                    subtitle = if (a.vm.query.isBlank()) "No episodes match these filters" else "Nothing matches \"${a.vm.query}\"",
+                    subtitle = when {
+                        a.vm.query.isBlank() -> "No episodes match these filters"
+                        canAdd -> "Nothing in your library matches \"${a.vm.query.trim()}\""
+                        else -> "Nothing matches \"${a.vm.query.trim()}\" with these filters"
+                    },
                     modifier = Modifier.fillMaxWidth().fillParentMaxHeight(0.65f),
+                    action = if (canAdd && a.vm.query.isNotBlank()) "Add a show" else null, primary = true,
+                    onAction = { a.addShow(a.vm.query.trim()) },
                 )
             }
         }
         items(r.feeds, key = { "sf-" + it.id }, contentType = { "show" }) { f -> ShowRow(a, f, now, active = detail == Screen.Show(f.id)) }
+        // Only episodes mention it. Follows the results, not the keystrokes, so it doesn't blink while typing.
+        if (canAdd && r.feeds.isEmpty() && r.episodes.isNotEmpty() && r.query.isNotBlank()) {
+            item(key = "add", contentType = "add") {
+                TwoLineRow(
+                    title = "Add a show", subtitle = "Find \"${r.query.trim()}\"",
+                    onClick = { a.addShow(a.vm.query.trim()) },
+                    leading = { IconTile(Icons.Rounded.Add, it) },
+                )
+            }
+        }
         if (r.episodes.isNotEmpty()) {
             item(key = "eps", contentType = "header") {
                 Text(
