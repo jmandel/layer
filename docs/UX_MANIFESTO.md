@@ -165,13 +165,22 @@ features nobody asked for.
   not wanted. Nightstand's `subscriptions` and `recent` browse nodes stayed,
   because another app depends on them.
 
-- [ ] Before adding a toggle, find the existing home for it. Global and
-      per-show settings sit together in one sheet, with the live list
-      visible behind a light scrim.
+- [ ] Before adding a toggle, find the existing home for it. **Keep scopes
+      contiguous (local above global)**: never split item-level settings and
+      actions across a global section — group all local settings and actions
+      together at the top, and place global settings (with live preview behind
+      a light scrim) cleanly at the bottom.
+- [ ] **Top-level entry points, never buried**: primary management actions
+      (adding/managing feeds, App Settings) belong one tap away in top-level
+      home chrome, never buried beneath an unbounded list or hidden inside a
+      secondary tab's status pill.
 - [ ] Status rows ("Sync failing", "3 shows haven't loaded") come with a
       one-tap fix, or they are not shown.
-- [ ] Deleting a feature means deleting its UI, its strings, its widget
-      text and its API, while leaving data that other apps read untouched.
+- [ ] **Cut orphaned controls and plumbing jargon**: deleting a feature means
+      deleting its UI, strings, widget text and API (e.g. removing "End of
+      episode" sleep when there is no autoplay), and never leaking internal
+      storage/namespace names into user copy (e.g. "Sync with AntennaPod" when
+      Layer syncs automatically) while leaving shared data keys untouched.
 
 ## 7. Battery-conscious, local-first anticipation
 
@@ -188,6 +197,14 @@ offline. Don't spend battery or a metered connection on speculation.
       frame.
 - [ ] Background work is idempotent and cheap when nothing changed, and it
       never makes visible state jump while the user is looking.
+- [ ] **First-class offline and paused sources**: let users pause automatic
+      updates on completed or temporary feeds cleanly — zero background
+      retries, zero error banners, 100% of local content preserved and
+      playable offline, with on-demand manual refresh still available.
+- [ ] **No arbitrary list caps**: never silently truncate a user's feeds or
+      episode history (e.g. hardcoded `40`/`500`/`1000` limits); back
+      virtualized lists with indexed SQLite queries all the way to the true
+      end.
 
 ## 8. One consistent indicator per fact
 
@@ -249,3 +266,5 @@ across font updates, and look amateur next to Material 3 typography.
 | `CircularProgressIndicator` on Play buttons alongside MiniPlayer `Hairline` | duplicate indicators for the same playback load (§8) |
 | `fillParentMaxSize(0.7f).fillMaxWidth()` | left-aligned 70%-wide empty/loading pane (§8) |
 | Emoji / dingbat glyphs (`🔍`, `⚙`, `⚡`, `✦`) inside `Text(...)` as icons | unthemed, inconsistent UI chrome (§9) |
+| Hardcoded `LIMIT 40` / `LIMIT 1000` on user history lists | silent truncation instead of indexed virtualization (§7) |
+| Item actions placed below a global section in a sheet | split local/global scopes (§6) |
