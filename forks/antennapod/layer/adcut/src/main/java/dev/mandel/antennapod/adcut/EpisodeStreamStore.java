@@ -410,7 +410,8 @@ public final class EpisodeStreamStore {
 
         /**
          * Adaptive 0–3 s initial probe:
-         * - Waits for the initial GET headers + first MP3 sync (~100–250 ms).
+         * - Waits for the initial GET headers + first MP3 sync however long the network takes;
+         *   only a fetch failure or non-MP3 data falls back to passthrough.
          * - Returns immediately (0 ms extra hold) if the stream start is {@code LIKELY_CLEAN}.
          * - Holds up to {@code maxProbeMs} ONLY when a pre-roll candidate is detected, returning
          *   the instant the pre-roll ends (or at {@code maxProbeMs} so playback never stalls).
@@ -420,16 +421,15 @@ public final class EpisodeStreamStore {
             synchronized (lock) {
                 try {
                     // Stage 1: wait for MP3 confirmation or non-MP3/failure
-                    while (!notMp3 && failure == null && !cancelled
-                            && (analyzer == null || !analyzer.isMp3Confirmed())
-                            && System.currentTimeMillis() < deadline) {
-                        waitUntil(deadline);
+                    while (!notMp3 && failure == null && !cancelled && !complete
+                            && (analyzer == null || !analyzer.isMp3Confirmed())) {
+                        waitUntil(System.currentTimeMillis() + 100);
                     }
                     if (notMp3 || failure != null || cancelled
                             || analyzer == null || !analyzer.isMp3Confirmed()) {
                         String why = notMp3Reason != null ? notMp3Reason
                                 : failure != null ? "fetch failed: " + failure.getMessage()
-                                : cancelled ? "cancelled" : "probe timed out";
+                                : cancelled ? "cancelled" : "no MP3 frames";
                         log.log("stream: " + name + ": passthrough (" + why + ")");
                         if (!notMp3) {
                             cancelled = true;

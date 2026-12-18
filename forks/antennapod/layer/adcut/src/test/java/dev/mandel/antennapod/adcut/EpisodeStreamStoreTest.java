@@ -324,4 +324,44 @@ public class EpisodeStreamStoreTest {
             server.stop(0);
         }
     }
+
+    @Test
+    public void slowFirstByteStillStreamsFromStore() throws Exception {
+        byte[] data = new Builder().id3("TIT2")
+                .run(AD_RES, AdRemoverTest.framesFor(60), 0, 0)
+                .run(PROG, AdRemoverTest.framesFor(240), 129, 129)
+                .build();
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.setExecutor(Executors.newCachedThreadPool());
+        server.createContext("/late.mp3", ex -> {
+            try {
+                Thread.sleep(1_200);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            ex.sendResponseHeaders(200, data.length);
+            try (OutputStream out = ex.getResponseBody()) {
+                out.write(data);
+            }
+        });
+        server.start();
+        try {
+            String url = "http://127.0.0.1:" + server.getAddress().getPort() + "/late.mp3";
+            EpisodeStreamStore store = new EpisodeStreamStore(tmp.newFolder(), 3, null, null);
+            EpisodeStreamStore.EpisodeStream s = store.open(url, "late", httpSources(), 240, false);
+
+            long t0 = System.currentTimeMillis();
+            assertEquals(EpisodeStreamStore.ProbeOutcome.STREAM, s.awaitInitialProbe(400));
+            long elapsed = System.currentTimeMillis() - t0;
+            assertTrue("probe should wait for the first frames, took " + elapsed, elapsed >= 1_000);
+            assertTrue("store must stay usable", s.usable());
+            long deadline = System.currentTimeMillis() + 5_000;
+            while (s.editMap().isEmpty() && System.currentTimeMillis() < deadline) {
+                Thread.sleep(50);
+            }
+            assertFalse("pre-roll must still be found after a slow start", s.editMap().isEmpty());
+        } finally {
+            server.stop(0);
+        }
+    }
 }
