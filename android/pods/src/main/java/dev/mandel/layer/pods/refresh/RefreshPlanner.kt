@@ -37,6 +37,7 @@ object RefreshPlanner {
         val medianGapHours: Double,
         val pubHist: DoubleArray,
         val pinnedExactWake: Boolean = false,
+        val autoRefresh: Boolean = true,
     )
 
     /**
@@ -121,30 +122,30 @@ object RefreshPlanner {
     }
 
     /**
-     * Returns all active (non-archived) feeds that are due now or within [COALESCE_WINDOW_MS] (20 min).
+     * Returns all active (non-archived, auto-refreshing) feeds that are due now or within [COALESCE_WINDOW_MS] (20 min).
      */
     fun dueFeeds(feeds: List<FeedScheduleInput>, now: Long): List<FeedScheduleInput> {
         val horizon = now + COALESCE_WINDOW_MS
-        return feeds.filter { !it.archived && (it.nextCheckAt <= horizon || it.lastRefreshAt == 0L) }
+        return feeds.filter { !it.archived && it.autoRefresh && (it.nextCheckAt <= horizon || it.lastRefreshAt == 0L) }
             .sortedBy { it.nextCheckAt }
     }
 
     /**
-     * Returns the single earliest wake timestamp (`min(nextCheckAt)`) among active feeds,
-     * or null if there are no active feeds.
+     * Returns the single earliest wake timestamp (`min(nextCheckAt)`) among active auto-refreshing feeds,
+     * or null if there are no active auto-refreshing feeds.
      */
     fun nextWakeAt(feeds: List<FeedScheduleInput>, now: Long): Long? {
         val minTs = feeds.asSequence()
-            .filter { !it.archived }
+            .filter { !it.archived && it.autoRefresh }
             .map { if (it.nextCheckAt <= 0L) now else it.nextCheckAt }
             .minOrNull() ?: return null
         return maxOf(minTs, now + 60_000L)
     }
 
-    /** Returns the earliest exact-alarm wake timestamp for feeds with `pinnedExactWake == true`. */
+    /** Returns the earliest exact-alarm wake timestamp for auto-refreshing feeds with `pinnedExactWake == true`. */
     fun nextPinnedExactWakeAt(feeds: List<FeedScheduleInput>, now: Long): Long? {
         val minTs = feeds.asSequence()
-            .filter { !it.archived && it.pinnedExactWake && it.nextCheckAt > now }
+            .filter { !it.archived && it.autoRefresh && it.pinnedExactWake && it.nextCheckAt > now }
             .map { it.nextCheckAt }
             .minOrNull() ?: return null
         return maxOf(minTs, now + 60_000L)

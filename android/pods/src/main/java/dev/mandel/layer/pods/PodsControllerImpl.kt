@@ -340,13 +340,13 @@ class PodsControllerImpl(
         val rp = refreshEngine.progress.value
         var isRefreshing = feedFetch?.isRefreshing == true ||
             (rp.active && rp.currentTitle == feed.title)
-        val shouldAutoRefresh = eps.isEmpty() && !isRefreshing &&
+        val shouldAutoRefresh = prefs.autoRefresh && eps.isEmpty() && !isRefreshing &&
             (feed.lastRefreshAt <= 0L || refreshEngine.canAutoRefreshEmpty(feedId))
         if (shouldAutoRefresh) {
             refreshEngine.markRefreshingPending(feedId)
             isRefreshing = true
         }
-        val lastFetchError = if (isRefreshing) null else (feedFetch?.lastFetchError ?: feed.lastError)
+        val lastFetchError = if (isRefreshing || !prefs.autoRefresh) null else (feedFetch?.lastFetchError ?: feed.lastError)
         stateCache.putShow(
             ShowDetailState(
                 feed = feed,
@@ -767,16 +767,21 @@ class PodsControllerImpl(
     }
 
     override fun setSleepTimer(minutes: Int?) {
-        if (minutes != null && SleepTimerPresets.isValidDuration(minutes)) {
-            localPrefs.lastSleepTimerMinutes = minutes
+        val normalized = when {
+            minutes == null || minutes <= 0 -> null
+            SleepTimerPresets.isValidDuration(minutes) -> minutes
+            else -> return
         }
-        playbackCoordinator.applyOptimisticSleepTimer(minutes)
+        if (normalized != null) {
+            localPrefs.lastSleepTimerMinutes = normalized
+        }
+        playbackCoordinator.applyOptimisticSleepTimer(normalized)
         val svc = PodsPlaybackService.instance
         if (svc != null) {
             pendingSleepTimerMinutes = null
-            svc.setSleepTimer(minutes)
+            svc.setSleepTimer(normalized)
         } else {
-            pendingSleepTimerMinutes = minutes
+            pendingSleepTimerMinutes = normalized
         }
     }
 
@@ -1015,6 +1020,7 @@ class PodsControllerImpl(
 
     override fun ensureFeedLoaded(feedId: String) {
         val peeked = peekShow(feedId)
+        if (peeked != null && !peeked.prefs.autoRefresh) return
         val shouldMarkPending = peeked != null &&
             peeked.episodes.isEmpty() &&
             !peeked.isRefreshing &&
@@ -1034,8 +1040,14 @@ class PodsControllerImpl(
 
     override fun updateFeedPrefs(prefs: FeedPrefs) {
         stateCache.putFeedPrefs(prefs)
+        if (!prefs.autoRefresh) {
+            refreshEngine.clearFeedError(prefs.feedId, refreshBulkError = false)
+        }
         scope.launch {
             repo.upsertFeedPrefs(prefs)
+            if (!prefs.autoRefresh) {
+                refreshEngine.clearFeedError(prefs.feedId, refreshBulkError = true)
+            }
             layerSync.pushFeedPrefs(prefs)
             refreshEngine.scheduleNextWake()
             repo.sweepAutoDeleteDownloads(excludeMediaIds = protectedAutoDeleteMediaIds())

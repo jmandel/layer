@@ -428,11 +428,7 @@ private fun Chips(
                 )
             }
         }
-        val sleepLabel = when {
-            p.sleepAtEndOfEpisode -> "End of episode"
-            p.sleepTimerRemainingMs != null -> Fmt.clock(p.sleepTimerRemainingMs)
-            else -> "Sleep"
-        }
+        val sleepLabel = p.sleepTimerRemainingMs?.let(Fmt::clock) ?: "Sleep"
         AssistChip(
             onClick = { a.tick(); onOpenSleep() },
             label = { Text(sleepLabel) },
@@ -448,7 +444,7 @@ private fun Chips(
 
 /**
  * Sleep timer picker: remembered duration chips (with `×` / long-press removal for custom presets),
- * "End of episode", "Off" when active, and a compact built-in 4×3 numeric keypad (zero system IME!).
+ * "Off" when active, and a compact built-in 4×3 numeric keypad (zero system IME!).
  */
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class, ExperimentalFoundationApi::class)
 @Composable
@@ -456,7 +452,7 @@ private fun SleepTimerSheet(a: Actions, p: PlaybackStateUi, onDismiss: () -> Uni
     val presets by a.c.sleepTimerPresets.collectAsState()
     var digits by remember { mutableStateOf("") }
     val parsed = SleepTimerKeypad.parseMinutes(digits)
-    val active = p.sleepTimerRemainingMs != null || p.sleepAtEndOfEpisode
+    val remainingMs = p.sleepTimerRemainingMs
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState) {
@@ -475,16 +471,15 @@ private fun SleepTimerSheet(a: Actions, p: PlaybackStateUi, onDismiss: () -> Uni
             ) {
                 Column(Modifier.weight(1f)) {
                     Text("Sleep timer", style = MaterialTheme.typography.titleLarge)
-                    if (active) {
-                        val activeText = if (p.sleepAtEndOfEpisode) {
-                            "Stops at end of episode"
-                        } else {
-                            "${Fmt.clock(p.sleepTimerRemainingMs ?: 0L)} remaining"
-                        }
-                        Text(activeText, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+                    if (remainingMs != null) {
+                        Text(
+                            "${Fmt.clock(remainingMs)} remaining",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
                     }
                 }
-                if (active) {
+                if (remainingMs != null) {
                     TextButton(onClick = { a.tick(); a.c.setSleepTimer(null); onDismiss() }) {
                         Text("Off")
                     }
@@ -493,7 +488,7 @@ private fun SleepTimerSheet(a: Actions, p: PlaybackStateUi, onDismiss: () -> Uni
 
             Spacer(Modifier.height(12.dp))
 
-            // Remembered preset chips + End of episode
+            // Remembered preset chips
             FlowRow(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
@@ -508,12 +503,6 @@ private fun SleepTimerSheet(a: Actions, p: PlaybackStateUi, onDismiss: () -> Uni
                         onRemove = { a.tick(); a.c.removeSleepTimerPreset(m) },
                     )
                 }
-                SleepPresetChip(
-                    label = "End of episode",
-                    removable = false,
-                    onClick = { a.tick(); a.c.setSleepTimer(-1); onDismiss() },
-                    onRemove = {},
-                )
             }
 
             Spacer(Modifier.height(16.dp))

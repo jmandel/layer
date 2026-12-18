@@ -49,6 +49,7 @@ import androidx.compose.material.icons.automirrored.filled.ViewList
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.GridView
+import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -131,12 +132,31 @@ fun HomeScreen(a: Actions, bottom: PaddingValues) {
         val activeTab = if (home.feeds.isEmpty()) HomeTab.FEEDS else vm.tab
         val forYouEmptyRefreshing = !vm.searching && activeTab == HomeTab.FOR_YOU && predictions.predictions.isEmpty() && (home.refresh.active || predictions.isRefreshing)
         // One Indicator Per Fact: the 2 dp hairline owns refresh progress (no duplicate spinning ⟳ icon).
-        PillSearch(
-            query = vm.query, count = home.totalFeedCount.takeIf { it > 0 } ?: home.feeds.size,
-            refreshing = false, modifier = Modifier.statusBarsPadding(),
-            onFocus = { vm.searchFocused = it }, onRefresh = refreshAll,
-            onChange = vm::updateQuery, attention = status?.action != null && !home.refresh.active,
-        )
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .statusBarsPadding()
+                .padding(start = 12.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            PillSearch(
+                query = vm.query, count = home.totalFeedCount.takeIf { it > 0 } ?: home.feeds.size,
+                refreshing = false, modifier = Modifier.weight(1f),
+                onFocus = { vm.searchFocused = it }, onRefresh = refreshAll,
+                onChange = vm::updateQuery, attention = status?.action != null && !home.refresh.active,
+            )
+            Spacer(Modifier.width(4.dp))
+            IconButton(
+                onClick = { a.tick(); a.appSettings() },
+                modifier = Modifier.size(48.dp),
+            ) {
+                Icon(
+                    Icons.Rounded.Settings,
+                    contentDescription = "Settings and feeds",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
         ActivityHairline(home, suppressRefresh = forYouEmptyRefreshing)
         HomeStatusLine(status, onAction = refreshAll)
         if (vm.searchFocused || vm.searching) FilterChips(vm)
@@ -216,7 +236,7 @@ private fun ControlsRow(a: Actions, home: HomeState, p: PredictionsState) {
                         )
                     }
                 }
-                HomeTab.FOR_YOU -> CachePill(p) { a.appSettings() }
+                HomeTab.FOR_YOU -> CachePill(p) { a.appSettings(focusSmartCache = true) }
             }
         }
     }
@@ -361,13 +381,11 @@ private fun FeedsPane(a: Actions, home: HomeState, now: Long, bottom: PaddingVal
                 ) {
                     if (showAccess) item(key = "access", span = { GridItemSpan(maxLineSpan) }, contentType = "access") { AccessCard(a, Modifier) }
                     items(home.feeds, key = { "t-" + it.id }, contentType = { "tile" }) { f -> FeedTile(a, f, Modifier.animateItem()) }
-                    item(key = "footer", span = { GridItemSpan(maxLineSpan) }, contentType = "footer") { Footer(a, home, Modifier.padding(top = 4.dp)) }
                 }
             }
             FeedViewMode.LIST -> LazyColumn(state = vm.feedList, contentPadding = bottom, modifier = Modifier.fillMaxSize()) {
                 if (showAccess) item(key = "access", contentType = "access") { AccessCard(a, Modifier.padding(horizontal = 12.dp, vertical = 6.dp)) }
                 items(home.feeds, key = { "f-" + it.id }, contentType = { "show" }) { f -> ShowRow(a, f, now, Modifier.animateItem()) }
-                item(key = "footer", contentType = "footer") { Footer(a, home, Modifier.padding(horizontal = 8.dp)) }
             }
         }
     }
@@ -406,14 +424,7 @@ private fun FeedTile(a: Actions, f: Feed, modifier: Modifier = Modifier) {
     }
 }
 
-@Composable
-private fun Footer(a: Actions, home: HomeState, modifier: Modifier) = Row(modifier.padding(vertical = 8.dp)) {
-    if (home.archivedCount > 0) TextButton(onClick = { a.vm.open(Screen.Archived) }) { Text("Archived (${home.archivedCount})") }
-    TextButton(onClick = { a.appSettings() }) { Text("Settings") }
-    TextButton(onClick = { a.act.openTrash() }) { Text("Trash") }
-}
-
-/** First run: no shows yet. One tap brings AntennaPod's over through Layer. */
+/** First run: no shows yet. One tap connects Layer to sync shows across devices. */
 @Composable
 private fun Welcome(a: Actions, home: HomeState, modifier: Modifier = Modifier) = Column(
     modifier.padding(horizontal = 32.dp, vertical = 24.dp),
@@ -428,7 +439,7 @@ private fun Welcome(a: Actions, home: HomeState, modifier: Modifier = Modifier) 
     )
     Spacer(Modifier.height(8.dp))
     Text(
-        if (home.sync.available) "Pods shares your AntennaPod subscriptions, positions and played episodes through Layer, so either app picks up where the other left off."
+        if (home.sync.available) "Pods syncs your subscriptions, positions, and played episodes automatically through Layer across your devices."
         else "Layer isn't on this phone. Import an OPML export (or feeds.tsv), or add a show by its feed address.",
         style = MaterialTheme.typography.bodyMedium,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -438,7 +449,7 @@ private fun Welcome(a: Actions, home: HomeState, modifier: Modifier = Modifier) 
     Spacer(Modifier.height(20.dp))
     if (home.sync.available && home.sync.checked && !home.sync.granted) {
         FilledTonalButton(onClick = { a.act.requestLayer() }, modifier = Modifier.widthIn(max = 320.dp).fillMaxWidth()) {
-            Text("Use my AntennaPod shows")
+            Text("Connect Layer")
         }
         Spacer(Modifier.height(10.dp))
     }
@@ -464,7 +475,7 @@ private fun Welcome(a: Actions, home: HomeState, modifier: Modifier = Modifier) 
 private fun AccessCard(a: Actions, modifier: Modifier) = OutlinedCard(modifier.fillMaxWidth()) {
     Row(Modifier.padding(start = 16.dp, end = 8.dp, top = 8.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
         Text(
-            "Sync positions with AntennaPod", style = MaterialTheme.typography.bodyMedium,
+            "Sync subscriptions and listening progress across devices", style = MaterialTheme.typography.bodyMedium,
             modifier = Modifier.weight(1f),
         )
         TextButton(onClick = { a.act.requestLayer() }) { Text("Allow") }

@@ -290,6 +290,27 @@ class PlaybackSessionCoordinatorTest {
     }
 
     @Test
+    fun optimisticSleepTimerAcceptsMinutesAndClearsOnNullOrNonPositive() {
+        val coord = PlaybackSessionCoordinator()
+        coord.applyOptimisticSleepTimer(25)
+        assertEquals(25 * 60_000L, coord.state.value.sleepTimerRemainingMs)
+
+        // Non-positive values (including legacy -1) clear the timer rather than activating end-of-episode
+        coord.applyOptimisticSleepTimer(-1)
+        assertNull(coord.state.value.sleepTimerRemainingMs)
+
+        coord.applyOptimisticSleepTimer(10)
+        assertEquals(10 * 60_000L, coord.state.value.sleepTimerRemainingMs)
+
+        coord.applyOptimisticSleepTimer(0)
+        assertNull(coord.state.value.sleepTimerRemainingMs)
+
+        coord.applyOptimisticSleepTimer(15)
+        coord.applyOptimisticSleepTimer(null)
+        assertNull(coord.state.value.sleepTimerRemainingMs)
+    }
+
+    @Test
     fun coldStartIdleAndPrepareBeforePlayWhenReadyNeverCancelOptimisticPlay() {
         val coord = PlaybackSessionCoordinator()
         val seq = coord.beginPlayRequest(epA, feed)

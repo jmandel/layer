@@ -247,9 +247,8 @@ class PlaybackSessionCoordinator {
     fun applyOptimisticSleepTimer(minutes: Int?) = synchronized(lock) {
         _state.update { cur ->
             when {
-                minutes == null -> cur.copy(sleepTimerRemainingMs = null, sleepAtEndOfEpisode = false)
-                minutes < 0 -> cur.copy(sleepTimerRemainingMs = null, sleepAtEndOfEpisode = true)
-                else -> cur.copy(sleepTimerRemainingMs = minutes * 60_000L, sleepAtEndOfEpisode = false)
+                minutes == null || minutes <= 0 -> cur.copy(sleepTimerRemainingMs = null)
+                else -> cur.copy(sleepTimerRemainingMs = minutes * 60_000L)
             }
         }
     }
@@ -376,7 +375,6 @@ class PlaybackSessionCoordinator {
                         feed = mergedFeed,
                         speed = snapshot.speed,
                         sleepTimerRemainingMs = snapshot.sleepTimerRemainingMs ?: cur.sleepTimerRemainingMs,
-                        sleepAtEndOfEpisode = snapshot.sleepAtEndOfEpisode || cur.sleepAtEndOfEpisode,
                     )
                 }
                 return

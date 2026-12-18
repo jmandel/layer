@@ -47,8 +47,21 @@ class PodsStateCache(
 
     fun putFeedPrefs(prefs: FeedPrefs) {
         feedPrefs[prefs.feedId] = prefs
+        if (!prefs.autoRefresh) {
+            feeds.computeIfPresent(prefs.feedId) { _, f ->
+                if (f.lastError != null || f.consecutiveMisses != 0) f.copy(lastError = null, consecutiveMisses = 0) else f
+            }
+        }
         shows[prefs.feedId]?.let { existing ->
-            val updated = existing.copy(prefs = prefs)
+            val updated = if (!prefs.autoRefresh) {
+                existing.copy(
+                    feed = existing.feed.copy(lastError = null, consecutiveMisses = 0),
+                    prefs = prefs,
+                    lastFetchError = null,
+                )
+            } else {
+                existing.copy(prefs = prefs)
+            }
             shows[prefs.feedId] = updated
             showFlows[prefs.feedId]?.value = updated
         }
@@ -202,7 +215,7 @@ class PodsStateCache(
             val latestPrefs = feedPrefs[feedId] ?: cached.prefs
             val isRefreshing = feedFetch?.isRefreshing == true ||
                 (refreshProgress.active && refreshProgress.currentTitle == latestFeed.title)
-            val lastErr = if (isRefreshing) null else (feedFetch?.lastFetchError ?: latestFeed.lastError)
+            val lastErr = if (isRefreshing || !latestPrefs.autoRefresh) null else (feedFetch?.lastFetchError ?: latestFeed.lastError)
             return if (
                 latestFeed != cached.feed ||
                 latestPrefs != cached.prefs ||
@@ -230,7 +243,7 @@ class PodsStateCache(
             .sortedWith(compareByDescending<Episode> { it.publishedAt }.thenByDescending { it.id })
         val isRefreshing = feedFetch?.isRefreshing == true ||
             (refreshProgress.active && refreshProgress.currentTitle == feed.title)
-        val lastErr = if (isRefreshing) null else (feedFetch?.lastFetchError ?: feed.lastError)
+        val lastErr = if (isRefreshing || !prefs.autoRefresh) null else (feedFetch?.lastFetchError ?: feed.lastError)
         return ShowDetailState(
             feed = feed,
             prefs = prefs,
@@ -311,7 +324,7 @@ class PodsStateCache(
             val feedFetch = feedStates[feedId]
             val isRefreshing = feedFetch?.isRefreshing == true ||
                 (refreshProgress.active && refreshProgress.currentTitle == existing.feed.title)
-            val lastErr = if (isRefreshing) null else (feedFetch?.lastFetchError ?: existing.feed.lastError)
+            val lastErr = if (isRefreshing || !existing.prefs.autoRefresh) null else (feedFetch?.lastFetchError ?: existing.feed.lastError)
             if (isRefreshing != existing.isRefreshing || lastErr != existing.lastFetchError) {
                 val updated = existing.copy(isRefreshing = isRefreshing, lastFetchError = lastErr)
                 shows[feedId] = updated
@@ -324,7 +337,7 @@ class PodsStateCache(
             val feedFetch = feedStates[feedId]
             val isRefreshing = feedFetch?.isRefreshing == true ||
                 (refreshProgress.active && refreshProgress.currentTitle == existing.feed.title)
-            val lastErr = if (isRefreshing) null else (feedFetch?.lastFetchError ?: existing.feed.lastError)
+            val lastErr = if (isRefreshing || !existing.prefs.autoRefresh) null else (feedFetch?.lastFetchError ?: existing.feed.lastError)
             if (isRefreshing != existing.isRefreshing || lastErr != existing.lastFetchError) {
                 flow.value = existing.copy(isRefreshing = isRefreshing, lastFetchError = lastErr)
             }

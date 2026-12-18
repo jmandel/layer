@@ -106,6 +106,7 @@ data class FeedPrefs(
     val removeAds: Boolean = true,
     val userAgent: UserAgentMode = UserAgentMode.AUTO,
     val pinnedExactWake: Boolean = false,
+    val autoRefresh: Boolean = true,
 )
 
 data class Feed(
@@ -247,7 +248,6 @@ data class PlaybackStateUi(
     val durationMs: Long = 0L,
     val speed: Float = 1.0f,
     val sleepTimerRemainingMs: Long? = null,
-    val sleepAtEndOfEpisode: Boolean = false,
     val chapters: List<Chapter> = emptyList(),
     val adCutCount: Int = 0,
     val adCutTotalMs: Long = 0L,

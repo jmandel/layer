@@ -388,11 +388,16 @@ class PodsRepository(private val helper: PodsDbHelper) {
             out
         }
 
-    /** IDs of active (non-deleted, non-archived) feeds that have never successfully fetched RSS yet. */
+    /** IDs of active (non-deleted, non-archived, auto-refreshing) feeds that have never successfully fetched RSS yet. */
     fun getUnfetchedFeedIds(): List<String> = synchronized(lock) {
         val out = mutableListOf<String>()
         rdb().rawQuery(
-            "SELECT id FROM feeds WHERE deleted = 0 AND archived = 0 AND last_refresh_at = 0 ORDER BY LOWER(title) ASC",
+            """
+            SELECT f.id FROM feeds f
+            LEFT JOIN feed_prefs p ON p.feed_id = f.id
+            WHERE f.deleted = 0 AND f.archived = 0 AND f.last_refresh_at = 0 AND COALESCE(p.auto_refresh, 1) != 0
+            ORDER BY LOWER(f.title) ASC
+            """.trimIndent(),
             null,
         ).use { c ->
             while (c.moveToNext()) out += c.getString(0)
@@ -414,7 +419,8 @@ class PodsRepository(private val helper: PodsDbHelper) {
             SELECT f.id, f.archived, f.last_refresh_at, f.next_check_at, f.consecutive_misses,
                    f.median_gap_hours, f.pub_hist_json,
                    COALESCE((SELECT MAX(e.published_at) FROM episodes e WHERE e.feed_id = f.id), 0),
-                   COALESCE(p.pinned_exact_wake, 0)
+                   COALESCE(p.pinned_exact_wake, 0),
+                   COALESCE(p.auto_refresh, 1)
             FROM feeds f
             LEFT JOIN feed_prefs p ON p.feed_id = f.id
             WHERE f.deleted = 0
@@ -431,6 +437,7 @@ class PodsRepository(private val helper: PodsDbHelper) {
                     pubHist = jsonToDoubleArray(c.getString(6)),
                     newestReleaseAt = c.getLong(7),
                     pinnedExactWake = c.getInt(8) != 0,
+                    autoRefresh = c.getInt(9) != 0,
                 )
             }
         }
@@ -442,7 +449,8 @@ class PodsRepository(private val helper: PodsDbHelper) {
             SELECT f.id, f.archived, f.last_refresh_at, f.next_check_at, f.consecutive_misses,
                    f.median_gap_hours, f.pub_hist_json,
                    COALESCE((SELECT MAX(e.published_at) FROM episodes e WHERE e.feed_id = f.id), 0),
-                   COALESCE(p.pinned_exact_wake, 0)
+                   COALESCE(p.pinned_exact_wake, 0),
+                   COALESCE(p.auto_refresh, 1)
             FROM feeds f
             LEFT JOIN feed_prefs p ON p.feed_id = f.id
             WHERE f.id = ?
@@ -459,6 +467,7 @@ class PodsRepository(private val helper: PodsDbHelper) {
                 pubHist = jsonToDoubleArray(c.getString(6)),
                 newestReleaseAt = c.getLong(7),
                 pinnedExactWake = c.getInt(8) != 0,
+                autoRefresh = c.getInt(9) != 0,
             )
         }
     }
@@ -508,7 +517,7 @@ class PodsRepository(private val helper: PodsDbHelper) {
 
     fun getFeedPrefs(feedId: String): FeedPrefs = synchronized(lock) {
         rdb().rawQuery(
-            "SELECT auto_download, keep_count, auto_delete_policy, remove_ads, user_agent, pinned_exact_wake FROM feed_prefs WHERE feed_id = ?",
+            "SELECT auto_download, keep_count, auto_delete_policy, remove_ads, user_agent, pinned_exact_wake, auto_refresh FROM feed_prefs WHERE feed_id = ?",
             arrayOf(feedId),
         ).use { c ->
             if (!c.moveToNext()) return FeedPrefs(feedId = feedId)
@@ -520,6 +529,7 @@ class PodsRepository(private val helper: PodsDbHelper) {
                 removeAds = c.getInt(3) != 0,
                 userAgent = UserAgentMode.fromWire(c.getString(4)),
                 pinnedExactWake = c.getInt(5) != 0,
+                autoRefresh = c.getInt(6) != 0,
             )
         }
     }
@@ -527,7 +537,7 @@ class PodsRepository(private val helper: PodsDbHelper) {
     fun getAllFeedPrefs(): Map<String, FeedPrefs> = synchronized(lock) {
         val out = mutableMapOf<String, FeedPrefs>()
         rdb().rawQuery(
-            "SELECT feed_id, auto_download, keep_count, auto_delete_policy, remove_ads, user_agent, pinned_exact_wake FROM feed_prefs",
+            "SELECT feed_id, auto_download, keep_count, auto_delete_policy, remove_ads, user_agent, pinned_exact_wake, auto_refresh FROM feed_prefs",
             null,
         ).use { c ->
             while (c.moveToNext()) {
@@ -540,6 +550,7 @@ class PodsRepository(private val helper: PodsDbHelper) {
                     removeAds = c.getInt(4) != 0,
                     userAgent = UserAgentMode.fromWire(c.getString(5)),
                     pinnedExactWake = c.getInt(6) != 0,
+                    autoRefresh = c.getInt(7) != 0,
                 )
             }
         }
@@ -547,7 +558,9 @@ class PodsRepository(private val helper: PodsDbHelper) {
     }
 
     fun upsertFeedPrefs(prefs: FeedPrefs, now: Long = System.currentTimeMillis()) {
+        var clearedFeedError = false
         synchronized(lock) {
+            val d = db()
             val cv = ContentValues().apply {
                 put("feed_id", prefs.feedId)
                 put("auto_download", if (prefs.autoDownload) 1 else 0)
@@ -556,11 +569,23 @@ class PodsRepository(private val helper: PodsDbHelper) {
                 put("remove_ads", if (prefs.removeAds) 1 else 0)
                 put("user_agent", prefs.userAgent.wire)
                 put("pinned_exact_wake", if (prefs.pinnedExactWake) 1 else 0)
+                put("auto_refresh", if (prefs.autoRefresh) 1 else 0)
                 put("updated_at", now)
             }
-            db().insertWithOnConflict("feed_prefs", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+            d.insertWithOnConflict("feed_prefs", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+            if (!prefs.autoRefresh) {
+                val clearCv = ContentValues().apply {
+                    putNull("last_error")
+                    put("consecutive_misses", 0)
+                }
+                clearedFeedError = d.update("feeds", clearCv, "id = ?", arrayOf(prefs.feedId)) > 0
+            }
         }
-        notifyTables(TABLE_FEED_PREFS)
+        if (clearedFeedError) {
+            notifyTables(TABLE_FEED_PREFS, TABLE_FEEDS)
+        } else {
+            notifyTables(TABLE_FEED_PREFS)
+        }
     }
 
     // -------------------------------------------------------------------------

@@ -10,7 +10,7 @@ import android.database.sqlite.SQLiteOpenHelper
  */
 object PodsDbSchema {
     const val DB_NAME = "pods.db"
-    const val DB_VERSION = 5
+    const val DB_VERSION = 6
 
     val V1_STATEMENTS: List<String> = listOf(
         """
@@ -180,6 +180,18 @@ object PodsDbSchema {
     val V5_CREATE_STATEMENTS: List<String> = V4_CREATE_STATEMENTS + MIGRATE_V4_TO_V5_STATEMENTS
 
     /**
+     * Clean v5 -> v6 additive migration:
+     * - Adds `auto_refresh INTEGER NOT NULL DEFAULT 1` to `feed_prefs` so offline, archived,
+     *   or completed shows can pause automatic RSS checks without losing local episodes or
+     *   showing refresh errors.
+     */
+    val MIGRATE_V5_TO_V6_STATEMENTS: List<String> = listOf(
+        "ALTER TABLE feed_prefs ADD COLUMN auto_refresh INTEGER NOT NULL DEFAULT 1",
+    )
+
+    val V6_CREATE_STATEMENTS: List<String> = V5_CREATE_STATEMENTS + MIGRATE_V5_TO_V6_STATEMENTS
+
+    /**
      * Builds the indexed single-watermark feed summary query used by [PodsRepository].
      * Kept in [PodsDbSchema] so JVM unit tests execute the exact SQL against 32k+ rows.
      */
@@ -233,7 +245,7 @@ class PodsDbHelper(context: Context, name: String? = DB_NAME) :
     }
 
     override fun onCreate(db: SQLiteDatabase) {
-        for (sql in PodsDbSchema.V5_CREATE_STATEMENTS) {
+        for (sql in PodsDbSchema.V6_CREATE_STATEMENTS) {
             db.execSQL(sql)
         }
     }
@@ -256,6 +268,11 @@ class PodsDbHelper(context: Context, name: String? = DB_NAME) :
         }
         if (oldVersion < 5) {
             for (sql in PodsDbSchema.MIGRATE_V4_TO_V5_STATEMENTS) {
+                db.execSQL(sql)
+            }
+        }
+        if (oldVersion < 6) {
+            for (sql in PodsDbSchema.MIGRATE_V5_TO_V6_STATEMENTS) {
                 db.execSQL(sql)
             }
         }

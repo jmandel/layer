@@ -394,4 +394,32 @@ class FormatTest {
         assertEquals(Triple(null, 308, "curb cuts"), dev.mandel.layer.pods.db.PodsRepository.parseSeasonEpisodeQuery("curb #308 cuts"))
         assertEquals(Triple(null, null, "hard fork"), dev.mandel.layer.pods.db.PodsRepository.parseSeasonEpisodeQuery("hard fork"))
     }
+
+    @Test fun layerSyncStatusIsQuietWhenHealthyAndActionableOnlyWhenNeeded() {
+        val active = Fmt.layerSyncStatus(LayerSyncState(granted = true, available = true, lastOkAt = now - 5 * min), now, zone)
+        assertEquals(LayerSyncStatusUi("Layer sync · active", "Synced via Layer · 5 min ago", action = null, isError = false), active)
+
+        val activeFirst = Fmt.layerSyncStatus(LayerSyncState(granted = true, available = true, lastOkAt = 0L), now, zone)
+        assertEquals(LayerSyncStatusUi("Layer sync · active", "Synced via Layer", action = null, isError = false), activeFirst)
+
+        val ungranted = Fmt.layerSyncStatus(LayerSyncState(granted = false, available = true), now, zone)
+        assertEquals(LayerSyncStatusUi("Layer sync", "Sync subscriptions and listening progress across devices", action = "Allow"), ungranted)
+
+        val unavailable = Fmt.layerSyncStatus(LayerSyncState(granted = false, available = false), now, zone)
+        assertEquals(null, unavailable.action)
+
+        val errored = Fmt.layerSyncStatus(LayerSyncState(granted = true, available = true, error = "java.io.IOException: timeout"), now, zone)
+        assertEquals(LayerSyncStatusUi("Layer sync paused", "timeout", action = "Retry", isError = true), errored)
+
+        val stale = Fmt.layerSyncStatus(LayerSyncState(granted = true, available = true, stale = true, lastOkAt = now - 2 * hour), now, zone)
+        assertEquals(LayerSyncStatusUi("Layer sync · offline", "Last synced 2 h ago", action = "Retry", isError = false), stale)
+    }
+
+    @Test fun pausedAutoRefreshShowsUpdatesPausedAndNeverErrors() {
+        val f = Feed(id = "rr", url = "https://rr/rss", title = "Reading Rainbow", cadenceSummary = "Weekly", episodeCount = 155)
+        assertEquals("Weekly · 155 eps", Fmt.cadenceLine(f, autoRefresh = true))
+        assertEquals("Updates paused · 155 eps", Fmt.cadenceLine(f, autoRefresh = false))
+        assertEquals(ShowBody.EMPTY, Fmt.showBody(episodes = 0, refreshing = false, fetchedAt = 0L, error = "Timeout", episodesLoaded = true, autoRefresh = false))
+        assertEquals(ShowBody.LIST, Fmt.showBody(episodes = 155, refreshing = false, fetchedAt = 0L, error = "Timeout", episodesLoaded = true, autoRefresh = false))
+    }
 }

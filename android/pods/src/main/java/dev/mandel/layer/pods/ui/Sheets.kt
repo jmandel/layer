@@ -28,9 +28,6 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.DoNotDisturbOn
 import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.Download
-import androidx.compose.material.icons.filled.FileOpen
-import androidx.compose.material.icons.filled.Link
-import androidx.compose.material.icons.filled.OfflineBolt
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Podcasts
@@ -38,8 +35,15 @@ import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.filled.RadioButtonUnchecked
 import androidx.compose.material.icons.filled.SelectAll
-import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.Unarchive
+import androidx.compose.material.icons.rounded.Archive
+import androidx.compose.material.icons.rounded.CloudDone
+import androidx.compose.material.icons.rounded.CloudOff
+import androidx.compose.material.icons.rounded.FileOpen
+import androidx.compose.material.icons.rounded.Link
+import androidx.compose.material.icons.rounded.OfflineBolt
+import androidx.compose.material.icons.rounded.Sync
+import androidx.compose.material.icons.rounded.SyncProblem
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
@@ -62,6 +66,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -75,6 +80,8 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInParent
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
@@ -221,14 +228,22 @@ fun ShowSettingsSheet(a: Actions, feedId: String) {
                 Spacer(Modifier.width(12.dp))
                 Column(Modifier.weight(1f)) {
                     Text(s.feed.title, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Fmt.cadenceLine(s.feed).takeIf { it.isNotBlank() }?.let {
+                    Fmt.cadenceLine(s.feed, autoRefresh = prefs.autoRefresh).takeIf { it.isNotBlank() }?.let {
                         Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
             }
             SectionLabel("This show")
 
-            // 1. Auto-download · keep N
+            // 1. Check for new episodes (pause for offline / self-hosted / completed archive shows)
+            SettingRow(
+                "Check for new episodes",
+                if (prefs.autoRefresh) "Automatically check this feed for new episodes"
+                else "Paused · keeps local episodes without checking or showing errors",
+                prefs.autoRefresh,
+                { set(prefs.copy(autoRefresh = it)) },
+            )
+            // 2. Auto-download · keep N
             SettingRow("Download new episodes", if (prefs.autoDownload) "Keep the latest ${prefs.keepCount}" else "Stream until you download", prefs.autoDownload, { set(prefs.copy(autoDownload = it)) }) {
                 if (prefs.autoDownload) Row(verticalAlignment = Alignment.CenterVertically) {
                     IconButton(onClick = { set(prefs.copy(keepCount = (prefs.keepCount - 1).coerceAtLeast(1))) }) { Icon(Icons.Filled.Remove, "Keep fewer") }
@@ -237,7 +252,7 @@ fun ShowSettingsSheet(a: Actions, feedId: String) {
                     Text("episodes", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }
-            // 2. Auto-delete after playing
+            // 3. Auto-delete after playing
             Column(Modifier.padding(horizontal = 24.dp, vertical = 8.dp)) {
                 Text("Delete after playing", style = MaterialTheme.typography.bodyLarge)
                 Spacer(Modifier.height(6.dp))
@@ -258,7 +273,7 @@ fun ShowSettingsSheet(a: Actions, feedId: String) {
                     }
                 }
             }
-            // 3. Remove ads · fetch as
+            // 4. Remove ads · fetch as
             SettingRow("Remove ads", if (prefs.removeAds) "Cut inserted ads while playing; nothing is deleted" else "Play the episode as published", prefs.removeAds, { set(prefs.copy(removeAds = it)) }) {
                 Column {
                     Text("Fetch as", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -275,19 +290,16 @@ fun ShowSettingsSheet(a: Actions, feedId: String) {
                     }
                 }
             }
-            // 4. Exact wake at release
-            SettingRow(
-                "Check right at release",
-                "Wake exactly when new episodes usually appear" + (Fmt.cadence(s.feed).takeIf { it.isNotBlank() }?.let { " ($it)" } ?: ""),
-                prefs.pinnedExactWake, { set(prefs.copy(pinnedExactWake = it)) },
-            )
+            // 5. Exact wake at release (only relevant when auto-refresh is enabled)
+            if (prefs.autoRefresh) {
+                SettingRow(
+                    "Check right at release",
+                    "Wake exactly when new episodes usually appear" + (Fmt.cadence(s.feed).takeIf { it.isNotBlank() }?.let { " ($it)" } ?: ""),
+                    prefs.pinnedExactWake, { set(prefs.copy(pinnedExactWake = it)) },
+                )
+            }
 
-            HorizontalDivider(Modifier.padding(top = 8.dp))
-            SectionLabel("All shows", "Episode display")
-            EpisodeDisplaySection(a, s.episodes.firstOrNull { !it.played } ?: s.episodes.firstOrNull(), s.feed.imageUrl, s.feed.title)
-
-            // Checking for new episodes is the ⟳ in the show's header; it isn't repeated here.
-            HorizontalDivider(Modifier.padding(vertical = 8.dp))
+            // 6. Per-show actions (kept together with "This show")
             SheetItem(Icons.Filled.AddToHomeScreen, "Pin to home screen", "One tap plays the latest episode") {
                 if (!PodsShortcuts.requestPin(ctx, s.feed)) a.snack("This launcher can't pin shortcuts")
                 a.dismiss()
@@ -305,6 +317,10 @@ fun ShowSettingsSheet(a: Actions, feedId: String) {
                 if ((a.vm.top as? Screen.Show)?.feedId == feedId) a.vm.back()
                 a.snack("Unsubscribed from ${s.feed.title}", "Undo") { a.c.restoreFeed(feedId) }
             }
+
+            HorizontalDivider(Modifier.padding(top = 8.dp))
+            SectionLabel("All shows", "Episode display")
+            EpisodeDisplaySection(a, s.episodes.firstOrNull { !it.played } ?: s.episodes.firstOrNull(), s.feed.imageUrl, s.feed.title)
         }
         if (confirmImmediateDelete) {
             AlertDialog(
@@ -398,40 +414,128 @@ private fun SettingRow(
     if (extra != null && checked) { Spacer(Modifier.height(4.dp)); extra() }
 }
 
-/** Footer → Settings (and the For You cache pill): Smart Cache first, then adding shows and Layer. */
+/**
+ * App Settings sheet (opened from the Home top-row Settings button or For You's Smart Cache pill):
+ * Feeds & Library first (Add feed by URL, Import OPML, Archived shows), then Smart Cache
+ * (Charging + Wi-Fi), then quiet Layer sync status (action only when access needed or errored).
+ */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun AppSettingsSheet(a: Actions) {
+fun AppSettingsSheet(a: Actions, focusSmartCache: Boolean = false) {
     val home by a.c.homeState.collectAsState()
     val predictions by a.c.predictionsState.collectAsState()
+    val now = rememberMinute()
+    val scrollState = rememberScrollState()
+    var smartCacheY by remember { mutableIntStateOf(0) }
+    var scrolledToCache by remember(focusSmartCache) { mutableStateOf(false) }
+
+    LaunchedEffect(focusSmartCache, smartCacheY) {
+        if (focusSmartCache && !scrolledToCache && smartCacheY > 0) {
+            scrolledToCache = true
+            scrollState.scrollTo(smartCacheY)
+        }
+    }
+
     ModalBottomSheet(onDismissRequest = { a.dismiss() }, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
-        Column(Modifier.navigationBarsPadding().padding(bottom = 12.dp).verticalScroll(rememberScrollState())) {
-            Text("Pods", style = MaterialTheme.typography.titleLarge, modifier = Modifier.padding(horizontal = 24.dp, vertical = 4.dp))
-            SmartCacheSection(a, predictions.cacheStatus)
-            HorizontalDivider(Modifier.padding(vertical = 8.dp))
-            SheetItem(Icons.Filled.Link, "Add a show", "Paste its feed address") { a.vm.overlay = Overlay.AddByUrl }
-            SheetItem(Icons.Filled.FileOpen, "Import OPML", "From AntennaPod, Pocket Casts, Overcast…") { a.dismiss(); a.act.startOpmlImport() }
+        Column(Modifier.navigationBarsPadding().padding(bottom = 12.dp).verticalScroll(scrollState)) {
+            Text("Settings", style = MaterialTheme.typography.titleLarge, modifier = Modifier.padding(horizontal = 24.dp, vertical = 4.dp))
+
+            // 1. Feeds & Library
+            Text(
+                "Feeds & library",
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.padding(start = 24.dp, end = 24.dp, top = 8.dp, bottom = 2.dp),
+            )
+            SheetItem(Icons.Rounded.Link, "Add feed by URL", "Paste an RSS or podcast feed address") {
+                a.vm.overlay = Overlay.AddByUrl
+            }
+            SheetItem(Icons.Rounded.FileOpen, "Import OPML", "Import shows from another podcast app") {
+                a.dismiss()
+                a.act.startOpmlImport()
+            }
             SheetItem(
-                Icons.Filled.Sync, "Sync with AntennaPod",
-                when {
-                    !home.sync.available -> "Needs the Layer app"
-                    home.sync.granted -> "On" + if (home.sync.lastOkAt > 0) " · synced " + Fmt.ago(home.sync.lastOkAt, System.currentTimeMillis()) + " ago" else ""
-                    else -> "Share shows and positions through Layer"
-                },
+                Icons.Rounded.Archive,
+                "Archived shows",
+                if (home.archivedCount > 0) "${Fmt.count(home.archivedCount)} archived" else "None archived",
             ) {
                 a.dismiss()
-                if (home.sync.granted) { a.c.triggerLayerSync(); a.snack("Syncing with Layer…") }
-                else a.act.requestLayer()
+                a.vm.open(Screen.Archived)
             }
-            SheetItem(Icons.Filled.Refresh, "Check all shows now") {
-                a.dismiss()
-                a.c.refreshAll(expedited = true)
-                a.snack("Checking all shows…")
+
+            HorizontalDivider(Modifier.padding(vertical = 8.dp))
+
+            // 2. Smart Cache (Charging + Wi-Fi)
+            Column(Modifier.onGloballyPositioned { smartCacheY = it.positionInParent().y.toInt() }) {
+                SmartCacheSection(a, predictions.cacheStatus)
             }
+
+            HorizontalDivider(Modifier.padding(vertical = 8.dp))
+
+            // 3. Quiet Layer sync status (action ONLY when access isn't granted or sync errored/stale)
+            LayerSyncStatusRow(a, home.sync, now)
+
+            Row(
+                Modifier.fillMaxWidth().padding(start = 24.dp, end = 12.dp, top = 4.dp, bottom = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    "Version ${BuildConfig.VERSION_NAME}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.weight(1f),
+                )
+                if (home.sync.available) {
+                    TextButton(onClick = { a.dismiss(); a.act.openTrash() }) {
+                        Text("Trash")
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LayerSyncStatusRow(a: Actions, sync: dev.mandel.layer.pods.model.LayerSyncState, now: Long) {
+    val st = Fmt.layerSyncStatus(sync, now)
+    val icon = when {
+        !sync.available -> Icons.Rounded.CloudOff
+        !sync.granted -> Icons.Rounded.Sync
+        st.isError -> Icons.Rounded.SyncProblem
+        sync.stale -> Icons.Rounded.CloudOff
+        else -> Icons.Rounded.CloudDone
+    }
+    val tint = when {
+        st.isError -> MaterialTheme.colorScheme.error
+        sync.granted && !sync.stale -> MaterialTheme.colorScheme.primary
+        else -> MaterialTheme.colorScheme.onSurfaceVariant
+    }
+    Row(
+        Modifier.fillMaxWidth().padding(start = 24.dp, end = 12.dp, top = 8.dp, bottom = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(icon, null, tint = tint)
+        Spacer(Modifier.width(16.dp))
+        Column(Modifier.weight(1f)) {
+            Text(st.title, style = MaterialTheme.typography.bodyLarge)
             Text(
-                "Version ${BuildConfig.VERSION_NAME}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(horizontal = 24.dp, vertical = 8.dp),
+                st.detail,
+                style = MaterialTheme.typography.bodySmall,
+                color = if (st.isError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
             )
+        }
+        st.action?.let { actionLabel ->
+            Spacer(Modifier.width(8.dp))
+            TextButton(onClick = {
+                a.tick()
+                a.dismiss()
+                if (!sync.granted) a.act.requestLayer()
+                else a.c.triggerLayerSync()
+            }) {
+                Text(actionLabel)
+            }
         }
     }
 }
@@ -460,7 +564,7 @@ private fun SmartCacheSection(a: Actions, s: PredictiveCacheStatus) {
             Modifier.fillMaxWidth().clickable { a.c.setPredictiveCacheEnabled(!s.enabled) },
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Icon(Icons.Filled.OfflineBolt, null, tint = if (s.enabled) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant)
+            Icon(Icons.Rounded.OfflineBolt, null, tint = if (s.enabled) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant)
             Spacer(Modifier.width(16.dp))
             Column(Modifier.weight(1f)) {
                 Text("Smart Cache", style = MaterialTheme.typography.bodyLarge)

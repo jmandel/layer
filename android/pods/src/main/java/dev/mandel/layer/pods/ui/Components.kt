@@ -199,7 +199,7 @@ fun PillSearch(
     TextField(
         value = query,
         onValueChange = onChange,
-        modifier = modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp).onFocusChanged { onFocus(it.isFocused) },
+        modifier = modifier.onFocusChanged { onFocus(it.isFocused) },
         placeholder = { Text(if (count > 0) "Search ${Fmt.count(count)} shows" else "Search", maxLines = 1) },
         leadingIcon = { Icon(Icons.Filled.Search, null) },
         trailingIcon = {

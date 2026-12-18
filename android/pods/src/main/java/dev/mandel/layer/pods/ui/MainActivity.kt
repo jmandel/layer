@@ -125,7 +125,7 @@ class MainActivity : ComponentActivity() {
                     try {
                         startActivity(controller.openLayerAccessIntent())
                     } catch (_: ActivityNotFoundException) {
-                        vm.snack = Snack("Install the Layer app to sync with AntennaPod")
+                        vm.snack = Snack("Install the Layer app to sync across devices")
                     } catch (e: Exception) {
                         vm.snack = Snack("Couldn't open Layer: ${e.message}")
                     }

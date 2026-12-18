@@ -124,7 +124,7 @@ class PodsLayerSync(
                 client.requestAccess(
                     prefix = "antennapod.",
                     write = true,
-                    reason = "Sync podcast subscriptions and playback progress with AntennaPod L",
+                    reason = "Sync subscriptions and listening progress across devices",
                 )
                 refreshStatusLocked(grantedOverride = null)
             } catch (e: LayerError) {
@@ -513,6 +513,7 @@ class PodsLayerSync(
             .put("removeAds", p.removeAds)
             .put("userAgent", p.userAgent.wire)
             .put("pinnedExactWake", p.pinnedExactWake)
+            .put("autoRefresh", p.autoRefresh)
 
         fun jsonToFeedPrefs(feedId: String, o: JSONObject): FeedPrefs = FeedPrefs(
             feedId = feedId,
@@ -522,6 +523,7 @@ class PodsLayerSync(
             removeAds = o.optBoolean("removeAds", true),
             userAgent = UserAgentMode.fromWire(o.optString("userAgent")),
             pinnedExactWake = o.optBoolean("pinnedExactWake", false),
+            autoRefresh = o.optBoolean("autoRefresh", true),
         )
     }
 }

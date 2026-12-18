@@ -65,7 +65,7 @@ class Actions(val act: MainActivity, private val haptic: () -> Unit) {
     /** The show title on an episode page: back to the show if we came from it. */
     fun openShowFromEpisode(feedId: String) { vm.openShowFrom(feedId) }
     fun episodeSheet(ep: Episode, fromShow: Boolean, predicted: Boolean = false) { haptic(); vm.overlay = Overlay.EpisodeActions(ep, fromShow, predicted) }
-    fun appSettings() { vm.overlay = Overlay.AppSettings }
+    fun appSettings(focusSmartCache: Boolean = false) { vm.overlay = Overlay.AppSettings(focusSmartCache) }
 
     /** Lossless single-episode Mark played / unplayed with snapshot Undo (C5). */
     fun markPlayed(ep: Episode, played: Boolean) {
@@ -202,7 +202,7 @@ fun PodsRoot(act: MainActivity) {
         Overlay.Player -> PlayerSheet(a)
         is Overlay.EpisodeActions -> EpisodeSheet(a, o.episode, o.fromShow, o.predicted)
         is Overlay.ShowSettings -> ShowSettingsSheet(a, o.feedId)
-        Overlay.AppSettings -> AppSettingsSheet(a)
+        is Overlay.AppSettings -> AppSettingsSheet(a, o.focusSmartCache)
         Overlay.AddByUrl -> AddByUrlDialog(a)
         is Overlay.ConfirmDownload -> ConfirmDownloadDialog(a, o)
     }

@@ -68,7 +68,7 @@ interface PodsController {
     fun skipBackward(deltaMs: Long = 10_000L)
     fun undoLastAdSkip()
     fun setPlaybackSpeed(speed: Float)
-    /** Set sleep timer in minutes; null cancels; -1 means end of current episode. */
+    /** Set sleep timer in minutes (`1..480`); null cancels. */
     fun setSleepTimer(minutes: Int?)
     /** Sets a custom sleep timer in minutes (`1..480`) and remembers it in [sleepTimerPresets]. */
     fun setCustomSleepTimer(minutes: Int)

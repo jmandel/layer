@@ -30,7 +30,7 @@ sealed interface Overlay {
     /** [predicted]: opened from For You, so the sheet offers "Not now" (teaches the predictor). */
     data class EpisodeActions(val episode: Episode, val fromShow: Boolean, val predicted: Boolean = false) : Overlay
     data class ShowSettings(val feedId: String) : Overlay
-    data object AppSettings : Overlay
+    data class AppSettings(val focusSmartCache: Boolean = false) : Overlay
     data object AddByUrl : Overlay
     data class ConfirmDownload(val feedId: String, val episodes: List<Pair<String, String>>, val all: Boolean) : Overlay
 }

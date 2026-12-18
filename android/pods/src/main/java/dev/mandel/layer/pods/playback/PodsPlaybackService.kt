@@ -83,7 +83,6 @@ class PodsPlaybackService : MediaLibraryService() {
     private var lastSkippedCut: AdCutSegment? = null
     private var lastSkippedAtMs: Long = 0L
     private var sleepEndAtMs: Long? = null
-    private var sleepAtEndOfEpisode: Boolean = false
     private var lastSavedAtMs: Long = 0L
 
     private val tickRunnable = object : Runnable {
@@ -129,15 +128,8 @@ class PodsPlaybackService : MediaLibraryService() {
             .build()
         exoPlayer.playbackParameters = PlaybackParameters(app.localPrefs.playbackSpeed)
         app.controllerImpl.consumePendingSleepTimer()?.let { pendingMinutes ->
-            when {
-                pendingMinutes < 0 -> {
-                    sleepEndAtMs = null
-                    sleepAtEndOfEpisode = true
-                }
-                pendingMinutes > 0 -> {
-                    sleepAtEndOfEpisode = false
-                    sleepEndAtMs = System.currentTimeMillis() + pendingMinutes * 60_000L
-                }
+            if (pendingMinutes > 0) {
+                sleepEndAtMs = System.currentTimeMillis() + pendingMinutes * 60_000L
             }
         }
 
@@ -487,20 +479,11 @@ class PodsPlaybackService : MediaLibraryService() {
     }
 
     fun setSleepTimer(minutes: Int?) = runOnMainImmediate {
-        when {
-            minutes == null -> {
-                sleepEndAtMs = null
-                sleepAtEndOfEpisode = false
-            }
-            minutes < 0 -> {
-                sleepEndAtMs = null
-                sleepAtEndOfEpisode = true
-            }
-            else -> {
-                sleepAtEndOfEpisode = false
-                sleepEndAtMs = System.currentTimeMillis() + minutes * 60_000L
-                scheduleTick()
-            }
+        if (minutes == null || minutes <= 0) {
+            sleepEndAtMs = null
+        } else {
+            sleepEndAtMs = System.currentTimeMillis() + minutes * 60_000L
+            scheduleTick()
         }
         publishUiState()
     }
@@ -557,7 +540,6 @@ class PodsPlaybackService : MediaLibraryService() {
         undoBypassCut = null
         lastSkippedCut = null
         sleepEndAtMs = null
-        sleepAtEndOfEpisode = false
         if (::forwardingPlayer.isInitialized) {
             forwardingPlayer.probingPreRoll = false
         }
@@ -833,10 +815,6 @@ class PodsPlaybackService : MediaLibraryService() {
             app.repo.sweepAutoDeleteDownloads(excludeMediaIds = app.controllerImpl.protectedAutoDeleteMediaIds())
         }
 
-        if (sleepAtEndOfEpisode) {
-            sleepAtEndOfEpisode = false
-            sleepEndAtMs = null
-        }
         publishUiState()
     }
 
@@ -934,7 +912,6 @@ class PodsPlaybackService : MediaLibraryService() {
             durationMs = dur,
             speed = if (::exoPlayer.isInitialized) exoPlayer.playbackParameters.speed else 1f,
             sleepTimerRemainingMs = sleepRem,
-            sleepAtEndOfEpisode = sleepAtEndOfEpisode,
             chapters = currentChapters,
             adCutCount = currentPlan.cuts.size,
             adCutTotalMs = currentPlan.totalCutMs,

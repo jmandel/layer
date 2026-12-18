@@ -42,4 +42,28 @@ class RefreshPlannerTest {
         assertEquals(listOf("a", "b"), due.map { it.feedId })
         assertTrue(RefreshPlanner.nextWakeAt(feeds, now)!! <= now + 5 * 60_000L)
     }
+
+    @Test
+    fun autoRefreshFalseSkipsDueNextWakeAndPinnedExactWake() {
+        val now = 1_700_000_000_000L
+        val paused = RefreshPlanner.FeedScheduleInput(
+            feedId = "rr",
+            archived = false,
+            lastRefreshAt = 0L,
+            newestReleaseAt = 0L,
+            nextCheckAt = now + 5 * 60_000L,
+            consecutiveMisses = 0,
+            medianGapHours = 24.0,
+            pubHist = DoubleArray(168),
+            pinnedExactWake = true,
+            autoRefresh = false,
+        )
+        val active = paused.copy(feedId = "active", nextCheckAt = now + 30 * 60_000L, autoRefresh = true)
+
+        assertEquals(emptyList<String>(), RefreshPlanner.dueFeeds(listOf(paused), now).map { it.feedId })
+        assertEquals(null, RefreshPlanner.nextWakeAt(listOf(paused), now))
+        assertEquals(null, RefreshPlanner.nextPinnedExactWakeAt(listOf(paused), now))
+        assertEquals(now + 30 * 60_000L, RefreshPlanner.nextWakeAt(listOf(paused, active), now))
+        assertEquals(now + 30 * 60_000L, RefreshPlanner.nextPinnedExactWakeAt(listOf(paused, active), now))
+    }
 }

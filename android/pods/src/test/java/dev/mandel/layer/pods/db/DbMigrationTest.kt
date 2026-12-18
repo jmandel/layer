@@ -303,4 +303,34 @@ class DbMigrationTest {
             File(db.absolutePath + "-shm").delete()
         }
     }
+
+    @Test
+    fun migrateV5ToV6AddsAutoRefreshColumnDefaultTrueWithoutLosingPrefs() {
+        val db = File.createTempFile("pods-v6-", ".db")
+        try {
+            val v5Sql = buildString {
+                for (stmt in PodsDbSchema.V5_CREATE_STATEMENTS) {
+                    append(stmt).append(";\n")
+                }
+                append(
+                    """
+                    INSERT INTO feed_prefs(feed_id, auto_download, keep_count, auto_delete_policy, remove_ads, user_agent, pinned_exact_wake, updated_at)
+                    VALUES ('rr', 1, 5, 'never', 1, 'auto', 0, 1000);
+                    """.trimIndent(),
+                )
+            }
+            runSqlite(db, v5Sql)
+
+            runSqlite(db, PodsDbSchema.MIGRATE_V5_TO_V6_STATEMENTS.joinToString(";\n") + ";\n")
+
+            val before = runSqlite(db, "SELECT feed_id, auto_download, keep_count, auto_refresh FROM feed_prefs WHERE feed_id = 'rr';")
+            assertEquals("rr|1|5|1", before)
+
+            runSqlite(db, "UPDATE feed_prefs SET auto_refresh = 0 WHERE feed_id = 'rr';")
+            val after = runSqlite(db, "SELECT auto_refresh FROM feed_prefs WHERE feed_id = 'rr';")
+            assertEquals("0", after)
+        } finally {
+            db.delete()
+        }
+    }
 }

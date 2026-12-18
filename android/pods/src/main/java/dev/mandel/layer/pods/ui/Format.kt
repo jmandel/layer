@@ -7,6 +7,7 @@ import dev.mandel.layer.pods.model.EpisodeDisplayPrefs
 import dev.mandel.layer.pods.model.Feed
 import dev.mandel.layer.pods.model.FeedSortMode
 import dev.mandel.layer.pods.model.HomeState
+import dev.mandel.layer.pods.model.LayerSyncState
 import dev.mandel.layer.pods.model.PlaybackStateUi
 import dev.mandel.layer.pods.model.PredictedEpisode
 import dev.mandel.layer.pods.model.PredictiveCacheStatus
@@ -22,6 +23,14 @@ enum class ShowBody { LIST, LOADING, ERROR, EMPTY }
 
 /** The home status line: [busy] lines are progress; [action] is a one-tap fix ("Retry", "Refresh"). */
 data class HomeStatus(val text: String, val action: String? = null, val busy: Boolean = false)
+
+/** Quiet Layer sync status row in App Settings: [action] is non-null ONLY when user action is needed. */
+data class LayerSyncStatusUi(
+    val title: String,
+    val detail: String,
+    val action: String? = null,
+    val isError: Boolean = false,
+)
 
 /**
  * The words on screen, as pure functions of the model (no Android, unit-tested
@@ -125,9 +134,9 @@ object Fmt {
         return f.author.ifBlank { if (f.episodeCount > 0) "${count(f.episodeCount)} episodes" else "" }
     }
 
-    /** Show page header: "Weekdays ~6am · 1,240 eps" (any count already in the cadence text is dropped, not repeated). */
-    fun cadenceLine(f: Feed): String = listOfNotNull(
-        cadence(f).takeIf { it.isNotBlank() },
+    /** Show page header: "Weekdays ~6am · 1,240 eps" (or "Updates paused · 1,240 eps" when [autoRefresh] is false). */
+    fun cadenceLine(f: Feed, autoRefresh: Boolean = true): String = listOfNotNull(
+        if (autoRefresh) cadence(f).takeIf { it.isNotBlank() } else "Updates paused",
         if (f.episodeCount > 0) "${count(f.episodeCount)} eps" else null,
     ).joinToString(" · ")
 
@@ -476,10 +485,12 @@ object Fmt {
         fetchedAt: Long,
         error: String?,
         episodesLoaded: Boolean = true,
+        autoRefresh: Boolean = true,
     ): ShowBody = when {
         episodes > 0 -> ShowBody.LIST
         !episodesLoaded -> ShowBody.LOADING
         refreshing -> ShowBody.LOADING
+        !autoRefresh -> ShowBody.EMPTY
         error != null -> ShowBody.ERROR
         fetchedAt <= 0L -> ShowBody.LOADING
         else -> ShowBody.EMPTY
@@ -550,5 +561,45 @@ object Fmt {
         "This will immediately delete 1 played download for this show."
     } else {
         "This will immediately delete ${count(playedDownloadCount)} played downloads for this show."
+    }
+
+    /**
+     * Quiet Layer sync status for App Settings: shows a one-tap action ONLY when
+     * Layer access isn't granted or sync errored/went stale (UX Manifesto §6).
+     */
+    fun layerSyncStatus(sync: LayerSyncState, now: Long, zone: ZoneId = ZoneId.systemDefault()): LayerSyncStatusUi {
+        val lastSynced = if (sync.lastOkAt > 0L) {
+            ago(sync.lastOkAt, now, zone).let {
+                if (it == "now") "just now"
+                else if (now - sync.lastOkAt < 7 * DAY) "$it ago"
+                else it
+            }
+        } else null
+        return when {
+            !sync.available -> LayerSyncStatusUi(
+                title = "Layer sync",
+                detail = "Install Layer to sync subscriptions and listening progress across devices",
+            )
+            !sync.granted -> LayerSyncStatusUi(
+                title = "Layer sync",
+                detail = "Sync subscriptions and listening progress across devices",
+                action = "Allow",
+            )
+            sync.error != null -> LayerSyncStatusUi(
+                title = "Layer sync paused",
+                detail = fetchError(sync.error),
+                action = "Retry",
+                isError = true,
+            )
+            sync.stale -> LayerSyncStatusUi(
+                title = "Layer sync · offline",
+                detail = if (lastSynced != null) "Last synced $lastSynced" else "Waiting for Layer",
+                action = "Retry",
+            )
+            else -> LayerSyncStatusUi(
+                title = "Layer sync · active",
+                detail = if (lastSynced != null) "Synced via Layer · $lastSynced" else "Synced via Layer",
+            )
+        }
     }
 }

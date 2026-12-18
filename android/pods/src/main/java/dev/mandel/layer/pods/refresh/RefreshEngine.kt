@@ -61,8 +61,12 @@ class RefreshEngine(
             override fun scheduleNextWake() {
                 this@RefreshEngine.scheduleNextWake()
             }
-            override fun firstFeedError(): String? =
-                repo.getAllFeeds(includeArchived = false).firstOrNull { !it.lastError.isNullOrBlank() }?.lastError
+            override fun firstFeedError(): String? {
+                val prefsById = repo.getAllFeedPrefs()
+                return repo.getAllFeeds(includeArchived = false)
+                    .firstOrNull { (prefsById[it.id]?.autoRefresh ?: true) && !it.lastError.isNullOrBlank() }
+                    ?.lastError
+            }
         },
         onAutoDownloadCandidates = onAutoDownloadCandidates,
         onArtworkUrlsDiscovered = onArtworkUrlsDiscovered,
@@ -99,6 +103,10 @@ class RefreshEngine(
     /** Synchronously flips per-feed refreshing state before async IO starts. */
     fun markRefreshingPending(feedId: String) = coordinator.markRefreshingPending(feedId)
 
+    /** Clears stored fetch error for [feedId] (and recomputes bulk lastError if requested). */
+    fun clearFeedError(feedId: String, refreshBulkError: Boolean = true) =
+        coordinator.clearFeedError(feedId, refreshBulkError = refreshBulkError)
+
     /** Refresh only feeds due now (within 20-min coalescing window). */
     suspend fun refreshDue(): Int {
         val now = System.currentTimeMillis()
@@ -124,13 +132,15 @@ class RefreshEngine(
             http.newCall(request).execute().use { resp ->
                 when (resp.code) {
                     304 -> {
-                        repo.recordFeedRefreshMiss(feed.id, error = null)
+                        if (prefs.autoRefresh) {
+                            repo.recordFeedRefreshMiss(feed.id, error = null)
+                        }
                         val feedArt = listOfNotNull(feed.imageUrl.takeIf { it.isNotBlank() })
                         SingleFeedRefreshResult(feedImageUrls = feedArt)
                     }
                     in 200..299 -> {
                         val body = resp.body ?: run {
-                            repo.recordFeedRefreshMiss(feed.id, error = "Empty response")
+                            if (prefs.autoRefresh) repo.recordFeedRefreshMiss(feed.id, error = "Empty response")
                             return SingleFeedRefreshResult(error = "Empty response")
                         }
                         val parsed = body.byteStream().use { RssParser.parse(it) }
@@ -157,7 +167,7 @@ class RefreshEngine(
                     }
                     else -> {
                         val msg = "HTTP ${resp.code}"
-                        repo.recordFeedRefreshMiss(feed.id, error = msg)
+                        if (prefs.autoRefresh) repo.recordFeedRefreshMiss(feed.id, error = msg)
                         SingleFeedRefreshResult(error = msg)
                     }
                 }
@@ -165,7 +175,7 @@ class RefreshEngine(
         } catch (t: Throwable) {
             val msg = t.message?.takeIf { it.isNotBlank() } ?: "Network error"
             Log.w(TAG, "refresh failed for ${feed.title}: $msg")
-            repo.recordFeedRefreshMiss(feed.id, error = msg)
+            if (prefs.autoRefresh) repo.recordFeedRefreshMiss(feed.id, error = msg)
             SingleFeedRefreshResult(error = msg)
         }
     }

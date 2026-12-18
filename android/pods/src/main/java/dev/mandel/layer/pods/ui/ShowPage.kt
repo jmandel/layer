@@ -119,15 +119,18 @@ fun ShowScreen(a: Actions, feedId: String, bottom: PaddingValues) {
     }
 
     // Unfetched or empty show: automatically trigger an unconditional refresh (deduplicated & cooldown-guarded).
-    LaunchedEffect(feedId) { a.c.ensureFeedLoaded(feedId) }
-    LaunchedEffect(feedId, s?.episodesLoaded, s?.episodes?.isEmpty()) {
-        if (s != null && s.episodesLoaded && s.episodes.isEmpty() && !s.isRefreshing) {
+    LaunchedEffect(feedId) {
+        if (s?.prefs?.autoRefresh != false) a.c.ensureFeedLoaded(feedId)
+    }
+    LaunchedEffect(feedId, s?.episodesLoaded, s?.episodes?.isEmpty(), s?.prefs?.autoRefresh) {
+        if (s != null && s.prefs.autoRefresh && s.episodesLoaded && s.episodes.isEmpty() && !s.isRefreshing) {
             a.c.ensureFeedLoaded(feedId)
         }
     }
 
-    val error = s?.let { it.lastFetchError ?: it.feed.lastError }
-    val body = s?.let { Fmt.showBody(it.episodes.size, it.isRefreshing, it.feed.lastRefreshAt, error, it.episodesLoaded) }
+    val autoRefresh = s?.prefs?.autoRefresh ?: true
+    val error = if (!autoRefresh) null else s?.let { it.lastFetchError ?: it.feed.lastError }
+    val body = s?.let { Fmt.showBody(it.episodes.size, it.isRefreshing, it.feed.lastRefreshAt, error, it.episodesLoaded, autoRefresh) }
 
     // Off-main real-time filtering across ALL episodes in this feed (zero main-thread jank).
     val allEpisodes = s?.episodes.orEmpty()
@@ -175,7 +178,7 @@ fun ShowScreen(a: Actions, feedId: String, bottom: PaddingValues) {
             PaneState("Loading show…", "", Modifier.fillMaxWidth().weight(1f), spinner = true)
             return@Column
         }
-        val bannerError = s.lastFetchError?.takeIf { s.episodes.isNotEmpty() && !s.isRefreshing }
+        val bannerError = if (!s.prefs.autoRefresh) null else s.lastFetchError?.takeIf { s.episodes.isNotEmpty() && !s.isRefreshing }
         var lastBanner by remember(feedId) { mutableStateOf("") }
         if (bannerError != null) lastBanner = bannerError
         AnimatedVisibility(bannerError != null, enter = expandVertically() + fadeIn(), exit = shrinkVertically() + fadeOut()) {
@@ -355,7 +358,7 @@ private fun ShowHeader(
             val line = when {
                 selecting -> "${vm.selected.size} selected"
                 s != null -> listOf(
-                    Fmt.cadenceLine(s.feed),
+                    Fmt.cadenceLine(s.feed, autoRefresh = s.prefs.autoRefresh),
                     // "N new" only says something when some have been heard.
                     if (s.feed.unplayedCount > 0 && s.feed.unplayedCount < s.feed.episodeCount) "${s.feed.unplayedCount} new" else "",
                 ).filter { it.isNotBlank() }.joinToString(" · ")

@@ -92,6 +92,20 @@ class FeedRefreshCoordinator(
         }
     }
 
+    /** Clears any stored fetch error for [feedId] (e.g. when pausing auto-refresh) and refreshes bulk lastError. */
+    fun clearFeedError(feedId: String, refreshBulkError: Boolean = true) {
+        _feedStates.update { cur ->
+            val existing = cur[feedId]
+            if (existing?.lastFetchError != null) cur + (feedId to existing.copy(lastFetchError = null))
+            else cur
+        }
+        if (refreshBulkError && _progress.value.lastError != null) {
+            _progress.update { cur ->
+                if (cur.lastError != null) cur.copy(lastError = backend.firstFeedError()) else cur
+            }
+        }
+    }
+
     private fun clearPendingRefreshing(feedId: String) {
         val stillInFlight = synchronized(inFlightLock) { feedId in inFlight }
         if (!stillInFlight) {
@@ -134,6 +148,10 @@ class FeedRefreshCoordinator(
             return@withContext false
         }
         val feed = backend.getFeed(feedId) ?: run {
+            clearPendingRefreshing(feedId)
+            return@withContext false
+        }
+        if (!backend.getFeedPrefs(feedId).autoRefresh) {
             clearPendingRefreshing(feedId)
             return@withContext false
         }
@@ -184,7 +202,7 @@ class FeedRefreshCoordinator(
     }
 
     private suspend fun runBulkRefresh(feedIds: List<String>?): Int {
-        val all = backend.getAllActiveFeeds()
+        val all = backend.getAllActiveFeeds().filter { backend.getFeedPrefs(it.id).autoRefresh }
         val targets = if (feedIds == null) {
             all
         } else {
@@ -270,7 +288,9 @@ class FeedRefreshCoordinator(
                 } catch (t: Throwable) {
                     SingleFeedRefreshResult(error = t.message ?: "Network error")
                 }
-                _feedStates.update { it + (feed.id to FeedFetchState(isRefreshing = false, lastFetchError = result.error)) }
+                val prefs = backend.getFeedPrefs(feed.id)
+                val visibleError = if (prefs.autoRefresh) result.error else null
+                _feedStates.update { it + (feed.id to FeedFetchState(isRefreshing = false, lastFetchError = visibleError)) }
                 if (result.error == null) {
                     lastSuccessAt[feed.id] = clockMs()
                 }
@@ -281,7 +301,6 @@ class FeedRefreshCoordinator(
                     runCatching { onArtworkUrlsDiscovered?.invoke(result.feedImageUrls, result.episodeImageUrls) }
                 }
                 if (result.newEpisodeIds.isNotEmpty()) {
-                    val prefs = backend.getFeedPrefs(feed.id)
                     if (prefs.autoDownload) {
                         val candidates = result.newEpisodeIds.take(prefs.keepCount).map { feed.id to it }
                         if (candidates.isNotEmpty()) onAutoDownloadCandidates(candidates)

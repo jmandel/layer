@@ -27,6 +27,7 @@ class FeedRefreshCoordinatorTest {
         val feeds = ConcurrentHashMap<String, Feed>().apply {
             for (f in initialFeeds) put(f.id, f)
         }
+        val prefsById = ConcurrentHashMap<String, FeedPrefs>()
         val playable = ConcurrentHashMap<String, Boolean>()
         val fetchCounts = ConcurrentHashMap<String, AtomicInteger>()
         val unconditionalFlags = ConcurrentHashMap<String, MutableList<Boolean>>()
@@ -36,7 +37,7 @@ class FeedRefreshCoordinatorTest {
         override fun getAllActiveFeeds(): List<Feed> = feeds.values.filter { !it.archived }.sortedBy { it.id }
         override fun getFeed(feedId: String): Feed? = feeds[feedId]
         override fun hasPlayableEpisodes(feedId: String): Boolean = playable[feedId] == true
-        override fun getFeedPrefs(feedId: String): FeedPrefs = FeedPrefs(feedId = feedId)
+        override fun getFeedPrefs(feedId: String): FeedPrefs = prefsById[feedId] ?: FeedPrefs(feedId = feedId)
         override fun fetchAndApply(feed: Feed, forceUnconditional: Boolean): SingleFeedRefreshResult {
             fetchCounts.computeIfAbsent(feed.id) { AtomicInteger(0) }.incrementAndGet()
             unconditionalFlags.computeIfAbsent(feed.id) { java.util.Collections.synchronizedList(mutableListOf()) }
@@ -52,7 +53,9 @@ class FeedRefreshCoordinatorTest {
         }
         override fun sweepAfterBulkRefresh() { sweepCount.incrementAndGet() }
         override fun scheduleNextWake() { wakeCount.incrementAndGet() }
-        override fun firstFeedError(): String? = feeds.values.firstOrNull { !it.lastError.isNullOrBlank() }?.lastError
+        override fun firstFeedError(): String? = feeds.values
+            .firstOrNull { getFeedPrefs(it.id).autoRefresh && !it.lastError.isNullOrBlank() }
+            ?.lastError
     }
 
     @Test
@@ -325,5 +328,43 @@ class FeedRefreshCoordinatorTest {
         )
         assertEquals("\"etag-123\"", normalReq.header("If-None-Match"))
         assertEquals("Wed, 16 Dec 2026 23:31:35 GMT", normalReq.header("If-Modified-Since"))
+    }
+
+    @Test
+    fun autoRefreshFalseSkipsBulkAndEnsureFeedLoadedClearsErrorsAndAllowsManualRefresh() = runBlocking {
+        val paused = Feed(id = "rr", url = "https://rr/rss", title = "Reading Rainbow", lastRefreshAt = 0L, lastError = "Connection refused")
+        val active = Feed(id = "ok", url = "https://ok/rss", title = "Active Show", lastRefreshAt = 1000L)
+        val backend = FakeBackend(listOf(paused, active)) { feed ->
+            if (feed.id == "rr") SingleFeedRefreshResult(error = "Connection refused")
+            else SingleFeedRefreshResult(newEpisodeIds = listOf("ok-ep1"))
+        }
+        backend.playable["ok"] = true
+        val coord = FeedRefreshCoordinator(backend, onAutoDownloadCandidates = {})
+
+        // First: while autoRefresh=true, error appears on feedStates & bulk progress
+        coord.refreshFeeds(null)
+        assertEquals("Connection refused", coord.feedStates.value["rr"]?.lastFetchError)
+        assertEquals("Connection refused", coord.progress.value.lastError)
+
+        // Pause auto-refresh & clear error
+        backend.prefsById["rr"] = FeedPrefs(feedId = "rr", autoRefresh = false)
+        backend.feeds["rr"] = paused.copy(lastError = null)
+        coord.clearFeedError("rr")
+        assertNull(coord.feedStates.value["rr"]?.lastFetchError)
+        assertNull(coord.progress.value.lastError)
+
+        val fetchesBefore = backend.fetchCounts["rr"]?.get() ?: 0
+        // Bulk refreshAll, targeted bulk refresh, and ensureFeedLoaded MUST skip paused feed
+        coord.refreshFeeds(null)
+        coord.refreshFeeds(listOf("rr"))
+        assertFalse(coord.ensureFeedLoaded("rr"))
+        assertEquals(fetchesBefore, backend.fetchCounts["rr"]?.get() ?: 0)
+        assertNull(coord.progress.value.lastError)
+
+        // Explicit manual pull-to-refresh still runs on demand, without polluting persistent error banner
+        val manual = coord.refreshSingleFeed("rr", forceUnconditional = true)
+        assertEquals("Connection refused", manual.error)
+        assertEquals(fetchesBefore + 1, backend.fetchCounts["rr"]?.get())
+        assertNull(coord.feedStates.value["rr"]?.lastFetchError)
     }
 }
