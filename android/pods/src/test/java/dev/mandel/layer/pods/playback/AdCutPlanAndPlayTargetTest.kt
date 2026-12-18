@@ -75,12 +75,15 @@ class AdCutPlanAndPlayTargetTest {
             PlayTarget.Latest("feed123"),
             PlayTarget.NextUnplayed("feed123"),
             PlayTarget.SpecificEpisode("feed123", "ep456"),
+            PlayTarget.Search("Up First"),
             PlayTarget.Resume,
             PlayTarget.Suggested,
         )
         for (t in targets) {
             assertEquals(t, PlayTarget.decode(t.encode()))
         }
+        // Blank search query decodes safely to Resume
+        assertEquals(PlayTarget.Resume, PlayTarget.decode("search:   "))
         // Legacy saved widget/shortcut target "queue" safely decodes to Resume
         assertEquals(PlayTarget.Resume, PlayTarget.decode("queue"))
         // Explicit widget actions are distinct from toggle (H9)

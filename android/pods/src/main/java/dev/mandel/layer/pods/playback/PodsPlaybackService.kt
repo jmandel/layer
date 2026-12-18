@@ -21,6 +21,7 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DataSourceBitmapLoader
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultRenderersFactory
@@ -28,25 +29,48 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.session.CacheBitmapLoader
+import androidx.media3.session.CommandButton
 import androidx.media3.session.LibraryResult
+import androidx.media3.session.MediaConstants
 import androidx.media3.session.MediaLibraryService
 import androidx.media3.session.MediaSession
+import androidx.media3.session.SessionCommand
+import androidx.media3.session.SessionResult
 import com.google.common.collect.ImmutableList
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
+import com.google.common.util.concurrent.ListeningExecutorService
+import com.google.common.util.concurrent.MoreExecutors
 import dev.mandel.adcut.media3.AdSkipController
 import dev.mandel.adcut.media3.CrossfadeAudioProcessor
 import dev.mandel.layer.pods.PodsApp
+import dev.mandel.layer.pods.R
+import dev.mandel.layer.pods.art.ArtworkCache
+import dev.mandel.layer.pods.art.PodsArtworkProvider
+import dev.mandel.layer.pods.db.PodsRepository
 import dev.mandel.layer.pods.model.AdCutSegment
 import dev.mandel.layer.pods.model.Chapter
+import dev.mandel.layer.pods.model.DownloadState
 import dev.mandel.layer.pods.model.Episode
 import dev.mandel.layer.pods.model.Feed
 import dev.mandel.layer.pods.model.FeedPrefs
+import dev.mandel.layer.pods.model.FeedSortMode
 import dev.mandel.layer.pods.model.PlayTarget
 import dev.mandel.layer.pods.model.PlaybackStateUi
+import dev.mandel.layer.pods.model.PredictedEpisode
 import dev.mandel.layer.pods.refresh.RefreshEngine
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.conflate
+import kotlinx.coroutines.flow.filterNot
+import kotlinx.coroutines.launch
 import java.io.File
 import java.io.InterruptedIOException
+import java.util.concurrent.Callable
 import java.util.concurrent.Executors
 
 /**
@@ -70,10 +94,14 @@ class PodsPlaybackService : MediaLibraryService() {
 
     private val main = Handler(Looper.getMainLooper())
     private val ioExec = Executors.newSingleThreadExecutor { r -> Thread(r, "pods-playback-io") }
+    private val libraryExec: ListeningExecutorService = MoreExecutors.listeningDecorator(
+        Executors.newFixedThreadPool(2) { r -> Thread(r, "pods-media-library") },
+    )
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val coordinator: PlaybackSessionCoordinator get() = app.controllerImpl.playbackCoordinator
 
-    private var currentEpisode: Episode? = null
-    private var currentFeed: Feed? = null
+    @Volatile private var currentEpisode: Episode? = null
+    @Volatile private var currentFeed: Feed? = null
     private var currentChapters: List<Chapter> = emptyList()
     private var currentPlan: AdCutPlan = AdCutPlan.EMPTY
     private var activePlaySeq: Long = 0L
@@ -85,9 +113,20 @@ class PodsPlaybackService : MediaLibraryService() {
     private var sleepEndAtMs: Long? = null
     private var lastSavedAtMs: Long = 0L
 
+    // Pending MediaSession external selection (separates prepare-only vs play requests safely)
+    private var pendingExternalMediaId: String? = null
+    private var pendingExternalStartPosMs: Long? = null
+    private var pendingExternalWantsPlay: Boolean = false
+    private var pendingExternalPlaySeq: Long = 0L
+
+    // Cached button-bar state to avoid redundant Binder updates on 500ms playback ticks
+    private var lastButtonSpeed: Float = Float.NaN
+    private var lastButtonUndoActive: Boolean = false
+
     private val expireUndoRunnable = Runnable {
         if (lastSkippedCut != null && System.currentTimeMillis() - lastSkippedAtMs > UNDO_WINDOW_MS) {
             lastSkippedCut = null
+            updateMediaButtonPreferencesIfChanged()
             publishUiState()
         }
     }
@@ -97,6 +136,7 @@ class PodsPlaybackService : MediaLibraryService() {
         lastSkippedAtMs = nowMs
         main.removeCallbacks(expireUndoRunnable)
         main.postDelayed(expireUndoRunnable, UNDO_WINDOW_MS + 50L)
+        updateMediaButtonPreferencesIfChanged()
     }
 
     private val tickRunnable = object : Runnable {
@@ -172,18 +212,28 @@ class PodsPlaybackService : MediaLibraryService() {
         forwardingPlayer = PodsForwardingPlayer(
             player = exoPlayer,
             adSkipController = skipCtrl,
-            onExternalMediaItemSelected = { mediaId, startPositionMs ->
+            onExternalMediaItemSelected = { mediaId, startPositionMs, playWhenReady ->
                 val overridePos = if (startPositionMs != C.TIME_UNSET && startPositionMs >= 0L) startPositionMs else null
-                val seq = coordinator.beginPlayRequest(episode = null, feed = null, startPositionOverrideMs = overridePos)
-                playMediaIdAsync(mediaId, seq, overridePos)
+                pendingExternalMediaId = mediaId
+                pendingExternalStartPosMs = overridePos
+                pendingExternalWantsPlay = playWhenReady
+                val seq = if (playWhenReady) {
+                    coordinator.beginPlayRequest(episode = null, feed = null, startPositionOverrideMs = overridePos)
+                } else {
+                    coordinator.currentSeq()
+                }
+                pendingExternalPlaySeq = seq
+                if (playWhenReady) activePlaySeq = seq
+                prepareMediaIdAsync(mediaId, seq, overridePos, autoPlay = playWhenReady)
                 true
             },
             onExternalPlay = {
-                if (!coordinator.isDesiredPlaying()) {
-                    activePlaySeq = coordinator.onExternalPlay()
-                }
+                handleExternalPlayRequest()
             },
             onExternalPause = {
+                pendingExternalMediaId = null
+                pendingExternalStartPosMs = null
+                pendingExternalWantsPlay = false
                 if (coordinator.isDesiredPlaying() || exoPlayer.playWhenReady || exoPlayer.isPlaying) {
                     activePlaySeq = coordinator.onExternalPause()
                     loadStage = PlaybackLoadStage.IDLE
@@ -206,9 +256,77 @@ class PodsPlaybackService : MediaLibraryService() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
 
+        val initialButtons = buildMediaButtonPreferences()
         mediaLibrarySession = MediaLibrarySession.Builder(this, forwardingPlayer, libraryCallback)
             .setSessionActivity(sessionActivity)
+            .setMediaButtonPreferences(initialButtons)
+            .setBitmapLoader(CacheBitmapLoader(DataSourceBitmapLoader.Builder(this).build()))
             .build()
+
+        observeRepoChangesForBrowseTree()
+    }
+
+    private fun observeRepoChangesForBrowseTree() {
+        serviceScope.launch {
+            app.repo.changes
+                .filterNot { tables ->
+                    tables.size == 1 && (
+                        PodsRepository.TABLE_DOWNLOAD_PROGRESS in tables ||
+                            PodsRepository.TABLE_PROGRESS in tables
+                        )
+                }
+                .conflate()
+                .collect { tables ->
+                    delay(BROWSE_NOTIFY_DEBOUNCE_MS)
+                    notifyBrowseTreeChanged(
+                        feedId = currentEpisode?.feedId,
+                        includeDownloads = PodsRepository.TABLE_EPISODES in tables,
+                        includeShows = PodsRepository.TABLE_FEEDS in tables,
+                        includeRecent = PodsRepository.TABLE_EPISODES in tables || PodsRepository.TABLE_FEEDS in tables,
+                    )
+                }
+        }
+    }
+
+    private fun handleExternalPlayRequest(): Boolean {
+        val pendingId = pendingExternalMediaId
+        if (pendingId != null) {
+            val posOverride = pendingExternalStartPosMs
+            pendingExternalWantsPlay = true
+            val ep = currentEpisode
+            if (ep != null && ep.mediaId == pendingId && exoPlayer.mediaItemCount > 0) {
+                pendingExternalMediaId = null
+                pendingExternalStartPosMs = null
+                val seq = coordinator.beginPlayRequest(
+                    episode = ep,
+                    feed = currentFeed,
+                    chapters = currentChapters,
+                    startPositionOverrideMs = posOverride,
+                    alreadyReady = episodeReachedReady && exoPlayer.playbackState == Player.STATE_READY,
+                )
+                activePlaySeq = seq
+                exoPlayer.playWhenReady = true
+                exoPlayer.play()
+                recordListenUsageAsync(ep)
+                publishUiState()
+                scheduleTick()
+                return true
+            }
+            val seq = coordinator.beginPlayRequest(episode = null, feed = null, startPositionOverrideMs = posOverride)
+            pendingExternalPlaySeq = seq
+            activePlaySeq = seq
+            return true
+        }
+        val ep = currentEpisode
+        if (ep != null && exoPlayer.mediaItemCount == 0) {
+            val seq = coordinator.beginPlayRequest(ep, currentFeed, chapters = currentChapters)
+            playTarget(PlayTarget.SpecificEpisode(ep.feedId, ep.id), seq)
+            return true
+        }
+        if (!coordinator.isDesiredPlaying()) {
+            activePlaySeq = coordinator.onExternalPlay()
+        }
+        return false
     }
 
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaLibrarySession? =
@@ -268,7 +386,7 @@ class PodsPlaybackService : MediaLibraryService() {
             )
         }
         val notif = NotificationCompat.Builder(this, BOOTSTRAP_CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.ic_media_play)
+            .setSmallIcon(R.drawable.ic_pods_notification)
             .setContentTitle("Pods")
             .setContentText("Starting playback…")
             .setSilent(true)
@@ -295,7 +413,9 @@ class PodsPlaybackService : MediaLibraryService() {
         mediaLibrarySession = null
         exoPlayer.removeListener(playerListener)
         exoPlayer.release()
+        serviceScope.cancel()
         ioExec.shutdown()
+        libraryExec.shutdown()
         if (instance === this) instance = null
         coordinator.onServiceDestroyed()
         runCatching {
@@ -329,6 +449,9 @@ class PodsPlaybackService : MediaLibraryService() {
      */
     fun pauseImmediately(seq: Long = coordinator.pauseImmediately()) = runOnMainImmediate {
         activePlaySeq = seq
+        pendingExternalMediaId = null
+        pendingExternalStartPosMs = null
+        pendingExternalWantsPlay = false
         loadStage = PlaybackLoadStage.IDLE
         playingMediaIdSnapshot = null
         if (::forwardingPlayer.isInitialized) {
@@ -407,32 +530,68 @@ class PodsPlaybackService : MediaLibraryService() {
         playTarget(PlayTarget.SpecificEpisode(feedId, episodeId), seq, startPositionOverrideMs)
     }
 
-    private fun playMediaIdAsync(mediaId: String, seq: Long, startPositionOverrideMs: Long?) {
+    private fun prepareMediaIdAsync(
+        mediaId: String,
+        seq: Long,
+        startPositionOverrideMs: Long?,
+        autoPlay: Boolean,
+    ) {
         ioExec.execute {
-            if (!coordinator.isRequestActive(seq)) return@execute
+            if (autoPlay && !coordinator.isRequestActive(seq)) return@execute
             val ep = app.repo.getEpisodeByMediaId(mediaId) ?: return@execute
-            prepareResolvedEpisodeAsync(ep, seq, startPositionOverrideMs)
+            prepareResolvedEpisodeAsync(
+                ep = ep,
+                seq = seq,
+                startPositionOverrideMs = startPositionOverrideMs,
+                autoPlay = autoPlay,
+                fromExternalMediaSelection = true,
+            )
         }
     }
 
-    private fun prepareResolvedEpisodeAsync(ep: Episode, seq: Long, startPositionOverrideMs: Long?) {
-        if (!coordinator.isRequestActive(seq)) return
+    private fun prepareResolvedEpisodeAsync(
+        ep: Episode,
+        seq: Long,
+        startPositionOverrideMs: Long?,
+        autoPlay: Boolean = true,
+        fromExternalMediaSelection: Boolean = false,
+    ) {
+        if (autoPlay && !coordinator.isRequestActive(seq)) return
         val feed = app.repo.getFeed(ep.feedId)
         val prefs = app.repo.getFeedPrefs(ep.feedId)
         val cachedEditMap = app.repo.getEditMapJson(ep.feedId, ep.id)
         val chapters = app.repo.getChapters(ep.feedId, ep.id)
-        if (!coordinator.isRequestActive(seq)) return
-        coordinator.onEpisodeResolved(seq, ep, feed, chapters, startPositionOverrideMs)
+        if (autoPlay && !coordinator.isRequestActive(seq)) return
+        if (autoPlay) {
+            coordinator.onEpisodeResolved(seq, ep, feed, chapters, startPositionOverrideMs)
+        }
         main.post {
-            if (!coordinator.isRequestActive(seq)) return@post
+            val effectiveAutoPlay: Boolean
+            val effectiveSeq: Long
+            if (fromExternalMediaSelection) {
+                if (pendingExternalMediaId != ep.mediaId) return@post
+                effectiveAutoPlay = pendingExternalWantsPlay
+                effectiveSeq = if (effectiveAutoPlay) pendingExternalPlaySeq else seq
+                pendingExternalMediaId = null
+                pendingExternalStartPosMs = null
+                if (effectiveAutoPlay) {
+                    if (!coordinator.isRequestActive(effectiveSeq)) return@post
+                    coordinator.onEpisodeResolved(effectiveSeq, ep, feed, chapters, startPositionOverrideMs)
+                }
+            } else {
+                effectiveAutoPlay = autoPlay
+                effectiveSeq = seq
+                if (effectiveAutoPlay && !coordinator.isRequestActive(effectiveSeq)) return@post
+            }
             startEpisodePlaybackOnMain(
-                seq = seq,
+                seq = effectiveSeq,
                 ep = ep,
                 feed = feed,
                 prefs = prefs,
                 cachedEditMap = cachedEditMap,
                 chapters = chapters,
                 startPositionOverrideMs = startPositionOverrideMs,
+                autoPlay = effectiveAutoPlay,
             )
         }
     }
@@ -473,6 +632,7 @@ class PodsPlaybackService : MediaLibraryService() {
             activePlaySeq = coordinator.onExternalPlay()
             exoPlayer.playWhenReady = true
             exoPlayer.play()
+            updateMediaButtonPreferencesIfChanged()
             publishUiState()
             return@runOnMainImmediate
         }
@@ -483,6 +643,7 @@ class PodsPlaybackService : MediaLibraryService() {
         activePlaySeq = coordinator.onExternalPlay()
         exoPlayer.playWhenReady = true
         exoPlayer.play()
+        updateMediaButtonPreferencesIfChanged()
         publishUiState()
     }
 
@@ -490,7 +651,16 @@ class PodsPlaybackService : MediaLibraryService() {
         val clamped = speed.coerceIn(0.5f, 3.0f)
         exoPlayer.playbackParameters = PlaybackParameters(clamped)
         (app.adCutEngine as? AdCutPlaybackEngine)?.setStreamPlaybackSpeed(currentEpisode?.mediaUrl, clamped)
+        updateMediaButtonPreferencesIfChanged()
         publishUiState()
+    }
+
+    fun cyclePlaybackSpeed() = runOnMainImmediate {
+        val current = if (::exoPlayer.isInitialized) exoPlayer.playbackParameters.speed else app.localPrefs.playbackSpeed
+        val next = AndroidAutoLibrary.nextCycleSpeed(current)
+        app.localPrefs.playbackSpeed = next
+        coordinator.applyOptimisticSpeed(next)
+        setPlaybackSpeed(next)
     }
 
     fun setSleepTimer(minutes: Int?) = runOnMainImmediate {
@@ -543,6 +713,9 @@ class PodsPlaybackService : MediaLibraryService() {
     /** Dismisses the current playback session & clears mini-player state (P9). */
     fun clearSession(seq: Long = coordinator.clearSession()) = runOnMainImmediate {
         activePlaySeq = seq
+        pendingExternalMediaId = null
+        pendingExternalStartPosMs = null
+        pendingExternalWantsPlay = false
         loadStage = PlaybackLoadStage.IDLE
         playingMediaIdSnapshot = null
         loadedMediaIdSnapshot = null
@@ -564,6 +737,7 @@ class PodsPlaybackService : MediaLibraryService() {
             exoPlayer.clearMediaItems()
         }
         app.adCutEngine.cancelActiveProbe(null)
+        updateMediaButtonPreferencesIfChanged()
         runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
         runCatching {
             sendBroadcast(Intent(PlayTarget.ACTION_WIDGETS_CHANGED).setPackage(packageName))
@@ -586,8 +760,9 @@ class PodsPlaybackService : MediaLibraryService() {
         cachedEditMap: String?,
         chapters: List<Chapter>,
         startPositionOverrideMs: Long? = null,
+        autoPlay: Boolean = true,
     ) {
-        if (!coordinator.isRequestActive(seq)) return
+        if (autoPlay && !coordinator.isRequestActive(seq)) return
         persistCurrentPosition(force = true)
 
         val localFile = ep.localPath?.let(::File)?.takeIf { it.exists() && it.length() > 0L }
@@ -596,12 +771,14 @@ class PodsPlaybackService : MediaLibraryService() {
             ep.mediaUrl.isNotBlank() -> Uri.parse(ep.mediaUrl)
             else -> {
                 Log.w(TAG, "Episode ${ep.mediaId} has no local file or mediaUrl")
-                coordinator.pauseImmediately()
+                if (autoPlay) coordinator.pauseImmediately()
                 return
             }
         }
 
-        activePlaySeq = seq
+        if (autoPlay) {
+            activePlaySeq = seq
+        }
         episodeReachedReady = false
         currentEpisode = ep
         currentFeed = feed
@@ -611,7 +788,13 @@ class PodsPlaybackService : MediaLibraryService() {
         currentPlan = AdCutPlan.EMPTY
         undoBypassCut = null
         lastSkippedCut = null
-        loadStage = if (localFile != null) PlaybackLoadStage.BUFFERING else PlaybackLoadStage.FETCHING_STREAM
+        loadStage = if (!autoPlay) {
+            PlaybackLoadStage.IDLE
+        } else if (localFile != null) {
+            PlaybackLoadStage.BUFFERING
+        } else {
+            PlaybackLoadStage.FETCHING_STREAM
+        }
         forwardingPlayer.adCutPlan = AdCutPlan.EMPTY
         forwardingPlayer.probingPreRoll = false
         forwardingPlayer.fallbackDurationMs = if (ep.effectiveDurationMs > 0L) ep.effectiveDurationMs else C.TIME_UNSET
@@ -625,12 +808,12 @@ class PodsPlaybackService : MediaLibraryService() {
         val mediaItem = buildPlayableMediaItem(ep, feed, uri)
         val startProgrammeMs = startPositionOverrideMs ?: if (ep.played) 0L else ep.positionMs.coerceAtLeast(0L)
 
-        val isCancelled = { !coordinator.isRequestActive(seq) }
+        val isCancelled = { autoPlay && !coordinator.isRequestActive(seq) }
         val onStageChanged: (PlaybackLoadStage) -> Unit = { stage ->
             main.post {
                 val allowSeeking = stage == PlaybackLoadStage.SEEKING ||
                     (stage == PlaybackLoadStage.IDLE && loadStage == PlaybackLoadStage.SEEKING)
-                if (activePlaySeq == seq && (coordinator.isRequestActive(seq) || allowSeeking)) {
+                if (autoPlay && activePlaySeq == seq && (coordinator.isRequestActive(seq) || allowSeeking)) {
                     loadStage = stage
                     coordinator.onLoadStage(seq, stage)
                 }
@@ -641,29 +824,31 @@ class PodsPlaybackService : MediaLibraryService() {
             app.adCutEngine.createMediaSource(
                 context = this,
                 episode = ep,
+                feed = feed,
                 prefs = prefs,
                 cachedEditMapJson = cachedEditMap,
                 dataSourceFactory = dataSourceFactory,
                 onProbingChanged = { probing ->
                     main.post {
-                        if (activePlaySeq != seq || !coordinator.isRequestActive(seq)) return@post
+                        if (activePlaySeq != seq || (autoPlay && !coordinator.isRequestActive(seq))) return@post
                         forwardingPlayer.probingPreRoll = probing
                         publishUiState()
                     }
                 },
                 onPlanUpdated = { plan ->
                     main.post {
-                        if (activePlaySeq != seq) return@post
+                        if (currentEpisode?.mediaId != ep.mediaId) return@post
                         applyAdCutPlan(ep, plan)
                     }
                 },
                 onStageChanged = onStageChanged,
                 isCancelled = isCancelled,
+                mediaItem = mediaItem,
             )
         } else null
 
         // Re-check cancellation right before touching ExoPlayer so audio NEVER starts after Pause!
-        if (!coordinator.isRequestActive(seq)) return
+        if (autoPlay && !coordinator.isRequestActive(seq)) return
 
         adSkipController?.clear()
         if (startProgrammeMs > 0L) {
@@ -673,25 +858,36 @@ class PodsPlaybackService : MediaLibraryService() {
         if (customSource != null) {
             exoPlayer.setMediaSource(customSource, startProgrammeMs)
         } else {
-            coordinator.onLoadStage(seq, loadStage)
+            if (autoPlay) coordinator.onLoadStage(seq, loadStage)
             val defaultFactory = DefaultMediaSourceFactory(dataSourceFactory)
             exoPlayer.setMediaSource(defaultFactory.createMediaSource(mediaItem), startProgrammeMs)
         }
 
-        // Set playWhenReady = true BEFORE prepare() so synchronous STATE_BUFFERING callbacks
-        // during cold-start prepare() already see playWhenReady == true and never cancel startup.
-        exoPlayer.playWhenReady = true
-        exoPlayer.prepare()
+        if (autoPlay) {
+            // Set playWhenReady = true BEFORE prepare() so synchronous STATE_BUFFERING callbacks
+            // during cold-start prepare() already see playWhenReady == true and never cancel startup.
+            exoPlayer.playWhenReady = true
+            exoPlayer.prepare()
+            recordListenUsageAsync(ep)
+            updateMediaButtonPreferencesIfChanged()
+            notifyBrowseTreeChanged(feedId = ep.feedId)
+            publishUiState()
+            scheduleTick()
+        } else {
+            // Prepare-only hydration (e.g. prepareFromMediaId): NEVER start audio automatically.
+            exoPlayer.playWhenReady = false
+            exoPlayer.prepare()
+            coordinator.onMetadataHydrated(ep, feed, chapters, startPositionOverrideMs)
+            updateMediaButtonPreferencesIfChanged()
+        }
+    }
 
-        // Record usage histogram for hour-of-week affinity & positive online ML feedback off-main
+    private fun recordListenUsageAsync(ep: Episode) {
         ioExec.execute {
             val usageRec = app.repo.recordListenUsage(ep.feedId, app.layerSync.deviceTag)
             app.layerSync.pushUsageRecord(usageRec)
             app.controllerImpl.onEpisodePlayedAsync(ep.feedId, ep.id, completed = false)
         }
-
-        publishUiState()
-        scheduleTick()
     }
 
     private fun applyAdCutPlan(ep: Episode, plan: AdCutPlan) {
@@ -720,11 +916,28 @@ class PodsPlaybackService : MediaLibraryService() {
         is PlayTarget.NextUnplayed -> app.repo.getEpisodesForFeed(target.feedId, limit = 100)
             .firstOrNull { !it.played && it.mediaUrl.isNotBlank() }
             ?: app.repo.getEpisodesForFeed(target.feedId, limit = 1).firstOrNull()
+        is PlayTarget.Search -> resolveVoiceSearchEpisode(target.query)
         PlayTarget.Resume -> currentEpisode
             ?: app.repo.getInProgressEpisodes(limit = 1).firstOrNull()
             ?: app.repo.computePredictions(maxResults = 1).firstOrNull()?.episode
+            ?: app.repo.getRecentEpisodes(limit = 1).firstOrNull()
         PlayTarget.Suggested -> app.repo.computePredictions(maxResults = 1).firstOrNull()?.episode
             ?: app.repo.getRecentEpisodes(limit = 1).firstOrNull()
+    }
+
+    private fun resolveVoiceSearchEpisode(query: String): Episode? {
+        val searchResults = app.repo.search(query, emptySet())
+        return when (
+            val match = AndroidAutoLibrary.resolveVoiceQuery(
+                rawQuery = query,
+                searchResults = searchResults,
+                episodesForFeed = { feedId -> app.repo.getEpisodesForFeed(feedId, limit = 50) },
+            )
+        ) {
+            AndroidAutoLibrary.VoiceSearchResult.Resume -> resolveTargetEpisode(PlayTarget.Resume)
+            is AndroidAutoLibrary.VoiceSearchResult.MatchedEpisode -> match.episode
+            AndroidAutoLibrary.VoiceSearchResult.NoMatch -> null
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -828,8 +1041,10 @@ class PodsPlaybackService : MediaLibraryService() {
             app.controllerImpl.onEpisodePlayedAsync(ep.feedId, ep.id, completed = true)
             app.layerSync.schedulePass(delayMs = 500L)
             app.repo.sweepAutoDeleteDownloads(excludeMediaIds = app.controllerImpl.protectedAutoDeleteMediaIds())
+            notifyBrowseTreeChanged(feedId = ep.feedId, includeDownloads = true)
         }
 
+        updateMediaButtonPreferencesIfChanged()
         publishUiState()
     }
 
@@ -864,6 +1079,7 @@ class PodsPlaybackService : MediaLibraryService() {
 
         if (lastSkippedCut != null && now - lastSkippedAtMs > UNDO_WINDOW_MS) {
             lastSkippedCut = null
+            updateMediaButtonPreferencesIfChanged()
         }
 
         // Persist programme-time progress every 5 s while playing
@@ -883,6 +1099,7 @@ class PodsPlaybackService : MediaLibraryService() {
         val pos = forwardingPlayer.currentPosition.coerceAtLeast(0L)
         val dur = forwardingPlayer.duration.takeIf { it != C.TIME_UNSET && it > 0L } ?: ep.effectiveDurationMs
         if (pos > 0L || dur > 0L) {
+            val crossedIntoInProgress = ep.positionMs <= 10_000L && pos > 10_000L
             currentEpisode = ep.copy(positionMs = pos, programmeDurationMs = dur)
             ioExec.execute {
                 app.repo.updateEpisodeProgress(
@@ -893,6 +1110,9 @@ class PodsPlaybackService : MediaLibraryService() {
                     now = now,
                 )
                 app.layerSync.schedulePass(delayMs = 2_000L)
+                if (force || crossedIntoInProgress) {
+                    notifyBrowseTreeChanged(feedId = ep.feedId)
+                }
             }
         }
     }
@@ -915,9 +1135,10 @@ class PodsPlaybackService : MediaLibraryService() {
 
         playingMediaIdSnapshot = if (playerIsPlaying) ep?.mediaId else null
 
-        val undoActive = lastSkippedCut != null && System.currentTimeMillis() - lastSkippedAtMs <= UNDO_WINDOW_MS
+        val undoActive = isRecentAdSkipActive()
         if (!undoActive && lastSkippedCut != null) {
             lastSkippedCut = null
+            updateMediaButtonPreferencesIfChanged()
         }
 
         val ui = PlaybackStateUi(
@@ -950,27 +1171,192 @@ class PodsPlaybackService : MediaLibraryService() {
         )
     }
 
+    private fun isRecentAdSkipActive(): Boolean =
+        lastSkippedCut != null && System.currentTimeMillis() - lastSkippedAtMs <= UNDO_WINDOW_MS
+
+    private fun buildMediaButtonPreferences(): ImmutableList<CommandButton> {
+        val speed = if (::exoPlayer.isInitialized) exoPlayer.playbackParameters.speed else app.localPrefs.playbackSpeed
+        val undoActive = isRecentAdSkipActive()
+        lastButtonSpeed = speed
+        lastButtonUndoActive = undoActive
+
+        val buttons = ImmutableList.builder<CommandButton>()
+        buttons.add(
+            CommandButton.Builder(CommandButton.ICON_SKIP_BACK_10)
+                .setCustomIconResId(R.drawable.ic_aa_replay_10)
+                .setPlayerCommand(Player.COMMAND_SEEK_BACK)
+                .setSlots(CommandButton.SLOT_BACK)
+                .setDisplayName("Back 10s")
+                .build(),
+        )
+        buttons.add(
+            CommandButton.Builder(CommandButton.ICON_SKIP_FORWARD_30)
+                .setCustomIconResId(R.drawable.ic_aa_forward_30)
+                .setPlayerCommand(Player.COMMAND_SEEK_FORWARD)
+                .setSlots(CommandButton.SLOT_FORWARD)
+                .setDisplayName("Forward 30s")
+                .build(),
+        )
+        val speedIcon = AndroidAutoLibrary.speedIconConstant(speed)
+        val speedBuilder = CommandButton.Builder(speedIcon)
+            .setSessionCommand(SESSION_COMMAND_CYCLE_SPEED)
+            .setSlots(CommandButton.SLOT_FORWARD_SECONDARY, CommandButton.SLOT_OVERFLOW)
+            .setDisplayName(AndroidAutoLibrary.formatSpeedLabel(speed))
+        if (speedIcon == CommandButton.ICON_PLAYBACK_SPEED) {
+            speedBuilder.setCustomIconResId(R.drawable.ic_aa_speed)
+        }
+        buttons.add(speedBuilder.build())
+
+        if (undoActive) {
+            buttons.add(
+                CommandButton.Builder(CommandButton.ICON_UNDEFINED)
+                    .setCustomIconResId(R.drawable.ic_aa_play_ad)
+                    .setSessionCommand(SESSION_COMMAND_UNDO_AD_SKIP)
+                    .setSlots(CommandButton.SLOT_BACK_SECONDARY, CommandButton.SLOT_OVERFLOW)
+                    .setDisplayName("Play skipped ad")
+                    .build(),
+            )
+        }
+        return buttons.build()
+    }
+
+    private fun updateMediaButtonPreferencesIfChanged() {
+        val session = mediaLibrarySession ?: return
+        val speed = if (::exoPlayer.isInitialized) exoPlayer.playbackParameters.speed else app.localPrefs.playbackSpeed
+        val undoActive = isRecentAdSkipActive()
+        if (speed == lastButtonSpeed && undoActive == lastButtonUndoActive) return
+        val updated = buildMediaButtonPreferences()
+        runOnMainImmediate {
+            session.setMediaButtonPreferences(updated)
+        }
+    }
+
+    /** Notifies connected Android Auto / Nightstand browsers when dynamic tree nodes change. */
+    fun notifyBrowseTreeChanged(
+        feedId: String? = null,
+        includeDownloads: Boolean = false,
+        includeShows: Boolean = false,
+        includeRecent: Boolean = false,
+    ) {
+        val session = mediaLibrarySession ?: return
+        main.post {
+            session.notifyChildrenChanged(NODE_IN_PROGRESS, Int.MAX_VALUE, null)
+            session.notifyChildrenChanged(NODE_FOR_YOU, Int.MAX_VALUE, null)
+            if (includeDownloads) {
+                session.notifyChildrenChanged(NODE_DOWNLOADED, Int.MAX_VALUE, null)
+            }
+            if (includeShows) {
+                session.notifyChildrenChanged(NODE_SUBSCRIPTIONS, Int.MAX_VALUE, null)
+            }
+            if (includeRecent) {
+                session.notifyChildrenChanged(NODE_RECENT, Int.MAX_VALUE, null)
+            }
+            if (!feedId.isNullOrBlank()) {
+                session.notifyChildrenChanged("$FEED_PREFIX$feedId", Int.MAX_VALUE, null)
+            }
+        }
+    }
+
     // -------------------------------------------------------------------------
-    // MediaLibrarySession.Callback — First-Class Nightstand & Android Auto Contract
+    // MediaLibrarySession.Callback — First-Class Android Auto & Nightstand Contract
     // -------------------------------------------------------------------------
 
+    private val browseDataSource = object : AndroidAutoLibrary.BrowseDataSource {
+        override fun getPredictions(maxResults: Int): List<PredictedEpisode> =
+            app.repo.computePredictions(maxResults = maxResults)
+
+        override fun getAllActiveFeeds(): List<Feed> =
+            app.repo.getAllFeeds(includeArchived = false)
+
+        override fun getFeedSortMode(): FeedSortMode =
+            app.localPrefs.feedSortMode
+
+        override fun getInProgressEpisodes(limit: Int): List<Episode> =
+            app.repo.getInProgressEpisodes(limit = limit)
+
+        override fun getDownloadedEpisodes(): List<Episode> =
+            app.repo.getEpisodesByDownloadStates(listOf(DownloadState.DOWNLOADED))
+
+        override fun getRecentEpisodes(limit: Int, offset: Int): List<Episode> =
+            app.repo.getRecentEpisodes(limit = limit, offset = offset)
+
+        override fun getEpisodesForFeed(feedId: String, limit: Int, offset: Int): List<Episode> =
+            app.repo.getEpisodesForFeed(feedId, limit = limit, offset = offset)
+
+        override fun getFeed(feedId: String): Feed? =
+            app.repo.getFeed(feedId)
+    }
+
     private val libraryCallback = object : MediaLibrarySession.Callback {
+
+        override fun onConnect(
+            session: MediaSession,
+            controller: MediaSession.ControllerInfo,
+        ): MediaSession.ConnectionResult {
+            val sessionCommands = MediaSession.ConnectionResult.DEFAULT_SESSION_AND_LIBRARY_COMMANDS
+                .buildUpon()
+                .add(SESSION_COMMAND_CYCLE_SPEED)
+                .add(SESSION_COMMAND_UNDO_AD_SKIP)
+                .build()
+            return MediaSession.ConnectionResult.AcceptedResultBuilder(session)
+                .setAvailableSessionCommands(sessionCommands)
+                .setMediaButtonPreferences(buildMediaButtonPreferences())
+                .build()
+        }
+
+        override fun onPostConnect(
+            session: MediaSession,
+            controller: MediaSession.ControllerInfo,
+        ) {
+            session.setMediaButtonPreferences(buildMediaButtonPreferences())
+        }
+
+        override fun onCustomCommand(
+            session: MediaSession,
+            controller: MediaSession.ControllerInfo,
+            customCommand: SessionCommand,
+            args: Bundle,
+        ): ListenableFuture<SessionResult> = when (customCommand.customAction) {
+            AndroidAutoLibrary.ACTION_CYCLE_SPEED -> {
+                cyclePlaybackSpeed()
+                Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
+            }
+            AndroidAutoLibrary.ACTION_UNDO_AD_SKIP -> {
+                undoLastAdSkip()
+                Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
+            }
+            else -> super.onCustomCommand(session, controller, customCommand, args)
+        }
+
         override fun onGetLibraryRoot(
             session: MediaLibrarySession,
             browser: MediaSession.ControllerInfo,
             params: LibraryParams?,
         ): ListenableFuture<LibraryResult<MediaItem>> {
-            val root = MediaItem.Builder()
-                .setMediaId(ROOT_ID)
-                .setMediaMetadata(
-                    MediaMetadata.Builder()
-                        .setTitle("Pods")
-                        .setIsBrowsable(true)
-                        .setIsPlayable(false)
-                        .build(),
+            val rootExtras = Bundle().apply {
+                putBoolean(AndroidAutoLibrary.EXTRA_CONTENT_STYLE_SUPPORTED, true)
+                putBoolean(AndroidAutoLibrary.EXTRA_SEARCH_SUPPORTED, true)
+                putInt(
+                    MediaConstants.EXTRAS_KEY_CONTENT_STYLE_BROWSABLE,
+                    MediaConstants.EXTRAS_VALUE_CONTENT_STYLE_GRID_ITEM,
                 )
+                putInt(
+                    MediaConstants.EXTRAS_KEY_CONTENT_STYLE_PLAYABLE,
+                    MediaConstants.EXTRAS_VALUE_CONTENT_STYLE_LIST_ITEM,
+                )
+            }
+            val rootParams = LibraryParams.Builder()
+                .setRecent(params?.isRecent == true)
+                .setOffline(params?.isOffline == true)
+                .setSuggested(params?.isSuggested == true)
+                .setExtras(rootExtras)
                 .build()
-            return Futures.immediateFuture(LibraryResult.ofItem(root, params))
+            val rootId = AndroidAutoLibrary.resolveRootId(
+                browserPackage = browser.packageName,
+                isSuggested = params?.isSuggested == true,
+                isRecent = params?.isRecent == true,
+            )
+            return Futures.immediateFuture(LibraryResult.ofItem(browsableNodeForId(rootId), rootParams))
         }
 
         override fun onGetChildren(
@@ -980,59 +1366,90 @@ class PodsPlaybackService : MediaLibraryService() {
             page: Int,
             pageSize: Int,
             params: LibraryParams?,
-        ): ListenableFuture<LibraryResult<ImmutableList<MediaItem>>> {
-            val safePage = page.coerceAtLeast(0)
-            val safeSize = pageSize.coerceIn(1, MAX_PAGE_SIZE)
-            val offset = safePage * safeSize
-
-            val items: List<MediaItem> = when {
-                parentId == ROOT_ID -> listOf(
-                    browsableNode(NODE_SUBSCRIPTIONS, "Subscriptions"),
-                    browsableNode(NODE_RECENT, "Recent"),
-                )
-                parentId == NODE_SUBSCRIPTIONS -> {
-                    val feeds = app.repo.getAllFeeds(includeArchived = false)
-                    feeds.drop(offset).take(safeSize).map { feedToBrowseItem(it) }
-                }
-                parentId == NODE_RECENT -> {
-                    app.repo.getRecentEpisodes(limit = safeSize, offset = offset)
-                        .map { episodeToBrowseItem(it) }
-                }
-                parentId.startsWith(FEED_PREFIX) -> {
-                    val feedId = parentId.removePrefix(FEED_PREFIX)
-                    app.repo.getEpisodesForFeed(feedId, limit = safeSize, offset = offset)
-                        .map { episodeToBrowseItem(it) }
-                }
-                else -> emptyList()
-            }
-            return Futures.immediateFuture(LibraryResult.ofItemList(ImmutableList.copyOf(items), params))
-        }
+        ): ListenableFuture<LibraryResult<ImmutableList<MediaItem>>> = libraryExec.submit(
+            Callable {
+                val children = AndroidAutoLibrary.resolveChildren(parentId, page, pageSize, browseDataSource)
+                val items = children.map { browseChildToMediaItem(it) }
+                LibraryResult.ofItemList(ImmutableList.copyOf(items), params)
+            },
+        )
 
         override fun onGetItem(
             session: MediaLibrarySession,
             browser: MediaSession.ControllerInfo,
             mediaId: String,
-        ): ListenableFuture<LibraryResult<MediaItem>> {
-            val item = when {
-                mediaId.startsWith(FEED_PREFIX) ->
-                    app.repo.getFeed(mediaId.removePrefix(FEED_PREFIX))?.let(::feedToBrowseItem)
-                else -> app.repo.getEpisodeByMediaId(mediaId)?.let(::episodeToBrowseItem)
-            }
-            return if (item != null) {
-                Futures.immediateFuture(LibraryResult.ofItem(item, null))
-            } else {
-                Futures.immediateFuture(LibraryResult.ofError(LibraryResult.RESULT_ERROR_BAD_VALUE))
-            }
-        }
+        ): ListenableFuture<LibraryResult<MediaItem>> = libraryExec.submit(
+            Callable {
+                val item: MediaItem? = when {
+                    mediaId == ROOT_ID ||
+                        mediaId == NODE_FOR_YOU ||
+                        mediaId == NODE_SUBSCRIPTIONS ||
+                        mediaId == NODE_IN_PROGRESS ||
+                        mediaId == NODE_DOWNLOADED ||
+                        mediaId == NODE_RECENT -> browsableNodeForId(mediaId)
+                    mediaId.startsWith(FEED_PREFIX) ->
+                        app.repo.getFeed(mediaId.removePrefix(FEED_PREFIX))?.let(::feedToBrowseItem)
+                    else -> app.repo.getEpisodeByMediaId(mediaId)?.let { ep ->
+                        episodeToBrowseItem(ep, app.repo.getFeed(ep.feedId))
+                    }
+                }
+                if (item != null) {
+                    LibraryResult.ofItem(item, null)
+                } else {
+                    LibraryResult.ofError(LibraryResult.RESULT_ERROR_BAD_VALUE)
+                }
+            },
+        )
+
+        override fun onSearch(
+            session: MediaLibrarySession,
+            browser: MediaSession.ControllerInfo,
+            query: String,
+            params: LibraryParams?,
+        ): ListenableFuture<LibraryResult<Void>> = libraryExec.submit(
+            Callable {
+                val trimmed = query.trim()
+                val count = if (trimmed.isEmpty()) {
+                    0
+                } else {
+                    AndroidAutoLibrary.buildBrowseSearchResults(app.repo.search(trimmed, emptySet())).size
+                }
+                session.notifySearchResultChanged(browser, query, count, params)
+                LibraryResult.ofVoid()
+            },
+        )
+
+        override fun onGetSearchResult(
+            session: MediaLibrarySession,
+            browser: MediaSession.ControllerInfo,
+            query: String,
+            page: Int,
+            pageSize: Int,
+            params: LibraryParams?,
+        ): ListenableFuture<LibraryResult<ImmutableList<MediaItem>>> = libraryExec.submit(
+            Callable {
+                val trimmed = query.trim()
+                if (trimmed.isEmpty()) {
+                    return@Callable LibraryResult.ofItemList(ImmutableList.of(), params)
+                }
+                val safePage = page.coerceAtLeast(0)
+                val safeSize = pageSize.coerceIn(1, MAX_PAGE_SIZE)
+                val offset = safePage * safeSize
+                val all = AndroidAutoLibrary.buildBrowseSearchResults(app.repo.search(trimmed, emptySet()))
+                val items = all.drop(offset).take(safeSize).map { browseChildToMediaItem(it) }
+                LibraryResult.ofItemList(ImmutableList.copyOf(items), params)
+            },
+        )
 
         override fun onAddMediaItems(
             mediaSession: MediaSession,
             controller: MediaSession.ControllerInfo,
             mediaItems: MutableList<MediaItem>,
-        ): ListenableFuture<MutableList<MediaItem>> {
-            val resolved = mediaItems.map { resolveIncomingMediaItem(it) }.toMutableList()
-            return Futures.immediateFuture(resolved)
-        }
+        ): ListenableFuture<MutableList<MediaItem>> = libraryExec.submit(
+            Callable {
+                mediaItems.map { resolveIncomingMediaItem(it) }.toMutableList()
+            },
+        )
 
         override fun onSetMediaItems(
             mediaSession: MediaSession,
@@ -1040,29 +1457,140 @@ class PodsPlaybackService : MediaLibraryService() {
             mediaItems: MutableList<MediaItem>,
             startIndex: Int,
             startPositionMs: Long,
-        ): ListenableFuture<MediaSession.MediaItemsWithStartPosition> {
-            val firstId = mediaItems.getOrNull(startIndex.coerceAtLeast(0))?.mediaId
-            val ep = firstId?.let { app.repo.getEpisodeByMediaId(it) }
-            if (ep != null) {
-                val feed = app.repo.getFeed(ep.feedId)
-                val uri = resolveEpisodeUri(ep)
-                val built = buildPlayableMediaItem(ep, feed, uri)
-                val pos = if (startPositionMs != C.TIME_UNSET && startPositionMs > 0L) startPositionMs
-                else if (ep.played) 0L else ep.positionMs
-                // PodsForwardingPlayer.setMediaItems intercepts this cleanly into startEpisodePlayback()
-                return Futures.immediateFuture(
-                    MediaSession.MediaItemsWithStartPosition(listOf(built), 0, pos),
+        ): ListenableFuture<MediaSession.MediaItemsWithStartPosition> = libraryExec.submit(
+            Callable {
+                val safeIdx = if (startIndex == C.INDEX_UNSET) 0 else startIndex.coerceAtLeast(0)
+                val first = mediaItems.getOrNull(safeIdx)
+                val searchQuery = first?.requestMetadata?.searchQuery
+                if (searchQuery != null) {
+                    val ep = if (searchQuery.isBlank()) {
+                        resolveTargetEpisode(PlayTarget.Resume)
+                    } else {
+                        resolveVoiceSearchEpisode(searchQuery)
+                    }
+                    if (ep != null) {
+                        val feed = app.repo.getFeed(ep.feedId)
+                        val built = buildPlayableMediaItem(ep, feed, resolveEpisodeUri(ep))
+                        val pos = if (ep.played) 0L else ep.positionMs.coerceAtLeast(0L)
+                        return@Callable MediaSession.MediaItemsWithStartPosition(listOf(built), 0, pos)
+                    }
+                    return@Callable MediaSession.MediaItemsWithStartPosition(emptyList(), C.INDEX_UNSET, C.TIME_UNSET)
+                }
+
+                val firstId = first?.mediaId
+                val ep = when {
+                    firstId == null -> null
+                    firstId.startsWith(FEED_PREFIX) ->
+                        resolveTargetEpisode(PlayTarget.NextUnplayed(firstId.removePrefix(FEED_PREFIX)))
+                    else -> app.repo.getEpisodeByMediaId(firstId)
+                }
+                if (ep != null) {
+                    val feed = app.repo.getFeed(ep.feedId)
+                    val built = buildPlayableMediaItem(ep, feed, resolveEpisodeUri(ep))
+                    val pos = if (startPositionMs != C.TIME_UNSET && startPositionMs > 0L) startPositionMs
+                    else if (ep.played) 0L else ep.positionMs
+                    return@Callable MediaSession.MediaItemsWithStartPosition(listOf(built), 0, pos)
+                }
+                val resolved = mediaItems.map { resolveIncomingMediaItem(it) }
+                MediaSession.MediaItemsWithStartPosition(resolved, safeIdx, startPositionMs)
+            },
+        )
+
+        override fun onPlaybackResumption(
+            mediaSession: MediaSession,
+            controller: MediaSession.ControllerInfo,
+            isForPlayback: Boolean,
+        ): ListenableFuture<MediaSession.MediaItemsWithStartPosition> = libraryExec.submit(
+            Callable {
+                val plan = AndroidAutoLibrary.resolveResumptionPlan(
+                    isForPlayback = isForPlayback,
+                    currentEpisode = currentEpisode,
+                    currentFeed = currentFeed,
+                    source = browseDataSource,
+                ) ?: return@Callable MediaSession.MediaItemsWithStartPosition(
+                    emptyList(),
+                    C.INDEX_UNSET,
+                    C.TIME_UNSET,
                 )
-            }
-            val resolved = mediaItems.map { resolveIncomingMediaItem(it) }
-            return Futures.immediateFuture(
-                MediaSession.MediaItemsWithStartPosition(resolved, startIndex, startPositionMs),
+
+                val built = buildPlayableMediaItem(plan.episode, plan.feed, resolveEpisodeUri(plan.episode))
+                if (!isForPlayback) {
+                    // Metadata-only hydration (SystemUI / Android Auto resume card): NEVER start audio!
+                    val chapters = app.repo.getChapters(plan.episode.feedId, plan.episode.id)
+                    main.post {
+                        if (currentEpisode == null && !coordinator.isDesiredPlaying()) {
+                            currentEpisode = plan.episode
+                            currentFeed = plan.feed
+                            currentChapters = chapters
+                            loadedMediaIdSnapshot = plan.episode.mediaId
+                            if (::forwardingPlayer.isInitialized && plan.episode.effectiveDurationMs > 0L) {
+                                forwardingPlayer.fallbackDurationMs = plan.episode.effectiveDurationMs
+                            }
+                            coordinator.onMetadataHydrated(
+                                episode = plan.episode,
+                                feed = plan.feed,
+                                chapters = chapters,
+                                startPositionOverrideMs = plan.startPositionMs,
+                            )
+                        }
+                    }
+                }
+                MediaSession.MediaItemsWithStartPosition(listOf(built), 0, plan.startPositionMs)
+            },
+        )
+    }
+
+    private fun browsableNodeForId(id: String): MediaItem {
+        val tab = AndroidAutoLibrary.TOP_LEVEL_TABS.firstOrNull { it.id == id }
+        if (tab != null) {
+            return browsableNode(
+                id = tab.id,
+                title = tab.title,
+                iconUri = resourceDrawableUri(tab.iconResName),
+                browsableStyle = tab.browsableStyle,
+                playableStyle = tab.playableStyle,
+            )
+        }
+        return when (id) {
+            NODE_RECENT -> browsableNode(
+                id = NODE_RECENT,
+                title = "Recent",
+                browsableStyle = MediaConstants.EXTRAS_VALUE_CONTENT_STYLE_LIST_ITEM,
+                playableStyle = MediaConstants.EXTRAS_VALUE_CONTENT_STYLE_LIST_ITEM,
+            )
+            else -> browsableNode(
+                id = ROOT_ID,
+                title = "Pods",
+                iconUri = resourceDrawableUri("ic_pods_notification"),
+                browsableStyle = MediaConstants.EXTRAS_VALUE_CONTENT_STYLE_GRID_ITEM,
+                playableStyle = MediaConstants.EXTRAS_VALUE_CONTENT_STYLE_LIST_ITEM,
             )
         }
     }
 
+    private fun browseChildToMediaItem(child: AndroidAutoLibrary.BrowseChild): MediaItem = when (child) {
+        is AndroidAutoLibrary.BrowseChild.Tab -> browsableNode(
+            id = child.spec.id,
+            title = child.spec.title,
+            iconUri = resourceDrawableUri(child.spec.iconResName),
+            browsableStyle = child.spec.browsableStyle,
+            playableStyle = child.spec.playableStyle,
+        )
+        is AndroidAutoLibrary.BrowseChild.Show -> feedToBrowseItem(child.feed)
+        is AndroidAutoLibrary.BrowseChild.EpisodeEntry -> episodeToBrowseItem(child.episode, child.feed)
+    }
+
+    private fun resourceDrawableUri(drawableName: String): Uri =
+        Uri.parse("android.resource://$packageName/drawable/$drawableName")
+
     private fun resolveIncomingMediaItem(item: MediaItem): MediaItem {
-        val ep = app.repo.getEpisodeByMediaId(item.mediaId) ?: return item
+        val query = item.requestMetadata.searchQuery
+        val ep = when {
+            query != null -> if (query.isBlank()) resolveTargetEpisode(PlayTarget.Resume) else resolveVoiceSearchEpisode(query)
+            item.mediaId.startsWith(FEED_PREFIX) ->
+                resolveTargetEpisode(PlayTarget.NextUnplayed(item.mediaId.removePrefix(FEED_PREFIX)))
+            else -> app.repo.getEpisodeByMediaId(item.mediaId)
+        } ?: return item
         val feed = app.repo.getFeed(ep.feedId)
         return buildPlayableMediaItem(ep, feed, resolveEpisodeUri(ep))
     }
@@ -1077,17 +1605,28 @@ class PodsPlaybackService : MediaLibraryService() {
         private const val TICK_MS = 500L
         private const val SAVE_INTERVAL_MS = 5_000L
         private const val UNDO_WINDOW_MS = 15_000L
+        private const val BROWSE_NOTIFY_DEBOUNCE_MS = 400L
         const val EXTRA_STARTED_FOREGROUND = "started_foreground"
         const val EXTRA_PLAY_SEQ = "play_seq"
         const val EXTRA_START_POSITION_MS = "start_position_ms"
         private const val BOOTSTRAP_CHANNEL_ID = "default_channel_id"
         private const val BOOTSTRAP_NOTIF_ID = 1001
 
-        const val ROOT_ID = "root"
-        const val NODE_SUBSCRIPTIONS = "subscriptions"
-        const val NODE_RECENT = "recent"
-        const val FEED_PREFIX = "feed:"
-        const val MAX_PAGE_SIZE = 100
+        const val ROOT_ID = AndroidAutoLibrary.ROOT_ID
+        const val NODE_FOR_YOU = AndroidAutoLibrary.NODE_FOR_YOU
+        const val NODE_SUBSCRIPTIONS = AndroidAutoLibrary.NODE_SUBSCRIPTIONS
+        const val NODE_IN_PROGRESS = AndroidAutoLibrary.NODE_IN_PROGRESS
+        const val NODE_DOWNLOADED = AndroidAutoLibrary.NODE_DOWNLOADED
+        const val NODE_RECENT = AndroidAutoLibrary.NODE_RECENT
+        const val FEED_PREFIX = AndroidAutoLibrary.FEED_PREFIX
+        const val MAX_PAGE_SIZE = AndroidAutoLibrary.MAX_PAGE_SIZE
+
+        val SESSION_COMMAND_CYCLE_SPEED: SessionCommand by lazy {
+            SessionCommand(AndroidAutoLibrary.ACTION_CYCLE_SPEED, Bundle())
+        }
+        val SESSION_COMMAND_UNDO_AD_SKIP: SessionCommand by lazy {
+            SessionCommand(AndroidAutoLibrary.ACTION_UNDO_AD_SKIP, Bundle())
+        }
 
         private fun hasCause(t: Throwable?, target: Class<out Throwable>): Boolean {
             var cur = t
@@ -1099,81 +1638,117 @@ class PodsPlaybackService : MediaLibraryService() {
         }
 
         // Nightstand & AntennaPod L browse extras
-        const val EXTRA_PLAYED = "dev.mandel.antennapod.PLAYED"
-        const val EXTRA_POSITION_MS = "dev.mandel.antennapod.POSITION_MS"
-        const val EXTRA_DURATION_MS = "dev.mandel.antennapod.DURATION_MS"
-        // Android Auto completion extras
-        const val EXTRA_COMPLETION_STATUS = "androidx.media.MediaItem.Extras.COMPLETION_STATUS"
-        const val EXTRA_COMPLETION_PERCENTAGE = "androidx.media.MediaItem.Extras.COMPLETION_PERCENTAGE"
+        const val EXTRA_PLAYED = AndroidAutoLibrary.EXTRA_PLAYED
+        const val EXTRA_POSITION_MS = AndroidAutoLibrary.EXTRA_POSITION_MS
+        const val EXTRA_DURATION_MS = AndroidAutoLibrary.EXTRA_DURATION_MS
+        // Verified Media3 1.10.0 Android Auto completion & download extras
+        const val EXTRA_COMPLETION_STATUS = AndroidAutoLibrary.EXTRA_COMPLETION_STATUS
+        const val EXTRA_COMPLETION_PERCENTAGE = AndroidAutoLibrary.EXTRA_COMPLETION_PERCENTAGE
+        const val EXTRA_DOWNLOAD_STATUS = AndroidAutoLibrary.EXTRA_DOWNLOAD_STATUS
 
         @Volatile
         var instance: PodsPlaybackService? = null
             private set
 
-        fun browsableNode(id: String, title: String): MediaItem = MediaItem.Builder()
-            .setMediaId(id)
-            .setMediaMetadata(
-                MediaMetadata.Builder()
-                    .setTitle(title)
-                    .setIsBrowsable(true)
-                    .setIsPlayable(false)
-                    .build(),
-            )
-            .build()
-
-        fun feedToBrowseItem(feed: Feed): MediaItem = MediaItem.Builder()
-            .setMediaId("$FEED_PREFIX${feed.id}")
-            .setMediaMetadata(
-                MediaMetadata.Builder()
-                    .setTitle(feed.title)
-                    .setSubtitle(feed.cadenceSummary.ifBlank { feed.author })
-                    .setAlbumTitle(feed.title)
-                    .setArtist(feed.title)
-                    .setArtworkUri(feed.imageUrl.takeIf { it.isNotBlank() }?.let(Uri::parse))
-                    .setIsBrowsable(true)
-                    .setIsPlayable(false)
-                    .build(),
-            )
-            .build()
-
-        fun buildEpisodeExtras(ep: Episode): Bundle = Bundle().apply {
-            val dur = ep.effectiveDurationMs
-            val status = when {
-                ep.played -> 2
-                ep.positionMs > 0L -> 1
-                else -> 0
-            }
-            putInt(EXTRA_COMPLETION_STATUS, status)
-            if (ep.played) {
-                putDouble(EXTRA_COMPLETION_PERCENTAGE, 1.0)
-            } else if (dur > 0L) {
-                putDouble(EXTRA_COMPLETION_PERCENTAGE, (ep.positionMs.toDouble() / dur.toDouble()).coerceIn(0.0, 1.0))
-            }
-            putBoolean(EXTRA_PLAYED, ep.played)
-            putLong(EXTRA_POSITION_MS, ep.positionMs)
-            putLong(EXTRA_DURATION_MS, dur)
+        fun browsableNode(
+            id: String,
+            title: String,
+            iconUri: Uri? = null,
+            browsableStyle: Int? = null,
+            playableStyle: Int? = null,
+        ): MediaItem {
+            val extras = if (browsableStyle != null || playableStyle != null) {
+                Bundle().apply {
+                    if (browsableStyle != null) {
+                        putInt(MediaConstants.EXTRAS_KEY_CONTENT_STYLE_BROWSABLE, browsableStyle)
+                    }
+                    if (playableStyle != null) {
+                        putInt(MediaConstants.EXTRAS_KEY_CONTENT_STYLE_PLAYABLE, playableStyle)
+                    }
+                }
+            } else null
+            return MediaItem.Builder()
+                .setMediaId(id)
+                .setMediaMetadata(
+                    MediaMetadata.Builder()
+                        .setTitle(title)
+                        .setArtworkUri(iconUri)
+                        .setIsBrowsable(true)
+                        .setIsPlayable(false)
+                        .setExtras(extras)
+                        .build(),
+                )
+                .build()
         }
 
-        fun episodeToBrowseItem(ep: Episode): MediaItem = MediaItem.Builder()
-            .setMediaId(ep.mediaId)
-            .setMediaMetadata(
-                MediaMetadata.Builder()
-                    .setTitle(ep.title)
-                    .setSubtitle(ep.showTitle)
-                    .setAlbumTitle(ep.showTitle)
-                    .setArtist(ep.showTitle)
-                    .setArtworkUri(ep.imageUrl.takeIf { it.isNotBlank() }?.let(Uri::parse))
-                    .setDurationMs(ep.effectiveDurationMs.takeIf { it > 0L })
-                    .setIsBrowsable(false)
-                    .setIsPlayable(ep.mediaUrl.isNotBlank() || !ep.localPath.isNullOrBlank())
-                    .setExtras(buildEpisodeExtras(ep))
-                    .build(),
-            )
-            .build()
+        fun feedToBrowseItem(feed: Feed): MediaItem {
+            val extras = Bundle().apply {
+                putInt(
+                    MediaConstants.EXTRAS_KEY_CONTENT_STYLE_BROWSABLE,
+                    MediaConstants.EXTRAS_VALUE_CONTENT_STYLE_LIST_ITEM,
+                )
+                putInt(
+                    MediaConstants.EXTRAS_KEY_CONTENT_STYLE_PLAYABLE,
+                    MediaConstants.EXTRAS_VALUE_CONTENT_STYLE_LIST_ITEM,
+                )
+            }
+            return MediaItem.Builder()
+                .setMediaId("$FEED_PREFIX${feed.id}")
+                .setMediaMetadata(
+                    MediaMetadata.Builder()
+                        .setTitle(feed.title)
+                        .setSubtitle(feed.cadenceSummary.ifBlank { feed.author })
+                        .setAlbumTitle(feed.title)
+                        .setArtist(feed.title)
+                        .setArtworkUri(PodsArtworkProvider.uriFor(feed.imageUrl, ArtworkCache.TILE))
+                        .setIsBrowsable(true)
+                        .setIsPlayable(false)
+                        .setExtras(extras)
+                        .build(),
+                )
+                .build()
+        }
 
-        fun buildPlayableMediaItem(ep: Episode, feed: Feed?, uri: Uri): MediaItem {
+        fun buildEpisodeExtras(ep: Episode): Bundle = Bundle().apply {
+            val computed = AndroidAutoLibrary.computeEpisodeExtras(ep)
+            putInt(EXTRA_COMPLETION_STATUS, computed.completionStatus)
+            computed.completionPercentage?.let { putDouble(EXTRA_COMPLETION_PERCENTAGE, it) }
+            putLong(EXTRA_DOWNLOAD_STATUS, computed.downloadStatus)
+            putBoolean(EXTRA_PLAYED, computed.played)
+            putLong(EXTRA_POSITION_MS, computed.positionMs)
+            putLong(EXTRA_DURATION_MS, computed.durationMs)
+        }
+
+        fun episodeToBrowseItem(ep: Episode, feed: Feed? = null): MediaItem {
             val showTitle = feed?.title?.takeIf { it.isNotBlank() } ?: ep.showTitle
-            val art = ep.imageUrl.ifBlank { feed?.imageUrl.orEmpty() }
+            val artUri = PodsArtworkProvider.uriFor(
+                AndroidAutoLibrary.resolveArtworkUrl(ep, feed),
+                ArtworkCache.TILE,
+            )
+            return MediaItem.Builder()
+                .setMediaId(ep.mediaId)
+                .setMediaMetadata(
+                    MediaMetadata.Builder()
+                        .setTitle(ep.title)
+                        .setSubtitle(showTitle)
+                        .setAlbumTitle(showTitle)
+                        .setArtist(showTitle)
+                        .setArtworkUri(artUri)
+                        .setDurationMs(ep.effectiveDurationMs.takeIf { it > 0L })
+                        .setIsBrowsable(false)
+                        .setIsPlayable(ep.mediaUrl.isNotBlank() || !ep.localPath.isNullOrBlank())
+                        .setExtras(buildEpisodeExtras(ep))
+                        .build(),
+                )
+                .build()
+        }
+
+        fun buildPlayableMediaItem(ep: Episode, feed: Feed?, uri: Uri?): MediaItem {
+            val showTitle = feed?.title?.takeIf { it.isNotBlank() } ?: ep.showTitle
+            val artUri = PodsArtworkProvider.uriFor(
+                AndroidAutoLibrary.resolveArtworkUrl(ep, feed),
+                ArtworkCache.LARGE,
+            )
             return MediaItem.Builder()
                 .setMediaId(ep.mediaId)
                 .setUri(uri)
@@ -1183,7 +1758,7 @@ class PodsPlaybackService : MediaLibraryService() {
                         .setSubtitle(showTitle)
                         .setAlbumTitle(showTitle) // Exact METADATA_KEY_ALBUM for Nightstand.currentIsPodcast()
                         .setArtist(showTitle)
-                        .setArtworkUri(art.takeIf { it.isNotBlank() }?.let(Uri::parse))
+                        .setArtworkUri(artUri)
                         .setDurationMs(ep.effectiveDurationMs.takeIf { it > 0L })
                         .setIsBrowsable(false)
                         .setIsPlayable(true)

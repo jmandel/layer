@@ -195,6 +195,42 @@ class ArtworkCache private constructor(context: Context) {
     fun loadBlocking(url: String?, timeoutMs: Long = 8_000): Bitmap? =
         if (url.isNullOrBlank()) null else peek(url) ?: runBlocking { withTimeoutOrNull(timeoutMs) { load(url) } }
 
+    /** Disk directory backing cached WebP artwork files. */
+    internal val cacheDirFile: File get() = dir
+
+    /** Returns the cached disk file for [url] at [size] if already present, without I/O decode or network. */
+    fun peekFile(url: String?, size: Int = TILE): File? {
+        if (url.isNullOrBlank()) return null
+        return fileFor(url, size).takeIf { it.exists() && it.length() > 0L }
+    }
+
+    /**
+     * Returns a local WebP file for [url] at [size], fetching on demand with a strict [timeoutMs]
+     * ceiling (cancelling the in-flight HTTP call on timeout) so slow CDNs never stall Android Auto.
+     */
+    fun getCachedFileBlocking(
+        url: String?,
+        size: Int = TILE,
+        timeoutMs: Long = PROVIDER_TIMEOUT_MS,
+    ): File? {
+        if (url.isNullOrBlank()) return null
+        peekFile(url, size)?.let { return it }
+        val bmp = runBlocking {
+            withTimeoutOrNull(timeoutMs) { load(url, size) }
+        }
+        peekFile(url, size)?.let { return it }
+        if (bmp != null) {
+            val file = fileFor(url, size)
+            runCatching {
+                val tmp = File(dir, file.name + ".part")
+                tmp.outputStream().use { bmp.compress(WEBP, 88, it) }
+                tmp.renameTo(file)
+            }
+            return file.takeIf { it.exists() && it.length() > 0L }
+        }
+        return null
+    }
+
     private fun key(url: String, size: Int) = if (size == SIZE) url else "$size:$url"
 
     private fun fetch(url: String, size: Int, callRef: AtomicReference<Call?>): Bitmap? {
@@ -317,6 +353,8 @@ class ArtworkCache private constructor(context: Context) {
         const val TILE = 360
         /** The full player's art (about 66% of a phone's width). */
         const val LARGE = 720
+        /** Strict on-demand fetch ceiling for ContentProvider / Android Auto artwork requests. */
+        const val PROVIDER_TIMEOUT_MS = 5_000L
         private const val RETRY_AFTER_MS = 10 * 60_000L
         private const val PREFETCH_PARALLELISM = 3
 

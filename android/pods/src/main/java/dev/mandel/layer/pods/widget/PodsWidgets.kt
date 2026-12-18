@@ -157,6 +157,7 @@ object PodsWidgets {
                 Resolved(p.feed ?: e?.let { c.getFeedSnapshot(it.feedId) }, e)
             }
             PlayTarget.Suggested -> c.getTopSuggestedSnapshot(1).firstOrNull().let { Resolved(it?.feed, it?.episode) }
+            is PlayTarget.Search -> Resolved(null, null)
         }
     }
 
@@ -164,6 +165,7 @@ object PodsWidgets {
         is PlayTarget.Latest -> "Latest"
         is PlayTarget.NextUnplayed -> "Next unplayed"
         is PlayTarget.SpecificEpisode -> "Episode"
+        is PlayTarget.Search -> t.query.ifBlank { "Search" }
         PlayTarget.Resume -> "Resume"
         PlayTarget.Suggested -> "Suggested now"
     }

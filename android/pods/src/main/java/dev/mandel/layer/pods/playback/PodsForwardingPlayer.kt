@@ -20,8 +20,8 @@ import dev.mandel.adcut.media3.AdSkipController
 class PodsForwardingPlayer(
     player: Player,
     private val adSkipController: AdSkipController? = null,
-    private val onExternalMediaItemSelected: ((mediaId: String, startPositionMs: Long) -> Boolean)? = null,
-    private val onExternalPlay: (() -> Unit)? = null,
+    private val onExternalMediaItemSelected: ((mediaId: String, startPositionMs: Long, playWhenReady: Boolean) -> Boolean)? = null,
+    private val onExternalPlay: (() -> Boolean)? = null,
     private val onExternalPause: (() -> Unit)? = null,
 ) : ForwardingPlayer(player) {
 
@@ -41,7 +41,7 @@ class PodsForwardingPlayer(
     ) {
         val target = mediaItems.getOrNull(startIndex.coerceAtLeast(0))
         if (target != null && onExternalMediaItemSelected != null) {
-            if (onExternalMediaItemSelected.invoke(target.mediaId, startPositionMs)) {
+            if (onExternalMediaItemSelected.invoke(target.mediaId, startPositionMs, super.getPlayWhenReady())) {
                 return
             }
         }
@@ -52,7 +52,7 @@ class PodsForwardingPlayer(
         val target = mediaItems.firstOrNull()
         if (target != null && onExternalMediaItemSelected != null) {
             val pos = if (resetPosition) 0L else C.TIME_UNSET
-            if (onExternalMediaItemSelected.invoke(target.mediaId, pos)) {
+            if (onExternalMediaItemSelected.invoke(target.mediaId, pos, super.getPlayWhenReady())) {
                 return
             }
         }
@@ -60,14 +60,18 @@ class PodsForwardingPlayer(
     }
 
     override fun setMediaItem(mediaItem: MediaItem, startPositionMs: Long) {
-        if (onExternalMediaItemSelected != null && onExternalMediaItemSelected.invoke(mediaItem.mediaId, startPositionMs)) {
+        if (onExternalMediaItemSelected != null &&
+            onExternalMediaItemSelected.invoke(mediaItem.mediaId, startPositionMs, super.getPlayWhenReady())
+        ) {
             return
         }
         super.setMediaItem(mediaItem, startPositionMs)
     }
 
     override fun play() {
-        onExternalPlay?.invoke()
+        if (onExternalPlay?.invoke() == true) {
+            return
+        }
         super.play()
     }
 
@@ -80,8 +84,8 @@ class PodsForwardingPlayer(
     override fun setPlayWhenReady(playWhenReady: Boolean) {
         if (!playWhenReady) {
             onExternalPause?.invoke()
-        } else {
-            onExternalPlay?.invoke()
+        } else if (onExternalPlay?.invoke() == true) {
+            return
         }
         super.setPlayWhenReady(playWhenReady)
     }

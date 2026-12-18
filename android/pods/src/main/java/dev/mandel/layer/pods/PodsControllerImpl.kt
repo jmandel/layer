@@ -671,6 +671,7 @@ class PodsControllerImpl(
             val top = _predictionsState.value.predictions.firstOrNull()
             top?.episode to top?.feed
         }
+        is PlayTarget.Search -> null to null
         is PlayTarget.Latest, is PlayTarget.NextUnplayed -> {
             val feedId = when (target) {
                 is PlayTarget.Latest -> target.feedId

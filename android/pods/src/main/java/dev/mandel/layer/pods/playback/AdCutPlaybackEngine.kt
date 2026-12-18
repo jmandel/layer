@@ -31,6 +31,7 @@ import dev.mandel.antennapod.adcut.Mp3FrameIndex
 import dev.mandel.antennapod.adcut.StreamingMp3Analyzer
 import dev.mandel.layer.pods.model.AdCutSegment
 import dev.mandel.layer.pods.model.Episode
+import dev.mandel.layer.pods.model.Feed
 import dev.mandel.layer.pods.model.FeedPrefs
 import dev.mandel.layer.pods.model.UserAgentMode
 import okhttp3.Call
@@ -116,6 +117,7 @@ class AdCutPlaybackEngine(
     override fun createMediaSource(
         context: Context,
         episode: Episode,
+        feed: Feed?,
         prefs: FeedPrefs,
         cachedEditMapJson: String?,
         dataSourceFactory: DataSource.Factory,
@@ -123,6 +125,7 @@ class AdCutPlaybackEngine(
         onPlanUpdated: (AdCutPlan) -> Unit,
         onStageChanged: (PlaybackLoadStage) -> Unit,
         isCancelled: () -> Boolean,
+        mediaItem: MediaItem?,
     ): MediaSource? {
         if (isCancelled()) return null
         val localFile = episode.localPath?.let(::File)?.takeIf { it.exists() && it.length() > 0L }
@@ -130,22 +133,26 @@ class AdCutPlaybackEngine(
             createLocalFileMediaSource(
                 file = localFile,
                 episode = episode,
+                feed = feed,
                 prefs = prefs,
                 cachedEditMapJson = cachedEditMapJson,
                 dataSourceFactory = dataSourceFactory,
                 onPlanUpdated = onPlanUpdated,
                 onStageChanged = onStageChanged,
                 isCancelled = isCancelled,
+                prebuiltMediaItem = mediaItem,
             )
         } else if (episode.mediaUrl.startsWith("http")) {
             createStreamMediaSource(
                 episode = episode,
+                feed = feed,
                 prefs = prefs,
                 passthroughFactory = dataSourceFactory,
                 onProbingChanged = onProbingChanged,
                 onPlanUpdated = onPlanUpdated,
                 onStageChanged = onStageChanged,
                 isCancelled = isCancelled,
+                prebuiltMediaItem = mediaItem,
             )
         } else {
             null
@@ -155,12 +162,14 @@ class AdCutPlaybackEngine(
     private fun createLocalFileMediaSource(
         file: File,
         episode: Episode,
+        feed: Feed?,
         prefs: FeedPrefs,
         cachedEditMapJson: String?,
         dataSourceFactory: DataSource.Factory,
         onPlanUpdated: (AdCutPlan) -> Unit,
         onStageChanged: (PlaybackLoadStage) -> Unit,
         isCancelled: () -> Boolean,
+        prebuiltMediaItem: MediaItem?,
     ): MediaSource {
         val uri = Uri.fromFile(file)
         val uriStr = uri.toString()
@@ -200,19 +209,21 @@ class AdCutPlaybackEngine(
             estimatedDurationUsSupplier = { estDurUsRef[0] },
             seekIndexSupplier = { localIndexRef[0] },
         )
-        val mediaItem = PodsPlaybackService.buildPlayableMediaItem(episode, null, uri)
+        val mediaItem = resolveMediaItemForSource(episode, feed, uri, prebuiltMediaItem)
         return ProgressiveMediaSource.Factory(dataSourceFactory, extractorsFactory)
             .createMediaSource(mediaItem)
     }
 
     private fun createStreamMediaSource(
         episode: Episode,
+        feed: Feed?,
         prefs: FeedPrefs,
         passthroughFactory: DataSource.Factory,
         onProbingChanged: (Boolean) -> Unit,
         onPlanUpdated: (AdCutPlan) -> Unit,
         onStageChanged: (PlaybackLoadStage) -> Unit,
         isCancelled: () -> Boolean,
+        prebuiltMediaItem: MediaItem?,
     ): MediaSource {
         val url = episode.mediaUrl
         val uri = Uri.parse(url)
@@ -296,7 +307,7 @@ class AdCutPlaybackEngine(
                 }
             },
         )
-        val mediaItem = PodsPlaybackService.buildPlayableMediaItem(episode, null, uri)
+        val mediaItem = resolveMediaItemForSource(episode, feed, uri, prebuiltMediaItem)
         return ProgressiveMediaSource.Factory(streamDataSourceFactory, extractorsFactory)
             .createMediaSource(mediaItem)
     }
@@ -611,6 +622,21 @@ class AdCutPlaybackEngine(
         private const val TAG = "PodsAdCut"
         private const val KEEP_STREAM_FILES = 3
         private const val SEEK_STATUS_DELAY_MS = 150L
+
+        /**
+         * Preserves full episode + feed fallback metadata (including show cover artwork when an
+         * episode has no per-episode `<itunes:image>`) when constructing the ad-cut [MediaSource].
+         */
+        fun resolveMediaItemForSource(
+            episode: Episode,
+            feed: Feed?,
+            uri: Uri?,
+            prebuiltMediaItem: MediaItem? = null,
+        ): MediaItem = if (prebuiltMediaItem != null) {
+            prebuiltMediaItem.buildUpon().setUri(uri).build()
+        } else {
+            PodsPlaybackService.buildPlayableMediaItem(episode, feed, uri)
+        }
 
         /** Sidecar `.adcut.json` path storing the settled [EditMap] next to a downloaded audio file. */
         fun sidecarFor(audioFile: File): File =

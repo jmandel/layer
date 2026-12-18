@@ -11,6 +11,7 @@ sealed interface PlayTarget {
     data class Latest(val feedId: String) : PlayTarget
     data class NextUnplayed(val feedId: String) : PlayTarget
     data class SpecificEpisode(val feedId: String, val episodeId: String) : PlayTarget
+    data class Search(val query: String) : PlayTarget
     data object Resume : PlayTarget
     data object Suggested : PlayTarget
 
@@ -18,6 +19,7 @@ sealed interface PlayTarget {
         is Latest -> "latest:$feedId"
         is NextUnplayed -> "next:$feedId"
         is SpecificEpisode -> "ep:$feedId:$episodeId"
+        is Search -> "search:$query"
         Resume -> "resume"
         Suggested -> "suggested"
     }
@@ -39,6 +41,10 @@ sealed interface PlayTarget {
                 raw == "suggested" -> Suggested
                 raw.startsWith("latest:") -> raw.removePrefix("latest:").takeIf { it.isNotEmpty() }?.let(::Latest)
                 raw.startsWith("next:") -> raw.removePrefix("next:").takeIf { it.isNotEmpty() }?.let(::NextUnplayed)
+                raw.startsWith("search:") -> {
+                    val q = raw.removePrefix("search:").trim()
+                    if (q.isEmpty()) Resume else Search(q)
+                }
                 raw.startsWith("ep:") -> {
                     val parts = raw.removePrefix("ep:").split(":", limit = 2)
                     if (parts.size == 2 && parts[0].isNotEmpty() && parts[1].isNotEmpty()) {

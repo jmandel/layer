@@ -1,11 +1,13 @@
 package dev.mandel.layer.pods.ui
 
+import android.app.SearchManager
 import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.provider.MediaStore
 import android.view.MotionEvent
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -69,6 +71,10 @@ class MainActivity : ComponentActivity() {
             PlayTarget.ACTION_PLAY_TARGET -> PlayTarget.decode(intent.getStringExtra(PlayTarget.EXTRA_TARGET))?.let {
                 controller.play(it)
                 if (it is PlayTarget.Latest) PodsShortcuts.reportUsed(this, it.feedId)
+            }
+            MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH -> {
+                val query = intent.getStringExtra(SearchManager.QUERY)?.trim().orEmpty()
+                controller.play(if (query.isEmpty()) PlayTarget.Resume else PlayTarget.Search(query))
             }
             Intent.ACTION_VIEW -> intent.data?.let { subscribeLink(it) }
         }

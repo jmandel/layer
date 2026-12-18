@@ -24,6 +24,14 @@
             android:name="dev.mandel.layer.namespaces"
             android:value="pods.,_meta.coll/pods." />
 
+        <!-- Android Auto media app declaration & monochrome car notification icon -->
+        <meta-data
+            android:name="com.google.android.gms.car.application"
+            android:resource="@xml/automotive_app_desc" />
+        <meta-data
+            android:name="com.google.android.gms.car.notification.SmallIcon"
+            android:resource="@drawable/ic_pods_notification" />
+
         <activity
             android:name=".ui.MainActivity"
             android:exported="true"
@@ -44,7 +52,18 @@
                 <action android:name="dev.mandel.layer.pods.ACTION_PLAY_TARGET" />
                 <category android:name="android.intent.category.DEFAULT" />
             </intent-filter>
+            <intent-filter>
+                <action android:name="android.media.action.MEDIA_PLAY_FROM_SEARCH" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
         </activity>
+
+        <!-- Read-only artwork provider serving cached WebP artwork via opaque SHA-256 hash URIs -->
+        <provider
+            android:name=".art.PodsArtworkProvider"
+            android:authorities="dev.mandel.layer.pods.artwork"
+            android:exported="true"
+            android:grantUriPermissions="true" />
 
         <activity
             android:name=".widget.ShowTileConfigActivity"

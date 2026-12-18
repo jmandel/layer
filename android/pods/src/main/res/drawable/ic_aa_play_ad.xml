@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Monochrome 24dp Android Auto transport icon: Undo ad skip / play skipped ad. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M12.5,8 C9.85,8 7.45,8.99 5.60,10.60 L2,7 V16 H11 L7.38,12.38 C8.77,11.22 10.54,10.50 12.5,10.50 C16.04,10.50 19.05,12.81 20.10,16 L22.47,15.22 C21.08,11.03 17.15,8 12.5,8 Z" />
+</vector>

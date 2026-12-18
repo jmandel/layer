@@ -167,6 +167,38 @@ class PlaybackSessionCoordinator {
     /** Called when an external MediaSession client (Bluetooth/notification/Auto) pauses playback. */
     fun onExternalPause(): Long = pauseImmediately()
 
+    /**
+     * Hydrates paused episode metadata (e.g. `onPlaybackResumption(isForPlayback = false)` or
+     * `prepareFromMediaId`) WITHOUT marking playback as desired/playing.
+     */
+    fun onMetadataHydrated(
+        episode: Episode,
+        feed: Feed?,
+        chapters: List<Chapter> = emptyList(),
+        startPositionOverrideMs: Long? = null,
+    ) = synchronized(lock) {
+        if (desiredPlaying) return
+        val pos = startPositionOverrideMs?.coerceAtLeast(0L)
+            ?: if (episode.played) 0L else episode.positionMs.coerceAtLeast(0L)
+        val dur = episode.effectiveDurationMs
+        _state.update { cur ->
+            cur.copy(
+                episode = episode.copy(positionMs = pos, programmeDurationMs = dur),
+                feed = feed ?: cur.feed,
+                isPlaying = false,
+                isBuffering = false,
+                isLoading = false,
+                statusText = null,
+                positionMs = pos,
+                durationMs = dur,
+                chapters = chapters,
+                adCutCount = episode.adCutCount,
+                adCutTotalMs = episode.adCutTotalMs,
+                error = null,
+            )
+        }
+    }
+
     /** Advances live loading status text if [seq] is still active (or updates SEEKING even when paused). */
     fun onLoadStage(seq: Long, stage: PlaybackLoadStage) = synchronized(lock) {
         if (stage == PlaybackLoadStage.SEEKING) {

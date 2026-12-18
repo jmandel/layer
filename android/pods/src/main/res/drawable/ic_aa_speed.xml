@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Monochrome 24dp Android Auto transport icon: Playback speed gauge. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M20.38,8.57 L19.15,10.43 C19.69,11.50 20.0,12.71 20.0,14.0 C20.0,15.10 19.78,16.15 19.38,17.10 H4.62 C4.22,16.15 4.0,15.10 4.0,14.0 C4.0,9.58 7.58,6.0 12.0,6.0 C13.68,6.0 15.23,6.52 16.52,7.40 L17.90,5.80 C16.22,4.66 14.19,4.0 12.0,4.0 C6.48,4.0 2.0,8.48 2.0,14.0 C2.0,15.86 2.51,17.60 3.40,19.10 H20.60 C21.49,17.60 22.0,15.86 22.0,14.0 C22.0,12.01 21.42,10.15 20.38,8.57 Z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M10.59,15.41 C11.37,16.20 12.63,16.20 13.41,15.41 L19.07,6.93 L10.59,12.59 C9.80,13.37 9.80,14.63 10.59,15.41 Z" />
+</vector>
