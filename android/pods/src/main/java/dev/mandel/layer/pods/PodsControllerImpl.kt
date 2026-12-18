@@ -8,11 +8,13 @@ import android.os.Looper
 import androidx.core.content.ContextCompat
 import dev.mandel.layer.client.LayerClient
 import dev.mandel.layer.client.LayerSession
+import dev.mandel.layer.pods.db.FeedShellInput
 import dev.mandel.layer.pods.db.PodsLocalPrefs
 import dev.mandel.layer.pods.db.PodsRepository
 import dev.mandel.layer.pods.download.EpisodeDownloader
 import dev.mandel.layer.pods.download.PredictiveCacheManager
 import dev.mandel.layer.pods.model.Episode
+import dev.mandel.layer.pods.model.EpisodeDisplayPrefs
 import dev.mandel.layer.pods.model.Feed
 import dev.mandel.layer.pods.model.FeedPrefs
 import dev.mandel.layer.pods.model.FeedSortMode
@@ -39,7 +41,10 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.filterNot
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -80,15 +85,24 @@ class PodsControllerImpl(
     private val _archivedFeeds = MutableStateFlow<List<Feed>>(emptyList())
     override val archivedFeeds: StateFlow<List<Feed>> = _archivedFeeds.asStateFlow()
 
+    private val _episodeDisplayPrefs = MutableStateFlow(localPrefs.episodeDisplayPrefs)
+    override val episodeDisplayPrefs: StateFlow<EpisodeDisplayPrefs> = _episodeDisplayPrefs.asStateFlow()
+
     init {
         scope.launch {
             reloadSnapshots()
+            val unfetched = repo.getUnfetchedFeedIds()
+            if (unfetched.isNotEmpty() && !refreshEngine.progress.value.active) {
+                refreshFeedIds(unfetched)
+            }
         }
         scope.launch {
-            repo.changes.collect { tables ->
-                if (tables.size == 1 && PodsRepository.TABLE_DOWNLOAD_PROGRESS in tables) return@collect
-                reloadSnapshots()
-            }
+            repo.changes
+                .filterNot { tables -> tables.size == 1 && PodsRepository.TABLE_DOWNLOAD_PROGRESS in tables }
+                .conflate()
+                .collect {
+                    reloadSnapshots()
+                }
         }
         scope.launch {
             combine(refreshEngine.progress, downloader.progress, layerSync.state) { r, d, s ->
@@ -155,18 +169,23 @@ class PodsControllerImpl(
 
     override fun observeShow(feedId: String): Flow<ShowDetailState?> =
         combine(
-            repo.changes.onStart { emit(emptySet()) },
+            repo.changes.onStart { emit(emptySet()) }.conflate(),
+            refreshEngine.feedStates.map { it[feedId] }.distinctUntilChanged(),
             refreshEngine.progress,
-        ) { _, rp ->
+        ) { _, feedFetch, rp ->
             withContext(Dispatchers.IO) {
                 val feed = repo.getFeed(feedId) ?: return@withContext null
                 val prefs = repo.getFeedPrefs(feedId)
                 val eps = repo.getEpisodesForFeed(feedId, limit = 1000)
+                val isRefreshing = feedFetch?.isRefreshing == true ||
+                    (rp.active && rp.currentTitle == feed.title)
+                val lastFetchError = if (isRefreshing) null else (feedFetch?.lastFetchError ?: feed.lastError)
                 ShowDetailState(
                     feed = feed,
                     prefs = prefs,
                     episodes = eps,
-                    isRefreshing = rp.active && (rp.currentTitle == null || rp.currentTitle == feed.title),
+                    isRefreshing = isRefreshing,
+                    lastFetchError = lastFetchError,
                 )
             }
         }.distinctUntilChanged()
@@ -216,6 +235,12 @@ class PodsControllerImpl(
     override fun setFeedViewMode(mode: FeedViewMode) {
         localPrefs.feedViewMode = mode
         _homeState.update { it.copy(viewMode = mode) }
+    }
+
+    override fun setEpisodeDisplayPrefs(prefs: EpisodeDisplayPrefs) {
+        val normalized = prefs.copy(descriptionLines = prefs.descriptionLines.coerceIn(0, 3))
+        localPrefs.episodeDisplayPrefs = normalized
+        _episodeDisplayPrefs.value = normalized
     }
 
     // -------------------------------------------------------------------------
@@ -434,8 +459,12 @@ class PodsControllerImpl(
         }
     }
 
+    override fun ensureFeedLoaded(feedId: String) {
+        scope.launch { refreshEngine.ensureFeedLoaded(feedId) }
+    }
+
     override fun refreshFeed(feedId: String) {
-        scope.launch { refreshEngine.refreshFeeds(listOf(feedId)) }
+        scope.launch { refreshEngine.refreshSingleFeed(feedId) }
     }
 
     override fun updateFeedPrefs(prefs: FeedPrefs) {
@@ -476,7 +505,7 @@ class PodsControllerImpl(
             val res = runCatching {
                 val normalized = normalizeFeedUrl(url)
                 val feed = repo.upsertFeedShell(url = normalized, title = normalized)
-                refreshEngine.refreshFeeds(listOf(feed.id))
+                refreshEngine.refreshSingleFeed(feed.id)
                 layerSync.schedulePass()
                 repo.getFeed(feed.id) ?: feed
             }
@@ -488,9 +517,10 @@ class PodsControllerImpl(
         scope.launch {
             val res = runCatching {
                 val entries = OpmlParser.parseOpml(xmlContent)
-                val ids = entries.map { e -> repo.upsertFeedShell(e.url, e.title).id }
+                repo.upsertFeedShellsBatch(entries.map { FeedShellInput(it.url, it.title) })
+                val ids = entries.map { Keys.feed(it.url) }.distinct()
                 layerSync.schedulePass()
-                if (ids.isNotEmpty()) refreshEngine.refreshFeeds(ids)
+                if (ids.isNotEmpty()) refreshFeedIds(ids)
                 ids.size
             }
             main.post { onResult(res) }
@@ -501,9 +531,10 @@ class PodsControllerImpl(
         scope.launch {
             val res = runCatching {
                 val entries = OpmlParser.parseTsv(tsvContent)
-                val ids = entries.map { e -> repo.upsertFeedShell(e.url, e.title).id }
+                repo.upsertFeedShellsBatch(entries.map { FeedShellInput(it.url, it.title) })
+                val ids = entries.map { Keys.feed(it.url) }.distinct()
                 layerSync.schedulePass()
-                if (ids.isNotEmpty()) refreshEngine.refreshFeeds(ids)
+                if (ids.isNotEmpty()) refreshFeedIds(ids)
                 ids.size
             }
             main.post { onResult(res) }

@@ -160,7 +160,12 @@ data class Episode(
     val adCutTotalMs: Long = 0L,
     val inQueue: Boolean = false,
     val queueIndex: Int = -1,
+    val season: Int? = null,
+    val episodeNumber: Int? = null,
 ) {
+    /** Plain-text cleaned episode description snippet (alias for [summary]). */
+    val description: String get() = summary
+
     /** Effective duration in ms: prefers settled ad-free programme duration when known. */
     val effectiveDurationMs: Long get() = if (programmeDurationMs > 0L) programmeDurationMs else durationMs
 
@@ -293,9 +298,25 @@ data class HomeState(
     val totalFeedCount: Int = 0,
 )
 
+data class EpisodeDisplayPrefs(
+    val showDate: Boolean = true,
+    val showDuration: Boolean = true,
+    val descriptionLines: Int = 2, // 0 (off), 1, 2, or 3
+    val showEpisodeArt: Boolean = true,
+    val showEpisodeNumber: Boolean = false,
+    val showFileSize: Boolean = false,
+    val showAdCutCount: Boolean = true,
+)
+
+data class FeedFetchState(
+    val isRefreshing: Boolean = false,
+    val lastFetchError: String? = null,
+)
+
 data class ShowDetailState(
     val feed: Feed,
     val prefs: FeedPrefs,
     val episodes: List<Episode>,
     val isRefreshing: Boolean = false,
+    val lastFetchError: String? = null,
 )

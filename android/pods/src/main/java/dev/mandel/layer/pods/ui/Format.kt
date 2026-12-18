@@ -2,8 +2,10 @@ package dev.mandel.layer.pods.ui
 
 import dev.mandel.layer.pods.model.DownloadState
 import dev.mandel.layer.pods.model.Episode
+import dev.mandel.layer.pods.model.EpisodeDisplayPrefs
 import dev.mandel.layer.pods.model.Feed
 import dev.mandel.layer.pods.model.FeedSortMode
+import dev.mandel.layer.pods.model.HomeState
 import dev.mandel.layer.pods.model.PredictedEpisode
 import dev.mandel.layer.pods.model.PredictiveCacheStatus
 import java.text.NumberFormat
@@ -12,6 +14,12 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 import kotlin.math.roundToInt
+
+/** The show page body: the episode list, or why there isn't one. */
+enum class ShowBody { LIST, LOADING, ERROR, EMPTY }
+
+/** The home status line: [busy] lines are progress; [action] is a one-tap fix ("Retry", "Refresh"). */
+data class HomeStatus(val text: String, val action: String? = null, val busy: Boolean = false)
 
 /**
  * The words on screen, as pure functions of the model (no Android, unit-tested
@@ -126,9 +134,14 @@ object Fmt {
 
     private val EPS_SUFFIX = Regex("""\s*·\s*[\d,.\u00a0]+\s*(eps|episodes)\s*$""")
 
-    /** Episode row second line: "Dec 17 · 42 min" / "40% · 25 min left" / "Played · Dec 2", plus download state. */
-    fun episodeMeta(ep: Episode, now: Long, zone: ZoneId = ZoneId.systemDefault()): String {
+    /**
+     * Episode row second line: "Dec 17 · 42 min" / "40% · 25 min left" / "Played · Dec 2", plus download state.
+     * [display] (global Episode display prefs) adds "S2 E14" and "48 MB", and can drop the date, duration
+     * or ads count; progress and download state always show, since they say what a tap will do.
+     */
+    fun episodeMeta(ep: Episode, now: Long, zone: ZoneId = ZoneId.systemDefault(), display: EpisodeDisplayPrefs = EpisodeDisplayPrefs()): String {
         val parts = mutableListOf<String>()
+        if (display.showEpisodeNumber) episodeNumber(ep.season, ep.episodeNumber).takeIf { it.isNotEmpty() }?.let { parts += it }
         when {
             ep.downloadState == DownloadState.DOWNLOADING -> parts += "Downloading ${percent(ep.downloadProgress)}"
             ep.downloadState == DownloadState.QUEUED -> parts += "Waiting to download"
@@ -137,16 +150,31 @@ object Fmt {
         when {
             ep.isInProgress -> {
                 parts += progress(ep.progressFraction)
-                left(ep).takeIf { it.isNotEmpty() }?.let { parts += it }
+                if (display.showDuration) left(ep).takeIf { it.isNotEmpty() }?.let { parts += it }
             }
             else -> {
-                if (ep.publishedAt > 0) parts += ago(ep.publishedAt, now, zone)
-                words(ep.effectiveDurationMs).takeIf { it.isNotEmpty() }?.let { parts += it }
+                if (display.showDate && ep.publishedAt > 0) parts += ago(ep.publishedAt, now, zone)
+                if (display.showDuration) words(ep.effectiveDurationMs).takeIf { it.isNotEmpty() }?.let { parts += it }
                 if (ep.played) parts += "Played"
             }
         }
-        if (ep.adCutCount > 0) parts += adsShort(ep.adCutCount)
+        if (display.showFileSize && ep.fileSizeBytes > 0) parts += bytes(ep.fileSizeBytes)
+        if (display.showAdCutCount && ep.adCutCount > 0) parts += adsShort(ep.adCutCount)
         return parts.joinToString(" · ")
+    }
+
+    /** "S2 E14", "E14", "S3" (season only), or "" when the feed numbers nothing. */
+    fun episodeNumber(season: Int?, number: Int?): String {
+        val s = season?.takeIf { it > 0 }
+        val n = number?.takeIf { it > 0 }
+        return listOfNotNull(s?.let { "S$it" }, n?.let { "E$it" }).joinToString(" ")
+    }
+
+    /** Episode display sheet: "Off", "1 line", "2 lines", "3 lines". */
+    fun descriptionLines(n: Int): String = when {
+        n <= 0 -> "Off"
+        n == 1 -> "1 line"
+        else -> "$n lines"
     }
 
     fun adsShort(n: Int) = if (n == 1) "1 ad removed" else "$n ads removed"
@@ -221,6 +249,58 @@ object Fmt {
         ep.isAutoCached -> "Auto-cached, plays offline"
         ep.isPinnedDownload || ep.downloadState == DownloadState.DOWNLOADED -> "Downloaded, plays offline"
         else -> "Streams"
+    }
+
+    /** A feed's address as people say it: "feeds.npr.org" (no scheme, no "www."); "" if unparseable. */
+    fun host(url: String): String {
+        val h = runCatching { java.net.URI(url.trim()).host }.getOrNull()
+            ?: url.trim().substringAfter("://", "").substringBefore('/').substringBefore('?')
+        return h.lowercase().removePrefix("www.")
+    }
+
+    /** What the show page body is, once [episodes] is known. Errors beat "never fetched", or a failed first fetch would spin forever. */
+    fun showBody(episodes: Int, refreshing: Boolean, fetchedAt: Long, error: String?): ShowBody = when {
+        episodes > 0 -> ShowBody.LIST
+        refreshing -> ShowBody.LOADING
+        error != null -> ShowBody.ERROR
+        fetchedAt <= 0L -> ShowBody.LOADING
+        else -> ShowBody.EMPTY
+    }
+
+    /** One line for a fetch failure: first line only, no exception class prefix, at most ~80 chars. */
+    fun fetchError(e: String): String {
+        val line = e.lineSequence().firstOrNull { it.isNotBlank() }?.trim().orEmpty()
+        val msg = line.replace(Regex("""^([a-z]+\.)+[A-Za-z]*(Exception|Error):\s*"""), "").ifBlank { "Unknown error" }
+        return if (msg.length > 80) msg.take(79).trimEnd() + "…" else msg
+    }
+
+    /**
+     * The line under the home hairline: live refresh progress first ("Fetching feeds · 12 / 79 · Up First"),
+     * then problems (offline, failed refresh), then shows that have never loaded. Null when all is well.
+     */
+    fun homeStatus(home: HomeState, now: Long, zone: ZoneId = ZoneId.systemDefault()): HomeStatus? {
+        val r = home.refresh
+        val s = home.sync
+        val unfetched = home.feeds.count { it.lastRefreshAt <= 0L }
+        return when {
+            r.active -> HomeStatus(
+                listOfNotNull(
+                    "Fetching feeds",
+                    if (r.total > 0) "${count(r.completed.coerceIn(0, r.total))} / ${count(r.total)}" else null,
+                    r.currentTitle?.takeIf { it.isNotBlank() },
+                ).joinToString(" · ") + if (r.total <= 0 && r.currentTitle.isNullOrBlank()) "…" else "",
+                busy = true,
+            )
+            s.granted && s.stale -> HomeStatus(
+                "Offline · last synced " + if (s.lastOkAt <= 0L) "never" else ago(s.lastOkAt, now, zone).let { if (it == "now") "just now" else if (now - s.lastOkAt < 7 * DAY) "$it ago" else it },
+            )
+            r.lastError != null -> HomeStatus("Couldn't refresh · " + fetchError(r.lastError), action = "Retry")
+            unfetched > 0 -> HomeStatus(
+                (if (unfetched == 1) "1 show hasn't" else "${count(unfetched)} shows haven't") + " loaded yet",
+                action = "Refresh",
+            )
+            else -> null
+        }
     }
 
     /** Speed chip: "1×", "1.2×". */

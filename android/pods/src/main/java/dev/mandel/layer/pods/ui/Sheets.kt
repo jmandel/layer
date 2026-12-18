@@ -79,6 +79,16 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.text.HtmlCompat
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.Surface
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import dev.mandel.layer.pods.model.EpisodeDisplayPrefs
 import dev.mandel.layer.pods.BuildConfig
 import dev.mandel.layer.pods.model.AutoDeletePolicy
 import dev.mandel.layer.pods.model.DownloadState
@@ -174,14 +184,20 @@ fun EpisodeSheet(a: Actions, ep: Episode, fromShow: Boolean, predicted: Boolean 
     }
 }
 
-/** Per-show settings: four rows, then the show's own actions. */
+/**
+ * The show page's one ⚙: "This show" (four per-show rows), then
+ * "All shows · Episode display" (global, with a live preview row, and
+ * the list behind updates as you toggle), then the show's own actions.
+ * Episode display lives only here, next to the episodes it changes.
+ */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ShowSettingsSheet(a: Actions, feedId: String) {
     val ctx = LocalContext.current
     val state by remember(feedId) { a.c.observeShow(feedId) }.collectAsState(null)
     val s = state
-    ModalBottomSheet(onDismissRequest = { a.dismiss() }) {
+    // A light scrim, so display changes are visible on the list behind the sheet.
+    ModalBottomSheet(onDismissRequest = { a.dismiss() }, scrimColor = MaterialTheme.colorScheme.scrim.copy(alpha = 0.16f)) {
         if (s == null) { Spacer(Modifier.height(120.dp)); return@ModalBottomSheet }
         var prefs by remember(s.prefs) { mutableStateOf(s.prefs) }
         fun set(p: FeedPrefs) { prefs = p; a.c.updateFeedPrefs(p) }
@@ -196,7 +212,7 @@ fun ShowSettingsSheet(a: Actions, feedId: String) {
                     }
                 }
             }
-            Spacer(Modifier.height(8.dp))
+            SectionLabel("This show")
 
             // 1. Auto-download · keep N
             SettingRow("Download new episodes", if (prefs.autoDownload) "Keep the latest ${prefs.keepCount}" else "Stream until you download", prefs.autoDownload, { set(prefs.copy(autoDownload = it)) }) {
@@ -245,8 +261,12 @@ fun ShowSettingsSheet(a: Actions, feedId: String) {
                 prefs.pinnedExactWake, { set(prefs.copy(pinnedExactWake = it)) },
             )
 
+            HorizontalDivider(Modifier.padding(top = 8.dp))
+            SectionLabel("All shows", "Episode display")
+            EpisodeDisplaySection(a, s.episodes.firstOrNull { !it.played } ?: s.episodes.firstOrNull(), s.feed.imageUrl, s.feed.title)
+
+            // Checking for new episodes is the ⟳ in the show's header; it isn't repeated here.
             HorizontalDivider(Modifier.padding(vertical = 8.dp))
-            SheetItem(Icons.Filled.Refresh, "Check for new episodes") { a.c.refreshFeed(feedId); a.dismiss() }
             SheetItem(Icons.Filled.AddToHomeScreen, "Pin to home screen", "One tap plays the latest episode") {
                 if (!PodsShortcuts.requestPin(ctx, s.feed)) a.snack("This launcher can't pin shortcuts")
                 a.dismiss()
@@ -264,6 +284,65 @@ fun ShowSettingsSheet(a: Actions, feedId: String) {
                 if ((a.vm.top as? Screen.Show)?.feedId == feedId) a.vm.back()
                 a.snack("Unsubscribed from ${s.feed.title}", "Undo") { a.c.restoreFeed(feedId) }
             }
+        }
+    }
+}
+
+@Composable
+private fun SectionLabel(title: String, detail: String? = null) = Row(Modifier.padding(start = 24.dp, end = 24.dp, top = 12.dp, bottom = 4.dp)) {
+    Text(title, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+    if (detail != null) Text(" · $detail", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+}
+
+/**
+ * Global episode display: a preview row (the show's next unplayed episode),
+ * description lines as one segmented row, and what the second line shows as
+ * a wrap of chips. Every change applies at once, everywhere.
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun EpisodeDisplaySection(a: Actions, sample: Episode?, feedArt: String?, showTitle: String) {
+    val d by a.c.episodeDisplayPrefs.collectAsState()
+    val now = rememberMinute()
+    fun set(p: EpisodeDisplayPrefs) { if (p != d) { a.tick(); a.c.setEpisodeDisplayPrefs(p) } }
+    if (sample != null) {
+        Surface(
+            color = MaterialTheme.colorScheme.surfaceContainerLow, shape = RoundedCornerShape(16.dp),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)
+                .semantics { contentDescription = "Preview" },
+        ) {
+            EpisodeRow(
+                a, sample, feedArt, showTitle, now, current = false, playing = false, display = d,
+                selecting = false, selected = false, onSelect = null, fromShow = true, interactive = false,
+                modifier = Modifier.padding(vertical = 4.dp),
+            )
+        }
+    }
+    Column(Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 8.dp)) {
+        Text("Description", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Spacer(Modifier.height(4.dp))
+        SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+            for (n in 0..3) SegmentedButton(
+                selected = d.descriptionLines.coerceIn(0, 3) == n, onClick = { set(d.copy(descriptionLines = n)) },
+                shape = SegmentedButtonDefaults.itemShape(n, 4), icon = {},
+            ) { Text(Fmt.descriptionLines(n), maxLines = 1, style = MaterialTheme.typography.labelMedium) }
+        }
+        Spacer(Modifier.height(12.dp))
+        Text("Show on each episode", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Spacer(Modifier.height(4.dp))
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            val chips = listOf(
+                Triple("Date", d.showDate) { v: Boolean -> d.copy(showDate = v) },
+                Triple("Duration", d.showDuration) { v: Boolean -> d.copy(showDuration = v) },
+                Triple("Episode art", d.showEpisodeArt) { v: Boolean -> d.copy(showEpisodeArt = v) },
+                Triple("Episode #", d.showEpisodeNumber) { v: Boolean -> d.copy(showEpisodeNumber = v) },
+                Triple("File size", d.showFileSize) { v: Boolean -> d.copy(showFileSize = v) },
+                Triple("Ads removed", d.showAdCutCount) { v: Boolean -> d.copy(showAdCutCount = v) },
+            )
+            for ((label, on, toggle) in chips) FilterChip(
+                selected = on, onClick = { set(toggle(!on)) }, label = { Text(label) },
+                leadingIcon = if (on) ({ Icon(Icons.Filled.Check, null, Modifier.size(FilterChipDefaults.IconSize)) }) else null,
+            )
         }
     }
 }

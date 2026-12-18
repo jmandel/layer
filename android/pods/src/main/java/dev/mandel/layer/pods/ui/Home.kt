@@ -120,14 +120,16 @@ fun HomeScreen(a: Actions, bottom: PaddingValues) {
     val now = rememberMinute()
 
     Column(Modifier.fillMaxSize()) {
+        val refreshAll = { a.tick(); a.c.refreshAll(expedited = true) }
+        val status = Fmt.homeStatus(home, now)
         PillSearch(
             query = vm.query, count = home.totalFeedCount.takeIf { it > 0 } ?: home.feeds.size,
             refreshing = home.refresh.active, modifier = Modifier.statusBarsPadding(),
-            onFocus = { vm.searchFocused = it }, onRefresh = { a.tick(); a.c.refreshAll(expedited = true) },
-            onChange = vm::updateQuery,
+            onFocus = { vm.searchFocused = it }, onRefresh = refreshAll,
+            onChange = vm::updateQuery, attention = status?.action != null,
         )
         ActivityHairline(home)
-        homeStatus(home, now)?.let { StatusLine(it) }
+        HomeStatusLine(status, onAction = refreshAll)
         if (vm.searchFocused || vm.searching) FilterChips(vm)
         else if (home.feeds.isNotEmpty()) ControlsRow(a, home, predictions)
 
@@ -163,16 +165,6 @@ private fun ActivityHairline(home: HomeState) {
         r.active -> Hairline(true, if (r.total > 0) r.fraction else null)
         d.activeCount > 0 -> Hairline(true, d.overallFraction.takeIf { it > 0f })
         else -> Hairline(false, null)
-    }
-}
-
-/** Only when something is wrong. */
-private fun homeStatus(home: HomeState, now: Long): String? {
-    val s = home.sync
-    return when {
-        s.granted && s.stale -> "Offline · last synced " + (if (s.lastOkAt == 0L) "never" else Fmt.ago(s.lastOkAt, now) + " ago").replace("now ago", "just now")
-        !home.refresh.active && home.refresh.lastError != null -> "Couldn't refresh · " + home.refresh.lastError
-        else -> null
     }
 }
 
@@ -404,6 +396,7 @@ private fun AccessCard(a: Actions, modifier: Modifier) = OutlinedCard(modifier.f
 private fun SearchList(a: Actions, r: SearchResults, home: HomeState, now: Long, bottom: PaddingValues) {
     val feedsById = remember(home.feeds) { home.feeds.associateBy { it.id } }
     val playback by a.c.playbackState.collectAsState()
+    val display by a.c.episodeDisplayPrefs.collectAsState()
     LazyColumn(contentPadding = bottom, modifier = Modifier.fillMaxSize().imePadding()) {
         if (r.feeds.isEmpty() && r.episodes.isEmpty() && (r.query == a.vm.query.trim() || r.query == a.vm.query)) {
             item { Notice("No matches", if (a.vm.query.isBlank()) "No episodes match these filters" else "Nothing matches \"${a.vm.query}\"") }
@@ -420,8 +413,8 @@ private fun SearchList(a: Actions, r: SearchResults, home: HomeState, now: Long,
                 val feed = feedsById[ep.feedId]
                 val current = playback.episode?.let { it.id == ep.id && it.feedId == ep.feedId } == true
                 EpisodeRow(
-                    a, ep, feed?.imageUrl, feed?.title ?: ep.showTitle, now, current, playback.isPlaying,
-                    subtitle = listOf(feed?.title ?: ep.showTitle, Fmt.episodeMeta(ep, now)).filter { it.isNotBlank() }.joinToString(" · "),
+                    a, ep, feed?.imageUrl, feed?.title ?: ep.showTitle, now, current, playback.isPlaying, display,
+                    subtitle = listOf(feed?.title ?: ep.showTitle, Fmt.episodeMeta(ep, now, display = display)).filter { it.isNotBlank() }.joinToString(" · "),
                     selecting = false, selected = false, onSelect = null, fromShow = false,
                 )
             }

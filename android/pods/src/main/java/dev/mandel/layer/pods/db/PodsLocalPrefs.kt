@@ -1,6 +1,7 @@
 package dev.mandel.layer.pods.db
 
 import android.content.Context
+import dev.mandel.layer.pods.model.EpisodeDisplayPrefs
 import dev.mandel.layer.pods.model.FeedSortMode
 import dev.mandel.layer.pods.model.FeedViewMode
 import dev.mandel.layer.pods.model.PredictiveCacheStatus
@@ -34,6 +35,28 @@ class PodsLocalPrefs(context: Context) {
         get() = sp.getLong(KEY_CACHE_LAST_RUN_MS, 0L)
         set(value) { sp.edit().putLong(KEY_CACHE_LAST_RUN_MS, value).apply() }
 
+    var episodeDisplayPrefs: EpisodeDisplayPrefs
+        get() = EpisodeDisplayPrefs(
+            showDate = sp.getBoolean(KEY_EP_SHOW_DATE, true),
+            showDuration = sp.getBoolean(KEY_EP_SHOW_DURATION, true),
+            descriptionLines = sp.getInt(KEY_EP_DESC_LINES, 2).coerceIn(0, 3),
+            showEpisodeArt = sp.getBoolean(KEY_EP_SHOW_ART, true),
+            showEpisodeNumber = sp.getBoolean(KEY_EP_SHOW_NUMBER, false),
+            showFileSize = sp.getBoolean(KEY_EP_SHOW_FILE_SIZE, false),
+            showAdCutCount = sp.getBoolean(KEY_EP_SHOW_AD_CUTS, true),
+        )
+        set(value) {
+            sp.edit()
+                .putBoolean(KEY_EP_SHOW_DATE, value.showDate)
+                .putBoolean(KEY_EP_SHOW_DURATION, value.showDuration)
+                .putInt(KEY_EP_DESC_LINES, value.descriptionLines.coerceIn(0, 3))
+                .putBoolean(KEY_EP_SHOW_ART, value.showEpisodeArt)
+                .putBoolean(KEY_EP_SHOW_NUMBER, value.showEpisodeNumber)
+                .putBoolean(KEY_EP_SHOW_FILE_SIZE, value.showFileSize)
+                .putBoolean(KEY_EP_SHOW_AD_CUTS, value.showAdCutCount)
+                .apply()
+        }
+
     companion object {
         private const val PREFS_NAME = "pods_local_prefs"
         private const val KEY_FEED_SORT = "feed_sort_mode"
@@ -41,6 +64,13 @@ class PodsLocalPrefs(context: Context) {
         private const val KEY_CACHE_ENABLED = "predictive_cache_enabled"
         private const val KEY_CACHE_BUDGET_BYTES = "predictive_cache_budget_bytes"
         private const val KEY_CACHE_LAST_RUN_MS = "predictive_cache_last_run_ms"
+        private const val KEY_EP_SHOW_DATE = "ep_display_show_date"
+        private const val KEY_EP_SHOW_DURATION = "ep_display_show_duration"
+        private const val KEY_EP_DESC_LINES = "ep_display_desc_lines"
+        private const val KEY_EP_SHOW_ART = "ep_display_show_art"
+        private const val KEY_EP_SHOW_NUMBER = "ep_display_show_number"
+        private const val KEY_EP_SHOW_FILE_SIZE = "ep_display_show_file_size"
+        private const val KEY_EP_SHOW_AD_CUTS = "ep_display_show_ad_cuts"
         const val MIN_BUDGET_BYTES: Long = 256L * 1024L * 1024L // 256 MiB floor
     }
 }

@@ -10,7 +10,7 @@ import android.database.sqlite.SQLiteOpenHelper
  */
 object PodsDbSchema {
     const val DB_NAME = "pods.db"
-    const val DB_VERSION = 2
+    const val DB_VERSION = 3
 
     val V1_STATEMENTS: List<String> = listOf(
         """
@@ -141,6 +141,17 @@ object PodsDbSchema {
     )
 
     val V2_CREATE_STATEMENTS: List<String> = V1_STATEMENTS + MIGRATE_V1_TO_V2_STATEMENTS
+
+    /**
+     * Clean v2 -> v3 additive migration:
+     * - Adds nullable `season` and `episode_number` columns (`itunes:season` / `itunes:episode`).
+     */
+    val MIGRATE_V2_TO_V3_STATEMENTS: List<String> = listOf(
+        "ALTER TABLE episodes ADD COLUMN season INTEGER",
+        "ALTER TABLE episodes ADD COLUMN episode_number INTEGER",
+    )
+
+    val V3_CREATE_STATEMENTS: List<String> = V2_CREATE_STATEMENTS + MIGRATE_V2_TO_V3_STATEMENTS
 }
 
 class PodsDbHelper(context: Context, name: String? = DB_NAME) :
@@ -153,7 +164,7 @@ class PodsDbHelper(context: Context, name: String? = DB_NAME) :
     }
 
     override fun onCreate(db: SQLiteDatabase) {
-        for (sql in PodsDbSchema.V2_CREATE_STATEMENTS) {
+        for (sql in PodsDbSchema.V3_CREATE_STATEMENTS) {
             db.execSQL(sql)
         }
     }
@@ -161,6 +172,11 @@ class PodsDbHelper(context: Context, name: String? = DB_NAME) :
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         if (oldVersion < 2) {
             for (sql in PodsDbSchema.MIGRATE_V1_TO_V2_STATEMENTS) {
+                db.execSQL(sql)
+            }
+        }
+        if (oldVersion < 3) {
+            for (sql in PodsDbSchema.MIGRATE_V2_TO_V3_STATEMENTS) {
                 db.execSQL(sql)
             }
         }

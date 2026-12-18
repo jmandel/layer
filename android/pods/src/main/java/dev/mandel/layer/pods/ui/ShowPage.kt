@@ -1,5 +1,10 @@
 package dev.mandel.layer.pods.ui
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -23,6 +28,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DoneAll
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Downloading
+import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.RemoveDone
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.AlertDialog
@@ -44,6 +50,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -53,32 +62,70 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
 /**
- * One show: a compact header (art, cadence, settings) over every episode we
+ * One show: a compact header (art, cadence, ⟳, settings) over every episode we
  * have ever seen for it, newest first. Tap plays, long-press acts, tapping
  * the art selects (the selection bar takes the mini-player's place).
+ *
+ * Never blank: opening a show asks for its feed if it has never loaded, and
+ * an empty list always says why (loading, failed with Retry, or truly empty
+ * with Refresh). A failed refresh over existing episodes is a quiet banner.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ShowScreen(a: Actions, feedId: String, bottom: PaddingValues) {
     val state by remember(feedId) { a.c.observeShow(feedId) }.collectAsState(null)
     val playback by a.c.playbackState.collectAsState()
+    val display by a.c.episodeDisplayPrefs.collectAsState()
     val now = rememberMinute()
     val vm = a.vm
     val s = state
+    val refresh = { a.tick(); a.c.refreshFeed(feedId) }
+
+    // Unfetched (fresh from a Layer import, or added by URL): fetch this one first.
+    LaunchedEffect(feedId) { a.c.ensureFeedLoaded(feedId) }
 
     Column(Modifier.fillMaxSize()) {
-        ShowHeader(a, s, feedId)
+        ShowHeader(a, s, feedId, onRefresh = refresh)
         Hairline(s?.isRefreshing == true, null)
         if (s == null) return@Column
+        val bannerError = s.lastFetchError?.takeIf { s.episodes.isNotEmpty() && !s.isRefreshing }
+        var lastBanner by remember(feedId) { mutableStateOf("") }
+        if (bannerError != null) lastBanner = bannerError
+        AnimatedVisibility(bannerError != null, enter = expandVertically() + fadeIn(), exit = shrinkVertically() + fadeOut()) {
+            ErrorBanner(Fmt.fetchError(lastBanner), onRetry = refresh)
+        }
         val selecting = vm.selecting && vm.selectionFeed == feedId
         val listState = rememberLazyListState()
-        PullToRefreshBox(isRefreshing = false, onRefresh = { a.tick(); a.c.refreshFeed(feedId) }) {
+        PullToRefreshBox(isRefreshing = false, onRefresh = refresh) {
             LazyColumn(state = listState, contentPadding = bottom, modifier = Modifier.fillMaxSize()) {
-                if (s.episodes.isEmpty()) item { Notice("No episodes yet", "Pull down to check the feed now.") }
+                val error = s.lastFetchError ?: s.feed.lastError
+                when (Fmt.showBody(s.episodes.size, s.isRefreshing, s.feed.lastRefreshAt, error)) {
+                    ShowBody.LIST -> {}
+                    ShowBody.LOADING -> item(key = "state") {
+                        PaneState(
+                            "Loading episodes…", Fmt.host(s.feed.url).ifEmpty { "Fetching feed" },
+                            Modifier.fillParentMaxSize(0.7f).fillMaxWidth(), spinner = true,
+                            // Not fetching right now (offline, queued behind others)? Offer the nudge.
+                            action = if (s.isRefreshing) null else "Refresh", onAction = refresh,
+                        )
+                    }
+                    ShowBody.ERROR -> item(key = "state") {
+                        PaneState(
+                            "Couldn't load episodes", Fmt.fetchError(error.orEmpty()),
+                            Modifier.fillParentMaxSize(0.7f).fillMaxWidth(), action = "Retry", primary = true, onAction = refresh,
+                        )
+                    }
+                    ShowBody.EMPTY -> item(key = "state") {
+                        PaneState(
+                            "No episodes found", "The feed loaded but lists no episodes",
+                            Modifier.fillParentMaxSize(0.7f).fillMaxWidth(), action = "Refresh", onAction = refresh,
+                        )
+                    }
+                }
                 items(s.episodes, key = { it.id }) { ep ->
                     val current = playback.episode?.let { it.id == ep.id && it.feedId == ep.feedId } == true
                     EpisodeRow(
-                        a, ep, s.feed.imageUrl, s.feed.title, now, current, playback.isPlaying,
+                        a, ep, s.feed.imageUrl, s.feed.title, now, current, playback.isPlaying, display,
                         selecting = selecting, selected = selecting && ep.id in vm.selected,
                         onSelect = { a.tick(); vm.toggleSelect(feedId, ep.id) }, fromShow = true,
                     )
@@ -88,8 +135,26 @@ fun ShowScreen(a: Actions, feedId: String, bottom: PaddingValues) {
     }
 }
 
+/** A refresh failed but older episodes are still here: say so quietly, one tap to retry. */
 @Composable
-private fun ShowHeader(a: Actions, s: ShowDetailState?, feedId: String) {
+private fun ErrorBanner(message: String, onRetry: () -> Unit) = Surface(color = MaterialTheme.colorScheme.surfaceContainerHigh) {
+    Row(
+        Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp).semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Polite },
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(Icons.Filled.ErrorOutline, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.error)
+        Spacer(Modifier.width(10.dp))
+        Text(
+            "Couldn't refresh · $message", style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f).padding(vertical = 8.dp),
+        )
+        TextButton(onClick = onRetry) { Text("Retry") }
+    }
+}
+
+@Composable
+private fun ShowHeader(a: Actions, s: ShowDetailState?, feedId: String, onRefresh: () -> Unit) {
     val vm = a.vm
     val selecting = vm.selecting && vm.selectionFeed == feedId
     Row(
@@ -97,7 +162,7 @@ private fun ShowHeader(a: Actions, s: ShowDetailState?, feedId: String) {
         verticalAlignment = Alignment.CenterVertically,
     ) {
         IconButton(onClick = { vm.back() }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") }
-        if (s != null) Artwork(s.feed.imageUrl, s.feed.title, Modifier.size(64.dp))
+        if (s != null) Artwork(s.feed.imageUrl, s.feed.title, Modifier.size(56.dp))
         Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f)) {
             Text(
@@ -122,7 +187,11 @@ private fun ShowHeader(a: Actions, s: ShowDetailState?, feedId: String) {
         if (selecting && s != null) {
             TextButton(onClick = { vm.selectAll(feedId, s.episodes.map { it.id }) }) { Text("All") }
         } else {
-            IconButton(onClick = { a.showSettings(feedId) }) { Icon(Icons.Filled.Tune, "Show settings") }
+            val refreshing = s?.isRefreshing == true
+            IconButton(onClick = onRefresh, enabled = !refreshing) {
+                RefreshIcon(refreshing, description = if (refreshing) "Checking for new episodes" else "Check for new episodes")
+            }
+            IconButton(onClick = { a.showSettings(feedId) }) { Icon(Icons.Filled.Tune, "Show and episode display settings") }
         }
     }
 }

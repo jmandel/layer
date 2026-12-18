@@ -2,13 +2,16 @@ package dev.mandel.layer.pods.ui
 
 import dev.mandel.layer.pods.model.DownloadState
 import dev.mandel.layer.pods.model.Episode
+import dev.mandel.layer.pods.model.EpisodeDisplayPrefs
 import dev.mandel.layer.pods.model.Feed
 import dev.mandel.layer.pods.model.DownloadOrigin
 import dev.mandel.layer.pods.model.FeedSortMode
 import dev.mandel.layer.pods.model.FeedViewMode
 import dev.mandel.layer.pods.model.HomeState
+import dev.mandel.layer.pods.model.LayerSyncState
 import dev.mandel.layer.pods.model.PredictedEpisode
 import dev.mandel.layer.pods.model.PredictiveCacheStatus
+import dev.mandel.layer.pods.model.RefreshProgress
 import org.junit.Assert.assertEquals
 import org.junit.Test
 import java.time.ZoneId
@@ -163,5 +166,91 @@ class FormatTest {
         assertEquals("Auto-cached, plays offline", Fmt.offline(done.copy(downloadOrigin = DownloadOrigin.AUTO_CACHE)))
         assertEquals("Downloaded, plays offline", Fmt.offline(done.copy(downloadOrigin = DownloadOrigin.MANUAL)))
         assertEquals("Streams", Fmt.offline(ep))
+    }
+
+    // ---- episode display ----
+
+    @Test fun episodeMetaFollowsDisplayPrefs() {
+        val numbered = ep.copy(season = 2, episodeNumber = 14, fileSizeBytes = 48L * 1024 * 1024, adCutCount = 1)
+        // Defaults: date, duration, ads; no number or size.
+        assertEquals("3 h · 40 min · 1 ad removed", Fmt.episodeMeta(numbered, now, zone))
+        val all = EpisodeDisplayPrefs(showEpisodeNumber = true, showFileSize = true)
+        assertEquals("S2 E14 · 3 h · 40 min · 48 MB · 1 ad removed", Fmt.episodeMeta(numbered, now, zone, all))
+        val bare = EpisodeDisplayPrefs(showDate = false, showDuration = false, showAdCutCount = false)
+        assertEquals("", Fmt.episodeMeta(numbered, now, zone, bare))
+        // Progress and download state always show: they say what a tap does.
+        assertEquals("40%", Fmt.episodeMeta(numbered.copy(positionMs = 16 * min), now, zone, bare))
+        assertEquals("Downloading 50% · Played", Fmt.episodeMeta(numbered.copy(played = true, downloadState = DownloadState.DOWNLOADING, downloadProgress = 0.5f), now, zone, bare))
+        // Size is skipped when unknown, not shown as "unknown size".
+        assertEquals("3 h · 40 min", Fmt.episodeMeta(ep, now, zone, all))
+    }
+
+    @Test fun episodeNumbers() {
+        assertEquals("S2 E14", Fmt.episodeNumber(2, 14))
+        assertEquals("E312", Fmt.episodeNumber(null, 312))
+        assertEquals("S3", Fmt.episodeNumber(3, null))
+        assertEquals("", Fmt.episodeNumber(null, null))
+        assertEquals("E5", Fmt.episodeNumber(0, 5)) // season 0 is "no season" in many feeds
+    }
+
+    @Test fun descriptionLineLabels() {
+        assertEquals(listOf("Off", "1 line", "2 lines", "3 lines"), (0..3).map { Fmt.descriptionLines(it) })
+    }
+
+    // ---- show page body & feed status ----
+
+    @Test fun showBodyNeverBlank() {
+        assertEquals(ShowBody.LIST, Fmt.showBody(3, refreshing = true, fetchedAt = 0, error = "boom"))
+        // Never fetched: loading (ensureFeedLoaded is on its way).
+        assertEquals(ShowBody.LOADING, Fmt.showBody(0, refreshing = false, fetchedAt = 0, error = null))
+        assertEquals(ShowBody.LOADING, Fmt.showBody(0, refreshing = true, fetchedAt = now, error = "old"))
+        // A failed first fetch says so instead of spinning forever.
+        assertEquals(ShowBody.ERROR, Fmt.showBody(0, refreshing = false, fetchedAt = 0, error = "HTTP 404"))
+        assertEquals(ShowBody.EMPTY, Fmt.showBody(0, refreshing = false, fetchedAt = now, error = null))
+    }
+
+    @Test fun hosts() {
+        assertEquals("feeds.npr.org", Fmt.host("https://feeds.npr.org/510318/podcast.xml"))
+        assertEquals("example.com", Fmt.host("http://WWW.Example.com:8080/rss?x=1"))
+        assertEquals("", Fmt.host("not a url"))
+        assertEquals("", Fmt.host(""))
+    }
+
+    @Test fun fetchErrors() {
+        assertEquals("Unable to resolve host \"feeds.npr.org\"", Fmt.fetchError("java.net.UnknownHostException: Unable to resolve host \"feeds.npr.org\"\n\tat foo"))
+        assertEquals("HTTP 404", Fmt.fetchError("HTTP 404"))
+        assertEquals("Unknown error", Fmt.fetchError("  "))
+        val long = Fmt.fetchError("x".repeat(200))
+        assertEquals(80, long.length)
+        assertEquals('…', long.last())
+    }
+
+    private val home = HomeState(feeds = listOf(feed.copy(lastRefreshAt = now), feed.copy(id = "f2", title = "The Daily", lastRefreshAt = now)))
+
+    @Test fun homeStatusProgressWhileRefreshing() {
+        val r = RefreshProgress(active = true, completed = 12, total = 79, currentTitle = "Up First")
+        assertEquals(HomeStatus("Fetching feeds · 12 / 79 · Up First", busy = true), Fmt.homeStatus(home.copy(refresh = r), now, zone))
+        assertEquals(HomeStatus("Fetching feeds · 0 / 79", busy = true), Fmt.homeStatus(home.copy(refresh = r.copy(completed = 0, currentTitle = null)), now, zone))
+        assertEquals(HomeStatus("Fetching feeds…", busy = true), Fmt.homeStatus(home.copy(refresh = RefreshProgress(active = true)), now, zone))
+    }
+
+    @Test fun homeStatusProblemsAndUnloaded() {
+        assertEquals(null, Fmt.homeStatus(home, now, zone))
+        assertEquals(
+            HomeStatus("Couldn't refresh · No network", action = "Retry"),
+            Fmt.homeStatus(home.copy(refresh = RefreshProgress(lastError = "No network")), now, zone),
+        )
+        assertEquals(
+            HomeStatus("Offline · last synced 2 h ago"),
+            Fmt.homeStatus(home.copy(sync = LayerSyncState(granted = true, stale = true, lastOkAt = now - 2 * hour)), now, zone),
+        )
+        assertEquals(
+            HomeStatus("Offline · last synced Dec 2"),
+            Fmt.homeStatus(home.copy(sync = LayerSyncState(granted = true, stale = true, lastOkAt = now - 15 * day)), now, zone),
+        )
+        // Fresh from a Layer import: nothing fetched yet, and no refresh running → an obvious one-tap fix.
+        val imported = HomeState(feeds = (1..79).map { feed.copy(id = "f$it") })
+        assertEquals(HomeStatus("79 shows haven't loaded yet", action = "Refresh"), Fmt.homeStatus(imported, now, zone))
+        assertEquals(HomeStatus("1 show hasn't loaded yet", action = "Refresh"), Fmt.homeStatus(home.copy(feeds = home.feeds + feed.copy(id = "f3")), now, zone))
     }
 }

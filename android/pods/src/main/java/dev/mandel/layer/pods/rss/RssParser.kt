@@ -32,6 +32,8 @@ data class ParsedEpisode(
     val durationMs: Long,
     val fileSizeBytes: Long,
     val chapters: List<Chapter>,
+    val season: Int? = null,
+    val episodeNumber: Int? = null,
 )
 
 /**
@@ -41,6 +43,7 @@ data class ParsedEpisode(
  */
 object RssParser {
     private val HTML_TAG = Regex("<[^>]+>")
+    private val NUMERIC_ENTITY = Regex("&#(?:x([0-9a-fA-F]+)|([0-9]+));")
     private val WHITESPACE = Regex("\\s+")
 
     private val EXTRA_DATE_FORMATS = listOf(
@@ -95,6 +98,8 @@ object RssParser {
         var itemPubDate = 0L
         var itemDurationMs = 0L
         var itemSizeBytes = 0L
+        var itemSeason: Int? = null
+        var itemEpisodeNumber: Int? = null
         var itemChapters = mutableListOf<Chapter>()
 
         var event = parser.eventType
@@ -116,6 +121,8 @@ object RssParser {
                         itemPubDate = 0L
                         itemDurationMs = 0L
                         itemSizeBytes = 0L
+                        itemSeason = null
+                        itemEpisodeNumber = null
                         itemChapters = mutableListOf()
                     } else if (!inItem) {
                         when {
@@ -194,6 +201,16 @@ object RssParser {
                                 if (dur > 0L) itemDurationMs = dur
                                 depth--
                             }
+                            local == "season" && (prefix == "itunes" || parser.namespace?.contains("itunes") == true) -> {
+                                val s = safeNextText(parser).trim().toIntOrNull()
+                                if (s != null && s > 0) itemSeason = s
+                                depth--
+                            }
+                            local == "episode" && (prefix == "itunes" || parser.namespace?.contains("itunes") == true) -> {
+                                val n = safeNextText(parser).trim().toIntOrNull()
+                                if (n != null && n > 0) itemEpisodeNumber = n
+                                depth--
+                            }
                             local == "summary" && prefix == "itunes" -> {
                                 val s = cleanHtml(safeNextText(parser))
                                 if (s.isNotEmpty()) itemSummary = s
@@ -244,6 +261,8 @@ object RssParser {
                                         durationMs = itemDurationMs,
                                         fileSizeBytes = itemSizeBytes,
                                         chapters = finalChapters,
+                                        season = itemSeason,
+                                        episodeNumber = itemEpisodeNumber,
                                     ),
                                 )
                             }
@@ -289,7 +308,22 @@ object RssParser {
             .replace("&#39;", "'")
             .replace("&apos;", "'")
             .replace("&nbsp;", " ")
-        return WHITESPACE.replace(noTags, " ").trim()
+            .replace("&rsquo;", "’")
+            .replace("&lsquo;", "‘")
+            .replace("&rdquo;", "”")
+            .replace("&ldquo;", "“")
+            .replace("&mdash;", "—")
+            .replace("&ndash;", "–")
+            .replace("&hellip;", "…")
+        val decoded = NUMERIC_ENTITY.replace(noTags) { m ->
+            val hex = m.groupValues[1]
+            val dec = m.groupValues[2]
+            val cp = runCatching {
+                if (hex.isNotEmpty()) hex.toInt(16) else dec.toInt(10)
+            }.getOrNull()
+            if (cp != null && Character.isValidCodePoint(cp)) String(Character.toChars(cp)) else m.value
+        }
+        return WHITESPACE.replace(decoded, " ").trim()
     }
 
     fun parseDurationMs(raw: String): Long {

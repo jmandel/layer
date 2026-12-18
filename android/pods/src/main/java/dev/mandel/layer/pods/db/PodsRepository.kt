@@ -50,6 +50,22 @@ data class CacheUsageSummary(
     val manualMediaIds: Set<String> = emptySet(),
 )
 
+data class FeedShellInput(
+    val url: String,
+    val title: String,
+    val archived: Boolean = false,
+)
+
+data class LayerEpisodeStateUpdate(
+    val episodeId: String,
+    val positionMs: Long,
+    val played: Boolean,
+    val playedAt: Long,
+    val programmeDurationMs: Long = 0L,
+    val title: String? = null,
+    val publishedAt: Long = 0L,
+)
+
 /**
  * Local-first SQLite + FTS4 repository for Pods.
  * Zero codegen; every mutation emits changed table names on [changes].
@@ -106,6 +122,61 @@ class PodsRepository(private val helper: PodsDbHelper) {
     }
 
     /**
+     * Batch-upserts feed shells in a single SQLite transaction and emits a single change notification.
+     * Returns the IDs of feeds that did not previously exist locally.
+     */
+    fun upsertFeedShellsBatch(
+        inputs: List<FeedShellInput>,
+        now: Long = System.currentTimeMillis(),
+    ): List<String> {
+        if (inputs.isEmpty()) return emptyList()
+        val newlyAdded = mutableListOf<String>()
+        synchronized(lock) {
+            val d = db()
+            d.beginTransaction()
+            try {
+                for (input in inputs) {
+                    val id = Keys.feed(input.url)
+                    var existingTitle: String? = null
+                    var existingUrl: String? = null
+                    var exists = false
+                    d.rawQuery("SELECT url, title FROM feeds WHERE id = ?", arrayOf(id)).use { c ->
+                        if (c.moveToFirst()) {
+                            exists = true
+                            existingUrl = c.getString(0)
+                            existingTitle = c.getString(1)
+                        }
+                    }
+                    val cv = ContentValues().apply {
+                        put("id", id)
+                        put("url", input.url)
+                        if (!exists || existingTitle.isNullOrBlank() || existingTitle == existingUrl) {
+                            put("title", input.title.ifBlank { input.url })
+                        }
+                        put("archived", if (input.archived) 1 else 0)
+                        put("deleted", 0)
+                        if (!exists) {
+                            put("added_at", now)
+                            put("next_check_at", now)
+                        }
+                    }
+                    if (!exists) {
+                        d.insertWithOnConflict("feeds", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+                        newlyAdded += id
+                    } else {
+                        d.update("feeds", cv, "id = ?", arrayOf(id))
+                    }
+                }
+                d.setTransactionSuccessful()
+            } finally {
+                d.endTransaction()
+            }
+        }
+        notifyTables(TABLE_FEEDS)
+        return newlyAdded
+    }
+
+    /**
      * Merges a freshly parsed RSS feed into SQLite (append-only episodes: aged-out episodes remain
      * in local history + FTS4). Recomputes `pubHist[168]`, `medianGapHours`, `cadenceSummary`,
      * and `nextCheckAt` on Day 1 from the feed's episode `pubDate` history.
@@ -151,6 +222,8 @@ class PodsRepository(private val helper: PodsDbHelper) {
                             put("duration_ms", ep.durationMs)
                             put("file_size_bytes", ep.fileSizeBytes)
                             put("download_origin", DownloadOrigin.NONE.wire)
+                            if (ep.season != null) put("season", ep.season)
+                            if (ep.episodeNumber != null) put("episode_number", ep.episodeNumber)
                             if (ep.chapters.isNotEmpty()) put("chapters_json", chaptersToJson(ep.chapters))
                         }
                         d.insertWithOnConflict("episodes", null, cv, SQLiteDatabase.CONFLICT_IGNORE)
@@ -164,6 +237,8 @@ class PodsRepository(private val helper: PodsDbHelper) {
                             if (ep.publishedAt > 0L) put("published_at", ep.publishedAt)
                             if (ep.durationMs > 0L) put("duration_ms", ep.durationMs)
                             if (ep.fileSizeBytes > 0L) put("file_size_bytes", ep.fileSizeBytes)
+                            if (ep.season != null) put("season", ep.season)
+                            if (ep.episodeNumber != null) put("episode_number", ep.episodeNumber)
                             if (ep.chapters.isNotEmpty()) put("chapters_json", chaptersToJson(ep.chapters))
                         }
                         if (cv.size() > 0) {
@@ -249,7 +324,7 @@ class PodsRepository(private val helper: PodsDbHelper) {
                 zone = zone,
             )
             val cv = ContentValues().apply {
-                put("last_refresh_at", now)
+                if (error == null) put("last_refresh_at", now)
                 put("consecutive_misses", missesAfter)
                 put("next_check_at", nextCheck)
                 if (error == null) putNull("last_error") else put("last_error", error)
@@ -299,6 +374,26 @@ class PodsRepository(private val helper: PodsDbHelper) {
     fun getArchivedFeeds(): List<Feed> = synchronized(lock) {
         queryFeedsLocked(where = "f.deleted = 0 AND f.archived = 1", args = emptyArray())
             .sortedByDescending { it.recencyAt }
+    }
+
+    /** IDs of active (non-deleted, non-archived) feeds that have never successfully fetched RSS yet. */
+    fun getUnfetchedFeedIds(): List<String> = synchronized(lock) {
+        val out = mutableListOf<String>()
+        rdb().rawQuery(
+            "SELECT id FROM feeds WHERE deleted = 0 AND archived = 0 AND last_refresh_at = 0 ORDER BY LOWER(title) ASC",
+            null,
+        ).use { c ->
+            while (c.moveToNext()) out += c.getString(0)
+        }
+        out
+    }
+
+    /** True when the feed has at least one playable RSS-populated episode (`media_url != ''`). */
+    fun hasPlayableEpisodes(feedId: String): Boolean = synchronized(lock) {
+        rdb().rawQuery(
+            "SELECT 1 FROM episodes WHERE feed_id = ? AND media_url != '' LIMIT 1",
+            arrayOf(feedId),
+        ).use { it.moveToFirst() }
     }
 
     fun getFeedScheduleInputs(): List<RefreshPlanner.FeedScheduleInput> = synchronized(lock) {
@@ -368,10 +463,10 @@ class PodsRepository(private val helper: PodsDbHelper) {
                 f.archived, f.last_refresh_at, f.etag, f.last_modified,
                 f.next_check_at, f.consecutive_misses, f.median_gap_hours, f.cadence_summary,
                 f.last_listen_at, f.last_error,
-                COALESCE((SELECT MAX(e.published_at) FROM episodes e WHERE e.feed_id = f.id), 0) AS newest_rel,
+                COALESCE((SELECT MAX(e.published_at) FROM episodes e WHERE e.feed_id = f.id AND e.media_url != ''), 0) AS newest_rel,
                 COALESCE((
                     SELECT COUNT(*) FROM episodes e
-                    WHERE e.feed_id = f.id AND e.played = 0 AND (
+                    WHERE e.feed_id = f.id AND e.media_url != '' AND e.played = 0 AND (
                         e.position_ms > 10000
                         OR EXISTS (SELECT 1 FROM queue_entries q WHERE q.feed_id = e.feed_id AND q.ep_id = e.id)
                         OR e.published_at > MAX(
@@ -381,14 +476,14 @@ class PodsRepository(private val helper: PodsDbHelper) {
                         )
                     )
                 ), 0) AS unplayed_cnt,
-                COALESCE((SELECT COUNT(*) FROM episodes e WHERE e.feed_id = f.id), 0) AS ep_cnt,
-                (SELECT e.title FROM episodes e WHERE e.feed_id = f.id ORDER BY e.published_at DESC LIMIT 1) AS latest_title,
-                COALESCE((SELECT e.published_at FROM episodes e WHERE e.feed_id = f.id ORDER BY e.published_at DESC LIMIT 1), 0) AS latest_pub,
-                (SELECT e.title FROM episodes e WHERE e.feed_id = f.id AND e.played = 0 AND e.position_ms > 10000 ORDER BY e.played_at DESC LIMIT 1) AS prog_title,
+                COALESCE((SELECT COUNT(*) FROM episodes e WHERE e.feed_id = f.id AND e.media_url != ''), 0) AS ep_cnt,
+                (SELECT e.title FROM episodes e WHERE e.feed_id = f.id AND e.media_url != '' ORDER BY e.published_at DESC LIMIT 1) AS latest_title,
+                COALESCE((SELECT e.published_at FROM episodes e WHERE e.feed_id = f.id AND e.media_url != '' ORDER BY e.published_at DESC LIMIT 1), 0) AS latest_pub,
+                (SELECT e.title FROM episodes e WHERE e.feed_id = f.id AND e.media_url != '' AND e.played = 0 AND e.position_ms > 10000 ORDER BY e.played_at DESC LIMIT 1) AS prog_title,
                 (SELECT CASE WHEN (CASE WHEN e.programme_duration_ms > 0 THEN e.programme_duration_ms ELSE e.duration_ms END) > 0
                              THEN CAST(e.position_ms AS REAL) / (CASE WHEN e.programme_duration_ms > 0 THEN e.programme_duration_ms ELSE e.duration_ms END)
                              ELSE NULL END
-                 FROM episodes e WHERE e.feed_id = f.id AND e.played = 0 AND e.position_ms > 10000 ORDER BY e.played_at DESC LIMIT 1) AS prog_frac
+                 FROM episodes e WHERE e.feed_id = f.id AND e.media_url != '' AND e.played = 0 AND e.position_ms > 10000 ORDER BY e.played_at DESC LIMIT 1) AS prog_frac
             FROM feeds f
             $whereClause
         """.trimIndent()
@@ -520,7 +615,7 @@ class PodsRepository(private val helper: PodsDbHelper) {
     fun getEpisodesForFeed(feedId: String, limit: Int = 500, offset: Int = 0): List<Episode> =
         synchronized(lock) {
             queryEpisodesLocked(
-                where = "e.feed_id = ?",
+                where = "e.feed_id = ? AND e.media_url != ''",
                 args = arrayOf(feedId),
                 orderBy = "e.published_at DESC, e.id DESC",
                 limit = limit,
@@ -530,7 +625,7 @@ class PodsRepository(private val helper: PodsDbHelper) {
 
     fun getRecentEpisodes(limit: Int = 100, offset: Int = 0): List<Episode> = synchronized(lock) {
         queryEpisodesLocked(
-            where = "f.deleted = 0 AND f.archived = 0",
+            where = "f.deleted = 0 AND f.archived = 0 AND e.media_url != ''",
             args = emptyArray(),
             orderBy = "e.published_at DESC",
             limit = limit,
@@ -540,7 +635,7 @@ class PodsRepository(private val helper: PodsDbHelper) {
 
     fun getInProgressEpisodes(limit: Int = 20): List<Episode> = synchronized(lock) {
         queryEpisodesLocked(
-            where = "f.deleted = 0 AND f.archived = 0 AND e.played = 0 AND e.position_ms > 10000",
+            where = "f.deleted = 0 AND f.archived = 0 AND e.media_url != '' AND e.played = 0 AND e.position_ms > 10000",
             args = emptyArray(),
             orderBy = "e.played_at DESC, e.published_at DESC",
             limit = limit,
@@ -550,7 +645,7 @@ class PodsRepository(private val helper: PodsDbHelper) {
     fun getLatestUnplayedByFeed(): Map<String, Episode> = synchronized(lock) {
         val out = mutableMapOf<String, Episode>()
         val eps = queryEpisodesLocked(
-            where = "f.deleted = 0 AND f.archived = 0 AND e.played = 0",
+            where = "f.deleted = 0 AND f.archived = 0 AND e.media_url != '' AND e.played = 0",
             args = emptyArray(),
             orderBy = "e.feed_id ASC, e.published_at DESC",
             limit = 4000,
@@ -580,50 +675,100 @@ class PodsRepository(private val helper: PodsDbHelper) {
         title: String? = null,
         publishedAt: Long = 0L,
     ) {
+        upsertLayerEpisodeStatesBatch(
+            feedId = feedId,
+            updates = listOf(
+                LayerEpisodeStateUpdate(
+                    episodeId = episodeId,
+                    positionMs = positionMs,
+                    played = played,
+                    playedAt = playedAt,
+                    programmeDurationMs = programmeDurationMs,
+                    title = title,
+                    publishedAt = publishedAt,
+                ),
+            ),
+        )
+    }
+
+    /**
+     * Batch-applies Layer episode play/position/duration history for a single feed in one SQLite
+     * transaction and emits a single change notification. Rows without RSS yet are stored with
+     * `media_url = ''` so `applyParsedFeed` merges their play state cleanly once RSS arrives,
+     * while UI queries (`getEpisodesForFeed`, etc.) exclude unplayable stub rows.
+     */
+    fun upsertLayerEpisodeStatesBatch(
+        feedId: String,
+        updates: List<LayerEpisodeStateUpdate>,
+    ) {
+        if (updates.isEmpty()) return
         synchronized(lock) {
             val d = db()
-            val exists = d.rawQuery(
-                "SELECT title FROM episodes WHERE feed_id = ? AND id = ?",
-                arrayOf(feedId, episodeId),
-            ).use { it.moveToFirst() }
-            if (exists) {
-                val cv = ContentValues().apply {
-                    put("position_ms", positionMs.coerceAtLeast(0L))
-                    put("played", if (played) 1 else 0)
-                    if (playedAt > 0L) put("played_at", playedAt)
-                    if (played) put("completed_at", if (playedAt > 0L) playedAt else System.currentTimeMillis())
-                    if (programmeDurationMs > 0L) put("programme_duration_ms", programmeDurationMs)
-                    if (!title.isNullOrBlank()) put("title", title)
-                    if (publishedAt > 0L) put("published_at", publishedAt)
-                }
-                d.update("episodes", cv, "feed_id = ? AND id = ?", arrayOf(feedId, episodeId))
-            } else {
-                // Episode aged out of RSS: create placeholder preserving additive `t`/`pub` metadata!
+            d.beginTransaction()
+            try {
                 val showTitle = d.rawQuery("SELECT title FROM feeds WHERE id = ?", arrayOf(feedId)).use {
                     if (it.moveToFirst()) it.getString(0) else ""
                 }
-                val resolvedTitle = title?.takeIf { it.isNotBlank() } ?: "Archived episode"
-                val cv = ContentValues().apply {
-                    put("feed_id", feedId)
-                    put("id", episodeId)
-                    put("media_url", "")
-                    put("title", resolvedTitle)
-                    put("published_at", publishedAt)
-                    put("programme_duration_ms", programmeDurationMs)
-                    put("position_ms", positionMs.coerceAtLeast(0L))
-                    put("played", if (played) 1 else 0)
-                    put("played_at", playedAt)
-                    put("completed_at", if (played) playedAt else 0L)
-                    put("download_origin", DownloadOrigin.NONE.wire)
+                val existingMeta = HashMap<String, Pair<String, Long>>()
+                d.rawQuery(
+                    "SELECT id, title, published_at FROM episodes WHERE feed_id = ?",
+                    arrayOf(feedId),
+                ).use { c ->
+                    while (c.moveToNext()) {
+                        existingMeta[c.getString(0)] = c.getString(1) to c.getLong(2)
+                    }
                 }
-                d.insertWithOnConflict("episodes", null, cv, SQLiteDatabase.CONFLICT_IGNORE)
-                upsertFtsLocked(d, feedId, episodeId, resolvedTitle, "", showTitle)
-            }
-            if (playedAt > 0L) {
-                d.execSQL(
-                    "UPDATE feeds SET last_listen_at = MAX(last_listen_at, ?) WHERE id = ?",
-                    arrayOf<Any>(playedAt, feedId),
-                )
+                var maxPlayedAt = 0L
+                for (u in updates) {
+                    val existing = existingMeta[u.episodeId]
+                    if (existing != null) {
+                        val (curTitle, curPub) = existing
+                        val cv = ContentValues().apply {
+                            put("position_ms", u.positionMs.coerceAtLeast(0L))
+                            put("played", if (u.played) 1 else 0)
+                            if (u.playedAt > 0L) put("played_at", u.playedAt)
+                            if (u.played) put("completed_at", if (u.playedAt > 0L) u.playedAt else System.currentTimeMillis())
+                            if (u.programmeDurationMs > 0L) put("programme_duration_ms", u.programmeDurationMs)
+                            if (!u.title.isNullOrBlank() && (curTitle.isBlank() || curTitle == "Archived episode")) {
+                                put("title", u.title)
+                            }
+                            if (u.publishedAt > 0L && curPub == 0L) put("published_at", u.publishedAt)
+                        }
+                        d.update("episodes", cv, "feed_id = ? AND id = ?", arrayOf(feedId, u.episodeId))
+                    } else {
+                        // Layer history row before RSS arrives (or aged out of RSS): store with media_url=""
+                        // so applyParsedFeed preserves played/position/duration state once RSS arrives.
+                        val resolvedTitle = u.title?.takeIf { it.isNotBlank() } ?: "Archived episode"
+                        val cv = ContentValues().apply {
+                            put("feed_id", feedId)
+                            put("id", u.episodeId)
+                            put("media_url", "")
+                            put("title", resolvedTitle)
+                            put("published_at", u.publishedAt)
+                            put("programme_duration_ms", u.programmeDurationMs)
+                            put("position_ms", u.positionMs.coerceAtLeast(0L))
+                            put("played", if (u.played) 1 else 0)
+                            put("played_at", u.playedAt)
+                            put("completed_at", if (u.played) u.playedAt else 0L)
+                            put("download_origin", DownloadOrigin.NONE.wire)
+                        }
+                        d.insertWithOnConflict("episodes", null, cv, SQLiteDatabase.CONFLICT_IGNORE)
+                        existingMeta[u.episodeId] = resolvedTitle to u.publishedAt
+                        if (!u.title.isNullOrBlank()) {
+                            upsertFtsLocked(d, feedId, u.episodeId, resolvedTitle, "", showTitle)
+                        }
+                    }
+                    if (u.playedAt > maxPlayedAt) maxPlayedAt = u.playedAt
+                }
+                if (maxPlayedAt > 0L) {
+                    d.execSQL(
+                        "UPDATE feeds SET last_listen_at = MAX(last_listen_at, ?) WHERE id = ?",
+                        arrayOf<Any>(maxPlayedAt, feedId),
+                    )
+                }
+                d.setTransactionSuccessful()
+            } finally {
+                d.endTransaction()
             }
         }
         notifyTables(TABLE_EPISODES, TABLE_FEEDS)
@@ -937,7 +1082,8 @@ class PodsRepository(private val helper: PodsDbHelper) {
                 e.published_at, e.duration_ms, e.programme_duration_ms,
                 e.position_ms, e.played, e.played_at, e.file_size_bytes,
                 e.download_state, e.local_path, e.download_progress,
-                e.ad_cut_count, e.ad_cut_total_ms, e.download_origin
+                e.ad_cut_count, e.ad_cut_total_ms, e.download_origin,
+                e.season, e.episode_number
             FROM episodes e
             LEFT JOIN feeds f ON f.id = e.feed_id
             $whereClause
@@ -983,6 +1129,8 @@ class PodsRepository(private val helper: PodsDbHelper) {
             adCutTotalMs = c.getLong(19),
             inQueue = qIdx >= 0,
             queueIndex = qIdx,
+            season = if (c.isNull(21)) null else c.getInt(21),
+            episodeNumber = if (c.isNull(22)) null else c.getInt(22),
         )
     }
 
@@ -1003,7 +1151,7 @@ class PodsRepository(private val helper: PodsDbHelper) {
             }
         }
 
-        val whereParts = mutableListOf("f.deleted = 0")
+        val whereParts = mutableListOf("f.deleted = 0", "e.media_url != ''")
         val args = mutableListOf<String>()
 
         if (SearchFilter.DOWNLOADED in filters) {
@@ -1041,7 +1189,8 @@ class PodsRepository(private val helper: PodsDbHelper) {
                         e.published_at, e.duration_ms, e.programme_duration_ms,
                         e.position_ms, e.played, e.played_at, e.file_size_bytes,
                         e.download_state, e.local_path, e.download_progress,
-                        e.ad_cut_count, e.ad_cut_total_ms, e.download_origin
+                        e.ad_cut_count, e.ad_cut_total_ms, e.download_origin,
+                        e.season, e.episode_number
                     FROM episodes_fts fts
                     JOIN episodes e ON e.feed_id = fts.feed_id AND e.id = fts.ep_id
                     LEFT JOIN feeds f ON f.id = e.feed_id
@@ -1430,7 +1579,8 @@ class PodsRepository(private val helper: PodsDbHelper) {
                 e.published_at, e.duration_ms, e.programme_duration_ms,
                 e.position_ms, e.played, e.played_at, e.file_size_bytes,
                 e.download_state, e.local_path, e.download_progress,
-                e.ad_cut_count, e.ad_cut_total_ms, e.download_origin
+                e.ad_cut_count, e.ad_cut_total_ms, e.download_origin,
+                e.season, e.episode_number
             FROM episodes e
             INNER JOIN feeds f ON f.id = e.feed_id
             WHERE f.deleted = 0 AND f.archived = 0
@@ -1455,7 +1605,8 @@ class PodsRepository(private val helper: PodsDbHelper) {
                 e.published_at, e.duration_ms, e.programme_duration_ms,
                 e.position_ms, e.played, e.played_at, e.file_size_bytes,
                 e.download_state, e.local_path, e.download_progress,
-                e.ad_cut_count, e.ad_cut_total_ms, e.download_origin
+                e.ad_cut_count, e.ad_cut_total_ms, e.download_origin,
+                e.season, e.episode_number
             FROM episodes e
             LEFT JOIN feeds f ON f.id = e.feed_id
             WHERE e.feed_id = ?

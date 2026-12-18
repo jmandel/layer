@@ -9,6 +9,8 @@ import android.provider.Settings
 import android.util.Log
 import dev.mandel.layer.client.LayerClient
 import dev.mandel.layer.client.LayerError
+import dev.mandel.layer.pods.db.FeedShellInput
+import dev.mandel.layer.pods.db.LayerEpisodeStateUpdate
 import dev.mandel.layer.pods.db.PodsRepository
 import dev.mandel.layer.pods.db.QueueEntryRow
 import dev.mandel.layer.pods.db.UsageRecord
@@ -63,6 +65,7 @@ class PodsLayerSync(
 
     private var observing = false
     private val observedEpColls = HashSet<String>()
+    private val autoRefreshTriggeredIds = HashSet<String>()
 
     fun start() {
         if (!observing) {
@@ -163,13 +166,6 @@ class PodsLayerSync(
             }
 
             val newlySubscribed = syncFeedsLocked(remoteFeedsObj)
-            val allFeeds = repo.getAllFeeds(includeArchived = true, includeDeleted = false)
-            observeFeedEpisodeCollections(allFeeds.map { it.id })
-            for (feed in allFeeds) {
-                syncFeedEpisodesLocked(feed.id)
-            }
-            syncQueueLocked()
-
             _state.value = LayerSyncState(
                 granted = true,
                 available = true,
@@ -178,9 +174,23 @@ class PodsLayerSync(
                 error = if (stale) status.error else null,
             )
 
-            if (newlySubscribed.isNotEmpty()) {
-                onNewSubscriptionsFromLayer(newlySubscribed)
+            // Trigger eager RSS refresh immediately after feeds land — do NOT block behind
+            // syncing historical antennapod.ep.* collections across all 79+ feeds!
+            val toRefresh = selectFeedsForPostSyncRefresh(
+                newlySubscribedIds = newlySubscribed,
+                unfetchedActiveFeedIds = repo.getUnfetchedFeedIds(),
+                alreadyTriggeredIds = autoRefreshTriggeredIds,
+            )
+            if (toRefresh.isNotEmpty()) {
+                onNewSubscriptionsFromLayer(toRefresh)
             }
+
+            val allFeeds = repo.getAllFeeds(includeArchived = true, includeDeleted = false)
+            observeFeedEpisodeCollections(allFeeds.map { it.id })
+            for (feed in allFeeds) {
+                syncFeedEpisodesLocked(feed.id)
+            }
+            syncQueueLocked()
         } catch (e: LayerError) {
             val unavail = isUnavailableError(e)
             Log.w(TAG, "sync pass failed: ${e.message}")
@@ -207,6 +217,7 @@ class PodsLayerSync(
         val allIds = localLive.keys + baseRecs.orEmpty().keys + remoteRecs.keys
         val writes = mutableListOf<LayerClient.Write>()
         val newBase = mutableMapOf<String, Fields>()
+        val shellsToUpsert = mutableListOf<FeedShellInput>()
         val newlyAddedFeedIds = mutableListOf<String>()
 
         for (id in allIds) {
@@ -252,11 +263,14 @@ class PodsLayerSync(
             val mergedTitle = (outcome.result["title"] as? String).orEmpty()
             val mergedArchived = (outcome.result["archived"] as? Boolean) == true
             if (mergedUrl.isNotEmpty() && (!inLocal || outcome.toLocal.isNotEmpty())) {
-                repo.upsertFeedShell(url = mergedUrl, title = mergedTitle, archived = mergedArchived)
+                shellsToUpsert += FeedShellInput(url = mergedUrl, title = mergedTitle, archived = mergedArchived)
                 if (!inLocal) newlyAddedFeedIds += id
             }
         }
 
+        if (shellsToUpsert.isNotEmpty()) {
+            repo.upsertFeedShellsBatch(shellsToUpsert)
+        }
         if (writes.isNotEmpty()) client.batch(writes)
         base.save(coll, newBase, baseRecs)
         return newlyAddedFeedIds
@@ -276,6 +290,7 @@ class PodsLayerSync(
         val playingMediaId = currentlyPlayingMediaId()
         val writes = mutableListOf<LayerClient.Write>()
         val newBase = mutableMapOf<String, Fields>()
+        val epUpdates = mutableListOf<LayerEpisodeStateUpdate>()
 
         for (epId in allIds) {
             val localEp = localTouched[epId] ?: repo.getEpisode(feedId, epId)
@@ -329,8 +344,7 @@ class PodsLayerSync(
                 val pub = (outcome.result["pub"] as? Long) ?: 0L
                 val dur = (outcome.result["dur"] as? Long) ?: 0L
 
-                repo.upsertLayerEpisodeState(
-                    feedId = feedId,
+                epUpdates += LayerEpisodeStateUpdate(
                     episodeId = epId,
                     positionMs = safePos,
                     played = played,
@@ -342,6 +356,9 @@ class PodsLayerSync(
             }
         }
 
+        if (epUpdates.isNotEmpty()) {
+            repo.upsertLayerEpisodeStatesBatch(feedId, epUpdates)
+        }
         if (writes.isNotEmpty()) client.batch(writes)
         base.save(coll, newBase, baseRecs)
     }
@@ -479,6 +496,26 @@ class PodsLayerSync(
         private fun isUnavailableError(e: LayerError): Boolean {
             val m = e.message?.lowercase().orEmpty()
             return m.contains("unavailable")
+        }
+
+        /**
+         * Selects feeds that need an eager post-Layer-import RSS refresh:
+         * any newly subscribed feeds plus any active feeds that have never been fetched (`lastRefreshAt == 0L`),
+         * excluding IDs already triggered during this session so repeated sync passes don't double-trigger.
+         */
+        internal fun selectFeedsForPostSyncRefresh(
+            newlySubscribedIds: List<String>,
+            unfetchedActiveFeedIds: List<String>,
+            alreadyTriggeredIds: MutableSet<String>,
+        ): List<String> {
+            val out = LinkedHashSet<String>()
+            for (id in newlySubscribedIds) {
+                if (alreadyTriggeredIds.add(id)) out.add(id)
+            }
+            for (id in unfetchedActiveFeedIds) {
+                if (alreadyTriggeredIds.add(id)) out.add(id)
+            }
+            return out.toList()
         }
 
         fun feedPrefsToJson(p: FeedPrefs): JSONObject = JSONObject()

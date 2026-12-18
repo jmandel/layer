@@ -1,5 +1,6 @@
 package dev.mandel.layer.pods.ui
 
+import android.util.LruCache
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -32,10 +33,13 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.core.text.HtmlCompat
 import dev.mandel.layer.pods.model.DownloadState
 import dev.mandel.layer.pods.model.Episode
+import dev.mandel.layer.pods.model.EpisodeDisplayPrefs
 import dev.mandel.layer.pods.model.Feed
 
 /** A show in List mode (and in search): art, title, activity line, unplayed count. Tap opens it. */
@@ -113,34 +117,76 @@ fun OfflineBadge(ep: Episode, onPin: (() -> Unit)?) {
     }
 }
 
-/** One episode: on a show page, in search, in the archive. Tap plays; long-press is the action sheet. */
+/**
+ * One episode: on a show page, in search, in the archive. Tap plays; long-press is the action sheet.
+ * [display] is the global Episode display prefs (number, date, size, art, description lines).
+ * Non-[interactive] rows are previews: they draw, but taps do nothing.
+ */
 @Composable
 fun EpisodeRow(
     a: Actions, ep: Episode, feedArt: String?, showTitle: String, now: Long,
     current: Boolean, playing: Boolean,
-    subtitle: String = Fmt.episodeMeta(ep, now),
+    display: EpisodeDisplayPrefs = EpisodeDisplayPrefs(),
+    subtitle: String = Fmt.episodeMeta(ep, now, display = display),
     selecting: Boolean, selected: Boolean, onSelect: (() -> Unit)?, fromShow: Boolean,
     modifier: Modifier = Modifier,
+    interactive: Boolean = true,
 ) {
+    val snippet = if (display.descriptionLines > 0) Snippets.of(ep.summary) else ""
     TwoLineRow(
         title = ep.title, subtitle = subtitle, modifier = modifier,
         tinted = selected, dim = ep.played && !current,
         description = "${ep.title}, $subtitle, ${Fmt.offline(ep)}",
         onClick = {
             when {
+                !interactive -> {}
                 selecting && onSelect != null -> onSelect()
                 current -> a.vm.overlay = Overlay.Player
                 else -> a.play(ep)
             }
         },
-        onLongClick = { a.episodeSheet(ep, fromShow) },
+        onLongClick = if (interactive) ({ a.episodeSheet(ep, fromShow) }) else null,
         onClickLabel = if (selecting) "Select" else if (current) "Open player" else "Play",
-        leading = { m -> SelectableArt(ep.imageUrl, feedArt, showTitle, selected, selecting, m, onSelect) },
+        leading = { m ->
+            SelectableArt(
+                if (display.showEpisodeArt) ep.imageUrl else null, feedArt, showTitle, selected, selecting, m,
+                onSelect.takeIf { interactive },
+            )
+        },
+        below = if (snippet.isEmpty()) null else ({
+            Text(
+                snippet, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = display.descriptionLines.coerceIn(1, 3), overflow = TextOverflow.Ellipsis,
+            )
+        }),
     ) {
-        OfflineBadge(ep, onPin = if (selecting) null else ({ a.pin(ep) }))
+        OfflineBadge(ep, onPin = if (selecting || !interactive) null else ({ a.pin(ep) }))
         Spacer(Modifier.width(6.dp))
         PlayRing(ep.progressFraction, playing = current && playing)
     }
+}
+
+/**
+ * Episode descriptions as one plain paragraph for row snippets. Feeds often
+ * ship HTML; [HtmlCompat] does the real parsing, once per text (LRU), so
+ * scrolling back over rows never re-parses.
+ */
+object Snippets {
+    private val cache = LruCache<String, String>(512)
+
+    fun of(summary: String): String {
+        if (summary.isBlank()) return ""
+        cache.get(summary)?.let { return it }
+        val text = if (summary.indexOf('<') >= 0 || summary.indexOf('&') >= 0) {
+            HtmlCompat.fromHtml(summary, HtmlCompat.FROM_HTML_MODE_COMPACT).toString()
+        } else summary
+        // Object-replacement chars stand in for images; whitespace runs (incl. paragraph breaks) become one space.
+        val clean = text.replace('\uFFFC', ' ').replace(WS, " ").trim()
+        cache.put(summary, clean)
+        return clean
+    }
+
+    private val WS = Regex("""\s+""")
 }
 
 /** Art that turns into a check when selected; tapping the art starts selecting. */

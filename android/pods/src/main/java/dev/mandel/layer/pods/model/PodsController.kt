@@ -19,6 +19,7 @@ interface PodsController {
     val playbackState: StateFlow<PlaybackStateUi>
     val queue: StateFlow<List<Episode>>
     val archivedFeeds: StateFlow<List<Feed>>
+    val episodeDisplayPrefs: StateFlow<EpisodeDisplayPrefs>
 
     fun observeShow(feedId: String): Flow<ShowDetailState?>
     fun observeSearch(query: Flow<String>, filters: Flow<Set<SearchFilter>>): Flow<SearchResults>
@@ -32,6 +33,7 @@ interface PodsController {
     // Home Feed Sorting & View Mode
     fun setFeedSortMode(mode: FeedSortMode)
     fun setFeedViewMode(mode: FeedViewMode)
+    fun setEpisodeDisplayPrefs(prefs: EpisodeDisplayPrefs)
 
     // Predictions & Smart Predictive Cache (Wi-Fi + Charging)
     fun setPredictiveCacheEnabled(enabled: Boolean)
@@ -71,6 +73,9 @@ interface PodsController {
 
     // Feeds & Preferences
     fun refreshAll(expedited: Boolean = true)
+    /** Auto-triggers a high-priority single-feed fetch if the feed has never been fetched or has no playable episodes (deduplicated per feedId). */
+    fun ensureFeedLoaded(feedId: String)
+    /** Forces an immediate high-priority single-feed fetch, bypassing any background bulk refresh queue (deduplicated per feedId). */
     fun refreshFeed(feedId: String)
     fun updateFeedPrefs(prefs: FeedPrefs)
     fun setFeedArchived(feedId: String, archived: Boolean)

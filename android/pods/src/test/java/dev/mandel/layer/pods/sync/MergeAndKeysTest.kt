@@ -54,4 +54,32 @@ class MergeAndKeysTest {
         assertEquals(baseKeys["b"], updated["b"])
         assertEquals(baseKeys["c"], updated["c"])
     }
+
+    @Test
+    fun postSyncRefreshTriggerIncludesNewlyImportedAndUnfetchedFeedsWithoutDuplicates() {
+        val triggered = mutableSetOf<String>()
+        // First pass after Layer grant: 2 newly subscribed + 1 already-shell unfetched feed
+        val firstBatch = PodsLayerSync.selectFeedsForPostSyncRefresh(
+            newlySubscribedIds = listOf("f1", "f2"),
+            unfetchedActiveFeedIds = listOf("f2", "f3"),
+            alreadyTriggeredIds = triggered,
+        )
+        assertEquals(listOf("f1", "f2", "f3"), firstBatch)
+
+        // Repeated sync pass seconds later while RSS is still fetching: does NOT spam-retrigger f1..f3
+        val secondBatch = PodsLayerSync.selectFeedsForPostSyncRefresh(
+            newlySubscribedIds = emptyList(),
+            unfetchedActiveFeedIds = listOf("f1", "f2", "f3"),
+            alreadyTriggeredIds = triggered,
+        )
+        assertEquals(emptyList<String>(), secondBatch)
+
+        // Brand-new feed subscribed on another device later: immediately triggers
+        val thirdBatch = PodsLayerSync.selectFeedsForPostSyncRefresh(
+            newlySubscribedIds = listOf("f4"),
+            unfetchedActiveFeedIds = listOf("f3", "f4"),
+            alreadyTriggeredIds = triggered,
+        )
+        assertEquals(listOf("f4"), thirdBatch)
+    }
 }

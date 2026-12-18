@@ -146,4 +146,53 @@ class DbMigrationTest {
             db.delete()
         }
     }
+
+    @Test
+    fun migrateV2ToV3AddsSeasonEpisodeNumberAndStubFilterHidesUnfetchedLayerStubs() {
+        val db = File.createTempFile("pods-v3-", ".db")
+        try {
+            val v2Sql = buildString {
+                for (stmt in PodsDbSchema.V2_CREATE_STATEMENTS) {
+                    append(stmt).append(";\n")
+                }
+                append(
+                    """
+                    INSERT INTO feeds(id, url, title, added_at) VALUES ('f1', 'https://a/rss', 'Show', 1000);
+                    INSERT INTO episodes(feed_id, id, media_url, title, position_ms, played, played_at, programme_duration_ms)
+                    VALUES ('f1', 'ep_stub', '', 'Archived episode', 120000, 1, 5000, 1800000);
+                    INSERT INTO episodes(feed_id, id, media_url, title, published_at)
+                    VALUES ('f1', 'ep_real', 'https://a/real.mp3', 'Real Episode', 2000);
+                    """.trimIndent(),
+                )
+            }
+            runSqlite(db, v2Sql)
+
+            // Apply v2 -> v3 migration
+            runSqlite(db, PodsDbSchema.MIGRATE_V2_TO_V3_STATEMENTS.joinToString(";\n") + ";\n")
+
+            // Visible episodes query excludes media_url = '' stubs
+            val visibleBefore = runSqlite(
+                db,
+                "SELECT id FROM episodes WHERE feed_id = 'f1' AND media_url != '' ORDER BY id;",
+            )
+            assertEquals("ep_real", visibleBefore)
+
+            // Simulate RSS arriving for ep_stub: fills media_url, title, season, episode_number while keeping Layer state
+            runSqlite(
+                db,
+                """
+                UPDATE episodes
+                SET media_url = 'https://a/stub.mp3', title = 'Now Fetched', season = 3, episode_number = 12
+                WHERE feed_id = 'f1' AND id = 'ep_stub';
+                """.trimIndent(),
+            )
+            val row = runSqlite(
+                db,
+                "SELECT id, media_url, title, position_ms, played, programme_duration_ms, season, episode_number FROM episodes WHERE feed_id = 'f1' AND id = 'ep_stub';",
+            )
+            assertEquals("ep_stub|https://a/stub.mp3|Now Fetched|120000|1|1800000|3|12", row)
+        } finally {
+            db.delete()
+        }
+    }
 }

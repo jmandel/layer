@@ -21,27 +21,20 @@ import androidx.work.workDataOf
 import dev.mandel.layer.pods.PodsApp
 import dev.mandel.layer.pods.db.PodsRepository
 import dev.mandel.layer.pods.model.Feed
+import dev.mandel.layer.pods.model.FeedFetchState
+import dev.mandel.layer.pods.model.FeedPrefs
 import dev.mandel.layer.pods.model.RefreshProgress
 import dev.mandel.layer.pods.model.UserAgentMode
 import dev.mandel.layer.pods.rss.RssParser
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withPermit
-import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Fetches RSS feeds with conditional `ETag` / `If-Modified-Since`, per-show User-Agent,
- * concurrency 6, cadence-aware next-check scheduling, daily charging+unmetered full sweep,
+ * concurrency 6, high-priority on-demand single-feed refresh (bypassing the bulk queue with
+ * per-feed deduplication), cadence-aware next-check scheduling, daily charging+unmetered full sweep,
  * and optional exact-alarm wake for pinned daily shows.
  */
 class RefreshEngine(
@@ -49,70 +42,51 @@ class RefreshEngine(
     private val repo: PodsRepository,
     private val http: OkHttpClient,
     private val onAutoDownloadCandidates: (List<Pair<String, String>>) -> Unit,
+    onArtworkUrlsDiscovered: ((feedImageUrls: List<String>, episodeImageUrls: List<String>) -> Unit)? = null,
 ) {
-    private val _progress = MutableStateFlow(RefreshProgress())
-    val progress: StateFlow<RefreshProgress> = _progress.asStateFlow()
+    private val coordinator = FeedRefreshCoordinator(
+        backend = object : FeedRefreshBackend {
+            override fun getAllActiveFeeds(): List<Feed> = repo.getAllFeeds(includeArchived = false)
+            override fun getFeed(feedId: String): Feed? = repo.getFeed(feedId)
+            override fun hasPlayableEpisodes(feedId: String): Boolean = repo.hasPlayableEpisodes(feedId)
+            override fun getFeedPrefs(feedId: String): FeedPrefs = repo.getFeedPrefs(feedId)
+            override fun fetchAndApply(feed: Feed): SingleFeedRefreshResult = refreshOne(feed)
+            override fun sweepAfterBulkRefresh() {
+                repo.sweepAutoDeleteDownloads()
+            }
+            override fun scheduleNextWake() {
+                this@RefreshEngine.scheduleNextWake()
+            }
+            override fun firstFeedError(): String? =
+                repo.getAllFeeds(includeArchived = false).firstOrNull { !it.lastError.isNullOrBlank() }?.lastError
+        },
+        onAutoDownloadCandidates = onAutoDownloadCandidates,
+        onArtworkUrlsDiscovered = onArtworkUrlsDiscovered,
+        concurrency = CONCURRENCY,
+    )
+
+    val progress: StateFlow<RefreshProgress> get() = coordinator.progress
+    val feedStates: StateFlow<Map<String, FeedFetchState>> get() = coordinator.feedStates
+
+    var onArtworkUrlsDiscovered: ((feedImageUrls: List<String>, episodeImageUrls: List<String>) -> Unit)?
+        get() = coordinator.onArtworkUrlsDiscovered
+        set(value) {
+            coordinator.onArtworkUrlsDiscovered = value
+        }
 
     /** Refresh a specific list of feeds (or all non-archived feeds when [feedIds] is null). */
-    suspend fun refreshFeeds(feedIds: List<String>? = null): Int = withContext(Dispatchers.IO) {
-        val all = repo.getAllFeeds(includeArchived = false)
-        val targets = if (feedIds == null) all else {
-            val wanted = feedIds.toSet()
-            all.filter { it.id in wanted }
-        }
-        if (targets.isEmpty()) {
-            scheduleNextWake()
-            return@withContext 0
-        }
+    suspend fun refreshFeeds(feedIds: List<String>? = null): Int = coordinator.refreshFeeds(feedIds)
 
-        val completed = AtomicInteger(0)
-        val totalNew = AtomicInteger(0)
-        val autoDownloadQueue = mutableListOf<Pair<String, String>>()
-        val queueLock = Any()
+    /**
+     * High-priority single-feed fetch bypassing the bulk refresh queue, deduplicated per [feedId].
+     */
+    suspend fun refreshSingleFeed(feedId: String): SingleFeedRefreshResult = coordinator.refreshSingleFeed(feedId)
 
-        _progress.value = RefreshProgress(active = true, completed = 0, total = targets.size)
-        val sem = Semaphore(CONCURRENCY)
-
-        try {
-            coroutineScope {
-                targets.map { feed ->
-                    async {
-                        sem.withPermit {
-                            _progress.value = _progress.value.copy(currentTitle = feed.title)
-                            val newEps = refreshOne(feed)
-                            if (newEps.isNotEmpty()) {
-                                totalNew.addAndGet(newEps.size)
-                                val prefs = repo.getFeedPrefs(feed.id)
-                                if (prefs.autoDownload) {
-                                    synchronized(queueLock) {
-                                        for (epId in newEps.take(prefs.keepCount)) {
-                                            autoDownloadQueue += feed.id to epId
-                                        }
-                                    }
-                                }
-                            }
-                            val done = completed.incrementAndGet()
-                            _progress.value = _progress.value.copy(completed = done)
-                        }
-                    }
-                }.awaitAll()
-            }
-        } finally {
-            _progress.value = RefreshProgress(
-                active = false,
-                completed = targets.size,
-                total = targets.size,
-                lastError = repo.getAllFeeds(includeArchived = false).firstOrNull { !it.lastError.isNullOrBlank() }?.lastError,
-            )
-        }
-
-        if (autoDownloadQueue.isNotEmpty()) {
-            onAutoDownloadCandidates(autoDownloadQueue)
-        }
-        repo.sweepAutoDeleteDownloads()
-        scheduleNextWake()
-        totalNew.get()
-    }
+    /**
+     * Auto-triggers a high-priority single-feed fetch when [feedId] has never been fetched
+     * (`lastRefreshAt == 0L`) or has no playable episodes yet (and is not already fetching).
+     */
+    suspend fun ensureFeedLoaded(feedId: String): Boolean = coordinator.ensureFeedLoaded(feedId)
 
     /** Refresh only feeds due now (within 20-min coalescing window). */
     suspend fun refreshDue(): Int {
@@ -125,7 +99,7 @@ class RefreshEngine(
         return refreshFeeds(due.map { it.feedId })
     }
 
-    private fun refreshOne(feed: Feed): List<String> {
+    private fun refreshOne(feed: Feed): SingleFeedRefreshResult {
         val prefs = repo.getFeedPrefs(feed.id)
         val reqBuilder = Request.Builder()
             .url(feed.url)
@@ -138,32 +112,48 @@ class RefreshEngine(
                 when (resp.code) {
                     304 -> {
                         repo.recordFeedRefreshMiss(feed.id, error = null)
-                        emptyList()
+                        val feedArt = listOfNotNull(feed.imageUrl.takeIf { it.isNotBlank() })
+                        SingleFeedRefreshResult(feedImageUrls = feedArt)
                     }
                     in 200..299 -> {
                         val body = resp.body ?: run {
                             repo.recordFeedRefreshMiss(feed.id, error = "Empty response")
-                            return emptyList()
+                            return SingleFeedRefreshResult(error = "Empty response")
                         }
                         val parsed = body.byteStream().use { RssParser.parse(it) }
-                        repo.applyParsedFeed(
+                        val newEps = repo.applyParsedFeed(
                             feedId = feed.id,
                             feedUrl = feed.url,
                             parsed = parsed,
                             etag = resp.header("ETag") ?: feed.etag,
                             lastModified = resp.header("Last-Modified") ?: feed.lastModified,
                         )
+                        val resolvedFeedArt = parsed.imageUrl.takeIf { it.isNotBlank() }
+                            ?: feed.imageUrl.takeIf { it.isNotBlank() }
+                        val feedArt = listOfNotNull(resolvedFeedArt)
+                        val epArt = parsed.episodes.asSequence()
+                            .map { it.imageUrl }
+                            .filter { it.isNotBlank() && it != resolvedFeedArt }
+                            .distinct()
+                            .toList()
+                        SingleFeedRefreshResult(
+                            newEpisodeIds = newEps,
+                            feedImageUrls = feedArt,
+                            episodeImageUrls = epArt,
+                        )
                     }
                     else -> {
-                        repo.recordFeedRefreshMiss(feed.id, error = "HTTP ${resp.code}")
-                        emptyList()
+                        val msg = "HTTP ${resp.code}"
+                        repo.recordFeedRefreshMiss(feed.id, error = msg)
+                        SingleFeedRefreshResult(error = msg)
                     }
                 }
             }
         } catch (t: Throwable) {
-            Log.w(TAG, "refresh failed for ${feed.title}: ${t.message}")
-            repo.recordFeedRefreshMiss(feed.id, error = t.message ?: "Network error")
-            emptyList()
+            val msg = t.message?.takeIf { it.isNotBlank() } ?: "Network error"
+            Log.w(TAG, "refresh failed for ${feed.title}: $msg")
+            repo.recordFeedRefreshMiss(feed.id, error = msg)
+            SingleFeedRefreshResult(error = msg)
         }
     }
 
@@ -272,7 +262,7 @@ class RefreshWorker(
         val feedId = inputData.getString(KEY_FEED_ID)
         return try {
             when (mode) {
-                MODE_SINGLE -> if (feedId != null) app.refreshEngine.refreshFeeds(listOf(feedId))
+                MODE_SINGLE -> if (feedId != null) app.refreshEngine.refreshSingleFeed(feedId)
                 MODE_ALL -> app.refreshEngine.refreshFeeds(null)
                 else -> app.refreshEngine.refreshDue()
             }

@@ -15,8 +15,10 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
@@ -37,6 +39,7 @@ import java.util.concurrent.TimeUnit
  *  - [peek]: memory only, never blocks (first frame of a row draws without flashing).
  *  - [load]: memory → disk → network, coalescing concurrent requests per URL.
  *  - [loadBlocking]: for widget / shortcut threads.
+ *  - [prefetch]: disk-only warming after a refresh, so scrolling never waits.
  *
  * The originals are streamed to a temp file and decoded with `inSampleSize`,
  * so artwork of any size is handled without holding it in memory.
@@ -45,6 +48,9 @@ class ArtworkCache private constructor(context: Context) {
     private val dir = File(context.applicationContext.cacheDir, "art").apply { mkdirs() }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelismCompat(4))
     private val inFlight = ConcurrentHashMap<String, Deferred<Bitmap?>>()
+    /** Background disk warming ([prefetch]): its own narrow lane, so on-screen loads never wait behind it. */
+    private val prefetchScope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelismCompat(PREFETCH_PARALLELISM))
+    private val prefetching: MutableSet<String> = ConcurrentHashMap.newKeySet()
     /** URL → time of the last failure; retried after [RETRY_AFTER_MS]. */
     private val failed = ConcurrentHashMap<String, Long>()
 
@@ -128,6 +134,64 @@ class ArtworkCache private constructor(context: Context) {
 
     private fun fileFor(url: String, size: Int) = File(dir, sha1(url) + (if (size == SIZE) "" else "-$size") + ".webp")
 
+    /** True once [url] at [size] is on disk (no decode, no network). */
+    fun isOnDisk(url: String?, size: Int = SIZE): Boolean = !url.isNullOrBlank() && fileFor(url, size).exists()
+
+    /**
+     * Warm the disk ahead of scrolling: every URL missing at any of [sizes] is
+     * downloaded once, decoded once per size, and written as WebP. Runs on its
+     * own [PREFETCH_PARALLELISM]-wide lane so on-screen [load]s never queue
+     * behind it, and never touches the memory LRU (so it can't evict what's
+     * drawn). URLs already on disk, being loaded, already queued, or recently
+     * failed are skipped, so calling it after every refresh is cheap.
+     */
+    fun prefetch(urls: Collection<String>, sizes: List<Int> = listOf(SIZE)): Job {
+        val todo = urls.asSequence().map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+            .filter { url -> sizes.any { !fileFor(url, it).exists() } }
+            .filter { url -> sizes.none { inFlight.containsKey(key(url, it)) } }
+            .filter { url -> failed[url]?.let { System.currentTimeMillis() - it >= RETRY_AFTER_MS } ?: true }
+            .filter { prefetching.add(it) }
+            .toList()
+        return prefetchScope.launch {
+            for (url in todo) launch {
+                try {
+                    prefetchOne(url, sizes.filter { !fileFor(url, it).exists() })
+                } finally {
+                    prefetching.remove(url)
+                }
+            }
+        }
+    }
+
+    private fun prefetchOne(url: String, sizes: List<Int>) {
+        if (sizes.isEmpty()) return
+        val tmp = File.createTempFile("pre", ".src", dir)
+        try {
+            val ok = runCatching {
+                http.newCall(Request.Builder().url(url).build()).execute().use { r ->
+                    val body = r.body
+                    if (!r.isSuccessful || body == null) return@use false
+                    body.byteStream().use { input -> tmp.outputStream().use { input.copyTo(it) } }
+                    true
+                }
+            }.getOrDefault(false)
+            if (!ok) { failed[url] = System.currentTimeMillis(); return }
+            for (size in sizes) {
+                val bmp = runCatching { decodeSquare(tmp, size) }.getOrNull() ?: run { failed[url] = System.currentTimeMillis(); return }
+                runCatching {
+                    val file = fileFor(url, size)
+                    val part = File(dir, file.name + ".part")
+                    part.outputStream().use { bmp.compress(WEBP, 88, it) }
+                    part.renameTo(file)
+                }
+                bmp.recycle()
+            }
+            failed.remove(url)
+        } finally {
+            tmp.delete()
+        }
+    }
+
     /** Drop everything on disk (Settings → clear cache). */
     fun clear() {
         memory.evictAll()
@@ -142,6 +206,7 @@ class ArtworkCache private constructor(context: Context) {
         /** The full player's art (about 66% of a phone's width). */
         const val LARGE = 720
         private const val RETRY_AFTER_MS = 10 * 60_000L
+        private const val PREFETCH_PARALLELISM = 3
 
         @Suppress("DEPRECATION")
         private val WEBP = if (android.os.Build.VERSION.SDK_INT >= 30) Bitmap.CompressFormat.WEBP_LOSSY else Bitmap.CompressFormat.WEBP

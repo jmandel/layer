@@ -2,6 +2,11 @@ package dev.mandel.layer.pods.ui
 
 import android.graphics.Bitmap
 import android.os.Build
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -15,9 +20,11 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.IntrinsicSize
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
@@ -28,6 +35,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
@@ -35,10 +43,14 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TextField
 import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.material3.darkColorScheme
@@ -65,11 +77,14 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.mandel.layer.pods.art.ArtworkCache
@@ -176,6 +191,8 @@ fun Hairline(active: Boolean, fraction: Float?, modifier: Modifier = Modifier, t
 fun PillSearch(
     query: String, count: Int, refreshing: Boolean, modifier: Modifier,
     onFocus: (Boolean) -> Unit, onRefresh: () -> Unit, onChange: (String) -> Unit,
+    /** Some shows have never loaded: tint ⟳ so the fix is obvious. */
+    attention: Boolean = false,
 ) {
     TextField(
         value = query,
@@ -186,11 +203,7 @@ fun PillSearch(
         trailingIcon = {
             if (query.isNotEmpty()) IconButton(onClick = { onChange("") }) { Icon(Icons.Filled.Clear, "Clear search") }
             else IconButton(onClick = onRefresh) {
-                val angle = if (refreshing) {
-                    val t = rememberInfiniteTransition(label = "spin")
-                    t.animateFloat(0f, 360f, infiniteRepeatable(tween(900, easing = LinearEasing)), label = "a").value
-                } else 0f
-                Icon(Icons.Filled.Refresh, if (refreshing) "Refreshing" else "Refresh all shows", Modifier.rotate(angle))
+                RefreshIcon(refreshing, attention, if (refreshing) "Refreshing" else "Refresh all shows")
             }
         },
         singleLine = true,
@@ -221,54 +234,124 @@ fun TwoLineRow(
     onLongClick: (() -> Unit)? = null,
     onClickLabel: String? = null,
     leading: @Composable (Modifier) -> Unit,
+    /** Full-width text under the row (episode description snippet); keeps the art/title column intact. */
+    below: (@Composable () -> Unit)? = null,
     trailing: @Composable RowScope.() -> Unit = {},
 ) {
-    Row(
+    Column(
         modifier.fillMaxWidth()
             .background(if (tinted) MaterialTheme.colorScheme.surfaceContainerHigh else Color.Transparent)
             .combinedClickable(onClick = onClick, onLongClick = onLongClick, onClickLabel = onClickLabel)
-            .then(if (description != null) Modifier.semantics { contentDescription = description } else Modifier)
-            .padding(horizontal = 16.dp, vertical = 6.dp)
-            .height(IntrinsicSize.Min),
-        verticalAlignment = Alignment.CenterVertically,
+            .then(if (description != null) Modifier.semantics { contentDescription = description } else Modifier),
     ) {
-        // At very large text sizes the art stops growing, so titles keep their room.
-        leading(Modifier.heightIn(max = 56.dp).fillMaxHeight().aspectRatio(1f))
-        Spacer(Modifier.width(12.dp))
-        Box(Modifier.weight(1f).alpha(if (dim) 0.62f else 1f), contentAlignment = Alignment.CenterStart) {
-            // Invisible two-line stand-in: every row is two lines tall.
-            Column(Modifier.alpha(0f).clearAndSetSemantics {}) {
-                Text(" ", style = MaterialTheme.typography.bodyLarge, maxLines = 1)
-                Text(" ", style = MaterialTheme.typography.bodyMedium, maxLines = 1)
+        Row(
+            Modifier.fillMaxWidth()
+                .padding(start = 16.dp, end = 16.dp, top = 6.dp, bottom = if (below != null) 2.dp else 6.dp)
+                .height(IntrinsicSize.Min),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            // At very large text sizes the art stops growing, so titles keep their room.
+            leading(Modifier.heightIn(max = 56.dp).fillMaxHeight().aspectRatio(1f))
+            Spacer(Modifier.width(12.dp))
+            Box(Modifier.weight(1f).alpha(if (dim) 0.62f else 1f), contentAlignment = Alignment.CenterStart) {
+                // Invisible two-line stand-in: every row is two lines tall.
+                Column(Modifier.alpha(0f).clearAndSetSemantics {}) {
+                    Text(" ", style = MaterialTheme.typography.bodyLarge, maxLines = 1)
+                    Text(" ", style = MaterialTheme.typography.bodyMedium, maxLines = 1)
+                }
+                Column {
+                    Text(
+                        title, style = MaterialTheme.typography.bodyLarge,
+                        fontWeight = if (tinted) FontWeight.SemiBold else FontWeight.Normal,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    )
+                    if (subtitleStyled != null) Text(
+                        subtitleStyled, style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    ) else if (subtitle.isNotEmpty()) Text(
+                        subtitle, style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
-            Column {
-                Text(
-                    title, style = MaterialTheme.typography.bodyLarge,
-                    fontWeight = if (tinted) FontWeight.SemiBold else FontWeight.Normal,
-                    maxLines = 1, overflow = TextOverflow.Ellipsis,
-                )
-                if (subtitleStyled != null) Text(
-                    subtitleStyled, style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                ) else if (subtitle.isNotEmpty()) Text(
-                    subtitle, style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                )
-            }
+            Spacer(Modifier.width(8.dp))
+            trailing()
         }
-        Spacer(Modifier.width(8.dp))
-        trailing()
+        if (below != null) Box(Modifier.fillMaxWidth().alpha(if (dim) 0.62f else 1f).padding(start = 16.dp, end = 16.dp, bottom = 8.dp)) { below() }
     }
 }
 
-/** Status line under the header, only when something is wrong. */
+/**
+ * The home status line: progress, a problem, or shows still to load, with an
+ * optional one-tap fix. Slides open and shut (keeping its last words while it
+ * closes) so the list below never jumps.
+ */
 @Composable
-fun StatusLine(text: String) = Text(
-    text,
-    style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
-    modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
-    maxLines = 2, overflow = TextOverflow.Ellipsis,
-)
+fun HomeStatusLine(status: HomeStatus?, onAction: () -> Unit) {
+    var last by remember { mutableStateOf(status) }
+    if (status != null) last = status
+    AnimatedVisibility(visible = status != null, enter = expandVertically() + fadeIn(), exit = shrinkVertically() + fadeOut()) {
+        val st = last ?: return@AnimatedVisibility
+        Row(
+            Modifier.fillMaxWidth().heightIn(min = 32.dp).padding(start = 16.dp, end = 8.dp)
+                .semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Polite },
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                st.text, style = MaterialTheme.typography.labelMedium,
+                color = if (st.busy) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f),
+            )
+            if (st.action != null) TextButton(onClick = onAction, contentPadding = PaddingValues(horizontal = 12.dp)) {
+                Text(st.action, style = MaterialTheme.typography.labelLarge)
+            }
+        }
+    }
+}
+
+/**
+ * Centred status for an empty pane: an optional spinner, a title, a quiet
+ * subtitle, and an optional one-tap action ([primary] fills it).
+ */
+@Composable
+fun PaneState(
+    title: String, subtitle: String, modifier: Modifier = Modifier, spinner: Boolean = false,
+    action: String? = null, primary: Boolean = false, onAction: () -> Unit = {},
+) = Column(
+    modifier.padding(horizontal = 32.dp, vertical = 24.dp).semantics(mergeDescendants = true) {},
+    horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center,
+) {
+    if (spinner) {
+        CircularProgressIndicator(Modifier.size(28.dp), strokeWidth = 2.5.dp)
+        Spacer(Modifier.height(16.dp))
+    }
+    Text(title, style = MaterialTheme.typography.titleMedium, textAlign = TextAlign.Center)
+    if (subtitle.isNotBlank()) {
+        Spacer(Modifier.height(4.dp))
+        Text(
+            subtitle, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
+            textAlign = TextAlign.Center, maxLines = 3, overflow = TextOverflow.Ellipsis,
+        )
+    }
+    if (action != null) {
+        Spacer(Modifier.height(16.dp))
+        if (primary) FilledTonalButton(onClick = onAction) { Text(action) }
+        else TextButton(onClick = onAction) { Text(action) }
+    }
+}
+
+/** ⟳ that spins while [spinning]; [attention] tints it primary when tapping it would help. */
+@Composable
+fun RefreshIcon(spinning: Boolean, attention: Boolean = false, description: String = if (spinning) "Refreshing" else "Refresh") {
+    val angle = if (spinning) {
+        val t = rememberInfiniteTransition(label = "spin")
+        t.animateFloat(0f, 360f, infiniteRepeatable(tween(900, easing = LinearEasing)), label = "a").value
+    } else 0f
+    Icon(
+        Icons.Filled.Refresh, description, Modifier.rotate(angle),
+        tint = if (attention && !spinning) MaterialTheme.colorScheme.primary else LocalContentColor.current,
+    )
+}
 
 @Composable
 fun Notice(title: String, body: String) = Column(Modifier.fillMaxWidth().padding(32.dp)) {

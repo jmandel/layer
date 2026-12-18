@@ -23,8 +23,11 @@ class RssAndOpmlParserTest {
                   <guid>spilled-771</guid>
                   <pubDate>Thu, 17 Dec 2026 09:00:00 +0000</pubDate>
                   <itunes:duration>42:15</itunes:duration>
+                  <itunes:season>14</itunes:season>
+                  <itunes:episode>771</itunes:episode>
+                  <itunes:image href="https://example.com/ep771.jpg" />
                   <enclosure url="https://cdn.example.com/771.mp3" length="40234567" type="audio/mpeg" />
-                  <itunes:summary>&lt;b&gt;Delicious&lt;/b&gt; flatbread talk.</itunes:summary>
+                  <itunes:summary>&lt;b&gt;Delicious&lt;/b&gt; flatbread talk &amp;mdash; don&#8217;t miss it.</itunes:summary>
                   <psc:chapters version="1.2">
                     <psc:chapter start="00:00:00" title="Intro" />
                     <psc:chapter start="00:05:30" title="History of Naan" />
@@ -46,7 +49,10 @@ class RssAndOpmlParserTest {
         assertEquals("https://cdn.example.com/771.mp3", ep.mediaUrl)
         assertEquals((42 * 60 + 15) * 1000L, ep.durationMs)
         assertEquals(40234567L, ep.fileSizeBytes)
-        assertEquals("Delicious flatbread talk.", ep.summary)
+        assertEquals(14, ep.season)
+        assertEquals(771, ep.episodeNumber)
+        assertEquals("https://example.com/ep771.jpg", ep.imageUrl)
+        assertEquals("Delicious flatbread talk — don’t miss it.", ep.summary)
         assertTrue(ep.publishedAt > 0L)
         assertEquals(2, ep.chapters.size)
         assertEquals("Intro", ep.chapters[0].title)

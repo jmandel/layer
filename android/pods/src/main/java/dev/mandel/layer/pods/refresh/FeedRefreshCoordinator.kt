@@ -1,0 +1,220 @@
+package dev.mandel.layer.pods.refresh
+
+import dev.mandel.layer.pods.model.Feed
+import dev.mandel.layer.pods.model.FeedFetchState
+import dev.mandel.layer.pods.model.FeedPrefs
+import dev.mandel.layer.pods.model.RefreshProgress
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
+
+data class SingleFeedRefreshResult(
+    val newEpisodeIds: List<String> = emptyList(),
+    val feedImageUrls: List<String> = emptyList(),
+    val episodeImageUrls: List<String> = emptyList(),
+    val error: String? = null,
+)
+
+/**
+ * Pure backend boundary for [FeedRefreshCoordinator], decoupling concurrency, per-feed
+ * deduplication, priority bypass, and progress/error tracking from Android/OkHttp/WorkManager.
+ */
+interface FeedRefreshBackend {
+    fun getAllActiveFeeds(): List<Feed>
+    fun getFeed(feedId: String): Feed?
+    fun hasPlayableEpisodes(feedId: String): Boolean
+    fun getFeedPrefs(feedId: String): FeedPrefs
+    fun fetchAndApply(feed: Feed): SingleFeedRefreshResult
+    fun sweepAfterBulkRefresh()
+    fun scheduleNextWake()
+    fun firstFeedError(): String?
+}
+
+/**
+ * Coordinates both bulk feed refreshes (bounded concurrency, live [progress]) and
+ * high-priority on-demand single-feed refreshes ([refreshSingleFeed], [ensureFeedLoaded])
+ * that bypass the bulk queue and deduplicate per `feedId`.
+ */
+class FeedRefreshCoordinator(
+    private val backend: FeedRefreshBackend,
+    private val onAutoDownloadCandidates: (List<Pair<String, String>>) -> Unit,
+    var onArtworkUrlsDiscovered: ((feedImageUrls: List<String>, episodeImageUrls: List<String>) -> Unit)? = null,
+    private val concurrency: Int = DEFAULT_CONCURRENCY,
+    private val dispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val clockMs: () -> Long = { System.currentTimeMillis() },
+) {
+    private val workScope = CoroutineScope(SupervisorJob() + dispatcher)
+    private val inFlightLock = Any()
+    private val inFlight = HashMap<String, Deferred<SingleFeedRefreshResult>>()
+    private val lastSuccessAt = ConcurrentHashMap<String, Long>()
+    private val activeBulkRuns = AtomicInteger(0)
+
+    private val _progress = MutableStateFlow(RefreshProgress())
+    val progress: StateFlow<RefreshProgress> = _progress.asStateFlow()
+
+    private val _feedStates = MutableStateFlow<Map<String, FeedFetchState>>(emptyMap())
+    val feedStates: StateFlow<Map<String, FeedFetchState>> = _feedStates.asStateFlow()
+
+    /**
+     * High-priority single-feed fetch that bypasses the bulk concurrency semaphore and
+     * deduplicates concurrent requests for the same [feedId].
+     */
+    suspend fun refreshSingleFeed(feedId: String): SingleFeedRefreshResult = withContext(dispatcher) {
+        val feed = backend.getFeed(feedId) ?: return@withContext SingleFeedRefreshResult(error = "Show not found")
+        val result = fetchDeduplicated(feed)
+        backend.scheduleNextWake()
+        result
+    }
+
+    /**
+     * Auto-triggers a high-priority single-feed fetch when the feed has never been refreshed
+     * (`lastRefreshAt == 0L`) or has no playable episodes yet, skipping if already in-flight.
+     *
+     * @return true if a fetch was triggered (or awaited because it was needed), false if skipped.
+     */
+    suspend fun ensureFeedLoaded(feedId: String): Boolean = withContext(dispatcher) {
+        val alreadyFetching = synchronized(inFlightLock) { feedId in inFlight }
+        if (alreadyFetching || _feedStates.value[feedId]?.isRefreshing == true) {
+            return@withContext false
+        }
+        val feed = backend.getFeed(feedId) ?: return@withContext false
+        val needsLoad = feed.lastRefreshAt == 0L || !backend.hasPlayableEpisodes(feedId)
+        if (!needsLoad) return@withContext false
+        refreshSingleFeed(feedId)
+        true
+    }
+
+    /**
+     * Bulk refresh of [feedIds] (or all active non-archived feeds when null).
+     * Feeds already fetched on-demand after this bulk pass started are skipped without double-fetching.
+     */
+    suspend fun refreshFeeds(feedIds: List<String>? = null): Int = withContext(dispatcher) {
+        val all = backend.getAllActiveFeeds()
+        val targets = if (feedIds == null) {
+            all
+        } else {
+            val wanted = feedIds.toSet()
+            all.filter { it.id in wanted }
+        }
+        if (targets.isEmpty()) {
+            backend.scheduleNextWake()
+            return@withContext 0
+        }
+
+        val bulkStartMs = clockMs()
+        val completed = AtomicInteger(0)
+        val totalNew = AtomicInteger(0)
+        val sem = Semaphore(concurrency)
+        val bulkDepth = activeBulkRuns.incrementAndGet()
+
+        if (bulkDepth == 1) {
+            _progress.value = RefreshProgress(
+                active = true,
+                completed = 0,
+                total = targets.size,
+                currentTitle = targets.first().title,
+            )
+        } else {
+            _progress.update { cur ->
+                cur.copy(
+                    active = true,
+                    total = maxOf(cur.total, targets.size),
+                    currentTitle = cur.currentTitle ?: targets.first().title,
+                )
+            }
+        }
+
+        try {
+            coroutineScope {
+                targets.map { feed ->
+                    async {
+                        sem.withPermit {
+                            _progress.update { it.copy(active = true, currentTitle = feed.title) }
+                            val alreadyFresh = (lastSuccessAt[feed.id] ?: 0L) >= bulkStartMs
+                            if (!alreadyFresh) {
+                                val result = fetchDeduplicated(feed)
+                                if (result.newEpisodeIds.isNotEmpty()) {
+                                    totalNew.addAndGet(result.newEpisodeIds.size)
+                                }
+                            }
+                            val done = completed.incrementAndGet()
+                            _progress.update { cur ->
+                                cur.copy(completed = done.coerceAtMost(cur.total.coerceAtLeast(done)))
+                            }
+                        }
+                    }
+                }.awaitAll()
+            }
+        } finally {
+            if (activeBulkRuns.decrementAndGet() == 0) {
+                _progress.value = RefreshProgress(
+                    active = false,
+                    completed = targets.size,
+                    total = targets.size,
+                    currentTitle = null,
+                    lastError = backend.firstFeedError(),
+                )
+            }
+        }
+
+        backend.sweepAfterBulkRefresh()
+        backend.scheduleNextWake()
+        totalNew.get()
+    }
+
+    private suspend fun fetchDeduplicated(feed: Feed): SingleFeedRefreshResult {
+        val deferred = synchronized(inFlightLock) {
+            inFlight[feed.id] ?: workScope.async(start = CoroutineStart.LAZY) {
+                _feedStates.update { it + (feed.id to FeedFetchState(isRefreshing = true, lastFetchError = null)) }
+                val result = try {
+                    backend.fetchAndApply(feed)
+                } catch (t: Throwable) {
+                    SingleFeedRefreshResult(error = t.message ?: "Network error")
+                }
+                _feedStates.update { it + (feed.id to FeedFetchState(isRefreshing = false, lastFetchError = result.error)) }
+                if (result.error == null) {
+                    lastSuccessAt[feed.id] = clockMs()
+                }
+                if (result.feedImageUrls.isNotEmpty() || result.episodeImageUrls.isNotEmpty()) {
+                    runCatching { onArtworkUrlsDiscovered?.invoke(result.feedImageUrls, result.episodeImageUrls) }
+                }
+                if (result.newEpisodeIds.isNotEmpty()) {
+                    val prefs = backend.getFeedPrefs(feed.id)
+                    if (prefs.autoDownload) {
+                        val candidates = result.newEpisodeIds.take(prefs.keepCount).map { feed.id to it }
+                        if (candidates.isNotEmpty()) onAutoDownloadCandidates(candidates)
+                    }
+                }
+                result
+            }.also { d ->
+                inFlight[feed.id] = d
+                d.invokeOnCompletion {
+                    synchronized(inFlightLock) {
+                        if (inFlight[feed.id] === d) inFlight.remove(feed.id)
+                    }
+                }
+            }
+        }
+        deferred.start()
+        return deferred.await()
+    }
+
+    companion object {
+        const val DEFAULT_CONCURRENCY = 6
+    }
+}

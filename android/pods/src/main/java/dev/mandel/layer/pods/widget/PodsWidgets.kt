@@ -6,11 +6,13 @@ import android.appwidget.AppWidgetManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.net.ConnectivityManager
 import android.os.Build
 import android.os.Bundle
 import android.util.SizeF
 import android.view.View
 import android.widget.RemoteViews
+import dev.mandel.layer.pods.PodsApp
 import dev.mandel.layer.pods.R
 import dev.mandel.layer.pods.art.ArtworkCache
 import dev.mandel.layer.pods.model.Episode
@@ -48,6 +50,36 @@ object PodsWidgets {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     @Volatile private var installed = false
 
+    /** Per refreshed feed, how many of its (newest-first) episode images to warm on an unmetered network. */
+    private const val EPISODE_ART_PER_FEED = 40
+
+    /**
+     * Artwork arrives on disk before anyone scrolls to it: every show's art
+     * (tile + row sizes) whenever the show list changes, and each refreshed
+     * feed's episode art as it's parsed. Episode art can be hundreds of
+     * multi-MB originals, so it waits for an unmetered network; show art is
+     * on screen at once, so it always goes. [ArtworkCache.prefetch] skips
+     * anything already on disk, so repeats are free.
+     */
+    @OptIn(FlowPreview::class)
+    private fun installArtPrefetch(app: Application, c: PodsController) {
+        val art = ArtworkCache.get(app)
+        val feedSizes = listOf(ArtworkCache.TILE, ArtworkCache.SIZE)
+        (app as? PodsApp)?.refreshEngine?.let { engine -> engine.onArtworkUrlsDiscovered = { feedUrls, episodeUrls ->
+            art.prefetch(feedUrls, feedSizes)
+            if (!isMetered(app)) art.prefetch(episodeUrls.take(EPISODE_ART_PER_FEED), listOf(ArtworkCache.SIZE))
+        } }
+        scope.launch {
+            c.homeState.map { h -> h.feeds.map { it.imageUrl }.filter { it.isNotBlank() }.toSet() }
+                .distinctUntilChanged()
+                .debounce(2_000)
+                .collect { urls -> art.prefetch(urls, feedSizes) }
+        }
+    }
+
+    private fun isMetered(app: Context): Boolean =
+        (app.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager)?.isActiveNetworkMetered ?: true
+
     @OptIn(FlowPreview::class)
     fun install(app: Application) {
         if (installed) return
@@ -73,6 +105,7 @@ object PodsWidgets {
                 .debounce(1_000)
                 .collect { updateTiles(app) }
         }
+        installArtPrefetch(app, c)
         PodsShortcuts.schedule(app)
         scope.launch {
             delay(5_000) // after the first load; then hourly from the worker
