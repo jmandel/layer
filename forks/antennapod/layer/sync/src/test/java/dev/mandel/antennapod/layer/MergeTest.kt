@@ -143,4 +143,73 @@ class MergeTest {
         val o2 = Merge.fields(local, base, remote, defaults, first = false, remoteNewer = false)
         assertEquals(223_000L, o2.toLayer["pos"])
     }
+
+    private val min = 60_000L
+
+    @Test fun durationWithinToleranceAppliesPosition() {
+        val o = Merge.episode(mapOf("pos" to 1000L), 80 * min, mapOf("pos" to 1000L),
+            mapOf("pos" to 9000L, "dur" to 80 * min + 30_000L), defaults, first = false)
+        assertEquals(mapOf("pos" to 9000L), o.toLocal)
+        assertTrue(o.toLayer.isEmpty())
+        assertFalse(o.held)
+        assertFalse("dur" in o.result)
+    }
+
+    @Test fun durationMismatchKeepsLocalAndDoesNotWrite() {
+        val o = Merge.episode(mapOf("pos" to 1000L), 80 * min, mapOf("pos" to 1000L),
+            mapOf("pos" to 9000L, "dur" to 84 * min), defaults, first = false)
+        assertTrue(o.toLocal.isEmpty())
+        assertTrue(o.toLayer.isEmpty())
+        assertTrue(o.held)
+        // the next pass is stable: nothing to apply, nothing to write
+        val o2 = Merge.episode(mapOf("pos" to 1000L), 80 * min, o.result,
+            mapOf("pos" to 9000L, "dur" to 84 * min), defaults, first = false)
+        assertTrue(o2.toLocal.isEmpty() && o2.toLayer.isEmpty())
+    }
+
+    @Test fun durationMismatchOnFirstSyncDoesNotWrite() {
+        val o = Merge.episode(mapOf("pos" to 1000L), 80 * min, null,
+            mapOf("pos" to 9000L, "dur" to 84 * min), defaults, first = true)
+        assertTrue(o.toLocal.isEmpty())
+        assertTrue(o.toLayer.isEmpty())
+    }
+
+    @Test fun durationMismatchStillTakesPlayedMarks() {
+        val o = Merge.episode(mapOf("pos" to 1000L), 80 * min, mapOf("pos" to 1000L),
+            mapOf("pos" to 9000L, "played" to true, "dur" to 84 * min), defaults, first = false)
+        assertEquals(mapOf("played" to true), o.toLocal)
+    }
+
+    @Test fun localListeningIsWrittenWithItsDuration() {
+        val o = Merge.episode(mapOf("pos" to 5000L), 80 * min, mapOf("pos" to 1000L),
+            mapOf("pos" to 1000L, "dur" to 84 * min), defaults, first = false)
+        assertEquals(mapOf("pos" to 5000L, "dur" to 80 * min), o.toLayer)
+        // also when the remote position is from a different-length file
+        val o2 = Merge.episode(mapOf("pos" to 5000L), 80 * min, mapOf("pos" to 1000L),
+            mapOf("pos" to 9000L, "dur" to 84 * min), defaults, first = false)
+        assertEquals(mapOf("pos" to 5000L, "dur" to 80 * min), o2.toLayer)
+        assertTrue(o2.toLocal.isEmpty())
+    }
+
+    @Test fun recordsWithoutDurationApply() {
+        val o = Merge.episode(mapOf("pos" to 1000L), 80 * min, mapOf("pos" to 1000L),
+            mapOf("pos" to 9000L), defaults, first = false)
+        assertEquals(mapOf("pos" to 9000L), o.toLocal)
+        val unknownLocal = Merge.episode(mapOf("pos" to 1000L), 0L, mapOf("pos" to 1000L),
+            mapOf("pos" to 9000L, "dur" to 84 * min), defaults, first = false)
+        assertEquals(mapOf("pos" to 9000L), unknownLocal.toLocal)
+    }
+
+    @Test fun unknownLocalDurationIsWrittenAsZero() {
+        val o = Merge.episode(mapOf("pos" to 5000L), 0L, mapOf("pos" to 1000L),
+            mapOf("pos" to 1000L, "dur" to 84 * min), defaults, first = false)
+        assertEquals(mapOf("pos" to 5000L, "dur" to 0L), o.toLayer)
+    }
+
+    @Test fun durationIsNotAppliedLocallyOrKeptInBase() {
+        val o = Merge.episode(mapOf("pos" to 1000L), 80 * min, mapOf("pos" to 1000L, "dur" to 1L),
+            mapOf("pos" to 1000L, "dur" to 80 * min), defaults, first = false)
+        assertTrue(o.toLocal.isEmpty() && o.toLayer.isEmpty())
+        assertFalse("dur" in o.result)
+    }
 }

@@ -133,6 +133,9 @@ public class DownloadLogDetailsDialog extends DialogFragment {
 
     private void updateUi() {
         String message = getString(R.string.download_successful);
+        if (downloadResult.isSuccessful() && downloadResult.getReasonDetailed() != null) {
+            message += "\n" + downloadResult.getReasonDetailed();
+        }
         if (!downloadResult.isSuccessful()) {
             message = downloadResult.getReasonDetailed();
         }

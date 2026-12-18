@@ -43,7 +43,7 @@ import java.util.concurrent.TimeUnit
  *
  * Collections (record ids are hashes, see [Keys]):
  * - `antennapod.feed/<feed>`: {url, title, archived}; deleted = unsubscribed.
- * - `antennapod.ep.<feed>/<episode>`: {pos (ms), played, playedAt (ms)};
+ * - `antennapod.ep.<feed>/<episode>`: {pos (ms), played, playedAt (ms), dur (ms, of the file pos is in)};
  *   one collection per podcast so each list stays small. Never deleted.
  * - `antennapod.queue/<feed>.<episode>`: {sort, title, podcast}; one record
  *   per queued episode, ordered by sort key; deleted = removed from queue.
@@ -332,7 +332,8 @@ object LayerSync {
                 )
                 val keep = if (playing && media.id == playingId) setOf("pos", "playedAt") else emptySet()
                 val remoteNewer = ((remote[id]?.get("playedAt") as? Long) ?: 0L) > (l["playedAt"] as Long)
-                val o = Merge.fields(l, baseRecs?.get(id), remote[id], EP_DEFAULTS, first, keep, remoteNewer)
+                val o = Merge.episode(l, media.duration.toLong(), baseRecs?.get(id), remote[id], EP_DEFAULTS, first, keep, remoteNewer)
+                if (o.held) Log.i(TAG, "kept local position of ${item.title}: remote ${remote[id]}, local duration ${media.duration}")
                 if (o.toLayer.isNotEmpty()) writes += LayerClient.Write(coll, id, Json.obj(o.toLayer))
                 if (o.toLocal.isNotEmpty()) {
                     (o.toLocal["pos"] as? Long)?.let { media.position = it.toInt() }

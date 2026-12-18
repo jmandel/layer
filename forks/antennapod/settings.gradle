@@ -64,3 +64,4 @@ include ':ui:transcript'
 
 include ':layer:client'
 include ':layer:sync'
+include ':layer:adcut'

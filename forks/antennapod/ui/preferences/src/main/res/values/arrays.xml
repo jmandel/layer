@@ -199,12 +199,14 @@
     </string-array>
 
     <string-array name="user_agent_entries">
+        <item>@string/pref_user_agent_auto</item>
         <item>@string/pref_user_agent_default</item>
         <item>@string/pref_user_agent_none</item>
         <item>@string/pref_user_agent_browser</item>
     </string-array>
 
     <string-array name="user_agent_values">
+        <item>auto</item>
         <item>default</item>
         <item>none</item>
         <item>browser</item>

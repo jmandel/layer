@@ -1,0 +1,13 @@
+// Removes inserted (dynamically stitched) audio from downloaded MP3s (see LAYER.md). Plain Java, no Android.
+plugins {
+    id 'java-library'
+}
+
+java {
+    sourceCompatibility = JavaVersion.VERSION_17
+    targetCompatibility = JavaVersion.VERSION_17
+}
+
+dependencies {
+    testImplementation libs.junit
+}

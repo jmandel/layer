@@ -31,6 +31,7 @@ dependencies {
     implementation project(':ui:notifications')
     implementation project(':ui:widget')
     implementation project(':ui:chapters')
+    implementation project(':layer:adcut')
 
     annotationProcessor libs.androidx.annotation
     implementation libs.androidx.car.app
@@ -38,6 +39,8 @@ dependencies {
     implementation libs.androidx.appcompat
     implementation libs.androidx.media
     implementation libs.androidx.media3.exoplayer
+    implementation libs.androidx.media3.datasource.okhttp
+    implementation libs.okhttp
     implementation libs.androidx.media3.session
     implementation libs.androidx.media3.ui
 
