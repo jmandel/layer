@@ -112,6 +112,8 @@ interface PodsController {
 
     // Layer Sync & Trash
     fun requestLayerAccess()
+    /** Background-thread check: true if Layer already grants `antennapod.` access (no prompt needed). */
+    fun hasLayerAccessNow(): Boolean = false
     fun triggerLayerSync()
     fun openLayerAccessIntent(): Intent
     fun openLayerTrash(activity: Activity)

@@ -114,6 +114,10 @@ class MainActivity : ComponentActivity() {
     /** Layer: ask for the shared antennapod.* namespace, then take the user to approve it. */
     fun requestLayer() {
         io.execute {
+            if (runCatching { controller.hasLayerAccessNow() }.getOrDefault(false)) {
+                controller.triggerLayerSync()
+                return@execute
+            }
             val r = runCatching { controller.requestLayerAccess() }
             main.post {
                 r.onFailure { vm.snack = Snack("Layer isn't available: ${it.message}") }

@@ -229,4 +229,78 @@ class DbMigrationTest {
             db.delete()
         }
     }
+
+    @Test
+    fun migrateV4ToV5IndexesFeedSummaryAndFullShowQueryOn32kEpisodes() {
+        val db = File.createTempFile("pods-v5-bench-", ".db")
+        try {
+            val day = 86_400_000L
+            val base = 1_700_000_000_000L
+            val setupSql = buildString(2_500_000) {
+                append("PRAGMA journal_mode=WAL;\n")
+                append("PRAGMA synchronous=OFF;\n")
+                append("BEGIN TRANSACTION;\n")
+                for (stmt in PodsDbSchema.V4_CREATE_STATEMENTS) {
+                    append(stmt).append(";\n")
+                }
+                for (fi in 0 until 80) {
+                    append("INSERT INTO feeds(id, url, title, added_at) VALUES ('f$fi', 'https://example.com/$fi', 'Show $fi', $base);\n")
+                    for (ei in 0 until 400) {
+                        val played = if (ei == 395) 1 else 0
+                        val pos = if (fi % 5 == 0 && ei == 397) 25_000 else 0
+                        val playedAt = if (played == 1 || pos > 0) base + ei * 1000L else 0L
+                        val pub = base + ei * day
+                        append(
+                            "INSERT INTO episodes(feed_id, id, media_url, title, summary, published_at, duration_ms, position_ms, played, played_at) " +
+                                "VALUES ('f$fi', 'e$ei', 'https://m/$fi/$ei.mp3', 'Ep $ei', 'Summary text $ei', $pub, 3600000, $pos, $played, $playedAt);\n",
+                        )
+                    }
+                }
+                append("COMMIT;\n")
+            }
+            runSqlite(db, setupSql)
+
+            // Apply v4 -> v5 additive index migration
+            runSqlite(db, PodsDbSchema.MIGRATE_V4_TO_V5_STATEMENTS.joinToString(";\n") + ";\n")
+
+            // Verify EXPLAIN QUERY PLAN uses all four covering/partial indexes and zero TEMP B-TREE
+            val feedSql = PodsDbSchema.buildFeedSummaryQuery("f.deleted = 0 AND f.archived = 0")
+            val plan = runSqlite(db, "EXPLAIN QUERY PLAN $feedSql;")
+            assertTrue("Expected idx_episodes_feed_played_pub in plan:\n$plan", plan.contains("idx_episodes_feed_played_pub"))
+            assertTrue("Expected idx_episodes_feed_playable_pub in plan:\n$plan", plan.contains("idx_episodes_feed_playable_pub"))
+            assertTrue("Expected idx_episodes_feed_playable_unplayed_pub in plan:\n$plan", plan.contains("idx_episodes_feed_playable_unplayed_pub"))
+            assertTrue("Expected idx_episodes_in_progress in plan:\n$plan", plan.contains("idx_episodes_in_progress"))
+            assertTrue("Unexpected TEMP B-TREE in feed summary plan:\n$plan", !plan.contains("TEMP B-TREE"))
+
+            // Benchmark feed summary query across all 80 feeds x 400 episodes = 32,000 rows
+            val t0 = System.nanoTime()
+            val out = runSqlite(db, "$feedSql;")
+            val elapsedMs = (System.nanoTime() - t0) / 1_000_000L
+            val rows = out.lines().filter { it.isNotBlank() }
+            assertEquals(80, rows.size)
+            // Feed f0 has played at ei=395 -> unplayed newer = 396..399 (4), total = 400, in-progress = Ep 397
+            val f0 = rows.first { it.startsWith("f0|") }.split("|")
+            assertEquals("4", f0[17])
+            assertEquals("400", f0[18])
+            assertEquals("Ep 399", f0[19])
+            assertEquals("Ep 397", f0[21])
+            assertTrue("Feed summary query on 32k rows took ${elapsedMs}ms (expected < 500ms incl. sqlite3 proc)", elapsedMs < 500L)
+
+            // Verify unlimited show episode query returns 100% of episodes (zero 40- or 1000-cap) fast
+            val tShow0 = System.nanoTime()
+            val showRows = runSqlite(
+                db,
+                "SELECT id FROM episodes WHERE feed_id = 'f0' AND media_url != '' ORDER BY published_at DESC, id DESC;",
+            ).lines().filter { it.isNotBlank() }
+            val showMs = (System.nanoTime() - tShow0) / 1_000_000L
+            assertEquals(400, showRows.size)
+            assertEquals("e399", showRows.first())
+            assertEquals("e0", showRows.last())
+            assertTrue("Full show episode query took ${showMs}ms (expected < 300ms)", showMs < 300L)
+        } finally {
+            db.delete()
+            File(db.absolutePath + "-wal").delete()
+            File(db.absolutePath + "-shm").delete()
+        }
+    }
 }

@@ -105,6 +105,7 @@ class PodsApp : Application(), PodsController.Provider {
         layerSync = PodsLayerSync(
             context = this,
             repo = repo,
+            localPrefs = localPrefs,
             currentlyPlayingMediaId = {
                 PodsPlaybackService.instance?.currentLoadedMediaId()
                     ?: if (::controllerImpl.isInitialized) controllerImpl.playbackState.value.episode?.mediaId else null
@@ -124,9 +125,8 @@ class PodsApp : Application(), PodsController.Provider {
             predictiveCache = predictiveCache,
         )
 
-        layerSync.start()
-        refreshEngine.scheduleNextWake()
-        predictiveCache.syncSchedule()
+        // All SQLite, WorkManager, and Layer Binder startup runs off-main inside controllerImpl's
+        // two-phase startup so Application.onCreate() completes in a few milliseconds.
         PodsWidgets.install(this)
     }
 }

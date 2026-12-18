@@ -86,6 +86,7 @@ class PodsControllerImpl(
         HomeState(
             sortMode = localPrefs.feedSortMode,
             viewMode = localPrefs.feedViewMode,
+            sync = layerSync.state.value,
         ),
     )
     override val homeState: StateFlow<HomeState> = _homeState.asStateFlow()
@@ -110,7 +111,8 @@ class PodsControllerImpl(
     // Lock-free synchronous cache for zero-frame push/Back (M12), H4 download patching, and C5 Undo
     internal val stateCache = PodsStateCache()
     private val showCollectorJobs = ConcurrentHashMap<String, Job>()
-    private val prewarmStarted = AtomicBoolean(false)
+    @Volatile
+    private var predictionsRefreshJob: Job? = null
 
     // C5: 6-second cancellable hold on auto-delete sweeps after Mark Played
     private val pendingAutoDeleteSweeps = ConcurrentHashMap<String, Job>()
@@ -122,8 +124,21 @@ class PodsControllerImpl(
     init {
         playbackCoordinator.applyOptimisticSpeed(localPrefs.playbackSpeed)
 
+        // Two-phase cold startup:
+        // Phase 1 (immediate): indexed feeds query only -> paints Home in <30 ms.
+        // Phase 2 (deferred): Layer sync, ML predictions, cache stats, and WorkManager schedules.
         scope.launch {
-            reloadSnapshots()
+            val activeFeeds = reloadHomeFeedsFast()
+            layerSync.start(initialPassDelayMs = if (activeFeeds.isEmpty()) 0L else 300L)
+
+            delay(PHASE2_STARTUP_DELAY_MS)
+            yield()
+            reloadPredictions(preloadedFeeds = activeFeeds)
+            runCatching { predictiveCache.refreshStatus() }
+            yield()
+            runCatching { refreshEngine.scheduleNextWake() }
+            runCatching { predictiveCache.syncSchedule() }
+
             val unfetched = repo.getUnfetchedFeedIds()
             if (unfetched.isNotEmpty() && !refreshEngine.progress.value.active) {
                 refreshFeedIds(unfetched)
@@ -139,7 +154,8 @@ class PodsControllerImpl(
                 }
                 .conflate()
                 .collect {
-                    reloadSnapshots()
+                    val activeFeeds = reloadHomeFeedsFast()
+                    schedulePredictionsRefresh(activeFeeds)
                 }
         }
         scope.launch {
@@ -169,16 +185,13 @@ class PodsControllerImpl(
         }
     }
 
-    private fun reloadSnapshots() {
+    /** Phase 1: fast indexed feeds snapshot only (no predictions scan, no WorkManager). */
+    private fun reloadHomeFeedsFast(): List<Feed> {
         val rawActiveFeeds = repo.getAllFeeds(includeArchived = false)
         val archived = repo.getArchivedFeeds()
-        val predictions = repo.computePredictions(maxResults = 40)
 
         stateCache.putFeeds(rawActiveFeeds)
         stateCache.putFeeds(archived)
-        stateCache.putEpisodes(predictions.map { it.episode })
-
-        predictiveCache.refreshStatus()
 
         _archivedFeeds.value = archived
         _homeState.update { cur ->
@@ -193,45 +206,26 @@ class PodsControllerImpl(
                 totalFeedCount = sortedFeeds.size,
             )
         }
+        return rawActiveFeeds
+    }
+
+    private fun schedulePredictionsRefresh(preloadedFeeds: List<Feed>) {
+        predictionsRefreshJob?.cancel()
+        predictionsRefreshJob = scope.launch {
+            delay(PREDICTIONS_DEBOUNCE_MS)
+            reloadPredictions(preloadedFeeds = preloadedFeeds)
+            runCatching { predictiveCache.refreshStatus() }
+        }
+    }
+
+    private fun reloadPredictions(preloadedFeeds: List<Feed>? = null) {
+        val predictions = repo.computePredictions(maxResults = 40, preloadedFeeds = preloadedFeeds)
+        stateCache.putEpisodes(predictions.map { it.episode })
         _predictionsState.update { cur ->
             cur.copy(
                 predictions = predictions,
                 cacheStatus = predictiveCache.status.value,
             )
-        }
-        if (rawActiveFeeds.isNotEmpty() && prewarmStarted.compareAndSet(false, true)) {
-            launchPrewarmActiveShows(rawActiveFeeds)
-        }
-    }
-
-    /**
-     * Asynchronously pre-warms `stateCache` for active feeds on startup so tapping any show
-     * opens on Frame 0 with `episodesLoaded = true` and recent episodes already in RAM.
-     * Yields between feeds to keep SQLite responsive for interactive taps.
-     */
-    private fun launchPrewarmActiveShows(feeds: List<Feed>) {
-        scope.launch {
-            val prefsByFeed = repo.getAllFeedPrefs()
-            for (feed in feeds) {
-                if (stateCache.hasLoadedShow(feed.id)) continue
-                val eps = repo.getEpisodesForFeed(feed.id, limit = PREWARM_EPISODES_PER_SHOW)
-                val feedFetch = refreshEngine.feedStates.value[feed.id]
-                val rp = refreshEngine.progress.value
-                val isRefreshing = feedFetch?.isRefreshing == true ||
-                    (rp.active && rp.currentTitle == feed.title)
-                val lastFetchError = if (isRefreshing) null else (feedFetch?.lastFetchError ?: feed.lastError)
-                stateCache.putShowIfAbsent(
-                    ShowDetailState(
-                        feed = feed,
-                        prefs = prefsByFeed[feed.id] ?: FeedPrefs(feedId = feed.id),
-                        episodes = eps,
-                        isRefreshing = isRefreshing,
-                        lastFetchError = lastFetchError,
-                        episodesLoaded = true,
-                    ),
-                )
-                yield()
-            }
         }
     }
 
@@ -341,7 +335,7 @@ class PodsControllerImpl(
     private suspend fun refreshShowFromDb(feedId: String) = withContext(Dispatchers.IO) {
         val feed = repo.getFeed(feedId) ?: return@withContext
         val prefs = repo.getFeedPrefs(feedId)
-        val eps = repo.getEpisodesForFeed(feedId, limit = 1000)
+        val eps = repo.getEpisodesForFeed(feedId)
         val feedFetch = refreshEngine.feedStates.value[feedId]
         val rp = refreshEngine.progress.value
         var isRefreshing = feedFetch?.isRefreshing == true ||
@@ -448,8 +442,11 @@ class PodsControllerImpl(
     override fun getAllFeedsSnapshot(): List<Feed> =
         FeedSortMode.sortFeeds(repo.getAllFeeds(includeArchived = false), localPrefs.feedSortMode)
 
-    override fun getTopSuggestedSnapshot(limit: Int): List<PredictedEpisode> =
-        repo.computePredictions(maxResults = limit)
+    override fun getTopSuggestedSnapshot(limit: Int): List<PredictedEpisode> {
+        val cached = _predictionsState.value.predictions
+        if (cached.isNotEmpty()) return cached.take(limit)
+        return repo.computePredictions(maxResults = limit)
+    }
 
     override fun getPlaybackSnapshot(): PlaybackStateUi = playbackState.value
 
@@ -1118,6 +1115,8 @@ class PodsControllerImpl(
         layerSync.requestAccess()
     }
 
+    override fun hasLayerAccessNow(): Boolean = layerSync.hasGrantNow()
+
     override fun triggerLayerSync() {
         layerSync.schedulePass(delayMs = 0L)
     }
@@ -1139,7 +1138,8 @@ class PodsControllerImpl(
     companion object {
         private const val UNDO_AUTO_DELETE_HOLD_MS = 6_000L
         private const val SHOW_COLLECTOR_IDLE_TIMEOUT_MS = 5_000L
-        private const val PREWARM_EPISODES_PER_SHOW = 40
+        private const val PHASE2_STARTUP_DELAY_MS = 600L
+        private const val PREDICTIONS_DEBOUNCE_MS = 350L
 
         internal fun buildEpisodeDetailState(
             episode: Episode,

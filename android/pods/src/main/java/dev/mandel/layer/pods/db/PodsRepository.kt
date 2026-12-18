@@ -374,6 +374,20 @@ class PodsRepository(private val helper: PodsDbHelper) {
             .sortedByDescending { it.recencyAt }
     }
 
+    /** Lightweight feed ID lookup (never touches the episodes table). */
+    fun getAllFeedIds(includeArchived: Boolean = false, includeDeleted: Boolean = false): List<String> =
+        synchronized(lock) {
+            val clauses = mutableListOf<String>()
+            if (!includeDeleted) clauses.add("deleted = 0")
+            if (!includeArchived) clauses.add("archived = 0")
+            val where = if (clauses.isEmpty()) "" else "WHERE ${clauses.joinToString(" AND ")}"
+            val out = mutableListOf<String>()
+            rdb().rawQuery("SELECT id FROM feeds $where", null).use { c ->
+                while (c.moveToNext()) out += c.getString(0)
+            }
+            out
+        }
+
     /** IDs of active (non-deleted, non-archived) feeds that have never successfully fetched RSS yet. */
     fun getUnfetchedFeedIds(): List<String> = synchronized(lock) {
         val out = mutableListOf<String>()
@@ -454,36 +468,7 @@ class PodsRepository(private val helper: PodsDbHelper) {
     }
 
     private fun queryFeedsLocked(where: String?, args: Array<String>): List<Feed> {
-        val whereClause = if (where != null) "WHERE $where" else ""
-        val sql = """
-            SELECT
-                f.id, f.url, f.title, f.author, f.description, f.image_url,
-                f.archived, f.last_refresh_at, f.etag, f.last_modified,
-                f.next_check_at, f.consecutive_misses, f.median_gap_hours, f.cadence_summary,
-                f.last_listen_at, f.last_error,
-                COALESCE((SELECT MAX(e.published_at) FROM episodes e WHERE e.feed_id = f.id AND e.media_url != ''), 0) AS newest_rel,
-                COALESCE((
-                    SELECT COUNT(*) FROM episodes e
-                    WHERE e.feed_id = f.id AND e.media_url != '' AND e.played = 0 AND (
-                        e.position_ms > 10000
-                        OR e.published_at > MAX(
-                            COALESCE((SELECT MAX(p.published_at) FROM episodes p WHERE p.feed_id = f.id AND p.played = 1), 0),
-                            CASE WHEN f.added_at > 0 AND NOT EXISTS (SELECT 1 FROM episodes p2 WHERE p2.feed_id = f.id AND p2.played = 1)
-                                 THEN f.added_at - 604800000 ELSE 0 END
-                        )
-                    )
-                ), 0) AS unplayed_cnt,
-                COALESCE((SELECT COUNT(*) FROM episodes e WHERE e.feed_id = f.id AND e.media_url != ''), 0) AS ep_cnt,
-                (SELECT e.title FROM episodes e WHERE e.feed_id = f.id AND e.media_url != '' ORDER BY e.published_at DESC LIMIT 1) AS latest_title,
-                COALESCE((SELECT e.published_at FROM episodes e WHERE e.feed_id = f.id AND e.media_url != '' ORDER BY e.published_at DESC LIMIT 1), 0) AS latest_pub,
-                (SELECT e.title FROM episodes e WHERE e.feed_id = f.id AND e.media_url != '' AND e.played = 0 AND e.position_ms > 10000 ORDER BY e.played_at DESC LIMIT 1) AS prog_title,
-                (SELECT CASE WHEN (CASE WHEN e.programme_duration_ms > 0 THEN e.programme_duration_ms ELSE e.duration_ms END) > 0
-                             THEN CAST(e.position_ms AS REAL) / (CASE WHEN e.programme_duration_ms > 0 THEN e.programme_duration_ms ELSE e.duration_ms END)
-                             ELSE NULL END
-                 FROM episodes e WHERE e.feed_id = f.id AND e.media_url != '' AND e.played = 0 AND e.position_ms > 10000 ORDER BY e.played_at DESC LIMIT 1) AS prog_frac
-            FROM feeds f
-            $whereClause
-        """.trimIndent()
+        val sql = PodsDbSchema.buildFeedSummaryQuery(where)
         val out = mutableListOf<Feed>()
         rdb().rawQuery(sql, args).use { c ->
             while (c.moveToNext()) {
@@ -609,7 +594,7 @@ class PodsRepository(private val helper: PodsDbHelper) {
         }
     }
 
-    fun getEpisodesForFeed(feedId: String, limit: Int = 500, offset: Int = 0): List<Episode> =
+    fun getEpisodesForFeed(feedId: String, limit: Int? = null, offset: Int = 0): List<Episode> =
         synchronized(lock) {
             queryEpisodesLocked(
                 where = "e.feed_id = ? AND e.media_url != ''",
@@ -619,6 +604,50 @@ class PodsRepository(private val helper: PodsDbHelper) {
                 offset = offset,
             )
         }
+
+    fun getDownloadedEpisodesForFeed(feedId: String, origin: DownloadOrigin? = null): List<Episode> =
+        synchronized(lock) {
+            val where = if (origin != null) {
+                "e.feed_id = ? AND e.download_state = ? AND e.download_origin = ?"
+            } else {
+                "e.feed_id = ? AND e.download_state = ?"
+            }
+            val args = if (origin != null) {
+                arrayOf(feedId, DownloadState.DOWNLOADED.code.toString(), origin.wire)
+            } else {
+                arrayOf(feedId, DownloadState.DOWNLOADED.code.toString())
+            }
+            queryEpisodesLocked(
+                where = where,
+                args = args,
+                orderBy = "e.published_at DESC, e.id DESC",
+                limit = null,
+            )
+        }
+
+    fun getEpisodesByDownloadStates(
+        states: Collection<DownloadState>,
+        excludeOrigin: DownloadOrigin? = null,
+    ): List<Episode> {
+        if (states.isEmpty()) return emptyList()
+        return synchronized(lock) {
+            val placeholders = states.joinToString(",") { "?" }
+            val where = buildString {
+                append("e.download_state IN (").append(placeholders).append(")")
+                if (excludeOrigin != null) append(" AND e.download_origin != ?")
+            }
+            val args = buildList {
+                for (st in states) add(st.code.toString())
+                if (excludeOrigin != null) add(excludeOrigin.wire)
+            }.toTypedArray()
+            queryEpisodesLocked(
+                where = where,
+                args = args,
+                orderBy = "e.published_at DESC, e.id DESC",
+                limit = null,
+            )
+        }
+    }
 
     fun getRecentEpisodes(limit: Int = 100, offset: Int = 0): List<Episode> = synchronized(lock) {
         queryEpisodesLocked(
@@ -658,7 +687,7 @@ class PodsRepository(private val helper: PodsDbHelper) {
             where = "e.feed_id = ? AND (e.played = 1 OR e.position_ms > 0 OR e.played_at > 0)",
             args = arrayOf(feedId),
             orderBy = "e.played_at DESC",
-            limit = 2000,
+            limit = null,
         )
     }
 
@@ -1138,11 +1167,17 @@ class PodsRepository(private val helper: PodsDbHelper) {
         where: String?,
         args: Array<String>,
         orderBy: String?,
-        limit: Int = 200,
+        limit: Int? = null,
         offset: Int = 0,
     ): List<Episode> {
         val whereClause = if (where != null) "WHERE $where" else ""
         val orderClause = if (orderBy != null) "ORDER BY $orderBy" else ""
+        val limitClause = when {
+            limit != null && offset > 0 -> "LIMIT $limit OFFSET $offset"
+            limit != null -> "LIMIT $limit"
+            offset > 0 -> "LIMIT -1 OFFSET $offset"
+            else -> ""
+        }
         val sql = """
             SELECT
                 e.id, e.feed_id, e.guid, e.media_url, e.title, COALESCE(f.title, ''),
@@ -1156,7 +1191,7 @@ class PodsRepository(private val helper: PodsDbHelper) {
             LEFT JOIN feeds f ON f.id = e.feed_id
             $whereClause
             $orderClause
-            LIMIT $limit OFFSET $offset
+            $limitClause
         """.trimIndent()
         val out = mutableListOf<Episode>()
         rdb().rawQuery(sql, args).use { c ->
@@ -1238,15 +1273,66 @@ class PodsRepository(private val helper: PodsDbHelper) {
                     where = whereParts.joinToString(" AND "),
                     args = args.toTypedArray(),
                     orderBy = "e.played_at DESC, e.published_at DESC",
-                    limit = 100,
+                    limit = SEARCH_EPISODE_LIMIT,
                 )
             }
         } else {
+            val (parsedSeason, parsedEpNum, remainingText) = parseSeasonEpisodeQuery(trimmed)
+            val filterSql = whereParts.joinToString(" AND ")
+            val seen = LinkedHashMap<String, Episode>()
+
+            // 1. Direct season/episode-number lookup when the query specifies S<n> / E<n> / S<n>E<m>
+            if (parsedSeason != null || parsedEpNum != null) {
+                val seClauses = mutableListOf<String>()
+                val seArgs = mutableListOf<String>()
+                if (parsedSeason != null) {
+                    seClauses.add("e.season = ?")
+                    seArgs.add(parsedSeason.toString())
+                }
+                if (parsedEpNum != null) {
+                    seClauses.add("e.episode_number = ?")
+                    seArgs.add(parsedEpNum.toString())
+                }
+                val remFts = buildFtsQuery(remainingText)
+                if (remFts.isEmpty()) {
+                    val seEps = queryEpisodesLocked(
+                        where = "$filterSql AND ${seClauses.joinToString(" AND ")}",
+                        args = (args + seArgs).toTypedArray(),
+                        orderBy = "e.published_at DESC",
+                        limit = SEARCH_EPISODE_LIMIT,
+                    )
+                    for (ep in seEps) seen[ep.mediaId] = ep
+                } else {
+                    val sql = """
+                        SELECT
+                            e.id, e.feed_id, e.guid, e.media_url, e.title, COALESCE(f.title, ''),
+                            e.summary, CASE WHEN e.image_url != '' THEN e.image_url ELSE COALESCE(f.image_url, '') END,
+                            e.published_at, e.duration_ms, e.programme_duration_ms,
+                            e.position_ms, e.played, e.played_at, e.file_size_bytes,
+                            e.download_state, e.local_path, e.download_progress,
+                            e.ad_cut_count, e.ad_cut_total_ms, e.download_origin,
+                            e.season, e.episode_number, e.completed_at
+                        FROM episodes_fts fts
+                        JOIN episodes e ON e.feed_id = fts.feed_id AND e.id = fts.ep_id
+                        LEFT JOIN feeds f ON f.id = e.feed_id
+                        WHERE episodes_fts MATCH ? AND $filterSql AND ${seClauses.joinToString(" AND ")}
+                        ORDER BY e.published_at DESC
+                        LIMIT $SEARCH_EPISODE_LIMIT
+                    """.trimIndent()
+                    runCatching {
+                        rdb().rawQuery(sql, arrayOf(remFts) + args + seArgs).use { c ->
+                            while (c.moveToNext()) {
+                                val ep = cursorToEpisode(c)
+                                seen[ep.mediaId] = ep
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 2. Full-text FTS4 search across title, summary/description, and show_title
             val ftsQuery = buildFtsQuery(trimmed)
-            if (ftsQuery.isEmpty()) {
-                emptyList()
-            } else {
-                val filterSql = whereParts.joinToString(" AND ")
+            if (ftsQuery.isNotEmpty() && seen.size < SEARCH_EPISODE_LIMIT) {
                 val sql = """
                     SELECT
                         e.id, e.feed_id, e.guid, e.media_url, e.title, COALESCE(f.title, ''),
@@ -1261,16 +1347,18 @@ class PodsRepository(private val helper: PodsDbHelper) {
                     LEFT JOIN feeds f ON f.id = e.feed_id
                     WHERE episodes_fts MATCH ? AND $filterSql
                     ORDER BY e.published_at DESC
-                    LIMIT 80
+                    LIMIT $SEARCH_EPISODE_LIMIT
                 """.trimIndent()
-                val out = mutableListOf<Episode>()
                 runCatching {
                     rdb().rawQuery(sql, arrayOf(ftsQuery) + args).use { c ->
-                        while (c.moveToNext()) out += cursorToEpisode(c)
+                        while (c.moveToNext() && seen.size < SEARCH_EPISODE_LIMIT) {
+                            val ep = cursorToEpisode(c)
+                            seen.putIfAbsent(ep.mediaId, ep)
+                        }
                     }
                 }
-                out
             }
+            seen.values.toList()
         }
 
         SearchResults(
@@ -1461,11 +1549,19 @@ class PodsRepository(private val helper: PodsDbHelper) {
     }
 
     /**
-     * Compact episode loader omitting large `summary` text so prediction stays fast even on huge archives.
+     * Targeted, index-backed episode loader for [ListenPredictor]:
+     * Loads all touched (played / in-progress) episodes via `idx_episodes_feed_touched`,
+     * plus the newest unplayed episodes and (for shows with play history) the next chronological
+     * unplayed episodes after the latest played episode via `idx_episodes_feed_playable_unplayed_pub`.
+     * Avoids scanning 30,000+ untouched back-catalog rows and allocating tens of MB of garbage.
      */
-    private fun getCompactEpisodesByActiveFeedsLocked(): Map<String, List<Episode>> {
-        val out = HashMap<String, MutableList<Episode>>()
-        val sql = """
+    private fun getCompactEpisodesByActiveFeedsLocked(activeFeeds: List<Feed>): Map<String, List<Episode>> {
+        val byFeed = HashMap<String, LinkedHashMap<String, Episode>>(activeFeeds.size * 2)
+        val latestPlayedPubByFeed = HashMap<String, Long>()
+        val db = rdb()
+
+        // 1. All touched episodes across active feeds (history for order pattern, time-slot & show affinity + in-progress)
+        val touchedSql = """
             SELECT
                 e.id, e.feed_id, e.guid, e.media_url, e.title, COALESCE(f.title, ''),
                 '', CASE WHEN e.image_url != '' THEN e.image_url ELSE COALESCE(f.image_url, '') END,
@@ -1477,13 +1573,74 @@ class PodsRepository(private val helper: PodsDbHelper) {
             FROM episodes e
             INNER JOIN feeds f ON f.id = e.feed_id
             WHERE f.deleted = 0 AND f.archived = 0
-            ORDER BY e.feed_id ASC, e.published_at DESC
+              AND (e.played = 1 OR e.position_ms > 0 OR e.played_at > 0)
         """.trimIndent()
-        rdb().rawQuery(sql, null).use { c ->
+        db.rawQuery(touchedSql, null).use { c ->
             while (c.moveToNext()) {
                 val ep = cursorToEpisode(c)
-                out.getOrPut(ep.feedId) { mutableListOf() }.add(ep)
+                byFeed.getOrPut(ep.feedId) { LinkedHashMap() }[ep.id] = ep
+                if (ep.played && ep.publishedAt > 0L) {
+                    val prev = latestPlayedPubByFeed[ep.feedId] ?: 0L
+                    if (ep.publishedAt > prev) latestPlayedPubByFeed[ep.feedId] = ep.publishedAt
+                }
             }
+        }
+
+        // 2. Per-feed newest unplayed candidates (indexed probe on idx_episodes_feed_playable_unplayed_pub)
+        val newestUnplayedSql = """
+            SELECT
+                e.id, e.feed_id, e.guid, e.media_url, e.title, ?,
+                '', CASE WHEN e.image_url != '' THEN e.image_url ELSE ? END,
+                e.published_at, e.duration_ms, e.programme_duration_ms,
+                e.position_ms, e.played, e.played_at, e.file_size_bytes,
+                e.download_state, e.local_path, e.download_progress,
+                e.ad_cut_count, e.ad_cut_total_ms, e.download_origin,
+                e.season, e.episode_number, e.completed_at
+            FROM episodes e
+            WHERE e.feed_id = ? AND e.media_url != '' AND e.played = 0
+            ORDER BY e.published_at DESC
+            LIMIT 15
+        """.trimIndent()
+        val nextSerializedSql = """
+            SELECT
+                e.id, e.feed_id, e.guid, e.media_url, e.title, ?,
+                '', CASE WHEN e.image_url != '' THEN e.image_url ELSE ? END,
+                e.published_at, e.duration_ms, e.programme_duration_ms,
+                e.position_ms, e.played, e.played_at, e.file_size_bytes,
+                e.download_state, e.local_path, e.download_progress,
+                e.ad_cut_count, e.ad_cut_total_ms, e.download_origin,
+                e.season, e.episode_number, e.completed_at
+            FROM episodes e
+            WHERE e.feed_id = ? AND e.media_url != '' AND e.played = 0 AND e.published_at > ?
+            ORDER BY e.published_at ASC
+            LIMIT 10
+        """.trimIndent()
+
+        for (feed in activeFeeds) {
+            val map = byFeed.getOrPut(feed.id) { LinkedHashMap() }
+            db.rawQuery(newestUnplayedSql, arrayOf(feed.title, feed.imageUrl, feed.id)).use { c ->
+                while (c.moveToNext()) {
+                    val ep = cursorToEpisode(c)
+                    map.putIfAbsent(ep.id, ep)
+                }
+            }
+            val lastPlayedPub = latestPlayedPubByFeed[feed.id]
+            if (lastPlayedPub != null && lastPlayedPub > 0L) {
+                db.rawQuery(
+                    nextSerializedSql,
+                    arrayOf(feed.title, feed.imageUrl, feed.id, lastPlayedPub.toString()),
+                ).use { c ->
+                    while (c.moveToNext()) {
+                        val ep = cursorToEpisode(c)
+                        map.putIfAbsent(ep.id, ep)
+                    }
+                }
+            }
+        }
+
+        val out = HashMap<String, List<Episode>>(byFeed.size)
+        for ((fid, map) in byFeed) {
+            out[fid] = map.values.sortedByDescending { it.publishedAt }
         }
         return out
     }
@@ -1514,10 +1671,11 @@ class PodsRepository(private val helper: PodsDbHelper) {
         maxResults: Int = 40,
         now: Long = System.currentTimeMillis(),
         zone: ZoneId = ZoneId.systemDefault(),
+        preloadedFeeds: List<Feed>? = null,
     ): List<PredictedEpisode> {
-        val feeds = getAllFeeds(includeArchived = false)
+        val feeds = preloadedFeeds ?: getAllFeeds(includeArchived = false)
         if (feeds.isEmpty()) return emptyList()
-        val episodesByFeed = synchronized(lock) { getCompactEpisodesByActiveFeedsLocked() }
+        val episodesByFeed = synchronized(lock) { getCompactEpisodesByActiveFeedsLocked(feeds) }
         val usageByFeed = getAllUsageByFeed()
         val dismissed = getDismissedMediaIds()
         val weights = loadPredictorWeights()
@@ -1541,6 +1699,37 @@ class PodsRepository(private val helper: PodsDbHelper) {
         const val TABLE_USAGE = "usage"
         const val TABLE_PREDICTOR = "predictor"
         const val TABLE_DOWNLOAD_PROGRESS = "download_progress"
+        private const val SEARCH_EPISODE_LIMIT = 300
+        private val SE_COMBINED = Regex("^s(\\d{1,3})e(\\d{1,4})$", RegexOption.IGNORE_CASE)
+        private val SE_SEASON = Regex("^(?:s|season)(\\d{1,3})$", RegexOption.IGNORE_CASE)
+        private val SE_EPISODE = Regex("^(?:e|ep|#)(\\d{1,4})$", RegexOption.IGNORE_CASE)
+
+        internal fun parseSeasonEpisodeQuery(raw: String): Triple<Int?, Int?, String> {
+            var season: Int? = null
+            var episode: Int? = null
+            val rest = mutableListOf<String>()
+            for (tok in raw.trim().split(Regex("\\s+"))) {
+                if (tok.isEmpty()) continue
+                val comb = SE_COMBINED.matchEntire(tok)
+                if (comb != null) {
+                    season = comb.groupValues[1].toIntOrNull()
+                    episode = comb.groupValues[2].toIntOrNull()
+                    continue
+                }
+                val sMatch = SE_SEASON.matchEntire(tok)
+                if (sMatch != null && season == null) {
+                    season = sMatch.groupValues[1].toIntOrNull()
+                    continue
+                }
+                val eMatch = SE_EPISODE.matchEntire(tok)
+                if (eMatch != null && episode == null) {
+                    episode = eMatch.groupValues[1].toIntOrNull()
+                    continue
+                }
+                rest += tok
+            }
+            return Triple(season, episode, rest.joinToString(" "))
+        }
 
         internal fun buildFtsQuery(raw: String): String {
             val tokens = raw.trim()

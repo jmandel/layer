@@ -43,7 +43,14 @@ class PredictiveCacheManager(
 ) {
     private val runMutex = Mutex()
 
-    private val _status = MutableStateFlow(buildStatusSnapshot())
+    // Initialize from lightweight prefs only (zero SQLite I/O on main thread during Application.onCreate).
+    private val _status = MutableStateFlow(
+        PredictiveCacheStatus(
+            enabled = prefs.predictiveCacheEnabled,
+            budgetBytes = prefs.predictiveCacheBudgetBytes,
+            lastRunAt = prefs.lastPredictiveCacheRunMs,
+        ),
+    )
     val status: StateFlow<PredictiveCacheStatus> = _status.asStateFlow()
 
     fun refreshStatus(

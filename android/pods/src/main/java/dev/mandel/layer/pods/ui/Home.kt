@@ -333,7 +333,7 @@ private fun FeedsPane(a: Actions, home: HomeState, now: Long, bottom: PaddingVal
             vm.feedList.scrollToItem(0)
         }
     }
-    val showAccess = !home.sync.granted && home.sync.available
+    val showAccess = home.sync.checked && !home.sync.granted && home.sync.available
     val pullState = rememberPullToRefreshState()
     PullToRefreshBox(
         isRefreshing = home.refresh.active,
@@ -436,7 +436,7 @@ private fun Welcome(a: Actions, home: HomeState, modifier: Modifier = Modifier) 
         modifier = Modifier.fillMaxWidth(),
     )
     Spacer(Modifier.height(20.dp))
-    if (home.sync.available && !home.sync.granted) {
+    if (home.sync.available && home.sync.checked && !home.sync.granted) {
         FilledTonalButton(onClick = { a.act.requestLayer() }, modifier = Modifier.widthIn(max = 320.dp).fillMaxWidth()) {
             Text("Use my AntennaPod shows")
         }

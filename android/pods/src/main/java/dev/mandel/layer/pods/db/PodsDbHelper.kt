@@ -10,7 +10,7 @@ import android.database.sqlite.SQLiteOpenHelper
  */
 object PodsDbSchema {
     const val DB_NAME = "pods.db"
-    const val DB_VERSION = 4
+    const val DB_VERSION = 5
 
     val V1_STATEMENTS: List<String> = listOf(
         """
@@ -162,6 +162,65 @@ object PodsDbSchema {
     )
 
     val V4_CREATE_STATEMENTS: List<String> = V3_CREATE_STATEMENTS + MIGRATE_V3_TO_V4_STATEMENTS
+
+    /**
+     * Clean v4 -> v5 additive index migration:
+     * - Partial covering indexes that turn Home feed summary queries, in-progress lookups,
+     *   Layer touched-episode sync, and full show episode lists from multi-second table scans
+     *   into ~2 ms indexed reads on 30,000+ episode libraries.
+     */
+    val MIGRATE_V4_TO_V5_STATEMENTS: List<String> = listOf(
+        "CREATE INDEX IF NOT EXISTS idx_episodes_feed_played_pub ON episodes(feed_id, published_at DESC) WHERE played = 1",
+        "CREATE INDEX IF NOT EXISTS idx_episodes_feed_playable_pub ON episodes(feed_id, published_at DESC) WHERE media_url != ''",
+        "CREATE INDEX IF NOT EXISTS idx_episodes_feed_playable_unplayed_pub ON episodes(feed_id, published_at DESC) WHERE media_url != '' AND played = 0",
+        "CREATE INDEX IF NOT EXISTS idx_episodes_in_progress ON episodes(feed_id, played_at DESC, published_at) WHERE media_url != '' AND played = 0 AND position_ms > 10000",
+        "CREATE INDEX IF NOT EXISTS idx_episodes_feed_touched ON episodes(feed_id, played_at DESC) WHERE played = 1 OR position_ms > 0 OR played_at > 0",
+    )
+
+    val V5_CREATE_STATEMENTS: List<String> = V4_CREATE_STATEMENTS + MIGRATE_V4_TO_V5_STATEMENTS
+
+    /**
+     * Builds the indexed single-watermark feed summary query used by [PodsRepository].
+     * Kept in [PodsDbSchema] so JVM unit tests execute the exact SQL against 32k+ rows.
+     */
+    fun buildFeedSummaryQuery(where: String?): String {
+        val whereClause = if (where != null) "WHERE $where" else ""
+        return """
+            SELECT
+                f.id, f.url, f.title, f.author, f.description, f.image_url,
+                f.archived, f.last_refresh_at, f.etag, f.last_modified,
+                f.next_check_at, f.consecutive_misses, f.median_gap_hours, f.cadence_summary,
+                f.last_listen_at, f.last_error,
+                COALESCE((SELECT MAX(e.published_at) FROM episodes e WHERE e.feed_id = f.id AND e.media_url != ''), 0) AS newest_rel,
+                COALESCE((
+                    SELECT COUNT(*) FROM episodes e
+                    WHERE e.feed_id = f.id AND e.media_url != '' AND e.played = 0 AND e.published_at > f.watermark
+                ), 0) + COALESCE((
+                    SELECT COUNT(*) FROM episodes e
+                    WHERE e.feed_id = f.id AND e.media_url != '' AND e.played = 0 AND e.position_ms > 10000 AND +e.published_at <= f.watermark
+                ), 0) AS unplayed_cnt,
+                COALESCE((SELECT COUNT(*) FROM episodes e WHERE e.feed_id = f.id AND e.media_url != ''), 0) AS ep_cnt,
+                (SELECT e.title FROM episodes e WHERE e.feed_id = f.id AND e.media_url != '' ORDER BY e.published_at DESC LIMIT 1) AS latest_title,
+                COALESCE((SELECT e.published_at FROM episodes e WHERE e.feed_id = f.id AND e.media_url != '' ORDER BY e.published_at DESC LIMIT 1), 0) AS latest_pub,
+                (SELECT e.title FROM episodes e WHERE e.feed_id = f.id AND e.media_url != '' AND e.played = 0 AND e.position_ms > 10000 ORDER BY e.played_at DESC LIMIT 1) AS prog_title,
+                (SELECT CASE WHEN (CASE WHEN e.programme_duration_ms > 0 THEN e.programme_duration_ms ELSE e.duration_ms END) > 0
+                             THEN CAST(e.position_ms AS REAL) / (CASE WHEN e.programme_duration_ms > 0 THEN e.programme_duration_ms ELSE e.duration_ms END)
+                             ELSE NULL END
+                 FROM episodes e WHERE e.feed_id = f.id AND e.media_url != '' AND e.played = 0 AND e.position_ms > 10000 ORDER BY e.played_at DESC LIMIT 1) AS prog_frac
+            FROM (
+                SELECT
+                    f.*,
+                    MAX(
+                        COALESCE((SELECT MAX(p.published_at) FROM episodes p WHERE p.feed_id = f.id AND p.played = 1), 0),
+                        CASE WHEN f.added_at > 0 AND NOT EXISTS (SELECT 1 FROM episodes p2 WHERE p2.feed_id = f.id AND p2.played = 1)
+                             THEN f.added_at - 604800000 ELSE 0 END
+                    ) AS watermark
+                FROM feeds f
+                $whereClause
+                GROUP BY f.id
+            ) f
+        """.trimIndent()
+    }
 }
 
 class PodsDbHelper(context: Context, name: String? = DB_NAME) :
@@ -174,7 +233,7 @@ class PodsDbHelper(context: Context, name: String? = DB_NAME) :
     }
 
     override fun onCreate(db: SQLiteDatabase) {
-        for (sql in PodsDbSchema.V4_CREATE_STATEMENTS) {
+        for (sql in PodsDbSchema.V5_CREATE_STATEMENTS) {
             db.execSQL(sql)
         }
     }
@@ -192,6 +251,11 @@ class PodsDbHelper(context: Context, name: String? = DB_NAME) :
         }
         if (oldVersion < 4) {
             for (sql in PodsDbSchema.MIGRATE_V3_TO_V4_STATEMENTS) {
+                db.execSQL(sql)
+            }
+        }
+        if (oldVersion < 5) {
+            for (sql in PodsDbSchema.MIGRATE_V4_TO_V5_STATEMENTS) {
                 db.execSQL(sql)
             }
         }

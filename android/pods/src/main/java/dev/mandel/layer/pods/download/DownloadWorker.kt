@@ -202,7 +202,7 @@ class EpisodeDownloader(
     private val http: OkHttpClient,
     private val onDownloadComplete: (feedId: String, episodeId: String, file: File) -> Unit = { _, _, _ -> },
 ) {
-    private val dir = File(context.filesDir, "episodes").apply { mkdirs() }
+    private val dir: File by lazy { File(context.filesDir, "episodes").apply { mkdirs() } }
     internal val cancelRegistry = DownloadCancelRegistry()
 
     private val _progress = MutableStateFlow(DownloadProgress())
@@ -487,20 +487,17 @@ class EpisodeDownloader(
     private fun trimKeepCount(feedId: String, keepCount: Int) {
         val prefs = repo.getFeedPrefs(feedId)
         if (!prefs.autoDownload) return
-        val downloaded = repo.getEpisodesForFeed(feedId, limit = 100)
-            .filter { it.downloadState == DownloadState.DOWNLOADED && it.downloadOrigin == DownloadOrigin.MANUAL }
+        val downloaded = repo.getDownloadedEpisodesForFeed(feedId, origin = DownloadOrigin.MANUAL)
         if (downloaded.size > keepCount) {
             val excess = downloaded.drop(keepCount)
             deleteDownloads(excess.map { it.feedId to it.id })
         }
     }
 
-    private fun findQueuedManualEpisodes() = repo.getAllFeeds(includeArchived = true)
-        .flatMap { repo.getEpisodesForFeed(it.id, limit = 200) }
-        .filter {
-            (it.downloadState == DownloadState.QUEUED || it.downloadState == DownloadState.DOWNLOADING) &&
-                it.downloadOrigin != DownloadOrigin.AUTO_CACHE
-        }
+    private fun findQueuedManualEpisodes() = repo.getEpisodesByDownloadStates(
+        states = listOf(DownloadState.QUEUED, DownloadState.DOWNLOADING),
+        excludeOrigin = DownloadOrigin.AUTO_CACHE,
+    )
 
     companion object {
         private const val TAG = "EpisodeDownloader"

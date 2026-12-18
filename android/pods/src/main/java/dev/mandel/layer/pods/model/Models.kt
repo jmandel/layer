@@ -283,6 +283,7 @@ data class DownloadProgress(
 data class LayerSyncState(
     val granted: Boolean = false,
     val available: Boolean = true,
+    val checked: Boolean = false,
     val stale: Boolean = false,
     val lastOkAt: Long = 0L,
     val error: String? = null,

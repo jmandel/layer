@@ -217,6 +217,19 @@ at once, and render it consistently everywhere the same fact appears.
       inside lists, `textAlign = TextAlign.Center`, `24–32 dp` horizontal
       padding). Never use `fillParentMaxSize(fraction)` before `fillMaxWidth()`.
 
+## 9. Crisp vector iconography, never emoji
+
+Every UI icon is a vector `Icon` (e.g. `Icons.Rounded.*` / Material vector
+drawables) tinted from `MaterialTheme.colorScheme`. Never render emoji or
+dingbat characters (`🔍`, `⚙`, `⚡`, `✦`, `⟳`, etc.) in `Text(...)` as UI
+icons — emoji ignore dynamic color themes, vary in baseline/optical weight
+across font updates, and look amateur next to Material 3 typography.
+
+- [ ] Use crisp Material vector icons (`Icons.Rounded.*` / `Icons.Filled.*` /
+      XML vector drawables) for all buttons, tabs, chips, and status glyphs.
+- [ ] Zero emoji or dingbat Unicode characters rendered as UI icons inside
+      `@Composable` `Text(...)` or widget layouts.
+
 ---
 
 ## Red flags reviewers can grep for
@@ -235,3 +248,4 @@ at once, and render it consistently everywhere the same fact appears.
 | `a.snack(` inside a `ModalBottomSheet` | feedback hidden behind the scrim (§4) |
 | `CircularProgressIndicator` on Play buttons alongside MiniPlayer `Hairline` | duplicate indicators for the same playback load (§8) |
 | `fillParentMaxSize(0.7f).fillMaxWidth()` | left-aligned 70%-wide empty/loading pane (§8) |
+| Emoji / dingbat glyphs (`🔍`, `⚙`, `⚡`, `✦`) inside `Text(...)` as icons | unthemed, inconsistent UI chrome (§9) |

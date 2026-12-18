@@ -1,5 +1,6 @@
 package dev.mandel.layer.pods.ui
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
@@ -23,6 +24,9 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Close
@@ -32,6 +36,8 @@ import androidx.compose.material.icons.filled.Downloading
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.RemoveDone
 import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material.icons.rounded.Clear
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -40,6 +46,8 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.TextField
+import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
 import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
@@ -48,15 +56,23 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.mandel.layer.pods.model.DownloadState
@@ -85,6 +101,22 @@ fun ShowScreen(a: Actions, feedId: String, bottom: PaddingValues) {
     val vm = a.vm
     val s = state
     val refresh = { a.tick(); a.c.refreshFeed(feedId) }
+    var searchOpen by rememberSaveable(feedId) { mutableStateOf(false) }
+    var searchQuery by rememberSaveable(feedId) { mutableStateOf("") }
+    val searchFocusRequester = remember { FocusRequester() }
+    val focusManager = LocalFocusManager.current
+    val closeSearch = {
+        searchQuery = ""
+        searchOpen = false
+        focusManager.clearFocus()
+    }
+
+    // Back closes in-feed search before popping ShowPage.
+    BackHandler(enabled = searchOpen && !vm.selecting) { closeSearch() }
+
+    LaunchedEffect(searchOpen) {
+        if (searchOpen) runCatching { searchFocusRequester.requestFocus() }
+    }
 
     // Unfetched or empty show: automatically trigger an unconditional refresh (deduplicated & cooldown-guarded).
     LaunchedEffect(feedId) { a.c.ensureFeedLoaded(feedId) }
@@ -97,8 +129,45 @@ fun ShowScreen(a: Actions, feedId: String, bottom: PaddingValues) {
     val error = s?.let { it.lastFetchError ?: it.feed.lastError }
     val body = s?.let { Fmt.showBody(it.episodes.size, it.isRefreshing, it.feed.lastRefreshAt, error, it.episodesLoaded) }
 
+    // Off-main real-time filtering across ALL episodes in this feed (zero main-thread jank).
+    val allEpisodes = s?.episodes.orEmpty()
+    val filteredEpisodes by produceState(initialValue = allEpisodes, allEpisodes, searchQuery, minute) {
+        value = if (searchQuery.isBlank()) {
+            allEpisodes
+        } else {
+            withContext(Dispatchers.Default) {
+                Fmt.filterShowEpisodes(allEpisodes, searchQuery, now = minute)
+            }
+        }
+    }
+
     Column(Modifier.fillMaxSize()) {
-        ShowHeader(a, s, feedId)
+        ShowHeader(
+            a = a,
+            s = s,
+            feedId = feedId,
+            searchOpen = searchOpen,
+            onToggleSearch = {
+                if (searchOpen) closeSearch() else searchOpen = true
+            },
+        )
+        AnimatedVisibility(
+            visible = searchOpen && s != null,
+            enter = expandVertically() + fadeIn(),
+            exit = shrinkVertically() + fadeOut(),
+        ) {
+            ShowSearchBar(
+                showTitle = s?.feed?.title.orEmpty(),
+                query = searchQuery,
+                matchCount = filteredEpisodes.size,
+                totalCount = allEpisodes.size,
+                focusRequester = searchFocusRequester,
+                onChange = { searchQuery = it },
+                onClearOrClose = {
+                    if (searchQuery.isNotEmpty()) searchQuery = "" else closeSearch()
+                },
+            )
+        }
         // One indicator per fact: show the 2 dp hairline only when refreshing over existing episodes;
         // when empty and loading, the single centered spinner owns the loading indicator.
         Hairline(active = s?.isRefreshing == true && body == ShowBody.LIST, fraction = null)
@@ -114,6 +183,9 @@ fun ShowScreen(a: Actions, feedId: String, bottom: PaddingValues) {
         }
         val selecting = vm.selecting && vm.selectionFeed == feedId
         val listState = rememberLazyListState()
+        LaunchedEffect(searchQuery) {
+            if (searchOpen) listState.scrollToItem(0)
+        }
         val pullState = rememberPullToRefreshState()
         PullToRefreshBox(
             isRefreshing = s.isRefreshing,
@@ -131,10 +203,20 @@ fun ShowScreen(a: Actions, feedId: String, bottom: PaddingValues) {
                 }
             },
         ) {
+            val isFiltering = searchOpen && searchQuery.isNotBlank()
             LazyColumn(state = listState, contentPadding = bottom, modifier = Modifier.fillMaxSize()) {
-                when (body) {
-                    ShowBody.LIST, null -> {}
-                    ShowBody.LOADING -> item(key = "state", contentType = "state") {
+                when {
+                    isFiltering && filteredEpisodes.isEmpty() -> item(key = "no-match", contentType = "state") {
+                        PaneState(
+                            title = "No matching episodes",
+                            subtitle = "Nothing in ${s.feed.title} matches \"${searchQuery.trim()}\"",
+                            modifier = Modifier.fillMaxWidth().fillParentMaxHeight(0.55f),
+                            action = "Clear search",
+                            onAction = { searchQuery = "" },
+                        )
+                    }
+                    body == ShowBody.LIST || body == null -> {}
+                    body == ShowBody.LOADING -> item(key = "state", contentType = "state") {
                         PaneState(
                             title = "Loading episodes…",
                             subtitle = Fmt.host(s.feed.url).ifEmpty { "Fetching feed" },
@@ -142,7 +224,7 @@ fun ShowScreen(a: Actions, feedId: String, bottom: PaddingValues) {
                             spinner = true,
                         )
                     }
-                    ShowBody.ERROR -> item(key = "state", contentType = "state") {
+                    body == ShowBody.ERROR -> item(key = "state", contentType = "state") {
                         PaneState(
                             title = "Couldn't load episodes",
                             subtitle = Fmt.fetchError(error.orEmpty()),
@@ -152,7 +234,7 @@ fun ShowScreen(a: Actions, feedId: String, bottom: PaddingValues) {
                             onAction = refresh,
                         )
                     }
-                    ShowBody.EMPTY -> item(key = "state", contentType = "state") {
+                    body == ShowBody.EMPTY -> item(key = "state", contentType = "state") {
                         PaneState(
                             title = "No episodes found",
                             subtitle = "This feed doesn't list any playable episodes yet.",
@@ -162,7 +244,7 @@ fun ShowScreen(a: Actions, feedId: String, bottom: PaddingValues) {
                         )
                     }
                 }
-                items(s.episodes, key = { it.id }, contentType = { "episode" }) { ep ->
+                items(filteredEpisodes, key = { it.id }, contentType = { "episode" }) { ep ->
                     EpisodeRow(
                         a, ep, s.feed.imageUrl, s.feed.title, minute, now.isCurrent(ep), now.playing, display,
                         selecting = selecting, selected = selecting && ep.id in vm.selected,
@@ -171,6 +253,59 @@ fun ShowScreen(a: Actions, feedId: String, bottom: PaddingValues) {
                     )
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun ShowSearchBar(
+    showTitle: String,
+    query: String,
+    matchCount: Int,
+    totalCount: Int,
+    focusRequester: FocusRequester,
+    onChange: (String) -> Unit,
+    onClearOrClose: () -> Unit,
+) {
+    val focusManager = LocalFocusManager.current
+    Column(Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, bottom = 6.dp)) {
+        TextField(
+            value = query,
+            onValueChange = onChange,
+            modifier = Modifier.fillMaxWidth().focusRequester(focusRequester),
+            placeholder = {
+                Text(
+                    text = if (showTitle.isNotBlank()) "Search $showTitle" else "Search episodes",
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            },
+            leadingIcon = { Icon(Icons.Rounded.Search, null) },
+            trailingIcon = {
+                IconButton(onClick = onClearOrClose) {
+                    Icon(Icons.Rounded.Clear, if (query.isNotEmpty()) "Clear search" else "Close search")
+                }
+            },
+            singleLine = true,
+            shape = RoundedCornerShape(28.dp),
+            colors = TextFieldDefaults.colors(
+                focusedIndicatorColor = Color.Transparent,
+                unfocusedIndicatorColor = Color.Transparent,
+            ),
+            keyboardOptions = KeyboardOptions(
+                capitalization = KeyboardCapitalization.None,
+                autoCorrect = false,
+                imeAction = ImeAction.Search,
+            ),
+            keyboardActions = KeyboardActions(onSearch = { focusManager.clearFocus() }),
+        )
+        if (query.isNotBlank() && totalCount > 0) {
+            Text(
+                text = "${Fmt.count(matchCount)} of ${Fmt.count(totalCount)}",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(start = 16.dp, top = 4.dp),
+            )
         }
     }
 }
@@ -194,14 +329,22 @@ private fun ErrorBanner(message: String, onRetry: () -> Unit) = Surface(color = 
 }
 
 @Composable
-private fun ShowHeader(a: Actions, s: ShowDetailState?, feedId: String) {
+private fun ShowHeader(
+    a: Actions,
+    s: ShowDetailState?,
+    feedId: String,
+    searchOpen: Boolean,
+    onToggleSearch: () -> Unit,
+) {
     val vm = a.vm
     val selecting = vm.selecting && vm.selectionFeed == feedId
     Row(
         Modifier.fillMaxWidth().statusBarsPadding().padding(start = 4.dp, end = 4.dp, top = 4.dp, bottom = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        IconButton(onClick = { vm.back() }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") }
+        IconButton(onClick = { if (searchOpen && !selecting) onToggleSearch() else vm.back() }) {
+            Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back")
+        }
         if (s != null) Artwork(s.feed.imageUrl, s.feed.title, Modifier.size(56.dp))
         Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f)) {
@@ -227,6 +370,13 @@ private fun ShowHeader(a: Actions, s: ShowDetailState?, feedId: String) {
         if (selecting && s != null) {
             TextButton(onClick = { vm.selectAll(feedId, s.episodes.map { it.id }) }) { Text("All") }
         } else {
+            IconButton(onClick = onToggleSearch) {
+                Icon(
+                    imageVector = Icons.Rounded.Search,
+                    contentDescription = if (searchOpen) "Close episode search" else "Search episodes",
+                    tint = if (searchOpen) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                )
+            }
             IconButton(onClick = { a.showSettings(feedId) }) { Icon(Icons.Filled.Tune, "Show and episode display settings") }
         }
     }

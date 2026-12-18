@@ -11,6 +11,7 @@ import dev.mandel.layer.client.LayerClient
 import dev.mandel.layer.client.LayerError
 import dev.mandel.layer.pods.db.FeedShellInput
 import dev.mandel.layer.pods.db.LayerEpisodeStateUpdate
+import dev.mandel.layer.pods.db.PodsLocalPrefs
 import dev.mandel.layer.pods.db.PodsRepository
 import dev.mandel.layer.pods.db.UsageRecord
 import dev.mandel.layer.pods.model.AutoDeletePolicy
@@ -36,12 +37,13 @@ import java.util.concurrent.atomic.AtomicBoolean
 class PodsLayerSync(
     context: Context,
     private val repo: PodsRepository,
+    private val localPrefs: PodsLocalPrefs,
     private val currentlyPlayingMediaId: () -> String?,
     private val onNewSubscriptionsFromLayer: (List<String>) -> Unit,
 ) {
     private val app = context.applicationContext
     private val client = LayerClient(app)
-    private val base = BaseStore(File(app.filesDir, "layer"))
+    private val base: BaseStore by lazy { BaseStore(File(app.filesDir, "layer")) }
     private val exec = Executors.newSingleThreadExecutor { r -> Thread(r, "pods-layer-sync") }
     private val main = Handler(Looper.getMainLooper())
     private val scheduled = AtomicBoolean(false)
@@ -54,7 +56,12 @@ class PodsLayerSync(
         Keys.feed(raw).take(8)
     }
 
-    private val _state = MutableStateFlow(LayerSyncState())
+    private val _state = MutableStateFlow(
+        LayerSyncState(
+            granted = localPrefs.layerGranted,
+            checked = localPrefs.layerGranted,
+        ),
+    )
     val state: StateFlow<LayerSyncState> = _state.asStateFlow()
 
     private val observer = object : ContentObserver(main) {
@@ -67,16 +74,24 @@ class PodsLayerSync(
     private val observedEpColls = HashSet<String>()
     private val autoRefreshTriggeredIds = HashSet<String>()
 
-    fun start() {
-        if (!observing) {
-            observing = true
-            val cr = app.contentResolver
-            for (coll in listOf(Keys.COLL_FEED, Keys.COLL_USAGE, Keys.COLL_FEEDPREF)) {
-                runCatching { cr.registerContentObserver(LayerClient.uri(coll), false, observer) }
+    /**
+     * Off-main startup: registers ContentObservers and schedules the initial Layer sync pass
+     * without touching SQLite or Binder on the main thread.
+     */
+    fun start(initialPassDelayMs: Long = 250L) {
+        exec.execute {
+            if (!observing) {
+                observing = true
+                val cr = app.contentResolver
+                for (coll in listOf(Keys.COLL_FEED, Keys.COLL_USAGE, Keys.COLL_FEEDPREF)) {
+                    runCatching { cr.registerContentObserver(LayerClient.uri(coll), false, observer) }
+                }
             }
+            runCatching {
+                observeFeedEpisodeCollections(repo.getAllFeedIds(includeArchived = true))
+            }
+            schedulePass(delayMs = initialPassDelayMs)
         }
-        observeFeedEpisodeCollections(repo.getAllFeeds(includeArchived = true).map { it.id })
-        schedulePass(delayMs = 0L)
     }
 
     private fun observeFeedEpisodeCollections(feedIds: List<String>) {
@@ -91,9 +106,21 @@ class PodsLayerSync(
         }
     }
 
+    /**
+     * Checks whether `antennapod.` access is already granted before requesting access,
+     * preventing duplicate prompts when the grant already exists across app reinstalls.
+     */
     fun requestAccess() {
         exec.execute {
             try {
+                // Verify live with Layer before issuing a new request
+                val alreadyGranted = runCatching { client.list(Keys.COLL_FEED) }.isSuccess
+                if (alreadyGranted) {
+                    localPrefs.layerGranted = true
+                    refreshStatusLocked(grantedOverride = true)
+                    schedulePass(delayMs = 0L)
+                    return@execute
+                }
                 client.requestAccess(
                     prefix = "antennapod.",
                     write = true,
@@ -104,10 +131,21 @@ class PodsLayerSync(
                 Log.w(TAG, "requestAccess failed: ${e.message}")
                 _state.value = _state.value.copy(
                     available = !isUnavailableError(e),
+                    checked = true,
                     error = e.message,
                 )
             }
         }
+    }
+
+    /** Synchronous check (for background thread in Activity) whether Layer already grants `antennapod.`. */
+    fun hasGrantNow(): Boolean {
+        val ok = runCatching { client.list(Keys.COLL_FEED) }.isSuccess
+        if (ok) {
+            localPrefs.layerGranted = true
+            _state.value = _state.value.copy(granted = true, available = true, checked = true, error = null)
+        }
+        return ok
     }
 
     fun schedulePass(delayMs: Long = 2_000L) {
@@ -153,9 +191,11 @@ class PodsLayerSync(
                 client.list(Keys.COLL_FEED)
             } catch (e: LayerError) {
                 if (isDeniedError(e)) {
+                    localPrefs.layerGranted = false
                     _state.value = LayerSyncState(
                         granted = false,
                         available = true,
+                        checked = true,
                         stale = stale,
                         lastOkAt = status.lastOkAt,
                         error = null,
@@ -165,14 +205,18 @@ class PodsLayerSync(
                 throw e
             }
 
-            val newlySubscribed = syncFeedsLocked(remoteFeedsObj)
+            // Persist & publish granted=true immediately (before feed/episode sync work)
+            localPrefs.layerGranted = true
             _state.value = LayerSyncState(
                 granted = true,
                 available = true,
+                checked = true,
                 stale = stale,
                 lastOkAt = status.lastOkAt,
                 error = if (stale) status.error else null,
             )
+
+            val newlySubscribed = syncFeedsLocked(remoteFeedsObj)
 
             // Trigger eager RSS refresh immediately after feeds land — do NOT block behind
             // syncing historical antennapod.ep.* collections across all 79+ feeds!
@@ -185,16 +229,17 @@ class PodsLayerSync(
                 onNewSubscriptionsFromLayer(toRefresh)
             }
 
-            val allFeeds = repo.getAllFeeds(includeArchived = true, includeDeleted = false)
-            observeFeedEpisodeCollections(allFeeds.map { it.id })
-            for (feed in allFeeds) {
-                syncFeedEpisodesLocked(feed.id)
+            val allFeedIds = repo.getAllFeedIds(includeArchived = true, includeDeleted = false)
+            observeFeedEpisodeCollections(allFeedIds)
+            for (feedId in allFeedIds) {
+                syncFeedEpisodesLocked(feedId)
             }
         } catch (e: LayerError) {
             val unavail = isUnavailableError(e)
             Log.w(TAG, "sync pass failed: ${e.message}")
             _state.value = _state.value.copy(
                 available = !unavail,
+                checked = true,
                 error = if (unavail) null else e.message,
             )
         } catch (t: Throwable) {
@@ -394,6 +439,7 @@ class PodsLayerSync(
             _state.value = _state.value.copy(
                 granted = grantedOverride ?: _state.value.granted,
                 available = true,
+                checked = true,
                 stale = st.stale(now),
                 lastOkAt = st.lastOkAt,
                 error = if (st.stale(now)) st.error else null,

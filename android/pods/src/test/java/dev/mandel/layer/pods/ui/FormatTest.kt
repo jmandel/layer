@@ -350,4 +350,48 @@ class FormatTest {
         assertEquals(true, Fmt.loading(seeking))
         assertEquals("Seeking…", Fmt.miniSubtitle(seeking, 0, hour))
     }
+
+    @Test fun filterShowEpisodesMatchesTitleDescriptionSeasonEpisodeAndDate() {
+        val eps = listOf(
+            e.copy(
+                id = "a",
+                title = "The Architecture of Bridges",
+                summary = "Roman Mars visits suspension bridges in San Francisco.",
+                season = 2,
+                episodeNumber = 14,
+                publishedAt = ZonedDateTime.of(2024, 3, 12, 12, 0, 0, 0, zone).toInstant().toEpochMilli(),
+            ),
+            e.copy(
+                id = "b",
+                title = "Curb Cuts",
+                summary = "How sidewalk ramps changed universal design forever.",
+                season = 1,
+                episodeNumber = 308,
+                publishedAt = ZonedDateTime.of(2026, 12, 15, 12, 0, 0, 0, zone).toInstant().toEpochMilli(),
+            ),
+        )
+        // Blank query returns full list
+        assertEquals(listOf("a", "b"), Fmt.filterShowEpisodes(eps, "   ", now, zone).map { it.id })
+        // Title substring (case-insensitive)
+        assertEquals(listOf("a"), Fmt.filterShowEpisodes(eps, "BRIDGES", now, zone).map { it.id })
+        // Description / summary match
+        assertEquals(listOf("b"), Fmt.filterShowEpisodes(eps, "universal design", now, zone).map { it.id })
+        // Season / episode number formats
+        assertEquals(listOf("a"), Fmt.filterShowEpisodes(eps, "S2 E14", now, zone).map { it.id })
+        assertEquals(listOf("a"), Fmt.filterShowEpisodes(eps, "s2e14", now, zone).map { it.id })
+        assertEquals(listOf("b"), Fmt.filterShowEpisodes(eps, "#308", now, zone).map { it.id })
+        // Date match (year, month name, ISO date)
+        assertEquals(listOf("a"), Fmt.filterShowEpisodes(eps, "2024", now, zone).map { it.id })
+        assertEquals(listOf("a"), Fmt.filterShowEpisodes(eps, "March bridges", now, zone).map { it.id })
+        assertEquals(listOf("b"), Fmt.filterShowEpisodes(eps, "2026-12-15", now, zone).map { it.id })
+        // Non-matching token
+        assertEquals(emptyList<String>(), Fmt.filterShowEpisodes(eps, "quantum", now, zone).map { it.id })
+    }
+
+    @Test fun parseSeasonEpisodeQueryExtractsSeasonEpisodeAndRemainingText() {
+        assertEquals(Triple(2, 14, ""), dev.mandel.layer.pods.db.PodsRepository.parseSeasonEpisodeQuery("S2 E14"))
+        assertEquals(Triple(2, 14, ""), dev.mandel.layer.pods.db.PodsRepository.parseSeasonEpisodeQuery("s02e14"))
+        assertEquals(Triple(null, 308, "curb cuts"), dev.mandel.layer.pods.db.PodsRepository.parseSeasonEpisodeQuery("curb #308 cuts"))
+        assertEquals(Triple(null, null, "hard fork"), dev.mandel.layer.pods.db.PodsRepository.parseSeasonEpisodeQuery("hard fork"))
+    }
 }

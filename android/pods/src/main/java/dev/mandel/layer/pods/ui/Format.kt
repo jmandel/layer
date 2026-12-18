@@ -172,6 +172,90 @@ object Fmt {
         return listOfNotNull(s?.let { "S$it" }, n?.let { "E$it" }).joinToString(" ")
     }
 
+    private val SEARCH_DATE_FMT = DateTimeFormatter.ofPattern("MMMM MMM d yyyy yyyy-MM-dd", Locale.US)
+
+    /**
+     * Real-time in-feed episode filter matching every whitespace-separated token against:
+     * title, description/summary, season/episode number (`S2`, `E14`, `S2E14`, `season 2`, `#14`),
+     * and published date (`Dec 17, 2026`, `December`, `2026-12-17`, relative date).
+     */
+    fun filterShowEpisodes(
+        episodes: List<Episode>,
+        query: String,
+        now: Long = System.currentTimeMillis(),
+        zone: ZoneId = ZoneId.systemDefault(),
+    ): List<Episode> {
+        val trimmed = query.trim()
+        if (trimmed.isEmpty()) return episodes
+        val tokens = trimmed.lowercase(Locale.ROOT).split(Regex("\\s+")).filter { it.isNotEmpty() }
+        if (tokens.isEmpty()) return episodes
+        return episodes.filter { ep -> episodeMatchesTokens(ep, tokens, now, zone) }
+    }
+
+    internal fun episodeMatchesTokens(
+        ep: Episode,
+        tokens: List<String>,
+        now: Long,
+        zone: ZoneId = ZoneId.systemDefault(),
+    ): Boolean {
+        val titleLower = ep.title.lowercase(Locale.ROOT)
+        val summaryLower = ep.summary.lowercase(Locale.ROOT)
+        var seHay: String? = null
+        var dateHay: String? = null
+
+        for (tok in tokens) {
+            if (titleLower.contains(tok) || summaryLower.contains(tok)) continue
+
+            if (seHay == null) {
+                seHay = buildSeasonEpisodeSearchText(ep.season, ep.episodeNumber)
+            }
+            if (seHay.isNotEmpty() && seHay.contains(tok)) continue
+
+            if (dateHay == null) {
+                dateHay = if (ep.publishedAt > 0L) {
+                    val dt = Instant.ofEpochMilli(ep.publishedAt).atZone(zone)
+                    buildString {
+                        append(dt.format(SEARCH_DATE_FMT))
+                        append(' ')
+                        append(fullDate(ep.publishedAt, zone))
+                        append(' ')
+                        append(ago(ep.publishedAt, now, zone))
+                    }.lowercase(Locale.ROOT)
+                } else {
+                    ""
+                }
+            }
+            if (dateHay.isNotEmpty() && dateHay.contains(tok)) continue
+
+            return false
+        }
+        return true
+    }
+
+    private fun buildSeasonEpisodeSearchText(season: Int?, number: Int?): String {
+        val s = season?.takeIf { it > 0 }
+        val n = number?.takeIf { it > 0 }
+        if (s == null && n == null) return ""
+        return buildString {
+            if (s != null) {
+                append("s").append(s)
+                append(" s").append("%02d".format(Locale.US, s))
+                append(" season ").append(s).append(" season").append(s)
+            }
+            if (n != null) {
+                if (isNotEmpty()) append(' ')
+                append("e").append(n)
+                append(" e").append("%02d".format(Locale.US, n))
+                append(" ep").append(n).append(" ep ").append(n)
+                append(" episode ").append(n).append(" #").append(n)
+            }
+            if (s != null && n != null) {
+                append(" s").append(s).append("e").append(n)
+                append(" s").append("%02d".format(Locale.US, s)).append("e").append("%02d".format(Locale.US, n))
+            }
+        }
+    }
+
     /** Episode display sheet: "Off", "1 line", "2 lines", "3 lines". */
     fun descriptionLines(n: Int): String = when {
         n <= 0 -> "Off"

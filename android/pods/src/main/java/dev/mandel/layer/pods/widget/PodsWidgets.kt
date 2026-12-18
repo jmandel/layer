@@ -63,17 +63,19 @@ object PodsWidgets {
      */
     @OptIn(FlowPreview::class)
     private fun installArtPrefetch(app: Application, c: PodsController) {
-        val art = ArtworkCache.get(app)
         val feedSizes = listOf(ArtworkCache.TILE, ArtworkCache.SIZE)
         (app as? PodsApp)?.refreshEngine?.let { engine -> engine.onArtworkUrlsDiscovered = { feedUrls, episodeUrls ->
+            val art = ArtworkCache.get(app)
             art.prefetch(feedUrls, feedSizes)
             if (!isMetered(app)) art.prefetch(episodeUrls.take(EPISODE_ART_PER_FEED), listOf(ArtworkCache.SIZE))
         } }
-        scope.launch {
+        scope.launch(Dispatchers.IO) {
             c.homeState.map { h -> h.feeds.map { it.imageUrl }.filter { it.isNotBlank() }.toSet() }
                 .distinctUntilChanged()
                 .debounce(2_000)
-                .collect { urls -> art.prefetch(urls, feedSizes) }
+                .collect { urls ->
+                    if (urls.isNotEmpty()) ArtworkCache.get(app).prefetch(urls, feedSizes)
+                }
         }
     }
 
@@ -88,13 +90,15 @@ object PodsWidgets {
         installed = true
         val c = PodsController.from(app)
         // Now strip: redraw immediately (zero 250 ms debounce) whenever playing/loading/episode flips (H9).
-        scope.launch {
+        // Skip the initial cold-start empty emission so widget Binder IPC never competes with Frame 0.
+        scope.launch(Dispatchers.IO) {
             c.playbackState.map { StripKey(it.episode?.mediaId, it.isPlaying, it.isLoading, it.isBuffering) }
                 .distinctUntilChanged()
+                .drop(1)
                 .collect { updateStrips(app) }
         }
         // Show tiles: art, unplayed dots, which show "Suggested"/"Resume" resolves to.
-        scope.launch {
+        scope.launch(Dispatchers.IO) {
             combine(
                 c.homeState.map { h -> h.feeds.map { Triple(it.id, it.unplayedCount, it.imageUrl) } },
                 c.predictionsState.map { it.predictions.firstOrNull()?.feed?.id },
@@ -105,9 +109,10 @@ object PodsWidgets {
                 .collect { updateTiles(app) }
         }
         installArtPrefetch(app, c)
-        PodsShortcuts.schedule(app)
-        scope.launch {
-            delay(5_000) // after the first load; then hourly from the worker
+        scope.launch(Dispatchers.IO) {
+            delay(1_500) // keep WorkManager & Binder completely off the cold-start critical path
+            runCatching { PodsShortcuts.schedule(app) }
+            delay(3_500) // after the first load; then hourly from the worker
             runCatching { PodsShortcuts.refresh(app) }
             runCatching { updateAll(app) }
         }
