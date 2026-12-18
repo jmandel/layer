@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.DingDong" parent="Base.Theme.DingDong">
+        <item name="android:windowSplashScreenBackground">@color/pl_window_bg</item>
+    </style>
+</resources>

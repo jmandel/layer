@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Copy (2 dp rounded stroke, docs/VISUAL_LANGUAGE.md §7). -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:fillColor="@android:color/transparent"
+        android:strokeColor="#FF000000"
+        android:strokeWidth="2"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M9 9 H18 Q20 9 20 11 V19 Q20 21 18 21 H9 Q7 21 7 19 V11 Q7 9 9 9 Z M15 9 V6 Q15 4 13 4 H6 Q4 4 4 6 V14 Q4 16 6 16 H7" />
+</vector>

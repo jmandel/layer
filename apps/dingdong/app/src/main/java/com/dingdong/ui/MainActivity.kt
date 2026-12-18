@@ -1,19 +1,21 @@
 package com.dingdong.ui
 
 import android.Manifest
-import android.app.Activity
-import android.app.role.RoleManager
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.ColorStateList
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import android.widget.ArrayAdapter
 import android.widget.Toast
-import androidx.activity.ComponentActivity
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
+import androidx.core.widget.ImageViewCompat
 import com.dingdong.R
 import com.dingdong.data.Policy
 import com.dingdong.data.PolicyStore
@@ -22,14 +24,15 @@ import com.dingdong.media.AlertSound
 import com.dingdong.media.SoundManager
 import com.dingdong.data.EventLogger
 import android.widget.SeekBar
-import android.widget.LinearLayout
+import android.widget.ImageView
 import android.widget.TextView
-import android.view.Gravity
+import android.view.View
 import android.content.ClipData
 import android.content.ClipboardManager
-import androidx.appcompat.widget.SwitchCompat
+import com.google.android.material.materialswitch.MaterialSwitch
+import androidx.appcompat.R as AppCompatR
 
-class MainActivity : ComponentActivity() {
+class MainActivity : AppCompatActivity() {
   private lateinit var vb: ActivityMainBinding
   private var customSoundUri: Uri? = null
 
@@ -75,8 +78,10 @@ class MainActivity : ComponentActivity() {
 
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
+    enableEdgeToEdge()
     vb = ActivityMainBinding.inflate(layoutInflater)
     setContentView(vb.root)
+    applySafeInsets(vb.root, vb.scroll, dp(24))
 
     PolicyStore.init(applicationContext)
     setupSoundSpinner()
@@ -153,9 +158,9 @@ class MainActivity : ComponentActivity() {
       }
     }
 
-    vb.btnViewLog.setOnClickListener {
-      startActivity(Intent(this, EventLogActivity::class.java))
-    }
+    val openLog = View.OnClickListener { startActivity(Intent(this, EventLogActivity::class.java)) }
+    vb.btnHeaderLog.setOnClickListener(openLog)
+    vb.btnViewLog.setOnClickListener(openLog)
 
     vb.btnClearLogs.setOnClickListener {
       EventLogger.clearEvents(this)
@@ -189,6 +194,38 @@ class MainActivity : ComponentActivity() {
     showRules()
     setupSoundSpinner()
     setupAdvancedSettings()
+    showPermissions()
+  }
+
+  /** A check for what's already allowed, a button for what isn't. */
+  private fun showPermissions() {
+    fun granted(permission: String) =
+      ContextCompat.checkSelfPermission(this, permission) == PackageManager.PERMISSION_GRANTED
+
+    fun show(icon: ImageView, summary: TextView, button: View, allowed: Boolean, text: String) {
+      icon.setImageResource(if (allowed) R.drawable.pl_check else R.drawable.pl_close)
+      ImageViewCompat.setImageTintList(icon, ColorStateList.valueOf(
+        themeColor(if (allowed) AppCompatR.attr.colorPrimary else AppCompatR.attr.colorError)))
+      summary.text = text
+      button.visibility = if (allowed) View.GONE else View.VISIBLE
+    }
+
+    val listening = NotificationManagerCompat.getEnabledListenerPackages(this).contains(packageName)
+    show(vb.iconNotificationAccess, vb.textNotificationAccess, vb.btnNotificationAccess, listening,
+      if (listening) "Allowed" else "Needed for rules to match notifications")
+
+    val phone = granted(Manifest.permission.READ_PHONE_STATE)
+    val callLog = granted(Manifest.permission.READ_CALL_LOG)
+    show(vb.iconCallAccess, vb.textCallAccess, vb.btnCallScreeningRole, phone && callLog, when {
+      phone && callLog -> "Allowed"
+      phone -> "Call log access is still needed"
+      else -> "Needed for rules to match calls"
+    })
+
+    // Before Android 13 there is nothing to ask for.
+    val posting = Build.VERSION.SDK_INT < 33 || granted(Manifest.permission.POST_NOTIFICATIONS)
+    show(vb.iconPostNotifications, vb.textPostNotifications, vb.btnPostNotifications, posting,
+      if (posting) "Allowed" else "Needed to show a notification while an alert plays")
   }
 
   /**
@@ -220,34 +257,29 @@ class MainActivity : ComponentActivity() {
     box.removeAllViews()
     val rules = PolicyStore.policy.rules
     if (rules.isEmpty()) {
-      box.addView(TextView(this).apply { text = "No rules yet, so nothing alerts."; setTextColor(0xFF333333.toInt()) })
+      box.addView(styledText("No rules yet, so nothing alerts.", R.style.DingDong_Body).apply {
+        setPadding(dp(16), dp(12), dp(16), dp(12))
+      })
     }
     rules.forEach { rule ->
-      val row = LinearLayout(this).apply {
-        orientation = LinearLayout.HORIZONTAL
-        gravity = Gravity.CENTER_VERTICAL
-        setBackgroundColor(0xFFFFFFFF.toInt())
-        setPadding(dp(12), dp(8), dp(4), dp(8))
-        layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(6) }
-      }
-      val words = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-      words.addView(TextView(this).apply { text = rule.name; textSize = 16f; setTextColor(0xFF000000.toInt()) })
-      words.addView(TextView(this).apply {
-        text = rule.describe().replaceFirstChar { it.uppercase() }; textSize = 13f; setTextColor(0xFF555555.toInt())
-      })
-      row.addView(words, LinearLayout.LayoutParams(0, -2, 1f))
-      row.addView(SwitchCompat(this).apply {
+      val row = layoutInflater.inflate(R.layout.row_rule, box, false)
+      row.findViewById<TextView>(R.id.ruleName).text = rule.name
+      row.findViewById<TextView>(R.id.ruleSummary).text = rule.describe().replaceFirstChar { it.uppercase() }
+      row.findViewById<MaterialSwitch>(R.id.ruleEnabled).apply {
+        contentDescription = rule.name
         isChecked = rule.enabled
         setOnCheckedChangeListener { _, on ->
           PolicyStore.update { p -> p.copy(rules = p.rules.map { if (it.name == rule.name) it.copy(enabled = on) else it }) }
         }
-      })
-      row.setOnClickListener { RuleEditor.show(this, rule) { showRules() } }
+      }
+      row.setOnClickListener {
+        // The switch may have changed the rule since this row was drawn.
+        val latest = PolicyStore.policy.rules.firstOrNull { it.name == rule.name } ?: rule
+        RuleEditor.show(this, latest) { showRules() }
+      }
       box.addView(row)
     }
   }
-
-  private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
 
   /** Each control writes straight into the policy; there's no separate Save. */
   private fun setupAdvancedSettings() {

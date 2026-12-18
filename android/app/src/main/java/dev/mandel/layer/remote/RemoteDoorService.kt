@@ -132,6 +132,7 @@ class RemoteDoorService : Service() {
             helperEndpoint = {
                 HelperBootstrap.savedPort(app).takeIf { it > 0 }?.let { it to HelperBootstrap.token(app) }
             },
+            checkHelperAlive = { HelperBootstrap.ping(app) != null },
             expiresAtMs = { RemoteDoorController.state.value.expiresAtMs },
             // Checked again for every request, so nothing runs after the deadline even if the alarm is late.
             isDoorStillOpen = {
@@ -309,7 +310,16 @@ class RemoteDoorService : Service() {
          */
         fun stop(ctx: Context) = onMain { it.shutdown() }
 
-        fun updateDuration(ctx: Context, duration: DoorDuration) = onMain { if (it.session != null) it.restartTicker() }
+        fun updateDuration(ctx: Context, duration: DoorDuration) = onMain {
+            if (it.session != null) {
+                it.restartTicker()
+                it.session?.tunnel?.notifyStatusChanged()
+            }
+        }
+
+        fun notifyStatusChanged(helperReadyOverride: Boolean? = null) = onMain {
+            it.session?.tunnel?.notifyStatusChanged(helperReadyOverride)
+        }
 
         private fun onMain(action: (RemoteDoorService) -> Unit) {
             val s = live ?: return

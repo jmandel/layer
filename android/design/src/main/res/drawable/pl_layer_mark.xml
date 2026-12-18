@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- LayerMark (canonical glyph 01, docs/VISUAL_LANGUAGE.md §7). -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:fillColor="#FF000000"
+        android:pathData="M11 3.25 Q12 2.65 13 3.25 L21 8 Q22 8.6 21 9.2 L13 14 Q12 14.6 11 14 L3 9.2 Q2 8.6 3 8 Z M3.5 12 L11 16.5 Q12 17.1 13 16.5 L20.5 12 L21.5 14.4 L13 19.5 Q12 20.1 11 19.5 L2.5 14.4 Z" />
+</vector>

@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Pass launcher silhouette: foreground and monochrome (docs/VISUAL_LANGUAGE.md §6). -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:fillType="evenOdd"
+        android:pathData="M58.75 52.1 L75.85 69.2 Q77.75 71.1 75.85 73 L73 75.85 Q71.1 77.75 69.2 75.85 L65.4 72.05 L69.2 68.25 L65.4 64.45 L61.6 68.25 L52.1 58.75 A16.15 16.15 0 1 1 58.75 52.1 Z M52.1 44.5 A7.6 7.6 0 1 1 36.9 44.5 A7.6 7.6 0 1 1 52.1 44.5 Z" />
+</vector>

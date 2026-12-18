@@ -34,6 +34,7 @@ kotlin {
 
 dependencies {
     implementation(project(":client"))
+    implementation(project(":design"))
     // The shared vault flow (Pass uses it too), and core/vaultmobile (built by ../build-core.sh): its crypto, in this process.
     implementation(project(":vault"))
     implementation(files("../vault/libs/vaultcore.aar"))
@@ -42,7 +43,6 @@ dependencies {
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.foundation:foundation")
     implementation("androidx.compose.material3:material3")
-    implementation("androidx.compose.material:material-icons-core")
     implementation("androidx.activity:activity-compose:1.9.2")
     implementation("androidx.fragment:fragment-ktx:1.8.3")
     implementation("androidx.biometric:biometric:1.1.0")

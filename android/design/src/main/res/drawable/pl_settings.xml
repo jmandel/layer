@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Settings (canonical glyph 11, docs/VISUAL_LANGUAGE.md §7). -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:fillColor="@android:color/transparent"
+        android:strokeColor="#FF000000"
+        android:strokeWidth="2"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M18.79 10.31 L20.91 10.75 L20.91 13.25 L18.79 13.69 L18 15.61 L19.19 17.42 L17.42 19.19 L15.61 18 L13.69 18.79 L13.25 20.91 L10.75 20.91 L10.31 18.79 L8.39 18 L6.58 19.19 L4.81 17.42 L6 15.61 L5.21 13.69 L3.09 13.25 L3.09 10.75 L5.21 10.31 L6 8.39 L4.81 6.58 L6.58 4.81 L8.39 6 L10.31 5.21 L10.75 3.09 L13.25 3.09 L13.69 5.21 L15.61 6 L17.42 4.81 L19.19 6.58 L18 8.39 Z M15 12 A3 3 0 1 1 9 12 A3 3 0 1 1 15 12 Z" />
+</vector>

@@ -187,4 +187,14 @@ class AgentHelperProtocolTest {
             assertTrue(obj.optString("error").contains("invalid install flag"))
         }
     }
+
+    @Test
+    fun readAndDeleteTokenFileReadsAndImmediatelyUnlinks() {
+        val tmp = Files.createTempFile("helper-tok-", ".tok").toFile()
+        tmp.writeText("$token\n", StandardCharsets.UTF_8)
+        assertTrue(tmp.exists())
+        val got = AgentHelperMain.readAndDeleteTokenFile(tmp)
+        assertEquals(token, got)
+        assertTrue("token file must be unlinked immediately after reading", !tmp.exists())
+    }
 }

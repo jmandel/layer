@@ -47,11 +47,11 @@ import java.util.concurrent.Executors
  * Either way, until it's in the vault it sees the access card and account
  * names, without codes (plus any account not sealed yet).
  */
-class MainActivity : FragmentActivity() {
+class MainActivity : FragmentActivity(), CodesHost {
     private val io = Executors.newSingleThreadExecutor()
     private val main = Handler(Looper.getMainLooper())
     private lateinit var vault: Vault
-    lateinit var access: VaultController
+    override lateinit var access: VaultController
 
     enum class Screen { List, Devices }
 
@@ -64,17 +64,17 @@ class MainActivity : FragmentActivity() {
     private val holder: Holder by viewModels()
 
     // UI state, read by Compose.
-    var locked by mutableStateOf(!unlockedNow())
-    var snapshot by mutableStateOf<Vault.Snapshot?>(null)
-    var loadError by mutableStateOf<String?>(null)
-    var syncStatus by mutableStateOf<LayerClient.SyncStatus?>(null)
-    var deleted by mutableStateOf<List<Pair<Account, Long>>>(emptyList())
-    var undo by mutableStateOf<Account?>(null) // just deleted; the snackbar offers to bring it back
-    var pendingAdd by mutableStateOf<PendingAdd?>(null)
-    var askPassword by mutableStateOf<String?>(null) // Aegis export JSON awaiting its password
-    var message by mutableStateOf<String?>(null)
+    override var locked by mutableStateOf(!unlockedNow())
+    override var snapshot by mutableStateOf<Vault.Snapshot?>(null)
+    override var loadError by mutableStateOf<String?>(null)
+    override var syncStatus by mutableStateOf<LayerClient.SyncStatus?>(null)
+    override var deleted by mutableStateOf<List<Pair<Account, Long>>>(emptyList())
+    override var undo by mutableStateOf<Account?>(null) // just deleted; the snackbar offers to bring it back
+    override var pendingAdd by mutableStateOf<PendingAdd?>(null)
+    override var askPassword by mutableStateOf<String?>(null) // Aegis export JSON awaiting its password
+    override var message by mutableStateOf<String?>(null)
     var sealing by mutableStateOf(false)
-    var screen: Screen get() = holder.screen; set(v) { holder.screen = v }
+    override var screen: Screen get() = holder.screen; set(v) { holder.screen = v }
 
     data class PendingAdd(val accounts: List<Account>, val duplicates: Int, val skipped: Int, val source: String)
 
@@ -179,7 +179,7 @@ class MainActivity : FragmentActivity() {
      * opened), and what it opens is decided when it succeeds
      * (VaultController.open). Only a phone not set up gets the plain prompt.
      */
-    fun unlock() {
+    override fun unlock() {
         if (access.access == null) { promptOnLoad = true; refresh(); return }
         if (access.identity.exists) {
             access.open(others = { keys -> otherKeys = keys }, onCancel = { declined = true }) { key ->
@@ -196,7 +196,7 @@ class MainActivity : FragmentActivity() {
     }
 
     /** Reload from the local layer copy: on resume, and whenever Codes' collections change. */
-    fun refresh() {
+    override fun refresh() {
         if (refreshing) { again = true; return }
         refreshing = true
         io.execute {
@@ -236,7 +236,7 @@ class MainActivity : FragmentActivity() {
     // ---- sealing (migration and sweep) ----
 
     /** Create the Codes vault here and seal every account (Access card → Create). */
-    fun createVault() = access.createVault(prepare = { vault.syncBeforeCreate() }, after = { key ->
+    override fun createVault() = access.createVault(prepare = { vault.syncBeforeCreate() }, after = { key ->
         main.post { locked = false; CodesSession.legacy = false; sweptThisUnlock = true }
         sealNow(key)
     })
@@ -276,11 +276,11 @@ class MainActivity : FragmentActivity() {
         refresh()
     }
 
-    fun revoke(w: Wrap) = access.revoke(w, reseal = { old, new -> vault.sealer.resealWrites(old, new) })
+    override fun revoke(w: Wrap) = access.revoke(w, reseal = { old, new -> vault.sealer.resealWrites(old, new) })
 
     // ---- codes ----
 
-    fun copy(a: Account, now: Long) {
+    override fun copy(a: Account, now: Long) {
         if (!a.readable) {
             val member = access.identity.exists && snapshot?.access?.mine != null
             when {
@@ -308,25 +308,27 @@ class MainActivity : FragmentActivity() {
         }
     }
 
-    fun rename(a: Account, issuer: String, label: String) = write { vault.rename(a, issuer, label) }
+    override fun rename(a: Account, issuer: String, label: String) = write { vault.rename(a, issuer, label) }
     /** Delete at once; the snackbar's Undo writes it back. */
-    fun delete(a: Account) {
+    override fun delete(a: Account) {
         write { vault.delete(a) }
         undo = a
     }
 
     /** Undo a delete: write back exactly what Trash holds for it (sealed). */
-    fun restore(a: Account) = write {
+    override fun restore(a: Account) = write {
         val r = LayerClient(this).deleted(Vault.ACCOUNTS).firstOrNull { it.id == a.id } ?: error("${a.title} is no longer in Trash")
         LayerClient(this).restore(Vault.ACCOUNTS, r)
     }
 
     /** Recently deleted lives in the layer app's Trash, shared by every app. */
-    fun openTrash() = runCatching { LayerClient.openTrash(this, listOf(Vault.ACCOUNTS)) }
-        .onFailure { message = "Couldn't open Trash: ${it.message}" }
+    override fun openTrash() {
+        runCatching { LayerClient.openTrash(this, listOf(Vault.ACCOUNTS)) }
+            .onFailure { message = "Couldn't open Trash: ${it.message}" }
+    }
 
     /** New accounts are sealed with the vault key as they're written. */
-    fun confirmAdd() {
+    override fun confirmAdd() {
         val p = pendingAdd ?: return
         pendingAdd = null
         access.withKey { k ->
@@ -357,7 +359,7 @@ class MainActivity : FragmentActivity() {
         }.onSuccess { stage(it, 0, source) }.onFailure { message = it.message }
     }
 
-    fun addManual(issuer: String, label: String, secret: String) {
+    override fun addManual(issuer: String, label: String, secret: String) {
         val s = secret.uppercase().replace(" ", "")
         if (!Otp.valid(s)) {
             message = "That key isn't valid (expected letters A–Z and digits 2–7)"
@@ -394,7 +396,7 @@ class MainActivity : FragmentActivity() {
         importAegis(json, null)
     }
 
-    fun importAegis(json: String, password: CharArray?) = io.execute {
+    override fun importAegis(json: String, password: CharArray?) = io.execute {
         try {
             val (accts, skipped) = Import.aegis(json, password, System.currentTimeMillis())
             main.post { askPassword = null; stage(accts, skipped, "Aegis export") }
@@ -407,14 +409,14 @@ class MainActivity : FragmentActivity() {
         }
     }
 
-    fun startScan() = scan.launch(
+    override fun startScan() = scan.launch(
         ScanOptions().setDesiredBarcodeFormats(ScanOptions.QR_CODE).setPrompt("Point at the 2FA QR code")
             .setBeepEnabled(false).setOrientationLocked(false)
     )
 
-    fun startImage() = pickImage.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
-    fun startAegis() = pickAegis.launch(arrayOf("application/json", "application/octet-stream", "*/*"))
-    fun pasteLink() {
+    override fun startImage() = pickImage.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+    override fun startAegis() = pickAegis.launch(arrayOf("application/json", "application/octet-stream", "*/*"))
+    override fun pasteLink() {
         val t = getSystemService(ClipboardManager::class.java).primaryClip?.getItemAt(0)?.text?.toString()
         if (t.isNullOrBlank()) message = "Clipboard is empty" else handleText(t, "clipboard")
     }

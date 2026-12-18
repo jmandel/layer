@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Pods launcher silhouette (play triangle + paired broadcast arcs, docs/VISUAL_LANGUAGE.md §6). -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:fillType="evenOdd"
+        android:pathData="M48 41.5 Q45 39.75 45 43.5 V64.5 Q45 68.25 48 66.5 L64 56.5 Q68 54 64 51.5 Z M30.8 36.6 A29 29 0 0 0 30.8 71.4 A2.75 2.75 0 0 0 35.2 68.1 A23.5 23.5 0 0 1 35.2 39.9 A2.75 2.75 0 0 0 30.8 36.6 Z M77.2 36.6 A29 29 0 0 1 77.2 71.4 A2.75 2.75 0 0 1 72.8 68.1 A23.5 23.5 0 0 0 72.8 39.9 A2.75 2.75 0 0 1 77.2 36.6 Z M38.4 42.3 A19.5 19.5 0 0 0 38.4 65.7 A2.75 2.75 0 0 0 42.8 62.4 A14 14 0 0 1 42.8 45.6 A2.75 2.75 0 0 0 38.4 42.3 Z M69.6 42.3 A19.5 19.5 0 0 1 69.6 65.7 A2.75 2.75 0 0 1 65.2 62.4 A14 14 0 0 0 65.2 45.6 A2.75 2.75 0 0 1 69.6 42.3 Z" />
+</vector>

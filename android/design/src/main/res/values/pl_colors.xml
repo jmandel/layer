@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="pl_window_bg">#F9F9FF</color>
+    <color name="pl_launcher_bg_codes">#396B63</color>
+    <color name="pl_launcher_bg_pass">#536438</color>
+</resources>

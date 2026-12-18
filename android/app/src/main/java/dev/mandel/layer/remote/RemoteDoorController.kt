@@ -85,6 +85,7 @@ object RemoteDoorController {
                     localNetworkPermissionMissing = localNetMissing,
                 )
             }
+            RemoteDoorService.notifyStatusChanged(helperReadyOverride = pong != null)
             requestTileSync(app)
             onComplete()
         }
@@ -150,9 +151,10 @@ object RemoteDoorController {
                     it.copy(
                         paired = true,
                         helperStatus = HelperStatus.Running(port, HelperBootstrap.HELPER_VERSION),
-                        statusNotice = "Helper running. You can turn Wireless debugging back off.",
+                        statusNotice = "Helper running. You can turn Wireless debugging off as long as USB debugging stays on.",
                     )
                 }
+                RemoteDoorService.notifyStatusChanged(helperReadyOverride = true)
             }.onFailure { err ->
                 val paired = HelperBootstrap.isPaired(app)
                 _state.update {

@@ -1,58 +1,73 @@
 <?xml version="1.0" encoding="utf-8"?>
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:orientation="vertical"
-    android:background="#F5F5F5">
+    android:background="?attr/colorSurface"
+    android:orientation="vertical">
 
-    <LinearLayout
-        android:orientation="horizontal"
+    <FrameLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:background="#2196F3"
-        android:padding="16dp">
+        android:paddingStart="@dimen/screen_gutter"
+        android:paddingEnd="@dimen/screen_gutter">
 
-        <TextView
-            android:text="Event Log"
-            android:layout_width="0dp"
-            android:layout_weight="1"
-            android:layout_height="wrap_content"
-            android:textSize="20sp"
-            android:textStyle="bold"
-            android:textColor="#FFFFFF"/>
+        <com.dingdong.ui.ColumnLayout
+            style="@style/DingDong.Header"
+            android:layout_gravity="center_horizontal">
 
-        <Button
-            android:id="@+id/btnClearLog"
-            android:text="Clear"
-            android:layout_width="wrap_content"
-            android:layout_height="36dp"
-            android:textAllCaps="false"
-            android:textSize="14sp"
-            android:backgroundTint="#FF5252"
-            android:textColor="#FFFFFF"/>
-    </LinearLayout>
+            <ImageButton
+                android:id="@+id/btnBack"
+                style="@style/DingDong.NavButton"
+                android:layout_marginEnd="4dp"
+                android:contentDescription="Back"
+                app:srcCompat="@drawable/pl_back"
+                app:tint="?attr/colorOnSurface" />
+
+            <TextView
+                style="@style/DingDong.Title"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:accessibilityHeading="true"
+                android:text="Event log" />
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btnClearLog"
+                style="@style/DingDong.Button.TextDestructive"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="Clear" />
+        </com.dingdong.ui.ColumnLayout>
+    </FrameLayout>
 
     <ScrollView
+        android:id="@+id/scroll"
         android:layout_width="match_parent"
-        android:layout_height="match_parent">
+        android:layout_height="0dp"
+        android:layout_weight="1"
+        android:clipToPadding="false"
+        android:paddingStart="@dimen/screen_gutter"
+        android:paddingEnd="@dimen/screen_gutter">
 
-        <LinearLayout
+        <com.dingdong.ui.ColumnLayout
             android:id="@+id/logContainer"
-            android:orientation="vertical"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:padding="16dp">
+            android:layout_gravity="center_horizontal"
+            android:orientation="vertical">
 
             <TextView
                 android:id="@+id/textNoEvents"
-                android:text="No events logged yet"
+                style="@style/DingDong.Supporting"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:textSize="16sp"
-                android:textColor="#666666"
                 android:gravity="center"
-                android:padding="32dp"/>
-
-        </LinearLayout>
+                android:paddingStart="32dp"
+                android:paddingTop="96dp"
+                android:paddingEnd="32dp"
+                android:paddingBottom="32dp"
+                android:text="No events logged yet" />
+        </com.dingdong.ui.ColumnLayout>
     </ScrollView>
 </LinearLayout>

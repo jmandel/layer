@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Debug builds only: renders Codes' screens with sample accounts for screenshots. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application>
+        <activity
+            android:name=".CodesPreviewActivity"
+            android:exported="true"
+            android:label="Codes preview"
+            android:theme="@style/Codes"
+            android:windowSoftInputMode="adjustResize" />
+    </application>
+</manifest>

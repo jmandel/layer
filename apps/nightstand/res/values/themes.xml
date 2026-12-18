@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- The framework has no public DayNight.NoActionBar, so the title is switched off here. -->
+    <style name="Nightstand.Settings" parent="@android:style/Theme.DeviceDefault.DayNight">
+        <item name="android:windowActionBar">false</item>
+        <item name="android:windowNoTitle">true</item>
+        <item name="android:windowBackground">@color/pl_window_bg</item>
+        <item name="android:windowSplashScreenBackground">@color/pl_window_bg</item>
+    </style>
+
+    <!-- The bedside clock: pure black from the first frame, whatever the system theme. -->
+    <style name="Nightstand.Clock" parent="@android:style/Theme.DeviceDefault.NoActionBar.Fullscreen">
+        <item name="android:windowBackground">@android:color/black</item>
+        <item name="android:windowSplashScreenBackground">@android:color/black</item>
+    </style>
+</resources>

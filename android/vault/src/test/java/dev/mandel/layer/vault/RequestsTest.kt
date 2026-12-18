@@ -91,4 +91,31 @@ class RequestsTest {
         val onPixel = Access.load(r, codes, me = pixel.id).pending.map { it.id }
         assertEquals(onPixel, Requests.pending(r, r.colls).map { it.member.id })
     }
+
+    @Test fun classifyWantedDistinguishesSelfWaitingFromAlreadyAnswered() {
+        val r = MapRecords()
+        val woodear = member("w1", "woodear", kind = "desktop")
+        val fold = member("f1", "Pixel 11 Pro Fold", created = 2)
+        val other = member("o1", "Pixel 9 Pro", created = 3)
+        join(pass, r, woodear); wrap(pass, r, woodear, "v1")
+        join(pass, r, fold)
+        join(pass, r, other)
+
+        // From Fold's perspective: Fold has no wrap yet, so asking for Fold's own memberId is SELF_WAITING,
+        // NOT ALREADY_ANSWERED!
+        val onFold = Access.load(r, pass, me = fold.id)
+        assertEquals(WantedDecision.SELF_WAITING, classifyWanted(fold.id, fold.id, onFold, unlocked = false))
+        // Asking for another pending phone while Fold isn't in the vault yet is NOT_IN_VAULT.
+        assertEquals(WantedDecision.NOT_IN_VAULT, classifyWanted(other.id, fold.id, onFold, unlocked = false))
+        // Asking for an already-wrapped or nonexistent member is ALREADY_ANSWERED.
+        assertEquals(WantedDecision.ALREADY_ANSWERED, classifyWanted(woodear.id, fold.id, onFold, unlocked = false))
+        assertEquals(WantedDecision.ALREADY_ANSWERED, classifyWanted("missing", fold.id, onFold, unlocked = false))
+
+        // Once Fold is approved, asking for Fold's own id is SELF_ALLOWED, and asking for other prompts unlock / ready.
+        wrap(pass, r, fold, "v1")
+        val onFoldApproved = Access.load(r, pass, me = fold.id)
+        assertEquals(WantedDecision.SELF_ALLOWED, classifyWanted(fold.id, fold.id, onFoldApproved, unlocked = false))
+        assertEquals(WantedDecision.PROMPT_UNLOCK, classifyWanted(other.id, fold.id, onFoldApproved, unlocked = false))
+        assertEquals(WantedDecision.READY, classifyWanted(other.id, fold.id, onFoldApproved, unlocked = true))
+    }
 }

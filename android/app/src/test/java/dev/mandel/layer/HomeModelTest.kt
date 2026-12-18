@@ -71,4 +71,36 @@ class HomeModelTest {
         assertEquals(DeviceUi("woodear", isMe = false), devices[0])
         assertEquals(DeviceUi("Pixel 11 Pro Fold", isMe = true), devices[1])
     }
+
+    @Test
+    fun mapWaitingHidesReviewActionForThisPhonesOwnVaultRequest() {
+        val selfMember = dev.mandel.layer.vault.Member("m_self", "Pixel 11 Pro Fold", "phone", "age1pq1self")
+        val otherMember = dev.mandel.layer.vault.Member("m_other", "woodear", "desktop", "age1pq1other")
+        val items = listOf(
+            Waiting.Device(
+                request = dev.mandel.layer.vault.Request("pass.", selfMember),
+                owner = "dev.mandel.layer.pass",
+                app = "Pass L",
+                code = "1111 2222 3333",
+                isThisPhone = true,
+            ),
+            Waiting.Device(
+                request = dev.mandel.layer.vault.Request("totp.", otherMember),
+                owner = "dev.mandel.layer.totp",
+                app = "Codes",
+                code = "4444 5555 6666",
+                isThisPhone = false,
+            ),
+        )
+        val mapped = HomeModel.mapWaiting(items, nowMs = 1_000_000L) { _, _ -> "2 h ago" }
+        assertEquals(2, mapped.size)
+        assertNull(mapped[0].actionLabel)
+        assertTrue(mapped[0].title.contains("another device"))
+        assertTrue(mapped[0].title.contains("Pass L"))
+        assertTrue(mapped[0].kind is WaitingUi.Kind.SelfAwaitingApproval)
+
+        assertEquals("Review", mapped[1].actionLabel)
+        assertTrue(mapped[1].title.contains("woodear"))
+        assertTrue(mapped[1].kind is WaitingUi.Kind.DeviceApproval)
+    }
 }

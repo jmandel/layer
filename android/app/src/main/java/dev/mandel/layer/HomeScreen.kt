@@ -331,16 +331,17 @@ private fun HomeNoticeBanner(
 @Composable
 private fun WaitingCard(items: List<WaitingUi>, onAction: (WaitingUi) -> Unit) {
     val scheme = MaterialTheme.colorScheme
+    val anyActionable = items.any { it.actionLabel != null }
     Surface(
-        color = scheme.secondaryContainer,
-        contentColor = scheme.onSecondaryContainer,
+        color = if (anyActionable) scheme.secondaryContainer else scheme.surfaceContainerHigh,
+        contentColor = if (anyActionable) scheme.onSecondaryContainer else scheme.onSurface,
         shape = TileShape,
         modifier = Modifier.fillMaxWidth(),
     ) {
         Column(Modifier.padding(16.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
-                    "Waiting for you",
+                    if (anyActionable) "Waiting for you" else "Waiting on another device",
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.SemiBold,
                     modifier = Modifier.weight(1f).semantics { heading() },
@@ -348,13 +349,13 @@ private fun WaitingCard(items: List<WaitingUi>, onAction: (WaitingUi) -> Unit) {
                 Box(
                     Modifier
                         .clip(PillShape)
-                        .background(scheme.primary)
+                        .background(if (anyActionable) scheme.primary else scheme.secondaryContainer)
                         .padding(horizontal = 10.dp, vertical = 2.dp),
                 ) {
                     Text(
                         items.size.toString(),
                         style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
-                        color = scheme.onPrimary,
+                        color = if (anyActionable) scheme.onPrimary else scheme.onSecondaryContainer,
                     )
                 }
             }
@@ -363,7 +364,7 @@ private fun WaitingCard(items: List<WaitingUi>, onAction: (WaitingUi) -> Unit) {
                 if (idx > 0) {
                     HorizontalDivider(
                         modifier = Modifier.padding(vertical = 10.dp),
-                        color = scheme.onSecondaryContainer.copy(alpha = 0.14f),
+                        color = (if (anyActionable) scheme.onSecondaryContainer else scheme.outlineVariant).copy(alpha = 0.24f),
                     )
                 }
                 Row(
@@ -381,20 +382,22 @@ private fun WaitingCard(items: List<WaitingUi>, onAction: (WaitingUi) -> Unit) {
                                 } else {
                                     MaterialTheme.typography.bodyMedium
                                 },
-                                color = scheme.onSecondaryContainer.copy(alpha = 0.85f),
+                                color = (if (anyActionable) scheme.onSecondaryContainer else scheme.onSurfaceVariant).copy(alpha = 0.85f),
                                 maxLines = 2,
                                 overflow = TextOverflow.Ellipsis,
                             )
                         }
                     }
-                    Spacer(Modifier.width(12.dp))
-                    Button(
-                        onClick = { onAction(item) },
-                        shape = PillShape,
-                        modifier = Modifier.heightIn(min = 48.dp),
-                        contentPadding = PaddingValues(horizontal = 16.dp),
-                    ) {
-                        Text(item.actionLabel)
+                    item.actionLabel?.let { label ->
+                        Spacer(Modifier.width(12.dp))
+                        Button(
+                            onClick = { onAction(item) },
+                            shape = PillShape,
+                            modifier = Modifier.heightIn(min = 48.dp),
+                            contentPadding = PaddingValues(horizontal = 16.dp),
+                        ) {
+                            Text(label)
+                        }
                     }
                 }
             }

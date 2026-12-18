@@ -547,10 +547,10 @@ private fun HelperCard(
                 },
                 body = when (h) {
                     is HelperStatus.Running ->
-                        "Wireless debugging can stay off. Works on 5G and any Wi-Fi until the phone restarts."
+                        "Works on 5G and any Wi-Fi until restart. Wireless debugging can stay off if USB debugging stays on in Developer options (turning both off stops Android's shell daemon and ends the helper)."
                     HelperStatus.NotPaired -> "Pair first. Then it's one tap after each restart."
                     else ->
-                        "One tap after each restart, with Wireless debugging on for a moment. You can turn it right back off, and access then works on 5G and any Wi-Fi."
+                        "One tap after each restart with Wireless debugging on for a moment. Keep USB debugging on in Developer options if you turn Wireless debugging back off."
                 },
             ) {
                 when (h) {

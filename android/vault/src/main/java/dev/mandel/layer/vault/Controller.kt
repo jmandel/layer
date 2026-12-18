@@ -102,16 +102,28 @@ class VaultController(
             requestAccess()
         }
         state.wanted?.let { id ->
-            val m = a.pending.firstOrNull { it.id == id }
-            when {
-                m == null || a.mine == null -> {
+            when (classifyWanted(id, identity.memberId, a, state.unlocked)) {
+                WantedDecision.SELF_WAITING -> {
                     state.wanted = null
-                    message(if (m == null) "That request was already answered" else "This phone can't allow others: it isn't in the vault")
+                    message("This phone is waiting for access — approve it from another device that already has access")
                 }
-                !state.unlocked && !state.wantedPrompted -> {
+                WantedDecision.SELF_ALLOWED -> {
+                    state.wanted = null
+                    message("This phone already has access to the vault")
+                }
+                WantedDecision.ALREADY_ANSWERED -> {
+                    state.wanted = null
+                    message("That request was already answered")
+                }
+                WantedDecision.NOT_IN_VAULT -> {
+                    state.wanted = null
+                    message("This phone can't allow others: it isn't in the vault")
+                }
+                WantedDecision.PROMPT_UNLOCK -> if (!state.wantedPrompted) {
                     state.wantedPrompted = true
                     (requestUnlock ?: ::unlock)()
                 }
+                WantedDecision.READY -> Unit
             }
         }
         if (state.unlocked && (state.asking == null || state.wanted != null)) state.asking = nextAsking(a)
@@ -235,4 +247,20 @@ class VaultController(
     }
 
     fun fingerprint(recipient: String): String = runCatching { membership.crypto.fingerprint(recipient) }.getOrDefault("?")
+}
+
+internal enum class WantedDecision {
+    SELF_WAITING,
+    SELF_ALLOWED,
+    ALREADY_ANSWERED,
+    NOT_IN_VAULT,
+    PROMPT_UNLOCK,
+    READY,
+}
+
+internal fun classifyWanted(id: String, me: String, access: Access, unlocked: Boolean): WantedDecision {
+    if (id == me) return if (access.mine != null) WantedDecision.SELF_ALLOWED else WantedDecision.SELF_WAITING
+    val m = access.pending.firstOrNull { it.id == id } ?: return WantedDecision.ALREADY_ANSWERED
+    if (access.mine == null) return WantedDecision.NOT_IN_VAULT
+    return if (unlocked) WantedDecision.READY else WantedDecision.PROMPT_UNLOCK
 }

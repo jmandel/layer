@@ -1,431 +1,677 @@
 <?xml version="1.0" encoding="utf-8"?>
-<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
-  android:layout_width="match_parent"
-  android:layout_height="match_parent"
-  android:fitsSystemWindows="true"
-  android:background="#F5F5F5">
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="?attr/colorSurface"
+    android:orientation="vertical">
 
-  <LinearLayout
-      android:orientation="vertical"
-      android:padding="16dp"
-      android:layout_width="match_parent"
-      android:layout_height="wrap_content">
-
-    <TextView
-        android:text="Alert Sound"
+    <FrameLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:textStyle="bold"
-        android:textSize="18sp"
-        android:textColor="#000000" />
+        android:paddingStart="@dimen/screen_gutter"
+        android:paddingEnd="@dimen/screen_gutter">
 
-    <LinearLayout
-        android:orientation="horizontal"
+        <com.dingdong.ui.ColumnLayout
+            style="@style/DingDong.Header"
+            android:layout_gravity="center_horizontal">
+
+            <ImageView
+                android:layout_width="24dp"
+                android:layout_height="24dp"
+                android:layout_marginEnd="12dp"
+                android:importantForAccessibility="no"
+                app:srcCompat="@drawable/pl_bell"
+                app:tint="?attr/colorPrimary" />
+
+            <TextView
+                style="@style/DingDong.Title"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:accessibilityHeading="true"
+                android:text="@string/app_name" />
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btnHeaderLog"
+                style="@style/DingDong.Button.Tonal"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="Event log" />
+        </com.dingdong.ui.ColumnLayout>
+    </FrameLayout>
+
+    <ScrollView
+        android:id="@+id/scroll"
         android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="8dp">
+        android:layout_height="0dp"
+        android:layout_weight="1"
+        android:clipToPadding="false"
+        android:paddingStart="@dimen/screen_gutter"
+        android:paddingEnd="@dimen/screen_gutter">
 
-      <Spinner
-          android:id="@+id/spinnerSound"
-          android:layout_width="0dp"
-          android:layout_weight="1"
-          android:layout_height="48dp"
-          android:textSize="16sp" />
-
-      <Button
-          android:id="@+id/btnPreview"
-          android:text="Preview"
-          android:layout_width="wrap_content"
-          android:layout_height="wrap_content"
-          android:layout_marginStart="8dp"
-          android:textAllCaps="false"
-          android:textSize="14sp" />
-
-      <Button
-          android:id="@+id/btnCustomSound"
-          android:text="Custom"
-          android:layout_width="wrap_content"
-          android:layout_height="wrap_content"
-          android:layout_marginStart="8dp"
-          android:textAllCaps="false"
-          android:textSize="14sp" />
-
-    </LinearLayout>
-
-    <TextView
-        android:text="Alert Rules"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="20dp"
-        android:textStyle="bold"
-        android:textSize="18sp"
-        android:textColor="#000000" />
-
-    <TextView
-        android:text="DingDong alerts when any rule that's on matches. Tap a rule to edit it."
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:textSize="14sp"
-        android:textColor="#333333"
-        android:layout_marginBottom="8dp"/>
-
-    <LinearLayout
-        android:id="@+id/rulesContainer"
-        android:orientation="vertical"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content" />
-
-    <Button
-        android:id="@+id/btnAddRule"
-        android:text="Add rule"
-        android:layout_width="wrap_content"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="8dp"
-        android:textAllCaps="false"
-        android:textSize="14sp" />
-
-    <TextView
-        android:text="Edit with an AI"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="20dp"
-        android:textStyle="bold"
-        android:textSize="18sp"
-        android:textColor="#000000" />
-
-    <TextView
-        android:text="Copy a prompt with your current settings, paste it into any AI chat app and say what you want changed. Copy the AI's answer and come back here to review it before anything changes."
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:textSize="14sp"
-        android:textColor="#333333"
-        android:layout_marginBottom="8dp"/>
-
-    <Button
-        android:id="@+id/btnReviewClipboard"
-        android:text="Review proposed settings from clipboard"
-        android:visibility="gone"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:textAllCaps="false"
-        android:textSize="16sp"
-        android:backgroundTint="#2196F3"
-        android:textColor="#FFFFFF" />
-
-    <LinearLayout
-        android:orientation="horizontal"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content">
-
-      <Button
-          android:id="@+id/btnCopyPrompt"
-          android:text="Copy prompt for AI"
-          android:layout_width="0dp"
-          android:layout_weight="1"
-          android:layout_height="wrap_content"
-          android:textAllCaps="false"
-          android:textSize="14sp" />
-
-      <Button
-          android:id="@+id/btnPastePolicy"
-          android:text="Paste settings"
-          android:layout_width="0dp"
-          android:layout_weight="1"
-          android:layout_height="wrap_content"
-          android:layout_marginStart="8dp"
-          android:textAllCaps="false"
-          android:textSize="14sp" />
-    </LinearLayout>
-
-    <TextView
-        android:text="Advanced Settings"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="20dp"
-        android:textStyle="bold"
-        android:textSize="18sp"
-        android:textColor="#000000"/>
-
-    <LinearLayout
-        android:orientation="horizontal"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="12dp">
-
-        <TextView
-            android:text="Alert Volume:"
-            android:layout_width="0dp"
-            android:layout_weight="1"
+        <com.dingdong.ui.ColumnLayout
+            android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:textSize="16sp"
-            android:textColor="#000000"
-            android:layout_gravity="center_vertical"/>
+            android:layout_gravity="center_horizontal"
+            android:orientation="vertical">
 
-        <SeekBar
-            android:id="@+id/seekAlertVolume"
-            android:layout_width="150dp"
-            android:layout_height="wrap_content"
-            android:max="100"
-            android:progress="10"/>
+            <TextView
+                style="@style/DingDong.SectionLabel"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:accessibilityHeading="true"
+                android:text="Alert Sound" />
 
-        <TextView
-            android:id="@+id/textAlertVolume"
-            android:text="10%"
-            android:layout_width="50dp"
-            android:layout_height="wrap_content"
-            android:textSize="16sp"
-            android:textColor="#000000"
-            android:gravity="center"
-            android:layout_gravity="center_vertical"/>
-    </LinearLayout>
+            <com.google.android.material.card.MaterialCardView
+                style="@style/DingDong.Card"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content">
 
-    <LinearLayout
-        android:orientation="horizontal"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="12dp">
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="vertical"
+                    android:paddingTop="16dp"
+                    android:paddingBottom="16dp">
 
-        <TextView
-            android:text="Volume Restore Delay:"
-            android:layout_width="0dp"
-            android:layout_weight="1"
-            android:layout_height="wrap_content"
-            android:textSize="16sp"
-            android:textColor="#000000"
-            android:layout_gravity="center_vertical"/>
+                    <FrameLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="16dp"
+                        android:layout_marginEnd="16dp"
+                        android:background="@drawable/bg_field">
 
-        <SeekBar
-            android:id="@+id/seekVolumeDelay"
-            android:layout_width="150dp"
-            android:layout_height="wrap_content"
-            android:max="10"
-            android:progress="3"/>
+                        <Spinner
+                            android:id="@+id/spinnerSound"
+                            android:layout_width="match_parent"
+                            android:layout_height="56dp"
+                            android:contentDescription="Alert sound"
+                            android:popupBackground="@drawable/bg_popup" />
+                    </FrameLayout>
 
-        <TextView
-            android:id="@+id/textVolumeDelay"
-            android:text="3s"
-            android:layout_width="50dp"
-            android:layout_height="wrap_content"
-            android:textSize="16sp"
-            android:textColor="#000000"
-            android:gravity="center"
-            android:layout_gravity="center_vertical"/>
-    </LinearLayout>
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="12dp"
+                        android:orientation="horizontal"
+                        android:paddingStart="16dp"
+                        android:paddingEnd="16dp">
 
-    <LinearLayout
-        android:orientation="horizontal"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="12dp">
+                        <com.google.android.material.button.MaterialButton
+                            android:id="@+id/btnPreview"
+                            style="@style/DingDong.Button.TonalIcon"
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_weight="1"
+                            android:text="Preview"
+                            app:icon="@drawable/pl_play" />
 
-        <TextView
-            android:text="Sound Repeat Count:"
-            android:layout_width="0dp"
-            android:layout_weight="1"
-            android:layout_height="wrap_content"
-            android:textSize="16sp"
-            android:textColor="#000000"
-            android:layout_gravity="center_vertical"/>
+                        <com.google.android.material.button.MaterialButton
+                            android:id="@+id/btnCustomSound"
+                            style="@style/DingDong.Button.Outlined"
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_weight="1"
+                            android:layout_marginStart="8dp"
+                            android:text="Custom" />
+                    </LinearLayout>
+                </LinearLayout>
+            </com.google.android.material.card.MaterialCardView>
 
-        <SeekBar
-            android:id="@+id/seekRepeatCount"
-            android:layout_width="150dp"
-            android:layout_height="wrap_content"
-            android:min="1"
-            android:max="5"
-            android:progress="1"/>
+            <TextView
+                style="@style/DingDong.SectionLabel"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:accessibilityHeading="true"
+                android:text="Alert Rules" />
 
-        <TextView
-            android:id="@+id/textRepeatCount"
-            android:text="1x"
-            android:layout_width="50dp"
-            android:layout_height="wrap_content"
-            android:textSize="16sp"
-            android:textColor="#000000"
-            android:gravity="center"
-            android:layout_gravity="center_vertical"/>
-    </LinearLayout>
+            <com.google.android.material.card.MaterialCardView
+                style="@style/DingDong.Card"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content">
 
-    <LinearLayout
-        android:orientation="horizontal"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="12dp">
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="vertical"
+                    android:paddingTop="16dp"
+                    android:paddingBottom="16dp">
 
-        <TextView
-            android:text="Wake Lock Duration:"
-            android:layout_width="0dp"
-            android:layout_weight="1"
-            android:layout_height="wrap_content"
-            android:textSize="16sp"
-            android:textColor="#000000"
-            android:layout_gravity="center_vertical"/>
+                    <TextView
+                        style="@style/DingDong.Supporting"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="16dp"
+                        android:layout_marginEnd="16dp"
+                        android:layout_marginBottom="4dp"
+                        android:text="DingDong alerts when any rule that\'s on matches. Tap a rule to edit it." />
 
-        <SeekBar
-            android:id="@+id/seekWakeDuration"
-            android:layout_width="150dp"
-            android:layout_height="wrap_content"
-            android:max="20"
-            android:progress="7"/>
+                    <LinearLayout
+                        android:id="@+id/rulesContainer"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:divider="@drawable/divider"
+                        android:dividerPadding="16dp"
+                        android:orientation="vertical"
+                        android:showDividers="middle" />
 
-        <TextView
-            android:id="@+id/textWakeDuration"
-            android:text="7s"
-            android:layout_width="50dp"
-            android:layout_height="wrap_content"
-            android:textSize="16sp"
-            android:textColor="#000000"
-            android:gravity="center"
-            android:layout_gravity="center_vertical"/>
-    </LinearLayout>
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/btnAddRule"
+                        style="@style/DingDong.Button.TonalIcon"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="16dp"
+                        android:layout_marginEnd="16dp"
+                        android:layout_marginTop="8dp"
+                        android:text="Add rule"
+                        app:icon="@drawable/pl_add" />
+                </LinearLayout>
+            </com.google.android.material.card.MaterialCardView>
 
-    <CheckBox
-        android:id="@+id/checkVibrate"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="12dp"
-        android:text="Vibrate with alert"
-        android:textSize="16sp"
-        android:textColor="#000000"
-        android:checked="true" />
+            <TextView
+                style="@style/DingDong.SectionLabel"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:accessibilityHeading="true"
+                android:text="Edit with an AI" />
 
-    <CheckBox
-        android:id="@+id/checkRestoreVolume"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="8dp"
-        android:text="Restore original volume after alert"
-        android:textSize="16sp"
-        android:textColor="#000000"
-        android:checked="true" />
+            <com.google.android.material.card.MaterialCardView
+                style="@style/DingDong.Card"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content">
 
-    <CheckBox
-        android:id="@+id/checkQuietDuringDnd"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="8dp"
-        android:text="Stay quiet during Do Not Disturb and Bedtime (rules set to alert even then still do)"
-        android:textSize="16sp"
-        android:textColor="#000000"
-        android:checked="true" />
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="vertical"
+                    android:paddingTop="16dp"
+                    android:paddingBottom="16dp">
 
-    <TextView
-        android:text="Event Logging"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="20dp"
-        android:textStyle="bold"
-        android:textSize="18sp"
-        android:textColor="#000000"/>
+                    <TextView
+                        style="@style/DingDong.Supporting"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="16dp"
+                        android:layout_marginEnd="16dp"
+                        android:layout_marginBottom="12dp"
+                        android:text="Copy a prompt with your current settings, paste it into any AI chat app and say what you want changed. Copy the AI\'s answer and come back here to review it before anything changes." />
 
-    <CheckBox
-        android:id="@+id/checkEnableLogging"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="12dp"
-        android:text="Enable event logging"
-        android:textSize="16sp"
-        android:textColor="#000000"
-        android:checked="true" />
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/btnReviewClipboard"
+                        style="@style/DingDong.Button.Filled"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="16dp"
+                        android:layout_marginEnd="16dp"
+                        android:layout_marginBottom="8dp"
+                        android:visibility="gone"
+                        android:text="Review proposed settings from clipboard" />
 
-    <LinearLayout
-        android:orientation="horizontal"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="12dp">
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/btnCopyPrompt"
+                        style="@style/DingDong.Button.Tonal"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="16dp"
+                        android:layout_marginEnd="16dp"
+                        android:text="Copy prompt for AI" />
 
-        <TextView
-            android:text="Log Retention:"
-            android:layout_width="0dp"
-            android:layout_weight="1"
-            android:layout_height="wrap_content"
-            android:textSize="16sp"
-            android:textColor="#000000"
-            android:layout_gravity="center_vertical"/>
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/btnPastePolicy"
+                        style="@style/DingDong.Button.Outlined"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="16dp"
+                        android:layout_marginEnd="16dp"
+                        android:layout_marginTop="8dp"
+                        android:text="Paste settings" />
+                </LinearLayout>
+            </com.google.android.material.card.MaterialCardView>
 
-        <SeekBar
-            android:id="@+id/seekLogRetention"
-            android:layout_width="150dp"
-            android:layout_height="wrap_content"
-            android:max="168"
-            android:progress="24"/>
+            <TextView
+                style="@style/DingDong.SectionLabel"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:accessibilityHeading="true"
+                android:text="Alert Behavior" />
 
-        <TextView
-            android:id="@+id/textLogRetention"
-            android:text="24h"
-            android:layout_width="50dp"
-            android:layout_height="wrap_content"
-            android:textSize="16sp"
-            android:textColor="#000000"
-            android:gravity="center"
-            android:layout_gravity="center_vertical"/>
-    </LinearLayout>
+            <com.google.android.material.card.MaterialCardView
+                style="@style/DingDong.Card"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content">
 
-    <Button
-        android:id="@+id/btnClearLogs"
-        android:text="Clear All Logs Now"
-        android:layout_width="match_parent"
-        android:layout_height="48dp"
-        android:layout_marginTop="12dp"
-        android:textAllCaps="false"
-        android:textSize="14sp"
-        android:backgroundTint="#FF5252"
-        android:textColor="#FFFFFF"/>
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="vertical"
+                    android:paddingTop="4dp"
+                    android:paddingBottom="4dp">
 
-    <LinearLayout
-        android:orientation="horizontal"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="16dp">
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:orientation="horizontal"
+                        android:paddingStart="16dp"
+                        android:paddingTop="12dp"
+                        android:paddingEnd="16dp">
 
-        <Button
-            android:id="@+id/btnViewLog"
-            android:text="View Log"
-            android:layout_width="0dp"
-            android:layout_weight="1"
-            android:layout_height="56dp"
-            android:textAllCaps="false"
-            android:textSize="16sp"
-            android:backgroundTint="#757575"
-            android:textColor="#FFFFFF"/>
+                        <TextView
+                            style="@style/DingDong.Body"
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_weight="1"
+                            android:labelFor="@+id/seekAlertVolume"
+                            android:text="Alert volume" />
 
-    </LinearLayout>
+                        <TextView
+                            android:id="@+id/textAlertVolume"
+                            style="@style/DingDong.Value"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:layout_gravity="center_vertical"
+                            android:text="10%" />
+                    </LinearLayout>
 
-    <TextView
-        android:text="Required Permissions"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="32dp"
-        android:textStyle="bold"
-        android:textSize="18sp"
-        android:textColor="#000000"/>
+                    <SeekBar
+                        android:id="@+id/seekAlertVolume"
+                        style="@style/DingDong.Slider"
+                        android:max="100"
+                        android:progress="10" />
 
-    <Button
-        android:id="@+id/btnNotificationAccess"
-        android:text="Grant Notification Access"
-        android:layout_width="match_parent"
-        android:layout_height="56dp"
-        android:layout_marginTop="12dp"
-        android:textAllCaps="false"
-        android:textSize="16sp"/>
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:orientation="horizontal"
+                        android:paddingStart="16dp"
+                        android:paddingTop="12dp"
+                        android:paddingEnd="16dp">
 
-    <Button
-        android:id="@+id/btnCallScreeningRole"
-        android:text="Grant Phone &amp; Call Log Permissions"
-        android:layout_width="match_parent"
-        android:layout_height="56dp"
-        android:layout_marginTop="8dp"
-        android:textAllCaps="false"
-        android:textSize="16sp"/>
+                        <TextView
+                            style="@style/DingDong.Body"
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_weight="1"
+                            android:labelFor="@+id/seekVolumeDelay"
+                            android:text="Volume restore delay" />
 
-    <Button
-        android:id="@+id/btnPostNotifications"
-        android:text="Allow Notifications (Android 13+)"
-        android:layout_width="match_parent"
-        android:layout_height="56dp"
-        android:layout_marginTop="8dp"
-        android:textAllCaps="false"
-        android:textSize="16sp"/>
+                        <TextView
+                            android:id="@+id/textVolumeDelay"
+                            style="@style/DingDong.Value"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:layout_gravity="center_vertical"
+                            android:text="3s" />
+                    </LinearLayout>
 
-  </LinearLayout>
-</ScrollView>
+                    <SeekBar
+                        android:id="@+id/seekVolumeDelay"
+                        style="@style/DingDong.Slider"
+                        android:max="10"
+                        android:progress="3" />
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:orientation="horizontal"
+                        android:paddingStart="16dp"
+                        android:paddingTop="12dp"
+                        android:paddingEnd="16dp">
+
+                        <TextView
+                            style="@style/DingDong.Body"
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_weight="1"
+                            android:labelFor="@+id/seekRepeatCount"
+                            android:text="Sound repeat count" />
+
+                        <TextView
+                            android:id="@+id/textRepeatCount"
+                            style="@style/DingDong.Value"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:layout_gravity="center_vertical"
+                            android:text="1x" />
+                    </LinearLayout>
+
+                    <SeekBar
+                        android:id="@+id/seekRepeatCount"
+                        style="@style/DingDong.Slider"
+                        android:min="1"
+                        android:max="5"
+                        android:progress="1" />
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:orientation="horizontal"
+                        android:paddingStart="16dp"
+                        android:paddingTop="12dp"
+                        android:paddingEnd="16dp">
+
+                        <TextView
+                            style="@style/DingDong.Body"
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_weight="1"
+                            android:labelFor="@+id/seekWakeDuration"
+                            android:text="Keep awake for" />
+
+                        <TextView
+                            android:id="@+id/textWakeDuration"
+                            style="@style/DingDong.Value"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:layout_gravity="center_vertical"
+                            android:text="7s" />
+                    </LinearLayout>
+
+                    <SeekBar
+                        android:id="@+id/seekWakeDuration"
+                        style="@style/DingDong.Slider"
+                        android:max="20"
+                        android:progress="7" />
+
+                    <View
+                        android:layout_width="match_parent"
+                        android:layout_height="1dp"
+                        android:layout_marginStart="16dp"
+                        android:layout_marginEnd="16dp"
+                        android:background="?attr/colorOutlineVariant" />
+
+                    <com.google.android.material.materialswitch.MaterialSwitch
+                        android:id="@+id/checkVibrate"
+                        style="@style/DingDong.Switch"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:checked="true"
+                        android:text="Vibrate with alert" />
+
+                    <com.google.android.material.materialswitch.MaterialSwitch
+                        android:id="@+id/checkRestoreVolume"
+                        style="@style/DingDong.Switch"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:checked="true"
+                        android:text="Restore original volume after alert" />
+
+                    <com.google.android.material.materialswitch.MaterialSwitch
+                        android:id="@+id/checkQuietDuringDnd"
+                        style="@style/DingDong.Switch"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:checked="true"
+                        android:text="Stay quiet during Do Not Disturb and Bedtime (rules set to alert even then still do)" />
+                </LinearLayout>
+            </com.google.android.material.card.MaterialCardView>
+
+            <TextView
+                style="@style/DingDong.SectionLabel"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:accessibilityHeading="true"
+                android:text="Event Logging" />
+
+            <com.google.android.material.card.MaterialCardView
+                style="@style/DingDong.Card"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content">
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="vertical"
+                    android:paddingTop="4dp"
+                    android:paddingBottom="4dp">
+
+                    <com.google.android.material.materialswitch.MaterialSwitch
+                        android:id="@+id/checkEnableLogging"
+                        style="@style/DingDong.Switch"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:checked="true"
+                        android:text="Enable event logging" />
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:orientation="horizontal"
+                        android:paddingStart="16dp"
+                        android:paddingTop="12dp"
+                        android:paddingEnd="16dp">
+
+                        <TextView
+                            style="@style/DingDong.Body"
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_weight="1"
+                            android:labelFor="@+id/seekLogRetention"
+                            android:text="Log retention" />
+
+                        <TextView
+                            android:id="@+id/textLogRetention"
+                            style="@style/DingDong.Value"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:layout_gravity="center_vertical"
+                            android:text="24h" />
+                    </LinearLayout>
+
+                    <SeekBar
+                        android:id="@+id/seekLogRetention"
+                        style="@style/DingDong.Slider"
+                        android:max="168"
+                        android:progress="24" />
+
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/btnViewLog"
+                        style="@style/DingDong.Button.Tonal"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="16dp"
+                        android:layout_marginEnd="16dp"
+                        android:layout_marginTop="4dp"
+                        android:text="View log" />
+
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/btnClearLogs"
+                        style="@style/DingDong.Button.Destructive"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="16dp"
+                        android:layout_marginEnd="16dp"
+                        android:layout_marginTop="8dp"
+                        android:layout_marginBottom="12dp"
+                        android:text="Clear All Logs Now"
+                        app:icon="@drawable/pl_trash" />
+                </LinearLayout>
+            </com.google.android.material.card.MaterialCardView>
+
+            <TextView
+                style="@style/DingDong.SectionLabel"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:accessibilityHeading="true"
+                android:text="Permissions" />
+
+            <com.google.android.material.card.MaterialCardView
+                style="@style/DingDong.Card"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content">
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="vertical"
+                    android:paddingTop="4dp"
+                    android:paddingBottom="4dp">
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:gravity="center_vertical"
+                        android:minHeight="72dp"
+                        android:orientation="horizontal"
+                        android:paddingStart="16dp"
+                        android:paddingTop="12dp"
+                        android:paddingEnd="16dp"
+                        android:paddingBottom="12dp">
+
+                        <ImageView
+                            android:id="@+id/iconNotificationAccess"
+                            android:layout_width="20dp"
+                            android:layout_height="20dp"
+                            android:layout_marginEnd="12dp"
+                            android:importantForAccessibility="no"
+                            app:srcCompat="@drawable/pl_close"
+                            app:tint="?attr/colorOnSurfaceVariant" />
+
+                        <LinearLayout
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_weight="1"
+                            android:orientation="vertical">
+
+                            <TextView
+                                style="@style/DingDong.Body"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:text="Notification access" />
+
+                            <TextView
+                                android:id="@+id/textNotificationAccess"
+                                style="@style/DingDong.Supporting"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:text="Lets rules match your notifications" />
+                        </LinearLayout>
+
+                        <com.google.android.material.button.MaterialButton
+                            android:id="@+id/btnNotificationAccess"
+                            style="@style/DingDong.Button.Tonal"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:layout_marginStart="12dp"
+                            android:contentDescription="Grant: Notification access"
+                            android:text="Grant" />
+                    </LinearLayout>
+
+                    <View
+                        android:layout_width="match_parent"
+                        android:layout_height="1dp"
+                        android:layout_marginStart="16dp"
+                        android:layout_marginEnd="16dp"
+                        android:background="?attr/colorOutlineVariant" />
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:gravity="center_vertical"
+                        android:minHeight="72dp"
+                        android:orientation="horizontal"
+                        android:paddingStart="16dp"
+                        android:paddingTop="12dp"
+                        android:paddingEnd="16dp"
+                        android:paddingBottom="12dp">
+
+                        <ImageView
+                            android:id="@+id/iconCallAccess"
+                            android:layout_width="20dp"
+                            android:layout_height="20dp"
+                            android:layout_marginEnd="12dp"
+                            android:importantForAccessibility="no"
+                            app:srcCompat="@drawable/pl_close"
+                            app:tint="?attr/colorOnSurfaceVariant" />
+
+                        <LinearLayout
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_weight="1"
+                            android:orientation="vertical">
+
+                            <TextView
+                                style="@style/DingDong.Body"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:text="Phone and call log" />
+
+                            <TextView
+                                android:id="@+id/textCallAccess"
+                                style="@style/DingDong.Supporting"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:text="Lets rules match incoming calls" />
+                        </LinearLayout>
+
+                        <com.google.android.material.button.MaterialButton
+                            android:id="@+id/btnCallScreeningRole"
+                            style="@style/DingDong.Button.Tonal"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:layout_marginStart="12dp"
+                            android:contentDescription="Grant: Phone and call log"
+                            android:text="Grant" />
+                    </LinearLayout>
+
+                    <View
+                        android:layout_width="match_parent"
+                        android:layout_height="1dp"
+                        android:layout_marginStart="16dp"
+                        android:layout_marginEnd="16dp"
+                        android:background="?attr/colorOutlineVariant" />
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:gravity="center_vertical"
+                        android:minHeight="72dp"
+                        android:orientation="horizontal"
+                        android:paddingStart="16dp"
+                        android:paddingTop="12dp"
+                        android:paddingEnd="16dp"
+                        android:paddingBottom="12dp">
+
+                        <ImageView
+                            android:id="@+id/iconPostNotifications"
+                            android:layout_width="20dp"
+                            android:layout_height="20dp"
+                            android:layout_marginEnd="12dp"
+                            android:importantForAccessibility="no"
+                            app:srcCompat="@drawable/pl_close"
+                            app:tint="?attr/colorOnSurfaceVariant" />
+
+                        <LinearLayout
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_weight="1"
+                            android:orientation="vertical">
+
+                            <TextView
+                                style="@style/DingDong.Body"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:text="Show notifications" />
+
+                            <TextView
+                                android:id="@+id/textPostNotifications"
+                                style="@style/DingDong.Supporting"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:text="Shown while an alert plays" />
+                        </LinearLayout>
+
+                        <com.google.android.material.button.MaterialButton
+                            android:id="@+id/btnPostNotifications"
+                            style="@style/DingDong.Button.Tonal"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:layout_marginStart="12dp"
+                            android:contentDescription="Grant: Show notifications"
+                            android:text="Grant" />
+                    </LinearLayout>
+                </LinearLayout>
+            </com.google.android.material.card.MaterialCardView>
+        </com.dingdong.ui.ColumnLayout>
+    </ScrollView>
+</LinearLayout>

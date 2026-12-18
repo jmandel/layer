@@ -1,19 +1,44 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <style name="Theme.DingDong" parent="Theme.Material3.DayNight.NoActionBar">
-        <item name="android:spinnerDropDownItemStyle">@style/SpinnerDropDownItem</item>
-        <item name="android:spinnerItemStyle">@style/SpinnerItem</item>
+    <!-- Static slate-blue roles for API 28-30; DynamicColors replaces them with the
+         wallpaper palette on API 31+ (see DingDongApp). -->
+    <style name="Base.Theme.DingDong" parent="Theme.Material3.DayNight.NoActionBar">
+        <item name="colorPrimary">@color/pl_primary</item>
+        <item name="colorOnPrimary">@color/pl_on_primary</item>
+        <item name="colorPrimaryContainer">@color/pl_primary_container</item>
+        <item name="colorOnPrimaryContainer">@color/pl_on_primary_container</item>
+        <item name="colorPrimaryInverse">@color/pl_primary_inverse</item>
+        <item name="colorSecondary">@color/pl_secondary</item>
+        <item name="colorOnSecondary">@color/pl_on_secondary</item>
+        <item name="colorSecondaryContainer">@color/pl_secondary_container</item>
+        <item name="colorOnSecondaryContainer">@color/pl_on_secondary_container</item>
+        <item name="colorTertiary">@color/pl_tertiary</item>
+        <item name="colorOnTertiary">@color/pl_on_tertiary</item>
+        <item name="colorTertiaryContainer">@color/pl_tertiary_container</item>
+        <item name="colorOnTertiaryContainer">@color/pl_on_tertiary_container</item>
+        <item name="colorError">@color/pl_error</item>
+        <item name="colorOnError">@color/pl_on_error</item>
+        <item name="colorErrorContainer">@color/pl_error_container</item>
+        <item name="colorOnErrorContainer">@color/pl_on_error_container</item>
+        <item name="colorSurface">@color/pl_surface</item>
+        <item name="colorOnSurface">@color/pl_on_surface</item>
+        <item name="colorSurfaceVariant">@color/pl_surface_variant</item>
+        <item name="colorOnSurfaceVariant">@color/pl_on_surface_variant</item>
+        <item name="colorSurfaceBright">@color/pl_surface_bright</item>
+        <item name="colorSurfaceDim">@color/pl_surface_dim</item>
+        <item name="colorSurfaceContainerLowest">@color/pl_surface_container_lowest</item>
+        <item name="colorSurfaceContainerLow">@color/pl_surface_container_low</item>
+        <item name="colorSurfaceContainer">@color/pl_surface_container</item>
+        <item name="colorSurfaceContainerHigh">@color/pl_surface_container_high</item>
+        <item name="colorSurfaceContainerHighest">@color/pl_surface_container_highest</item>
+        <item name="colorSurfaceInverse">@color/pl_surface_inverse</item>
+        <item name="colorOnSurfaceInverse">@color/pl_on_surface_inverse</item>
+        <item name="colorOutline">@color/pl_outline</item>
+        <item name="colorOutlineVariant">@color/pl_outline_variant</item>
+        <item name="android:colorBackground">@color/pl_surface</item>
+        <item name="colorOnBackground">@color/pl_on_surface</item>
+        <item name="android:windowBackground">@color/pl_window_bg</item>
     </style>
 
-    <style name="SpinnerDropDownItem" parent="Widget.AppCompat.TextView.SpinnerItem">
-        <item name="android:textColor">#000000</item>
-        <item name="android:background">#FFFFFF</item>
-        <item name="android:padding">16dp</item>
-    </style>
-
-    <style name="SpinnerItem" parent="Widget.AppCompat.TextView.SpinnerItem">
-        <item name="android:textColor">#000000</item>
-        <item name="android:background">#FFFFFF</item>
-        <item name="android:padding">12dp</item>
-    </style>
+    <style name="Theme.DingDong" parent="Base.Theme.DingDong" />
 </resources>

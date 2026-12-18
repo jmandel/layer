@@ -240,6 +240,18 @@ object Layer {
 
     fun lastBt(): Pair<Long, String> = prefs.getLong("lastBtAt", 0) to (prefs.getString("lastBt", "") ?: "")
 
+    /**
+     * Remembers the vault member ID written by a vault app on this phone for [prefix]
+     * (e.g. `pass.` or `totp.`), so Layer recognizes this phone's own pending request.
+     */
+    fun recordLocalVaultMember(prefix: String, memberId: String) {
+        if (prefix.isEmpty() || memberId.isEmpty()) return
+        prefs.edit().putString("vault_member:$prefix", memberId).apply()
+    }
+
+    fun localVaultMember(prefix: String): String? =
+        prefs.getString("vault_member:$prefix", null)?.takeIf { it.isNotBlank() }
+
     fun status(): JSONObject = JSONObject(node().status())
 }
 

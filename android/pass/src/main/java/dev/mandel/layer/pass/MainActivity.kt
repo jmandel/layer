@@ -36,13 +36,13 @@ import java.util.concurrent.Executors
  * it for two minutes. Setup, approvals and devices are the shared vault flow
  * ([VaultController], android/vault), the same as Codes'.
  */
-class MainActivity : FragmentActivity() {
+class MainActivity : FragmentActivity(), PassHost {
     private val io = Executors.newSingleThreadExecutor()
     private val main = Handler(Looper.getMainLooper())
     private lateinit var session: LayerSession
     val client by lazy { LayerClient(this) }
     val vault by lazy { Vault(LayerRecords(client), GoCrypto) }
-    lateinit var access: VaultController
+    override lateinit var access: VaultController
 
     sealed interface Screen {
         data object List : Screen
@@ -69,14 +69,14 @@ class MainActivity : FragmentActivity() {
     }
 
     private val st: State by viewModels()
-    var snapshot: Vault.Snapshot? get() = st.snapshot; set(v) { st.snapshot = v }
-    var loadError: String? get() = st.loadError; set(v) { st.loadError = v }
-    var screen: Screen get() = st.screen; set(v) { st.screen = v }
-    val unlocked: Boolean get() = st.vault.unlocked
-    var message: String? get() = st.message; set(v) { st.message = v }
-    var undo: Entry? get() = st.undo; set(v) { st.undo = v }
-    var revealed: Map<String, Body> get() = st.revealed; set(v) { st.revealed = v }
-    var syncStatus: LayerClient.SyncStatus? get() = st.syncStatus; set(v) { st.syncStatus = v }
+    override var snapshot: Vault.Snapshot? get() = st.snapshot; set(v) { st.snapshot = v }
+    override var loadError: String? get() = st.loadError; set(v) { st.loadError = v }
+    override var screen: Screen get() = st.screen; set(v) { st.screen = v }
+    override val unlocked: Boolean get() = st.vault.unlocked
+    override var message: String? get() = st.message; set(v) { st.message = v }
+    override var undo: Entry? get() = st.undo; set(v) { st.undo = v }
+    override var revealed: Map<String, Body> get() = st.revealed; set(v) { st.revealed = v }
+    override var syncStatus: LayerClient.SyncStatus? get() = st.syncStatus; set(v) { st.syncStatus = v }
 
     private val screenOff = object : BroadcastReceiver() {
         override fun onReceive(c: Context, i: Intent) = lock()
@@ -138,13 +138,13 @@ class MainActivity : FragmentActivity() {
         super.onDestroy()
     }
 
-    fun lock() = access.lock()
+    override fun lock() = access.lock()
 
     @Volatile private var refreshing = false
     @Volatile private var again = false
 
     /** Reload from the local layer copy: on resume and whenever pass.* changes. */
-    fun refresh() {
+    override fun refresh() {
         if (refreshing) { again = true; return }
         refreshing = true
         io.execute {
@@ -166,38 +166,38 @@ class MainActivity : FragmentActivity() {
     /** Run [then] with the vault key, prompting if the window has closed. */
     fun withKey(then: (ByteArray) -> Unit) = access.withKey(then = then)
 
-    fun revoke(w: Wrap) {
+    override fun revoke(w: Wrap) {
         val s = snapshot ?: return
         access.revoke(w, reseal = { old, new -> vault.resealWrites(old, new, s.entries) }, done = { main.post { revealed = emptyMap() } })
     }
 
     // ---- entries ----
 
-    fun reveal(e: Entry) = withKey { k ->
+    override fun reveal(e: Entry) = withKey { k ->
         background {
             val b = vault.reveal(k, e)
             main.post { revealed = revealed + (e.id to b) }
         }
     }
 
-    fun save(existing: Entry?, path: String, url: String, text: String) = withKey { k ->
+    override fun save(existing: Entry?, path: String, url: String, text: String) = withKey { k ->
         background {
             val e = vault.put(k, existing, path, url, text)
             main.post { revealed = revealed + (e.id to Body(text)); screen = Screen.View(e.id) }
         }
     }
 
-    fun delete(e: Entry) {
+    override fun delete(e: Entry) {
         background { vault.delete(e) }
         undo = e
         screen = Screen.List
     }
 
-    fun restore(e: Entry) = background { vault.restore(e) }
+    override fun restore(e: Entry) = background { vault.restore(e) }
 
-    fun addSamples() = withKey { k -> background { val n = vault.addSamples(k); main.post { message = "Added $n sample entries" } } }
+    override fun addSamples() = withKey { k -> background { val n = vault.addSamples(k); main.post { message = "Added $n sample entries" } } }
 
-    fun wipe() {
+    override fun wipe() {
         val s = snapshot ?: return
         background {
             val n = vault.wipe(s)
@@ -212,11 +212,13 @@ class MainActivity : FragmentActivity() {
         }
     }
 
-    fun openTrash() = runCatching { LayerClient.openTrash(this, listOf(Colls.ENTRY)) }
-        .onFailure { message = "Couldn't open Trash: ${it.message}" }
+    override fun openTrash() {
+        runCatching { LayerClient.openTrash(this, listOf(Colls.ENTRY)) }
+            .onFailure { message = "Couldn't open Trash: ${it.message}" }
+    }
 
     /** Copy as sensitive (hidden from clipboard previews); cleared after 45 s if still ours. */
-    fun copy(label: String, value: String) {
+    override fun copy(label: String, value: String) {
         val cm = getSystemService(ClipboardManager::class.java)
         val clip = ClipData.newPlainText("Pass", value)
         clip.description.extras = PersistableBundle().apply { putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true) }

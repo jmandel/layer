@@ -1,191 +1,222 @@
 package dev.mandel.layer.totp
 
 import android.graphics.BitmapFactory
-import android.os.Build
 import android.util.Base64
-import androidx.compose.foundation.Canvas
+import androidx.activity.compose.BackHandler
+import androidx.annotation.DrawableRes
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.ui.semantics.clearAndSetSemantics
-import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.foundation.layout.heightIn
-import androidx.compose.ui.draw.alpha
-import androidx.compose.foundation.layout.aspectRatio
-import androidx.compose.foundation.layout.fillMaxHeight
-import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.add
+import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.material.icons.Icons as MaterialIcons
-import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.Clear
-import androidx.compose.material.icons.filled.Lock
-import androidx.compose.material.icons.filled.Search
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.ElevatedCard
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FloatingActionButton
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
-import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
-import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TextField
-import androidx.compose.material3.TextFieldDefaults
-import androidx.compose.material3.darkColorScheme
-import androidx.compose.material3.dynamicDarkColorScheme
-import androidx.compose.material3.dynamicLightColorScheme
-import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
-import androidx.compose.runtime.withFrameMillis
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
-import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.RectangleShape
+import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import kotlinx.coroutines.delay
-import java.time.ZoneId
-import java.util.Locale
-import androidx.activity.compose.BackHandler
+import dev.mandel.layer.client.LayerClient
+import dev.mandel.layer.design.ArtShape
+import dev.mandel.layer.design.LayerIconButton
+import dev.mandel.layer.design.LayerIcons
+import dev.mandel.layer.design.LayerTheme
+import dev.mandel.layer.design.PillSearch
+import dev.mandel.layer.design.PillShape
+import dev.mandel.layer.design.TimedHairline
+import dev.mandel.layer.design.TouchMin
+import dev.mandel.layer.design.rememberSecondClock
+import dev.mandel.layer.design.screenGutter
 import dev.mandel.layer.vault.AccessCard
 import dev.mandel.layer.vault.AllowDialog
 import dev.mandel.layer.vault.DevicesScreen
+import dev.mandel.layer.vault.VaultController
+import dev.mandel.layer.vault.Wrap
+import java.time.ZoneId
+
+/**
+ * What the screens show and do. [MainActivity] is the real one; debug builds
+ * have a preview with sample accounts and no vault (CodesPreviewActivity).
+ */
+interface CodesHost {
+    val access: VaultController
+    val locked: Boolean
+    val snapshot: Vault.Snapshot?
+    val loadError: String?
+    val syncStatus: LayerClient.SyncStatus?
+    val deleted: List<Pair<Account, Long>>
+    var undo: Account?
+    var pendingAdd: MainActivity.PendingAdd?
+    var askPassword: String?
+    var message: String?
+    var screen: MainActivity.Screen
+
+    fun unlock()
+    fun refresh()
+    fun createVault()
+    fun revoke(w: Wrap)
+    fun copy(a: Account, now: Long)
+    fun rename(a: Account, issuer: String, label: String)
+    fun delete(a: Account)
+    fun restore(a: Account)
+    fun openTrash()
+    fun confirmAdd()
+    fun addManual(issuer: String, label: String, secret: String)
+    fun importAegis(json: String, password: CharArray?)
+    fun startScan()
+    fun startImage()
+    fun startAegis()
+    fun pasteLink()
+}
+
+/** One centered column on every width, so the codes always line up in the same place. */
+private val ColumnMax = 560.dp
 
 @Composable
-fun CodesApp(act: MainActivity) {
-    val dark = isSystemInDarkTheme()
-    val ctx = LocalContext.current
-    val scheme = when {
-        Build.VERSION.SDK_INT >= 31 -> if (dark) dynamicDarkColorScheme(ctx) else dynamicLightColorScheme(ctx)
-        dark -> darkColorScheme()
-        else -> lightColorScheme()
-    }
-    MaterialTheme(colorScheme = scheme) {
+fun CodesApp(act: CodesHost, dark: Boolean = isSystemInDarkTheme()) {
+    LayerTheme(dark) {
         Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
             if (act.locked) LockScreen { act.unlock() } else Codes(act)
         }
     }
 }
 
+/** A glyph in a tonal circle, above a centered message. */
+@Composable
+private fun HeroIcon(@DrawableRes icon: Int) = Box(
+    Modifier.size(72.dp).clip(CircleShape).background(MaterialTheme.colorScheme.secondaryContainer),
+    contentAlignment = Alignment.Center,
+) {
+    Icon(painterResource(icon), null, Modifier.size(32.dp), tint = MaterialTheme.colorScheme.onSecondaryContainer)
+}
+
 @Composable
 private fun LockScreen(onUnlock: () -> Unit) {
     Column(
-        Modifier.fillMaxSize().padding(32.dp),
+        Modifier.fillMaxSize().safeDrawingPadding().verticalScroll(rememberScrollState()).padding(32.dp),
         verticalArrangement = Arrangement.Center,
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        Icon(MaterialIcons.Filled.Lock, null, Modifier.size(48.dp), tint = MaterialTheme.colorScheme.primary)
-        Spacer(Modifier.height(16.dp))
-        Text("Codes is locked", style = MaterialTheme.typography.titleLarge)
+        HeroIcon(LayerIcons.Lock)
         Spacer(Modifier.height(24.dp))
-        OutlinedButton(onClick = onUnlock) { Text("Unlock") }
+        Text("Codes is locked", style = MaterialTheme.typography.headlineSmall, textAlign = TextAlign.Center, modifier = Modifier.semantics { heading() })
+        Spacer(Modifier.height(24.dp))
+        Button(onClick = onUnlock, shape = PillShape, modifier = Modifier.widthIn(min = 160.dp).heightIn(min = TouchMin)) { Text("Unlock") }
     }
-}
-
-/** Current time, ticking on each second boundary. */
-@Composable
-private fun rememberNow(): Long {
-    val now by produceState(System.currentTimeMillis()) {
-        while (true) {
-            value = System.currentTimeMillis()
-            delay(1000 - value % 1000)
-        }
-    }
-    return now
 }
 
 /** Trash and Devices with access, at the foot of the list. */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun Footer(act: MainActivity) = Row(Modifier.padding(horizontal = 8.dp, vertical = 8.dp)) {
-    if (act.deleted.isNotEmpty()) TextButton(onClick = { act.openTrash() }) { Text("Trash (${act.deleted.size})") }
-    if (act.snapshot?.access?.noVault == false) TextButton(onClick = { act.screen = MainActivity.Screen.Devices }) { Text("Devices with access") }
+private fun Footer(act: CodesHost, gutter: Dp) = FlowRow(Modifier.padding(horizontal = gutter - 12.dp, vertical = 8.dp)) {
+    if (act.deleted.isNotEmpty()) FooterButton(LayerIcons.Trash, "Trash (${act.deleted.size})") { act.openTrash() }
+    if (act.snapshot?.access?.noVault == false) FooterButton(LayerIcons.Devices, "Devices with access") { act.screen = MainActivity.Screen.Devices }
 }
 
 @Composable
-private fun Codes(act: MainActivity) {
-    if (act.screen == MainActivity.Screen.Devices) {
-        BackHandler { act.screen = MainActivity.Screen.List }
-        Surface(Modifier.fillMaxSize().statusBarsPadding()) {
-            Column { DevicesScreen(act.access, onBack = { act.screen = MainActivity.Screen.List }, onRevoke = act::revoke) }
-        }
-        act.access.state.asking?.let { AllowDialog(act.access, it) }
-        return
-    }
-    CodesList(act)
+private fun FooterButton(@DrawableRes icon: Int, label: String, onClick: () -> Unit) = TextButton(
+    onClick = onClick,
+    modifier = Modifier.heightIn(min = TouchMin),
+    colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.onSurfaceVariant),
+    contentPadding = ButtonDefaults.TextButtonContentPadding,
+) {
+    Icon(painterResource(icon), null, Modifier.size(20.dp))
+    Spacer(Modifier.width(8.dp))
+    Text(label)
 }
 
-@OptIn(ExperimentalFoundationApi::class, ExperimentalMaterial3Api::class)
 @Composable
-private fun CodesList(act: MainActivity) {
-    val snap = act.snapshot
-    val now = rememberNow()
+private fun Codes(act: CodesHost) {
+    // Held here so a visit to Devices keeps the search and the place in the list.
     var query by rememberSaveable { mutableStateOf("") }
-    var editing by remember { mutableStateOf<Account?>(null) }
-    var adding by remember { mutableStateOf(false) }
-    var manual by remember { mutableStateOf(false) }
-    val snackbar = remember { SnackbarHostState() }
-    val haptic = LocalHapticFeedback.current
     val listState = rememberLazyListState()
+    val snackbar = remember { SnackbarHostState() }
 
     LaunchedEffect(act.message) {
         act.message?.let { snackbar.showSnackbar(it); act.message = null }
@@ -198,6 +229,34 @@ private fun CodesList(act: MainActivity) {
         act.undo = null
     }
 
+    Scaffold(
+        snackbarHost = {
+            SnackbarHost(snackbar, Modifier.windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom)))
+        },
+        contentWindowInsets = WindowInsets(0),
+    ) { pad ->
+        Box(Modifier.padding(pad).fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Top))) {
+            when (act.screen) {
+                MainActivity.Screen.Devices -> {
+                    BackHandler { act.screen = MainActivity.Screen.List }
+                    DevicesScreen(act.access, onBack = { act.screen = MainActivity.Screen.List }, onRevoke = act::revoke)
+                }
+                MainActivity.Screen.List -> CodesList(act, query, { query = it }, listState)
+            }
+        }
+    }
+    act.access.state.asking?.let { AllowDialog(act.access, it) }
+}
+
+@Composable
+private fun CodesList(act: CodesHost, query: String, onQuery: (String) -> Unit, listState: LazyListState) {
+    val snap = act.snapshot
+    val now = rememberSecondClock()
+    var editing by remember { mutableStateOf<Account?>(null) }
+    var adding by remember { mutableStateOf(false) }
+    var manual by remember { mutableStateOf(false) }
+    val haptic = LocalHapticFeedback.current
+
     val accounts = snap?.accounts.orEmpty()
     // Suggestions are recomputed when the minute changes, not every second.
     val minute = now / 60_000
@@ -205,69 +264,91 @@ private fun CodesList(act: MainActivity) {
         if (snap == null) emptyList() else Suggest.top(accounts.filter { it.readable }, snap.usage, now, ZoneId.systemDefault())
     }
     val results = remember(accounts, query) { Search.filter(accounts, query) }
+    val groups = remember(accounts) { groupByService(accounts) }
     val onCopy: (Account) -> Unit = { a ->
         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
         act.copy(a, System.currentTimeMillis())
     }
-
     val logos = snap?.logos.orEmpty()
 
-    Scaffold(
-        snackbarHost = { SnackbarHost(snackbar) },
-        contentWindowInsets = WindowInsets(0),
-    ) { pad ->
-        Column(Modifier.padding(pad).fillMaxSize()) {
-            SearchField(query, accounts.size, Modifier.statusBarsPadding(), onAdd = { adding = true }) { query = it }
-            TimeBar()
+    BoxWithConstraints(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
+        val gutter = screenGutter(maxWidth)
+        val wide = maxWidth > ColumnMax + gutter * 2
+        Column(Modifier.widthIn(max = ColumnMax + gutter * 2).fillMaxSize()) {
+            PillSearch(
+                query, onQuery,
+                placeholder = if (accounts.isNotEmpty()) "Search ${accounts.size} accounts" else "Search",
+                modifier = Modifier.padding(horizontal = gutter, vertical = 8.dp),
+                trailing = { LayerIconButton(LayerIcons.Add, "Add account", onClick = { adding = true }) },
+            )
+            // The shared 30 s window. Codes with another period are rare; their rows
+            // show the next code in their own last seconds too.
+            TimedHairline(if (wide) Modifier.padding(horizontal = gutter).clip(PillShape) else Modifier)
             act.syncStatus?.takeIf { it.stale(now) }?.let { st ->
                 Text(
                     "Offline · last synced " + (if (st.lastOkAt == 0L) "never" else ago(st.lastOkAt, now)),
                     style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+                    modifier = Modifier.padding(horizontal = gutter, vertical = 4.dp),
                 )
             }
 
-            when {
-                snap == null && act.loadError != null -> Notice("Can't reach Layer", act.loadError!!)
-                snap == null -> Spacer(Modifier)
-                accounts.isEmpty() -> Column { AccessCard(act.access, onCreate = act::createVault); EmptyState(act) }
-                else -> LazyColumn(
-                    state = listState,
-                    contentPadding = PaddingValues(bottom = 16.dp),
-                    modifier = Modifier.fillMaxSize().imePadding(),
-                ) {
-                    // Only when there's something to do: set up, create, waiting, no access, devices asking.
-                    item(key = "access") { AccessCard(act.access, onCreate = act::createVault) }
-                    if (query.isBlank() && top.isNotEmpty()) {
-                        items(top, key = { "s-" + it.id }) { a ->
-                            CodeRow(a, now, logos, suggested = true, onCopy) { editing = a }
-                        }
-                        item(key = "divider") { HorizontalDivider() }
+            // No list until there's something to put in it: an empty one would forget a restored scroll position.
+            if (snap == null) {
+                if (act.loadError != null) Notice(
+                    LayerIcons.LayerMark, "Can't reach Layer",
+                    "Codes reads your accounts through the Layer app. Check that it's installed and set up, then try again.",
+                    Modifier.weight(1f).verticalScroll(rememberScrollState()), action = "Try again" to { act.refresh() },
+                )
+            } else LazyColumn(
+                state = listState,
+                contentPadding = WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom).add(WindowInsets(bottom = 16.dp)).asPaddingValues(),
+                modifier = Modifier.weight(1f).fillMaxWidth(),
+            ) {
+                // Only when there's something to do: set up, create, waiting, no access, devices asking.
+                item(key = "access") { AccessCard(act.access, onCreate = act::createVault, gutter = gutter) }
+                if (accounts.isEmpty()) {
+                    item(key = "empty") {
+                        Notice(
+                            LayerIcons.Key, "No accounts yet", "Add one with the + button, or bring everything over from Aegis.",
+                            Modifier.fillParentMaxHeight(0.65f), action = "Import Aegis export" to { act.startAegis() },
+                        )
                     }
-                    if (query.isNotBlank() && results.isEmpty()) item { Notice("No matches", "Nothing matches \"$query\"") }
-                    if (query.isNotBlank()) {
-                        items(results, key = { "r-" + it.id }) { a -> CodeRow(a, now, logos, suggested = false, onCopy) { editing = a } }
-                    } else {
-                        // Several accounts at one service: the label once, its accounts beneath.
-                        for (group in groupByService(accounts)) {
-                            if (group.size == 1) {
-                                val a = group[0]
-                                item(key = "a-" + a.id) { CodeRow(a, now, logos, suggested = false, onCopy) { editing = a } }
-                            } else {
-                                item(key = "g-" + group[0].id) { ServiceHeader(group[0]) }
-                                items(group, key = { "a-" + it.id }) { a ->
-                                    CodeRow(a, now, logos, suggested = false, onCopy, child = true) { editing = a }
-                                }
-                            }
-                        }
-                        item(key = "footer") { Footer(act) }
+                    return@LazyColumn
+                }
+                if (query.isNotBlank()) {
+                    if (results.isEmpty()) item(key = "none") {
+                        Notice(LayerIcons.Search, "No matches", "Nothing matches \"$query\"", Modifier.fillParentMaxHeight(0.65f))
+                    }
+                    items(results, key = { "r-" + it.id }) { a -> CodeRow(a, now, logos, gutter, onCopy) { editing = a } }
+                    return@LazyColumn
+                }
+                if (top.isNotEmpty()) {
+                    itemsIndexed(top, key = { _, a -> "s-" + a.id }) { i, a ->
+                        // Edge to edge on the cover screen; one rounded group in the centered column.
+                        val shape = if (wide) groupShape(i == 0, i == top.lastIndex) else RectangleShape
+                        CodeRow(a, now, logos, gutter, onCopy, suggested = true, shape = shape) { editing = a }
+                    }
+                    item(key = "divider") {
+                        if (wide) Spacer(Modifier.height(8.dp)) else HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                     }
                 }
+                // Several accounts at one service: the label once, its accounts beneath.
+                for (group in groups) {
+                    if (group.size == 1) {
+                        val a = group[0]
+                        item(key = "a-" + a.id) { CodeRow(a, now, logos, gutter, onCopy) { editing = a } }
+                    } else {
+                        item(key = "g-" + group[0].id) { ServiceHeader(group[0], gutter) }
+                        items(group, key = { "a-" + it.id }) { a ->
+                            CodeRow(a, now, logos, gutter, onCopy, child = true) { editing = a }
+                        }
+                    }
+                }
+                item(key = "footer") { Footer(act, gutter) }
             }
         }
     }
 
-    act.access.state.asking?.let { AllowDialog(act.access, it) }
     editing?.let { a -> EditSheet(a, onDismiss = { editing = null }, act) }
     if (adding) AddSheet(act, onDismiss = { adding = false }, onManual = { adding = false; manual = true })
     if (manual) ManualDialog(onDismiss = { manual = false }) { i, l, s -> manual = false; act.addManual(i, l, s) }
@@ -275,76 +356,35 @@ private fun CodesList(act: MainActivity) {
     act.askPassword?.let { json -> PasswordDialog(onDismiss = { act.askPassword = null }) { act.importAegis(json, it) } }
 }
 
-@Composable
-private fun SearchField(query: String, count: Int, modifier: Modifier, onAdd: () -> Unit, onChange: (String) -> Unit) {
-    TextField(
-        value = query,
-        onValueChange = onChange,
-        modifier = modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
-        placeholder = { Text(if (count > 0) "Search $count accounts" else "Search", maxLines = 1) },
-        leadingIcon = { Icon(MaterialIcons.Filled.Search, null) },
-        trailingIcon = {
-            if (query.isNotEmpty()) IconButton(onClick = { onChange("") }) { Icon(MaterialIcons.Filled.Clear, "Clear search") }
-            else IconButton(onClick = onAdd) { Icon(MaterialIcons.Filled.Add, "Add account") }
-        },
-        singleLine = true,
-        shape = RoundedCornerShape(28.dp),
-        colors = TextFieldDefaults.colors(
-            focusedIndicatorColor = Color.Transparent, unfocusedIndicatorColor = Color.Transparent,
-        ),
-        keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.None, autoCorrect = false),
-    )
+private fun groupShape(first: Boolean, last: Boolean): Shape {
+    val t = if (first) 16.dp else 0.dp
+    val b = if (last) 16.dp else 0.dp
+    return RoundedCornerShape(topStart = t, topEnd = t, bottomStart = b, bottomEnd = b)
 }
 
+/** A centered message that fills an empty list, with the one thing that helps. */
 @Composable
-private fun Notice(title: String, body: String) = Column(Modifier.fillMaxWidth().padding(32.dp)) {
-    Text(title, style = MaterialTheme.typography.titleMedium)
-    Spacer(Modifier.height(4.dp))
-    Text(body, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-}
-
-@Composable
-private fun EmptyState(act: MainActivity) = Column(Modifier.fillMaxWidth().padding(32.dp)) {
-    Text("No accounts yet", style = MaterialTheme.typography.titleLarge)
+private fun Notice(
+    @DrawableRes icon: Int, title: String, body: String, modifier: Modifier = Modifier,
+    action: Pair<String, () -> Unit>? = null,
+) = Column(
+    modifier.fillMaxWidth().padding(32.dp),
+    verticalArrangement = Arrangement.Center,
+    horizontalAlignment = Alignment.CenterHorizontally,
+) {
+    HeroIcon(icon)
+    Spacer(Modifier.height(24.dp))
+    Text(title, style = MaterialTheme.typography.titleLarge, textAlign = TextAlign.Center)
     Spacer(Modifier.height(8.dp))
-    Text(
-        "Add one with the + button, or bring everything over from Aegis.",
-        style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
-    )
-    Spacer(Modifier.height(16.dp))
-    OutlinedButton(onClick = { act.startAegis() }) { Text("Import Aegis export") }
+    Text(body, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center)
+    action?.let { (label, onClick) ->
+        Spacer(Modifier.height(24.dp))
+        FilledTonalButton(onClick = onClick, shape = PillShape, modifier = Modifier.heightIn(min = TouchMin)) { Text(label) }
+    }
 }
 
 /** "123 456" / "1234 5678": split in the middle (thin space) for reading aloud or typing. */
 fun formatCode(c: String): String = if (c.length < 6) c else c.substring(0, c.length / 2) + "\u2009" + c.substring(c.length / 2)
-
-/**
- * Time left in the shared 30 s window, as a bar that drains smoothly every
- * frame and refills with a short ease at each new code. Codes with another
- * period are rare; their rows show the next code in their last seconds too.
- */
-@Composable
-private fun TimeBar() {
-    val t by produceState(System.currentTimeMillis()) {
-        while (true) withFrameMillis { value = System.currentTimeMillis() }
-    }
-    val phase = (t % 30_000L) / 1000f // seconds into the window
-    val remaining = 1f - phase / 30f
-    val refill = 0.45f
-    val shown = if (phase < refill) {
-        val x = phase / refill
-        remaining * (1f - (1f - x) * (1f - x) * (1f - x)) // ease-out cubic up to the level it drains from
-    } else remaining
-    val track = MaterialTheme.colorScheme.surfaceContainerHighest
-    val fill = MaterialTheme.colorScheme.primary
-    Canvas(
-        Modifier.fillMaxWidth().height(3.dp)
-            .semantics { contentDescription = "${(remaining * 30).toInt() + 1} seconds until codes change" },
-    ) {
-        drawRect(track)
-        drawRect(fill, size = Size(size.width * shown, size.height))
-    }
-}
 
 /**
  * One account. Every row has the same shape: a square logo exactly as tall as
@@ -356,8 +396,8 @@ private fun TimeBar() {
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun CodeRow(
-    a: Account, now: Long, logos: Map<String, String>, suggested: Boolean,
-    onCopy: (Account) -> Unit, child: Boolean = false, onLong: () -> Unit,
+    a: Account, now: Long, logos: Map<String, String>, gutter: Dp, onCopy: (Account) -> Unit,
+    suggested: Boolean = false, child: Boolean = false, shape: Shape = RectangleShape, onLong: () -> Unit,
 ) {
     // Under a service label the row names just the account: "Acme Team" / "me@x.org".
     val (title, subtitle) = if (child) {
@@ -370,10 +410,11 @@ private fun CodeRow(
     val left = Otp.remaining(a, now)
     Row(
         Modifier.fillMaxWidth()
+            .clip(shape)
             .background(if (suggested) MaterialTheme.colorScheme.surfaceContainerHigh else Color.Transparent)
-            .combinedClickable(onClick = { onCopy(a) }, onLongClick = onLong, onClickLabel = "Copy code")
+            .combinedClickable(onClick = { onCopy(a) }, onLongClick = onLong, onClickLabel = "Copy code", onLongClickLabel = "Edit")
             .semantics { contentDescription = if (readable) "${a.title} $subtitle, code ${code.toList().joinToString(" ")}, $left seconds left" else "${a.title} $subtitle, code hidden" }
-            .padding(horizontal = 16.dp, vertical = 6.dp)
+            .padding(horizontal = gutter, vertical = 6.dp)
             .height(IntrinsicSize.Min),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -432,10 +473,10 @@ private fun groupByService(accounts: List<Account>): List<List<Account>> {
 
 /** Slim label above several accounts at one service; each row below keeps its logo. */
 @Composable
-private fun ServiceHeader(a: Account) = Text(
+private fun ServiceHeader(a: Account, gutter: Dp) = Text(
     a.issuer, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant,
     maxLines = 1, overflow = TextOverflow.Ellipsis,
-    modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 10.dp),
+    modifier = Modifier.fillMaxWidth().padding(start = gutter, end = gutter, top = 12.dp),
 )
 
 /**
@@ -458,9 +499,8 @@ private fun Logo(a: Account, logos: Map<String, String>, modifier: Modifier) {
     }
     // Sized by the caller (the row's text height); percentages keep the look at any size.
     // No BoxWithConstraints: rows measure intrinsic height, which subcomposition can't answer.
-    val shape = RoundedCornerShape(25)
     if (img != null) {
-        Box(modifier.clip(shape).background(Color.White), contentAlignment = Alignment.Center) {
+        Box(modifier.clip(ArtShape).background(Color.White), contentAlignment = Alignment.Center) {
             Image(img, null, Modifier.fillMaxSize(0.78f))
         }
     } else {
@@ -470,7 +510,7 @@ private fun Logo(a: Account, logos: Map<String, String>, modifier: Modifier) {
             MaterialTheme.colorScheme.tertiaryContainer to MaterialTheme.colorScheme.onTertiaryContainer,
         )
         val (bg, fg) = palette[Math.floorMod(normalizeIssuer(a.title).hashCode(), palette.size)]
-        Box(modifier.clip(shape).background(bg), contentAlignment = Alignment.Center) {
+        Box(modifier.clip(ArtShape).background(bg), contentAlignment = Alignment.Center) {
             Text(
                 a.title.firstOrNull()?.uppercase() ?: "?", color = fg, fontWeight = FontWeight.SemiBold,
                 style = MaterialTheme.typography.titleMedium, maxLines = 1,
@@ -481,63 +521,91 @@ private fun Logo(a: Account, logos: Map<String, String>, modifier: Modifier) {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun AddSheet(act: MainActivity, onDismiss: () -> Unit, onManual: () -> Unit) {
+private fun AddSheet(act: CodesHost, onDismiss: () -> Unit, onManual: () -> Unit) {
     ModalBottomSheet(onDismissRequest = onDismiss) {
-        Column(Modifier.navigationBarsPadding().padding(bottom = 16.dp)) {
-            Text("Add account", style = MaterialTheme.typography.titleLarge, modifier = Modifier.padding(horizontal = 24.dp, vertical = 8.dp))
-            SheetAction("Scan QR code", "Point the camera at the setup code") { onDismiss(); act.startScan() }
-            SheetAction("QR code from an image", "A screenshot of the setup page") { onDismiss(); act.startImage() }
-            SheetAction("Paste link", "An otpauth:// link you copied") { onDismiss(); act.pasteLink() }
-            SheetAction("Enter key manually", "Type the setup key") { onManual() }
-            HorizontalDivider(Modifier.padding(vertical = 8.dp))
-            SheetAction("Import Aegis export", "Plain or password-protected .json") { onDismiss(); act.startAegis() }
+        Column(Modifier.verticalScroll(rememberScrollState()).navigationBarsPadding().padding(bottom = 16.dp)) {
+            Text(
+                "Add account", style = MaterialTheme.typography.titleLarge,
+                modifier = Modifier.padding(horizontal = 24.dp, vertical = 8.dp).semantics { heading() },
+            )
+            SheetAction(LayerIcons.QrCode, "Scan QR code", "Point the camera at the setup code") { onDismiss(); act.startScan() }
+            SheetAction(LayerIcons.Image, "QR code from an image", "A screenshot of the setup page") { onDismiss(); act.startImage() }
+            SheetAction(LayerIcons.Link, "Paste link", "An otpauth:// link you copied") { onDismiss(); act.pasteLink() }
+            SheetAction(LayerIcons.Key, "Enter key manually", "Type the setup key") { onManual() }
+            HorizontalDivider(Modifier.padding(horizontal = 24.dp, vertical = 8.dp), color = MaterialTheme.colorScheme.outlineVariant)
+            SheetAction(LayerIcons.Download, "Import Aegis export", "Plain or password-protected .json") { onDismiss(); act.startAegis() }
         }
     }
 }
 
 @Composable
-private fun SheetAction(title: String, detail: String, onClick: () -> Unit) = ListItem(
-    headlineContent = { Text(title) },
-    supportingContent = { Text(detail) },
-    modifier = Modifier.combinedClickableCompat(onClick),
-)
-
-@OptIn(ExperimentalFoundationApi::class)
-private fun Modifier.combinedClickableCompat(onClick: () -> Unit) = this.combinedClickable(onClick = onClick)
+private fun SheetAction(@DrawableRes icon: Int, title: String, detail: String, onClick: () -> Unit) = Row(
+    Modifier.fillMaxWidth().clickable(onClick = onClick).heightIn(min = 64.dp).padding(horizontal = 24.dp, vertical = 8.dp),
+    verticalAlignment = Alignment.CenterVertically,
+) {
+    Icon(painterResource(icon), null, Modifier.size(24.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+    Spacer(Modifier.width(16.dp))
+    Column(Modifier.weight(1f)) {
+        Text(title, style = MaterialTheme.typography.bodyLarge)
+        Text(detail, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun EditSheet(a: Account, onDismiss: () -> Unit, act: MainActivity) {
+private fun EditSheet(a: Account, onDismiss: () -> Unit, act: CodesHost) {
     var issuer by remember(a.id) { mutableStateOf(a.issuer) }
     var label by remember(a.id) { mutableStateOf(a.label) }
     ModalBottomSheet(onDismissRequest = onDismiss) {
-        Column(Modifier.navigationBarsPadding().imePadding().padding(horizontal = 24.dp).padding(bottom = 24.dp)) {
+        Column(
+            Modifier.verticalScroll(rememberScrollState()).navigationBarsPadding().imePadding()
+                .padding(horizontal = 24.dp).padding(bottom = 24.dp),
+        ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Logo(a, act.snapshot?.logos.orEmpty(), Modifier.size(40.dp))
+                Logo(a, act.snapshot?.logos.orEmpty(), Modifier.size(48.dp))
                 Spacer(Modifier.width(12.dp))
-                Text(a.title, style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        a.title, style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.semantics { heading() },
+                    )
+                    Text(
+                        "${a.digits} digits · every ${a.period} s · ${a.algo}",
+                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
             }
             Spacer(Modifier.height(16.dp))
             OutlinedTextField(issuer, { issuer = it }, label = { Text("Service") }, singleLine = true, modifier = Modifier.fillMaxWidth())
             Spacer(Modifier.height(8.dp))
             OutlinedTextField(label, { label = it }, label = { Text("Account") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-            Spacer(Modifier.height(16.dp))
-            Row {
-                TextButton(onClick = { act.delete(a); onDismiss() }) { Text("Delete", color = MaterialTheme.colorScheme.error) }
-                Spacer(Modifier.weight(1f))
-                TextButton(onClick = onDismiss) { Text("Cancel") }
+            Spacer(Modifier.height(24.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
                 TextButton(
+                    onClick = { act.delete(a); onDismiss() }, modifier = Modifier.heightIn(min = TouchMin),
+                    colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                ) {
+                    Icon(painterResource(LayerIcons.Trash), null, Modifier.size(20.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("Delete")
+                }
+                Spacer(Modifier.weight(1f))
+                TextButton(onClick = onDismiss, modifier = Modifier.heightIn(min = TouchMin)) { Text("Cancel") }
+                Spacer(Modifier.width(8.dp))
+                Button(
                     onClick = { act.rename(a, issuer, label); onDismiss() },
                     enabled = issuer != a.issuer || label != a.label,
+                    shape = PillShape, modifier = Modifier.heightIn(min = TouchMin),
                 ) { Text("Save") }
             }
-            Text(
-                "${a.digits} digits · every ${a.period} s · ${a.algo}",
-                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
         }
     }
 }
+
+/** A dialog's answer, at the 48 dp touch height. */
+@Composable
+private fun DialogButton(label: String, enabled: Boolean = true, onClick: () -> Unit) =
+    TextButton(onClick = onClick, enabled = enabled, modifier = Modifier.heightIn(min = TouchMin)) { Text(label) }
 
 /** "just now", "5 min ago", "3 h ago", "2 days ago". */
 fun ago(t: Long, now: Long): String {
@@ -559,17 +627,17 @@ private fun ManualDialog(onDismiss: () -> Unit, onAdd: (String, String, String) 
         onDismissRequest = onDismiss,
         title = { Text("Enter setup key") },
         text = {
-            Column {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedTextField(issuer, { issuer = it }, label = { Text("Service") }, singleLine = true)
                 OutlinedTextField(label, { label = it }, label = { Text("Account (optional)") }, singleLine = true)
                 OutlinedTextField(
                     secret, { secret = it }, label = { Text("Setup key") }, singleLine = true,
-                    keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Characters, autoCorrect = false),
+                    keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Characters, autoCorrectEnabled = false),
                 )
             }
         },
-        confirmButton = { TextButton(onClick = { onAdd(issuer, label, secret) }, enabled = issuer.isNotBlank() && secret.isNotBlank()) { Text("Add") } },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+        confirmButton = { DialogButton("Add", enabled = issuer.isNotBlank() && secret.isNotBlank()) { onAdd(issuer, label, secret) } },
+        dismissButton = { DialogButton("Cancel", onClick = onDismiss) },
     )
 }
 
@@ -581,21 +649,21 @@ private fun PasswordDialog(onDismiss: () -> Unit, onSubmit: (CharArray) -> Unit)
         title = { Text("Aegis password") },
         text = {
             Column {
-                Text("This export is encrypted. Enter its password: Aegis's backup password if you set one in Aegis → Settings → Security, otherwise your Aegis password.")
+                Text("This export is encrypted. Enter its password: Aegis's backup password if you set one in Aegis under Settings, Security, otherwise your Aegis password.")
                 Spacer(Modifier.height(12.dp))
                 OutlinedTextField(
                     pw, { pw = it }, singleLine = true, visualTransformation = PasswordVisualTransformation(),
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrect = false),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false),
                 )
             }
         },
-        confirmButton = { TextButton(onClick = { onSubmit(pw.toCharArray()); pw = "" }, enabled = pw.isNotEmpty()) { Text("Unlock") } },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+        confirmButton = { DialogButton("Unlock", enabled = pw.isNotEmpty()) { onSubmit(pw.toCharArray()); pw = "" } },
+        dismissButton = { DialogButton("Cancel", onClick = onDismiss) },
     )
 }
 
 @Composable
-private fun ConfirmAdd(p: MainActivity.PendingAdd, act: MainActivity) {
+private fun ConfirmAdd(p: MainActivity.PendingAdd, act: CodesHost) {
     AlertDialog(
         onDismissRequest = { act.pendingAdd = null },
         title = { Text(if (p.accounts.size == 1) "Add ${p.accounts[0].title}?" else "Add ${p.accounts.size} accounts?") },
@@ -630,7 +698,7 @@ private fun ConfirmAdd(p: MainActivity.PendingAdd, act: MainActivity) {
                 Text("From ${p.source}. Synced to your other devices.", style = MaterialTheme.typography.bodySmall)
             }
         },
-        confirmButton = { TextButton(onClick = { act.confirmAdd() }) { Text("Add") } },
-        dismissButton = { TextButton(onClick = { act.pendingAdd = null }) { Text("Cancel") } },
+        confirmButton = { DialogButton("Add") { act.confirmAdd() } },
+        dismissButton = { DialogButton("Cancel") { act.pendingAdd = null } },
     )
 }

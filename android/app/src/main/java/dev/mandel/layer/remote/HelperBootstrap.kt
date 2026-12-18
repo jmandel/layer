@@ -37,6 +37,7 @@ object HelperBootstrap {
     private const val ASSET_JAR = "layer-agent-helper.jar"
     private const val REMOTE_JAR = "/data/local/tmp/layer-agent-helper.jar"
     private const val REMOTE_READY = "/data/local/tmp/layer-agent-helper.ready"
+    private const val REMOTE_TOK = "/data/local/tmp/layer-agent-helper.tok"
     private const val REMOTE_LOG = "/data/local/tmp/layer-agent-helper.log"
     private const val HELPER_MAIN_CLASS = "dev.mandel.layer.helper.AgentHelperMain"
 
@@ -217,23 +218,11 @@ object HelperBootstrap {
         val jarBytes = ctx.assets.open(ASSET_JAR).use { it.readBytes() }
         if (jarBytes.isEmpty()) throw IOException("Bundled $ASSET_JAR asset is empty.")
 
-        // Fresh 192-bit bearer token passed strictly via stdin (never visible in `ps` argv).
+        // Fresh 192-bit bearer token written to mode-0600 file (immediately unlinked by helper; never in `ps` argv).
         val freshToken = rotateToken(ctx)
 
         val copyCmd = "sh -c 'head -c ${jarBytes.size} > ${REMOTE_JAR}.tmp && chmod 0444 ${REMOTE_JAR}.tmp && mv -f ${REMOTE_JAR}.tmp $REMOTE_JAR && echo LAYER_JAR_OK'"
-        val launchCmd = "sh -c '" +
-            "rm -f $REMOTE_READY; " +
-            "umask 077; " +
-            "IFS= read -r TOK; " +
-            "printf \"%s\\n\" \"\$TOK\" | setsid sh -c \"CLASSPATH=$REMOTE_JAR exec app_process /system/bin $HELPER_MAIN_CLASS --port 0 --ready-file $REMOTE_READY </dev/stdin >$REMOTE_LOG 2>&1\" & " +
-            "i=0; " +
-            "while [ \$i -lt 40 ]; do " +
-            "  if [ -s $REMOTE_READY ]; then " +
-            "    cat $REMOTE_READY; rm -f $REMOTE_READY; exit 0; " +
-            "  fi; " +
-            "  sleep 0.1; i=\$((i+1)); " +
-            "done; " +
-            "cat $REMOTE_LOG; exit 1'"
+        val launchCmd = buildLaunchCommand()
 
         var lastErr: Exception? = null
         var readyOut: String? = null
@@ -273,6 +262,27 @@ object HelperBootstrap {
         }
         throw IOException("Helper started on port $parsedPort but did not answer ping (see $REMOTE_LOG).")
     }
+
+    /**
+     * Builds the no-pipeline detached helper launch command: writes the 192-bit token to mode-0600
+     * [REMOTE_TOK], detaches `app_process` directly via `setsid` with `</dev/null`, and waits for
+     * [REMOTE_READY] before returning.
+     */
+    internal fun buildLaunchCommand(): String = "sh -c '" +
+        "rm -f $REMOTE_READY $REMOTE_TOK; " +
+        "umask 077; " +
+        "IFS= read -r TOK; " +
+        "printf \"%s\\n\" \"\$TOK\" > $REMOTE_TOK && chmod 0600 $REMOTE_TOK; " +
+        "CLASSPATH=$REMOTE_JAR setsid app_process /system/bin $HELPER_MAIN_CLASS --port 0 --ready-file $REMOTE_READY --token-file $REMOTE_TOK </dev/null >$REMOTE_LOG 2>&1 & " +
+        "sleep 1; " +
+        "i=0; " +
+        "while [ \$i -lt 40 ]; do " +
+        "  if [ -s $REMOTE_READY ]; then " +
+        "    cat $REMOTE_READY; rm -f $REMOTE_READY; exit 0; " +
+        "  fi; " +
+        "  sleep 0.1; i=\$((i+1)); " +
+        "done; " +
+        "rm -f $REMOTE_TOK; cat $REMOTE_LOG; exit 1'"
 
     /** Parses `PORT=<n> VERSION=<v>` from helper bootstrap output. */
     fun parseReadyPort(output: String): Int? {

@@ -10,17 +10,23 @@ import android.bluetooth.BluetoothManager;
 import android.content.ComponentName;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.content.res.ColorStateList;
 import android.graphics.Color;
 import android.media.AudioManager;
 import android.media.browse.MediaBrowser;
+import android.graphics.Insets;
+import android.graphics.Typeface;
 import android.os.Bundle;
 import android.provider.Settings.Secure;
-import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
+import android.view.WindowInsets;
+import android.view.WindowInsetsController;
 import android.widget.AdapterView;
 import android.widget.ArrayAdapter;
 import android.widget.Button;
+import android.widget.FrameLayout;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.SeekBar;
@@ -44,31 +50,36 @@ public class SettingsActivity extends Activity {
             "com.google.assistant.hubui/com.google.assistant.hubui.dream.EverydayClockDreamService";
 
     private Settings settings;
-    private LinearLayout root, checklist;
+    private SettingsStyle style;
+    /** The whole page, and the rounded group of rows being filled. */
+    private LinearLayout root, group, checklist;
+    private final List<View> swatches = new ArrayList<>();
     private Switch useDream, autoPlay;
     private NightView preview;
     private int pad;
+    private boolean wide;
 
     @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
         settings = new Settings(this);
+        style = new SettingsStyle(this);
         pad = dp(16);
-        root = new LinearLayout(this);
-        root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(pad, pad * 2, pad, pad * 2);
-        ScrollView scroll = new ScrollView(this);
-        scroll.addView(root);
-        setContentView(scroll);
+        wide = getResources().getConfiguration().screenWidthDp >= 600;
+        setContentView(frame());
 
-        text("Nightstand", 26, true);
-        text("A screensaver for sleepless nights: turn on your headphones and a podcast starts "
+        LinearLayout actions = new LinearLayout(this);
+        actions.setOrientation(wide ? LinearLayout.HORIZONTAL : LinearLayout.VERTICAL);
+        action(actions, pill("Try Nightstand now", true, () -> startActivity(new Intent(this, PreviewActivity.class)
+                .putExtra(PreviewActivity.INTERACTIVE, true))));
+        action(actions, pill("Practice handwriting", false,
+                () -> startActivity(new Intent(this, LetterTrainingActivity.class))));
+        root.addView(actions);
+        text("Turn on your headphones and a podcast starts "
                 + "quietly through them. Tap to pause, double-tap to skip ahead, triple-tap to go "
-                + "back. Write anywhere on the screen with one finger to pause the podcast and search. Flick left to erase one letter. Swipe inward from either side edge to exit. For volume, hold still for half a second, then slide right for louder or left for quieter. Tap during a show’s name or within one second after it ends to select it through your headphones. Never plays out loud, never vibrates.", 14, false);
+                + "back. Write anywhere on the screen with one finger to pause the podcast and search. Flick left to erase one letter. Swipe inward from either side edge to exit. For volume, hold still for half a second, then slide right for louder or left for quieter. Tap during a show’s name or within one second after it ends to select it through your headphones. Never plays out loud, never vibrates.",
+                14, style.onSurfaceVariant, root).setPadding(0, pad, 0, 0);
 
-        button("Try Nightstand now", () -> startActivity(new Intent(this, PreviewActivity.class)
-                .putExtra(PreviewActivity.INTERACTIVE, true)));
-        button("Practice handwriting", () -> startActivity(new Intent(this, LetterTrainingActivity.class)));
         heading("Behavior");
         useDream = toggle("Nightstand screensaver",
                 "When off, the phone goes back to Android's usual clock.",
@@ -91,7 +102,7 @@ public class SettingsActivity extends Activity {
         slider("Never louder than", 5, 50, 5, settings.maxVolumePct(),
                 v -> v + "%", v -> settings.set("maxVolumePct", v));
 
-        heading("Episodes and skipping");
+        heading("Episodes & skipping");
         slider("Skip episodes with less left than", 0, 60, 5, settings.minMinutesLeft(),
                 v -> v == 0 ? "never skip" : v + " min", v -> settings.set("minMinutesLeft", v));
         slider("Double-tap skips forward", 10, 120, 5, settings.skipSeconds(),
@@ -101,22 +112,83 @@ public class SettingsActivity extends Activity {
 
         clockSection();
 
-        heading("Copy or change everything at once");
+        heading("Settings transfer");
+        LinearLayout transfer = new LinearLayout(this);
+        transfer.setOrientation(LinearLayout.VERTICAL);
+        transfer.setPadding(pad, pad, pad, pad);
         text("All of these settings are one block of text. Copy a prompt for an AI chat app, tell it "
-                + "what you want, and tap the settings link in its reply to review the changes.", 13, false).setAlpha(0.6f);
-        button("Copy prompt for AI", () -> copy("Nightstand prompt", PolicyTransfer.prompt(settings),
-                "Prompt copied. Paste it into your AI app."));
-        button("Copy settings only", () -> copy("Nightstand settings", settings.toJson(), "Settings copied."));
+                + "what you want, and tap the settings link in its reply to review the changes.",
+                14, style.onSurfaceVariant, transfer).setPadding(0, 0, 0, dp(12));
+        LinearLayout copies = new LinearLayout(this);
+        copies.setOrientation(wide ? LinearLayout.HORIZONTAL : LinearLayout.VERTICAL);
+        action(copies, pill("Copy prompt for AI", false, () -> copy("Nightstand prompt", PolicyTransfer.prompt(settings),
+                "Prompt copied. Paste it into your AI app.")));
+        action(copies, pill("Copy settings only", false,
+                () -> copy("Nightstand settings", settings.toJson(), "Settings copied.")));
+        transfer.addView(copies);
+        group.addView(transfer);
 
         heading("Setup");
-        checklist = new LinearLayout(this);
-        checklist.setOrientation(LinearLayout.VERTICAL);
-        root.addView(checklist);
+        checklist = group;
 
         if (checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(new String[] {Manifest.permission.BLUETOOTH_CONNECT}, 1);
         }
         if (state == null) reviewLink(getIntent());
+    }
+
+    /** Header over a scrolling column, drawn edge to edge but kept clear of the bars and any cutout. */
+    private View frame() {
+        getWindow().setDecorFitsSystemWindows(false);
+        getWindow().setStatusBarColor(Color.TRANSPARENT);
+        getWindow().setNavigationBarColor(Color.TRANSPARENT);
+        getWindow().setNavigationBarContrastEnforced(false);
+        WindowInsetsController bars = getWindow().getDecorView().getWindowInsetsController();
+        if (bars != null) {
+            int light = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                    | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
+            bars.setSystemBarsAppearance(style.night ? 0 : light, light);
+        }
+
+        int gutter = dp(wide ? 24 : 16), maxWidth = dp(600);
+        FrameLayout top = new FrameLayout(this);
+        top.setPadding(gutter, 0, gutter, 0);
+        SettingsStyle.Column header = new SettingsStyle.Column(this, maxWidth);
+        header.addView(header());
+        top.addView(header, new FrameLayout.LayoutParams(-1, -2, Gravity.CENTER_HORIZONTAL));
+
+        root = new SettingsStyle.Column(this, maxWidth);
+        ScrollView scroll = new ScrollView(this);
+        scroll.setId(R.id.settings_scroll);
+        scroll.setClipToPadding(false);
+        scroll.addView(root, new FrameLayout.LayoutParams(-1, -2, Gravity.CENTER_HORIZONTAL));
+
+        LinearLayout page = new LinearLayout(this);
+        page.setOrientation(LinearLayout.VERTICAL);
+        page.setBackgroundColor(style.surface);
+        page.addView(top, new LinearLayout.LayoutParams(-1, -2));
+        page.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
+        page.setOnApplyWindowInsetsListener((v, insets) -> {
+            Insets safe = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+            v.setPadding(safe.left, safe.top, safe.right, 0);
+            scroll.setPadding(gutter, dp(8), gutter, safe.bottom + dp(24));
+            return WindowInsets.CONSUMED;
+        });
+        return page;
+    }
+
+    private View header() {
+        LinearLayout row = new LinearLayout(this);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setMinimumHeight(dp(64));
+        row.addView(icon(R.drawable.pl_sleep_moon, style.primary), new LinearLayout.LayoutParams(dp(24), dp(24)));
+        LinearLayout words = new LinearLayout(this);
+        words.setOrientation(LinearLayout.VERTICAL);
+        words.setPadding(dp(12), dp(4), 0, dp(4));
+        text("Nightstand", 22, style.onSurface, words).setAccessibilityHeading(true);
+        text("A screensaver for sleepless nights", 14, style.onSurfaceVariant, words);
+        row.addView(words, new LinearLayout.LayoutParams(0, -2, 1));
+        return row;
     }
 
     @Override
@@ -144,24 +216,36 @@ public class SettingsActivity extends Activity {
         heading("Clock");
         preview = new NightView(this);
         preview.setStatus("playing · Episode 771: Naan");
-        root.addView(preview, new LinearLayout.LayoutParams(-1, dp(200)));
+        // The clock is always pure black, so it sits in its own rounded screen in either theme.
+        FrameLayout screen = new FrameLayout(this);
+        screen.setBackground(style.rounded(Color.BLACK, 16));
+        screen.setClipToOutline(true);
+        screen.addView(preview, new FrameLayout.LayoutParams(-1, -1));
+        LinearLayout look = new LinearLayout(this);
+        look.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(-1, dp(200));
+        slp.setMargins(pad, pad, pad, dp(8));
+        look.addView(screen, slp);
 
-        LinearLayout swatches = new LinearLayout(this);
-        swatches.setPadding(0, pad / 2, 0, pad / 2);
+        LinearLayout colors = new LinearLayout(this);
+        // 8 dp here plus 8 dp inside each 48 dp target lines the dots up with the text.
+        colors.setPadding(dp(8), 0, dp(8), dp(8));
+        swatches.clear();
         for (String[] c : COLORS) {
             View v = new View(this);
-            int color = Color.parseColor(c[1]);
-            android.graphics.drawable.GradientDrawable d = new android.graphics.drawable.GradientDrawable();
-            d.setShape(android.graphics.drawable.GradientDrawable.OVAL);
-            d.setColor(color);
-            v.setBackground(d);
+            v.setTag(Color.parseColor(c[1]));
             v.setContentDescription(c[0]);
-            v.setOnClickListener(x -> clockChanged("clockColor", c[1]));
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(36), dp(36));
-            lp.setMarginEnd(dp(12));
-            swatches.addView(v, lp);
+            v.setForeground(style.circleTouch());
+            v.setOnClickListener(x -> {
+                clockChanged("clockColor", c[1]);
+                showChosenColor();
+            });
+            swatches.add(v);
+            colors.addView(v, new LinearLayout.LayoutParams(dp(48), dp(48)));
         }
-        root.addView(swatches);
+        showChosenColor();
+        look.addView(colors);
+        group.addView(look);
         slider("Brightness", 5, 100, 5, settings.clockBrightness(), v -> v + "%",
                 v -> clockChanged("clockBrightness", v));
         slider("Thickness", 100, 900, 100, settings.clockWeight(),
@@ -177,9 +261,25 @@ public class SettingsActivity extends Activity {
         toggle("Lowest backlight", "Keeps the screen at its dimmest, so it looks the same in any room "
                 + "and the full-screen preview shows exactly what you'll see.", settings.lowestBacklight(),
                 on -> clockChanged("lowestBacklight", on));
-        button("Full-screen preview", () -> startActivity(new Intent(this, PreviewActivity.class)));
+        LinearLayout full = new LinearLayout(this);
+        full.setOrientation(LinearLayout.VERTICAL);
+        full.setPadding(pad, pad, pad, dp(12));
+        full.addView(pill("Full-screen preview", false, () -> startActivity(new Intent(this, PreviewActivity.class))),
+                new LinearLayout.LayoutParams(-1, -2));
         text("Best judged in the dark: your eyes adapt, so the same clock looks brighter at night.",
-                13, false).setAlpha(0.6f);
+                14, style.onSurfaceVariant, full).setPadding(0, dp(8), 0, 0);
+        group.addView(full);
+    }
+
+    /** Rings the color in use; none if an imported policy chose one that isn't offered here. */
+    private void showChosenColor() {
+        int current = settings.clockColor();
+        for (View v : swatches) {
+            int color = (Integer) v.getTag();
+            boolean chosen = color == current;
+            v.setBackground(style.swatch(color, chosen));
+            v.setSelected(chosen);
+        }
     }
 
     private void clockChanged(String key, Object v) {
@@ -291,21 +391,23 @@ public class SettingsActivity extends Activity {
         } catch (SecurityException e) {
             // No BLUETOOTH_CONNECT yet; the current choice still shows.
         }
-        picker(names, settings.headphones(), android.R.layout.simple_spinner_item, v -> settings.set("headphones", v));
-        text("Only plays when these are the Bluetooth media output.", 13, false);
+        picker(names, settings.headphones(), v -> settings.set("headphones", v),
+                "Only plays when these are the Bluetooth media output.");
     }
 
     private void podcastPicker() {
         List<String> names = new ArrayList<>();
-        Spinner spinner = picker(names, settings.podcast(), R.layout.handwriting_choice, v -> settings.set("podcast", v));
         Podcasts podcasts = new Podcasts(this);
         String player = podcasts.playerName();
-        TextView note = text("Loading your " + player + " subscriptions…", 13, false);
+        LinearLayout row = picker(names, settings.podcast(), v -> settings.set("podcast", v),
+                "Loading your " + player + " subscriptions…");
+        Spinner spinner = (Spinner) row.getChildAt(0);
+        TextView note = (TextView) row.getChildAt(1);
         podcasts.connect().thenCompose(c -> podcasts.children("subscriptions")).thenAccept(feeds -> {
             List<String> titles = new ArrayList<>();
             for (MediaBrowser.MediaItem f : feeds) titles.add(String.valueOf(f.getDescription().getTitle()));
             titles.sort(String.CASE_INSENSITIVE_ORDER);
-            fill(spinner, titles, settings.podcast(), R.layout.handwriting_choice);
+            fill(spinner, titles, settings.podcast());
             note.setText("Plays the newest unfinished episode from " + player + " with enough time left.");
             podcasts.disconnect();
         }).exceptionally(error -> {
@@ -315,9 +417,15 @@ public class SettingsActivity extends Activity {
         });
     }
 
-    private Spinner picker(List<String> options, String current, int row, java.util.function.Consumer<String> onPick) {
+    /** A dropdown with a note under it; returns the row holding exactly those two views. */
+    private LinearLayout picker(List<String> options, String current, java.util.function.Consumer<String> onPick,
+                                String note) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.VERTICAL);
+        row.setPadding(dp(8), dp(4), dp(8), dp(12));
         Spinner s = new Spinner(this);
-        fill(s, options, current, row);
+        s.setMinimumHeight(dp(48));
+        fill(s, options, current);
         s.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
             @Override
             public void onItemSelected(AdapterView<?> parent, View v, int pos, long id) {
@@ -327,38 +435,59 @@ public class SettingsActivity extends Activity {
             @Override
             public void onNothingSelected(AdapterView<?> parent) {}
         });
-        root.addView(s);
-        return s;
+        row.addView(s, new LinearLayout.LayoutParams(-1, -2));
+        text(note, 14, style.onSurfaceVariant, row).setPadding(dp(8), 0, dp(8), 0);
+        group.addView(row);
+        return row;
     }
 
-    private void fill(Spinner s, List<String> options, String current, int row) {
+    private void fill(Spinner s, List<String> options, String current) {
         List<String> all = new ArrayList<>(options);
         if (!all.contains(current)) all.add(0, current);
-        ArrayAdapter<String> a = new ArrayAdapter<>(this, row, all);
-        a.setDropDownViewResource(row == android.R.layout.simple_spinner_item ? android.R.layout.simple_spinner_dropdown_item : row);
-        s.setAdapter(a);
+        s.setAdapter(new ArrayAdapter<>(this, R.layout.settings_choice, all));
         s.setSelection(all.indexOf(current));
     }
 
     private void slider(String label, int min, int max, int step, int value,
                         IntFunction<String> show, IntConsumer onChange) {
-        TextView t = text("", 15, false);
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.VERTICAL);
+        row.setPadding(0, dp(12), 0, dp(4));
+        LinearLayout words = new LinearLayout(this);
+        words.setPadding(pad, 0, pad, 0);
+        TextView name = new TextView(this);
+        name.setText(label);
+        name.setTextSize(16);
+        name.setTextColor(style.onSurface);
+        words.addView(name, new LinearLayout.LayoutParams(0, -2, 1));
+        TextView t = text("", 14, style.onSurfaceVariant, words);
+        t.setFontFeatureSettings("tnum");
+        t.setPadding(dp(12), dp(2), 0, 0);
+        row.addView(words);
+
         SeekBar bar = new SeekBar(this);
+        bar.setContentDescription(label);
+        bar.setMinimumHeight(dp(48));
+        bar.setProgressTintList(ColorStateList.valueOf(style.primary));
+        bar.setThumbTintList(ColorStateList.valueOf(style.primary));
         bar.setMax((max - min) / step);
         bar.setProgress((Math.max(min, Math.min(max, value)) - min) / step);
-        t.setText(label + ": " + show.apply(min + bar.getProgress() * step));
+        t.setText(show.apply(min + bar.getProgress() * step));
+        bar.setStateDescription(t.getText());
         bar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override
             public void onProgressChanged(SeekBar b, int p, boolean user) {
                 int v = min + p * step;
-                t.setText(label + ": " + show.apply(v));
+                t.setText(show.apply(v));
+                b.setStateDescription(t.getText());
                 if (user) onChange.accept(v);
             }
 
             @Override public void onStartTrackingTouch(SeekBar b) {}
             @Override public void onStopTrackingTouch(SeekBar b) {}
         });
-        root.addView(bar);
+        row.addView(bar, new LinearLayout.LayoutParams(-1, -2));
+        group.addView(row);
     }
 
     // --- Setup checklist ---------------------------------------------------
@@ -385,13 +514,14 @@ public class SettingsActivity extends Activity {
                     null, null);
         } else {
             check(false, null, "Nightstand isn't your screensaver",
-                    "Turn on \"Use Nightstand as the screensaver\" above.", null, null);
+                    "Turn on \"Nightstand screensaver\" above.", null, null);
         }
 
         if (!canWrite) {
-            text("Tip: the buttons above can fix settings directly after a one-time "
+            TextView tip = text("Tip: the switch above can change the screensaver directly after a one-time "
                     + "`adb shell pm grant com.jmandel.nightstand android.permission.WRITE_SECURE_SETTINGS`.",
-                    12, false, checklist);
+                    14, style.onSurfaceVariant, checklist);
+            tip.setPadding(pad, dp(12), pad, dp(12));
         }
     }
 
@@ -410,21 +540,22 @@ public class SettingsActivity extends Activity {
     /** One checklist row: what's true now, and when it needs fixing, why and a button named for the result. */
     private void check(boolean ok, String okTitle, String badTitle, String badDetail,
                        String action, Runnable fix) {
-        LinearLayout row = new LinearLayout(this);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPadding(0, pad / 2, 0, pad / 2);
+        LinearLayout row = row();
+        ImageView mark = icon(ok ? R.drawable.pl_check : R.drawable.pl_close, ok ? style.primary : style.error);
+        mark.setContentDescription(ok ? "Done" : "Needs attention");
+        mark.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES);
+        LinearLayout.LayoutParams mlp = new LinearLayout.LayoutParams(dp(20), dp(20));
+        mlp.setMarginEnd(dp(12));
+        row.addView(mark, mlp);
         LinearLayout words = new LinearLayout(this);
         words.setOrientation(LinearLayout.VERTICAL);
-        TextView t = text((ok ? "✓  " : "✗  ") + (ok ? okTitle : badTitle), 15, false, words);
-        t.setTextColor(ok ? Color.rgb(120, 200, 120) : Color.rgb(230, 140, 120));
-        if (!ok && badDetail != null) text(badDetail, 13, false, words);
+        text(ok ? okTitle : badTitle, 16, ok ? style.onSurface : style.error, words);
+        if (!ok && badDetail != null) text(badDetail, 14, style.onSurfaceVariant, words);
         row.addView(words, new LinearLayout.LayoutParams(0, -2, 1));
         if (!ok && action != null && fix != null) {
-            Button b = new Button(this);
-            b.setText(action);
-            b.setOnClickListener(v -> fix.run());
-            row.addView(b);
+            LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(-2, -2);
+            blp.setMarginStart(dp(12));
+            row.addView(pill(action, false, fix), blp);
         }
         checklist.addView(row);
     }
@@ -434,52 +565,102 @@ public class SettingsActivity extends Activity {
     /** A setting row: title over a dimmer one-line explanation, switch on the right. */
     private Switch toggle(String title, String summary, boolean checked,
                           java.util.function.Consumer<Boolean> onChange) {
-        LinearLayout row = new LinearLayout(this);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPadding(0, pad / 2, 0, pad / 2);
+        LinearLayout row = row();
         LinearLayout words = new LinearLayout(this);
         words.setOrientation(LinearLayout.VERTICAL);
-        text(title, 16, false, words);
-        text(summary, 13, false, words).setAlpha(0.6f);
+        text(title, 16, style.onSurface, words);
+        text(summary, 14, style.onSurfaceVariant, words);
         row.addView(words, new LinearLayout.LayoutParams(0, -2, 1));
         Switch sw = new Switch(this);
+        sw.setContentDescription(title);
         sw.setChecked(checked);
         sw.setOnCheckedChangeListener((b, on) -> onChange.accept(on));
-        row.addView(sw);
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(-2, -2);
+        slp.setMarginStart(pad);
+        row.addView(sw, slp);
+        row.setBackground(style.rowTouch());
         row.setOnClickListener(v -> sw.toggle());
-        root.addView(row);
+        group.addView(row);
         return sw;
     }
 
-    private void button(String label, Runnable onClick) {
+    private LinearLayout row() {
+        LinearLayout row = new LinearLayout(this);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setMinimumHeight(dp(56));
+        row.setPadding(pad, dp(10), pad, dp(10));
+        return row;
+    }
+
+    /** A capsule button: solid for the page's main action, tonal for the rest. */
+    private Button pill(String label, boolean main, Runnable onClick) {
+        int content = main ? style.onPrimary : style.onTonal;
         Button b = new Button(this);
         b.setText(label);
         b.setAllCaps(false);
+        b.setTextSize(14);
+        b.setTypeface(medium(b));
+        b.setTextColor(content);
+        b.setBackground(style.pill(main ? style.primary : style.tonal, content));
+        b.setStateListAnimator(null);
+        b.setMinHeight(dp(48));
+        b.setMinimumHeight(dp(48));
+        b.setPadding(dp(20), dp(8), dp(20), dp(8));
         b.setOnClickListener(v -> onClick.run());
-        root.addView(b, new LinearLayout.LayoutParams(-2, -2));
+        return b;
     }
 
+    /** Adds a button to a set that is stacked on the cover screen and side by side on the open Fold. */
+    private void action(LinearLayout set, Button b) {
+        boolean across = set.getOrientation() == LinearLayout.HORIZONTAL;
+        LinearLayout.LayoutParams lp = across
+                ? new LinearLayout.LayoutParams(0, -2, 1) : new LinearLayout.LayoutParams(-1, -2);
+        if (set.getChildCount() > 0) {
+            if (across) lp.setMarginStart(dp(8));
+            else lp.topMargin = dp(8);
+        }
+        set.addView(b, lp);
+    }
+
+    /** Starts a section: its label, then the rounded group that the following rows go into. */
     private void heading(String s) {
-        TextView t = text(s, 18, true);
-        t.setPadding(0, pad * 2, 0, pad / 2);
+        TextView t = text(s, 14, style.primary, root);
+        t.setTypeface(medium(t));
+        t.setPadding(pad, dp(24), pad, dp(8));
+        t.setAccessibilityHeading(true);
+        group = new LinearLayout(this);
+        group.setOrientation(LinearLayout.VERTICAL);
+        group.setBackground(style.rounded(style.container, 16));
+        group.setClipToOutline(true);
+        group.setDividerDrawable(style.divider());
+        group.setDividerPadding(pad);
+        group.setShowDividers(LinearLayout.SHOW_DIVIDER_MIDDLE);
+        root.addView(group, new LinearLayout.LayoutParams(-1, -2));
     }
 
-    private TextView text(String s, int sp, boolean bold) {
-        return text(s, sp, bold, root);
+    private ImageView icon(int res, int tint) {
+        ImageView v = new ImageView(this);
+        v.setImageResource(res);
+        v.setImageTintList(ColorStateList.valueOf(tint));
+        v.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        return v;
     }
 
-    private TextView text(String s, int sp, boolean bold, LinearLayout parent) {
+    private TextView text(String s, int sp, int color, LinearLayout parent) {
         TextView t = new TextView(this);
         t.setText(s);
         t.setTextSize(sp);
-        if (bold) t.setTypeface(t.getTypeface(), android.graphics.Typeface.BOLD);
-        t.setPadding(0, pad / 4, 0, pad / 4);
+        t.setTextColor(color);
         parent.addView(t);
         return t;
     }
 
+    /** The phone's own font at medium weight. */
+    private static Typeface medium(TextView t) {
+        return Typeface.create(t.getTypeface(), 500, false);
+    }
+
     private int dp(int v) {
-        return (int) TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, getResources().getDisplayMetrics());
+        return style.dp(v);
     }
 }

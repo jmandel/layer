@@ -111,4 +111,14 @@ class HelperBootstrapPairingTest {
         assertNull(PairingNotificationReceiver.parseReply("794712 99999"))
         assertNull(PairingNotificationReceiver.parseReply("abcdef"))
     }
+
+    @Test
+    fun launchCommandDetachesWithoutPipelineAndUsesTokenFile() {
+        val cmd = HelperBootstrap.buildLaunchCommand()
+        assertFalse("launch command must not pipe into setsid", cmd.contains("|"))
+        assertTrue(cmd.contains("chmod 0600"))
+        assertTrue(cmd.contains("--token-file /data/local/tmp/layer-agent-helper.tok"))
+        assertTrue(cmd.contains("setsid app_process /system/bin"))
+        assertTrue(cmd.contains("</dev/null"))
+    }
 }

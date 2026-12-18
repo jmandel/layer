@@ -1,17 +1,21 @@
 package com.dingdong.ui
 
-import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
-import android.widget.Button
+import android.view.Gravity
+import android.view.View
 import android.widget.LinearLayout
-import android.widget.ScrollView
-import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.enableEdgeToEdge
+import androidx.appcompat.app.AppCompatActivity
+import com.dingdong.R
 import com.dingdong.data.Policy
 import com.dingdong.data.PolicyStore
+import com.dingdong.databinding.ActivityPolicyReviewBinding
+import androidx.appcompat.R as AppCompatR
+import com.google.android.material.R as MaterialR
 
 /**
  * Shows what a proposed policy would change, in plain English, and applies it
@@ -19,7 +23,7 @@ import com.dingdong.data.PolicyStore
  * https://dingdong.config.joshuamandel.com/dingdong#<urlencoded JSON> (or ?json=),
  * or dingdong://policy?json=<urlencoded JSON>.
  */
-class PolicyReviewActivity : Activity() {
+class PolicyReviewActivity : AppCompatActivity() {
   companion object {
     private const val EXTRA_TEXT = "text"
     fun intent(ctx: Context, text: String) = Intent(ctx, PolicyReviewActivity::class.java).putExtra(EXTRA_TEXT, text)
@@ -29,15 +33,17 @@ class PolicyReviewActivity : Activity() {
       uri.getQueryParameter("json") ?: uri.fragment?.takeIf { it.isNotBlank() }
   }
 
-  override fun onCreate(state: Bundle?) {
-    super.onCreate(state)
+  private lateinit var vb: ActivityPolicyReviewBinding
+
+  override fun onCreate(savedInstanceState: Bundle?) {
+    super.onCreate(savedInstanceState)
+    enableEdgeToEdge()
     PolicyStore.init(applicationContext)
-    val pad = (16 * resources.displayMetrics.density).toInt()
-    val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(pad, pad * 2, pad, pad) }
-    fun text(s: String, size: Float = 16f) = TextView(this).apply {
-      text = s; textSize = size; setPadding(0, pad / 4, 0, pad / 4); root.addView(this)
-    }
-    setContentView(ScrollView(this).apply { fitsSystemWindows = true; addView(root) })
+    vb = ActivityPolicyReviewBinding.inflate(layoutInflater)
+    setContentView(vb.root)
+    applySafeInsets(vb.root, vb.actions, 0)
+    vb.btnClose.setOnClickListener { finish() }
+    vb.btnDiscard.setOnClickListener { finish() }
 
     val raw = intent.getStringExtra(EXTRA_TEXT) ?: intent.data?.let { fromLink(it) }
     val current = PolicyStore.policy
@@ -46,38 +52,47 @@ class PolicyReviewActivity : Activity() {
       // Pasted text may wrap the JSON in a reply; a link carries only the JSON.
       Policy.find(raw) ?: Policy.parse(raw)
     } catch (e: IllegalArgumentException) {
-      text("Proposed settings", 22f)
-      text("These aren't valid DingDong settings, so nothing was changed:\n\n${e.message}")
-      root.addView(Button(this).apply { text = "Close"; setOnClickListener { finish() } })
+      showMessage("These aren't valid DingDong settings, so nothing was changed:\n\n${e.message}")
       return
     }
 
-    text("Proposed settings", 22f)
     val changes = current.changesTo(proposed)
     if (changes.isEmpty()) {
-      text("These are the same as your current settings.")
-      root.addView(Button(this).apply { text = "Close"; setOnClickListener { finish() } })
+      showMessage("These are the same as your current settings.")
       return
     }
-    text("Accepting will:")
-    changes.forEach { text("• $it", 15f) }
-    text("\nRules afterwards:", 16f)
-    if (proposed.rules.isEmpty()) text("None, so nothing will alert.", 14f)
-    proposed.rules.forEach { text("${if (it.enabled) "✓" else "–"} ${it.name}: ${it.describe()}", 14f) }
+    changes.forEach { vb.changesContainer.addView(row(it, null)) }
+    if (proposed.rules.isEmpty()) vb.reviewRulesContainer.addView(row("None, so nothing will alert.", null))
+    proposed.rules.forEach { vb.reviewRulesContainer.addView(row("${it.name}: ${it.describe()}", it.enabled)) }
 
-    val buttons = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, pad, 0, 0) }
-    buttons.addView(Button(this).apply {
-      text = "Discard"
-      setOnClickListener { finish() }
-    }, LinearLayout.LayoutParams(0, -2, 1f))
-    buttons.addView(Button(this).apply {
-      text = "Accept"
-      setOnClickListener {
-        PolicyStore.save(proposed)
-        Toast.makeText(this@PolicyReviewActivity, "Settings updated", Toast.LENGTH_SHORT).show()
-        finish()
-      }
-    }, LinearLayout.LayoutParams(0, -2, 1f))
-    root.addView(buttons)
+    vb.btnAccept.setOnClickListener {
+      PolicyStore.save(proposed)
+      Toast.makeText(this, "Settings updated", Toast.LENGTH_SHORT).show()
+      finish()
+    }
+  }
+
+  /** Nothing to accept: say why, and leave only a way out. */
+  private fun showMessage(message: String) {
+    vb.textMessage.text = message
+    vb.textMessage.visibility = View.VISIBLE
+    vb.sectionChanges.visibility = View.GONE
+    vb.sectionRules.visibility = View.GONE
+    vb.btnAccept.visibility = View.GONE
+    vb.btnDiscard.text = "Close"
+  }
+
+  /** One line of a list, led by an on/off mark when [on] is given. */
+  private fun row(text: String, on: Boolean?): View = LinearLayout(this).apply {
+    gravity = Gravity.CENTER_VERTICAL
+    minimumHeight = dp(48)
+    setPadding(dp(16), dp(10), dp(16), dp(10))
+    if (on != null) {
+      val icon = if (on) R.drawable.pl_check else R.drawable.pl_close
+      val tint = themeColor(if (on) AppCompatR.attr.colorPrimary else MaterialR.attr.colorOnSurfaceVariant)
+      addView(statusIcon(icon, tint, if (on) "On" else "Off"),
+        LinearLayout.LayoutParams(dp(20), dp(20)).apply { marginEnd = dp(12) })
+    }
+    addView(styledText(text, R.style.DingDong_Body), LinearLayout.LayoutParams(0, -2, 1f))
   }
 }

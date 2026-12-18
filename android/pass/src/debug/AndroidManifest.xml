@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Debug builds only: renders Pass's screens with sample entries for screenshots. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application>
+        <activity
+            android:name=".PassPreviewActivity"
+            android:exported="true"
+            android:label="Pass preview"
+            android:theme="@style/Pass"
+            android:windowSoftInputMode="adjustResize" />
+    </application>
+</manifest>

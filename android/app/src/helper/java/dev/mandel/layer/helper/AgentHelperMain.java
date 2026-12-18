@@ -91,25 +91,42 @@ public final class AgentHelperMain {
         }
     }
 
+    public static String readAndDeleteTokenFile(File tokenFile) throws IOException {
+        try (BufferedReader br = new BufferedReader(new InputStreamReader(new FileInputStream(tokenFile), StandardCharsets.UTF_8))) {
+            String line = br.readLine();
+            return line == null ? "" : line.trim();
+        } finally {
+            // Always unlink immediately after reading so the bearer secret never lingers on disk.
+            tokenFile.delete();
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         int port = 0;
         String readyFile = null;
+        String tokenFile = null;
         for (int i = 0; i < args.length; i++) {
             if ("--port".equals(args[i]) && i + 1 < args.length) {
                 port = Integer.parseInt(args[++i]);
             } else if ("--ready-file".equals(args[i]) && i + 1 < args.length) {
                 readyFile = args[++i];
+            } else if ("--token-file".equals(args[i]) && i + 1 < args.length) {
+                tokenFile = args[++i];
             }
         }
 
-        // Read 192-bit bearer token from stdin only (never argv), then close stdin.
+        // Read 192-bit bearer token from mode-0600 --token-file (immediately unlinked) or stdin (never argv).
         String token;
-        try (BufferedReader br = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8))) {
-            String line = br.readLine();
-            token = line == null ? "" : line.trim();
+        if (tokenFile != null && !tokenFile.isEmpty()) {
+            token = readAndDeleteTokenFile(new File(tokenFile));
+        } else {
+            try (BufferedReader br = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8))) {
+                String line = br.readLine();
+                token = line == null ? "" : line.trim();
+            }
         }
         if (token.length() < 32) {
-            System.err.println("layer-agent-helper: missing or short bearer token on stdin");
+            System.err.println("layer-agent-helper: missing or short bearer token");
             System.exit(2);
             return;
         }

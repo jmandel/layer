@@ -32,12 +32,12 @@ kotlin {
 
 dependencies {
     api(project(":client"))
+    api(project(":design"))
     val compose = platform("androidx.compose:compose-bom:2024.09.03")
     implementation(compose)
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.foundation:foundation")
     implementation("androidx.compose.material3:material3")
-    implementation("androidx.compose.material:material-icons-core")
     implementation("androidx.activity:activity-compose:1.9.2")
     implementation("androidx.fragment:fragment-ktx:1.8.3")
     api("androidx.biometric:biometric:1.1.0")

@@ -32,6 +32,7 @@ class RemoteDoorTunnel(
     private val deviceId: String,
     private val signRequest: (method: String, target: String, whenMs: String) -> String,
     private val helperEndpoint: () -> Pair<Int, String>?, // (port, 192-bit token) or null
+    private val checkHelperAlive: () -> Boolean = { helperEndpoint() != null },
     private val expiresAtMs: () -> Long,
     private val isDoorStillOpen: () -> Boolean,
     private val onTunnelStatus: (TunnelStatus) -> Unit,
@@ -41,6 +42,7 @@ class RemoteDoorTunnel(
     private val stopped = AtomicBoolean(false)
     private val wakeLock = Any()
     @Volatile private var activeSocket: Socket? = null
+    @Volatile private var activeStatusSender: ((Boolean?) -> Unit)? = null
     @Volatile private var networkBump = false
     private val workerPool = Executors.newCachedThreadPool()
     private val rng = SecureRandom()
@@ -48,6 +50,14 @@ class RemoteDoorTunnel(
     fun notifyNetworkChanged() {
         networkBump = true
         synchronized(wakeLock) { (wakeLock as Object).notifyAll() }
+    }
+
+    /** Immediately pushes updated helper_ready / expires_at_ms to woodear if a tunnel session is active. */
+    fun notifyStatusChanged(helperReadyOverride: Boolean? = null) {
+        val sender = activeStatusSender ?: return
+        workerPool.execute {
+            runCatching { sender(helperReadyOverride) }
+        }
     }
 
     fun stop() {
@@ -171,19 +181,46 @@ class RemoteDoorTunnel(
                 }
             }
 
-            val helperAvail = helperEndpoint() != null
+            val initialHelperReady = checkHelperAlive()
+            val initialExpiresAt = expiresAtMs()
             val helloJson = JSONObject()
                 .put("version", DoorFrame.PROTOCOL_VERSION)
-                .put("helper_ready", helperAvail)
-                .put("expires_at_ms", expiresAtMs())
+                .put("helper_ready", initialHelperReady)
+                .put("expires_at_ms", initialExpiresAt)
                 .toString()
             sendFrame(DoorFrame(DoorFrame.TYPE_HELLO, 0, helloJson.toByteArray(StandardCharsets.UTF_8)))
+            onHelperStatusChanged(initialHelperReady)
             onTunnelStatus(TunnelStatus.Connected(label, System.currentTimeMillis()))
+
+            val statusLock = Any()
+            var lastReportedReady = initialHelperReady
+            var lastReportedExpiresAt = initialExpiresAt
+            val sendStatusIfChanged: (Boolean?) -> Unit = { readyOverride ->
+                val ready = readyOverride ?: checkHelperAlive()
+                val exp = expiresAtMs()
+                val changed: Boolean
+                synchronized(statusLock) {
+                    changed = (ready != lastReportedReady) || (exp != lastReportedExpiresAt)
+                    if (changed) {
+                        lastReportedReady = ready
+                        lastReportedExpiresAt = exp
+                    }
+                }
+                if (changed) {
+                    val statusJson = JSONObject()
+                        .put("helper_ready", ready)
+                        .put("expires_at_ms", exp)
+                        .toString()
+                    sendFrame(DoorFrame(DoorFrame.TYPE_STATUS, 0, statusJson.toByteArray(StandardCharsets.UTF_8)))
+                    onHelperStatusChanged(ready)
+                }
+            }
+            activeStatusSender = sendStatusIfChanged
 
             val activeStreams = ConcurrentHashMap<Int, LocalBridge>()
             val din = DataInputStream(bin)
 
-            // Client-side heartbeat every 25s in case NAT drops silently.
+            // Client-side heartbeat every 25s in case NAT drops silently; also re-pings local helper liveness.
             val sessionDone = AtomicBoolean(false)
             workerPool.execute {
                 while (!sessionDone.get() && !stopped.get() && isDoorStillOpen()) {
@@ -191,6 +228,7 @@ class RemoteDoorTunnel(
                         Thread.sleep(25_000L)
                         if (sessionDone.get() || stopped.get()) break
                         sendFrame(DoorFrame(DoorFrame.TYPE_PING, 0))
+                        sendStatusIfChanged(null)
                     } catch (_: Exception) {
                         runCatching { conn.close() }
                         break
@@ -207,7 +245,7 @@ class RemoteDoorTunnel(
                     when (f.type) {
                         DoorFrame.TYPE_PING -> sendFrame(DoorFrame(DoorFrame.TYPE_PONG, 0, f.payload))
                         DoorFrame.TYPE_PONG -> Unit
-                        DoorFrame.TYPE_REQ_OPEN -> handleReqOpen(f, activeStreams, sendFrame)
+                        DoorFrame.TYPE_REQ_OPEN -> handleReqOpen(f, activeStreams, sendFrame, sendStatusIfChanged)
                         DoorFrame.TYPE_STDIN -> activeStreams[f.streamId]?.sendToHelper(f)
                         DoorFrame.TYPE_STDIN_EOF -> activeStreams[f.streamId]?.sendToHelper(f)
                         DoorFrame.TYPE_CANCEL -> activeStreams.remove(f.streamId)?.cancel()
@@ -215,6 +253,7 @@ class RemoteDoorTunnel(
                 }
             } finally {
                 sessionDone.set(true)
+                activeStatusSender = null
                 for (b in activeStreams.values) b.cancel()
                 activeStreams.clear()
                 onActivity("", 0)
@@ -229,6 +268,7 @@ class RemoteDoorTunnel(
         openFrame: DoorFrame,
         activeStreams: ConcurrentHashMap<Int, LocalBridge>,
         sendTunnelFrame: (DoorFrame) -> Unit,
+        sendStatusIfChanged: (Boolean?) -> Unit,
     ) {
         val streamId = openFrame.streamId
         val sendCloseErr: (String) -> Unit = { msg ->
@@ -242,6 +282,7 @@ class RemoteDoorTunnel(
         }
         val ep = helperEndpoint()
         if (ep == null) {
+            runCatching { sendStatusIfChanged(false) }
             onHelperStatusChanged(false)
             sendCloseErr("uid 2000 helper is not running (open Layer to start helper)")
             return
@@ -251,6 +292,7 @@ class RemoteDoorTunnel(
         val helperSock = try {
             HelperBootstrap.openAuthenticatedSocket(ep.first, ep.second, connectTimeoutMs = 1_500, readTimeoutMs = 0)
         } catch (e: IOException) {
+            runCatching { sendStatusIfChanged(false) }
             onHelperStatusChanged(false)
             sendCloseErr("local helper unreachable: ${e.message}")
             return

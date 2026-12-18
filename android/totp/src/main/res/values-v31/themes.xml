@@ -1,0 +1,9 @@
+<resources>
+    <!-- Compose draws everything; the platform theme only supplies the window, opaque from the first frame, with no action bar. -->
+    <style name="Codes" parent="@android:style/Theme.DeviceDefault.DayNight">
+        <item name="android:windowActionBar">false</item>
+        <item name="android:windowNoTitle">true</item>
+        <item name="android:windowBackground">@color/pl_window_bg</item>
+        <item name="android:windowSplashScreenBackground">@color/pl_window_bg</item>
+    </style>
+</resources>

@@ -36,11 +36,12 @@ data class WaitingUi(
     val title: String,
     val detail: String? = null,
     val monoDetail: Boolean = false,
-    val actionLabel: String,
+    val actionLabel: String? = null,
     val kind: Kind,
 ) {
     sealed interface Kind {
         data class DeviceApproval(val item: Waiting.Device) : Kind
+        data class SelfAwaitingApproval(val item: Waiting.Device) : Kind
         data class AppAccessRequest(val principal: String, val prefix: String) : Kind
         data object SyncRetry : Kind
     }
@@ -201,14 +202,25 @@ object HomeModel {
     fun mapWaiting(items: List<Waiting.Item>, nowMs: Long, formatAgo: (Long, Long) -> String): List<WaitingUi> =
         items.mapIndexed { idx, w ->
             when (w) {
-                is Waiting.Device -> WaitingUi(
-                    key = "dev:${w.request.member.id}:${w.app}:$idx",
-                    title = "${w.request.member.name} (${w.request.member.kind}) asks to open ${w.app}",
-                    detail = w.code,
-                    monoDetail = true,
-                    actionLabel = "Review",
-                    kind = WaitingUi.Kind.DeviceApproval(w),
-                )
+                is Waiting.Device -> if (w.isThisPhone) {
+                    WaitingUi(
+                        key = "self:${w.request.member.id}:${w.app}:$idx",
+                        title = "Waiting for another device to approve this phone for ${w.app}",
+                        detail = w.code,
+                        monoDetail = true,
+                        actionLabel = null,
+                        kind = WaitingUi.Kind.SelfAwaitingApproval(w),
+                    )
+                } else {
+                    WaitingUi(
+                        key = "dev:${w.request.member.id}:${w.app}:$idx",
+                        title = "${w.request.member.name} (${w.request.member.kind}) asks to open ${w.app}",
+                        detail = w.code,
+                        monoDetail = true,
+                        actionLabel = "Review",
+                        kind = WaitingUi.Kind.DeviceApproval(w),
+                    )
+                }
                 is Waiting.AppAccess -> WaitingUi(
                     key = "app:${w.principal}:${w.prefix}:$idx",
                     title = "${w.app} asks to ${if (w.write) "change" else "read"} ${w.prefix}",

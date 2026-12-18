@@ -99,6 +99,7 @@ class LayerProvider : ContentProvider() {
                     acl.checkWrite(who, coll, id, json)
                     node.set(coll, id, json)
                     node.flush()
+                    recordIfLocalVaultMember(coll, id, json)
                     acl.record(who, coll, "write", 1, false)
                     Layer.onChange()
                     context!!.contentResolver.notifyChange(Layer.uriFor(coll), null)
@@ -128,7 +129,11 @@ class LayerProvider : ContentProvider() {
                         val coll = w.getString("coll")
                         val id = w.getString("id")
                         if (w.optBoolean("delete")) node.delete(coll, id)
-                        else node.set(coll, id, w.getJSONObject("fields").toString())
+                        else {
+                            val fieldsJson = w.getJSONObject("fields").toString()
+                            node.set(coll, id, fieldsJson)
+                            recordIfLocalVaultMember(coll, id, fieldsJson)
+                        }
                         colls[coll] = (colls[coll] ?: 0) + 1
                     }
                     node.flush()
@@ -181,6 +186,16 @@ class LayerProvider : ContentProvider() {
         val i = a.indexOf('/')
         require(i > 0 && i < a.length - 1) { "expected coll/id, got $a" }
         return a.substring(0, i) to a.substring(i + 1)
+    }
+
+    private fun recordIfLocalVaultMember(coll: String, id: String, json: String) {
+        if (!coll.endsWith(".member")) return
+        runCatching {
+            val o = org.json.JSONObject(json)
+            if (o.optString("recipient").isNotEmpty() && !o.optBoolean("removed", false)) {
+                Layer.recordLocalVaultMember(coll.removeSuffix("member"), id)
+            }
+        }
     }
 
     override fun query(u: Uri, p: Array<out String>?, s: String?, a: Array<out String>?, o: String?) = null

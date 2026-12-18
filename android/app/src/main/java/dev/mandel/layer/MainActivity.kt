@@ -377,6 +377,14 @@ class MainActivity : ComponentActivity() {
                     }
                 }
             }
+            is WaitingUi.Kind.SelfAwaitingApproval -> {
+                state.update {
+                    it.copy(
+                        notice = "Approve this phone for ${kind.item.app} from another device that already has access.",
+                        noticeIsError = false,
+                    )
+                }
+            }
             is WaitingUi.Kind.AppAccessRequest -> {
                 startActivity(Intent(this, AccessActivity::class.java))
             }
