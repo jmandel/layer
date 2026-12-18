@@ -155,6 +155,11 @@ func (s *LocalStream) Close() error {
 	return s.conn.Close()
 }
 
+// ReadFrame reads the next frame (STDOUT, STDERR, or CLOSE) from the remote stream.
+func (s *LocalStream) ReadFrame() (Frame, error) {
+	return ReadFrame(s.br)
+}
+
 // PumpOutput copies stdout and stderr frames until FrameClose arrives and returns ClosePayload.
 func (s *LocalStream) PumpOutput(stdout, stderr io.Writer) (ClosePayload, error) {
 	for {

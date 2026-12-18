@@ -130,7 +130,14 @@ object DoorStateMachine {
         errorMessage?.trim()?.takeIf { it.isNotEmpty() } ?: "Pairing failed. Check the code and try again."
 
     /** Formats a human-readable activity label from an incoming REQ_OPEN payload. */
-    fun summarizeRequest(op: String, command: String?, argv: List<String>?, path: String?, size: Long): String {
+    fun summarizeRequest(
+        op: String,
+        command: String?,
+        argv: List<String>?,
+        path: String?,
+        size: Long,
+        target: String? = null,
+    ): String {
         return when (op) {
             "exec" -> {
                 val raw = when {
@@ -147,6 +154,7 @@ object DoorStateMachine {
             }
             "push" -> "Push ${shortPath(path)}"
             "pull" -> "Pull ${shortPath(path)}"
+            "forward" -> "Forward ${target?.ifBlank { null } ?: "socket"}"
             "ping" -> "Ping helper"
             else -> op
         }

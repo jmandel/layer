@@ -26,6 +26,7 @@ const phoneUsage = `usage: layer phone <subcommand> [options]
   push [--device NAME] LOCAL REMOTE                stream local file to phone
   pull [--device NAME] REMOTE LOCAL                stream remote file from phone ('-' for stdout)
   screencap [--device NAME] OUT.PNG                capture PNG screenshot ('-' for stdout)
+  adb [--device NAME] [--listen 127.0.0.1:15555]   opt-in local ADB bridge over Remote Agent Door
 
 Environment:
   LAYER_AGENT_DOOR_SOCK   path to layer serve's Unix socket (default /run/layer/agent-door.sock)
@@ -65,6 +66,8 @@ func cmdPhone(args []string, out io.Writer) error {
 		return cmdPhonePull(client, rest, out)
 	case "screencap":
 		return cmdPhoneScreencap(client, rest, out)
+	case "adb":
+		return cmdPhoneADB(client, rest, out, os.Stderr)
 	default:
 		fmt.Fprintf(os.Stderr, "layer phone: unknown subcommand %q\n%s", sub, phoneUsage)
 		return exitCode(2)

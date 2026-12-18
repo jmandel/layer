@@ -36,10 +36,10 @@ import java.util.concurrent.atomic.AtomicBoolean;
  *  - Listens strictly on 127.0.0.1:<ephemeral_port>.
  *  - Authenticates every incoming connection with constant-time token comparison before
  *    accepting any command.
- *  - Supports streaming exec, install (cmd package install -S), push, pull, ping, shutdown.
+ *  - Supports streaming exec, install (cmd package install -S), push, pull, forward, ping, shutdown.
  */
 public final class AgentHelperMain {
-    public static final int VERSION = 1;
+    public static final int VERSION = 2;
     public static final int MAX_FRAME = 1 << 20; // 1 MiB per frame
     public static final int CHUNK_SIZE = 64 << 10;
 
@@ -199,7 +199,7 @@ public final class AgentHelperMain {
                     if (exitOnShutdown) {
                         System.exit(0);
                     }
-                    break;
+                    return;
                 }
                 case "exec":
                     handleExec(req, streamId, in, rawOut, writeLock);
@@ -213,10 +213,24 @@ public final class AgentHelperMain {
                 case "pull":
                     handlePull(req, streamId, rawOut, writeLock);
                     break;
+                case "forward":
+                    handleForward(req, streamId, in, rawOut, writeLock);
+                    break;
                 default:
                     sendClose(rawOut, writeLock, streamId, 1, "unknown op: " + op);
                     break;
             }
+            // Half-close and drain any trailing client bytes (e.g. STDIN_EOF sent
+            // concurrently with pull/ping) before closing s, so Linux TCP never emits
+            // RST and discards buffered STDOUT/CLOSE frames on the peer.
+            try {
+                s.shutdownOutput();
+                s.setSoTimeout(500);
+                byte[] drain = new byte[256];
+                while (in.read(drain) >= 0) {
+                    // discard until peer closes after reading FRAME_CLOSE
+                }
+            } catch (IOException ignored) {}
         } catch (IOException ignored) {
             // Connection closed by peer or auth rejected.
         } catch (Exception e) {
@@ -410,6 +424,134 @@ public final class AgentHelperMain {
         } catch (IOException e) {
             sendClose(out, writeLock, streamId, 1, "read failed: " + e.getMessage());
             return;
+        }
+        sendClose(out, writeLock, streamId, 0, "");
+    }
+
+    private void handleForward(Map<String, Object> req, int streamId, DataInputStream in, OutputStream out, Object writeLock) throws IOException {
+        String target = asString(req.get("target"));
+        if (target == null || target.isEmpty()) {
+            sendClose(out, writeLock, streamId, 1, "forward requires target");
+            return;
+        }
+        InputStream sockIn;
+        OutputStream sockOut;
+        Runnable shutdownOut;
+        Runnable closeSock;
+        if (target.startsWith("tcp:")) {
+            String portStr = target.substring(4);
+            if (!portStr.matches("[0-9]+")) {
+                sendClose(out, writeLock, streamId, 1, "invalid tcp port: " + target);
+                return;
+            }
+            int port;
+            try {
+                port = Integer.parseInt(portStr);
+            } catch (NumberFormatException e) {
+                sendClose(out, writeLock, streamId, 1, "invalid tcp port: " + target);
+                return;
+            }
+            if (port < 1 || port > 65535) {
+                sendClose(out, writeLock, streamId, 1, "tcp port out of range: " + port);
+                return;
+            }
+            Socket sock = new Socket();
+            try {
+                sock.connect(new java.net.InetSocketAddress(InetAddress.getByName("127.0.0.1"), port), 5000);
+                sock.setTcpNoDelay(true);
+                sockIn = sock.getInputStream();
+                sockOut = sock.getOutputStream();
+            } catch (IOException e) {
+                try { sock.close(); } catch (IOException ignored) {}
+                sendClose(out, writeLock, streamId, 1, "connect failed: " + e.getMessage());
+                return;
+            }
+            shutdownOut = () -> { try { sock.shutdownOutput(); } catch (IOException ignored) {} };
+            closeSock = () -> { try { sock.close(); } catch (IOException ignored) {} };
+        } else if (target.startsWith("localabstract:")) {
+            String name = target.substring("localabstract:".length());
+            if (name.isEmpty() || name.indexOf('\0') >= 0) {
+                sendClose(out, writeLock, streamId, 1, "invalid localabstract name");
+                return;
+            }
+            Object localSock = null;
+            java.lang.reflect.Method closeM = null;
+            try {
+                Class<?> addrCls = Class.forName("android.net.LocalSocketAddress");
+                Class<?> nsCls = Class.forName("android.net.LocalSocketAddress$Namespace");
+                @SuppressWarnings({"unchecked", "rawtypes"})
+                Object abstractNs = Enum.valueOf((Class<Enum>) nsCls, "ABSTRACT");
+                Object addr = addrCls.getConstructor(String.class, nsCls).newInstance(name, abstractNs);
+                Class<?> sockCls = Class.forName("android.net.LocalSocket");
+                localSock = sockCls.getConstructor().newInstance();
+                closeM = sockCls.getMethod("close");
+                sockCls.getMethod("connect", addrCls).invoke(localSock, addr);
+                sockIn = (InputStream) sockCls.getMethod("getInputStream").invoke(localSock);
+                sockOut = (OutputStream) sockCls.getMethod("getOutputStream").invoke(localSock);
+                if (sockIn == null || sockOut == null) {
+                    throw new IOException("LocalSocket unavailable on this runtime");
+                }
+                java.lang.reflect.Method shutdownM = sockCls.getMethod("shutdownOutput");
+                Object sockRef = localSock;
+                java.lang.reflect.Method closeRef = closeM;
+                shutdownOut = () -> { try { shutdownM.invoke(sockRef); } catch (Exception ignored) {} };
+                closeSock = () -> { try { closeRef.invoke(sockRef); } catch (Exception ignored) {} };
+            } catch (ClassNotFoundException e) {
+                sendClose(out, writeLock, streamId, 1, "localabstract unsupported on this runtime");
+                return;
+            } catch (java.lang.reflect.InvocationTargetException e) {
+                if (localSock != null && closeM != null) {
+                    try { closeM.invoke(localSock); } catch (Exception ignored) {}
+                }
+                Throwable cause = e.getCause() != null ? e.getCause() : e;
+                sendClose(out, writeLock, streamId, 1, "localabstract connect failed: " + cause.getMessage());
+                return;
+            } catch (Exception e) {
+                if (localSock != null && closeM != null) {
+                    try { closeM.invoke(localSock); } catch (Exception ignored) {}
+                }
+                sendClose(out, writeLock, streamId, 1, "localabstract connect failed: " + e.getMessage());
+                return;
+            }
+        } else {
+            sendClose(out, writeLock, streamId, 1, "unsupported forward target: " + target);
+            return;
+        }
+
+        // Empty STDOUT frame confirms target connect succeeded before streaming bytes.
+        sendFrame(out, writeLock, FRAME_STDOUT, streamId, new byte[0]);
+
+        AtomicBoolean done = new AtomicBoolean(false);
+        Thread inPump = new Thread(() -> {
+            try {
+                while (!done.get()) {
+                    Frame f = readFrame(in);
+                    if (f.type == FRAME_STDIN) {
+                        if (f.payload.length > 0) {
+                            sockOut.write(f.payload);
+                            sockOut.flush();
+                        }
+                    } else if (f.type == FRAME_STDIN_EOF) {
+                        shutdownOut.run();
+                    } else if (f.type == FRAME_CANCEL) {
+                        closeSock.run();
+                        break;
+                    }
+                }
+            } catch (IOException e) {
+                if (!done.get()) {
+                    closeSock.run();
+                }
+            }
+        }, "helper-fwd-in");
+        inPump.setDaemon(true);
+        inPump.start();
+
+        try {
+            pumpStream(sockIn, FRAME_STDOUT, streamId, out, writeLock);
+        } finally {
+            done.set(true);
+            closeSock.run();
         }
         sendClose(out, writeLock, streamId, 0, "");
     }

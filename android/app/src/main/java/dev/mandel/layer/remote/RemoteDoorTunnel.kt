@@ -399,10 +399,11 @@ class RemoteDoorTunnel(
                 val op = o.optString("op", "exec")
                 val cmd = o.optString("command", "").ifBlank { null }
                 val path = o.optString("path", "").ifBlank { null }
+                val target = o.optString("target", "").ifBlank { null }
                 val size = o.optLong("size", 0L)
                 val argvArr: JSONArray? = o.optJSONArray("argv")
                 val argv = argvArr?.let { arr -> List(arr.length()) { arr.optString(it) } }
-                DoorStateMachine.summarizeRequest(op, cmd, argv, path, size)
+                DoorStateMachine.summarizeRequest(op, cmd, argv, path, size, target)
             }.getOrDefault("Command")
         }
     }

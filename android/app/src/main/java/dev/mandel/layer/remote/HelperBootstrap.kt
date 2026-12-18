@@ -29,7 +29,7 @@ private const val TAG = "LayerHelperBootstrap"
  *  - Local authenticated connections to `127.0.0.1:<ephemeral_port>`.
  */
 object HelperBootstrap {
-    const val HELPER_VERSION = 1
+    const val HELPER_VERSION = 2
     private const val PREFS = "remote_door"
     private const val KEY_TOKEN = "helper_token"
     private const val KEY_PORT = "helper_port"

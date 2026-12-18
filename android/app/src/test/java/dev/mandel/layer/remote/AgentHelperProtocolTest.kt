@@ -65,6 +65,7 @@ class AgentHelperProtocolTest {
         assertNotNull(pong)
         assertEquals(port, pong!!.first)
         assertEquals(AgentHelperMain.VERSION, pong.second)
+        assertEquals(HelperBootstrap.HELPER_VERSION, pong.second)
     }
 
     @Test
@@ -196,5 +197,97 @@ class AgentHelperProtocolTest {
         val got = AgentHelperMain.readAndDeleteTokenFile(tmp)
         assertEquals(token, got)
         assertTrue("token file must be unlinked immediately after reading", !tmp.exists())
+    }
+
+    @Test
+    fun forwardTcpStreamsBidirectionallyWithHalfClose() {
+        val echoServer = java.net.ServerSocket(0, 8, java.net.InetAddress.getByName("127.0.0.1"))
+        val echoPort = echoServer.localPort
+        val echoThread = Thread({
+            try {
+                echoServer.accept().use { s ->
+                    val data = s.getInputStream().readBytes()
+                    s.getOutputStream().write("echo:".toByteArray(StandardCharsets.UTF_8))
+                    s.getOutputStream().write(data)
+                    s.getOutputStream().flush()
+                }
+            } catch (_: Exception) {
+            }
+        }, "test-tcp-echo")
+        echoThread.isDaemon = true
+        echoThread.start()
+
+        try {
+            HelperBootstrap.openAuthenticatedSocket(port, token, readTimeoutMs = 5_000).use { s ->
+                val out = s.getOutputStream()
+                val inp = DataInputStream(BufferedInputStream(s.getInputStream()))
+                val req = JSONObject()
+                    .put("op", "forward")
+                    .put("target", "tcp:$echoPort")
+                    .toString()
+                DoorFrame.write(out, DoorFrame(DoorFrame.TYPE_REQ_OPEN, 20, req.toByteArray(StandardCharsets.UTF_8)))
+
+                // First frame is empty STDOUT signaling connect success.
+                val ready = DoorFrame.read(inp)
+                assertEquals(DoorFrame.TYPE_STDOUT, ready.type)
+                assertEquals(0, ready.payload.size)
+
+                val payload = byteArrayOf(0x00, 0x01, 0x7f, 0xff.toByte(), 'A'.code.toByte())
+                DoorFrame.write(out, DoorFrame(DoorFrame.TYPE_STDIN, 20, payload))
+                DoorFrame.write(out, DoorFrame(DoorFrame.TYPE_STDIN_EOF, 20))
+
+                val got = ByteArrayOutputStream()
+                var exit = -1
+                while (true) {
+                    val f = DoorFrame.read(inp)
+                    if (f.type == DoorFrame.TYPE_STDOUT) got.write(f.payload)
+                    else if (f.type == DoorFrame.TYPE_CLOSE) {
+                        exit = JSONObject(String(f.payload, StandardCharsets.UTF_8)).getInt("exit")
+                        break
+                    }
+                }
+                assertEquals(0, exit)
+                assertArrayEquals("echo:".toByteArray(StandardCharsets.UTF_8) + payload, got.toByteArray())
+            }
+        } finally {
+            echoServer.close()
+            echoThread.join(1_000)
+        }
+    }
+
+    @Test
+    fun forwardRejectsInvalidTargetsAndUnreachablePort() {
+        val badTargets = listOf(
+            "tcp:0",
+            "tcp:70000",
+            "tcp:1.2.3.4:80",
+            "tcp:+80",
+            "localfilesystem:/tmp/foo",
+            "localabstract:",
+        )
+        for ((idx, target) in badTargets.withIndex()) {
+            HelperBootstrap.openAuthenticatedSocket(port, token, readTimeoutMs = 5_000).use { s ->
+                val out = s.getOutputStream()
+                val inp = DataInputStream(BufferedInputStream(s.getInputStream()))
+                val req = JSONObject().put("op", "forward").put("target", target).toString()
+                DoorFrame.write(out, DoorFrame(DoorFrame.TYPE_REQ_OPEN, 30 + idx, req.toByteArray(StandardCharsets.UTF_8)))
+                val close = DoorFrame.read(inp)
+                assertEquals("expected CLOSE for bad target $target", DoorFrame.TYPE_CLOSE, close.type)
+                assertEquals(1, JSONObject(String(close.payload, StandardCharsets.UTF_8)).getInt("exit"))
+            }
+        }
+
+        // localabstract on desktop JVM fails gracefully without crashing helper.
+        HelperBootstrap.openAuthenticatedSocket(port, token, readTimeoutMs = 5_000).use { s ->
+            val out = s.getOutputStream()
+            val inp = DataInputStream(BufferedInputStream(s.getInputStream()))
+            val req = JSONObject().put("op", "forward").put("target", "localabstract:scrcpy").toString()
+            DoorFrame.write(out, DoorFrame(DoorFrame.TYPE_REQ_OPEN, 50, req.toByteArray(StandardCharsets.UTF_8)))
+            val close = DoorFrame.read(inp)
+            assertEquals(DoorFrame.TYPE_CLOSE, close.type)
+            val obj = JSONObject(String(close.payload, StandardCharsets.UTF_8))
+            assertEquals(1, obj.getInt("exit"))
+            assertTrue(obj.optString("error").contains("localabstract"))
+        }
     }
 }

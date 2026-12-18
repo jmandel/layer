@@ -101,13 +101,14 @@ type StatusPayload struct {
 
 // ReqOpenPayload opens a new command/transfer stream on the phone's uid 2000 helper.
 type ReqOpenPayload struct {
-	Op      string   `json:"op"`                // "exec", "install", "push", "pull", "ping", "shutdown"
+	Op      string   `json:"op"`                // "exec", "install", "push", "pull", "forward", "ping", "shutdown"
 	Command string   `json:"command,omitempty"` // for op="exec" via sh -c
 	Argv    []string `json:"argv,omitempty"`    // for op="exec" direct execve
 	Size    int64    `json:"size,omitempty"`    // for op="install" (-S bytes)
 	Args    []string `json:"args,omitempty"`    // for op="install" (e.g. ["-r"])
 	Path    string   `json:"path,omitempty"`    // for op="push" / "pull"
 	Mode    uint32   `json:"mode,omitempty"`    // optional chmod mode for op="push"
+	Target  string   `json:"target,omitempty"`  // for op="forward" ("tcp:<port>" or "localabstract:<name>")
 }
 
 // ClosePayload terminates a stream with its exit code and optional error text.

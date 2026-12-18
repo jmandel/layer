@@ -63,13 +63,16 @@ class DoorStateMachineTest {
         assertEquals("Install APK (14.2 MB)", DoorStateMachine.summarizeRequest("install", null, null, null, (14.2 * 1024 * 1024).toLong()))
         assertEquals("Push app.apk", DoorStateMachine.summarizeRequest("push", null, null, "/data/local/tmp/app.apk", 0))
         assertEquals("Pull log.txt", DoorStateMachine.summarizeRequest("pull", null, null, "/sdcard/log.txt", 0))
+        assertEquals("Forward tcp:8080", DoorStateMachine.summarizeRequest("forward", null, null, null, 0, "tcp:8080"))
+        assertEquals("Forward localabstract:scrcpy", DoorStateMachine.summarizeRequest("forward", null, null, null, 0, "localabstract:scrcpy"))
     }
 
     @Test
     fun readyPortParserValidatesRange() {
+        assertEquals(41823, HelperBootstrap.parseReadyPort("PORT=41823 VERSION=2\n"))
         assertEquals(41823, HelperBootstrap.parseReadyPort("PORT=41823 VERSION=1\n"))
-        assertNull(HelperBootstrap.parseReadyPort("PORT=0 VERSION=1"))
-        assertNull(HelperBootstrap.parseReadyPort("PORT=99999 VERSION=1"))
+        assertNull(HelperBootstrap.parseReadyPort("PORT=0 VERSION=2"))
+        assertNull(HelperBootstrap.parseReadyPort("PORT=99999 VERSION=2"))
         assertNull(HelperBootstrap.parseReadyPort("error starting"))
     }
 
