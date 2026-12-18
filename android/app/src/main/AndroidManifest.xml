@@ -11,6 +11,7 @@
     <queries>
         <package android:name="dev.mandel.layer.totp" />
         <package android:name="dev.mandel.layer.pass" />
+        <package android:name="dev.mandel.layer.pods" />
         <package android:name="dev.mandel.antennapod" />
         <package android:name="dev.mandel.voice" />
     </queries>

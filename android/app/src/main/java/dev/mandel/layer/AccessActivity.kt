@@ -5,6 +5,7 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -35,20 +36,31 @@ import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
-import org.json.JSONArray
-import org.json.JSONObject
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * "Apps with access": what each app may read and write on this phone
  * (core/access), pending requests to allow or deny, grants to revoke, and
  * the local access log. Only the owner, in the layer app, changes the policy.
+ *
+ * The access store, its JSON and the PackageManager (labels, installed?) are
+ * only touched on a background thread; the list composes from an immutable
+ * [AccessScreen], so scrolling does no IPC or parsing.
  */
 class AccessActivity : ComponentActivity() {
-    private var policy by mutableStateOf(JSONObject())
+    private var screen by mutableStateOf<AccessScreen?>(null)
+
+    /** One at a time, in order: an allow/deny/revoke and the reload after it. */
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    private val io = Dispatchers.IO.limitedParallelism(1)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
@@ -62,26 +74,26 @@ class AccessActivity : ComponentActivity() {
         reload()
     }
 
-    private fun reload() {
-        policy = runCatching { JSONObject(Layer.access.snapshot()) }.getOrDefault(JSONObject())
+    private fun reload() = act(null)
+
+    /** Run a policy change (if any) off the main thread, then rebuild the screen from a fresh snapshot. */
+    private fun act(change: (() -> Unit)?) {
+        lifecycleScope.launch {
+            val next = withContext(io) {
+                change?.let { runCatching(it) }
+                runCatching { AccessModel.parse(Layer.access.snapshot(), ::appMeta) }.getOrDefault(AccessScreen.EMPTY)
+            }
+            screen = next
+        }
     }
 
-    private fun act(f: () -> Unit) {
-        runCatching(f)
-        reload()
-    }
-
-    private fun label(pkg: String): String = when {
-        pkg.startsWith("helper:") -> "Helper " + pkg.removePrefix("helper:")
-        else -> runCatching {
-            packageManager.getApplicationLabel(packageManager.getApplicationInfo(pkg, 0)).toString()
-        }.getOrDefault(pkg)
-    }
-
-    private fun describe(prefix: String, write: Boolean, fields: JSONArray?): String {
-        val f = fields?.let { a -> (0 until a.length()).map { a.getString(it) } }.orEmpty()
-        return (if (write) "read and write " else "read ") + prefix.trimEnd('/', '.') +
-            (if (f.isEmpty()) "" else " (only ${f.joinToString(", ")})")
+    private fun appMeta(pkg: String): AppMeta = try {
+        val info = packageManager.getApplicationInfo(pkg, 0)
+        AppMeta(packageManager.getApplicationLabel(info).toString(), installed = true)
+    } catch (_: PackageManager.NameNotFoundException) {
+        AppMeta(pkg, installed = false)
+    } catch (_: RuntimeException) {
+        AppMeta(pkg, installed = true)
     }
 
     @OptIn(ExperimentalLayoutApi::class)
@@ -89,76 +101,60 @@ class AccessActivity : ComponentActivity() {
     private fun Screen() {
         val dark = isSystemInDarkTheme()
         val ctx = LocalContext.current
-        val scheme = when {
-            Build.VERSION.SDK_INT >= 31 -> if (dark) dynamicDarkColorScheme(ctx) else dynamicLightColorScheme(ctx)
-            dark -> darkColorScheme()
-            else -> lightColorScheme()
+        val scheme = remember(dark) {
+            when {
+                Build.VERSION.SDK_INT >= 31 -> if (dark) dynamicDarkColorScheme(ctx) else dynamicLightColorScheme(ctx)
+                dark -> darkColorScheme()
+                else -> lightColorScheme()
+            }
         }
-        val requests = policy.optJSONArray("requests") ?: JSONArray()
-        val grants = policy.optJSONArray("grants") ?: JSONArray()
-        val namespaces = policy.optJSONObject("namespaces") ?: JSONObject()
-        val log = policy.optJSONArray("log") ?: JSONArray()
-        val principals = (namespaces.keys().asSequence().toList() +
-            (0 until grants.length()).map { grants.getJSONObject(it).getString("principal") }).distinct().sortedBy { label(it).lowercase() }
+        val s = screen
 
         MaterialTheme(colorScheme = scheme) {
             Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
                 LazyColumn(Modifier.statusBarsPadding().navigationBarsPadding(), contentPadding = PaddingValues(bottom = 24.dp)) {
-                    item { Text("Apps with access", style = MaterialTheme.typography.headlineSmall, modifier = Modifier.padding(20.dp, 12.dp)) }
-                    if (requests.length() > 0) {
-                        item { Section("Asking for access") }
-                        items((0 until requests.length()).map { requests.getJSONObject(it) }) { r ->
-                            val who = r.getString("principal")
-                            val prefix = r.getString("prefix")
+                    item(key = "title") { Text("Apps with access", style = MaterialTheme.typography.headlineSmall, modifier = Modifier.padding(20.dp, 12.dp)) }
+                    if (s == null) return@LazyColumn
+                    if (s.requests.isNotEmpty()) {
+                        item(key = "h:requests") { Section("Asking for access") }
+                        items(s.requests, key = { it.key }, contentType = { "request" }) { r ->
                             OutlinedCard(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp)) {
                                 Column(Modifier.padding(16.dp)) {
-                                    Text("Allow ${label(who)} to ${describe(prefix, r.optBoolean("write"), r.optJSONArray("fields"))}?", style = MaterialTheme.typography.titleMedium)
-                                    r.optString("reason").takeIf { it.isNotEmpty() }?.let { Text("“$it”", style = MaterialTheme.typography.bodyMedium) }
+                                    Text(r.question, style = MaterialTheme.typography.titleMedium)
+                                    r.reason?.let { Text("“$it”", style = MaterialTheme.typography.bodyMedium) }
                                     Text("Applies on this phone only.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                     FlowRow {
-                                        TextButton(onClick = { act { Layer.access.deny(who, prefix) } }) { Text("Deny") }
-                                        TextButton(onClick = { act { Layer.access.allow(who, prefix) } }) { Text("Allow") }
+                                        TextButton(onClick = { act { Layer.access.deny(r.principal, r.prefix) } }) { Text("Deny") }
+                                        TextButton(onClick = { act { Layer.access.allow(r.principal, r.prefix) } }) { Text("Allow") }
                                     }
                                 }
                             }
                         }
                     }
-                    item { Section("Apps") }
-                    items(principals) { who ->
-                        val ns = namespaces.optJSONArray(who)
+                    item(key = "h:apps") { Section("Apps") }
+                    items(s.apps, key = { it.key }, contentType = { "app" }) { app ->
                         Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 8.dp)) {
-                            Text(label(who), style = MaterialTheme.typography.titleMedium)
-                            if (ns != null && ns.length() > 0) Text(
-                                "Owns " + (0 until ns.length()).map { ns.getString(it) }.filter { !it.startsWith("_") }.joinToString(", ") { it.trimEnd('/', '.') },
-                                style = MaterialTheme.typography.bodyMedium,
-                            )
-                            for (i in 0 until grants.length()) {
-                                val g = grants.getJSONObject(i)
-                                if (g.getString("principal") != who) continue
+                            Text(app.label, style = MaterialTheme.typography.titleMedium)
+                            app.owns?.let { Text(it, style = MaterialTheme.typography.bodyMedium) }
+                            for (g in app.grants) {
                                 FlowRow {
-                                    Text(
-                                        "May " + describe(g.getString("prefix"), g.optBoolean("write"), g.optJSONArray("fields")),
-                                        style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(top = 12.dp),
-                                    )
-                                    TextButton(onClick = { act { Layer.access.revoke(who, g.getString("prefix")) } }) { Text("Revoke") }
+                                    Text(g.text, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(top = 12.dp))
+                                    TextButton(onClick = { act { Layer.access.revoke(app.principal, g.prefix) } }) { Text("Revoke") }
                                 }
                             }
-                            if (!who.startsWith("helper:") && runCatching { packageManager.getApplicationInfo(who, 0) }.isFailure) {
-                                TextButton(onClick = { act { Layer.access.forget(who) } }) { Text("Not installed: forget") }
+                            if (app.notInstalled) {
+                                TextButton(onClick = { act { Layer.access.forget(app.principal) } }) { Text("Not installed: forget") }
                             }
                         }
                         HorizontalDivider()
                     }
-                    item { Section("Recent access (this phone)") }
-                    val recent = (0 until log.length()).map { log.getJSONObject(it) }.reversed().take(60)
-                    if (recent.isEmpty()) item { Text("Nothing yet.", modifier = Modifier.padding(horizontal = 20.dp)) }
-                    items(recent) { e ->
-                        val n = e.optInt("records")
+                    item(key = "h:recent") { Section("Recent access (this phone)") }
+                    if (s.recent.isEmpty()) item(key = "recent:none") { Text("Nothing yet.", modifier = Modifier.padding(horizontal = 20.dp)) }
+                    items(s.recent, key = { it.key }, contentType = { "log" }) { e ->
                         Text(
-                            "${label(e.getString("principal"))} ${if (e.optBoolean("denied")) "was refused" else e.getString("op")} " +
-                                e.optString("coll") + (if (n > 1) " ($n)" else "") + " · " + ago(e.getLong("at")),
+                            e.text + " · " + ago(e.at),
                             style = MaterialTheme.typography.bodyMedium,
-                            color = if (e.optBoolean("denied")) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
+                            color = if (e.denied) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
                             modifier = Modifier.padding(horizontal = 20.dp, vertical = 3.dp),
                         )
                     }
