@@ -61,6 +61,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
@@ -92,10 +93,11 @@ private sealed interface Load {
 }
 
 /**
- * One episode, everything about it: show (tap to go there), art, the full
- * title, every fact, one row of actions with ▶/⏸ first (left thumb), chapters
- * (tap to play from there) and the full show notes with live links (and
- * timestamps that seek). Rows open this page; only explicit ▶ buttons play.
+ * One episode, everything about it: show (tap to go there), art and the full
+ * title (tap either to play/pause), every fact, one row of actions with ▶/⏸
+ * first (left thumb), chapters (tap to play from there) and the full show notes
+ * with live links (and timestamps that seek). Rows open this page; on a list
+ * only explicit ▶ buttons play.
  *
  * [beside] is the left half when unfolded. Next to Home there's no ← (the list
  * is right there), only the show to tap; next to its own show, whose header
@@ -161,11 +163,12 @@ private fun Body(a: Actions, s: EpisodeDetailState, playback: PlaybackStateUi, b
     val current = playback.episode?.let { it.id == ep.id && it.feedId == ep.feedId } == true
     // ⏸ from the moment Play is tapped (connecting counts), ▶ from the moment Pause is.
     val playing = current && (playback.isPlaying || playback.isLoading)
+    val onPlayPause = { a.play(ep) }
     val listState = rememberLazyListState()
     LazyColumn(state = listState, contentPadding = bottom, modifier = Modifier.fillMaxSize()) {
-        item(key = "head") { Header(s) }
+        item(key = "head") { Header(s, current, playing, onPlayPause) }
         item(key = "progress") { Progress(ep, current, playback) }
-        item(key = "actions") { ActionRow(a, ep, current, playing) }
+        item(key = "actions") { ActionRow(a, ep, current, playing, onPlayPause) }
         if (s.chapters.isNotEmpty()) {
             item(key = "ch-label") { SectionTitle("Chapters", "${s.chapters.size}") }
             // Feeds repeat chapter titles and times; the index is the only unique key.
@@ -179,9 +182,9 @@ private fun Body(a: Actions, s: EpisodeDetailState, playback: PlaybackStateUi, b
     }
 }
 
-/** Art beside the full title and every fact. The art grows with the page; on half a Fold it shrinks so the title keeps ~200 dp. */
+/** Art beside the full title and every fact; tapping the art or title toggles playback. The art grows with the page; on half a Fold it shrinks so the title keeps ~200 dp. */
 @Composable
-private fun Header(s: EpisodeDetailState) = BoxWithConstraints(Modifier.fillMaxWidth()) {
+private fun Header(s: EpisodeDetailState, current: Boolean, playing: Boolean, onPlayPause: () -> Unit) = BoxWithConstraints(Modifier.fillMaxWidth()) {
     val ep = s.episode
     val half = Split.isHalfPane(maxWidth.value)
     val art = when {
@@ -189,23 +192,37 @@ private fun Header(s: EpisodeDetailState) = BoxWithConstraints(Modifier.fillMaxW
         half -> 92.dp
         else -> 112.dp
     }
-    Box(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
+    val artShape = RoundedCornerShape(14.dp)
+    val action = if (playing) "Pause" else "Play"
+    Box(Modifier.fillMaxWidth().padding(start = 16.dp, end = 10.dp, top = 4.dp, bottom = 8.dp)) {
         Row(verticalAlignment = Alignment.Top) {
             Artwork(
-                ep.imageUrl, s.feed.title.ifBlank { ep.showTitle }, Modifier.size(art), RoundedCornerShape(14.dp),
+                ep.imageUrl, s.feed.title.ifBlank { ep.showTitle },
+                Modifier.padding(top = 4.dp).size(art).clip(artShape)
+                    .clickable(role = Role.Button, onClickLabel = action, onClick = onPlayPause)
+                    .semantics {
+                        contentDescription = "Episode artwork"
+                        if (current) stateDescription = if (playing) "Playing" else "Paused"
+                    },
+                artShape,
                 fallbackUrl = s.feed.imageUrl, size = ArtworkCache.LARGE,
             )
-            Spacer(Modifier.width(if (half) 12.dp else 16.dp))
+            Spacer(Modifier.width(if (half) 6.dp else 10.dp))
             Column(Modifier.weight(1f)) {
                 val title = MaterialTheme.typography.titleLarge
                 Text(
                     ep.title, style = if (half) title.copy(fontSize = 20.sp, lineHeight = 26.sp) else title,
-                    fontWeight = FontWeight.SemiBold, modifier = Modifier.semantics { heading() },
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp))
+                        .clickable(role = Role.Button, onClickLabel = action, onClick = onPlayPause)
+                        .semantics { heading() }
+                        .padding(horizontal = 6.dp, vertical = 4.dp),
                 )
-                Spacer(Modifier.height(6.dp))
+                Spacer(Modifier.height(2.dp))
                 Text(
                     Fmt.episodeDetailMeta(ep).joinToString(" · "), style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 6.dp),
                 )
             }
         }
@@ -236,7 +253,7 @@ private fun Progress(ep: Episode, current: Boolean, p: PlaybackStateUi) {
  * tiles share the row or the progress line above already says what's left.
  */
 @Composable
-private fun ActionRow(a: Actions, ep: Episode, current: Boolean, playing: Boolean) = BoxWithConstraints(Modifier.fillMaxWidth()) {
+private fun ActionRow(a: Actions, ep: Episode, current: Boolean, playing: Boolean, onPlayPause: () -> Unit) = BoxWithConstraints(Modifier.fillMaxWidth()) {
     val half = Split.isHalfPane(maxWidth.value)
     val tight = half || (ep.isAutoCached && maxWidth < 400.dp)
     val tile = if (tight) 52.dp else 64.dp
@@ -246,7 +263,7 @@ private fun ActionRow(a: Actions, ep: Episode, current: Boolean, playing: Boolea
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Button(
-            onClick = { a.play(ep) }, modifier = Modifier.weight(1f).heightIn(min = 56.dp),
+            onClick = onPlayPause, modifier = Modifier.weight(1f).heightIn(min = 56.dp),
             contentPadding = if (tight) PaddingValues(start = 10.dp, end = 14.dp) else PaddingValues(start = 16.dp, end = 20.dp),
         ) {
             Icon(if (playing) Icons.Rounded.Pause else Icons.Rounded.PlayArrow, null, Modifier.size(26.dp))
