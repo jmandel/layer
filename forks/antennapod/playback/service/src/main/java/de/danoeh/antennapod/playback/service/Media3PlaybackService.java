@@ -49,6 +49,7 @@ import de.danoeh.antennapod.playback.base.PlayerStatus;
 import de.danoeh.antennapod.playback.base.RewindAfterPauseUtils;
 import de.danoeh.antennapod.playback.cast.CastPlayerWrapper;
 import de.danoeh.antennapod.playback.service.internal.ExoPlayerUtils;
+import de.danoeh.antennapod.playback.service.internal.InsertedAudioStream;
 import de.danoeh.antennapod.playback.service.internal.MediaLibrarySessionCallback;
 import de.danoeh.antennapod.playback.service.internal.PlayableUtils;
 import de.danoeh.antennapod.playback.service.internal.SkipUtils;
@@ -121,6 +122,7 @@ public class Media3PlaybackService extends MediaLibraryService {
             }
         });
         initLoudnessEnhancer(exoPlayer.getAudioSessionId());
+        InsertedAudioStream.attach(exoPlayer);
         Player maybeCastPlayer = CastPlayerWrapper.wrap(exoPlayer, this);
         player = new ForwardingPlayer(maybeCastPlayer) {
             @Override
@@ -490,6 +492,7 @@ public class Media3PlaybackService extends MediaLibraryService {
             loudnessEnhancer.release();
             loudnessEnhancer = null;
         }
+        InsertedAudioStream.attach(null);
         if (player != null) {
             player.removeListener(playerListener);
             player.release();

@@ -30,7 +30,7 @@ final class InsertedAudioStep {
             rules.expectedSeconds = Math.max(0, feedDurationMs) / 1000.0;
             AdRemover.Result result = AdRemover.process(file, rules);
             InsertedAudio.Plan plan = result.plan;
-            Log.i(TAG, file.getName() + ": " + plan + " (" + (System.currentTimeMillis() - t0) + " ms)");
+            Log.i(TAG, "download: " + file.getName() + ": " + plan + " (" + (System.currentTimeMillis() - t0) + " ms)");
             if (result.changed) {
                 List<String> spans = new ArrayList<>();
                 for (InsertedAudio.Span span : plan.cut) {

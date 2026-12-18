@@ -590,7 +590,7 @@
     <string name="pref_user_agent_sum">How AntennaPod identifies itself when refreshing podcasts, downloading and streaming episodes. Some podcasts insert fewer ads for a browser or for no user agent.</string>
     <string name="pref_user_agent_auto">None, then AntennaPod default if the server refuses</string>
     <string name="pref_remove_inserted_audio_title">Remove inserted audio</string>
-    <string name="pref_remove_inserted_audio_sum">After an MP3 download, cut ads the podcast host spliced into the file, when the file shows clearly where they are</string>
+    <string name="pref_remove_inserted_audio_sum">Cut ads the podcast host spliced into an MP3 episode, when the file shows clearly where they are. Downloads are cut once finished; a streamed episode is fetched whole and played cut</string>
     <string name="inserted_audio_removed">Removed %1$d inserted pieces, %2$d s in all: %3$s</string>
     <string name="inserted_audio_kept">Inserted audio not removed: %1$s</string>
     <string name="pref_user_agent_default">AntennaPod default</string>

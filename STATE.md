@@ -114,11 +114,17 @@
   reset-bounded pre/post-roll for Acast/art19 checked against the feed's
   duration; TLEN rewritten. Validated against 5-copy truth on 18 episodes:
   exact on simplecast and Omny, pre/post-roll only on Acast/art19, zero
-  programme frames cut); episode records carry `dur` and positions
+  programme frames cut). Streamed MP3s get the same cut: the episode is
+  fetched once into a cache file the player reads, analysed whole when
+  complete, and served as the cut file's bytes (playback holds up to 10 s
+  for the analysis, else starts uncut and reloads at the mapped position),
+  so streamed positions and duration are programme time like a cut
+  download. Episode records carry `dur` and positions
   only apply between files within ±60 s. Build: JDK 21, `./gradlew
   :app:assembleFreeDebug`. Unit tests cover the merge (incl. the duration
-  guard), sort keys, list ordering, the cutter and the user-agent fallback.
-  Ad removal and no-UA default not yet tried on a phone. The client gained
+  guard), sort keys, list ordering, the cutter, the stream fetch/serving
+  (chunked, seeks, resume) and the user-agent fallback. Ad removal (download
+  and stream) and no-UA default not yet tried on a phone. The client gained
   `LayerClient.batch` (provider method `batch`; falls back to per-record calls
   on an older layer app). Not yet verified on device.
 - [~] 5. Voice L — `forks/voice` (subtree of Voice 26.12.5, `dev.mandel.voice`,

@@ -177,9 +177,13 @@ public class ExoPlayerUtils {
             String uri = mediaItem.localConfiguration != null
                     ? mediaItem.localConfiguration.uri.toString() : "";
             if (uri.startsWith("http")) {
-                return new CacheDataSource.Factory()
+                DataSource.Factory cachedFactory = new CacheDataSource.Factory()
                         .setCache(simpleCache)
                         .setUpstreamDataSourceFactory(resolvingFactory);
+                if (UserPreferences.isRemoveInsertedAudio()) {
+                    return InsertedAudioStream.factory(context, mediaItem, cachedFactory, resolvingFactory);
+                }
+                return cachedFactory;
             }
             return resolvingFactory;
         }

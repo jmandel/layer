@@ -138,6 +138,22 @@ public final class InsertedAudio {
             return s;
         }
 
+        /**
+         * The time in the cut file of [seconds] in the original: minus the cut spans before it; a
+         * time inside a span maps to where the span was (the programme right after it).
+         */
+        public double programmeSeconds(double seconds) {
+            double t = seconds;
+            for (Span x : cut) {
+                if (seconds >= x.startSeconds + x.seconds) {
+                    t -= x.seconds;
+                } else if (seconds > x.startSeconds) {
+                    t -= seconds - x.startSeconds;
+                }
+            }
+            return t;
+        }
+
         @Override
         public String toString() {
             String by = rule == null ? "" : " [" + rule + "]";

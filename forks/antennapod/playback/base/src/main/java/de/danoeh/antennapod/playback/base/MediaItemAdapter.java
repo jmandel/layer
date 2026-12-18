@@ -38,6 +38,8 @@ public class MediaItemAdapter {
     public static final String KEY_PLAYED = "dev.mandel.antennapod.PLAYED";
     public static final String KEY_POSITION_MS = "dev.mandel.antennapod.POSITION_MS";
     public static final String KEY_DURATION_MS = "dev.mandel.antennapod.DURATION_MS";
+    // Fork: the stored duration, for inserted-audio removal on streams (LAYER.md, "Streaming").
+    public static final String KEY_FEED_DURATION_MS = "dev.mandel.antennapod.FEED_DURATION_MS";
 
     /**
      * Create a basic media item without attached metadata.
@@ -100,6 +102,7 @@ public class MediaItemAdapter {
         Bundle requestExtras = new Bundle();
         if (!playable.localFileAvailable() && playable instanceof FeedMedia) {
             FeedMedia feedMedia = (FeedMedia) playable;
+            requestExtras.putInt(KEY_FEED_DURATION_MS, feedMedia.getDuration());
             if (feedMedia.getItem() != null && feedMedia.getItem().getFeed() != null) {
                 FeedPreferences prefs = feedMedia.getItem().getFeed().getPreferences();
                 if (prefs != null && !TextUtils.isEmpty(prefs.getUsername())

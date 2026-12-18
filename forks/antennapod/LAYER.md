@@ -9,9 +9,10 @@ Upstream AntennaPod 3.13.0 (`git subtree`, squashed) with these additions:
   User-Agent header, retried once with AntennaPod's if the server refuses.
   Simplecast (NYT, Freakonomics, NPR) then serves the file without ads.
   Applies to feed refreshes, downloads, images and streaming (below).
-- **Inserted-audio removal**: after an MP3 download, ads the host spliced into
-  the file are cut out when the stream shows unambiguously where they are
-  (below). Settings → Downloads → Remove inserted audio, on by default.
+- **Inserted-audio removal**: ads the host spliced into an MP3 are cut out
+  when the stream shows unambiguously where they are (below): from a download
+  once it finishes, and from a streamed episode before it is played.
+  Settings → Downloads → Remove inserted audio, on by default, covers both.
 - **Position-sync guard**: synced positions carry the duration of the file they
   were measured in and only apply to a file of about the same length.
 - **Media browser progress**: episode items from the media browser carry
@@ -33,6 +34,8 @@ AntennaPod needs JDK 21 and its own Gradle (9.x, AGP 9). From `forks/antennapod`
 To measure the cutter on files: `javac -d out layer/adcut/src/main/java/dev/mandel/antennapod/adcut/*.java`,
 then `java -cp out dev.mandel.antennapod.adcut.Main [--expected SECONDS] FILE...` (prints the plan)
 or `... Main [--expected SECONDS] cut IN OUT`; `--expected` is the feed's duration.
+`... Main [--expected SECONDS] stream URL DIR [USER-AGENT]` runs the streaming path
+(`StreamCache`) on a URL and writes what the player would be served to `DIR/served.mp3`.
 
 Debug builds are the ones to install. Like every layer app, each APK is
 re-signed with the layer key plus its rotation lineage by the
@@ -51,8 +54,9 @@ New, fork-only:
 | `layer/sync/` | The sync bridge (Kotlin, package `dev.mandel.antennapod.layer`): `LayerSync` (passes, triggers, applying changes), `Merge.kt` (three-way merge, sort keys; pure, unit-tested), `Store.kt` (record ids, per-collection base files), `LayerSyncQueue` (hook, below), `Screens` (on-screen sync). |
 | `layer/fork.gradle` | Application id, app name, provider authority, minSdk 29 (the client library's), debug signing for release (re-signed by the plugin anyway), and the `:layer:sync` dependency. |
 | `net/common/.../UserAgentChoiceInterceptor.java` | The user-agent setting and its fallback (application interceptor + `Apply` network interceptor); test `UserAgentChoiceInterceptorTest` |
-| `layer/adcut/` | Inserted-audio removal, plain Java (no Android): `Mp3Stream` (frame parser), `InsertedAudio` (the heuristic), `XingTag`, `Id3`, `AdRemover` (atomic rewrite), `Main` (command line for measuring); `AdRemoverTest` |
+| `layer/adcut/` | Inserted-audio removal, plain Java (no Android): `Mp3Stream` (frame parser), `InsertedAudio` (the heuristic), `XingTag`, `Id3`, `CutLayout` (the cut file as pieces), `AdRemover` (atomic rewrite), `StreamFile` / `StreamCache` (streamed episodes), `Main` (command line for measuring); `AdRemoverTest`, `StreamFileTest` |
 | `net/download/service/.../episode/InsertedAudioStep.java` | Runs `AdRemover` on a finished download and words the download-log line |
+| `playback/service/.../internal/InsertedAudioStream.java` | The media3 `DataSource` that serves streamed MP3s from `StreamFile`, and the reload when an analysis lands after playback started; test `InsertedAudioStreamTest` |
 | `LAYER.md` | This file. |
 
 Upstream files touched (each a line or a few):
@@ -68,8 +72,9 @@ Upstream files touched (each a line or a few):
 | `ui/i18n/res/values/strings.xml` | English strings for both settings and the download-log lines (no translations) |
 | `net/download/service/build.gradle`, `.../MediaDownloadedHandler.java` | depends on `:layer:adcut`; runs `InsertedAudioStep` with the feed's duration before size and duration are read, puts its line into the download result |
 | `app/.../DownloadLogDetailsDialog.java` | shows a successful download's detail line (what was cut) |
-| `playback/service/.../ExoPlayerUtils.java`, `playback/service/build.gradle`, `gradle/libs.versions.toml` | streaming goes through `OkHttpDataSource` on AntennaPod's OkHttp client (without its HTTP cache), so it gets the user-agent setting, proxy and fallback; adds `media3-datasource-okhttp` |
-| `playback/base/.../MediaItemAdapter.java` | progress extras on browse items (next section) |
+| `playback/service/.../ExoPlayerUtils.java`, `playback/service/build.gradle`, `gradle/libs.versions.toml` | streaming goes through `OkHttpDataSource` on AntennaPod's OkHttp client (without its HTTP cache), so it gets the user-agent setting, proxy and fallback; adds `media3-datasource-okhttp`; with inserted-audio removal on, http media go through `InsertedAudioStream` (depends on `:layer:adcut`) |
+| `playback/service/.../Media3PlaybackService.java` | `InsertedAudioStream.attach(exoPlayer)` in `onCreate`, `attach(null)` in `onDestroy` (+ import) |
+| `playback/base/.../MediaItemAdapter.java` | progress extras on browse items (next section); `KEY_FEED_DURATION_MS` request extra on streamed items |
 
 ## User agent
 
@@ -108,7 +113,8 @@ fsync, rename. `MediaDownloadedHandler` runs it before it measures size and
 duration, so FeedMedia gets the new values; the download log entry (Downloads →
 log → entry) says what was cut, e.g. `Removed 4 inserted pieces, 508 s in all:
 0:00 +137.6 s (frames 0-5269), …`, or why candidates were left alone. Logcat
-tag `InsertedAudio` has every decision with its timing.
+tag `InsertedAudio` has every decision with its timing (`download: …` lines; streams
+log `stream: …`).
 
 Parser (`Mp3Stream`): skips an ID3v2 tag, finds the first frame as a chain of
 three valid headers, follows frame lengths (MPEG 1/2/2.5 Layer III, CRC),
@@ -250,6 +256,83 @@ ads carry 45-48 % LAME padding against the programme's 0.1-5.6 %, reset at
 each piece and never change flags, so rule 3 applies; megaphone shows no
 reservoir-free runs and few resets, and its fingerprint candidates are
 single odd frames, so nothing is cut there.
+
+## Streaming
+
+A streamed MP3 gets the same cut as a download, from the same code, and the
+player only ever plays bytes that were analysed.
+
+How it works (`StreamFile`, `StreamCache`, `InsertedAudioStream`):
+
+- When the player opens an http(s) episode (setting on, not casting), the
+  whole file is fetched once, at full speed, into
+  `cache/adcut-stream/<sha256(url)[0:16]>.part`, renamed `.mp3` when
+  complete. The player reads that file through a media3 `DataSource`; it
+  never reads the network itself for an MP3 handled here, so its range
+  requests (seeks) only move where it reads in the file, and a read past
+  what has arrived waits for it. Every byte played is a byte the analysis
+  sees, and the analysis is one sequential pass that seeks can't disturb.
+- After the first ID3 tag plus 68 KiB the start is checked like
+  `Mp3Stream.parse` would; anything it doesn't take (M4A, Ogg, Layer II,
+  VBRI, an ID3 tag over 32 MiB) is cancelled and played the usual way
+  (AntennaPod's cached OkHttp source), and the URL is remembered as such.
+- When the file is complete it is analysed exactly like a download
+  (`AdRemover.analyze`: CHAP/CTOC/SYLT/ETCO refuse, the 25 % and span
+  limits, the feed-duration check). The feed duration is FeedMedia's duration
+  when the item is built (`KEY_FEED_DURATION_MS`), kept per URL in a `.feed`
+  file the first time it is non-zero, so the length the player later stores
+  doesn't feed back into the check. The total is the file's exact sample
+  count (VBR and CBR alike), not a Content-Length estimate.
+- If spans are cut, the player is served the cut file: `CutLayout` maps it
+  onto the fetched file (ID3 tag with TLEN rewritten, Xing/Info frame
+  rewritten, kept frame ranges, trailing tags), the very pieces
+  `AdRemover.write` writes for a download. ExoPlayer sees an ordinary
+  shorter MP3: duration, seeking (Xing TOC or constant bitrate) and
+  positions are in programme time.
+- Start: the player's first `open` waits up to 10 s for the verdict
+  (buffering). If it lands, playback starts on the cut file, so a pre-roll
+  is never heard. If not, playback starts on the file as fetched, and when
+  the verdict lands with cuts the player is reloaded on the cut file at
+  `Plan.programmeSeconds(position)` (inside a span: the programme after
+  it); `InsertedAudio` logs `reloading cut at …`. Measured on woodear (one
+  location, AntennaPod's agent): Cautionary Tales (Omny, 50 MB) complete and
+  analysed in 8.2 s, Cooking Issues (Acast, 62 MB) in 4.5 s; analysis
+  ~0.2 s of that.
+- A fetch that drops is resumed (3 tries) with a range request starting
+  64 KiB before the end of what was fetched (a first request that fails is
+  not retried: the episode is played the usual way); those bytes must come back
+  unchanged and the total length the same, else the fetch fails (a host
+  that stitched a different file for the new request). A failed fetch gives
+  no verdict: the player keeps the file as fetched and reads the network
+  from where it ends.
+- One fetch at a time: starting another episode cancels an unfinished
+  fetch (its `.part` is deleted). The three most recently used complete
+  files are kept, so pausing, resuming or coming back to an episode needs no
+  new fetch and gets the same bytes and verdict.
+
+Measured on the two real streams above, with a separate "download" fetch of
+the same URL right after: both fetches returned identical bytes, the stream
+path cut the same spans as the download path (Cautionary Tales: 4 spans,
+426.1 s, reservoir rule; Cooking Issues: pre-roll 121.8 s + post-roll
+81.6 s, reset rule with the feed's 3677 s), and the bytes served to the
+player equal the download cutter's output file byte for byte.
+
+Positions and sync: a streamed episode that is cut plays, saves and syncs
+positions in programme time and stores the programme duration, the same
+timeline as a cut download on the other phone, so the `dur` guard passes
+and positions line up. When the two copies were stitched differently and
+only one could be cut (an Acast mid-roll is never cut; different ad
+lengths), the durations differ and the guard keeps each phone's own
+position, as for two downloads. During an uncut start (verdict later than
+10 s) positions are those of the stitched file until the reload maps them;
+starting from a saved programme position in the stitched file can replay
+up to the pre-roll's length.
+
+Costs and limits: the whole episode is fetched even if only a minute is
+played (AntennaPod's mobile-streaming confirmation still applies), and a
+seek far ahead in the first seconds waits for the fetch to get there. The
+cache holds up to three episodes (~50-150 MB) beside AntennaPod's own 100 MB
+streaming cache. Casting is untouched.
 
 ## Position-sync guard
 
@@ -424,13 +507,19 @@ Conflicts can only be in the upstream files listed above. Then check:
   Omny ads exactly (unless they exceed 25 % of the file), and only the
   pre/post-roll of Acast and art19 (mid-rolls stay; when ads are encoded like
   the programme nothing is cut). Megaphone and libsyn ads stay in. Files with
-  ID3 chapters are left alone. A stream (not downloaded) episode keeps its
-  ads.
-- Rule 3 trusts the feed's duration. If an episode was streamed before it
-  was downloaded, FeedMedia may already hold the stitched length; then the
-  check is weaker (it can only veto, so at worst the rule's own limits apply).
-- Inserted-audio removal and the no-User-Agent default are not yet tested on a
-  phone (only unit tests and the corpus on woodear).
+  ID3 chapters are left alone. Streams get the same cut (see Streaming),
+  except when casting.
+- The feed-duration check reads FeedMedia's duration, which AntennaPod
+  overwrites with the length of the file it last played. After a cut stream
+  that is the programme length (fine for a later download). After an uncut
+  play (setting off, a refused plan, a version without stream cutting) it is
+  the stitched length, and then any cut over 30 s is vetoed for that episode,
+  on download and on a stream whose `.feed` file is gone.
+- Inserted-audio removal (download and stream) and the no-User-Agent default
+  are not yet tested on a phone (only unit tests, Robolectric for the stream
+  `DataSource`, and the corpus and two real streams on woodear). On device,
+  check: the start hold, the reload when the verdict is late, and seeking
+  in a cut stream.
 - The position guard only compares durations: two files of the same length
   with ads in different places would still exchange positions.
 - No in-app sync status or link to the layer's Trash yet.
