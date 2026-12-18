@@ -102,6 +102,33 @@ public class StreamingMp3AnalyzerTest {
     }
 
     @Test
+    public void rule1KeepsEarlierSpansWhileTheNextAdIsStillArriving() {
+        byte[] pre = new Builder().id3("TIT2")
+                .run(AD_RES, AdRemoverTest.framesFor(30), 0, 0).build();
+        byte[] p1 = new Builder().run(PROG, AdRemoverTest.framesFor(300), 129, 129).build();
+        byte[] mid = new Builder().run(AD_RES, AdRemoverTest.framesFor(60), 0, 0).build();
+        byte[] p2 = new Builder().run(PROG, AdRemoverTest.framesFor(300), 129, 129).build();
+        long totalLen = (long) pre.length + p1.length + mid.length + p2.length;
+
+        List<EditMap> updates = new ArrayList<>();
+        StreamingMp3Analyzer a = new StreamingMp3Analyzer(
+                new InsertedAudio.Rules(), totalLen, true, (m, p) -> updates.add(m));
+        feedInChunks(a, pre, 4096);
+        feedInChunks(a, p1, 4096);
+        assertEquals(1, a.editMap().activeSpans.size());
+        for (int part = 1; part <= 4; part++) {
+            feedInChunks(a, slice(mid, mid.length * (part - 1) / 4, mid.length * part / 4), 4096);
+            assertEquals("pre-roll retracted with " + part + "/4 of the mid-roll fetched",
+                    1, a.editMap().activeSpans.size());
+        }
+        feedInChunks(a, slice(p2, 0, p2.length / 10), 4096);
+        assertEquals(2, a.editMap().activeSpans.size());
+        for (EditMap m : updates) {
+            assertFalse("no update may drop the pre-roll", m.activeSpans.isEmpty());
+        }
+    }
+
+    @Test
     public void rule2FingerprintDetectsBeforeEof() {
         byte[] pre = new Builder().id3("TIT2").run(AD_FP, AdRemoverTest.framesFor(30), 0, 300).build();
         byte[] p1 = new Builder().run(PROG, AdRemoverTest.framesFor(300), 0, 129).build();

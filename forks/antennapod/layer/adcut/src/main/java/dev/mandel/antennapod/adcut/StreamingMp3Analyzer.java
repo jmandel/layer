@@ -540,6 +540,7 @@ public final class StreamingMp3Analyzer {
             return null;
         }
         List<int[]> runs = new ArrayList<>();
+        int openFrom = closedLimit;
         int i = first;
         while (i < n) {
             if (index.mainDataBeginAt(i) != 0) {
@@ -572,6 +573,8 @@ public final class StreamingMp3Analyzer {
                     }
                     runs.add(new int[] {a, b});
                 }
+            } else {
+                openFrom = Math.min(openFrom, a);
             }
             i = Math.max(b, a + 1);
         }
@@ -591,7 +594,7 @@ public final class StreamingMp3Analyzer {
         }
         // Check outside resets across closed prefix [first, closedLimit)
         int outsideZeros = 0;
-        for (int k = first + 1; k < closedLimit; k++) {
+        for (int k = first + 1; k < openFrom; k++) {
             if (index.mainDataBeginAt(k) == 0) {
                 outsideZeros++;
             }
@@ -603,7 +606,7 @@ public final class StreamingMp3Analyzer {
                 }
             }
         }
-        int progFrames = (closedLimit - first) - inRuns;
+        int progFrames = (openFrom - first) - inRuns;
         // Require at least ~15 s of programme frames to confirm programme uses the bit reservoir
         if (progFrames < 500) {
             return null;
