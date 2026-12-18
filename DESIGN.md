@@ -22,7 +22,9 @@ what's verified, and the linked docs go deeper.
   patch stays easy to rebase.
 - **Instant, honest UI.** Our own apps answer every tap within a frame, show what
   they already know before refetching, and never flash blank or black; the
-  rules and review checklist are in [docs/UX_MANIFESTO.md](docs/UX_MANIFESTO.md).
+  rules and review checklist are in [docs/UX_MANIFESTO.md](docs/UX_MANIFESTO.md),
+  and the shared visual grammar, custom vector iconography, and adaptive launcher
+  family live in [docs/VISUAL_LANGUAGE.md](docs/VISUAL_LANGUAGE.md).
 
 ## Shape
 
