@@ -27,7 +27,7 @@ Merging is last-writer-wins per field.
 | `tools/` | Desktop helpers (e.g. logo fetching) and the end-to-end sync test |
 | `forks/` | Forked third-party apps with layer support (each keeps its upstream license) |
 | `skills/` | Agent skills, e.g. `skills/phone-transfer` (adb playbook for adding or replacing a phone, incl. joining it to the layer) |
-| `apps/` | Our own apps that don't use the layer yet, kept here so they can grow into it: `apps/dingdong` (DingDong alerts, and Nightstand, which reads AntennaPod L's media browser) |
+| `apps/` | Our own apps that don't use the layer yet, kept here so they can grow into it: `apps/dingdong` (DingDong alerts) and `apps/nightstand` (Nightstand screensaver, which reads AntennaPod L's media browser) |
 
 [DESIGN.md](DESIGN.md) covers the design; [docs/ADAPTERS.md](docs/ADAPTERS.md) explains how to add an app. [STATE.md](STATE.md) tracks what's
 built and verified.

@@ -172,17 +172,17 @@
   minimal autofill. Go + JVM tests; approvals phone↔phone, phone→woodear,
   woodear→phone and revoke-with-rotation verified on two emulators
   (2026-12-11); installed on both phones.
-- [ ] 10. `apps/dingdong` — DingDong (alerts, quiet during Do Not Disturb and
-  Bedtime) and Nightstand, moved here from github.com/jmandel/dingdong with
-  their history (2026-12-12). Neither uses the layer yet. Nightstand reads
+- [ ] 10. `apps/dingdong` and `apps/nightstand` — DingDong (alerts, quiet during Do Not Disturb and
+  Bedtime) and Nightstand (screensaver), moved here from github.com/jmandel/dingdong with
+  their history (2026-12-12) and promoted to separate top-level apps. Neither uses the layer yet. Nightstand reads
   played state, position and duration live from AntennaPod L's media browser
   extras (paged, 100 per page); emulator-verified with a debug-only
-  `files/fake-headphones` flag. Build: `cd apps/dingdong && ./gradlew
-  :app:assembleDebug :nightstand:assembleDebug`.
+  `files/fake-headphones` flag. Build: `cd apps/dingdong && ./gradlew :app:assembleDebug`
+  and `cd apps/nightstand && ./build.sh` (or `./gradlew assembleDebug`).
 - [~] 11. App signing — every app is signed with the layer key (EC P-256,
   `~/.config/layer-signing` on woodear) plus an APK v3 rotation lineage from
   the old debug key, by the `dev.mandel.layer-signing` Gradle plugin
-  (`tools/layer-signing`) in all four builds; builds fail without the key.
+  (`tools/layer-signing`) in all five builds; builds fail without the key.
   DingDong minSdk 26 → 28 (v3-only APKs). Emulator-verified 2026-12-12:
   updates in place in both orders (Layer first, Codes first), Keystore keys
   and data kept, `dev.mandel.layer.ACCESS` held across keys, debug-signed

@@ -17,4 +17,4 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "RegexAlerts"
-include(":app", ":nightstand")
+include(":app")

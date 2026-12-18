@@ -78,12 +78,13 @@ the usual place (`build/outputs/apk/...`).
 - If the key directory or a file in it is missing, the task fails and says
   what to restore. It never falls back to the debug key, and it empties its
   output first, so no stale APK is left behind.
-- Wiring, the same in all four builds: `includeBuild(".../tools/layer-signing")`
+- Wiring, the same in all five builds: `includeBuild(".../tools/layer-signing")`
   in `settings` `pluginManagement`, and `id("dev.mandel.layer-signing")` in each
   app module's `plugins` block:
   - `android/`: `:app` (Layer), `:totp` (Codes), `:pass` (Pass). `:vault` and
     `:client` are libraries.
-  - `apps/dingdong`: `:app` (DingDong), `:nightstand`.
+  - `apps/dingdong`: `:app` (DingDong).
+  - `apps/nightstand`: root project (Nightstand).
   - `forks/antennapod`: `:app` (in `app/build.gradle`'s `plugins`).
   - `forks/voice`: `:app`.
 - AGP still signs the intermediate APK with whatever its signing config says

@@ -142,13 +142,6 @@ Built with:
 - Material Design 3
 - 36 open-source notification sounds from akx/Notifications
 
-## Companion: Nightstand
-
-[`nightstand/`](nightstand/) is a screensaver for sleepless nights: turn on the
-Bose headphones and the newest unfinished Spilled Milk episode starts quietly
-through them. Tap to pause, double-tap forward 30 s, triple-tap back 10 s, or hold one finger
-still for half a second and slide sideways for volume (capped at 20% by default). See its README.
-
 ## License
 
 Open source - includes notification sounds from the akx/Notifications repository.

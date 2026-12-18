@@ -130,8 +130,10 @@ screensaver starts.
 
 ## Build and set up
 
-`build.sh` uses the repository’s Gradle wrapper, Android SDK 36 and the debug
-keystore. Gradle packages ML Kit’s digital ink recognizer into the APK.
+`build.sh` uses the Gradle wrapper (`./gradlew`), Android SDK 36, and the
+`dev.mandel.layer-signing` plugin (layer key + v3 rotation lineage; see
+[`../../docs/signing.md`](../../docs/signing.md)). Gradle packages ML Kit’s
+digital ink recognizer into the APK.
 
 ```bash
 ./build.sh

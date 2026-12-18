@@ -36,7 +36,7 @@ what's verified, and the linked docs go deeper.
 | client library | `android/client` | `LayerClient` (calls) and `LayerSession` (on-screen sync, change notifications); every app links it |
 | vault library | `android/vault` | Shared by Pass and Codes: per-device vault identity, prompts, approval flow, access card |
 | apps | `android/totp` (Codes), `android/pass` (Pass, test vault), `forks/antennapod` (AntennaPod L), `forks/voice` (Voice L) | |
-| other apps | `apps/dingdong` | Our apps that don't use the layer yet (DingDong, Nightstand) |
+| other apps | `apps/dingdong`, `apps/nightstand` | Our apps that don't use the layer yet (DingDong, Nightstand) |
 | desktop | `deploy/`, `tools/` | system unit for the keyless `layer serve`, user units for helpers, install and rollback scripts; helpers; the end-to-end sync test |
 
 ## Data model

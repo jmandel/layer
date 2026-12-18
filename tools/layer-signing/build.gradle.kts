@@ -2,7 +2,7 @@ plugins {
     `java-gradle-plugin`
 }
 
-// Four host builds with different Gradle versions build this plugin; keep their
+// Multiple host builds with different Gradle versions build this plugin; keep their
 // outputs apart so they don't recompile over each other.
 layout.buildDirectory.set(layout.projectDirectory.dir("build/gradle-${gradle.gradleVersion}"))
 
