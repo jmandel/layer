@@ -11,6 +11,7 @@ import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -85,6 +86,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -117,10 +119,11 @@ fun rememberMinute(): Long {
  * Home: the pill search, one compact controls row (Feeds | For You, then
  * sort + Tiles/List, or the Smart Cache pill), and the chosen pane. Typing
  * replaces both panes with search across shows and every episode.
+ * [detail] is what the right half shows when unfolded; its tile or row is marked.
  */
 @OptIn(FlowPreview::class)
 @Composable
-fun HomeScreen(a: Actions, bottom: PaddingValues) {
+fun HomeScreen(a: Actions, bottom: PaddingValues, detail: Screen? = null) {
     val vm = a.vm
     val home by a.c.homeState.collectAsState()
     val predictions by a.c.predictionsState.collectAsState()
@@ -164,7 +167,7 @@ fun HomeScreen(a: Actions, bottom: PaddingValues) {
 
         if (vm.searching) {
             val results by remember { a.c.observeSearch(vm.queryFlow.debounce(120), vm.filterFlow) }.collectAsState(SearchResults())
-            SearchList(a, results, home, now, bottom)
+            SearchList(a, results, home, now, bottom, detail)
             return@Column
         }
 
@@ -174,8 +177,15 @@ fun HomeScreen(a: Actions, bottom: PaddingValues) {
             label = "tab",
         ) { tab ->
             when (tab) {
-                HomeTab.FEEDS -> FeedsPane(a, home, now, bottom)
-                HomeTab.FOR_YOU -> ForYouPane(a, predictions, home.refresh.active || predictions.isRefreshing, now, bottom)
+                HomeTab.FEEDS -> FeedsPane(
+                    a, home, now, bottom,
+                    activeFeed = when (detail) {
+                        is Screen.Show -> detail.feedId
+                        is Screen.EpisodeDetail -> detail.feedId
+                        else -> null
+                    },
+                )
+                HomeTab.FOR_YOU -> ForYouPane(a, predictions, home.refresh.active || predictions.isRefreshing, now, bottom, detail)
             }
         }
     }
@@ -201,17 +211,23 @@ private fun FilterChips(vm: UiModel) {
 
 // ---- controls row ----
 
-/** Feeds | For You on the left; the current pane's own controls on the right. */
+/**
+ * Feeds | For You on the left; the current pane's own controls on the right.
+ * Under 380 dp (half a Fold, the narrowest phones) everything still fits one
+ * line: tighter segments, and Tiles/List as one button that shows what a tap
+ * switches to. Only the sort's label can give way, and only at large text.
+ */
 @Composable
-private fun ControlsRow(a: Actions, home: HomeState, p: PredictionsState) {
+private fun ControlsRow(a: Actions, home: HomeState, p: PredictionsState) = BoxWithConstraints(Modifier.fillMaxWidth()) {
     val vm = a.vm
+    val narrow = maxWidth < 380.dp
     Row(
         Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, top = 2.dp, bottom = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        SegPill(HomeTab.entries, vm.tab, { if (vm.tab != it) { a.tick(); vm.tab = it } }, label = { it.label }) { t, sel ->
+        SegPill(HomeTab.entries, vm.tab, { if (vm.tab != it) { a.tick(); vm.selectTab(it) } }, label = { it.label }, compact = narrow) { t, sel ->
             if (t == HomeTab.FOR_YOU) Icon(
-                Icons.Rounded.AutoAwesome, null, Modifier.padding(end = 6.dp).size(16.dp),
+                Icons.Rounded.AutoAwesome, null, Modifier.padding(end = if (narrow) 4.dp else 6.dp).size(16.dp),
                 tint = if (sel) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
             )
             Text(
@@ -219,10 +235,14 @@ private fun ControlsRow(a: Actions, home: HomeState, p: PredictionsState) {
                 color = if (sel) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
-        Spacer(Modifier.width(8.dp))
+        Spacer(Modifier.width(if (narrow) 6.dp else 8.dp))
         Row(Modifier.weight(1f), horizontalArrangement = Arrangement.End, verticalAlignment = Alignment.CenterVertically) {
             when (vm.tab) {
-                HomeTab.FEEDS -> {
+                HomeTab.FEEDS -> if (narrow) {
+                    SortChip(home.sortMode, Modifier.weight(1f, fill = false), narrow = true) { a.tick(); a.c.setFeedSortMode(it) }
+                    Spacer(Modifier.width(2.dp))
+                    ViewModeButton(home.viewMode) { a.tick(); a.c.setFeedViewMode(it) }
+                } else {
                     SortChip(home.sortMode) { a.tick(); a.c.setFeedSortMode(it) }
                     Spacer(Modifier.width(8.dp))
                     SegPill(FeedViewMode.entries, home.viewMode, { if (it != home.viewMode) { a.tick(); a.c.setFeedViewMode(it) } }, label = { it.label }, compact = true) { m, sel ->
@@ -232,8 +252,28 @@ private fun ControlsRow(a: Actions, home: HomeState, p: PredictionsState) {
                         )
                     }
                 }
-                HomeTab.FOR_YOU -> CachePill(p) { a.appSettings(focusSmartCache = true) }
+                HomeTab.FOR_YOU -> CachePill(p, short = narrow) { a.appSettings(focusSmartCache = true) }
             }
+        }
+    }
+}
+
+/** Tiles/List as one 42 dp tonal disc in a 48 dp target; the glyph is the view a tap switches to. */
+@Composable
+private fun ViewModeButton(mode: FeedViewMode, onChange: (FeedViewMode) -> Unit) {
+    val other = if (mode == FeedViewMode.TILES) FeedViewMode.LIST else FeedViewMode.TILES
+    Box(
+        Modifier.size(48.dp).clip(CircleShape).clickable(role = Role.Button) { onChange(other) },
+        contentAlignment = Alignment.Center,
+    ) {
+        Box(
+            Modifier.size(42.dp).clip(CircleShape).background(MaterialTheme.colorScheme.surfaceContainerHigh),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                if (other == FeedViewMode.TILES) Icons.Rounded.GridView else Icons.AutoMirrored.Rounded.ViewList,
+                "Show as ${other.label.lowercase()}", Modifier.size(20.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
         }
     }
 }
@@ -288,9 +328,9 @@ private fun <T> SegPill(
 
 /** "A–Z ▾": one tap opens the four sorts; the current one is checked. 48 dp touch target around a sleek 42 dp chip. */
 @Composable
-private fun SortChip(mode: FeedSortMode, onSort: (FeedSortMode) -> Unit) {
+private fun SortChip(mode: FeedSortMode, modifier: Modifier = Modifier, narrow: Boolean = false, onSort: (FeedSortMode) -> Unit) {
     var open by remember { mutableStateOf(false) }
-    Box {
+    Box(modifier) {
         Box(
             Modifier.heightIn(min = 48.dp).widthIn(min = 48.dp)
                 .clip(CircleShape)
@@ -300,12 +340,15 @@ private fun SortChip(mode: FeedSortMode, onSort: (FeedSortMode) -> Unit) {
         ) {
             Row(
                 Modifier.height(42.dp).clip(CircleShape).background(MaterialTheme.colorScheme.surfaceContainerHigh)
-                    .padding(start = 12.dp, end = 14.dp),
+                    .padding(start = if (narrow) 10.dp else 12.dp, end = if (narrow) 10.dp else 14.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Icon(Icons.AutoMirrored.Rounded.Sort, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
-                Spacer(Modifier.width(6.dp))
-                Text(mode.label, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurface, maxLines = 1)
+                Icon(Icons.AutoMirrored.Rounded.Sort, null, Modifier.size(if (narrow) 16.dp else 18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                Spacer(Modifier.width(if (narrow) 4.dp else 6.dp))
+                Text(
+                    mode.label, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis,
+                )
             }
         }
         DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
@@ -323,7 +366,7 @@ private fun SortChip(mode: FeedSortMode, onSort: (FeedSortMode) -> Unit) {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun FeedsPane(a: Actions, home: HomeState, now: Long, bottom: PaddingValues) {
+private fun FeedsPane(a: Actions, home: HomeState, now: Long, bottom: PaddingValues, activeFeed: String?) {
     val vm = a.vm
     if (home.feeds.isEmpty()) {
         LazyColumn(contentPadding = bottom, modifier = Modifier.fillMaxSize()) {
@@ -370,18 +413,19 @@ private fun FeedsPane(a: Actions, home: HomeState, now: Long, bottom: PaddingVal
         when (home.viewMode) {
             FeedViewMode.TILES -> BoxWithConstraints(Modifier.fillMaxSize()) {
                 val cols = Fmt.tileColumns(maxWidth.value)
+                val gap = Fmt.tileGap(maxWidth.value).dp
                 LazyVerticalGrid(
                     columns = GridCells.Fixed(cols), state = vm.feedGrid, modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 6.dp, bottom = bottom.calculateBottomPadding()),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp), verticalArrangement = Arrangement.spacedBy(14.dp),
+                    horizontalArrangement = Arrangement.spacedBy(gap), verticalArrangement = Arrangement.spacedBy(gap + 2.dp),
                 ) {
                     if (showAccess) item(key = "access", span = { GridItemSpan(maxLineSpan) }, contentType = "access") { AccessCard(a, Modifier) }
-                    items(home.feeds, key = { "t-" + it.id }, contentType = { "tile" }) { f -> FeedTile(a, f, Modifier.animateItem()) }
+                    items(home.feeds, key = { "t-" + it.id }, contentType = { "tile" }) { f -> FeedTile(a, f, Modifier.animateItem(), active = f.id == activeFeed) }
                 }
             }
             FeedViewMode.LIST -> LazyColumn(state = vm.feedList, contentPadding = bottom, modifier = Modifier.fillMaxSize()) {
                 if (showAccess) item(key = "access", contentType = "access") { AccessCard(a, Modifier.padding(horizontal = 12.dp, vertical = 6.dp)) }
-                items(home.feeds, key = { "f-" + it.id }, contentType = { "show" }) { f -> ShowRow(a, f, now, Modifier.animateItem()) }
+                items(home.feeds, key = { "f-" + it.id }, contentType = { "show" }) { f -> ShowRow(a, f, now, Modifier.animateItem(), active = f.id == activeFeed) }
             }
         }
     }
@@ -390,10 +434,12 @@ private fun FeedsPane(a: Actions, home: HomeState, now: Long, bottom: PaddingVal
 /**
  * A show in Tiles mode: big rounded art with a small unplayed count in the
  * corner, the title underneath (two lines at most). Presses sink slightly.
+ * The show open in the right half ([active]) wears a ring, set off from its
+ * art by a hairline of background so it reads on any cover.
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun FeedTile(a: Actions, f: Feed, modifier: Modifier = Modifier) {
+private fun FeedTile(a: Actions, f: Feed, modifier: Modifier = Modifier, active: Boolean = false) {
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
     val scale by animateFloatAsState(if (pressed) 0.95f else 1f, spring(dampingRatio = 0.6f, stiffness = 900f), label = "press")
@@ -406,14 +452,23 @@ private fun FeedTile(a: Actions, f: Feed, modifier: Modifier = Modifier) {
                 onClickLabel = "Open", onClick = { a.openShow(f.id) },
                 onLongClick = { a.tick(); a.showSettings(f.id) },
             )
-            .semantics { contentDescription = f.title + if (f.unplayedCount > 0) ", ${f.unplayedCount} unplayed" else "" },
+            .semantics {
+                contentDescription = f.title + if (f.unplayedCount > 0) ", ${f.unplayedCount} unplayed" else ""
+                if (active) selected = true
+            },
     ) {
         Box(Modifier.fillMaxWidth().aspectRatio(1f)) {
             Artwork(f.imageUrl, f.title, Modifier.fillMaxSize(), shape = TileShape, size = ArtworkCache.TILE)
-            if (f.unplayedCount > 0) CountBadge(f.unplayedCount, Modifier.align(Alignment.TopEnd).padding(6.dp), onArt = true)
+            if (active) Box(
+                Modifier.fillMaxSize()
+                    .border(3.dp, MaterialTheme.colorScheme.primary, TileShape)
+                    .border(5.dp, MaterialTheme.colorScheme.background, TileShape),
+            )
+            if (f.unplayedCount > 0) CountBadge(f.unplayedCount, Modifier.align(Alignment.TopEnd).padding(if (active) 8.dp else 6.dp), onArt = true)
         }
         Text(
-            f.title, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurface,
+            f.title, style = MaterialTheme.typography.bodyMedium,
+            color = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
             maxLines = 2, overflow = TextOverflow.Ellipsis,
             modifier = Modifier.padding(start = 2.dp, end = 2.dp, top = 6.dp, bottom = 2.dp),
         )
@@ -479,7 +534,7 @@ private fun AccessCard(a: Actions, modifier: Modifier) = OutlinedCard(modifier.f
 }
 
 @Composable
-private fun SearchList(a: Actions, r: SearchResults, home: HomeState, now: Long, bottom: PaddingValues) {
+private fun SearchList(a: Actions, r: SearchResults, home: HomeState, now: Long, bottom: PaddingValues, detail: Screen?) {
     val feedsById = remember(home.feeds) { home.feeds.associateBy { it.id } }
     val playing = rememberNowPlaying(a.c)
     val display by a.c.episodeDisplayPrefs.collectAsState()
@@ -493,7 +548,7 @@ private fun SearchList(a: Actions, r: SearchResults, home: HomeState, now: Long,
                 )
             }
         }
-        items(r.feeds, key = { "sf-" + it.id }, contentType = { "show" }) { f -> ShowRow(a, f, now) }
+        items(r.feeds, key = { "sf-" + it.id }, contentType = { "show" }) { f -> ShowRow(a, f, now, active = detail == Screen.Show(f.id)) }
         if (r.episodes.isNotEmpty()) {
             item(key = "eps", contentType = "header") {
                 Text(
@@ -508,6 +563,7 @@ private fun SearchList(a: Actions, r: SearchResults, home: HomeState, now: Long,
                     loading = playing.loading,
                     subtitle = listOf(feed?.title ?: ep.showTitle, Fmt.episodeMeta(ep, now, display = display)).filter { it.isNotBlank() }.joinToString(" · "),
                     selecting = false, selected = false, onSelect = null, fromShow = false,
+                    active = detail == Screen.EpisodeDetail(ep.feedId, ep.id),
                 )
             }
         }
@@ -516,7 +572,7 @@ private fun SearchList(a: Actions, r: SearchResults, home: HomeState, now: Long,
 
 /** Archived shows: out of the main list, still synced; long-press or tap restores. */
 @Composable
-fun ArchivedScreen(a: Actions, bottom: PaddingValues) {
+fun ArchivedScreen(a: Actions, bottom: PaddingValues, detail: Screen? = null) {
     val archived by a.c.archivedFeeds.collectAsState()
     val now = rememberMinute()
     Column(Modifier.fillMaxSize()) {
@@ -534,7 +590,7 @@ fun ArchivedScreen(a: Actions, bottom: PaddingValues) {
             LazyColumn(contentPadding = bottom, modifier = Modifier.fillMaxWidth().weight(1f)) {
                 items(archived, key = { it.id }) { f ->
                     TwoLineRow(
-                        title = f.title, subtitle = Fmt.showSubtitle(f, now),
+                        title = f.title, subtitle = Fmt.showSubtitle(f, now), active = detail == Screen.Show(f.id),
                         onClick = { a.openShow(f.id) }, onLongClick = { a.showSettings(f.id) },
                         leading = { m -> Artwork(f.imageUrl, f.title, m) },
                     ) {

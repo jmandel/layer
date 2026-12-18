@@ -522,8 +522,11 @@ object Fmt {
         FeedSortMode.UNPLAYED -> "Most unplayed"
     }
 
-    /** Tiles grid: 3 columns on a phone, 5 on an unfolded Fold (~670 dp), at most 8 on big screens. */
+    /** Tiles grid: 3 columns on a phone or half an unfolded Fold (~336 dp), 5 at ~670 dp, at most 8 on big screens. */
     fun tileColumns(widthDp: Float): Int = (widthDp / 128f).toInt().coerceIn(3, 8)
+
+    /** Space between tiles: half a Fold gives up 2 dp so its three stay close to cover-screen size (~97 dp). */
+    fun tileGap(widthDp: Float): Float = if (Split.isHalfPane(widthDp)) 10f else 12f
 
     private const val GIB = 1024L * 1024L * 1024L
     private const val MIB = 1024L * 1024L
@@ -548,6 +551,13 @@ object Fmt {
         s.isRunning -> "Caching… · " + cacheUsage(s.usedBytes, s.budgetBytes)
         s.cachedCount == 0 -> "Nothing cached yet · " + budget(s.budgetBytes)
         else -> "${count(s.cachedCount)} cached · " + cacheUsage(s.usedBytes, s.budgetBytes)
+    }
+
+    /** [cachePill] for a narrow controls row: "1.8 / 5 GB", "Caching…", "Cache off". */
+    fun cachePillShort(s: PredictiveCacheStatus): String = when {
+        !s.enabled -> "Cache off"
+        s.isRunning -> "Caching…"
+        else -> cacheUsage(s.usedBytes, s.budgetBytes)
     }
 
     /** Under the storage bar: "14 episodes · 1.8 / 5 GB". */

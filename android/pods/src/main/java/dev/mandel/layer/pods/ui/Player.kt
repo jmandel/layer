@@ -145,15 +145,14 @@ private fun PlaybackStateUi.duration(): Long = if (durationMs > 0) durationMs el
 internal val DockMaxWidth = 720.dp
 
 /** Where visible content starts and ends in both deck rows: art and speed pill on the left, time left and sleep on the right. */
-private val DeckEdge = 16.dp
+private val DeckEdge = DeckMetrics.EDGE.dp
 
 /** Every control in the deck's second row is this tall, so all their centres share one line. */
 private val ControlsHeight = 56.dp
 
-/** The narrowest a deck control's touch target gets. */
-private val DeckTouch = 48.dp
+/** How wide a deck control's touch target is. */
+private val DeckTouch = DeckMetrics.TOUCH.dp
 
-private val PlayWidth = 64.dp
 private val PlayHeight = 52.dp
 
 /** Text that centres on its glyphs: no font padding, no leftover line height above or below. */
@@ -163,13 +162,14 @@ private fun TextStyle.opticallyCentred(): TextStyle = copy(
 )
 
 /**
- * The persistent player deck, docked under every screen: the same two rows on
- * the cover screen and unfolded. What's playing (tap opens the full player),
+ * The persistent player deck, docked under every screen (unfolded, under the
+ * right half): the same two rows everywhere, sized by [DeckMetrics]. What's
+ * playing (tap opens the full player, which has the scrubber),
  * then speed · −10 ⏯ +30 · sleep. Play sits dead centre (the two flanks have
  * equal weight, whatever is in them), so either thumb reaches it and it never
  * moves.
  *
- * 126 dp at default text size: 2 hairline + 8 + 52 info + 2 + 56 controls + 6.
+ * 126 dp tall at default text size: 2 hairline + 8 + 52 info + 2 + 56 controls + 6.
  * The 48 dp art and 52 dp play pill sit 2 dp inside their rows, so the eye sees
  * 10 dp above the art, 6 dp between the rows and 8 dp below play.
  *
@@ -207,16 +207,9 @@ fun MiniPlayer(a: Actions, p: PlaybackStateUi) {
             else ProgressHairline(pos, dur)
             Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
                 BoxWithConstraints(Modifier.widthIn(max = DockMaxWidth).fillMaxWidth()) {
-                    // Transport spacing gives way first on a narrow cover, so a flank keeps room for two 48 dp targets.
-                    val buttons = PlayWidth + DeckTouch * 2
-                    val gap = ((maxWidth - DeckTouch * 4 - buttons) / 2).coerceIn(8.dp, 12.dp)
-                    // What one flank has to itself; larger text needs more of it.
-                    val flank = (maxWidth - buttons - gap * 2) / 2
-                    // A pill with an icon is 40 dp plus its words.
-                    val undoLabel = if (flank >= DeckEdge + 40.dp + 68.dp * fontScale) "Undo skip" else "Undo"
-                    val undoIcon = flank >= DeckEdge + 40.dp + 34.dp * fontScale
-                    val sleepPill = 40.dp + (if (sleepLeft.length <= 3) 30.dp else 48.dp) * fontScale
-                    val sleepStacked = flank < sleepPill + if (canDismiss) DeckTouch else DeckEdge
+                    val m = DeckMetrics.of(maxWidth.value)
+                    val undoLabel = if (m.undoSkipFits(fontScale)) "Undo skip" else "Undo"
+                    val undoIcon = m.undoIconFits(fontScale)
                     Column(Modifier.fillMaxWidth().padding(top = 8.dp, bottom = 6.dp)) {
                         DeckInfo(a, ep, show, p.feed?.imageUrl, subtitle, remaining, loading)
                         Spacer(Modifier.height(2.dp))
@@ -224,17 +217,17 @@ fun MiniPlayer(a: Actions, p: PlaybackStateUi) {
                             Box(Modifier.weight(1f).fillMaxHeight(), contentAlignment = Alignment.CenterStart) {
                                 SpeedOrUndo(a, p.speed, undo, undoLabel, undoIcon)
                             }
-                            DeckTransport(a, playing, gap)
+                            DeckTransport(a, playing, m)
                             Row(
                                 Modifier.weight(1f).fillMaxHeight(),
                                 horizontalArrangement = Arrangement.End, verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                // Weighted, so dismiss is measured first and always keeps its full target.
+                                // Weighted, so dismiss is measured first and always keeps its target.
                                 if (!canDismiss || sleeping) SleepButton(
-                                    a, sleepLeft, sleepStacked, end = if (canDismiss) 0.dp else DeckEdge,
+                                    a, sleepLeft, m.sleepStacked(sleepLeft, canDismiss, fontScale), m.tight, end = if (canDismiss) 0.dp else DeckEdge,
                                     modifier = Modifier.weight(1f, fill = false),
                                 )
-                                if (canDismiss) DismissButton(a)
+                                if (canDismiss) DismissButton(a, if (sleeping) m.dismissWidth.dp else DeckTouch)
                             }
                         }
                     }
@@ -282,11 +275,11 @@ private fun DeckInfo(
 
 /** −10, ⏯, +30: the same width whatever is playing, so it stays centred between the flanks. */
 @Composable
-private fun DeckTransport(a: Actions, playing: Boolean, gap: Dp) = Row(
-    Modifier.fillMaxHeight(), horizontalArrangement = Arrangement.spacedBy(gap), verticalAlignment = Alignment.CenterVertically,
+private fun DeckTransport(a: Actions, playing: Boolean, m: DeckMetrics) = Row(
+    Modifier.fillMaxHeight(), horizontalArrangement = Arrangement.spacedBy(m.gap.dp), verticalAlignment = Alignment.CenterVertically,
 ) {
     DeckIconButton(Icons.Rounded.Replay10, "Back 10 seconds", 30.dp, MaterialTheme.colorScheme.onSurface) { a.tick(); a.c.skipBackward(10_000L) }
-    PlayPauseButton(a, playing)
+    PlayPauseButton(a, playing, m.playWidth.dp)
     DeckIconButton(Icons.Rounded.Forward30, "Forward 30 seconds", 30.dp, MaterialTheme.colorScheme.onSurface) { a.tick(); a.c.skipForward(30_000L) }
 }
 
@@ -323,10 +316,11 @@ private fun SpeedOrUndo(a: Actions, speed: Float, undo: Boolean, undoLabel: Stri
  * Sleep timer: a bare moon, or a tonal pill counting down while one runs.
  * [stacked] puts the countdown under the moon, for a flank too narrow for the
  * pill (a cover screen also holding dismiss, or large text). [end] is the space
- * right of the pill; the bare moon needs none, see [DeckIconButton].
+ * right of the pill; the bare moon needs none, see [DeckIconButton]. [tight]
+ * trims the pill's padding to fit half a Fold.
  */
 @Composable
-private fun SleepButton(a: Actions, left: String, stacked: Boolean, end: Dp, modifier: Modifier) {
+private fun SleepButton(a: Actions, left: String, stacked: Boolean, tight: Boolean, end: Dp, modifier: Modifier) {
     val open: () -> Unit = { a.tick(); a.vm.overlay = Overlay.SleepTimer }
     val description = if (left.isEmpty()) "Sleep timer" else "Sleep timer, $left left"
     val align = if (end > 0.dp) Alignment.CenterEnd else Alignment.Center
@@ -348,15 +342,15 @@ private fun SleepButton(a: Actions, left: String, stacked: Boolean, end: Dp, mod
         }
         else -> DeckPill(
             left, description, MaterialTheme.colorScheme.secondaryContainer, MaterialTheme.colorScheme.onSecondaryContainer,
-            align = align, modifier = modifier, end = end, icon = Icons.Rounded.Bedtime, onClick = open,
+            align = align, modifier = modifier, end = end, icon = Icons.Rounded.Bedtime, tight = tight, onClick = open,
         )
     }
 }
 
 /** The × has more air in its 24 dp box than the moon does; 1 dp right puts both on the same edge. */
 @Composable
-private fun DismissButton(a: Actions) = DeckIconButton(
-    Icons.Rounded.Close, "Dismiss player", 24.dp, MaterialTheme.colorScheme.onSurfaceVariant, Modifier.offset(x = 1.dp),
+private fun DismissButton(a: Actions, width: Dp) = DeckIconButton(
+    Icons.Rounded.Close, "Dismiss player", 24.dp, MaterialTheme.colorScheme.onSurfaceVariant, Modifier.offset(x = 1.dp), width,
 ) { a.tick(); a.c.dismissMiniPlayer() }
 
 /**
@@ -365,14 +359,16 @@ private fun DismissButton(a: Actions) = DeckIconButton(
  * in, and its own ~4 dp margin lands the visible shape on [DeckEdge].
  */
 @Composable
-private fun DeckIconButton(icon: ImageVector, description: String, size: Dp, tint: Color, modifier: Modifier = Modifier, onClick: () -> Unit) {
+private fun DeckIconButton(
+    icon: ImageVector, description: String, size: Dp, tint: Color, modifier: Modifier = Modifier, width: Dp = DeckTouch, onClick: () -> Unit,
+) {
     val touch = remember { MutableInteractionSource() }
     Box(
-        modifier.width(DeckTouch).fillMaxHeight()
+        modifier.width(width).fillMaxHeight()
             .clickable(interactionSource = touch, indication = null, role = Role.Button, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
-        Box(Modifier.size(DeckTouch).clip(CircleShape).indication(touch, LocalIndication.current), contentAlignment = Alignment.Center) {
+        Box(Modifier.size(width).clip(CircleShape).indication(touch, LocalIndication.current), contentAlignment = Alignment.Center) {
             Icon(icon, description, Modifier.size(size), tint = tint)
         }
     }
@@ -398,20 +394,20 @@ private fun DeckTarget(
     ) { content(touch) }
 }
 
-/** A 36 dp pill centred in a [DeckTarget]. */
+/** A 36 dp pill centred in a [DeckTarget]; [tight] takes 6 dp off its chrome (see [DeckMetrics]). */
 @Composable
 private fun DeckPill(
     text: String, description: String, container: Color, content: Color, align: Alignment,
-    modifier: Modifier = Modifier, start: Dp = 0.dp, end: Dp = 0.dp, icon: ImageVector? = null, onClick: () -> Unit,
+    modifier: Modifier = Modifier, start: Dp = 0.dp, end: Dp = 0.dp, icon: ImageVector? = null, tight: Boolean = false, onClick: () -> Unit,
 ) = DeckTarget(description, align, modifier, start, end, onClick) { touch ->
     Row(
         Modifier.height(36.dp).widthIn(min = 48.dp).clip(CircleShape).background(container)
-            .indication(touch, LocalIndication.current).padding(horizontal = 10.dp),
+            .indication(touch, LocalIndication.current).padding(horizontal = if (tight) 8.dp else 10.dp),
         horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically,
     ) {
         if (icon != null) {
-            Icon(icon, null, Modifier.size(16.dp), tint = content)
-            Spacer(Modifier.width(4.dp))
+            Icon(icon, null, Modifier.size(if (tight) 15.dp else 16.dp), tint = content)
+            Spacer(Modifier.width(if (tight) 3.dp else 4.dp))
         }
         Text(
             text, style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum").opticallyCentred(),
@@ -432,20 +428,21 @@ private fun ProgressHairline(pos: State<Long>, dur: Long) {
 }
 
 /**
- * ⏸/▶ as a filled 64 × 52 dp pill in a target the full height of the row. The glyph is what a tap does *now*.
+ * ⏸/▶ as a filled 64 × 52 dp pill (56 wide on half a Fold) in a target the full height of the row.
+ * The glyph is what a tap does *now*.
  * Loading progress is owned exclusively by the deck's single 2 dp hairline + status text.
  */
 @Composable
-private fun PlayPauseButton(a: Actions, playing: Boolean) {
+private fun PlayPauseButton(a: Actions, playing: Boolean, width: Dp) {
     // The whole box takes the tap; only the pill inside it ripples.
     val touch = remember { MutableInteractionSource() }
     Box(
-        Modifier.width(PlayWidth).fillMaxHeight()
+        Modifier.width(width).fillMaxHeight()
             .clickable(interactionSource = touch, indication = null, role = Role.Button) { a.togglePlayPause() },
         contentAlignment = Alignment.Center,
     ) {
         Box(
-            Modifier.size(width = PlayWidth, height = PlayHeight).clip(CircleShape)
+            Modifier.size(width = width, height = PlayHeight).clip(CircleShape)
                 .background(MaterialTheme.colorScheme.primary)
                 .indication(touch, LocalIndication.current),
             contentAlignment = Alignment.Center,

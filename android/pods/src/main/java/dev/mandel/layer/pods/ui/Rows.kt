@@ -81,10 +81,10 @@ fun rememberNowPlaying(c: PodsController): NowPlaying {
 
 /** A show in List mode (and in search): art, title, activity line, unplayed count. Tap opens it. */
 @Composable
-fun ShowRow(a: Actions, f: Feed, now: Long, modifier: Modifier = Modifier) {
+fun ShowRow(a: Actions, f: Feed, now: Long, modifier: Modifier = Modifier, active: Boolean = false) {
     val sub = Fmt.showSubtitle(f, now)
     TwoLineRow(
-        title = f.title, subtitle = sub, modifier = modifier,
+        title = f.title, subtitle = sub, modifier = modifier, active = active,
         description = f.title + (if (f.unplayedCount > 0) ", ${f.unplayedCount} unplayed" else "") + ", $sub",
         onClick = { a.openShow(f.id) }, onLongClick = { a.tick(); a.showSettings(f.id) }, onClickLabel = "Open",
         leading = { m -> Artwork(f.imageUrl, f.title, m) },
@@ -247,17 +247,19 @@ fun EpisodeRow(
     interactive: Boolean = true,
     /** This is the current episode and a play is in flight (connecting, probing, buffering). */
     loading: Boolean = false,
+    /** Its page is open in the right half. */
+    active: Boolean = false,
 ) {
     val snippet = if (display.descriptionLines > 0) rememberSnippet(ep.summary) else ""
     TwoLineRow(
         title = ep.title, subtitle = subtitle, modifier = modifier,
-        tinted = selected, dim = ep.played && !current,
+        tinted = selected, active = active, dim = ep.played && !current,
         description = "${ep.title}, $subtitle, ${Fmt.offline(ep)}",
         onClick = {
             when {
                 !interactive -> {}
                 selecting && onSelect != null -> onSelect()
-                else -> a.openEpisode(ep)
+                else -> a.openEpisode(ep.feedId, ep.id, besideHome = !fromShow)
             }
         },
         onLongClick = if (interactive) ({ a.episodeSheet(ep, fromShow) }) else null,

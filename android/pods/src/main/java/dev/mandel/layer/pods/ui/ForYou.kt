@@ -51,7 +51,7 @@ import dev.mandel.layer.pods.model.PredictionsState
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun ForYouPane(a: Actions, p: PredictionsState, refreshing: Boolean, now: Long, bottom: PaddingValues) {
+fun ForYouPane(a: Actions, p: PredictionsState, refreshing: Boolean, now: Long, bottom: PaddingValues, detail: Screen? = null) {
     val playing = rememberNowPlaying(a.c)
     val pullState = rememberPullToRefreshState()
     PullToRefreshBox(
@@ -80,7 +80,10 @@ fun ForYouPane(a: Actions, p: PredictionsState, refreshing: Boolean, now: Long, 
             items(p.predictions, key = { "p-" + it.episode.mediaId }, contentType = { "prediction" }) { pe ->
                 val ep = pe.episode
                 val current = playing.isCurrent(ep)
-                PredictionRow(a, pe, current, current && playing.playing, current && playing.loading, ep.progressFraction, Modifier.animateItem())
+                PredictionRow(
+                    a, pe, current, current && playing.playing, current && playing.loading, ep.progressFraction, Modifier.animateItem(),
+                    active = detail == Screen.EpisodeDetail(ep.feedId, ep.id),
+                )
             }
             if (p.predictions.isNotEmpty()) item(key = "hint", contentType = "hint") {
                 Text(
@@ -94,7 +97,9 @@ fun ForYouPane(a: Actions, p: PredictionsState, refreshing: Boolean, now: Long, 
 }
 
 @Composable
-private fun PredictionRow(a: Actions, p: PredictedEpisode, current: Boolean, playing: Boolean, loading: Boolean, fraction: Float, modifier: Modifier) {
+private fun PredictionRow(
+    a: Actions, p: PredictedEpisode, current: Boolean, playing: Boolean, loading: Boolean, fraction: Float, modifier: Modifier, active: Boolean,
+) {
     val ep = p.episode
     val reasonColor = MaterialTheme.colorScheme.primary
     val show = p.feed.title.ifBlank { ep.showTitle }
@@ -106,9 +111,9 @@ private fun PredictionRow(a: Actions, p: PredictedEpisode, current: Boolean, pla
         if (show != p.reason.trim()) append(show)
     }
     TwoLineRow(
-        title = ep.title, subtitle = Fmt.predictionLine(p), subtitleStyled = styled, modifier = modifier,
+        title = ep.title, subtitle = Fmt.predictionLine(p), subtitleStyled = styled, modifier = modifier, active = active,
         description = "${ep.title}, ${Fmt.predictionLine(p)}, ${Fmt.offline(ep)}",
-        onClick = { a.openEpisode(ep) },
+        onClick = { a.openEpisode(ep.feedId, ep.id, besideHome = true) },
         onLongClick = { a.episodeSheet(ep, fromShow = false, predicted = true) },
         onClickLabel = "Open episode",
         leading = { m -> Artwork(ep.imageUrl, show, m, fallbackUrl = p.feed.imageUrl) },
@@ -122,16 +127,17 @@ private fun PredictionRow(a: Actions, p: PredictedEpisode, current: Boolean, pla
     }
 }
 
-/** "14 cached · 1.8 / 5 GB" in the controls row; one tap opens Smart Cache settings. 48 dp touch target. */
+/** "14 cached · 1.8 / 5 GB" in the controls row ([short]: "1.8 / 5 GB"); one tap opens Smart Cache settings. 48 dp touch target. */
 @Composable
-fun CachePill(p: PredictionsState, modifier: Modifier = Modifier, onClick: () -> Unit) {
+fun CachePill(p: PredictionsState, modifier: Modifier = Modifier, short: Boolean = false, onClick: () -> Unit) {
     val s = p.cacheStatus
-    val text = Fmt.cachePill(s)
+    val text = if (short) Fmt.cachePillShort(s) else Fmt.cachePill(s)
+    val spoken = Fmt.cachePill(s)
     Box(
         modifier.heightIn(min = 48.dp).widthIn(min = 48.dp)
             .clip(CircleShape)
             .clickable(onClickLabel = "Smart Cache settings", onClick = onClick)
-            .semantics { contentDescription = "Smart Cache, $text" },
+            .semantics { contentDescription = "Smart Cache, $spoken" },
         contentAlignment = Alignment.Center,
     ) {
         Row(

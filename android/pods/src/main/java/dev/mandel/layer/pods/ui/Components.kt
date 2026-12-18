@@ -78,6 +78,7 @@ import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
@@ -231,6 +232,8 @@ fun TwoLineRow(
     /** Styled stand-in for [subtitle] (For You colours the predictor's reason). */
     subtitleStyled: AnnotatedString? = null,
     tinted: Boolean = false,
+    /** Open in the other half of the unfolded screen: the selected-control colour, so it never reads as multi-select. */
+    active: Boolean = false,
     dim: Boolean = false,
     description: String? = null,
     onClick: () -> Unit,
@@ -243,8 +246,15 @@ fun TwoLineRow(
 ) {
     Column(
         modifier.fillMaxWidth()
-            .background(if (tinted) MaterialTheme.colorScheme.surfaceContainerHigh else Color.Transparent)
+            .background(
+                when {
+                    tinted -> MaterialTheme.colorScheme.surfaceContainerHigh
+                    active -> MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f)
+                    else -> Color.Transparent
+                },
+            )
             .combinedClickable(onClick = onClick, onLongClick = onLongClick, onClickLabel = onClickLabel)
+            .then(if (active) Modifier.semantics { selected = true } else Modifier)
             .then(if (description != null) Modifier.semantics { contentDescription = description } else Modifier),
     ) {
         Row(
@@ -258,7 +268,7 @@ fun TwoLineRow(
             Column(Modifier.weight(1f).alpha(if (dim) 0.62f else 1f)) {
                 Text(
                     title, style = MaterialTheme.typography.bodyLarge,
-                    fontWeight = if (tinted) FontWeight.SemiBold else FontWeight.Normal,
+                    fontWeight = if (tinted || active) FontWeight.SemiBold else FontWeight.Normal,
                     maxLines = 1, overflow = TextOverflow.Ellipsis,
                 )
                 if (subtitleStyled != null) Text(

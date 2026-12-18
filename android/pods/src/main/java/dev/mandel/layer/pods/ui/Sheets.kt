@@ -310,13 +310,13 @@ fun ShowSettingsSheet(a: Actions, feedId: String) {
             else SheetItem(Icons.Rounded.Archive, "Archive", "Hide from the list; keeps syncing") {
                 a.c.setFeedArchived(feedId, true)
                 a.dismiss()
-                if ((a.vm.top as? Screen.Show)?.feedId == feedId) a.vm.back()
+                a.vm.onFeedRemoved(feedId)
                 a.snack("Archived ${s.feed.title}", "Undo") { a.c.setFeedArchived(feedId, false) }
             }
             SheetItem(Icons.Rounded.Delete, "Unsubscribe", tint = MaterialTheme.colorScheme.error) {
                 a.c.unsubscribeFeed(feedId)
                 a.dismiss()
-                if ((a.vm.top as? Screen.Show)?.feedId == feedId) a.vm.back()
+                a.vm.onFeedRemoved(feedId)
                 a.snack("Unsubscribed from ${s.feed.title}", "Undo") { a.c.restoreFeed(feedId) }
             }
 
@@ -462,7 +462,7 @@ fun AppSettingsSheet(a: Actions, focusSmartCache: Boolean = false) {
                 if (home.archivedCount > 0) "${Fmt.count(home.archivedCount)} archived" else "None archived",
             ) {
                 a.dismiss()
-                a.vm.open(Screen.Archived)
+                a.vm.openArchived()
             }
             DownloadsItem(a)
 

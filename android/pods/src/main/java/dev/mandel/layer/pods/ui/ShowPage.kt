@@ -7,6 +7,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -89,10 +90,13 @@ import kotlinx.coroutines.withContext
  * an unconditional refresh if empty, showing at most one progress indicator
  * (the 2 dp hairline over existing episodes, or a single centered spinner
  * while empty).
+ *
+ * Unfolded, beside its list there's nothing to go back to ([showBack] false);
+ * beside an episode of its own, that row is marked ([openEpisode]).
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun ShowScreen(a: Actions, feedId: String, bottom: PaddingValues) {
+fun ShowScreen(a: Actions, feedId: String, bottom: PaddingValues, showBack: Boolean = true, openEpisode: String? = null) {
     val state by remember(feedId) { a.c.observeShow(feedId) }.collectAsState(initial = remember(feedId) { a.c.peekShow(feedId) })
     val now = rememberNowPlaying(a.c)
     val display by a.c.episodeDisplayPrefs.collectAsState()
@@ -149,6 +153,7 @@ fun ShowScreen(a: Actions, feedId: String, bottom: PaddingValues) {
             s = s,
             feedId = feedId,
             searchOpen = searchOpen,
+            showBack = showBack,
             onToggleSearch = {
                 if (searchOpen) closeSearch() else searchOpen = true
             },
@@ -251,7 +256,7 @@ fun ShowScreen(a: Actions, feedId: String, bottom: PaddingValues) {
                         a, ep, s.feed.imageUrl, s.feed.title, minute, now.isCurrent(ep), now.playing, display,
                         selecting = selecting, selected = selecting && ep.id in vm.selected,
                         onSelect = { a.tick(); vm.toggleSelect(feedId, ep.id) }, fromShow = true,
-                        loading = now.loading,
+                        loading = now.loading, active = ep.id == openEpisode,
                     )
                 }
             }
@@ -336,19 +341,27 @@ private fun ShowHeader(
     s: ShowDetailState?,
     feedId: String,
     searchOpen: Boolean,
+    showBack: Boolean,
     onToggleSearch: () -> Unit,
-) {
+) = BoxWithConstraints(Modifier.fillMaxWidth()) {
     val vm = a.vm
     val selecting = vm.selecting && vm.selectionFeed == feedId
+    // Half a Fold gives the title the room: smaller art beside ←, and the same 48 dp row with or without it.
+    val half = Split.isHalfPane(maxWidth.value)
+    val art = when {
+        !showBack -> 48.dp
+        half -> 40.dp
+        else -> 56.dp
+    }
     Row(
-        Modifier.fillMaxWidth().statusBarsPadding().padding(start = 4.dp, end = 4.dp, top = 4.dp, bottom = 8.dp),
+        Modifier.fillMaxWidth().statusBarsPadding().padding(start = if (showBack) 4.dp else 16.dp, end = 4.dp, top = 4.dp, bottom = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        IconButton(onClick = { if (searchOpen && !selecting) onToggleSearch() else vm.back() }) {
+        if (showBack) IconButton(onClick = { if (searchOpen && !selecting) onToggleSearch() else vm.back() }) {
             Icon(Icons.AutoMirrored.Rounded.ArrowBack, "Back")
         }
-        if (s != null) Artwork(s.feed.imageUrl, s.feed.title, Modifier.size(56.dp))
-        Spacer(Modifier.width(12.dp))
+        if (s != null) Artwork(s.feed.imageUrl, s.feed.title, Modifier.size(art))
+        Spacer(Modifier.width(if (showBack && half) 10.dp else 12.dp))
         Column(Modifier.weight(1f)) {
             Text(
                 s?.feed?.title ?: "", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold,

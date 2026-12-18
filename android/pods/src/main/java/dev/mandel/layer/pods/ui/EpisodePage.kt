@@ -65,7 +65,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.fromHtml
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import dev.mandel.layer.pods.art.ArtworkCache
 import dev.mandel.layer.pods.model.Chapter
 import dev.mandel.layer.pods.model.DownloadState
@@ -88,9 +90,13 @@ private sealed interface Load {
  * title, every fact, one row of actions with ▶/⏸ first (left thumb), chapters
  * (tap to play from there) and the full show notes with live links (and
  * timestamps that seek). Rows open this page; only explicit ▶ buttons play.
+ *
+ * [beside] is the left half when unfolded. Next to Home there's no ← (the list
+ * is right there), only the show to tap; next to its own show, whose header
+ * already says all of that, the page starts straight with the episode.
  */
 @Composable
-fun EpisodeScreen(a: Actions, feedId: String, episodeId: String, bottom: PaddingValues) {
+fun EpisodeScreen(a: Actions, feedId: String, episodeId: String, bottom: PaddingValues, beside: Screen? = null) {
     // Seed synchronously from memory so Frame 0 already draws art, title, metadata & summary (zero null flash).
     val initial = remember(feedId, episodeId) {
         a.c.peekEpisode(feedId, episodeId)?.let { Load.Ready(it) } ?: Load.Loading
@@ -101,14 +107,15 @@ fun EpisodeScreen(a: Actions, feedId: String, episodeId: String, bottom: Padding
     // Play state comes from the same flow as the bottom bar, so the page and the bar flip in the same frame.
     val playback by a.c.playbackState.collectAsState()
 
-    Column(Modifier.fillMaxSize()) {
+    Column(Modifier.fillMaxSize().statusBarsPadding()) {
         val ready = load as? Load.Ready
-        TopBar(a, feedId, ready?.s)
+        if (beside !is Screen.Show) TopBar(a, feedId, episodeId, ready?.s, showBack = beside == null)
         when (val l = load) {
             Load.Loading -> PaneState("Loading episode…", "", Modifier.fillMaxWidth().weight(1f), spinner = true)
             Load.Missing -> PaneState(
                 "Episode not found", "It may have left the feed or the show was removed.", Modifier.fillMaxWidth().weight(1f),
-                action = "Go to show", onAction = { a.openShowFromEpisode(feedId) },
+                // Unfolded there's no page worth keeping on the right, so the show itself takes its place.
+                action = "Go to show", onAction = { if (beside == null) a.openShowFromEpisode(feedId, episodeId) else a.openShow(feedId) },
             )
             is Load.Ready -> Body(a, l.s, playback, bottom)
         }
@@ -116,16 +123,17 @@ fun EpisodeScreen(a: Actions, feedId: String, episodeId: String, bottom: Padding
 }
 
 @Composable
-private fun TopBar(a: Actions, feedId: String, s: EpisodeDetailState?) {
+private fun TopBar(a: Actions, feedId: String, episodeId: String, s: EpisodeDetailState?, showBack: Boolean) {
     Row(
-        Modifier.fillMaxWidth().statusBarsPadding().padding(start = 4.dp, end = 12.dp, top = 4.dp, bottom = 4.dp),
+        // Without ←, the show's art (6 dp inside its tap target) lines up with the 16 dp content below.
+        Modifier.fillMaxWidth().padding(start = if (showBack) 4.dp else 10.dp, end = 12.dp, top = 4.dp, bottom = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        IconButton(onClick = { a.vm.back() }) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, "Back") }
+        if (showBack) IconButton(onClick = { a.vm.back() }) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, "Back") }
         val title = s?.feed?.title?.takeIf { it.isNotBlank() } ?: s?.episode?.showTitle.orEmpty()
         Row(
             Modifier.weight(1f).heightIn(min = 48.dp).clip(RoundedCornerShape(12.dp))
-                .clickable(onClickLabel = "Open show", role = Role.Button) { a.openShowFromEpisode(feedId) }
+                .clickable(onClickLabel = "Open show", role = Role.Button) { a.openShowFromEpisode(feedId, episodeId) }
                 .padding(horizontal = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -165,20 +173,29 @@ private fun Body(a: Actions, s: EpisodeDetailState, playback: PlaybackStateUi, b
     }
 }
 
-/** Art beside the full title and every fact; the art grows on the unfolded screen. */
+/** Art beside the full title and every fact. The art grows with the page; on half a Fold it shrinks so the title keeps ~200 dp. */
 @Composable
-private fun Header(s: EpisodeDetailState) {
+private fun Header(s: EpisodeDetailState) = BoxWithConstraints(Modifier.fillMaxWidth()) {
     val ep = s.episode
-    BoxWithConstraints(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
-        val art = if (maxWidth >= 560.dp) 168.dp else 112.dp
+    val half = Split.isHalfPane(maxWidth.value)
+    val art = when {
+        maxWidth >= 592.dp -> 168.dp
+        half -> 92.dp
+        else -> 112.dp
+    }
+    Box(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
         Row(verticalAlignment = Alignment.Top) {
             Artwork(
                 ep.imageUrl, s.feed.title.ifBlank { ep.showTitle }, Modifier.size(art), RoundedCornerShape(14.dp),
                 fallbackUrl = s.feed.imageUrl, size = ArtworkCache.LARGE,
             )
-            Spacer(Modifier.width(16.dp))
+            Spacer(Modifier.width(if (half) 12.dp else 16.dp))
             Column(Modifier.weight(1f)) {
-                Text(ep.title, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold, modifier = Modifier.semantics { heading() })
+                val title = MaterialTheme.typography.titleLarge
+                Text(
+                    ep.title, style = if (half) title.copy(fontSize = 20.sp, lineHeight = 26.sp) else title,
+                    fontWeight = FontWeight.SemiBold, modifier = Modifier.semantics { heading() },
+                )
                 Spacer(Modifier.height(6.dp))
                 Text(
                     Fmt.episodeDetailMeta(ep).joinToString(" · "), style = MaterialTheme.typography.bodyMedium,
@@ -209,9 +226,13 @@ private fun Progress(ep: Episode, current: Boolean, p: PlaybackStateUi) {
  * ▶/⏸ first and widest (left thumb), then download state and played, each a
  * 48 dp target with its label. Playback loading progress is owned exclusively
  * by the persistent MiniPlayer bar underneath (One Indicator Per Fact).
+ * On half a Fold the tiles tighten to 52 dp, and ▶ drops its time when three
+ * tiles share the row or the progress line above already says what's left.
  */
 @Composable
-private fun ActionRow(a: Actions, ep: Episode, current: Boolean, playing: Boolean) {
+private fun ActionRow(a: Actions, ep: Episode, current: Boolean, playing: Boolean) = BoxWithConstraints(Modifier.fillMaxWidth()) {
+    val half = Split.isHalfPane(maxWidth.value)
+    val tile = if (half) 52.dp else 64.dp
     val pair = listOf(ep.feedId to ep.id)
     Row(
         Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
@@ -219,57 +240,62 @@ private fun ActionRow(a: Actions, ep: Episode, current: Boolean, playing: Boolea
     ) {
         Button(
             onClick = { a.play(ep) }, modifier = Modifier.weight(1f).heightIn(min = 56.dp),
-            contentPadding = PaddingValues(start = 16.dp, end = 20.dp),
+            contentPadding = if (half) PaddingValues(start = 10.dp, end = 14.dp) else PaddingValues(start = 16.dp, end = 20.dp),
         ) {
             Icon(if (playing) Icons.Rounded.Pause else Icons.Rounded.PlayArrow, null, Modifier.size(26.dp))
-            Spacer(Modifier.width(8.dp))
+            Spacer(Modifier.width(if (half) 6.dp else 8.dp))
             val label = Fmt.playLabel(ep, current, playing)
-            val extra = if (!playing && ep.isInProgress) Fmt.left(ep) else if (!playing && !current) Fmt.words(ep.effectiveDurationMs) else ""
+            val extra = when {
+                playing || half && (ep.isAutoCached || ep.isInProgress) -> ""
+                ep.isInProgress -> Fmt.left(ep)
+                !current -> Fmt.words(ep.effectiveDurationMs)
+                else -> ""
+            }
             Text(listOf(label, extra).filter { it.isNotBlank() }.joinToString(" · "), style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
         Spacer(Modifier.width(8.dp))
-        DownloadAction(a, ep, pair)
-        if (ep.played) ActionTile(Icons.Rounded.RadioButtonUnchecked, "Unplayed") { a.markPlayed(ep, false) }
-        else ActionTile(Icons.Rounded.CheckCircle, "Played") { a.markPlayed(ep, true) }
+        DownloadAction(a, ep, pair, tile)
+        if (ep.played) ActionTile(Icons.Rounded.RadioButtonUnchecked, "Unplayed", tile) { a.markPlayed(ep, false) }
+        else ActionTile(Icons.Rounded.CheckCircle, "Played", tile) { a.markPlayed(ep, true) }
     }
 }
 
 /** Download → Queued / percent (tap cancels) → Keep (Smart Cache copy) / Delete, or Retry. Same ring and icons as the rows. */
 @Composable
-private fun DownloadAction(a: Actions, ep: Episode, pair: List<Pair<String, String>>) {
+private fun DownloadAction(a: Actions, ep: Episode, pair: List<Pair<String, String>>, tile: Dp) {
     when {
         ep.downloadState == DownloadState.DOWNLOADING || ep.downloadState == DownloadState.QUEUED ->
             ActionTile(
-                Icons.Rounded.Close, if (ep.downloadState == DownloadState.QUEUED) "Queued" else Fmt.percent(ep.downloadProgress), "Cancel download",
+                Icons.Rounded.Close, if (ep.downloadState == DownloadState.QUEUED) "Queued" else Fmt.percent(ep.downloadProgress), tile, "Cancel download",
                 ring = { DownloadRing(ep.downloadState, ep.downloadProgress, Modifier.size(36.dp)) },
             ) { a.cancelDownload(ep) }
         ep.isAutoCached -> {
-            ActionTile(Icons.Rounded.PushPin, "Keep", "Keep download, Smart Cache won't remove it") { a.pin(ep) }
-            ActionTile(Icons.Rounded.Delete, "Remove", "Remove from cache") { a.deleteDownload(ep) }
+            ActionTile(Icons.Rounded.PushPin, "Keep", tile, "Keep download, Smart Cache won't remove it") { a.pin(ep) }
+            ActionTile(Icons.Rounded.Delete, "Remove", tile, "Remove from cache") { a.deleteDownload(ep) }
         }
         ep.downloadState == DownloadState.DOWNLOADED ->
-            ActionTile(Icons.Rounded.Delete, "Delete", "Delete download") { a.deleteDownload(ep) }
+            ActionTile(Icons.Rounded.Delete, "Delete", tile, "Delete download") { a.deleteDownload(ep) }
         ep.downloadState == DownloadState.FAILED ->
-            ActionTile(Icons.Rounded.Refresh, "Retry", "Retry download", tint = MaterialTheme.colorScheme.error) {
+            ActionTile(Icons.Rounded.Refresh, "Retry", tile, "Retry download", tint = MaterialTheme.colorScheme.error) {
                 a.tick(); a.c.retryDownload(ep.feedId, ep.id)
             }
-        else -> ActionTile(Icons.Rounded.Download, if (ep.fileSizeBytes > 0) Fmt.bytes(ep.fileSizeBytes) else "Download", "Download") {
+        else -> ActionTile(Icons.Rounded.Download, if (ep.fileSizeBytes > 0) Fmt.bytes(ep.fileSizeBytes) else "Download", tile, "Download") {
             a.tick(); a.c.enqueueDownloads(pair); a.snack("Downloading…")
         }
     }
 }
 
-/** An icon in a tonal disc over a short label: 64 dp wide, comfortably over 48 dp tall. */
+/** An icon in a tonal disc over a short label: at least [width] wide, comfortably over 48 dp tall. */
 @Composable
 private fun ActionTile(
-    icon: ImageVector, label: String, description: String = label,
+    icon: ImageVector, label: String, width: Dp, description: String = label,
     tint: Color = MaterialTheme.colorScheme.onSecondaryContainer,
     /** Drawn round the icon, inside the disc (download progress). */
     ring: (@Composable () -> Unit)? = null,
     onClick: () -> Unit,
 ) {
     Column(
-        Modifier.widthIn(min = 64.dp).heightIn(min = 56.dp).clip(RoundedCornerShape(12.dp))
+        Modifier.widthIn(min = width).heightIn(min = 56.dp).clip(RoundedCornerShape(12.dp))
             .clickable(role = Role.Button, onClick = onClick)
             .semantics { contentDescription = description }
             .padding(horizontal = 4.dp, vertical = 4.dp),

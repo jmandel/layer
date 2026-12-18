@@ -137,7 +137,7 @@ Size by available window width (`maxWidth >= 600.dp` = Medium), never by device 
 | Two-pane list/detail split | Single pane | Activates at `>= 664 dp` (`24×2` gutters + `>= 280 dp` list + `16 dp` gap + `>= 320 dp` detail; fits `673 dp` unfolded Fold, collapses cleanly in split-screen) |
 | Minimum interactive target | `48 × 48 dp` | `48 × 48 dp` |
 
-Per-app unfolded behavior: **Codes** stays a centered single column (`maxWidth = 560 dp`) so TOTP digits keep predictable vertical scan alignment; **DingDong** centers controls (`maxWidth = 480 dp`); **Pass**, **Layer**, and **Pods** use two-pane list/detail or two-pane player layouts when width and height allow; **Nightstand** recalculates clock size and drift bounds.
+Per-app unfolded behavior: **Codes** stays a centered single column (`maxWidth = 560 dp`) so TOTP digits keep predictable vertical scan alignment; **DingDong** centers controls (`maxWidth = 480 dp`); **Pass** and **Layer** use two-pane list/detail layouts when width and height allow; **Pods** splits exactly 50/50 at `>= 664 dp` with a `1 dp` `outlineVariant` hinge line (shows | episodes, then episodes | episode), keeps cover-screen `12/16 dp` rails inside each `~336 dp` half, docks the player under the right half only, and marks the open row with `secondaryContainer`; **Nightstand** recalculates clock size and drift bounds.
 
 ### Shape grammar
 

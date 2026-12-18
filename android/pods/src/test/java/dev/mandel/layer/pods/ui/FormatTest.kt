@@ -120,6 +120,7 @@ class FormatTest {
     }
 
     @Test fun tileColumns() {
+        assertEquals(3, Fmt.tileColumns(336.25f)) // half an unfolded Fold
         assertEquals(3, Fmt.tileColumns(360f)) // small phone still gets 3
         assertEquals(3, Fmt.tileColumns(411f)) // Pixel-class phone
         assertEquals(5, Fmt.tileColumns(673f)) // unfolded Fold
@@ -152,6 +153,11 @@ class FormatTest {
         assertEquals("Caching… · 1.8 / 5 GB", Fmt.cachePill(s.copy(isRunning = true)))
         assertEquals("Nothing cached yet · 5 GB", Fmt.cachePill(PredictiveCacheStatus()))
         assertEquals("14 episodes · 1.8 / 5 GB", Fmt.cacheCaption(s))
+        // Half an unfolded Fold has room for the one number.
+        assertEquals("1.8 / 5 GB", Fmt.cachePillShort(s))
+        assertEquals("Cache off", Fmt.cachePillShort(s.copy(enabled = false)))
+        assertEquals("Caching…", Fmt.cachePillShort(s.copy(isRunning = true)))
+        assertEquals("0 / 5 GB", Fmt.cachePillShort(PredictiveCacheStatus()))
     }
 
     @Test fun manualCaptionSaysPinnedAreSafe() {

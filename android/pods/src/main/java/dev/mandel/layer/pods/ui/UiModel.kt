@@ -42,16 +42,38 @@ sealed interface Overlay {
 /** A snackbar to show, with an optional action (Undo). */
 data class Snack(val text: String, val action: String? = null, val onAction: (() -> Unit)? = null)
 
-/** UI state that outlives recreation (rotation, fold, text size). Data lives in PodsController. */
+/**
+ * UI state that outlives recreation (rotation, fold, text size). Data lives in PodsController.
+ *
+ * [stack] is the only navigation state. Folded, its top is the screen; unfolded
+ * ([split]), [Split] draws the same stack as two halves. The two only differ in
+ * how a tap or Back edits the stack.
+ */
 class UiModel : ViewModel() {
     val stack = mutableStateListOf<Screen>(Screen.Home)
     val top: Screen get() = stack.last()
+
+    /** Two panes are showing; set by PodsRoot from the window width. */
+    var split by mutableStateOf(false)
+
+    // What the right half last showed beside Feeds and beside For You, so it comes back
+    // with its tab and holds still when the lists re-rank.
+    private var heldShow: HeldShow? = null
+    private var heldEpisode: Screen.EpisodeDetail? = null
 
     var overlay by mutableStateOf<Overlay?>(null)
     var snack by mutableStateOf<Snack?>(null)
 
     /** Feeds (the default home) or For You (predicted episodes). */
     var tab by mutableStateOf(HomeTab.FEEDS)
+        private set
+
+    /** Each tab has its own right half, so switching lets go of whatever was open beside the other one. */
+    fun selectTab(t: HomeTab) {
+        if (t == tab) return
+        tab = t
+        go(listOf(Screen.Home))
+    }
 
     // Scroll positions survive opening a show, searching and switching tabs (all dispose the list).
     val feedList = LazyListState()
@@ -85,12 +107,59 @@ class UiModel : ViewModel() {
         private set
     val selecting: Boolean get() = selected.isNotEmpty()
 
+    /** The show being selected in is on screen (not underneath an episode, after folding), so Back acts on the selection. */
+    val selectionShown: Boolean
+        get() {
+            val show = Screen.Show(selectionFeed ?: return false)
+            return selecting && (top == show || (split && Split.left(stack) == show))
+        }
+
     fun toggleSelect(feedId: String, episodeId: String) {
+        // Selecting in a show the right half picked by itself opens it for real, so folding keeps the selection on screen.
+        if (split && Split.isPicked(stack)) go(Split.lists(stack) + Screen.Show(feedId))
         if (selectionFeed != feedId) { selectionFeed = feedId; selected = emptySet() }
         selected = if (episodeId in selected) selected - episodeId else selected + episodeId
     }
     fun selectAll(feedId: String, ids: Collection<String>) { selectionFeed = feedId; selected = ids.toSet() }
     fun clearSelection() { selected = emptySet(); selectionFeed = null }
+
+    // ---- the two halves ----
+
+    /** Both halves for the current stack. [feeds] in Home's order, [predicted] best first, [playing]: the loaded episode's show. */
+    fun panes(feeds: List<String>, predicted: List<Screen.EpisodeDetail>, playing: String?): SplitPanes =
+        Split.resolve(stack, tab, feeds, predicted, playing, heldShow, heldEpisode)
+
+    /** Screens that may come back to the right half, so their scroll positions are kept. */
+    val held: List<Screen> get() = listOfNotNull(heldShow?.let { Screen.Show(it.feedId) }, heldEpisode)
+
+    /** Remember what was just drawn on the right, so the next pick keeps it. */
+    fun hold(right: Screen?, playing: String?) {
+        when (right) {
+            is Screen.Show -> {
+                val same = heldShow?.takeIf { it.feedId == right.feedId }
+                if (same == null || same.guess) {
+                    heldShow = HeldShow(right.feedId, guess = Split.isPicked(stack) && right.feedId != playing)
+                }
+            }
+            is Screen.EpisodeDetail -> if (tab == HomeTab.FOR_YOU && Split.left(stack) == Screen.Home) heldEpisode = right
+            else -> {}
+        }
+    }
+
+    // ---- navigation ----
+
+    /** The stack becomes [to]. Nothing is written when it already is, so a double tap changes nothing. */
+    private fun go(to: List<Screen>) {
+        clearSelection()
+        if (stack.toList() != to) { stack.clear(); stack.addAll(to) }
+        holdOpened()
+    }
+
+    /** A show you opened yourself is the one that stays beside Home, folded or not. */
+    private fun holdOpened() {
+        val show = stack.lastOrNull { it is Screen.Show } as? Screen.Show ?: return
+        heldShow = HeldShow(show.feedId)
+    }
 
     fun open(s: Screen) {
         clearSelection()
@@ -99,23 +168,78 @@ class UiModel : ViewModel() {
             s == top -> {} // a double tap doesn't stack the same page twice
             else -> stack.add(s)
         }
+        holdOpened()
+    }
+
+    /** Unfolded, a show replaces whatever is beside the list instead of piling up. */
+    fun openShow(feedId: String) {
+        if (split) go(Split.lists(stack) + Screen.Show(feedId)) else open(Screen.Show(feedId))
     }
 
     /**
-     * A show from an episode page: when that show is the page just below, go
-     * back to it (keeping its scroll) instead of stacking a second copy.
+     * Unfolded, an episode slides its show into the left half and replaces any
+     * episode already open. From For You and search ([besideHome]) the list
+     * keeps the left half instead.
      */
-    fun openShowFrom(feedId: String) {
+    fun openEpisode(feedId: String, episodeId: String, besideHome: Boolean = false) {
+        val ep = Screen.EpisodeDetail(feedId, episodeId)
+        when {
+            !split -> open(ep)
+            besideHome -> go(listOf(Screen.Home, ep))
+            else -> go(Split.lists(stack) + Screen.Show(feedId) + ep)
+        }
+    }
+
+    fun openArchived() {
+        if (split) go(listOf(Screen.Home, Screen.Archived)) else open(Screen.Archived)
+    }
+
+    /**
+     * A show from its episode's page. Folded: when that show is the page just
+     * below, go back to it (keeping its scroll) instead of stacking a second
+     * copy. Unfolded: the show takes the left half and the episode stays.
+     */
+    fun openShowFrom(feedId: String, episodeId: String) {
+        if (split) { openEpisode(feedId, episodeId); return }
         val below = stack.getOrNull(stack.lastIndex - 1)
         if (top is Screen.EpisodeDetail && below == Screen.Show(feedId)) back() else open(Screen.Show(feedId))
     }
 
-    /** Back: selection first, then search, then the screen stack, then For You → Feeds. False when there's nothing to undo here. */
-    fun back(): Boolean = when {
-        selecting -> { clearSelection(); true }
-        top == Screen.Home && searching -> { clearSearch(); true }
-        stack.size > 1 -> { stack.removeAt(stack.lastIndex); clearSelection(); true }
-        tab != HomeTab.FEEDS -> { tab = HomeTab.FEEDS; true }
-        else -> false
+    /** Archived or unsubscribed: its pages go, wherever they are in the stack. */
+    fun onFeedRemoved(feedId: String) {
+        if (selectionFeed == feedId) clearSelection()
+        stack.removeAll { (it is Screen.Show && it.feedId == feedId) || (it is Screen.EpisodeDetail && it.feedId == feedId) }
+        if (heldShow?.feedId == feedId) heldShow = null
+        if (heldEpisode?.feedId == feedId) heldEpisode = null
+    }
+
+    /** What Back steps out of: the left half, or the one screen. */
+    private val backFrom: Screen get() = if (split) Split.left(stack) else top
+    val homeShown: Boolean get() = backFrom == Screen.Home
+
+    /** Whether Back has anything to undo here; when not, the system leaves the app. */
+    val canGoBack: Boolean get() = selectionShown || !homeShown || searching || searchFocused || tab != HomeTab.FEEDS
+
+    /**
+     * Back: selection first, then search, then one level up, then For You →
+     * Feeds. False when there's nothing to undo here. Unfolded, Home | Show is
+     * already the top level: the show on the right isn't a step to undo.
+     */
+    fun back(): Boolean {
+        val from = backFrom
+        when {
+            selectionShown -> clearSelection()
+            from == Screen.Home && searching -> clearSearch()
+            split && from is Screen.Show -> go(Split.lists(stack) + from)
+            split && from == Screen.Archived -> go(listOf(Screen.Home))
+            !split && stack.size > 1 -> {
+                stack.removeAt(stack.lastIndex)
+                // Selected beside an episode, then folded: Back from the episode returns to the selection.
+                if (!selectionShown) clearSelection()
+            }
+            tab != HomeTab.FEEDS -> selectTab(HomeTab.FEEDS)
+            else -> return false
+        }
+        return true
     }
 }
