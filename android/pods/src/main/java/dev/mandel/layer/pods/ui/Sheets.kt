@@ -1,5 +1,8 @@
 package dev.mandel.layer.pods.ui
 
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -24,9 +27,12 @@ import androidx.compose.material.icons.filled.AddToHomeScreen
 import androidx.compose.material.icons.filled.Archive
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.DoNotDisturbOn
+import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.FileOpen
 import androidx.compose.material.icons.filled.Link
+import androidx.compose.material.icons.filled.OfflineBolt
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Podcasts
@@ -38,6 +44,7 @@ import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.Unarchive
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -45,6 +52,7 @@ import androidx.compose.material3.ListItem
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
@@ -60,6 +68,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
@@ -73,6 +84,7 @@ import dev.mandel.layer.pods.model.AutoDeletePolicy
 import dev.mandel.layer.pods.model.DownloadState
 import dev.mandel.layer.pods.model.Episode
 import dev.mandel.layer.pods.model.FeedPrefs
+import dev.mandel.layer.pods.model.PredictiveCacheStatus
 import dev.mandel.layer.pods.model.UserAgentMode
 import dev.mandel.layer.pods.widget.PodsShortcuts
 
@@ -88,7 +100,7 @@ private fun SheetItem(icon: ImageVector, title: String, detail: String? = null, 
 /** Long-press on any episode. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun EpisodeSheet(a: Actions, ep: Episode, fromShow: Boolean) {
+fun EpisodeSheet(a: Actions, ep: Episode, fromShow: Boolean, predicted: Boolean = false) {
     val ctx = LocalContext.current
     val playback by a.c.playbackState.collectAsState()
     val home by a.c.homeState.collectAsState()
@@ -106,7 +118,10 @@ fun EpisodeSheet(a: Actions, ep: Episode, fromShow: Boolean) {
                 Column(Modifier.weight(1f)) {
                     Text(ep.title, style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
                     Text(
-                        listOf(feed?.title ?: ep.showTitle, Fmt.episodeMeta(ep, now)).filter { it.isNotBlank() }.joinToString(" · "),
+                        listOf(
+                            feed?.title ?: ep.showTitle, Fmt.episodeMeta(ep, now),
+                            when { ep.isAutoCached -> "Auto-cached"; ep.downloadState == DownloadState.DOWNLOADED -> "Downloaded"; else -> "" },
+                        ).filter { it.isNotBlank() }.joinToString(" · "),
                         style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis,
                     )
                 }
@@ -126,13 +141,16 @@ fun EpisodeSheet(a: Actions, ep: Episode, fromShow: Boolean) {
                 ep.isInProgress -> SheetItem(Icons.Filled.PlayArrow, "Resume", Fmt.left(ep)) { done { a.play(ep) } }
                 else -> SheetItem(Icons.Filled.PlayArrow, "Play", Fmt.words(ep.effectiveDurationMs).ifEmpty { null }) { done { a.play(ep) } }
             }
+            if (ep.isAutoCached) SheetItem(Icons.Filled.PushPin, "Keep download", "Smart Cache saved this; keep it so it's never removed") {
+                done { a.pin(ep) }
+            }
             if (!current) SheetItem(Icons.AutoMirrored.Filled.PlaylistPlay, "Play next") {
                 done { a.c.addToQueue(pair, playNext = true); a.snack("Playing next") }
             }
             if (ep.inQueue) SheetItem(Icons.Filled.PlaylistRemove, "Remove from Up Next") { done { a.c.removeFromQueue(ep.feedId, ep.id) } }
             else SheetItem(Icons.AutoMirrored.Filled.PlaylistAdd, "Add to Up Next") { done { a.c.addToQueue(pair); a.snack("Added to Up Next") } }
             when (ep.downloadState) {
-                DownloadState.DOWNLOADED -> SheetItem(Icons.Filled.Delete, "Delete download", if (ep.fileSizeBytes > 0) Fmt.bytes(ep.fileSizeBytes) else null) {
+                DownloadState.DOWNLOADED -> SheetItem(Icons.Filled.Delete, if (ep.isAutoCached) "Remove from cache" else "Delete download", if (ep.fileSizeBytes > 0) Fmt.bytes(ep.fileSizeBytes) else null) {
                     done { a.c.deleteDownloads(pair) }
                 }
                 DownloadState.DOWNLOADING, DownloadState.QUEUED -> SheetItem(Icons.Filled.Delete, "Cancel download") { done { a.c.deleteDownloads(pair) } }
@@ -143,6 +161,9 @@ fun EpisodeSheet(a: Actions, ep: Episode, fromShow: Boolean) {
             if (ep.played) SheetItem(Icons.Filled.RadioButtonUnchecked, "Mark unplayed") { done { a.c.markPlayed(pair, false) } }
             else SheetItem(Icons.Filled.CheckCircle, "Mark played") {
                 done { a.c.markPlayed(pair, true); a.snack("Marked played", "Undo") { a.c.markPlayed(pair, false) } }
+            }
+            if (predicted) SheetItem(Icons.Filled.DoNotDisturbOn, "Not now", "Hide it from For You; Pods learns from this") {
+                done { a.c.dismissPrediction(ep.feedId, ep.id); a.snack("Hidden from For You") }
             }
             if (fromShow) SheetItem(Icons.Filled.SelectAll, "Select") { done { a.vm.toggleSelect(ep.feedId, ep.id) } }
             else SheetItem(Icons.Filled.Podcasts, "Go to ${feed?.title ?: "show"}") { done { a.openShow(ep.feedId) } }
@@ -263,14 +284,17 @@ private fun SettingRow(
     if (extra != null && checked) { Spacer(Modifier.height(4.dp)); extra() }
 }
 
-/** Footer → Settings: adding shows and Layer. */
+/** Footer → Settings (and the For You cache pill): Smart Cache first, then adding shows and Layer. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun AppSettingsSheet(a: Actions) {
     val home by a.c.homeState.collectAsState()
-    ModalBottomSheet(onDismissRequest = { a.dismiss() }) {
-        Column(Modifier.navigationBarsPadding().padding(bottom = 12.dp)) {
+    val predictions by a.c.predictionsState.collectAsState()
+    ModalBottomSheet(onDismissRequest = { a.dismiss() }, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
+        Column(Modifier.navigationBarsPadding().padding(bottom = 12.dp).verticalScroll(rememberScrollState())) {
             Text("Pods", style = MaterialTheme.typography.titleLarge, modifier = Modifier.padding(horizontal = 24.dp, vertical = 4.dp))
+            SmartCacheSection(a, predictions.cacheStatus)
+            HorizontalDivider(Modifier.padding(vertical = 8.dp))
             SheetItem(Icons.Filled.Link, "Add a show", "Paste its feed address") { a.vm.overlay = Overlay.AddByUrl }
             SheetItem(Icons.Filled.FileOpen, "Import OPML", "From AntennaPod, Pocket Casts, Overcast…") { a.dismiss(); a.act.startOpmlImport() }
             SheetItem(
@@ -287,6 +311,84 @@ fun AppSettingsSheet(a: Actions) {
                 modifier = Modifier.padding(horizontal = 24.dp, vertical = 8.dp),
             )
         }
+    }
+}
+
+private const val GIB = 1024L * 1024L * 1024L
+private val BUDGETS = listOf(1L, 2L, 5L, 10L, 20L).map { it * GIB }
+
+/**
+ * Smart Cache (Wi-Fi + charging): on/off, how full it is against the budget,
+ * a reminder that your own downloads are separate, budget chips, and the
+ * last run with Optimize now / Clear cache.
+ */
+@Composable
+private fun SmartCacheSection(a: Actions, s: PredictiveCacheStatus) {
+    val now = rememberMinute()
+    Column(Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 8.dp)) {
+        Row(
+            Modifier.fillMaxWidth().clickable { a.c.setPredictiveCacheEnabled(!s.enabled) },
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(Icons.Filled.OfflineBolt, null, tint = if (s.enabled) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant)
+            Spacer(Modifier.width(16.dp))
+            Column(Modifier.weight(1f)) {
+                Text("Smart Cache", style = MaterialTheme.typography.bodyLarge)
+                Text(
+                    "Keeps what you'll likely play next ready offline · on Wi-Fi while charging",
+                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            Spacer(Modifier.width(12.dp))
+            Switch(checked = s.enabled, onCheckedChange = { a.c.setPredictiveCacheEnabled(it) })
+        }
+        Column(Modifier.padding(start = 40.dp).alpha(if (s.enabled) 1f else 0.55f)) {
+            Spacer(Modifier.height(12.dp))
+            StorageBar(s.usageFraction)
+            Spacer(Modifier.height(6.dp))
+            Text(Fmt.cacheCaption(s), style = MaterialTheme.typography.bodyMedium)
+            Text(Fmt.manualCaption(s), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Spacer(Modifier.height(12.dp))
+            Text("Budget", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Spacer(Modifier.height(4.dp))
+            SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+                BUDGETS.forEachIndexed { i, b ->
+                    SegmentedButton(
+                        selected = s.budgetBytes == b, onClick = { a.tick(); a.c.setPredictiveCacheBudgetBytes(b) },
+                        shape = SegmentedButtonDefaults.itemShape(i, BUDGETS.size), icon = {},
+                    ) { Text(Fmt.budget(b), maxLines = 1, style = MaterialTheme.typography.labelMedium) }
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+            Text(
+                Fmt.lastOptimized(s, now), style = MaterialTheme.typography.bodySmall,
+                color = if (s.lastError != null && !s.isRunning) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 2, overflow = TextOverflow.Ellipsis,
+            )
+            Spacer(Modifier.height(8.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                FilledTonalButton(enabled = s.enabled && !s.isRunning, onClick = {
+                    a.tick(); a.c.runPredictiveCacheNow(); a.snack("Optimizing Smart Cache…")
+                }) { Text(if (s.isRunning) "Optimizing…" else "Optimize now") }
+                Spacer(Modifier.width(8.dp))
+                TextButton(enabled = s.cachedCount > 0 || s.usedBytes > 0, onClick = {
+                    a.c.clearPredictiveCache(); a.snack("Cleared Smart Cache · your downloads were kept")
+                }) { Text("Clear cache") }
+            }
+        }
+    }
+}
+
+/** used / budget as a rounded 8 dp bar. */
+@Composable
+private fun StorageBar(fraction: Float) {
+    val track = MaterialTheme.colorScheme.surfaceContainerHighest
+    val fill = MaterialTheme.colorScheme.tertiary
+    val shown by animateFloatAsState(fraction.coerceIn(0f, 1f), tween(300), label = "storage")
+    Canvas(Modifier.fillMaxWidth().height(8.dp)) {
+        val r = CornerRadius(size.height / 2)
+        drawRoundRect(track, cornerRadius = r)
+        if (shown > 0f) drawRoundRect(fill, size = Size((size.width * shown).coerceAtLeast(size.height), size.height), cornerRadius = r)
     }
 }
 

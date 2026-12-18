@@ -1,9 +1,5 @@
 package dev.mandel.layer.pods.db
 
-import dev.mandel.layer.pods.model.Episode
-import dev.mandel.layer.pods.model.Feed
-import dev.mandel.layer.pods.model.NowPick
-import dev.mandel.layer.pods.model.NowPickReason
 import org.json.JSONArray
 import org.json.JSONObject
 import java.time.Instant
@@ -62,13 +58,14 @@ object Suggest {
     const val BUCKETS = 168
     private const val TAU_MS = 30.0 * 24 * 3600 * 1000
     private const val PUB_TAU_MS = 60.0 * 24 * 3600 * 1000
+    private val LEGACY_EPS_SUFFIX = Regex("""\s*·\s*[\d,.\u00a0]+\s*(?:eps|episodes)\s*$""")
 
     fun hourOfWeek(ms: Long, zone: ZoneId): Int {
         val t = Instant.ofEpochMilli(ms).atZone(zone)
         return (t.dayOfWeek.value - 1) * 24 + t.hour
     }
 
-    private fun decayed(u: UsageRecord, now: Long): DoubleArray {
+    fun decayed(u: UsageRecord, now: Long): DoubleArray {
         val f = exp(-(now - u.at).coerceAtLeast(0L) / TAU_MS)
         return DoubleArray(BUCKETS) { u.hist[it] * f }
     }
@@ -101,9 +98,14 @@ object Suggest {
         return s
     }
 
+    /** Strips any legacy `"· N eps"` suffix persisted by v1 databases. */
+    fun cleanCadenceSummary(raw: String): String =
+        raw.replace(LEGACY_EPS_SUFFIX, "").trim()
+
     /**
      * Computes 60-day decayed publication histogram (`pubHist[168]`), median gap in hours,
-     * and human-readable cadence summary (e.g. "Weekdays ~6am", "Weekly Thu", "Daily ~7am").
+     * and human-readable cadence summary (e.g. `"Weekdays ~6am"`, `"Weekly Thu"`, `"Daily ~7am"`).
+     * Never embeds episode counts (displayed separately by UI).
      */
     data class PubCadence(
         val pubHist: DoubleArray,
@@ -152,7 +154,7 @@ object Suggest {
         val weekendSum = dayTotals[5] + dayTotals[6]
         val totalWeight = weekdaySum + weekendSum
 
-        val freq = when {
+        return when {
             medianGapH <= 32.0 && totalWeight > 0.5 && weekdaySum > weekendSum * 4.5 -> "Weekdays ~$peakHourStr"
             medianGapH <= 32.0 -> "Daily ~$peakHourStr"
             medianGapH <= 96.0 -> "${(168.0 / medianGapH).roundToInt().coerceIn(2, 4)}×/week"
@@ -163,7 +165,6 @@ object Suggest {
             medianGapH <= 420.0 -> "Biweekly"
             else -> "Monthly"
         }
-        return "$freq · $totalEps eps"
     }
 
     private fun formatHour(h: Int): String = when {
@@ -174,68 +175,4 @@ object Suggest {
     }
 
     private val DAY_NAMES = arrayOf("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
-
-    /**
-     * Ranks up to [maxPicks] (default 3) "Now" cluster picks blending:
-     * 1. Cross-device / local in-progress episodes (highest recency boost),
-     * 2. Hour-of-week `Suggest` picks for shows with unplayed episodes,
-     * 3. Queue head.
-     * Deduplicates by episode (`mediaId`) and avoids repeating the same feed twice.
-     */
-    fun rankNowPicks(
-        feeds: List<Feed>,
-        inProgressEpisodes: List<Episode>,
-        latestUnplayedByFeed: Map<String, Episode>,
-        queueHead: Episode?,
-        usageByFeed: Map<String, List<UsageRecord>>,
-        now: Long,
-        zone: ZoneId = ZoneId.systemDefault(),
-        maxPicks: Int = 3,
-    ): List<NowPick> {
-        val feedMap = feeds.associateBy { it.id }
-        val candidates = mutableListOf<NowPick>()
-
-        // 1. In-progress episodes (ordered by playedAt desc)
-        for (ep in inProgressEpisodes) {
-            val feed = feedMap[ep.feedId] ?: continue
-            if (feed.archived) continue
-            val ageMs = (now - ep.playedAt).coerceAtLeast(0L).toDouble()
-            val recency = 10.0 * exp(-ageMs / (18.0 * 3_600_000.0)) + 2.0 * exp(-ageMs / (7.0 * 86_400_000.0))
-            val habit = score(usageByFeed[feed.id].orEmpty(), now, zone)
-            candidates += NowPick(ep, feed, NowPickReason.IN_PROGRESS, 20.0 + recency + 0.5 * habit)
-        }
-
-        // 2. Hour-of-week Suggest picks (fresh unplayed episodes for habitual shows)
-        for ((feedId, ep) in latestUnplayedByFeed) {
-            val feed = feedMap[feedId] ?: continue
-            if (feed.archived) continue
-            val habit = score(usageByFeed[feedId].orEmpty(), now, zone)
-            val ageMs = (now - ep.publishedAt).coerceAtLeast(0L).toDouble()
-            val freshness = if (ep.publishedAt > 0L) 3.0 * exp(-ageMs / (24.0 * 3_600_000.0)) else 0.0
-            val total = habit * 4.0 + freshness
-            if (total > 0.25) {
-                candidates += NowPick(ep, feed, NowPickReason.SUGGESTED, total)
-            }
-        }
-
-        // 3. Queue head
-        if (queueHead != null) {
-            val feed = feedMap[queueHead.feedId]
-            if (feed != null && !feed.archived) {
-                candidates += NowPick(queueHead, feed, NowPickReason.QUEUE_HEAD, 18.0)
-            }
-        }
-
-        val picked = mutableListOf<NowPick>()
-        val seenFeeds = mutableSetOf<String>()
-        val seenEps = mutableSetOf<String>()
-        for (c in candidates.sortedByDescending { it.score }) {
-            if (c.episode.mediaId in seenEps || c.feed.id in seenFeeds) continue
-            picked += c
-            seenEps += c.episode.mediaId
-            seenFeeds += c.feed.id
-            if (picked.size >= maxPicks) break
-        }
-        return picked
-    }
 }

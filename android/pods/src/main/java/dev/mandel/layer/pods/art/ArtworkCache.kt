@@ -137,6 +137,8 @@ class ArtworkCache private constructor(context: Context) {
     companion object {
         /** Pixels per side: 64 dp at xxxhdpi is 256, widgets/rows draw ≤ 56 dp; 192 is crisp at both. */
         const val SIZE = 192
+        /** Home tiles: ~120 dp squares (3 across a phone, 5 across an unfolded Fold) at up to xxhdpi. */
+        const val TILE = 360
         /** The full player's art (about 66% of a phone's width). */
         const val LARGE = 720
         private const val RETRY_AFTER_MS = 10 * 60_000L

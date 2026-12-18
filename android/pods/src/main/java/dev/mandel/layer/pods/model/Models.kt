@@ -33,10 +33,63 @@ enum class DownloadState(val code: Int) {
     }
 }
 
-enum class NowPickReason {
-    IN_PROGRESS,
-    SUGGESTED,
-    QUEUE_HEAD,
+enum class DownloadOrigin(val wire: String) {
+    NONE("NONE"),
+    AUTO_CACHE("AUTO_CACHE"),
+    MANUAL("MANUAL");
+
+    companion object {
+        fun fromWire(v: String?): DownloadOrigin = when (v?.uppercase()) {
+            "AUTO_CACHE" -> AUTO_CACHE
+            "MANUAL" -> MANUAL
+            else -> NONE
+        }
+    }
+}
+
+enum class FeedSortMode(val wire: String, val label: String) {
+    ALPHABETICAL("alpha", "A–Z"),
+    RECENT_RELEASE("new", "New"),
+    RECENTLY_PLAYED("played", "Played"),
+    UNPLAYED("unplayed", "Unplayed");
+
+    companion object {
+        private val LEADING_ARTICLE = Regex("^(?:the|an?)\\s+", RegexOption.IGNORE_CASE)
+
+        fun fromWire(v: String?): FeedSortMode = entries.firstOrNull { it.wire == v } ?: ALPHABETICAL
+
+        /** Canonical alpha sort key ignoring leading English articles ("The ", "A ", "An "). */
+        fun alphaSortKey(title: String): String =
+            title.trim().replaceFirst(LEADING_ARTICLE, "").trim().lowercase()
+
+        fun sortFeeds(feeds: List<Feed>, mode: FeedSortMode): List<Feed> = when (mode) {
+            ALPHABETICAL -> feeds.sortedWith(
+                compareBy<Feed> { alphaSortKey(it.title) }.thenBy { it.title.lowercase() }.thenBy { it.id },
+            )
+            RECENT_RELEASE -> feeds.sortedWith(
+                compareByDescending<Feed> { it.newestReleaseAt }.thenBy { alphaSortKey(it.title) },
+            )
+            RECENTLY_PLAYED -> feeds.sortedWith(
+                compareByDescending<Feed> { it.lastListenAt }
+                    .thenByDescending { it.newestReleaseAt }
+                    .thenBy { alphaSortKey(it.title) },
+            )
+            UNPLAYED -> feeds.sortedWith(
+                compareByDescending<Feed> { it.unplayedCount }
+                    .thenByDescending { it.newestReleaseAt }
+                    .thenBy { alphaSortKey(it.title) },
+            )
+        }
+    }
+}
+
+enum class FeedViewMode(val wire: String, val label: String) {
+    TILES("tiles", "Tiles"),
+    LIST("list", "List");
+
+    companion object {
+        fun fromWire(v: String?): FeedViewMode = entries.firstOrNull { it.wire == v } ?: TILES
+    }
 }
 
 enum class SearchFilter {
@@ -100,6 +153,7 @@ data class Episode(
     val playedAt: Long = 0L,
     val fileSizeBytes: Long = 0L,
     val downloadState: DownloadState = DownloadState.NONE,
+    val downloadOrigin: DownloadOrigin = DownloadOrigin.NONE,
     val localPath: String? = null,
     val downloadProgress: Float = 0f,
     val adCutCount: Int = 0,
@@ -121,13 +175,47 @@ data class Episode(
 
     val isInProgress: Boolean
         get() = !played && positionMs > 10_000L && (effectiveDurationMs <= 0L || positionMs < effectiveDurationMs - 30_000L)
+
+    val isAutoCached: Boolean
+        get() = downloadState == DownloadState.DOWNLOADED && downloadOrigin == DownloadOrigin.AUTO_CACHE
+
+    val isPinnedDownload: Boolean
+        get() = downloadState == DownloadState.DOWNLOADED && downloadOrigin == DownloadOrigin.MANUAL
 }
 
-data class NowPick(
+data class PredictedEpisode(
     val episode: Episode,
     val feed: Feed,
-    val reason: NowPickReason,
-    val score: Double,
+    val score: Float,
+    val reason: String,
+    val downloadOrigin: DownloadOrigin = episode.downloadOrigin,
+    val estimatedBytes: Long = 0L,
+)
+
+data class PredictiveCacheStatus(
+    val enabled: Boolean = true,
+    val budgetBytes: Long = DEFAULT_BUDGET_BYTES,
+    val usedBytes: Long = 0L,
+    val cachedCount: Int = 0,
+    val manualUsedBytes: Long = 0L,
+    val manualCount: Int = 0,
+    val isRunning: Boolean = false,
+    val currentTitle: String? = null,
+    val lastRunAt: Long = 0L,
+    val lastError: String? = null,
+) {
+    val usageFraction: Float
+        get() = if (budgetBytes > 0L) (usedBytes.toFloat() / budgetBytes.toFloat()).coerceIn(0f, 1f) else 0f
+
+    companion object {
+        const val DEFAULT_BUDGET_BYTES: Long = 5L * 1024L * 1024L * 1024L // 5 GiB
+    }
+}
+
+data class PredictionsState(
+    val predictions: List<PredictedEpisode> = emptyList(),
+    val cacheStatus: PredictiveCacheStatus = PredictiveCacheStatus(),
+    val isRefreshing: Boolean = false,
 )
 
 data class Chapter(
@@ -195,8 +283,9 @@ data class LayerSyncState(
 )
 
 data class HomeState(
-    val nowPicks: List<NowPick> = emptyList(),
     val feeds: List<Feed> = emptyList(),
+    val sortMode: FeedSortMode = FeedSortMode.ALPHABETICAL,
+    val viewMode: FeedViewMode = FeedViewMode.TILES,
     val archivedCount: Int = 0,
     val refresh: RefreshProgress = RefreshProgress(),
     val download: DownloadProgress = DownloadProgress(),

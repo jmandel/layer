@@ -1,41 +1,61 @@
 package dev.mandel.layer.pods.ui
 
-import androidx.compose.foundation.Canvas
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.ui.draw.clip
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.Pause
-import androidx.compose.material.icons.filled.DownloadDone
+import androidx.compose.material.icons.automirrored.filled.Sort
+import androidx.compose.material.icons.automirrored.filled.ViewList
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Check
-import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.GridView
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -48,21 +68,26 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import dev.mandel.layer.pods.model.DownloadState
-import dev.mandel.layer.pods.model.Episode
+import dev.mandel.layer.pods.art.ArtworkCache
 import dev.mandel.layer.pods.model.Feed
+import dev.mandel.layer.pods.model.FeedSortMode
+import dev.mandel.layer.pods.model.FeedViewMode
 import dev.mandel.layer.pods.model.HomeState
+import dev.mandel.layer.pods.model.PredictionsState
 import dev.mandel.layer.pods.model.SearchFilter
 import dev.mandel.layer.pods.model.SearchResults
 import kotlinx.coroutines.FlowPreview
@@ -81,12 +106,17 @@ fun rememberMinute(): Long {
     return now
 }
 
-@OptIn(ExperimentalMaterial3Api::class, FlowPreview::class)
+/**
+ * Home: the pill search, one compact controls row (Feeds | For You, then
+ * sort + Tiles/List, or the Smart Cache pill), and the chosen pane. Typing
+ * replaces both panes with search across shows and every episode.
+ */
+@OptIn(FlowPreview::class)
 @Composable
 fun HomeScreen(a: Actions, bottom: PaddingValues) {
     val vm = a.vm
     val home by a.c.homeState.collectAsState()
-    val playback by a.c.playbackState.collectAsState()
+    val predictions by a.c.predictionsState.collectAsState()
     val now = rememberMinute()
 
     Column(Modifier.fillMaxSize()) {
@@ -99,6 +129,7 @@ fun HomeScreen(a: Actions, bottom: PaddingValues) {
         ActivityHairline(home)
         homeStatus(home, now)?.let { StatusLine(it) }
         if (vm.searchFocused || vm.searching) FilterChips(vm)
+        else if (home.feeds.isNotEmpty()) ControlsRow(a, home, predictions)
 
         if (vm.searching) {
             val results by remember { a.c.observeSearch(vm.queryFlow.debounce(120), vm.filterFlow) }.collectAsState(SearchResults())
@@ -106,48 +137,22 @@ fun HomeScreen(a: Actions, bottom: PaddingValues) {
             return@Column
         }
 
-        val listState = rememberLazyListState()
-        // Lazy lists keep the first visible *key* in place, so a reorder (a new release, a listen,
-        // the "now" rows appearing) would scroll a user who was at the top down. Stay pinned there.
-        val head = home.nowPicks.firstOrNull()?.episode?.mediaId to home.feeds.firstOrNull()?.id
-        LaunchedEffect(head) {
-            if (listState.firstVisibleItemIndex <= 3 && !listState.isScrollInProgress) listState.scrollToItem(0)
-        }
-        PullToRefreshBox(isRefreshing = false, onRefresh = { a.tick(); a.c.refreshAll(expedited = true) }) {
-            LazyColumn(state = listState, contentPadding = bottom, modifier = Modifier.fillMaxSize()) {
-                if (home.feeds.isEmpty()) {
-                    item(key = "welcome") { Welcome(a, home) }
-                } else {
-                    if (!home.sync.granted && home.sync.available) item(key = "access") { AccessCard(a) }
-                    if (home.nowPicks.isNotEmpty()) {
-                        items(home.nowPicks.take(3), key = { "now-" + it.episode.mediaId }) { p ->
-                            val ep = p.episode
-                            val current = playback.episode?.let { it.id == ep.id && it.feedId == ep.feedId } == true
-                            TwoLineRow(
-                                title = ep.title, subtitle = Fmt.nowReason(p, now), tinted = true,
-                                description = "${ep.title}, ${Fmt.nowReason(p, now)}",
-                                onClick = { a.play(ep) }, onLongClick = { a.episodeSheet(ep, fromShow = false) },
-                                onClickLabel = if (current && playback.isPlaying) "Pause" else "Play",
-                                modifier = Modifier.animateItem(),
-                                leading = { m -> Artwork(ep.imageUrl, p.feed.title, m, fallbackUrl = p.feed.imageUrl) },
-                            ) {
-                                PlayRing(if (current) playback.positionFraction() else ep.progressFraction, playing = current && playback.isPlaying)
-                            }
-                        }
-                        item(key = "divider") { HorizontalDivider() }
-                    }
-                    items(home.feeds, key = { "f-" + it.id }) { f ->
-                        ShowRow(a, f, now, Modifier.animateItem())
-                    }
-                    item(key = "footer") { Footer(a, home) }
-                }
+        AnimatedContent(
+            targetState = if (home.feeds.isEmpty()) HomeTab.FEEDS else vm.tab,
+            transitionSpec = {
+                val forward = targetState == HomeTab.FOR_YOU
+                (slideInHorizontally(tween(200)) { w -> if (forward) w / 6 else -w / 6 } + fadeIn(tween(200)))
+                    .togetherWith(slideOutHorizontally(tween(160)) { w -> if (forward) -w / 10 else w / 10 } + fadeOut(tween(120)))
+            },
+            label = "tab",
+        ) { tab ->
+            when (tab) {
+                HomeTab.FEEDS -> FeedsPane(a, home, now, bottom)
+                HomeTab.FOR_YOU -> ForYouPane(a, predictions, now, bottom)
             }
         }
     }
 }
-
-private fun dev.mandel.layer.pods.model.PlaybackStateUi.positionFraction(): Float =
-    if (durationMs > 0) (positionMs.toFloat() / durationMs).coerceIn(0f, 1f) else 0f
 
 /** Refresh first (it's what the user asked for), then downloads. */
 @Composable
@@ -181,52 +186,180 @@ private fun FilterChips(vm: UiModel) {
     }
 }
 
+// ---- controls row ----
+
+/** Feeds | For You on the left; the current pane's own controls on the right. */
 @Composable
-fun ShowRow(a: Actions, f: Feed, now: Long, modifier: Modifier = Modifier) {
-    val sub = Fmt.showSubtitle(f, now)
-    TwoLineRow(
-        title = f.title, subtitle = sub, modifier = modifier,
-        description = f.title + (if (f.unplayedCount > 0) ", ${f.unplayedCount} unplayed" else "") + ", $sub",
-        onClick = { a.openShow(f.id) }, onLongClick = { a.tick(); a.showSettings(f.id) }, onClickLabel = "Open",
-        leading = { m -> Artwork(f.imageUrl, f.title, m) },
-    ) { UnplayedBadge(f.unplayedCount) }
+private fun ControlsRow(a: Actions, home: HomeState, p: PredictionsState) {
+    val vm = a.vm
+    Row(
+        Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, top = 2.dp, bottom = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        SegPill(HomeTab.entries, vm.tab, { if (vm.tab != it) { a.tick(); vm.tab = it } }, label = { it.label }) { t, sel ->
+            if (t == HomeTab.FOR_YOU) Icon(
+                Icons.Filled.AutoAwesome, null, Modifier.padding(end = 6.dp).size(16.dp),
+                tint = if (sel) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Text(
+                t.label, style = MaterialTheme.typography.labelLarge, maxLines = 1,
+                color = if (sel) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        Spacer(Modifier.width(8.dp))
+        Row(Modifier.weight(1f), horizontalArrangement = Arrangement.End, verticalAlignment = Alignment.CenterVertically) {
+            when (vm.tab) {
+                HomeTab.FEEDS -> {
+                    SortChip(home.sortMode) { a.tick(); a.c.setFeedSortMode(it) }
+                    Spacer(Modifier.width(8.dp))
+                    SegPill(FeedViewMode.entries, home.viewMode, { if (it != home.viewMode) { a.tick(); a.c.setFeedViewMode(it) } }, label = { it.label }, compact = true) { m, sel ->
+                        Icon(
+                            if (m == FeedViewMode.TILES) Icons.Filled.GridView else Icons.AutoMirrored.Filled.ViewList, null, Modifier.size(20.dp),
+                            tint = if (sel) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+                HomeTab.FOR_YOU -> CachePill(p) { a.appSettings() }
+            }
+        }
+    }
 }
 
-/** Fixed width so titles line up whether or not a show has anything new. */
+/** A row of segments in one rounded track; the selected one fills with secondaryContainer. */
 @Composable
-fun UnplayedBadge(n: Int) {
-    Box(Modifier.width(36.dp), contentAlignment = Alignment.CenterEnd) {
-        if (n > 0) Text(
-            if (n > 99) "99+" else n.toString(),
-            style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold,
-            color = MaterialTheme.colorScheme.onSecondaryContainer, maxLines = 1, textAlign = TextAlign.Center,
-            modifier = Modifier.background(MaterialTheme.colorScheme.secondaryContainer, RoundedCornerShape(50))
-                .padding(horizontal = 7.dp, vertical = 2.dp),
+private fun <T> SegPill(
+    options: List<T>, selected: T, onSelect: (T) -> Unit, label: (T) -> String,
+    compact: Boolean = false, content: @Composable (T, Boolean) -> Unit,
+) {
+    Row(
+        Modifier.clip(CircleShape).background(MaterialTheme.colorScheme.surfaceContainerHigh).padding(3.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        for (o in options) {
+            val sel = o == selected
+            val bg by animateColorAsState(if (sel) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent, tween(180), label = "seg")
+            Row(
+                Modifier.clip(CircleShape).background(bg)
+                    .selectable(selected = sel, role = Role.Tab, onClick = { onSelect(o) })
+                    .semantics { contentDescription = label(o) }
+                    .heightIn(min = 36.dp)
+                    .padding(horizontal = if (compact) 10.dp else 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) { content(o, sel) }
+        }
+    }
+}
+
+/** "A–Z ▾": one tap opens the four sorts; the current one is checked. */
+@Composable
+private fun SortChip(mode: FeedSortMode, onSort: (FeedSortMode) -> Unit) {
+    var open by remember { mutableStateOf(false) }
+    Box {
+        Row(
+            Modifier.clip(CircleShape).background(MaterialTheme.colorScheme.surfaceContainerHigh)
+                .clickable(onClickLabel = "Change sort") { open = true }
+                .semantics { contentDescription = "Sorted ${mode.label}" }
+                .heightIn(min = 42.dp).padding(start = 12.dp, end = 14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(Icons.AutoMirrored.Filled.Sort, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+            Spacer(Modifier.width(6.dp))
+            Text(mode.label, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurface, maxLines = 1)
+        }
+        DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+            for (m in FeedSortMode.entries) DropdownMenuItem(
+                text = { Text(Fmt.sortName(m)) },
+                leadingIcon = { if (m == mode) Icon(Icons.Filled.Check, null) else Spacer(Modifier.size(24.dp)) },
+                onClick = { open = false; if (m != mode) onSort(m) },
+            )
+        }
+    }
+}
+
+
+// ---- Feeds pane ----
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun FeedsPane(a: Actions, home: HomeState, now: Long, bottom: PaddingValues) {
+    val vm = a.vm
+    if (home.feeds.isEmpty()) {
+        LazyColumn(contentPadding = bottom, modifier = Modifier.fillMaxSize()) { item(key = "welcome") { Welcome(a, home) } }
+        return
+    }
+    // A new sort starts at the top; otherwise stay pinned there when a reorder moves the head.
+    LaunchedEffect(home.sortMode) {
+        val changed = vm.seenSort != null && vm.seenSort != home.sortMode
+        vm.seenSort = home.sortMode
+        if (changed) { vm.feedGrid.scrollToItem(0); vm.feedList.scrollToItem(0) }
+    }
+    val head = home.feeds.firstOrNull()?.id
+    LaunchedEffect(head) {
+        if (home.viewMode == FeedViewMode.TILES) {
+            if (vm.feedGrid.firstVisibleItemIndex <= 3 && !vm.feedGrid.isScrollInProgress) vm.feedGrid.scrollToItem(0)
+        } else if (vm.feedList.firstVisibleItemIndex <= 3 && !vm.feedList.isScrollInProgress) vm.feedList.scrollToItem(0)
+    }
+    val showAccess = !home.sync.granted && home.sync.available
+    PullToRefreshBox(isRefreshing = false, onRefresh = { a.tick(); a.c.refreshAll(expedited = true) }) {
+        when (home.viewMode) {
+            FeedViewMode.TILES -> BoxWithConstraints(Modifier.fillMaxSize()) {
+                val cols = Fmt.tileColumns(maxWidth.value)
+                LazyVerticalGrid(
+                    columns = GridCells.Fixed(cols), state = vm.feedGrid, modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 6.dp, bottom = bottom.calculateBottomPadding()),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp), verticalArrangement = Arrangement.spacedBy(14.dp),
+                ) {
+                    if (showAccess) item(key = "access", span = { GridItemSpan(maxLineSpan) }) { AccessCard(a, Modifier) }
+                    items(home.feeds, key = { "t-" + it.id }) { f -> FeedTile(a, f, Modifier.animateItem()) }
+                    item(key = "footer", span = { GridItemSpan(maxLineSpan) }) { Footer(a, home, Modifier.padding(top = 4.dp)) }
+                }
+            }
+            FeedViewMode.LIST -> LazyColumn(state = vm.feedList, contentPadding = bottom, modifier = Modifier.fillMaxSize()) {
+                if (showAccess) item(key = "access") { AccessCard(a, Modifier.padding(horizontal = 12.dp, vertical = 6.dp)) }
+                items(home.feeds, key = { "f-" + it.id }) { f -> ShowRow(a, f, now, Modifier.animateItem()) }
+                item(key = "footer") { Footer(a, home, Modifier.padding(horizontal = 8.dp)) }
+            }
+        }
+    }
+}
+
+/**
+ * A show in Tiles mode: big rounded art with a small unplayed count in the
+ * corner, the title underneath (two lines at most). Presses sink slightly.
+ */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun FeedTile(a: Actions, f: Feed, modifier: Modifier = Modifier) {
+    val interaction = remember { MutableInteractionSource() }
+    val pressed by interaction.collectIsPressedAsState()
+    val scale by animateFloatAsState(if (pressed) 0.95f else 1f, spring(dampingRatio = 0.6f, stiffness = 900f), label = "press")
+    Column(
+        modifier
+            .graphicsLayer { scaleX = scale; scaleY = scale }
+            .clip(TileShape)
+            .combinedClickable(
+                interactionSource = interaction, indication = LocalIndication.current,
+                onClickLabel = "Open", onClick = { a.openShow(f.id) },
+                onLongClick = { a.tick(); a.showSettings(f.id) },
+            )
+            .semantics { contentDescription = f.title + if (f.unplayedCount > 0) ", ${f.unplayedCount} unplayed" else "" },
+    ) {
+        Box(Modifier.fillMaxWidth().aspectRatio(1f)) {
+            Artwork(f.imageUrl, f.title, Modifier.fillMaxSize(), shape = TileShape, size = ArtworkCache.TILE)
+            if (f.unplayedCount > 0) CountBadge(f.unplayedCount, Modifier.align(Alignment.TopEnd).padding(6.dp), onArt = true)
+        }
+        Text(
+            f.title, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurface,
+            maxLines = 2, overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(start = 2.dp, end = 2.dp, top = 6.dp, bottom = 2.dp),
         )
     }
 }
 
-/** Play/pause glyph inside a progress ring: how far in, and what a tap does. */
 @Composable
-fun PlayRing(fraction: Float, playing: Boolean, size: androidx.compose.ui.unit.Dp = 36.dp) {
-    val track = MaterialTheme.colorScheme.outlineVariant
-    val fill = MaterialTheme.colorScheme.primary
-    Box(Modifier.size(size), contentAlignment = Alignment.Center) {
-        Canvas(Modifier.fillMaxSize()) {
-            val w = 2.5.dp.toPx()
-            val inset = w / 2
-            val arcSize = Size(this.size.width - w, this.size.height - w)
-            drawArc(track, 0f, 360f, false, Offset(inset, inset), arcSize, style = Stroke(w))
-            if (fraction > 0f) drawArc(fill, -90f, 360f * fraction.coerceIn(0f, 1f), false, Offset(inset, inset), arcSize, style = Stroke(w, cap = StrokeCap.Round))
-        }
-        Icon(if (playing) Icons.Filled.Pause else Icons.Filled.PlayArrow, null, Modifier.size(size * 0.55f), tint = fill)
-    }
-}
-
-@Composable
-private fun Footer(a: Actions, home: HomeState) = Row(Modifier.padding(horizontal = 8.dp, vertical = 8.dp)) {
+private fun Footer(a: Actions, home: HomeState, modifier: Modifier) = Row(modifier.padding(vertical = 8.dp)) {
     if (home.archivedCount > 0) TextButton(onClick = { a.vm.open(Screen.Archived) }) { Text("Archived (${home.archivedCount})") }
-    TextButton(onClick = { a.vm.overlay = Overlay.AppSettings }) { Text("Settings") }
+    TextButton(onClick = { a.appSettings() }) { Text("Settings") }
     TextButton(onClick = { a.act.openTrash() }) { Text("Trash") }
 }
 
@@ -257,7 +390,7 @@ private fun Welcome(a: Actions, home: HomeState) = Column(Modifier.fillMaxWidth(
 
 /** Shows are here (imported) but positions don't sync yet. */
 @Composable
-private fun AccessCard(a: Actions) = OutlinedCard(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp)) {
+private fun AccessCard(a: Actions, modifier: Modifier) = OutlinedCard(modifier.fillMaxWidth()) {
     Row(Modifier.padding(start = 16.dp, end = 8.dp, top = 8.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
         Text(
             "Sync positions and queue with AntennaPod", style = MaterialTheme.typography.bodyMedium,
@@ -293,69 +426,6 @@ private fun SearchList(a: Actions, r: SearchResults, home: HomeState, now: Long,
                 )
             }
         }
-    }
-}
-
-/** One episode: on a show page, in search, in the archive. Tap plays; long-press is the action sheet. */
-@Composable
-fun EpisodeRow(
-    a: Actions, ep: Episode, feedArt: String?, showTitle: String, now: Long,
-    current: Boolean, playing: Boolean,
-    subtitle: String = Fmt.episodeMeta(ep, now),
-    selecting: Boolean, selected: Boolean, onSelect: (() -> Unit)?, fromShow: Boolean,
-    modifier: Modifier = Modifier,
-) {
-    TwoLineRow(
-        title = ep.title, subtitle = subtitle, modifier = modifier,
-        tinted = selected, dim = ep.played && !current,
-        description = "${ep.title}, $subtitle",
-        onClick = {
-            when {
-                selecting && onSelect != null -> onSelect()
-                current -> a.vm.overlay = Overlay.Player
-                else -> a.play(ep)
-            }
-        },
-        onLongClick = { a.episodeSheet(ep, fromShow) },
-        onClickLabel = if (selecting) "Select" else if (current) "Open player" else "Play",
-        leading = { m -> SelectableArt(ep.imageUrl, feedArt, showTitle, selected, selecting, m, onSelect) },
-    ) {
-        when (ep.downloadState) {
-            DownloadState.DOWNLOADING, DownloadState.QUEUED -> Box(Modifier.size(20.dp), contentAlignment = Alignment.Center) {
-                androidx.compose.material3.CircularProgressIndicator(
-                    progress = { ep.downloadProgress }, modifier = Modifier.size(16.dp), strokeWidth = 2.dp,
-                )
-            }
-            DownloadState.DOWNLOADED -> Icon(
-                Icons.Filled.DownloadDone, "Downloaded", Modifier.size(18.dp),
-                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            else -> {}
-        }
-        Spacer(Modifier.width(8.dp))
-        PlayRing(ep.progressFraction, playing = current && playing)
-    }
-}
-
-/** Art that turns into a check when selected; tapping the art starts selecting. */
-@Composable
-private fun SelectableArt(
-    url: String?, fallback: String?, title: String, selected: Boolean, selecting: Boolean,
-    modifier: Modifier, onSelect: (() -> Unit)?,
-) {
-    val m = if (onSelect != null) modifier.clip(ArtShape).clickable(onClickLabel = "Select", onClick = onSelect) else modifier
-    Box(m) {
-        Artwork(url, title, Modifier.fillMaxSize(), fallbackUrl = fallback)
-        if (selected) Box(
-            Modifier.fillMaxSize().background(MaterialTheme.colorScheme.primary.copy(alpha = 0.78f), ArtShape),
-            contentAlignment = Alignment.Center,
-        ) {
-            Icon(Icons.Filled.Check, "Selected", tint = MaterialTheme.colorScheme.onPrimary)
-        } else if (selecting) Box(
-            Modifier.padding(4.dp).size(16.dp).align(Alignment.TopStart)
-                .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.6f), CircleShape)
-                .border(2.dp, MaterialTheme.colorScheme.onSurface, CircleShape),
-        )
     }
 }
 

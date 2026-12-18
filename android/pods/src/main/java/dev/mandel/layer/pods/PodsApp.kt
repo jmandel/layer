@@ -1,8 +1,10 @@
 package dev.mandel.layer.pods
 
 import android.app.Application
+import dev.mandel.layer.pods.db.PodsLocalPrefs
 import dev.mandel.layer.pods.db.PodsRepository
 import dev.mandel.layer.pods.download.EpisodeDownloader
+import dev.mandel.layer.pods.download.PredictiveCacheManager
 import dev.mandel.layer.pods.model.PodsController
 import dev.mandel.layer.pods.playback.AdCutEngine
 import dev.mandel.layer.pods.playback.AdCutPlaybackEngine
@@ -20,6 +22,9 @@ class PodsApp : Application(), PodsController.Provider {
     lateinit var repo: PodsRepository
         private set
 
+    lateinit var localPrefs: PodsLocalPrefs
+        private set
+
     lateinit var httpClient: OkHttpClient
         private set
 
@@ -35,6 +40,9 @@ class PodsApp : Application(), PodsController.Provider {
     lateinit var downloader: EpisodeDownloader
         private set
 
+    lateinit var predictiveCache: PredictiveCacheManager
+        private set
+
     lateinit var controllerImpl: PodsControllerImpl
         private set
 
@@ -45,6 +53,7 @@ class PodsApp : Application(), PodsController.Provider {
         super.onCreate()
 
         repo = PodsRepository(this)
+        localPrefs = PodsLocalPrefs(this)
         httpClient = OkHttpClient.Builder()
             .addInterceptor(PodsUserAgentInterceptor())
             .addNetworkInterceptor(PodsUserAgentInterceptor.Apply())
@@ -79,6 +88,13 @@ class PodsApp : Application(), PodsController.Provider {
             },
         )
 
+        predictiveCache = PredictiveCacheManager(
+            context = this,
+            repo = repo,
+            downloader = downloader,
+            prefs = localPrefs,
+        )
+
         refreshEngine = RefreshEngine(
             context = this,
             repo = repo,
@@ -98,13 +114,16 @@ class PodsApp : Application(), PodsController.Provider {
         controllerImpl = PodsControllerImpl(
             context = this,
             repo = repo,
+            localPrefs = localPrefs,
             layerSync = layerSync,
             refreshEngine = refreshEngine,
             downloader = downloader,
+            predictiveCache = predictiveCache,
         )
 
         layerSync.start()
         refreshEngine.scheduleNextWake()
+        predictiveCache.syncSchedule()
         PodsWidgets.install(this)
     }
 }

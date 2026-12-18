@@ -4,16 +4,20 @@ import android.content.ContentValues
 import android.content.Context
 import android.database.Cursor
 import android.database.sqlite.SQLiteDatabase
+import dev.mandel.layer.pods.download.CachePlanner
 import dev.mandel.layer.pods.model.AutoDeletePolicy
 import dev.mandel.layer.pods.model.Chapter
+import dev.mandel.layer.pods.model.DownloadOrigin
 import dev.mandel.layer.pods.model.DownloadState
 import dev.mandel.layer.pods.model.Episode
 import dev.mandel.layer.pods.model.Feed
 import dev.mandel.layer.pods.model.FeedPrefs
-import dev.mandel.layer.pods.model.NowPick
+import dev.mandel.layer.pods.model.PredictedEpisode
 import dev.mandel.layer.pods.model.SearchFilter
 import dev.mandel.layer.pods.model.SearchResults
 import dev.mandel.layer.pods.model.UserAgentMode
+import dev.mandel.layer.pods.playback.AdCutPlaybackEngine
+import dev.mandel.layer.pods.predict.ListenPredictor
 import dev.mandel.layer.pods.refresh.RefreshPlanner
 import dev.mandel.layer.pods.rss.ParsedEpisode
 import dev.mandel.layer.pods.rss.ParsedFeed
@@ -37,6 +41,14 @@ data class QueueEntryRow(
 ) {
     val queueId: String get() = Keys.queueId(feedId, episodeId)
 }
+
+data class CacheUsageSummary(
+    val autoUsedBytes: Long = 0L,
+    val autoCount: Int = 0,
+    val manualUsedBytes: Long = 0L,
+    val manualCount: Int = 0,
+    val manualMediaIds: Set<String> = emptySet(),
+)
 
 /**
  * Local-first SQLite + FTS4 repository for Pods.
@@ -138,6 +150,7 @@ class PodsRepository(private val helper: PodsDbHelper) {
                             put("published_at", ep.publishedAt)
                             put("duration_ms", ep.durationMs)
                             put("file_size_bytes", ep.fileSizeBytes)
+                            put("download_origin", DownloadOrigin.NONE.wire)
                             if (ep.chapters.isNotEmpty()) put("chapters_json", chaptersToJson(ep.chapters))
                         }
                         d.insertWithOnConflict("episodes", null, cv, SQLiteDatabase.CONFLICT_IGNORE)
@@ -356,7 +369,18 @@ class PodsRepository(private val helper: PodsDbHelper) {
                 f.next_check_at, f.consecutive_misses, f.median_gap_hours, f.cadence_summary,
                 f.last_listen_at, f.last_error,
                 COALESCE((SELECT MAX(e.published_at) FROM episodes e WHERE e.feed_id = f.id), 0) AS newest_rel,
-                COALESCE((SELECT COUNT(*) FROM episodes e WHERE e.feed_id = f.id AND e.played = 0), 0) AS unplayed_cnt,
+                COALESCE((
+                    SELECT COUNT(*) FROM episodes e
+                    WHERE e.feed_id = f.id AND e.played = 0 AND (
+                        e.position_ms > 10000
+                        OR EXISTS (SELECT 1 FROM queue_entries q WHERE q.feed_id = e.feed_id AND q.ep_id = e.id)
+                        OR e.published_at > MAX(
+                            COALESCE((SELECT MAX(p.published_at) FROM episodes p WHERE p.feed_id = f.id AND p.played = 1), 0),
+                            CASE WHEN f.added_at > 0 AND NOT EXISTS (SELECT 1 FROM episodes p2 WHERE p2.feed_id = f.id AND p2.played = 1)
+                                 THEN f.added_at - 604800000 ELSE 0 END
+                        )
+                    )
+                ), 0) AS unplayed_cnt,
                 COALESCE((SELECT COUNT(*) FROM episodes e WHERE e.feed_id = f.id), 0) AS ep_cnt,
                 (SELECT e.title FROM episodes e WHERE e.feed_id = f.id ORDER BY e.published_at DESC LIMIT 1) AS latest_title,
                 COALESCE((SELECT e.published_at FROM episodes e WHERE e.feed_id = f.id ORDER BY e.published_at DESC LIMIT 1), 0) AS latest_pub,
@@ -385,7 +409,7 @@ class PodsRepository(private val helper: PodsDbHelper) {
                     nextCheckAt = c.getLong(10),
                     consecutiveMisses = c.getInt(11),
                     medianGapHours = c.getDouble(12),
-                    cadenceSummary = c.getString(13),
+                    cadenceSummary = Suggest.cleanCadenceSummary(c.getString(13)),
                     lastListenAt = c.getLong(14),
                     lastError = c.getString(15),
                     newestReleaseAt = c.getLong(16),
@@ -478,6 +502,19 @@ class PodsRepository(private val helper: PodsDbHelper) {
     fun getEpisodeByMediaId(mediaId: String): Episode? {
         val (feedId, epId) = Keys.parseQueueId(mediaId) ?: return null
         return getEpisode(feedId, epId)
+    }
+
+    /** Resolves an episode from either composite `mediaId` (`"$feedId.$id"`) or raw `episode.id`. */
+    fun findEpisodeByIdOrMediaId(idOrMediaId: String): Episode? {
+        getEpisodeByMediaId(idOrMediaId)?.let { return it }
+        return synchronized(lock) {
+            queryEpisodesLocked(
+                where = "e.id = ?",
+                args = arrayOf(idOrMediaId),
+                orderBy = "e.published_at DESC",
+                limit = 1,
+            ).firstOrNull()
+        }
     }
 
     fun getEpisodesForFeed(feedId: String, limit: Int = 500, offset: Int = 0): List<Episode> =
@@ -577,6 +614,7 @@ class PodsRepository(private val helper: PodsDbHelper) {
                     put("played", if (played) 1 else 0)
                     put("played_at", playedAt)
                     put("completed_at", if (played) playedAt else 0L)
+                    put("download_origin", DownloadOrigin.NONE.wire)
                 }
                 d.insertWithOnConflict("episodes", null, cv, SQLiteDatabase.CONFLICT_IGNORE)
                 upsertFtsLocked(d, feedId, episodeId, resolvedTitle, "", showTitle)
@@ -653,6 +691,7 @@ class PodsRepository(private val helper: PodsDbHelper) {
         localPath: String? = null,
         progress: Float = 0f,
         fileSizeBytes: Long? = null,
+        origin: DownloadOrigin? = null,
     ) {
         synchronized(lock) {
             val cv = ContentValues().apply {
@@ -660,8 +699,10 @@ class PodsRepository(private val helper: PodsDbHelper) {
                 put("download_progress", progress.coerceIn(0f, 1f))
                 if (state == DownloadState.NONE) {
                     putNull("local_path")
-                } else if (localPath != null) {
-                    put("local_path", localPath)
+                    put("download_origin", DownloadOrigin.NONE.wire)
+                } else {
+                    if (localPath != null) put("local_path", localPath)
+                    if (origin != null) put("download_origin", origin.wire)
                 }
                 if (fileSizeBytes != null && fileSizeBytes > 0L) {
                     put("file_size_bytes", fileSizeBytes)
@@ -669,7 +710,104 @@ class PodsRepository(private val helper: PodsDbHelper) {
             }
             db().update("episodes", cv, "feed_id = ? AND id = ?", arrayOf(feedId, episodeId))
         }
-        notifyTables(TABLE_EPISODES)
+        val tag = if (state == DownloadState.DOWNLOADING && progress > 0f && progress < 1f) {
+            TABLE_DOWNLOAD_PROGRESS
+        } else {
+            TABLE_EPISODES
+        }
+        notifyTables(tag)
+    }
+
+    /** Promotes an AUTO_CACHE download to MANUAL so the predictive cache manager will never evict it. */
+    fun pinDownload(feedId: String, episodeId: String): Boolean {
+        val updated = synchronized(lock) {
+            val cv = ContentValues().apply {
+                put("download_origin", DownloadOrigin.MANUAL.wire)
+            }
+            db().update(
+                "episodes",
+                cv,
+                "feed_id = ? AND id = ? AND download_state != ?",
+                arrayOf(feedId, episodeId, DownloadState.NONE.code.toString()),
+            ) > 0
+        }
+        if (updated) notifyTables(TABLE_EPISODES)
+        return updated
+    }
+
+    fun getCacheUsageSummary(): CacheUsageSummary = synchronized(lock) {
+        var autoBytes = 0L
+        var autoCount = 0
+        var manualBytes = 0L
+        var manualCount = 0
+        val manualIds = HashSet<String>()
+        rdb().rawQuery(
+            """
+            SELECT feed_id, id, local_path, file_size_bytes, download_origin
+            FROM episodes
+            WHERE download_state = ?
+            """.trimIndent(),
+            arrayOf(DownloadState.DOWNLOADED.code.toString()),
+        ).use { c ->
+            while (c.moveToNext()) {
+                val fid = c.getString(0)
+                val eid = c.getString(1)
+                val path = c.getString(2)
+                val dbBytes = c.getLong(3)
+                val origin = DownloadOrigin.fromWire(c.getString(4))
+                val fileLen = path?.let(::File)?.takeIf { it.exists() }?.length() ?: dbBytes
+                val effectiveBytes = fileLen.coerceAtLeast(0L)
+                if (origin == DownloadOrigin.AUTO_CACHE) {
+                    autoBytes += effectiveBytes
+                    autoCount++
+                } else {
+                    manualBytes += effectiveBytes
+                    manualCount++
+                    manualIds += Keys.queueId(fid, eid)
+                }
+            }
+        }
+        CacheUsageSummary(
+            autoUsedBytes = autoBytes,
+            autoCount = autoCount,
+            manualUsedBytes = manualBytes,
+            manualCount = manualCount,
+            manualMediaIds = manualIds,
+        )
+    }
+
+    fun getAutoCachedEntries(): List<CachePlanner.CachedEntry> = synchronized(lock) {
+        val out = mutableListOf<CachePlanner.CachedEntry>()
+        rdb().rawQuery(
+            """
+            SELECT e.feed_id, e.id, e.local_path, e.file_size_bytes, e.played,
+                   CASE WHEN f.id IS NOT NULL AND f.deleted = 0 AND f.archived = 0 THEN 1 ELSE 0 END
+            FROM episodes e
+            LEFT JOIN feeds f ON f.id = e.feed_id
+            WHERE e.download_state = ? AND e.download_origin = ?
+            """.trimIndent(),
+            arrayOf(DownloadState.DOWNLOADED.code.toString(), DownloadOrigin.AUTO_CACHE.wire),
+        ).use { c ->
+            while (c.moveToNext()) {
+                val fid = c.getString(0)
+                val eid = c.getString(1)
+                val path = c.getString(2).orEmpty()
+                val dbBytes = c.getLong(3)
+                val played = c.getInt(4) != 0
+                val subscribed = c.getInt(5) != 0
+                val diskBytes = path.takeIf { it.isNotBlank() }?.let(::File)?.takeIf { it.exists() }?.length()
+                val sizeBytes = (diskBytes ?: dbBytes).coerceAtLeast(1L)
+                out += CachePlanner.CachedEntry(
+                    feedId = fid,
+                    episodeId = eid,
+                    localPath = path,
+                    sizeBytes = sizeBytes,
+                    played = played,
+                    subscribed = subscribed,
+                )
+            }
+        }
+        out
     }
 
     fun updateAdCutInfo(
@@ -773,7 +911,9 @@ class PodsRepository(private val helper: PodsDbHelper) {
         }
         var deleted = 0
         for ((feedId, epId, path) in toDelete) {
-            runCatching { File(path).delete() }
+            val file = File(path)
+            runCatching { file.delete() }
+            runCatching { AdCutPlaybackEngine.sidecarFor(file).delete() }
             updateDownloadState(feedId, epId, DownloadState.NONE, localPath = null, progress = 0f)
             deleted++
         }
@@ -797,7 +937,7 @@ class PodsRepository(private val helper: PodsDbHelper) {
                 e.published_at, e.duration_ms, e.programme_duration_ms,
                 e.position_ms, e.played, e.played_at, e.file_size_bytes,
                 e.download_state, e.local_path, e.download_progress,
-                e.ad_cut_count, e.ad_cut_total_ms
+                e.ad_cut_count, e.ad_cut_total_ms, e.download_origin
             FROM episodes e
             LEFT JOIN feeds f ON f.id = e.feed_id
             $whereClause
@@ -817,6 +957,8 @@ class PodsRepository(private val helper: PodsDbHelper) {
         val id = c.getString(0)
         val feedId = c.getString(1)
         val qIdx = queueRank[Keys.queueId(feedId, id)] ?: -1
+        val dlState = DownloadState.fromCode(c.getInt(15))
+        val dlOrigin = if (dlState == DownloadState.NONE) DownloadOrigin.NONE else DownloadOrigin.fromWire(c.getString(20))
         return Episode(
             id = id,
             feedId = feedId,
@@ -833,7 +975,8 @@ class PodsRepository(private val helper: PodsDbHelper) {
             played = c.getInt(12) != 0,
             playedAt = c.getLong(13),
             fileSizeBytes = c.getLong(14),
-            downloadState = DownloadState.fromCode(c.getInt(15)),
+            downloadState = dlState,
+            downloadOrigin = dlOrigin,
             localPath = c.getString(16),
             downloadProgress = c.getFloat(17),
             adCutCount = c.getInt(18),
@@ -898,7 +1041,7 @@ class PodsRepository(private val helper: PodsDbHelper) {
                         e.published_at, e.duration_ms, e.programme_duration_ms,
                         e.position_ms, e.played, e.played_at, e.file_size_bytes,
                         e.download_state, e.local_path, e.download_progress,
-                        e.ad_cut_count, e.ad_cut_total_ms
+                        e.ad_cut_count, e.ad_cut_total_ms, e.download_origin
                     FROM episodes_fts fts
                     JOIN episodes e ON e.feed_id = fts.feed_id AND e.id = fts.ep_id
                     LEFT JOIN feeds f ON f.id = e.feed_id
@@ -1179,28 +1322,171 @@ class PodsRepository(private val helper: PodsDbHelper) {
     }
 
     // -------------------------------------------------------------------------
-    // Blended Now Picks
+    // On-Device ML Next-Listen Predictor Weights, Dismissals & Ranking
     // -------------------------------------------------------------------------
 
-    fun computeNowPicks(
+    fun loadPredictorWeights(): ListenPredictor.PredictorWeights = synchronized(lock) {
+        val map = HashMap<String, Double>()
+        rdb().rawQuery("SELECT feature, weight FROM predictor_weights", null).use { c ->
+            while (c.moveToNext()) {
+                map[c.getString(0)] = c.getDouble(1)
+            }
+        }
+        ListenPredictor.PredictorWeights.fromMap(map)
+    }
+
+    fun savePredictorWeights(
+        weights: ListenPredictor.PredictorWeights,
+        now: Long = System.currentTimeMillis(),
+    ) {
+        synchronized(lock) {
+            val d = db()
+            d.beginTransaction()
+            try {
+                for ((feature, w) in weights.toMap()) {
+                    val cv = ContentValues().apply {
+                        put("feature", feature)
+                        put("weight", w)
+                        put("updated_at", now)
+                    }
+                    d.insertWithOnConflict("predictor_weights", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+                }
+                d.setTransactionSuccessful()
+            } finally {
+                d.endTransaction()
+            }
+        }
+        notifyTables(TABLE_PREDICTOR)
+    }
+
+    fun getDismissedMediaIds(): Set<String> = synchronized(lock) {
+        val out = HashSet<String>()
+        rdb().rawQuery("SELECT feed_id, ep_id FROM predictor_dismissals", null).use { c ->
+            while (c.moveToNext()) {
+                out += Keys.queueId(c.getString(0), c.getString(1))
+            }
+        }
+        out
+    }
+
+    fun recordDismissal(feedId: String, episodeId: String, now: Long = System.currentTimeMillis()) {
+        synchronized(lock) {
+            val cv = ContentValues().apply {
+                put("feed_id", feedId)
+                put("ep_id", episodeId)
+                put("dismissed_at", now)
+            }
+            db().insertWithOnConflict("predictor_dismissals", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+        }
+        notifyTables(TABLE_PREDICTOR)
+    }
+
+    fun clearDismissal(feedId: String, episodeId: String) {
+        val deleted = synchronized(lock) {
+            db().delete("predictor_dismissals", "feed_id = ? AND ep_id = ?", arrayOf(feedId, episodeId)) > 0
+        }
+        if (deleted) notifyTables(TABLE_PREDICTOR)
+    }
+
+    /**
+     * Online learning feedback hook: extracts the episode's feature vector at [now],
+     * applies one regularized logistic gradient step toward [label] (1.0=played/completed, 0.0=dismissed),
+     * and persists the bounded weights to `predictor_weights`.
+     */
+    fun recordOnlineFeedback(
+        feedId: String,
+        episodeId: String,
+        label: Double,
         now: Long = System.currentTimeMillis(),
         zone: ZoneId = ZoneId.systemDefault(),
-        maxPicks: Int = 3,
-    ): List<NowPick> {
-        val feeds = getAllFeeds(includeArchived = false)
-        val inProgress = getInProgressEpisodes(limit = 12)
-        val latestUnplayed = getLatestUnplayedByFeed()
-        val queueHead = getQueue().firstOrNull { !it.played }
-        val usage = getAllUsageByFeed()
-        return Suggest.rankNowPicks(
-            feeds = feeds,
-            inProgressEpisodes = inProgress,
-            latestUnplayedByFeed = latestUnplayed,
-            queueHead = queueHead,
-            usageByFeed = usage,
+    ) {
+        val feed = getFeed(feedId) ?: return
+        val ep = getEpisode(feedId, episodeId) ?: return
+        val feedEps = getCompactEpisodesForActiveFeed(feedId)
+        val usages = getAllUsageByFeed()[feedId].orEmpty()
+        val features = ListenPredictor.extractFeaturesForEpisode(
+            episode = ep,
+            feed = feed,
+            feedEpisodes = feedEps,
+            usages = usages,
             now = now,
             zone = zone,
-            maxPicks = maxPicks,
+        )
+        val current = loadPredictorWeights()
+        val updated = current.update(features, label = label)
+        savePredictorWeights(updated, now = now)
+    }
+
+    /**
+     * Compact episode loader omitting large `summary` text so prediction stays fast even on huge archives.
+     */
+    private fun getCompactEpisodesByActiveFeedsLocked(): Map<String, List<Episode>> {
+        val queueRank = getQueueRankMapLocked()
+        val out = HashMap<String, MutableList<Episode>>()
+        val sql = """
+            SELECT
+                e.id, e.feed_id, e.guid, e.media_url, e.title, COALESCE(f.title, ''),
+                '', CASE WHEN e.image_url != '' THEN e.image_url ELSE COALESCE(f.image_url, '') END,
+                e.published_at, e.duration_ms, e.programme_duration_ms,
+                e.position_ms, e.played, e.played_at, e.file_size_bytes,
+                e.download_state, e.local_path, e.download_progress,
+                e.ad_cut_count, e.ad_cut_total_ms, e.download_origin
+            FROM episodes e
+            INNER JOIN feeds f ON f.id = e.feed_id
+            WHERE f.deleted = 0 AND f.archived = 0
+            ORDER BY e.feed_id ASC, e.published_at DESC
+        """.trimIndent()
+        rdb().rawQuery(sql, null).use { c ->
+            while (c.moveToNext()) {
+                val ep = cursorToEpisode(c, queueRank)
+                out.getOrPut(ep.feedId) { mutableListOf() }.add(ep)
+            }
+        }
+        return out
+    }
+
+    private fun getCompactEpisodesForActiveFeed(feedId: String): List<Episode> = synchronized(lock) {
+        val queueRank = getQueueRankMapLocked()
+        val out = mutableListOf<Episode>()
+        val sql = """
+            SELECT
+                e.id, e.feed_id, e.guid, e.media_url, e.title, COALESCE(f.title, ''),
+                '', CASE WHEN e.image_url != '' THEN e.image_url ELSE COALESCE(f.image_url, '') END,
+                e.published_at, e.duration_ms, e.programme_duration_ms,
+                e.position_ms, e.played, e.played_at, e.file_size_bytes,
+                e.download_state, e.local_path, e.download_progress,
+                e.ad_cut_count, e.ad_cut_total_ms, e.download_origin
+            FROM episodes e
+            LEFT JOIN feeds f ON f.id = e.feed_id
+            WHERE e.feed_id = ?
+            ORDER BY e.published_at DESC
+        """.trimIndent()
+        rdb().rawQuery(sql, arrayOf(feedId)).use { c ->
+            while (c.moveToNext()) out += cursorToEpisode(c, queueRank)
+        }
+        out
+    }
+
+    fun computePredictions(
+        maxResults: Int = 40,
+        now: Long = System.currentTimeMillis(),
+        zone: ZoneId = ZoneId.systemDefault(),
+    ): List<PredictedEpisode> {
+        val feeds = getAllFeeds(includeArchived = false)
+        if (feeds.isEmpty()) return emptyList()
+        val episodesByFeed = synchronized(lock) { getCompactEpisodesByActiveFeedsLocked() }
+        val usageByFeed = getAllUsageByFeed()
+        val dismissed = getDismissedMediaIds()
+        val weights = loadPredictorWeights()
+        return ListenPredictor.predict(
+            feeds = feeds,
+            episodesByFeed = episodesByFeed,
+            usageByFeed = usageByFeed,
+            dismissedMediaIds = dismissed,
+            weights = weights,
+            now = now,
+            zone = zone,
+            maxResults = maxResults,
         )
     }
 
@@ -1210,6 +1496,8 @@ class PodsRepository(private val helper: PodsDbHelper) {
         const val TABLE_FEED_PREFS = "feed_prefs"
         const val TABLE_QUEUE = "queue"
         const val TABLE_USAGE = "usage"
+        const val TABLE_PREDICTOR = "predictor"
+        const val TABLE_DOWNLOAD_PROGRESS = "download_progress"
 
         internal fun buildFtsQuery(raw: String): String {
             val tokens = raw.trim()

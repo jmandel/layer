@@ -3,8 +3,9 @@ package dev.mandel.layer.pods.ui
 import dev.mandel.layer.pods.model.DownloadState
 import dev.mandel.layer.pods.model.Episode
 import dev.mandel.layer.pods.model.Feed
-import dev.mandel.layer.pods.model.NowPick
-import dev.mandel.layer.pods.model.NowPickReason
+import dev.mandel.layer.pods.model.FeedSortMode
+import dev.mandel.layer.pods.model.PredictedEpisode
+import dev.mandel.layer.pods.model.PredictiveCacheStatus
 import java.text.NumberFormat
 import java.time.Instant
 import java.time.ZoneId
@@ -154,17 +155,72 @@ object Fmt {
     fun adSummary(count: Int, totalMs: Long): String =
         if (count <= 0) "" else adsShort(count) + if (totalMs > 0) " · " + clock(totalMs) else ""
 
-    /** Why a "now" row is there, in a few words: "Resume · 12 min left", "New · 2 h", "Up next". */
-    fun nowReason(p: NowPick, now: Long, zone: ZoneId = ZoneId.systemDefault()): String {
-        val ep = p.episode
-        val show = p.feed.title.ifBlank { ep.showTitle }
-        val why = when {
-            ep.isInProgress -> left(ep).ifEmpty { percent(ep.progressFraction) }
-            p.reason == NowPickReason.QUEUE_HEAD -> "Up next"
-            ep.publishedAt > 0 && now - ep.publishedAt < 2 * DAY -> "New · " + ago(ep.publishedAt, now, zone)
-            else -> words(ep.effectiveDurationMs)
+    /** For You row second line: the predictor's reason, then the show ("Usually weekday mornings · Up First"). */
+    fun predictionLine(p: PredictedEpisode): String {
+        val show = p.feed.title.ifBlank { p.episode.showTitle }
+        return listOf(p.reason.trim(), show).filter { it.isNotBlank() }.distinct().joinToString(" · ")
+    }
+
+    /** Sort menu entries (the chip itself shows the short [FeedSortMode.label]). */
+    fun sortName(m: FeedSortMode): String = when (m) {
+        FeedSortMode.ALPHABETICAL -> "A–Z"
+        FeedSortMode.RECENT_RELEASE -> "Newest release"
+        FeedSortMode.RECENTLY_PLAYED -> "Recently played"
+        FeedSortMode.UNPLAYED -> "Most unplayed"
+    }
+
+    /** Tiles grid: 3 columns on a phone, 5 on an unfolded Fold (~670 dp), at most 8 on big screens. */
+    fun tileColumns(widthDp: Float): Int = (widthDp / 128f).toInt().coerceIn(3, 8)
+
+    private const val GIB = 1024L * 1024L * 1024L
+    private const val MIB = 1024L * 1024L
+
+    /** Budget chips: "1 GB", "5 GB", "20 GB" (whole GB; "512 MB" below one). */
+    fun budget(bytes: Long): String =
+        if (bytes >= GIB) "${(bytes.toDouble() / GIB).roundToInt()} GB" else "${(bytes / MIB).coerceAtLeast(1)} MB"
+
+    /** "1.8 / 5 GB"; small amounts in MB ("640 MB / 5 GB"); nothing yet is "0 / 5 GB". */
+    fun cacheUsage(used: Long, budgetBytes: Long): String {
+        val b = budget(budgetBytes)
+        return when {
+            used <= 0 -> "0 / $b"
+            used < GIB / 10 -> "${(used / MIB).coerceAtLeast(1)} MB / $b"
+            else -> "%.1f / %s".format(Locale.US, used.toDouble() / GIB, b)
         }
-        return listOf(show, why).filter { it.isNotBlank() }.joinToString(" · ")
+    }
+
+    /** For You header pill: "14 cached · 1.8 / 5 GB", "Caching…", or "Smart Cache off". */
+    fun cachePill(s: PredictiveCacheStatus): String = when {
+        !s.enabled -> "Smart Cache off"
+        s.isRunning -> "Caching… · " + cacheUsage(s.usedBytes, s.budgetBytes)
+        s.cachedCount == 0 -> "Nothing cached yet · " + budget(s.budgetBytes)
+        else -> "${count(s.cachedCount)} cached · " + cacheUsage(s.usedBytes, s.budgetBytes)
+    }
+
+    /** Under the storage bar: "14 episodes · 1.8 / 5 GB". */
+    fun cacheCaption(s: PredictiveCacheStatus): String =
+        (if (s.cachedCount == 1) "1 episode" else "${count(s.cachedCount)} episodes") + " · " + cacheUsage(s.usedBytes, s.budgetBytes)
+
+    /** The quiet line that says pinned downloads are separate and safe. */
+    fun manualCaption(s: PredictiveCacheStatus): String = when (s.manualCount) {
+        0 -> "Episodes you download yourself are never touched"
+        1 -> "Your 1 download" + (if (s.manualUsedBytes > 0) " (${bytes(s.manualUsedBytes)})" else "") + " is kept separately, never removed"
+        else -> "Your ${count(s.manualCount)} downloads" + (if (s.manualUsedBytes > 0) " (${bytes(s.manualUsedBytes)})" else "") + " are kept separately, never removed"
+    }
+
+    /** "Optimizing · Up First", "Last optimized 2 h ago", "Last optimized just now", "Not optimized yet". */
+    fun lastOptimized(s: PredictiveCacheStatus, now: Long, zone: ZoneId = ZoneId.systemDefault()): String = when {
+        s.isRunning -> "Optimizing" + (s.currentTitle?.takeIf { it.isNotBlank() }?.let { " · $it" } ?: "…")
+        s.lastError != null -> "Last run failed · " + s.lastError
+        s.lastRunAt <= 0 -> "Not optimized yet · runs on Wi-Fi while charging"
+        else -> ago(s.lastRunAt, now, zone).let { if (it == "now") "Last optimized just now" else if (now - s.lastRunAt < 7 * DAY) "Last optimized $it ago" else "Last optimized $it" }
+    }
+
+    /** Spoken offline state, for content descriptions. */
+    fun offline(ep: Episode): String = when {
+        ep.isAutoCached -> "Auto-cached, plays offline"
+        ep.isPinnedDownload || ep.downloadState == DownloadState.DOWNLOADED -> "Downloaded, plays offline"
+        else -> "Streams"
     }
 
     /** Speed chip: "1×", "1.2×". */

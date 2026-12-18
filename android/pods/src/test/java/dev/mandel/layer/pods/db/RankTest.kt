@@ -1,9 +1,9 @@
 package dev.mandel.layer.pods.db
 
-import dev.mandel.layer.pods.model.Episode
 import dev.mandel.layer.pods.model.Feed
-import dev.mandel.layer.pods.model.NowPickReason
+import dev.mandel.layer.pods.model.FeedSortMode
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.time.ZoneId
@@ -14,7 +14,6 @@ class RankTest {
 
     @Test
     fun suggestBoostsWeekdayMorningHabit() {
-        // Mon..Fri at 7:15 AM
         val weekday7am = ZonedDateTime.of(2026, 12, 14, 7, 15, 0, 0, zone) // Monday
         var usage: UsageRecord? = null
         for (d in 0L until 5L) {
@@ -37,7 +36,7 @@ class RankTest {
     }
 
     @Test
-    fun computePubCadenceDetectsWeekdayShowAndWeeklyShow() {
+    fun computePubCadenceOmitsEpisodeCountSuffix() {
         val baseMon6am = ZonedDateTime.of(2026, 12, 14, 6, 0, 0, 0, zone)
         val weekdayReleases = mutableListOf<Long>()
         for (w in 0L until 4L) {
@@ -47,39 +46,60 @@ class RankTest {
         }
         val now = baseMon6am.plusDays(5).toInstant().toEpochMilli()
         val weekdayCadence = Suggest.computePubCadence(weekdayReleases, now, zone)
-        assertTrue("expected Weekdays in '${weekdayCadence.summary}'", weekdayCadence.summary.startsWith("Weekdays ~6am"))
+        assertEquals("Weekdays ~6am", weekdayCadence.summary)
+        assertFalse("cadenceSummary must not embed eps count", weekdayCadence.summary.contains("eps"))
         assertTrue(weekdayCadence.medianGapHours in 23.0..25.0)
 
         val weeklyThu = ZonedDateTime.of(2026, 12, 17, 9, 0, 0, 0, zone) // Thursday
         val weeklyReleases = (0L until 8L).map { weeklyThu.minusWeeks(it).toInstant().toEpochMilli() }
         val weeklyCadence = Suggest.computePubCadence(weeklyReleases, now, zone)
-        assertTrue("expected Weekly Thu in '${weeklyCadence.summary}'", weeklyCadence.summary.startsWith("Weekly Thu"))
+        assertEquals("Weekly Thu", weeklyCadence.summary)
+        assertFalse(weeklyCadence.summary.contains("eps"))
         assertEquals(168.0, weeklyCadence.medianGapHours, 1.0)
+
+        // Legacy v1 DB rows are cleaned on read
+        assertEquals("Weekly Thu", Suggest.cleanCadenceSummary("Weekly Thu · 200 eps"))
+        assertEquals("Weekdays ~6am", Suggest.cleanCadenceSummary("Weekdays ~6am · 1,240 episodes"))
     }
 
     @Test
-    fun rankNowPicksBlendsInProgressSuggestedAndQueueWithoutDuplicateFeeds() {
-        val now = ZonedDateTime.of(2026, 12, 14, 7, 30, 0, 0, zone).toInstant().toEpochMilli()
-        val f1 = Feed(id = "f1", url = "https://a", title = "Show A")
-        val f2 = Feed(id = "f2", url = "https://b", title = "Up First")
-        val f3 = Feed(id = "f3", url = "https://c", title = "Show C")
-        val epInProg = Episode(id = "e1", feedId = "f1", mediaUrl = "https://a/1.mp3", title = "In Prog", positionMs = 300_000L, durationMs = 1_800_000L, playedAt = now - 600_000L)
-        val epUpFirst = Episode(id = "e2", feedId = "f2", mediaUrl = "https://b/2.mp3", title = "Morning News", publishedAt = now - 3_600_000L)
-        val epQueue = Episode(id = "e3", feedId = "f3", mediaUrl = "https://c/3.mp3", title = "Queued Ep", inQueue = true, queueIndex = 0)
-
-        val u2 = Suggest.record(null, "f2", "dev", now - 7 * 86_400_000L, zone)
-        val picks = Suggest.rankNowPicks(
-            feeds = listOf(f1, f2, f3),
-            inProgressEpisodes = listOf(epInProg),
-            latestUnplayedByFeed = mapOf("f1" to epInProg, "f2" to epUpFirst),
-            queueHead = epQueue,
-            usageByFeed = mapOf("f2" to listOf(u2)),
-            now = now,
-            zone = zone,
-            maxPicks = 3,
+    fun feedSortModeAlphaIgnoresLeadingArticlesAndSupportsAllModes() {
+        val feeds = listOf(
+            Feed(id = "1", url = "u1", title = "The Daily", newestReleaseAt = 300L, lastListenAt = 100L, unplayedCount = 2),
+            Feed(id = "2", url = "u2", title = "Acquired", newestReleaseAt = 100L, lastListenAt = 500L, unplayedCount = 0),
+            Feed(id = "3", url = "u3", title = "An Arm and a Leg", newestReleaseAt = 200L, lastListenAt = 300L, unplayedCount = 5),
+            Feed(id = "4", url = "u4", title = "A Problem Squared", newestReleaseAt = 400L, lastListenAt = 200L, unplayedCount = 1),
+            Feed(id = "5", url = "u5", title = "The Adventure Zone", newestReleaseAt = 150L, lastListenAt = 400L, unplayedCount = 12),
+            Feed(id = "6", url = "u6", title = "Up First", newestReleaseAt = 500L, lastListenAt = 600L, unplayedCount = 1),
         )
-        assertEquals(3, picks.size)
-        assertEquals(setOf("f1", "f2", "f3"), picks.map { it.feed.id }.toSet())
-        assertEquals(NowPickReason.IN_PROGRESS, picks[0].reason)
+
+        // Default alpha ignores leading "The ", "A ", "An " (so Acquired < Adventure Zone < Arm and a Leg < Daily < Problem Squared < Up First)
+        assertEquals(
+            listOf("Acquired", "The Adventure Zone", "An Arm and a Leg", "The Daily", "A Problem Squared", "Up First"),
+            FeedSortMode.sortFeeds(feeds, FeedSortMode.ALPHABETICAL).map { it.title },
+        )
+
+        // Recent release
+        assertEquals(
+            listOf("Up First", "A Problem Squared", "The Daily", "An Arm and a Leg", "The Adventure Zone", "Acquired"),
+            FeedSortMode.sortFeeds(feeds, FeedSortMode.RECENT_RELEASE).map { it.title },
+        )
+
+        // Recently played
+        assertEquals(
+            listOf("Up First", "Acquired", "The Adventure Zone", "An Arm and a Leg", "A Problem Squared", "The Daily"),
+            FeedSortMode.sortFeeds(feeds, FeedSortMode.RECENTLY_PLAYED).map { it.title },
+        )
+
+        // Unplayed count desc
+        assertEquals(
+            listOf("The Adventure Zone", "An Arm and a Leg", "The Daily", "Up First", "A Problem Squared", "Acquired"),
+            FeedSortMode.sortFeeds(feeds, FeedSortMode.UNPLAYED).map { it.title },
+        )
+
+        // Does not strip words that merely start with "the"/"a"/"an" (no trailing space)
+        assertEquals("theory of everything", FeedSortMode.alphaSortKey("Theory of Everything"))
+        assertEquals("anatomy of a fall", FeedSortMode.alphaSortKey("Anatomy of a Fall"))
+        assertEquals("atlantic", FeedSortMode.alphaSortKey("The Atlantic"))
     }
 }

@@ -46,7 +46,15 @@ class Actions(val act: MainActivity, private val haptic: () -> Unit) {
     }
 
     fun openShow(feedId: String) { vm.clearSearch(); vm.open(Screen.Show(feedId)) }
-    fun episodeSheet(ep: Episode, fromShow: Boolean) { haptic(); vm.overlay = Overlay.EpisodeActions(ep, fromShow) }
+    fun episodeSheet(ep: Episode, fromShow: Boolean, predicted: Boolean = false) { haptic(); vm.overlay = Overlay.EpisodeActions(ep, fromShow, predicted) }
+    fun appSettings() { vm.overlay = Overlay.AppSettings }
+
+    /** Promote a Smart Cache copy to a download the cache never evicts. */
+    fun pin(ep: Episode) {
+        haptic()
+        c.pinDownload(ep.feedId, ep.id)
+        snack("Kept · Smart Cache won't remove it")
+    }
     fun showSettings(feedId: String) { vm.overlay = Overlay.ShowSettings(feedId) }
     fun dismiss() { vm.overlay = null }
     fun snack(text: String, action: String? = null, onAction: (() -> Unit)? = null) { vm.snack = Snack(text, action, onAction) }
@@ -70,7 +78,7 @@ fun PodsRoot(act: MainActivity) {
     }
     LaunchedEffect(playback.error) { playback.error?.let { a.snack(it) } }
 
-    BackHandler(enabled = vm.selecting || vm.stack.size > 1 || vm.searching) { vm.back() }
+    BackHandler(enabled = vm.selecting || vm.stack.size > 1 || vm.searching || vm.tab != HomeTab.FEEDS) { vm.back() }
 
     val selectingHere = vm.selecting && (vm.top as? Screen.Show)?.feedId == vm.selectionFeed
     val bar = selectingHere || playback.episode != null
@@ -112,7 +120,7 @@ fun PodsRoot(act: MainActivity) {
     when (val o = vm.overlay) {
         null -> {}
         Overlay.Player -> PlayerSheet(a)
-        is Overlay.EpisodeActions -> EpisodeSheet(a, o.episode, o.fromShow)
+        is Overlay.EpisodeActions -> EpisodeSheet(a, o.episode, o.fromShow, o.predicted)
         is Overlay.ShowSettings -> ShowSettingsSheet(a, o.feedId)
         Overlay.AppSettings -> AppSettingsSheet(a)
         Overlay.AddByUrl -> AddByUrlDialog(a)

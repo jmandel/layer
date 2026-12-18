@@ -8,16 +8,21 @@ import android.os.Looper
 import androidx.core.content.ContextCompat
 import dev.mandel.layer.client.LayerClient
 import dev.mandel.layer.client.LayerSession
+import dev.mandel.layer.pods.db.PodsLocalPrefs
 import dev.mandel.layer.pods.db.PodsRepository
 import dev.mandel.layer.pods.download.EpisodeDownloader
+import dev.mandel.layer.pods.download.PredictiveCacheManager
 import dev.mandel.layer.pods.model.Episode
 import dev.mandel.layer.pods.model.Feed
 import dev.mandel.layer.pods.model.FeedPrefs
+import dev.mandel.layer.pods.model.FeedSortMode
+import dev.mandel.layer.pods.model.FeedViewMode
 import dev.mandel.layer.pods.model.HomeState
-import dev.mandel.layer.pods.model.NowPick
 import dev.mandel.layer.pods.model.PlayTarget
 import dev.mandel.layer.pods.model.PlaybackStateUi
 import dev.mandel.layer.pods.model.PodsController
+import dev.mandel.layer.pods.model.PredictedEpisode
+import dev.mandel.layer.pods.model.PredictionsState
 import dev.mandel.layer.pods.model.SearchFilter
 import dev.mandel.layer.pods.model.SearchResults
 import dev.mandel.layer.pods.model.ShowDetailState
@@ -35,24 +40,36 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onStart
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 class PodsControllerImpl(
     private val context: Context,
     private val repo: PodsRepository,
+    private val localPrefs: PodsLocalPrefs,
     private val layerSync: PodsLayerSync,
     private val refreshEngine: RefreshEngine,
     private val downloader: EpisodeDownloader,
+    private val predictiveCache: PredictiveCacheManager,
 ) : PodsController {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val main = Handler(Looper.getMainLooper())
 
-    private val _homeState = MutableStateFlow(HomeState())
+    private val _homeState = MutableStateFlow(
+        HomeState(
+            sortMode = localPrefs.feedSortMode,
+            viewMode = localPrefs.feedViewMode,
+        ),
+    )
     override val homeState: StateFlow<HomeState> = _homeState.asStateFlow()
+
+    private val _predictionsState = MutableStateFlow(
+        PredictionsState(cacheStatus = predictiveCache.status.value),
+    )
+    override val predictionsState: StateFlow<PredictionsState> = _predictionsState.asStateFlow()
 
     private val _playbackState = MutableStateFlow(PlaybackStateUi())
     override val playbackState: StateFlow<PlaybackStateUi> = _playbackState.asStateFlow()
@@ -68,7 +85,8 @@ class PodsControllerImpl(
             reloadSnapshots()
         }
         scope.launch {
-            repo.changes.collect {
+            repo.changes.collect { tables ->
+                if (tables.size == 1 && PodsRepository.TABLE_DOWNLOAD_PROGRESS in tables) return@collect
                 reloadSnapshots()
             }
         }
@@ -76,24 +94,45 @@ class PodsControllerImpl(
             combine(refreshEngine.progress, downloader.progress, layerSync.state) { r, d, s ->
                 Triple(r, d, s)
             }.collect { (r, d, s) ->
-                _homeState.value = _homeState.value.copy(refresh = r, download = d, sync = s)
+                _homeState.update { it.copy(refresh = r, download = d, sync = s) }
+                _predictionsState.update { it.copy(isRefreshing = r.active) }
+            }
+        }
+        scope.launch {
+            predictiveCache.status.collect { cs ->
+                _predictionsState.update { it.copy(cacheStatus = cs) }
             }
         }
     }
 
     private fun reloadSnapshots() {
-        val activeFeeds = repo.getAllFeeds(includeArchived = false)
+        val rawActiveFeeds = repo.getAllFeeds(includeArchived = false)
         val archived = repo.getArchivedFeeds()
-        val nowPicks = repo.computeNowPicks(maxPicks = 3)
         val q = repo.getQueue()
+        val predictions = repo.computePredictions(maxResults = 40)
+
+        predictiveCache.refreshStatus()
+
         _queue.value = q
         _archivedFeeds.value = archived
-        _homeState.value = _homeState.value.copy(
-            nowPicks = nowPicks,
-            feeds = activeFeeds,
-            archivedCount = archived.size,
-            totalFeedCount = activeFeeds.size,
-        )
+        _homeState.update { cur ->
+            val sortMode = localPrefs.feedSortMode
+            val viewMode = localPrefs.feedViewMode
+            val sortedFeeds = FeedSortMode.sortFeeds(rawActiveFeeds, sortMode)
+            cur.copy(
+                feeds = sortedFeeds,
+                sortMode = sortMode,
+                viewMode = viewMode,
+                archivedCount = archived.size,
+                totalFeedCount = sortedFeeds.size,
+            )
+        }
+        _predictionsState.update { cur ->
+            cur.copy(
+                predictions = predictions,
+                cacheStatus = predictiveCache.status.value,
+            )
+        }
     }
 
     internal fun updatePlaybackState(state: PlaybackStateUi) {
@@ -104,6 +143,13 @@ class PodsControllerImpl(
         if (feedIds.isEmpty()) return
         scope.launch {
             refreshEngine.refreshFeeds(feedIds)
+        }
+    }
+
+    internal fun onEpisodePlayedAsync(feedId: String, episodeId: String, completed: Boolean) {
+        scope.launch {
+            repo.clearDismissal(feedId, episodeId)
+            repo.recordOnlineFeedback(feedId, episodeId, label = if (completed) 1.0 else 0.85)
         }
     }
 
@@ -145,12 +191,93 @@ class PodsControllerImpl(
 
     override fun getFeedSnapshot(feedId: String): Feed? = repo.getFeed(feedId)
 
-    override fun getAllFeedsSnapshot(): List<Feed> = repo.getAllFeeds(includeArchived = false)
+    override fun getAllFeedsSnapshot(): List<Feed> =
+        FeedSortMode.sortFeeds(repo.getAllFeeds(includeArchived = false), localPrefs.feedSortMode)
 
-    override fun getTopSuggestedSnapshot(limit: Int): List<NowPick> =
-        repo.computeNowPicks(maxPicks = limit)
+    override fun getTopSuggestedSnapshot(limit: Int): List<PredictedEpisode> =
+        repo.computePredictions(maxResults = limit)
 
     override fun getPlaybackSnapshot(): PlaybackStateUi = _playbackState.value
+
+    // -------------------------------------------------------------------------
+    // Home Feed Sorting & View Mode
+    // -------------------------------------------------------------------------
+
+    override fun setFeedSortMode(mode: FeedSortMode) {
+        localPrefs.feedSortMode = mode
+        _homeState.update { cur ->
+            cur.copy(
+                sortMode = mode,
+                feeds = FeedSortMode.sortFeeds(cur.feeds, mode),
+            )
+        }
+    }
+
+    override fun setFeedViewMode(mode: FeedViewMode) {
+        localPrefs.feedViewMode = mode
+        _homeState.update { it.copy(viewMode = mode) }
+    }
+
+    // -------------------------------------------------------------------------
+    // Predictions & Smart Predictive Cache
+    // -------------------------------------------------------------------------
+
+    override fun setPredictiveCacheEnabled(enabled: Boolean) {
+        scope.launch {
+            predictiveCache.setEnabled(enabled)
+        }
+    }
+
+    override fun setPredictiveCacheBudgetBytes(bytes: Long) {
+        scope.launch {
+            predictiveCache.setBudgetBytes(bytes)
+        }
+    }
+
+    override fun runPredictiveCacheNow() {
+        scope.launch {
+            predictiveCache.optimize(respectEnabled = false)
+        }
+    }
+
+    override fun clearPredictiveCache() {
+        scope.launch {
+            predictiveCache.clearAutoCache()
+        }
+    }
+
+    override fun pinDownload(episodeId: String) {
+        scope.launch {
+            val ep = repo.findEpisodeByIdOrMediaId(episodeId) ?: return@launch
+            repo.pinDownload(ep.feedId, ep.id)
+            predictiveCache.refreshStatus()
+        }
+    }
+
+    override fun pinDownload(feedId: String, episodeId: String) {
+        scope.launch {
+            repo.pinDownload(feedId, episodeId)
+            predictiveCache.refreshStatus()
+        }
+    }
+
+    override fun dismissPrediction(episodeId: String) {
+        scope.launch {
+            val ep = repo.findEpisodeByIdOrMediaId(episodeId) ?: return@launch
+            dismissPredictionInternal(ep.feedId, ep.id)
+        }
+    }
+
+    override fun dismissPrediction(feedId: String, episodeId: String) {
+        scope.launch {
+            dismissPredictionInternal(feedId, episodeId)
+        }
+    }
+
+    private fun dismissPredictionInternal(feedId: String, episodeId: String) {
+        repo.recordOnlineFeedback(feedId, episodeId, label = 0.0)
+        repo.recordDismissal(feedId, episodeId)
+    }
 
     // -------------------------------------------------------------------------
     // Playback
@@ -273,6 +400,7 @@ class PodsControllerImpl(
                 for ((fid, eid) in episodes) repo.removeFromQueue(fid, eid)
                 repo.sweepAutoDeleteDownloads()
             }
+            predictiveCache.refreshStatus()
             layerSync.schedulePass()
         }
     }
@@ -280,12 +408,14 @@ class PodsControllerImpl(
     override fun enqueueDownloads(episodes: List<Pair<String, String>>) {
         scope.launch {
             downloader.enqueue(episodes)
+            predictiveCache.refreshStatus()
         }
     }
 
     override fun deleteDownloads(episodes: List<Pair<String, String>>) {
         scope.launch {
             downloader.deleteDownloads(episodes)
+            predictiveCache.refreshStatus()
         }
     }
 

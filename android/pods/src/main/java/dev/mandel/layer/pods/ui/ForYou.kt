@@ -1,0 +1,121 @@
+package dev.mandel.layer.pods.ui
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.OfflineBolt
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.dp
+import dev.mandel.layer.pods.model.PredictedEpisode
+import dev.mandel.layer.pods.model.PredictionsState
+
+/**
+ * For You: what the on-device predictor thinks you'll play next, best first.
+ * Tap plays at once; the bolt/pin says it's ready offline; long-press has
+ * "Keep download" and "Not now" (which teaches the predictor).
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun ForYouPane(a: Actions, p: PredictionsState, now: Long, bottom: PaddingValues) {
+    val playback by a.c.playbackState.collectAsState()
+    PullToRefreshBox(isRefreshing = false, onRefresh = { a.tick(); a.c.refreshAll(expedited = true) }) {
+        LazyColumn(state = a.vm.forYouList, contentPadding = bottom, modifier = Modifier.fillMaxSize()) {
+            if (p.predictions.isEmpty()) item(key = "empty") {
+                Notice(
+                    if (p.isRefreshing) "Thinking…" else "Nothing to suggest yet",
+                    "Pods learns on this phone from what you play and when. Listen to a few episodes and your next ones show up here.",
+                )
+            }
+            items(p.predictions, key = { "p-" + it.episode.mediaId }) { pe ->
+                val ep = pe.episode
+                val current = playback.episode?.let { it.id == ep.id && it.feedId == ep.feedId } == true
+                val fraction = if (current && playback.durationMs > 0) (playback.positionMs.toFloat() / playback.durationMs).coerceIn(0f, 1f) else ep.progressFraction
+                PredictionRow(a, pe, current && playback.isPlaying, fraction, Modifier.animateItem())
+            }
+            if (p.predictions.isNotEmpty()) item(key = "hint") {
+                Text(
+                    "Ranked on this phone from what you play and when. Long-press for Not now.",
+                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun PredictionRow(a: Actions, p: PredictedEpisode, playing: Boolean, fraction: Float, modifier: Modifier) {
+    val ep = p.episode
+    val reasonColor = MaterialTheme.colorScheme.primary
+    val show = p.feed.title.ifBlank { ep.showTitle }
+    val styled = buildAnnotatedString {
+        if (p.reason.isNotBlank()) {
+            withStyle(SpanStyle(color = reasonColor, fontWeight = FontWeight.Medium)) { append(p.reason.trim()) }
+            if (show.isNotBlank() && show != p.reason.trim()) append(" · ")
+        }
+        if (show != p.reason.trim()) append(show)
+    }
+    TwoLineRow(
+        title = ep.title, subtitle = Fmt.predictionLine(p), subtitleStyled = styled, modifier = modifier,
+        description = "${ep.title}, ${Fmt.predictionLine(p)}, ${Fmt.offline(ep)}",
+        onClick = { a.play(ep) },
+        onLongClick = { a.episodeSheet(ep, fromShow = false, predicted = true) },
+        onClickLabel = if (playing) "Pause" else "Play",
+        leading = { m -> Artwork(ep.imageUrl, show, m, fallbackUrl = p.feed.imageUrl) },
+    ) {
+        OfflineBadge(ep, onPin = { a.pin(ep) })
+        Spacer(Modifier.width(6.dp))
+        PlayRing(fraction, playing = playing)
+    }
+}
+
+/** "14 cached · 1.8 / 5 GB" in the controls row; one tap opens Smart Cache settings. */
+@Composable
+fun CachePill(p: PredictionsState, modifier: Modifier = Modifier, onClick: () -> Unit) {
+    val s = p.cacheStatus
+    val text = Fmt.cachePill(s)
+    Row(
+        modifier.clip(CircleShape).background(MaterialTheme.colorScheme.surfaceContainerHigh)
+            .clickable(onClickLabel = "Smart Cache settings", onClick = onClick)
+            .semantics { contentDescription = "Smart Cache, $text" }
+            .heightIn(min = 42.dp).padding(start = 10.dp, end = 14.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (s.isRunning) CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)
+        else Icon(
+            Icons.Filled.OfflineBolt, null, Modifier.size(18.dp),
+            tint = if (s.enabled) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Spacer(Modifier.width(6.dp))
+        Text(text, style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+    }
+}

@@ -125,7 +125,9 @@ class AdCutPlaybackEngine(
     ): MediaSource {
         val uri = Uri.fromFile(file)
         val uriStr = uri.toString()
-        val initialEditMap = cachedEditMapJson?.let { runCatching { EditMap.fromJson(it) }.getOrNull() }
+        val effectiveJson = cachedEditMapJson?.takeIf { it.isNotBlank() }
+            ?: runCatching { sidecarFor(file).takeIf { it.exists() }?.readText() }.getOrNull()
+        val initialEditMap = effectiveJson?.let { runCatching { EditMap.fromJson(it) }.getOrNull() }
         val localIndexRef = arrayOfNulls<Mp3FrameIndex>(1)
         val estDurUsRef = longArrayOf(episode.durationMs * 1000L)
 
@@ -218,10 +220,26 @@ class AdCutPlaybackEngine(
         if (!prefs.removeAds || !file.exists() || file.length() <= 0L) return AdCutPlan.EMPTY
         return runCatching {
             val res = analyzeFileInternal(file, episode.durationMs)
-            editMapToPlan(res.editMap, res.rawDurationUs / 1000L)
+            val plan = editMapToPlan(res.editMap, res.rawDurationUs / 1000L)
+            plan.editMapJson?.let { json ->
+                writeSidecarAtomic(sidecarFor(file), json)
+            }
+            plan
         }.getOrElse {
             Log.w(TAG, "analyzeDownloadedFile failed for ${file.name}: ${it.message}")
             AdCutPlan.EMPTY
+        }
+    }
+
+    private fun writeSidecarAtomic(sidecar: File, json: String) {
+        runCatching {
+            val tmp = File(sidecar.parentFile, "${sidecar.name}.tmp")
+            tmp.writeText(json)
+            if (sidecar.exists()) sidecar.delete()
+            if (!tmp.renameTo(sidecar)) {
+                sidecar.writeText(json)
+                tmp.delete()
+            }
         }
     }
 
@@ -467,6 +485,10 @@ class AdCutPlaybackEngine(
     companion object {
         private const val TAG = "PodsAdCut"
         private const val KEEP_STREAM_FILES = 3
+
+        /** Sidecar `.adcut.json` path storing the settled [EditMap] next to a downloaded audio file. */
+        fun sidecarFor(audioFile: File): File =
+            File(audioFile.parentFile, "${audioFile.nameWithoutExtension}.adcut.json")
 
         fun editMapToPlan(editMap: EditMap, rawDurationMs: Long): AdCutPlan {
             val cuts = editMap.activeSpans.map { span ->

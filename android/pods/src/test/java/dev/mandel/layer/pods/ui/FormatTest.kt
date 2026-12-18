@@ -3,8 +3,12 @@ package dev.mandel.layer.pods.ui
 import dev.mandel.layer.pods.model.DownloadState
 import dev.mandel.layer.pods.model.Episode
 import dev.mandel.layer.pods.model.Feed
-import dev.mandel.layer.pods.model.NowPick
-import dev.mandel.layer.pods.model.NowPickReason
+import dev.mandel.layer.pods.model.DownloadOrigin
+import dev.mandel.layer.pods.model.FeedSortMode
+import dev.mandel.layer.pods.model.FeedViewMode
+import dev.mandel.layer.pods.model.HomeState
+import dev.mandel.layer.pods.model.PredictedEpisode
+import dev.mandel.layer.pods.model.PredictiveCacheStatus
 import org.junit.Assert.assertEquals
 import org.junit.Test
 import java.time.ZoneId
@@ -101,9 +105,63 @@ class FormatTest {
         assertEquals("", Fmt.adSummary(0, 0))
     }
 
-    @Test fun nowReason() {
-        assertEquals("Up First · 24 min left", Fmt.nowReason(NowPick(ep.copy(positionMs = 16 * min), feed, NowPickReason.IN_PROGRESS, 1.0), now, zone))
-        assertEquals("Up First · Up next", Fmt.nowReason(NowPick(ep.copy(publishedAt = now - 5 * day), feed, NowPickReason.QUEUE_HEAD, 1.0), now, zone))
-        assertEquals("Up First · New · 3 h", Fmt.nowReason(NowPick(ep, feed, NowPickReason.SUGGESTED, 1.0), now, zone))
+    @Test fun predictionLine() {
+        assertEquals("Usually weekday mornings · Up First", Fmt.predictionLine(PredictedEpisode(ep, feed, 0.9f, "Usually weekday mornings")))
+        assertEquals("Up First", Fmt.predictionLine(PredictedEpisode(ep, feed, 0.5f, "  ")))
+        assertEquals("In progress · 18m left · Up First", Fmt.predictionLine(PredictedEpisode(ep, feed, 0.99f, "In progress · 18m left")))
+    }
+
+    @Test fun tileColumns() {
+        assertEquals(3, Fmt.tileColumns(360f)) // small phone still gets 3
+        assertEquals(3, Fmt.tileColumns(411f)) // Pixel-class phone
+        assertEquals(5, Fmt.tileColumns(673f)) // unfolded Fold
+        assertEquals(8, Fmt.tileColumns(1280f)) // capped on tablets
+    }
+
+    @Test fun sortNames() {
+        assertEquals("A–Z", Fmt.sortName(FeedSortMode.ALPHABETICAL))
+        assertEquals("Newest release", Fmt.sortName(FeedSortMode.RECENT_RELEASE))
+        // Home opens alphabetical, in tiles.
+        assertEquals(FeedSortMode.ALPHABETICAL, HomeState().sortMode)
+        assertEquals(FeedViewMode.TILES, HomeState().viewMode)
+    }
+
+    private val gib = 1024L * 1024 * 1024
+
+    @Test fun cacheBudgetAndUsage() {
+        assertEquals(listOf("1 GB", "2 GB", "5 GB", "10 GB", "20 GB"), listOf(1L, 2, 5, 10, 20).map { Fmt.budget(it * gib) })
+        assertEquals("512 MB", Fmt.budget(gib / 2))
+        assertEquals("1.8 / 5 GB", Fmt.cacheUsage((1.8 * gib).toLong(), 5 * gib))
+        assertEquals("64 MB / 5 GB", Fmt.cacheUsage(64L * 1024 * 1024, 5 * gib))
+        assertEquals("0 / 5 GB", Fmt.cacheUsage(0, 5 * gib))
+        assertEquals(5 * gib, PredictiveCacheStatus().budgetBytes)
+    }
+
+    @Test fun cachePill() {
+        val s = PredictiveCacheStatus(usedBytes = (1.8 * gib).toLong(), cachedCount = 14)
+        assertEquals("14 cached · 1.8 / 5 GB", Fmt.cachePill(s))
+        assertEquals("Smart Cache off", Fmt.cachePill(s.copy(enabled = false)))
+        assertEquals("Caching… · 1.8 / 5 GB", Fmt.cachePill(s.copy(isRunning = true)))
+        assertEquals("Nothing cached yet · 5 GB", Fmt.cachePill(PredictiveCacheStatus()))
+        assertEquals("14 episodes · 1.8 / 5 GB", Fmt.cacheCaption(s))
+    }
+
+    @Test fun manualCaptionSaysPinnedAreSafe() {
+        assertEquals("Episodes you download yourself are never touched", Fmt.manualCaption(PredictiveCacheStatus()))
+        assertEquals("Your 3 downloads (420 MB) are kept separately, never removed", Fmt.manualCaption(PredictiveCacheStatus(manualCount = 3, manualUsedBytes = 420L * 1024 * 1024)))
+    }
+
+    @Test fun lastOptimized() {
+        assertEquals("Not optimized yet · runs on Wi-Fi while charging", Fmt.lastOptimized(PredictiveCacheStatus(), now, zone))
+        assertEquals("Last optimized 2 h ago", Fmt.lastOptimized(PredictiveCacheStatus(lastRunAt = now - 2 * hour), now, zone))
+        assertEquals("Last optimized just now", Fmt.lastOptimized(PredictiveCacheStatus(lastRunAt = now - 5_000), now, zone))
+        assertEquals("Optimizing · Up First", Fmt.lastOptimized(PredictiveCacheStatus(isRunning = true, currentTitle = "Up First"), now, zone))
+    }
+
+    @Test fun offlineState() {
+        val done = ep.copy(downloadState = DownloadState.DOWNLOADED)
+        assertEquals("Auto-cached, plays offline", Fmt.offline(done.copy(downloadOrigin = DownloadOrigin.AUTO_CACHE)))
+        assertEquals("Downloaded, plays offline", Fmt.offline(done.copy(downloadOrigin = DownloadOrigin.MANUAL)))
+        assertEquals("Streams", Fmt.offline(ep))
     }
 }

@@ -64,7 +64,10 @@ object PodsWidgets {
         }
         // Show tiles: art, unplayed dots, which show "Suggested"/"Up next" resolves to.
         scope.launch {
-            c.homeState.map { h -> h.feeds.map { Triple(it.id, it.unplayedCount, it.imageUrl) } to h.nowPicks.firstOrNull()?.feed?.id }
+            combine(
+                c.homeState.map { h -> h.feeds.map { Triple(it.id, it.unplayedCount, it.imageUrl) } },
+                c.predictionsState.map { it.predictions.firstOrNull()?.feed?.id },
+            ) { feeds, top -> feeds to top }
                 .distinctUntilChanged()
                 .drop(1)
                 .debounce(1_000)

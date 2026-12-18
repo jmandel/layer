@@ -15,6 +15,7 @@ import kotlinx.coroutines.flow.StateFlow
  */
 interface PodsController {
     val homeState: StateFlow<HomeState>
+    val predictionsState: StateFlow<PredictionsState>
     val playbackState: StateFlow<PlaybackStateUi>
     val queue: StateFlow<List<Episode>>
     val archivedFeeds: StateFlow<List<Feed>>
@@ -25,8 +26,24 @@ interface PodsController {
     // Synchronous snapshots for AppWidgetProvider & launcher shortcuts (safe on background/widget threads)
     fun getFeedSnapshot(feedId: String): Feed?
     fun getAllFeedsSnapshot(): List<Feed>
-    fun getTopSuggestedSnapshot(limit: Int = 3): List<NowPick>
+    fun getTopSuggestedSnapshot(limit: Int = 3): List<PredictedEpisode>
     fun getPlaybackSnapshot(): PlaybackStateUi
+
+    // Home Feed Sorting & View Mode
+    fun setFeedSortMode(mode: FeedSortMode)
+    fun setFeedViewMode(mode: FeedViewMode)
+
+    // Predictions & Smart Predictive Cache (Wi-Fi + Charging)
+    fun setPredictiveCacheEnabled(enabled: Boolean)
+    fun setPredictiveCacheBudgetBytes(bytes: Long)
+    fun runPredictiveCacheNow()
+    fun clearPredictiveCache()
+    /** Promotes an AUTO_CACHE download to MANUAL so the predictive cache never evicts it. Accepts `episode.mediaId` or `episode.id`. */
+    fun pinDownload(episodeId: String)
+    fun pinDownload(feedId: String, episodeId: String)
+    /** Records negative online-learning feedback and hides from top predictions. Accepts `episode.mediaId` or `episode.id`. */
+    fun dismissPrediction(episodeId: String)
+    fun dismissPrediction(feedId: String, episodeId: String)
 
     // Playback
     fun play(target: PlayTarget)

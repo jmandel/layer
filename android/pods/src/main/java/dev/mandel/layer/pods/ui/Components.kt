@@ -66,6 +66,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
@@ -85,8 +86,11 @@ fun PodsTheme(content: @Composable () -> Unit) {
     MaterialTheme(colorScheme = scheme, content = content)
 }
 
-/** The app's one corner: rounded-25% squares for every piece of artwork. */
+/** The app's one corner: rounded-25% squares for every piece of row artwork. */
 val ArtShape: Shape = RoundedCornerShape(25)
+
+/** Home tiles are bigger, so a fixed radius keeps them crisp rather than blobby. */
+val TileShape: Shape = RoundedCornerShape(16.dp)
 
 /**
  * Show/episode art from [ArtworkCache]: a memory hit draws on the first frame;
@@ -208,6 +212,8 @@ fun TwoLineRow(
     title: String,
     subtitle: String,
     modifier: Modifier = Modifier,
+    /** Styled stand-in for [subtitle] (For You colours the predictor's reason). */
+    subtitleStyled: AnnotatedString? = null,
     tinted: Boolean = false,
     dim: Boolean = false,
     description: String? = null,
@@ -241,7 +247,10 @@ fun TwoLineRow(
                     fontWeight = if (tinted) FontWeight.SemiBold else FontWeight.Normal,
                     maxLines = 1, overflow = TextOverflow.Ellipsis,
                 )
-                if (subtitle.isNotEmpty()) Text(
+                if (subtitleStyled != null) Text(
+                    subtitleStyled, style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                ) else if (subtitle.isNotEmpty()) Text(
                     subtitle, style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis,
                 )

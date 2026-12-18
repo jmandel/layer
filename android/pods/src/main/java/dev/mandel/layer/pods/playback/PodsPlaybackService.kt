@@ -386,9 +386,10 @@ class PodsPlaybackService : MediaLibraryService() {
         exoPlayer.prepare()
         exoPlayer.playWhenReady = true
 
-        // Record usage histogram for hour-of-week Suggest ranking
+        // Record usage histogram for hour-of-week affinity & positive online ML feedback
         val usageRec = app.repo.recordListenUsage(ep.feedId, app.layerSync.deviceTag)
         app.layerSync.pushUsageRecord(usageRec)
+        app.controllerImpl.onEpisodePlayedAsync(ep.feedId, ep.id, completed = false)
 
         publishUiState()
         scheduleTick()
@@ -423,8 +424,8 @@ class PodsPlaybackService : MediaLibraryService() {
         PlayTarget.Resume -> currentEpisode
             ?: app.repo.getInProgressEpisodes(limit = 1).firstOrNull()
             ?: app.repo.getQueue().firstOrNull { !it.played && it.mediaUrl.isNotBlank() }
-            ?: app.repo.computeNowPicks(maxPicks = 1).firstOrNull()?.episode
-        PlayTarget.Suggested -> app.repo.computeNowPicks(maxPicks = 1).firstOrNull()?.episode
+            ?: app.repo.computePredictions(maxResults = 1).firstOrNull()?.episode
+        PlayTarget.Suggested -> app.repo.computePredictions(maxResults = 1).firstOrNull()?.episode
             ?: app.repo.getRecentEpisodes(limit = 1).firstOrNull()
     }
 
@@ -492,6 +493,7 @@ class PodsPlaybackService : MediaLibraryService() {
             played = true,
         )
         app.repo.removeFromQueue(ep.feedId, ep.id)
+        app.controllerImpl.onEpisodePlayedAsync(ep.feedId, ep.id, completed = true)
         app.layerSync.schedulePass(delayMs = 500L)
         app.repo.sweepAutoDeleteDownloads()
 

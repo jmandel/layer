@@ -1,13 +1,19 @@
 package dev.mandel.layer.pods.ui
 
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.ViewModel
 import dev.mandel.layer.pods.model.Episode
+import dev.mandel.layer.pods.model.FeedSortMode
 import dev.mandel.layer.pods.model.SearchFilter
 import kotlinx.coroutines.flow.MutableStateFlow
+
+/** Home's two destinations, switched from the controls row under the search pill. */
+enum class HomeTab(val label: String) { FEEDS("Feeds"), FOR_YOU("For You") }
 
 /** Where the user is. Home is the app; the rest are one level deep. */
 sealed interface Screen {
@@ -19,7 +25,8 @@ sealed interface Screen {
 /** What sheet or dialog is over the screen (one at a time). */
 sealed interface Overlay {
     data object Player : Overlay
-    data class EpisodeActions(val episode: Episode, val fromShow: Boolean) : Overlay
+    /** [predicted]: opened from For You, so the sheet offers "Not now" (teaches the predictor). */
+    data class EpisodeActions(val episode: Episode, val fromShow: Boolean, val predicted: Boolean = false) : Overlay
     data class ShowSettings(val feedId: String) : Overlay
     data object AppSettings : Overlay
     data object AddByUrl : Overlay
@@ -36,6 +43,16 @@ class UiModel : ViewModel() {
 
     var overlay by mutableStateOf<Overlay?>(null)
     var snack by mutableStateOf<Snack?>(null)
+
+    /** Feeds (the default home) or For You (predicted episodes). */
+    var tab by mutableStateOf(HomeTab.FEEDS)
+
+    // Scroll positions survive opening a show and switching tabs (both dispose the list).
+    val feedList = LazyListState()
+    val feedGrid = LazyGridState()
+    val forYouList = LazyListState()
+    /** The sort the Feeds pane last drew, so only a *change* jumps back to the top. */
+    var seenSort: FeedSortMode? = null
 
     // Search
     var query by mutableStateOf("")
@@ -73,11 +90,12 @@ class UiModel : ViewModel() {
         if (s == Screen.Home) { stack.clear(); stack.add(Screen.Home) } else stack.add(s)
     }
 
-    /** Back: selection first, then search, then the screen stack. False when there's nothing to undo here. */
+    /** Back: selection first, then search, then the screen stack, then For You → Feeds. False when there's nothing to undo here. */
     fun back(): Boolean = when {
         selecting -> { clearSelection(); true }
         top == Screen.Home && searching -> { clearSearch(); true }
         stack.size > 1 -> { stack.removeAt(stack.lastIndex); clearSelection(); true }
+        tab != HomeTab.FEEDS -> { tab = HomeTab.FEEDS; true }
         else -> false
     }
 }
