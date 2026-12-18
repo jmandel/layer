@@ -20,13 +20,9 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.OfflineBolt
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
-import androidx.compose.material3.pulltorefresh.PullToRefreshBox
-import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
-import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -49,7 +45,6 @@ import dev.mandel.layer.pods.model.PredictionsState
  * Tap opens the episode, ▶ plays at once; the bolt/pin says it's ready
  * offline; long-press has "Keep download" and "Not now" (which teaches the predictor).
  */
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ForYouPane(
     a: Actions,
@@ -61,21 +56,7 @@ fun ForYouPane(
     detail: Screen? = null,
 ) {
     val playing = rememberNowPlaying(a.c)
-    val pullState = rememberPullToRefreshState()
-    PullToRefreshBox(
-        isRefreshing = refreshing,
-        onRefresh = onRefresh,
-        state = pullState,
-        indicator = {
-            if (!refreshing) {
-                PullToRefreshDefaults.Indicator(
-                    state = pullState,
-                    isRefreshing = false,
-                    modifier = Modifier.align(Alignment.TopCenter),
-                )
-            }
-        },
-    ) {
+    PodsPullToRefresh(refreshing = refreshing, onRefresh = onRefresh) {
         LazyColumn(state = a.vm.forYouList, contentPadding = bottom, modifier = Modifier.fillMaxSize()) {
             if (p.predictions.isEmpty()) item(key = "empty", contentType = "empty") {
                 PaneState(

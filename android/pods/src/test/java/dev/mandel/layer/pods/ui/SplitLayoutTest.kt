@@ -360,4 +360,35 @@ class SplitLayoutTest {
         val tile = (w - 24f - Fmt.tileGap(w) * 2) / 3
         assertTrue("$tile", tile in 97f..98f)
     }
+
+    // ---- snackbar anchoring ----
+
+    private fun snackBottom(dock: Int = 0, tappable: Int = 0, ime: Int = 0) =
+        SnackbarSpot.bottom(dock, tappable, ime, edge = 39, gap = 20) // Pixel 11 Pro Fold @ 390 dpi: 16 dp = 39 px, 8 dp = 20 px
+
+    @Test fun snackbarClearsOnlyWhatIsThere() {
+        // Gesture nav, folded or unfolded, no dock: crisp 16 dp above bottom edge (never double-padded with taskbar/gesture inset).
+        assertEquals(39, snackBottom())
+        // 3-button nav or persistent taskbar, no dock: 16 dp above the tappable bar.
+        assertEquals(182 + 39, snackBottom(tappable = 182))
+        // Player deck visible: 8 dp above the deck hairline (deck already owns its navigation bar inset).
+        assertEquals(395 + 20, snackBottom(dock = 395))
+        assertEquals(489 + 20, snackBottom(dock = 489, tappable = 182))
+        // Keyboard open (window already imePadded): 8 dp above keyboard.
+        assertEquals(20, snackBottom(ime = 800))
+        assertEquals(20, snackBottom(tappable = 182, ime = 800))
+    }
+
+    @Test fun snackbarNeverDropsWhileKeyboardOpens() {
+        val fromScreenBottom = (0..800).map { it + snackBottom(tappable = 182, ime = it) }
+        assertEquals(fromScreenBottom.sorted(), fromScreenBottom)
+        val gestureFromScreenBottom = (0..800).map { it + snackBottom(tappable = 0, ime = it) }
+        assertEquals(gestureFromScreenBottom.sorted(), gestureFromScreenBottom)
+    }
+
+    @Test fun snackbarKeepsGuttersAndMaxWidth() {
+        assertEquals(1080 - 58, SnackbarSpot.maxWidth(pane = 1080, gutter = 29, cap = 1463))
+        assertEquals(1463, SnackbarSpot.maxWidth(pane = 2400, gutter = 29, cap = 1463))
+        assertEquals(0, SnackbarSpot.maxWidth(pane = 20, gutter = 29, cap = 1463))
+    }
 }

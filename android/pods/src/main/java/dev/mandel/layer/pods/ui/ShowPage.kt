@@ -42,7 +42,6 @@ import androidx.compose.material.icons.rounded.Clear
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -51,9 +50,6 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TextField
 import androidx.compose.material3.TextFieldDefaults
-import androidx.compose.material3.pulltorefresh.PullToRefreshBox
-import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
-import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -101,7 +97,6 @@ private const val SHOW_LOADING_SPINNER_DELAY_MS = 120L
  * Unfolded, beside its list there's nothing to go back to ([showBack] false);
  * beside an episode of its own, that row is marked ([openEpisode]).
  */
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ShowScreen(a: Actions, feedId: String, bottom: PaddingValues, showBack: Boolean = true, openEpisode: String? = null) {
     val state by remember(feedId) { a.c.observeShow(feedId) }.collectAsState(initial = remember(feedId) { a.c.peekShow(feedId) })
@@ -244,23 +239,7 @@ fun ShowScreen(a: Actions, feedId: String, bottom: PaddingValues, showBack: Bool
         LaunchedEffect(searchQuery) {
             if (searchOpen) listState.scrollToItem(0)
         }
-        val pullState = rememberPullToRefreshState()
-        PullToRefreshBox(
-            isRefreshing = s.isRefreshing,
-            onRefresh = refresh,
-            state = pullState,
-            indicator = {
-                // Only draw pull-drag indicator while actively dragging before refresh starts;
-                // once refreshing, the single 2 dp hairline (or centered spinner) owns progress.
-                if (!s.isRefreshing) {
-                    PullToRefreshDefaults.Indicator(
-                        state = pullState,
-                        isRefreshing = false,
-                        modifier = Modifier.align(Alignment.TopCenter),
-                    )
-                }
-            },
-        ) {
+        PodsPullToRefresh(refreshing = s.isRefreshing, onRefresh = refresh) {
             val isFiltering = searchOpen && searchQuery.isNotBlank()
             LazyColumn(state = listState, contentPadding = bottom, modifier = Modifier.fillMaxSize()) {
                 when {

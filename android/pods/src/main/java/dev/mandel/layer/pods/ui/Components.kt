@@ -22,6 +22,7 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -43,6 +44,7 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -56,11 +58,16 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.dynamicDarkColorScheme
 import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.material3.lightColorScheme
+import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
+import androidx.compose.material3.pulltorefresh.PullToRefreshState
+import androidx.compose.material3.pulltorefresh.pullToRefresh
+import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -89,6 +96,8 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.mandel.layer.pods.art.ArtworkCache
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.launch
 
 @Composable
 fun PodsTheme(content: @Composable () -> Unit) {
@@ -376,6 +385,55 @@ fun Notice(title: String, body: String, modifier: Modifier = Modifier) = Column(
         Text(
             body, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
             textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth(),
+        )
+    }
+}
+
+/**
+ * A pull state that never rests at the threshold: releasing past the trigger always retracts
+ * immediately in the background, regardless of whether [onRefresh] starts an active refresh.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+internal class RetractingPullState(
+    private val inner: PullToRefreshState,
+    private val scope: CoroutineScope,
+) : PullToRefreshState by inner {
+    // Must not suspend: Material3's PullToRefreshModifierNode invokes onRefresh only after this returns.
+    override suspend fun animateToThreshold() {
+        scope.launch { inner.animateToHidden() }
+    }
+}
+
+/**
+ * Pull-to-refresh container honoring One Indicator Per Fact: the pull circle is tactile
+ * drag-and-release feedback only; the single 2 dp hairline owns active refresh progress.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun PodsPullToRefresh(
+    refreshing: Boolean,
+    onRefresh: () -> Unit,
+    modifier: Modifier = Modifier,
+    content: @Composable BoxScope.() -> Unit,
+) {
+    val inner = rememberPullToRefreshState()
+    val scope = rememberCoroutineScope()
+    val state = remember(inner, scope) { RetractingPullState(inner, scope) }
+    // A refresh started while a finger is mid-drag smoothly retracts the drag indicator.
+    LaunchedEffect(refreshing) { if (refreshing) inner.animateToHidden() }
+    Box(
+        modifier.pullToRefresh(
+            isRefreshing = false, // never pass the real refresh flag: avoids pinning & end-of-refresh ghost circle
+            state = state,
+            enabled = !refreshing,
+            onRefresh = { if (!refreshing) onRefresh() },
+        ),
+    ) {
+        content()
+        PullToRefreshDefaults.Indicator(
+            state = state,
+            isRefreshing = false,
+            modifier = Modifier.align(Alignment.TopCenter),
         )
     }
 }

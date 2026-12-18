@@ -124,3 +124,21 @@ data class DeckMetrics(
         }
     }
 }
+
+/** Where the snackbar floats. All pixel values are measured up from the bottom of the keyboard-padded window. */
+object SnackbarSpot {
+    /** Clearance above the screen edge (clears gesture handle) or above tappable system buttons / taskbar. */
+    const val EDGE_DP = 16
+    /** Clearance above a visible dock (player deck, download strip, selection bar) or the keyboard. */
+    const val GAP_DP = 8
+    /** Horizontal margin matching Home's 12 dp outer gutter. */
+    const val GUTTER_DP = 12
+    /** Material 3 maximum snackbar container width. */
+    const val MAX_WIDTH_DP = 600
+
+    /** [dock] already includes its own navigation bar inset. The window is already raised by [ime]. */
+    fun bottom(dock: Int, tappable: Int, ime: Int, edge: Int, gap: Int): Int =
+        maxOf(dock + gap, tappable + edge - ime)
+
+    fun maxWidth(pane: Int, gutter: Int, cap: Int): Int = (pane - 2 * gutter).coerceIn(0, cap)
+}

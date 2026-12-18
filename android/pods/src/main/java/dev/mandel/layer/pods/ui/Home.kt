@@ -55,7 +55,6 @@ import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
@@ -65,9 +64,6 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedCard
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.pulltorefresh.PullToRefreshBox
-import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
-import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -391,7 +387,6 @@ private fun SortChip(mode: FeedSortMode, modifier: Modifier = Modifier, narrow: 
 
 // ---- Feeds pane ----
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun FeedsPane(a: Actions, home: HomeState, now: Long, bottom: PaddingValues, onRefresh: () -> Unit, activeFeed: String?) {
     val vm = a.vm
@@ -420,23 +415,7 @@ private fun FeedsPane(a: Actions, home: HomeState, now: Long, bottom: PaddingVal
         }
     }
     val showAccess = home.sync.mode == LayerSyncMode.OFFERED && !home.layerCardDismissed
-    val pullState = rememberPullToRefreshState()
-    PullToRefreshBox(
-        isRefreshing = home.refresh.active,
-        onRefresh = onRefresh,
-        state = pullState,
-        indicator = {
-            // One Indicator Per Fact: only show pull-drag feedback before refresh starts;
-            // once active, the single 2 dp hairline owns refresh progress.
-            if (!home.refresh.active) {
-                PullToRefreshDefaults.Indicator(
-                    state = pullState,
-                    isRefreshing = false,
-                    modifier = Modifier.align(Alignment.TopCenter),
-                )
-            }
-        },
-    ) {
+    PodsPullToRefresh(refreshing = home.refresh.active, onRefresh = onRefresh) {
         when (home.viewMode) {
             FeedViewMode.TILES -> BoxWithConstraints(Modifier.fillMaxSize()) {
                 val cols = Fmt.tileColumns(maxWidth.value)

@@ -21,13 +21,19 @@ import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
-import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.tappableElement
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Snackbar
+import androidx.compose.material3.SnackbarData
+import androidx.compose.material3.SnackbarDefaults
 import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.Surface
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.SnackbarResult
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
@@ -242,7 +248,7 @@ fun PodsRoot(act: MainActivity) {
             if (main == null) PaneState(
                 "No shows yet", "Episodes of the show you pick will be here.", Modifier.layoutId(Slot.MAIN).fillMaxSize(),
             )
-            Box(Modifier.layoutId(Slot.SNACKBAR).padding(bottom = if (bar) 0.dp else navPad)) { SnackbarHost(snackbar) }
+            Box(Modifier.layoutId(Slot.SNACKBAR)) { SnackbarHost(snackbar) { PodsSnackbar(it) } }
             if (selectingLeft) Box(Modifier.layoutId(Slot.LEFT_BAR)) { BottomDock(a, selecting.feedId, hasEpisode = false, hasDownloads = false) }
             // The player and selection bars are there on the next frame after a tap; a strip on its own slides in and out.
             Box(Modifier.layoutId(Slot.DOCK)) {
@@ -274,6 +280,23 @@ fun PodsRoot(act: MainActivity) {
 /** The places in a [PaneLayout]. Folded, only [MAIN], [DOCK] and [SNACKBAR] are used. */
 private enum class Slot { LEFT, MAIN, LEFT_BAR, DOCK, SNACKBAR }
 
+/** Material's snackbar without its built-in 12 dp outer margin; [PaneLayout] places it cleanly. */
+@Composable
+private fun PodsSnackbar(data: SnackbarData) {
+    val label = data.visuals.actionLabel
+    Snackbar(
+        shape = TileShape,
+        action = label?.let {
+            {
+                TextButton(
+                    onClick = { data.performAction() },
+                    colors = ButtonDefaults.textButtonColors(contentColor = SnackbarDefaults.actionColor),
+                ) { Text(it) }
+            }
+        },
+    ) { Text(data.visuals.message) }
+}
+
 /**
  * The window: one screen over its dock, or two equal halves with a 1 dp hinge
  * line between them. Docks are measured first and screens get what's left
@@ -283,6 +306,8 @@ private enum class Slot { LEFT, MAIN, LEFT_BAR, DOCK, SNACKBAR }
 @Composable
 private fun PaneLayout(split: Boolean, content: @Composable () -> Unit) {
     val hinge = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f)
+    val tappable = WindowInsets.tappableElement
+    val ime = WindowInsets.ime
     Layout(
         content = content,
         modifier = Modifier.fillMaxSize().drawWithContent {
@@ -308,13 +333,27 @@ private fun PaneLayout(split: Boolean, content: @Composable () -> Unit) {
         val mainHeight = height - (dock?.height ?: 0)
         val left = find(Slot.LEFT)?.measure(Constraints.fixed(leftWidth, leftHeight))
         val main = find(Slot.MAIN)?.measure(Constraints.fixed(mainWidth, mainHeight))
-        val snackbar = find(Slot.SNACKBAR)?.measure(Constraints(maxWidth = mainWidth, maxHeight = mainHeight))
+        val snackBottom = SnackbarSpot.bottom(
+            dock = dock?.height ?: 0,
+            tappable = tappable.getBottom(this),
+            ime = ime.getBottom(this),
+            edge = SnackbarSpot.EDGE_DP.dp.roundToPx(),
+            gap = SnackbarSpot.GAP_DP.dp.roundToPx(),
+        )
+        val snackWidth = SnackbarSpot.maxWidth(
+            pane = mainWidth,
+            gutter = SnackbarSpot.GUTTER_DP.dp.roundToPx(),
+            cap = SnackbarSpot.MAX_WIDTH_DP.dp.roundToPx(),
+        )
+        val snackbar = find(Slot.SNACKBAR)?.measure(
+            Constraints(maxWidth = snackWidth, maxHeight = (height - snackBottom).coerceAtLeast(0)),
+        )
         layout(width, height) {
             left?.placeRelative(0, 0)
             leftBar?.placeRelative(0, leftHeight)
             main?.placeRelative(mainX, 0)
             dock?.placeRelative(mainX, mainHeight)
-            snackbar?.placeRelative(mainX + (mainWidth - snackbar.width) / 2, mainHeight - snackbar.height)
+            snackbar?.placeRelative(mainX + (mainWidth - snackbar.width) / 2, height - snackBottom - snackbar.height)
         }
     }
 }
