@@ -320,6 +320,7 @@ data class ShowDetailState(
     val episodes: List<Episode>,
     val isRefreshing: Boolean = false,
     val lastFetchError: String? = null,
+    val episodesLoaded: Boolean = true,
 )
 
 data class EpisodeDetailState(

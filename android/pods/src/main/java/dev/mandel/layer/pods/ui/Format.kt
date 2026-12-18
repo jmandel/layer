@@ -377,9 +377,24 @@ object Fmt {
         return h.lowercase().removePrefix("www.")
     }
 
-    /** What the show page body is, once [episodes] is known. Errors beat "never fetched", or a failed first fetch would spin forever. */
-    fun showBody(episodes: Int, refreshing: Boolean, fetchedAt: Long, error: String?): ShowBody = when {
+    /**
+     * What the show page body is:
+     * - Any episodes present -> LIST
+     * - Unhydrated `peekShow` shell (`!episodesLoaded`) -> LOADING (never flash EMPTY/ERROR!)
+     * - Actively refreshing -> LOADING
+     * - Error with 0 episodes -> ERROR
+     * - Never fetched (`fetchedAt <= 0L`) -> LOADING
+     * - Otherwise -> EMPTY
+     */
+    fun showBody(
+        episodes: Int,
+        refreshing: Boolean,
+        fetchedAt: Long,
+        error: String?,
+        episodesLoaded: Boolean = true,
+    ): ShowBody = when {
         episodes > 0 -> ShowBody.LIST
+        !episodesLoaded -> ShowBody.LOADING
         refreshing -> ShowBody.LOADING
         error != null -> ShowBody.ERROR
         fetchedAt <= 0L -> ShowBody.LOADING

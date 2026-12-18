@@ -19,6 +19,7 @@ interface PodsController {
     val playbackState: StateFlow<PlaybackStateUi>
     val archivedFeeds: StateFlow<List<Feed>>
     val episodeDisplayPrefs: StateFlow<EpisodeDisplayPrefs>
+    val sleepTimerPresets: StateFlow<List<Int>>
 
     /** Synchronous, lock-free Frame-0 peek for ShowPage (never touches SQLite). */
     fun peekShow(feedId: String): ShowDetailState?
@@ -69,6 +70,10 @@ interface PodsController {
     fun setPlaybackSpeed(speed: Float)
     /** Set sleep timer in minutes; null cancels; -1 means end of current episode. */
     fun setSleepTimer(minutes: Int?)
+    /** Sets a custom sleep timer in minutes (`1..480`) and remembers it in [sleepTimerPresets]. */
+    fun setCustomSleepTimer(minutes: Int)
+    /** Removes a remembered preset from [sleepTimerPresets]. */
+    fun removeSleepTimerPreset(minutes: Int)
     /** Dismisses the mini-player when playback is paused/ended (clears current episode from player UI). */
     fun dismissMiniPlayer()
 

@@ -39,7 +39,7 @@ interface FeedRefreshBackend {
     fun getFeed(feedId: String): Feed?
     fun hasPlayableEpisodes(feedId: String): Boolean
     fun getFeedPrefs(feedId: String): FeedPrefs
-    fun fetchAndApply(feed: Feed): SingleFeedRefreshResult
+    fun fetchAndApply(feed: Feed, forceUnconditional: Boolean = false): SingleFeedRefreshResult
     fun sweepAfterBulkRefresh()
     fun scheduleNextWake()
     fun firstFeedError(): String?
@@ -57,6 +57,7 @@ class FeedRefreshCoordinator(
     private val concurrency: Int = DEFAULT_CONCURRENCY,
     private val dispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val clockMs: () -> Long = { System.currentTimeMillis() },
+    private val emptyAutoRefreshCooldownMs: Long = EMPTY_AUTO_REFRESH_COOLDOWN_MS,
 ) {
     private val workScope = CoroutineScope(SupervisorJob() + dispatcher)
     private val inFlightLock = Any()
@@ -64,6 +65,7 @@ class FeedRefreshCoordinator(
     private val bulkLock = Any()
     private var activeFullRefresh: Deferred<Int>? = null
     private val lastSuccessAt = ConcurrentHashMap<String, Long>()
+    private val autoRefreshedEmpty = ConcurrentHashMap<String, Long>()
     private val activeBulkRuns = AtomicInteger(0)
 
     private val _progress = MutableStateFlow(RefreshProgress())
@@ -72,32 +74,81 @@ class FeedRefreshCoordinator(
     private val _feedStates = MutableStateFlow<Map<String, FeedFetchState>>(emptyMap())
     val feedStates: StateFlow<Map<String, FeedFetchState>> = _feedStates.asStateFlow()
 
+    /** True when an empty feed is allowed to auto-refresh (outside its per-session cooldown). */
+    fun canAutoRefreshEmpty(feedId: String): Boolean {
+        val last = autoRefreshedEmpty[feedId] ?: return true
+        return (clockMs() - last) >= emptyAutoRefreshCooldownMs
+    }
+
+    /**
+     * Synchronously marks [feedId] as refreshing before dispatching async IO so the UI
+     * renders a progress indicator on Frame 0 (never flashing "No episodes found").
+     */
+    fun markRefreshingPending(feedId: String) {
+        _feedStates.update { cur ->
+            val existing = cur[feedId]
+            if (existing?.isRefreshing == true && existing.lastFetchError == null) cur
+            else cur + (feedId to FeedFetchState(isRefreshing = true, lastFetchError = null))
+        }
+    }
+
+    private fun clearPendingRefreshing(feedId: String) {
+        val stillInFlight = synchronized(inFlightLock) { feedId in inFlight }
+        if (!stillInFlight) {
+            _feedStates.update { cur ->
+                val existing = cur[feedId]
+                if (existing?.isRefreshing == true) cur + (feedId to existing.copy(isRefreshing = false))
+                else cur
+            }
+        }
+    }
+
     /**
      * High-priority single-feed fetch that bypasses the bulk concurrency semaphore and
      * deduplicates concurrent requests for the same [feedId].
      */
-    suspend fun refreshSingleFeed(feedId: String): SingleFeedRefreshResult = withContext(dispatcher) {
-        val feed = backend.getFeed(feedId) ?: return@withContext SingleFeedRefreshResult(error = "Show not found")
-        val result = fetchDeduplicated(feed)
+    suspend fun refreshSingleFeed(
+        feedId: String,
+        forceUnconditional: Boolean = false,
+    ): SingleFeedRefreshResult = withContext(dispatcher) {
+        val feed = backend.getFeed(feedId) ?: run {
+            clearPendingRefreshing(feedId)
+            return@withContext SingleFeedRefreshResult(error = "Show not found")
+        }
+        val result = fetchDeduplicated(feed, forceUnconditional = forceUnconditional)
         backend.scheduleNextWake()
         result
     }
 
     /**
-     * Auto-triggers a high-priority single-feed fetch when the feed has never been refreshed
-     * (`lastRefreshAt == 0L`) or has no playable episodes yet, skipping if already in-flight.
+     * Auto-triggers a high-priority unconditional single-feed fetch when the feed has never
+     * been refreshed (`lastRefreshAt == 0L`) or has no playable episodes yet (even if
+     * `lastRefreshAt > 0L`), guarded by a per-session cooldown so genuinely empty/broken URLs
+     * never infinite-loop.
      *
-     * @return true if a fetch was triggered (or awaited because it was needed), false if skipped.
+     * @return true if a fetch was triggered, false if skipped.
      */
     suspend fun ensureFeedLoaded(feedId: String): Boolean = withContext(dispatcher) {
         val alreadyFetching = synchronized(inFlightLock) { feedId in inFlight }
-        if (alreadyFetching || _feedStates.value[feedId]?.isRefreshing == true) {
+        if (alreadyFetching) {
             return@withContext false
         }
-        val feed = backend.getFeed(feedId) ?: return@withContext false
-        val needsLoad = feed.lastRefreshAt == 0L || !backend.hasPlayableEpisodes(feedId)
-        if (!needsLoad) return@withContext false
-        refreshSingleFeed(feedId)
+        val feed = backend.getFeed(feedId) ?: run {
+            clearPendingRefreshing(feedId)
+            return@withContext false
+        }
+        val neverFetched = feed.lastRefreshAt <= 0L
+        val hasPlayable = backend.hasPlayableEpisodes(feedId)
+        if (!neverFetched && hasPlayable) {
+            clearPendingRefreshing(feedId)
+            return@withContext false
+        }
+        if (!neverFetched && !hasPlayable && !canAutoRefreshEmpty(feedId)) {
+            clearPendingRefreshing(feedId)
+            return@withContext false
+        }
+        autoRefreshedEmpty[feedId] = clockMs()
+        refreshSingleFeed(feedId, forceUnconditional = true)
         true
     }
 
@@ -207,18 +258,24 @@ class FeedRefreshCoordinator(
         return totalNew.get()
     }
 
-    private suspend fun fetchDeduplicated(feed: Feed): SingleFeedRefreshResult {
+    private suspend fun fetchDeduplicated(
+        feed: Feed,
+        forceUnconditional: Boolean = false,
+    ): SingleFeedRefreshResult {
         val deferred = synchronized(inFlightLock) {
             inFlight[feed.id] ?: workScope.async(start = CoroutineStart.LAZY) {
                 _feedStates.update { it + (feed.id to FeedFetchState(isRefreshing = true, lastFetchError = null)) }
                 val result = try {
-                    backend.fetchAndApply(feed)
+                    backend.fetchAndApply(feed, forceUnconditional = forceUnconditional)
                 } catch (t: Throwable) {
                     SingleFeedRefreshResult(error = t.message ?: "Network error")
                 }
                 _feedStates.update { it + (feed.id to FeedFetchState(isRefreshing = false, lastFetchError = result.error)) }
                 if (result.error == null) {
                     lastSuccessAt[feed.id] = clockMs()
+                }
+                if (result.newEpisodeIds.isNotEmpty()) {
+                    autoRefreshedEmpty.remove(feed.id)
                 }
                 if (result.feedImageUrls.isNotEmpty() || result.episodeImageUrls.isNotEmpty()) {
                     runCatching { onArtworkUrlsDiscovered?.invoke(result.feedImageUrls, result.episodeImageUrls) }
@@ -246,5 +303,6 @@ class FeedRefreshCoordinator(
 
     companion object {
         const val DEFAULT_CONCURRENCY = 6
+        const val EMPTY_AUTO_REFRESH_COOLDOWN_MS = 60_000L
     }
 }

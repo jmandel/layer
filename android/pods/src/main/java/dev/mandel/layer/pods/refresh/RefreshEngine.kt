@@ -50,7 +50,8 @@ class RefreshEngine(
             override fun getFeed(feedId: String): Feed? = repo.getFeed(feedId)
             override fun hasPlayableEpisodes(feedId: String): Boolean = repo.hasPlayableEpisodes(feedId)
             override fun getFeedPrefs(feedId: String): FeedPrefs = repo.getFeedPrefs(feedId)
-            override fun fetchAndApply(feed: Feed): SingleFeedRefreshResult = refreshOne(feed)
+            override fun fetchAndApply(feed: Feed, forceUnconditional: Boolean): SingleFeedRefreshResult =
+                refreshOne(feed, forceUnconditional = forceUnconditional)
             override fun sweepAfterBulkRefresh() {
                 val protected = (context.applicationContext as? PodsApp)
                     ?.let { app -> runCatching { app.controllerImpl.protectedAutoDeleteMediaIds() }.getOrNull() }
@@ -83,13 +84,20 @@ class RefreshEngine(
     /**
      * High-priority single-feed fetch bypassing the bulk refresh queue, deduplicated per [feedId].
      */
-    suspend fun refreshSingleFeed(feedId: String): SingleFeedRefreshResult = coordinator.refreshSingleFeed(feedId)
+    suspend fun refreshSingleFeed(feedId: String, forceUnconditional: Boolean = false): SingleFeedRefreshResult =
+        coordinator.refreshSingleFeed(feedId, forceUnconditional = forceUnconditional)
 
     /**
      * Auto-triggers a high-priority single-feed fetch when [feedId] has never been fetched
      * (`lastRefreshAt == 0L`) or has no playable episodes yet (and is not already fetching).
      */
     suspend fun ensureFeedLoaded(feedId: String): Boolean = coordinator.ensureFeedLoaded(feedId)
+
+    /** True when an empty feed is outside its per-session auto-refresh cooldown. */
+    fun canAutoRefreshEmpty(feedId: String): Boolean = coordinator.canAutoRefreshEmpty(feedId)
+
+    /** Synchronously flips per-feed refreshing state before async IO starts. */
+    fun markRefreshingPending(feedId: String) = coordinator.markRefreshingPending(feedId)
 
     /** Refresh only feeds due now (within 20-min coalescing window). */
     suspend fun refreshDue(): Int {
@@ -102,16 +110,18 @@ class RefreshEngine(
         return refreshFeeds(due.map { it.feedId })
     }
 
-    private fun refreshOne(feed: Feed): SingleFeedRefreshResult {
+    private fun refreshOne(feed: Feed, forceUnconditional: Boolean = false): SingleFeedRefreshResult {
         val prefs = repo.getFeedPrefs(feed.id)
-        val reqBuilder = Request.Builder()
-            .url(feed.url)
-            .tag(UserAgentMode::class.java, prefs.userAgent)
-        feed.etag?.takeIf { it.isNotBlank() }?.let { reqBuilder.header("If-None-Match", it) }
-        feed.lastModified?.takeIf { it.isNotBlank() }?.let { reqBuilder.header("If-Modified-Since", it) }
+        val existingPlayableCount = if (repo.hasPlayableEpisodes(feed.id)) 1 else 0
+        val request = buildFeedRequest(
+            feed = feed,
+            userAgent = prefs.userAgent,
+            existingPlayableEpisodeCount = existingPlayableCount,
+            forceUnconditional = forceUnconditional,
+        )
 
         return try {
-            http.newCall(reqBuilder.build()).execute().use { resp ->
+            http.newCall(request).execute().use { resp ->
                 when (resp.code) {
                     304 -> {
                         repo.recordFeedRefreshMiss(feed.id, error = null)
@@ -251,6 +261,28 @@ class RefreshEngine(
             UserAgentMode.ANTENNAPOD -> UA_ANTENNAPOD
             UserAgentMode.CHROME -> UA_CHROME
             UserAgentMode.NONE -> null
+        }
+
+        /**
+         * Builds the OkHttp request for fetching [feed].
+         * Whenever [existingPlayableEpisodeCount] == 0 or [forceUnconditional] is true,
+         * `If-None-Match` and `If-Modified-Since` are OMITTED so the server cannot respond
+         * `304 Not Modified` and leave the show stuck empty.
+         */
+        internal fun buildFeedRequest(
+            feed: Feed,
+            userAgent: UserAgentMode,
+            existingPlayableEpisodeCount: Int,
+            forceUnconditional: Boolean = false,
+        ): Request {
+            val reqBuilder = Request.Builder()
+                .url(feed.url)
+                .tag(UserAgentMode::class.java, userAgent)
+            if (!forceUnconditional && existingPlayableEpisodeCount > 0) {
+                feed.etag?.takeIf { it.isNotBlank() }?.let { reqBuilder.header("If-None-Match", it) }
+                feed.lastModified?.takeIf { it.isNotBlank() }?.let { reqBuilder.header("If-Modified-Since", it) }
+            }
+            return reqBuilder.build()
         }
     }
 }

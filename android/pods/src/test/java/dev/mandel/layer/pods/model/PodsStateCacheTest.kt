@@ -58,6 +58,7 @@ class PodsStateCacheTest {
         assertEquals("Hard Fork", peeked!!.feed.title)
         assertTrue(peeked.isRefreshing)
         assertTrue(peeked.episodes.isEmpty())
+        assertFalse(peeked.episodesLoaded)
 
         // Unknown feed returns null cleanly
         assertNull(
@@ -69,6 +70,57 @@ class PodsStateCacheTest {
                 refreshProgress = RefreshProgress(),
             ),
         )
+    }
+
+    @Test
+    fun markRefreshingAndPrewarmRespectHydrationInvariants() {
+        val cache = PodsStateCache()
+        val fetchedFeed = feed.copy(lastRefreshAt = 5_000L)
+        val flow = cache.getOrCreateShowFlow("f1") {
+            cache.peekShow("f1", listOf(fetchedFeed), emptyList(), null, RefreshProgress())
+        }
+        // Unhydrated shell starts with episodesLoaded = false
+        assertFalse(flow.value!!.episodesLoaded)
+        assertFalse(flow.value!!.isRefreshing)
+
+        // Synchronous markRefreshing flips unhydrated flow immediately
+        cache.markRefreshing("f1")
+        assertTrue(flow.value!!.isRefreshing)
+
+        // Startup pre-warm inserts into cache and updates unhydrated flow
+        val inserted = cache.putShowIfAbsent(
+            ShowDetailState(
+                feed = fetchedFeed,
+                prefs = FeedPrefs("f1"),
+                episodes = listOf(ep1),
+                episodesLoaded = true,
+            ),
+        )
+        assertTrue(inserted)
+        assertTrue(cache.hasLoadedShow("f1"))
+        assertTrue(flow.value!!.episodesLoaded)
+        assertEquals(1, flow.value!!.episodes.size)
+
+        // Full DB load updates to 2 episodes; subsequent pre-warm MUST NOT overwrite it
+        cache.putShow(
+            ShowDetailState(
+                feed = fetchedFeed,
+                prefs = FeedPrefs("f1"),
+                episodes = listOf(ep1, ep2),
+                episodesLoaded = true,
+            ),
+        )
+        assertFalse(
+            cache.putShowIfAbsent(
+                ShowDetailState(
+                    feed = fetchedFeed,
+                    prefs = FeedPrefs("f1"),
+                    episodes = listOf(ep1),
+                    episodesLoaded = true,
+                ),
+            ),
+        )
+        assertEquals(2, flow.value!!.episodes.size)
     }
 
     @Test

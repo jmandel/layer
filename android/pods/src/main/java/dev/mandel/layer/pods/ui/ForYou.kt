@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
@@ -24,6 +25,8 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
+import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -50,12 +53,28 @@ import dev.mandel.layer.pods.model.PredictionsState
 @Composable
 fun ForYouPane(a: Actions, p: PredictionsState, refreshing: Boolean, now: Long, bottom: PaddingValues) {
     val playing = rememberNowPlaying(a.c)
-    PullToRefreshBox(isRefreshing = refreshing, onRefresh = { a.tick(); a.c.refreshAll(expedited = true) }) {
+    val pullState = rememberPullToRefreshState()
+    PullToRefreshBox(
+        isRefreshing = refreshing,
+        onRefresh = { a.tick(); a.c.refreshAll(expedited = true) },
+        state = pullState,
+        indicator = {
+            if (!refreshing) {
+                PullToRefreshDefaults.Indicator(
+                    state = pullState,
+                    isRefreshing = false,
+                    modifier = Modifier.align(Alignment.TopCenter),
+                )
+            }
+        },
+    ) {
         LazyColumn(state = a.vm.forYouList, contentPadding = bottom, modifier = Modifier.fillMaxSize()) {
             if (p.predictions.isEmpty()) item(key = "empty", contentType = "empty") {
-                Notice(
-                    if (p.isRefreshing) "Thinking…" else "Nothing to suggest yet",
-                    "Pods learns on this phone from what you play and when. Listen to a few episodes and your next ones show up here.",
+                PaneState(
+                    title = if (refreshing) "Updating suggestions…" else "Nothing to suggest yet",
+                    subtitle = "Pods learns on this phone from what you play and when. Listen to a few episodes and your next ones show up here.",
+                    modifier = Modifier.fillMaxWidth().fillParentMaxHeight(0.65f),
+                    spinner = refreshing,
                 )
             }
             items(p.predictions, key = { "p-" + it.episode.mediaId }, contentType = { "prediction" }) { pe ->

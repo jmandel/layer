@@ -319,12 +319,13 @@ fun PaneState(
         CircularProgressIndicator(Modifier.size(28.dp), strokeWidth = 2.5.dp)
         Spacer(Modifier.height(16.dp))
     }
-    Text(title, style = MaterialTheme.typography.titleMedium, textAlign = TextAlign.Center)
+    Text(title, style = MaterialTheme.typography.titleMedium, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth())
     if (subtitle.isNotBlank()) {
-        Spacer(Modifier.height(4.dp))
+        Spacer(Modifier.height(6.dp))
         Text(
             subtitle, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
             textAlign = TextAlign.Center, maxLines = 3, overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.fillMaxWidth(),
         )
     }
     if (action != null) {
@@ -348,8 +349,17 @@ fun RefreshIcon(spinning: Boolean, attention: Boolean = false, description: Stri
 }
 
 @Composable
-fun Notice(title: String, body: String) = Column(Modifier.fillMaxWidth().padding(32.dp)) {
-    Text(title, style = MaterialTheme.typography.titleMedium)
-    Spacer(Modifier.height(4.dp))
-    Text(body, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+fun Notice(title: String, body: String, modifier: Modifier = Modifier) = Column(
+    modifier.fillMaxWidth().padding(horizontal = 32.dp, vertical = 24.dp),
+    horizontalAlignment = Alignment.CenterHorizontally,
+    verticalArrangement = Arrangement.Center,
+) {
+    Text(title, style = MaterialTheme.typography.titleMedium, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth())
+    if (body.isNotBlank()) {
+        Spacer(Modifier.height(6.dp))
+        Text(
+            body, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
+            textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth(),
+        )
+    }
 }

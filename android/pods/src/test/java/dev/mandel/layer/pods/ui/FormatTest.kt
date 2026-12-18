@@ -203,12 +203,16 @@ class FormatTest {
 
     @Test fun showBodyNeverBlank() {
         assertEquals(ShowBody.LIST, Fmt.showBody(3, refreshing = true, fetchedAt = 0, error = "boom"))
+        // Unhydrated peekShow shell (episodesLoaded = false): ALWAYS LOADING, NEVER EMPTY or ERROR!
+        assertEquals(ShowBody.LOADING, Fmt.showBody(0, refreshing = false, fetchedAt = now, error = null, episodesLoaded = false))
+        assertEquals(ShowBody.LOADING, Fmt.showBody(0, refreshing = false, fetchedAt = now, error = "HTTP 500", episodesLoaded = false))
+        assertEquals(ShowBody.LIST, Fmt.showBody(2, refreshing = false, fetchedAt = now, error = null, episodesLoaded = false))
         // Never fetched: loading (ensureFeedLoaded is on its way).
-        assertEquals(ShowBody.LOADING, Fmt.showBody(0, refreshing = false, fetchedAt = 0, error = null))
-        assertEquals(ShowBody.LOADING, Fmt.showBody(0, refreshing = true, fetchedAt = now, error = "old"))
+        assertEquals(ShowBody.LOADING, Fmt.showBody(0, refreshing = false, fetchedAt = 0, error = null, episodesLoaded = true))
+        assertEquals(ShowBody.LOADING, Fmt.showBody(0, refreshing = true, fetchedAt = now, error = "old", episodesLoaded = true))
         // A failed first fetch says so instead of spinning forever.
-        assertEquals(ShowBody.ERROR, Fmt.showBody(0, refreshing = false, fetchedAt = 0, error = "HTTP 404"))
-        assertEquals(ShowBody.EMPTY, Fmt.showBody(0, refreshing = false, fetchedAt = now, error = null))
+        assertEquals(ShowBody.ERROR, Fmt.showBody(0, refreshing = false, fetchedAt = 0, error = "HTTP 404", episodesLoaded = true))
+        assertEquals(ShowBody.EMPTY, Fmt.showBody(0, refreshing = false, fetchedAt = now, error = null, episodesLoaded = true))
     }
 
     @Test fun hosts() {

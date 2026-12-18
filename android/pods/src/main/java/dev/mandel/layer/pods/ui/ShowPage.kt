@@ -41,6 +41,8 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
+import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -63,14 +65,15 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
 /**
- * One show: a compact header (art, cadence, ⟳, settings) over every episode we
+ * One show: a compact header (art, cadence, settings) over every episode we
  * have ever seen for it, newest first. Tap opens the episode, ▶ plays,
  * long-press acts (incl. Select; the selection bar then takes the
- * mini-player's place).
+ * mini-player's place). Pull down to refresh.
  *
- * Never blank: opening a show asks for its feed if it has never loaded, and
- * an empty list always says why (loading, failed with Retry, or truly empty
- * with Refresh). A failed refresh over existing episodes is a quiet banner.
+ * Never blank: opening a show automatically hydrates from SQLite or triggers
+ * an unconditional refresh if empty, showing at most one progress indicator
+ * (the 2 dp hairline over existing episodes, or a single centered spinner
+ * while empty).
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -83,13 +86,26 @@ fun ShowScreen(a: Actions, feedId: String, bottom: PaddingValues) {
     val s = state
     val refresh = { a.tick(); a.c.refreshFeed(feedId) }
 
-    // Unfetched (fresh from a Layer import, or added by URL): fetch this one first.
+    // Unfetched or empty show: automatically trigger an unconditional refresh (deduplicated & cooldown-guarded).
     LaunchedEffect(feedId) { a.c.ensureFeedLoaded(feedId) }
+    LaunchedEffect(feedId, s?.episodesLoaded, s?.episodes?.isEmpty()) {
+        if (s != null && s.episodesLoaded && s.episodes.isEmpty() && !s.isRefreshing) {
+            a.c.ensureFeedLoaded(feedId)
+        }
+    }
+
+    val error = s?.let { it.lastFetchError ?: it.feed.lastError }
+    val body = s?.let { Fmt.showBody(it.episodes.size, it.isRefreshing, it.feed.lastRefreshAt, error, it.episodesLoaded) }
 
     Column(Modifier.fillMaxSize()) {
-        ShowHeader(a, s, feedId, onRefresh = refresh)
-        Hairline(s?.isRefreshing == true, null)
-        if (s == null) return@Column
+        ShowHeader(a, s, feedId)
+        // One indicator per fact: show the 2 dp hairline only when refreshing over existing episodes;
+        // when empty and loading, the single centered spinner owns the loading indicator.
+        Hairline(active = s?.isRefreshing == true && body == ShowBody.LIST, fraction = null)
+        if (s == null) {
+            PaneState("Loading show…", "", Modifier.fillMaxWidth().weight(1f), spinner = true)
+            return@Column
+        }
         val bannerError = s.lastFetchError?.takeIf { s.episodes.isNotEmpty() && !s.isRefreshing }
         var lastBanner by remember(feedId) { mutableStateOf("") }
         if (bannerError != null) lastBanner = bannerError
@@ -98,29 +114,51 @@ fun ShowScreen(a: Actions, feedId: String, bottom: PaddingValues) {
         }
         val selecting = vm.selecting && vm.selectionFeed == feedId
         val listState = rememberLazyListState()
-        PullToRefreshBox(isRefreshing = s.isRefreshing, onRefresh = refresh) {
+        val pullState = rememberPullToRefreshState()
+        PullToRefreshBox(
+            isRefreshing = s.isRefreshing,
+            onRefresh = refresh,
+            state = pullState,
+            indicator = {
+                // Only draw pull-drag indicator while actively dragging before refresh starts;
+                // once refreshing, the single 2 dp hairline (or centered spinner) owns progress.
+                if (!s.isRefreshing) {
+                    PullToRefreshDefaults.Indicator(
+                        state = pullState,
+                        isRefreshing = false,
+                        modifier = Modifier.align(Alignment.TopCenter),
+                    )
+                }
+            },
+        ) {
             LazyColumn(state = listState, contentPadding = bottom, modifier = Modifier.fillMaxSize()) {
-                val error = s.lastFetchError ?: s.feed.lastError
-                when (Fmt.showBody(s.episodes.size, s.isRefreshing, s.feed.lastRefreshAt, error)) {
-                    ShowBody.LIST -> {}
+                when (body) {
+                    ShowBody.LIST, null -> {}
                     ShowBody.LOADING -> item(key = "state", contentType = "state") {
                         PaneState(
-                            "Loading episodes…", Fmt.host(s.feed.url).ifEmpty { "Fetching feed" },
-                            Modifier.fillParentMaxSize(0.7f).fillMaxWidth(), spinner = true,
-                            // Not fetching right now (offline, queued behind others)? Offer the nudge.
-                            action = if (s.isRefreshing) null else "Refresh", onAction = refresh,
+                            title = "Loading episodes…",
+                            subtitle = Fmt.host(s.feed.url).ifEmpty { "Fetching feed" },
+                            modifier = Modifier.fillMaxWidth().fillParentMaxHeight(0.65f),
+                            spinner = true,
                         )
                     }
                     ShowBody.ERROR -> item(key = "state", contentType = "state") {
                         PaneState(
-                            "Couldn't load episodes", Fmt.fetchError(error.orEmpty()),
-                            Modifier.fillParentMaxSize(0.7f).fillMaxWidth(), action = "Retry", primary = true, onAction = refresh,
+                            title = "Couldn't load episodes",
+                            subtitle = Fmt.fetchError(error.orEmpty()),
+                            modifier = Modifier.fillMaxWidth().fillParentMaxHeight(0.65f),
+                            action = "Retry",
+                            primary = true,
+                            onAction = refresh,
                         )
                     }
                     ShowBody.EMPTY -> item(key = "state", contentType = "state") {
                         PaneState(
-                            "No episodes found", "The feed loaded but lists no episodes",
-                            Modifier.fillParentMaxSize(0.7f).fillMaxWidth(), action = "Refresh", onAction = refresh,
+                            title = "No episodes found",
+                            subtitle = "This feed doesn't list any playable episodes yet.",
+                            modifier = Modifier.fillMaxWidth().fillParentMaxHeight(0.65f),
+                            action = "Refresh",
+                            onAction = refresh,
                         )
                     }
                 }
@@ -156,7 +194,7 @@ private fun ErrorBanner(message: String, onRetry: () -> Unit) = Surface(color = 
 }
 
 @Composable
-private fun ShowHeader(a: Actions, s: ShowDetailState?, feedId: String, onRefresh: () -> Unit) {
+private fun ShowHeader(a: Actions, s: ShowDetailState?, feedId: String) {
     val vm = a.vm
     val selecting = vm.selecting && vm.selectionFeed == feedId
     Row(
@@ -189,10 +227,6 @@ private fun ShowHeader(a: Actions, s: ShowDetailState?, feedId: String, onRefres
         if (selecting && s != null) {
             TextButton(onClick = { vm.selectAll(feedId, s.episodes.map { it.id }) }) { Text("All") }
         } else {
-            val refreshing = s?.isRefreshing == true
-            IconButton(onClick = onRefresh, enabled = !refreshing) {
-                RefreshIcon(refreshing, description = if (refreshing) "Checking for new episodes" else "Check for new episodes")
-            }
             IconButton(onClick = { a.showSettings(feedId) }) { Icon(Icons.Filled.Tune, "Show and episode display settings") }
         }
     }

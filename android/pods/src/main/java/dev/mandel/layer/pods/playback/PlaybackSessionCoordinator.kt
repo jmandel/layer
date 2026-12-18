@@ -50,6 +50,10 @@ class PlaybackSessionCoordinator {
     @Volatile
     private var activeSeq: Long = 0L
 
+    /** The play `seq` for which ExoPlayer has actually adopted `playWhenReady = true`. */
+    @Volatile
+    private var playerAdoptedPlaySeq: Long = 0L
+
     @Volatile
     private var desiredPlaying: Boolean = false
 
@@ -82,6 +86,7 @@ class PlaybackSessionCoordinator {
     ): Long = synchronized(lock) {
         val seq = requestSeq.incrementAndGet()
         activeSeq = seq
+        playerAdoptedPlaySeq = if (alreadyReady) seq else 0L
         desiredPlaying = true
         val stage = if (alreadyReady) PlaybackLoadStage.IDLE else PlaybackLoadStage.CONNECTING
         currentStage = stage
@@ -132,6 +137,7 @@ class PlaybackSessionCoordinator {
     fun pauseImmediately(): Long = synchronized(lock) {
         val seq = requestSeq.incrementAndGet()
         activeSeq = seq
+        playerAdoptedPlaySeq = 0L
         desiredPlaying = false
         currentStage = PlaybackLoadStage.IDLE
         _state.update { cur ->
@@ -149,6 +155,7 @@ class PlaybackSessionCoordinator {
     fun onExternalPlay(): Long = synchronized(lock) {
         val seq = requestSeq.incrementAndGet()
         activeSeq = seq
+        playerAdoptedPlaySeq = seq
         desiredPlaying = true
         val s = _state.value
         if (s.episode != null && !s.isPlaying) {
@@ -205,6 +212,7 @@ class PlaybackSessionCoordinator {
     fun onServiceDestroyed() = synchronized(lock) {
         requestSeq.incrementAndGet()
         activeSeq = requestSeq.get()
+        playerAdoptedPlaySeq = 0L
         desiredPlaying = false
         currentStage = PlaybackLoadStage.IDLE
         _state.update { cur ->
@@ -221,6 +229,7 @@ class PlaybackSessionCoordinator {
     fun clearSession(): Long = synchronized(lock) {
         val seq = requestSeq.incrementAndGet()
         activeSeq = seq
+        playerAdoptedPlaySeq = 0L
         desiredPlaying = false
         currentStage = PlaybackLoadStage.IDLE
         val speed = _state.value.speed
@@ -349,12 +358,37 @@ class PlaybackSessionCoordinator {
             return
         }
 
+        if (playerPlayWhenReady) {
+            playerAdoptedPlaySeq = seq
+        }
+
         if (!desiredPlaying || !playerPlayWhenReady) {
+            if (desiredPlaying && !playerPlayWhenReady && playerAdoptedPlaySeq != seq) {
+                // Cold-start / prepare startup window: ExoPlayer has NOT yet adopted
+                // playWhenReady=true for this request (e.g., onCreate/STATE_IDLE/prepare()
+                // callback fired before playWhenReady=true). NEVER cancel desiredPlaying or
+                // wipe the optimistic connecting/loading UI!
+                _state.update { cur ->
+                    val mergedEp = snapshot.episode ?: cur.episode
+                    val mergedFeed = snapshot.feed ?: cur.feed
+                    cur.copy(
+                        episode = mergedEp,
+                        feed = mergedFeed,
+                        speed = snapshot.speed,
+                        sleepTimerRemainingMs = snapshot.sleepTimerRemainingMs ?: cur.sleepTimerRemainingMs,
+                        sleepAtEndOfEpisode = snapshot.sleepAtEndOfEpisode || cur.sleepAtEndOfEpisode,
+                    )
+                }
+                return
+            }
             if (!playerPlayWhenReady) {
                 desiredPlaying = false
             }
             currentStage = PlaybackLoadStage.IDLE
+            val cur = _state.value
             _state.value = snapshot.copy(
+                episode = snapshot.episode ?: cur.episode,
+                feed = snapshot.feed ?: cur.feed,
                 isPlaying = false,
                 isBuffering = false,
                 isLoading = false,
@@ -383,7 +417,10 @@ class PlaybackSessionCoordinator {
             else -> PlaybackLoadStage.CONNECTING
         }
         currentStage = effectiveStage
+        val cur = _state.value
         _state.value = snapshot.copy(
+            episode = snapshot.episode ?: cur.episode,
+            feed = snapshot.feed ?: cur.feed,
             isPlaying = true,
             isBuffering = true,
             isLoading = true,

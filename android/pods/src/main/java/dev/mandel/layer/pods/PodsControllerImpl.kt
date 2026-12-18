@@ -36,6 +36,7 @@ import dev.mandel.layer.pods.model.PredictionsState
 import dev.mandel.layer.pods.model.SearchFilter
 import dev.mandel.layer.pods.model.SearchResults
 import dev.mandel.layer.pods.model.ShowDetailState
+import dev.mandel.layer.pods.model.SleepTimerPresets
 import dev.mandel.layer.pods.playback.PlaybackSessionCoordinator
 import dev.mandel.layer.pods.playback.PodsPlaybackService
 import dev.mandel.layer.pods.refresh.RefreshEngine
@@ -64,7 +65,9 @@ import kotlinx.coroutines.flow.onSubscription
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.yield
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 
 class PodsControllerImpl(
     private val context: Context,
@@ -101,9 +104,13 @@ class PodsControllerImpl(
     private val _episodeDisplayPrefs = MutableStateFlow(localPrefs.episodeDisplayPrefs)
     override val episodeDisplayPrefs: StateFlow<EpisodeDisplayPrefs> = _episodeDisplayPrefs.asStateFlow()
 
+    private val _sleepTimerPresets = MutableStateFlow(localPrefs.sleepTimerPresets)
+    override val sleepTimerPresets: StateFlow<List<Int>> = _sleepTimerPresets.asStateFlow()
+
     // Lock-free synchronous cache for zero-frame push/Back (M12), H4 download patching, and C5 Undo
     internal val stateCache = PodsStateCache()
     private val showCollectorJobs = ConcurrentHashMap<String, Job>()
+    private val prewarmStarted = AtomicBoolean(false)
 
     // C5: 6-second cancellable hold on auto-delete sweeps after Mark Played
     private val pendingAutoDeleteSweeps = ConcurrentHashMap<String, Job>()
@@ -191,6 +198,40 @@ class PodsControllerImpl(
                 predictions = predictions,
                 cacheStatus = predictiveCache.status.value,
             )
+        }
+        if (rawActiveFeeds.isNotEmpty() && prewarmStarted.compareAndSet(false, true)) {
+            launchPrewarmActiveShows(rawActiveFeeds)
+        }
+    }
+
+    /**
+     * Asynchronously pre-warms `stateCache` for active feeds on startup so tapping any show
+     * opens on Frame 0 with `episodesLoaded = true` and recent episodes already in RAM.
+     * Yields between feeds to keep SQLite responsive for interactive taps.
+     */
+    private fun launchPrewarmActiveShows(feeds: List<Feed>) {
+        scope.launch {
+            val prefsByFeed = repo.getAllFeedPrefs()
+            for (feed in feeds) {
+                if (stateCache.hasLoadedShow(feed.id)) continue
+                val eps = repo.getEpisodesForFeed(feed.id, limit = PREWARM_EPISODES_PER_SHOW)
+                val feedFetch = refreshEngine.feedStates.value[feed.id]
+                val rp = refreshEngine.progress.value
+                val isRefreshing = feedFetch?.isRefreshing == true ||
+                    (rp.active && rp.currentTitle == feed.title)
+                val lastFetchError = if (isRefreshing) null else (feedFetch?.lastFetchError ?: feed.lastError)
+                stateCache.putShowIfAbsent(
+                    ShowDetailState(
+                        feed = feed,
+                        prefs = prefsByFeed[feed.id] ?: FeedPrefs(feedId = feed.id),
+                        episodes = eps,
+                        isRefreshing = isRefreshing,
+                        lastFetchError = lastFetchError,
+                        episodesLoaded = true,
+                    ),
+                )
+                yield()
+            }
         }
     }
 
@@ -303,8 +344,14 @@ class PodsControllerImpl(
         val eps = repo.getEpisodesForFeed(feedId, limit = 1000)
         val feedFetch = refreshEngine.feedStates.value[feedId]
         val rp = refreshEngine.progress.value
-        val isRefreshing = feedFetch?.isRefreshing == true ||
+        var isRefreshing = feedFetch?.isRefreshing == true ||
             (rp.active && rp.currentTitle == feed.title)
+        val shouldAutoRefresh = eps.isEmpty() && !isRefreshing &&
+            (feed.lastRefreshAt <= 0L || refreshEngine.canAutoRefreshEmpty(feedId))
+        if (shouldAutoRefresh) {
+            refreshEngine.markRefreshingPending(feedId)
+            isRefreshing = true
+        }
         val lastFetchError = if (isRefreshing) null else (feedFetch?.lastFetchError ?: feed.lastError)
         stateCache.putShow(
             ShowDetailState(
@@ -313,8 +360,12 @@ class PodsControllerImpl(
                 episodes = eps,
                 isRefreshing = isRefreshing,
                 lastFetchError = lastFetchError,
+                episodesLoaded = true,
             ),
         )
+        if (shouldAutoRefresh) {
+            scope.launch { refreshEngine.ensureFeedLoaded(feedId) }
+        }
     }
 
     private data class EpisodeDbSnapshot(
@@ -719,6 +770,9 @@ class PodsControllerImpl(
     }
 
     override fun setSleepTimer(minutes: Int?) {
+        if (minutes != null && SleepTimerPresets.isValidDuration(minutes)) {
+            localPrefs.lastSleepTimerMinutes = minutes
+        }
         playbackCoordinator.applyOptimisticSleepTimer(minutes)
         val svc = PodsPlaybackService.instance
         if (svc != null) {
@@ -727,6 +781,20 @@ class PodsControllerImpl(
         } else {
             pendingSleepTimerMinutes = minutes
         }
+    }
+
+    override fun setCustomSleepTimer(minutes: Int) {
+        if (!SleepTimerPresets.isValidDuration(minutes)) return
+        val next = SleepTimerPresets.rememberPreset(_sleepTimerPresets.value, minutes)
+        localPrefs.sleepTimerPresets = next
+        _sleepTimerPresets.value = next
+        setSleepTimer(minutes)
+    }
+
+    override fun removeSleepTimerPreset(minutes: Int) {
+        val next = SleepTimerPresets.removePreset(_sleepTimerPresets.value, minutes)
+        localPrefs.sleepTimerPresets = next
+        _sleepTimerPresets.value = next
     }
 
     override fun dismissMiniPlayer() {
@@ -949,11 +1017,22 @@ class PodsControllerImpl(
     }
 
     override fun ensureFeedLoaded(feedId: String) {
+        val peeked = peekShow(feedId)
+        val shouldMarkPending = peeked != null &&
+            peeked.episodes.isEmpty() &&
+            !peeked.isRefreshing &&
+            (peeked.feed.lastRefreshAt <= 0L || (peeked.episodesLoaded && refreshEngine.canAutoRefreshEmpty(feedId)))
+        if (shouldMarkPending) {
+            refreshEngine.markRefreshingPending(feedId)
+            stateCache.markRefreshing(feedId)
+        }
         scope.launch { refreshEngine.ensureFeedLoaded(feedId) }
     }
 
     override fun refreshFeed(feedId: String) {
-        scope.launch { refreshEngine.refreshSingleFeed(feedId) }
+        refreshEngine.markRefreshingPending(feedId)
+        stateCache.markRefreshing(feedId)
+        scope.launch { refreshEngine.refreshSingleFeed(feedId, forceUnconditional = true) }
     }
 
     override fun updateFeedPrefs(prefs: FeedPrefs) {
@@ -1060,6 +1139,7 @@ class PodsControllerImpl(
     companion object {
         private const val UNDO_AUTO_DELETE_HOLD_MS = 6_000L
         private const val SHOW_COLLECTOR_IDLE_TIMEOUT_MS = 5_000L
+        private const val PREWARM_EPISODES_PER_SHOW = 40
 
         internal fun buildEpisodeDetailState(
             episode: Episode,

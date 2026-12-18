@@ -2,6 +2,7 @@ package dev.mandel.layer.pods.refresh
 
 import dev.mandel.layer.pods.model.Feed
 import dev.mandel.layer.pods.model.FeedPrefs
+import dev.mandel.layer.pods.model.UserAgentMode
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
@@ -15,6 +16,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 class FeedRefreshCoordinatorTest {
 
@@ -27,6 +29,7 @@ class FeedRefreshCoordinatorTest {
         }
         val playable = ConcurrentHashMap<String, Boolean>()
         val fetchCounts = ConcurrentHashMap<String, AtomicInteger>()
+        val unconditionalFlags = ConcurrentHashMap<String, MutableList<Boolean>>()
         val wakeCount = AtomicInteger(0)
         val sweepCount = AtomicInteger(0)
 
@@ -34,8 +37,10 @@ class FeedRefreshCoordinatorTest {
         override fun getFeed(feedId: String): Feed? = feeds[feedId]
         override fun hasPlayableEpisodes(feedId: String): Boolean = playable[feedId] == true
         override fun getFeedPrefs(feedId: String): FeedPrefs = FeedPrefs(feedId = feedId)
-        override fun fetchAndApply(feed: Feed): SingleFeedRefreshResult {
+        override fun fetchAndApply(feed: Feed, forceUnconditional: Boolean): SingleFeedRefreshResult {
             fetchCounts.computeIfAbsent(feed.id) { AtomicInteger(0) }.incrementAndGet()
+            unconditionalFlags.computeIfAbsent(feed.id) { java.util.Collections.synchronizedList(mutableListOf()) }
+                .add(forceUnconditional)
             val res = onFetch(feed)
             if (res.error == null) {
                 feeds[feed.id] = feed.copy(lastRefreshAt = System.currentTimeMillis(), lastError = null)
@@ -227,5 +232,98 @@ class FeedRefreshCoordinatorTest {
                 progressSamples[i] >= progressSamples[i - 1],
             )
         }
+    }
+
+    @Test
+    fun ensureFeedLoadedForcesUnconditionalOnEmptyAndRespectsCooldown() = runBlocking {
+        val now = AtomicLong(10_000L)
+        val emptyFetched = Feed(
+            id = "empty",
+            url = "https://example.com/empty.xml",
+            title = "Genuinely Empty",
+            lastRefreshAt = 5_000L,
+            etag = "\"abc\"",
+            lastModified = "Wed, 16 Dec 2026 00:00:00 GMT",
+        )
+        val loaded = Feed(id = "loaded", url = "https://example.com/ok.xml", title = "Loaded", lastRefreshAt = 5_000L)
+        val backend = FakeBackend(listOf(emptyFetched, loaded)) {
+            // Still returns 0 episodes
+            SingleFeedRefreshResult(newEpisodeIds = emptyList())
+        }
+        backend.playable["empty"] = false
+        backend.playable["loaded"] = true
+
+        val coord = FeedRefreshCoordinator(
+            backend = backend,
+            onAutoDownloadCandidates = {},
+            clockMs = { now.get() },
+            emptyAutoRefreshCooldownMs = 60_000L,
+        )
+
+        // Marking pending synchronously does NOT cause ensureFeedLoaded to skip itself!
+        coord.markRefreshingPending("empty")
+        assertTrue(coord.feedStates.value["empty"]?.isRefreshing == true)
+        assertTrue(coord.ensureFeedLoaded("empty"))
+        assertEquals(1, backend.fetchCounts["empty"]?.get())
+        assertEquals(listOf(true), backend.unconditionalFlags["empty"])
+        assertFalse(coord.feedStates.value["empty"]?.isRefreshing == true)
+
+        // Within 60s cooldown -> skipped so genuinely empty feeds never infinite-loop
+        assertFalse(coord.canAutoRefreshEmpty("empty"))
+        assertFalse(coord.ensureFeedLoaded("empty"))
+        assertEquals(1, backend.fetchCounts["empty"]?.get())
+
+        // After 60s cooldown elapses -> auto-refreshes again unconditionally
+        now.addAndGet(60_000L)
+        assertTrue(coord.canAutoRefreshEmpty("empty"))
+        assertTrue(coord.ensureFeedLoaded("empty"))
+        assertEquals(2, backend.fetchCounts["empty"]?.get())
+
+        // Pending flag clears cleanly if feed already has playable episodes
+        coord.markRefreshingPending("loaded")
+        assertTrue(coord.feedStates.value["loaded"]?.isRefreshing == true)
+        assertFalse(coord.ensureFeedLoaded("loaded"))
+        assertFalse(coord.feedStates.value["loaded"]?.isRefreshing == true)
+    }
+
+    @Test
+    fun buildFeedRequestOmitsConditionalHeadersWhenEmptyOrForcedUnconditional() {
+        val feed = Feed(
+            id = "f1",
+            url = "https://example.com/rss.xml",
+            title = "Show",
+            etag = "\"etag-123\"",
+            lastModified = "Wed, 16 Dec 2026 23:31:35 GMT",
+        )
+
+        // 0 existing playable episodes -> MUST omit If-None-Match and If-Modified-Since (no 304 trap!)
+        val emptyReq = RefreshEngine.buildFeedRequest(
+            feed = feed,
+            userAgent = UserAgentMode.AUTO,
+            existingPlayableEpisodeCount = 0,
+            forceUnconditional = false,
+        )
+        assertNull(emptyReq.header("If-None-Match"))
+        assertNull(emptyReq.header("If-Modified-Since"))
+
+        // forceUnconditional = true even with existing episodes -> omits conditional headers
+        val forcedReq = RefreshEngine.buildFeedRequest(
+            feed = feed,
+            userAgent = UserAgentMode.AUTO,
+            existingPlayableEpisodeCount = 42,
+            forceUnconditional = true,
+        )
+        assertNull(forcedReq.header("If-None-Match"))
+        assertNull(forcedReq.header("If-Modified-Since"))
+
+        // Existing episodes + normal refresh -> sends conditional headers to save bandwidth
+        val normalReq = RefreshEngine.buildFeedRequest(
+            feed = feed,
+            userAgent = UserAgentMode.AUTO,
+            existingPlayableEpisodeCount = 42,
+            forceUnconditional = false,
+        )
+        assertEquals("\"etag-123\"", normalReq.header("If-None-Match"))
+        assertEquals("Wed, 16 Dec 2026 23:31:35 GMT", normalReq.header("If-Modified-Since"))
     }
 }

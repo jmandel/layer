@@ -288,4 +288,73 @@ class PlaybackSessionCoordinatorTest {
         assertFalse(dismissed.isPlaying)
         assertEquals(1.5f, dismissed.speed, 0.001f)
     }
+
+    @Test
+    fun coldStartIdleAndPrepareBeforePlayWhenReadyNeverCancelOptimisticPlay() {
+        val coord = PlaybackSessionCoordinator()
+        val seq = coord.beginPlayRequest(epA, feed)
+        assertTrue(coord.isRequestActive(seq))
+        assertTrue(coord.state.value.isPlaying)
+        assertTrue(coord.state.value.isLoading)
+        assertEquals("Connecting…", coord.state.value.statusText)
+
+        // Cold-start service STATE_IDLE callback before episode is set or playWhenReady=true
+        coord.updateFromService(
+            seq = seq,
+            snapshot = PlaybackStateUi(episode = null, feed = null, isPlaying = false),
+            playerPlayWhenReady = false,
+            playerIsPlaying = false,
+            playerPlaybackState = Player.STATE_IDLE,
+            probingPreRoll = false,
+            loadStage = PlaybackLoadStage.CONNECTING,
+        )
+        assertTrue(coord.isRequestActive(seq))
+        assertTrue(coord.isDesiredPlaying())
+        assertEquals(epA.id, coord.state.value.episode?.id)
+        assertTrue(coord.state.value.isPlaying)
+        assertTrue(coord.state.value.isLoading)
+        assertEquals("Connecting…", coord.state.value.statusText)
+
+        // Synchronous STATE_BUFFERING from prepare() while playWhenReady is still false
+        coord.updateFromService(
+            seq = seq,
+            snapshot = PlaybackStateUi(episode = epA, feed = feed, isPlaying = false, isBuffering = true),
+            playerPlayWhenReady = false,
+            playerIsPlaying = false,
+            playerPlaybackState = Player.STATE_BUFFERING,
+            probingPreRoll = false,
+            loadStage = PlaybackLoadStage.FETCHING_STREAM,
+        )
+        assertTrue(coord.isRequestActive(seq))
+        assertTrue(coord.state.value.isPlaying)
+        assertTrue(coord.state.value.isLoading)
+
+        // Once ExoPlayer adopts playWhenReady = true and reaches READY, playback runs cleanly
+        coord.updateFromService(
+            seq = seq,
+            snapshot = PlaybackStateUi(episode = epA, feed = feed, isPlaying = true, positionMs = 46_000L, durationMs = 3_600_000L),
+            playerPlayWhenReady = true,
+            playerIsPlaying = true,
+            playerPlaybackState = Player.STATE_READY,
+            probingPreRoll = false,
+            loadStage = PlaybackLoadStage.IDLE,
+        )
+        assertTrue(coord.state.value.isPlaying)
+        assertFalse(coord.state.value.isLoading)
+        assertNull(coord.state.value.statusText)
+
+        // After adoption, a real audio-focus loss (playWhenReady = false) pauses cleanly
+        coord.updateFromService(
+            seq = seq,
+            snapshot = PlaybackStateUi(episode = epA, feed = feed, isPlaying = false, positionMs = 50_000L, durationMs = 3_600_000L),
+            playerPlayWhenReady = false,
+            playerIsPlaying = false,
+            playerPlaybackState = Player.STATE_READY,
+            probingPreRoll = false,
+            loadStage = PlaybackLoadStage.IDLE,
+        )
+        assertFalse(coord.isDesiredPlaying())
+        assertFalse(coord.state.value.isPlaying)
+        assertFalse(coord.state.value.isLoading)
+    }
 }

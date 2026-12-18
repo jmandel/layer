@@ -681,8 +681,10 @@ class PodsPlaybackService : MediaLibraryService() {
             exoPlayer.setMediaSource(defaultFactory.createMediaSource(mediaItem), startProgrammeMs)
         }
 
-        exoPlayer.prepare()
+        // Set playWhenReady = true BEFORE prepare() so synchronous STATE_BUFFERING callbacks
+        // during cold-start prepare() already see playWhenReady == true and never cancel startup.
         exoPlayer.playWhenReady = true
+        exoPlayer.prepare()
 
         // Record usage histogram for hour-of-week affinity & positive online ML feedback off-main
         ioExec.execute {

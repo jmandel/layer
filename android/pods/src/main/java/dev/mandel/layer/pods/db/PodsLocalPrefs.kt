@@ -5,6 +5,7 @@ import dev.mandel.layer.pods.model.EpisodeDisplayPrefs
 import dev.mandel.layer.pods.model.FeedSortMode
 import dev.mandel.layer.pods.model.FeedViewMode
 import dev.mandel.layer.pods.model.PredictiveCacheStatus
+import dev.mandel.layer.pods.model.SleepTimerPresets
 
 /**
  * Local device preferences for Pods (UI view/sort mode & Smart Predictive Cache settings).
@@ -39,6 +40,23 @@ class PodsLocalPrefs(context: Context) {
         get() = sp.getFloat(KEY_PLAYBACK_SPEED, 1.0f).coerceIn(0.5f, 3.0f)
         set(value) { sp.edit().putFloat(KEY_PLAYBACK_SPEED, value.coerceIn(0.5f, 3.0f)).apply() }
 
+    var sleepTimerPresets: List<Int>
+        get() = SleepTimerPresets.parse(sp.getString(KEY_SLEEP_TIMER_PRESETS, null))
+        set(value) {
+            sp.edit().putString(KEY_SLEEP_TIMER_PRESETS, SleepTimerPresets.encode(value)).apply()
+        }
+
+    var lastSleepTimerMinutes: Int?
+        get() = sp.getInt(KEY_LAST_SLEEP_TIMER_MINUTES, 0).takeIf(SleepTimerPresets::isValidDuration)
+        set(value) {
+            val valid = value?.takeIf(SleepTimerPresets::isValidDuration)
+            if (valid != null) {
+                sp.edit().putInt(KEY_LAST_SLEEP_TIMER_MINUTES, valid).apply()
+            } else {
+                sp.edit().remove(KEY_LAST_SLEEP_TIMER_MINUTES).apply()
+            }
+        }
+
     var episodeDisplayPrefs: EpisodeDisplayPrefs
         get() = EpisodeDisplayPrefs(
             showDate = sp.getBoolean(KEY_EP_SHOW_DATE, true),
@@ -69,6 +87,8 @@ class PodsLocalPrefs(context: Context) {
         private const val KEY_CACHE_BUDGET_BYTES = "predictive_cache_budget_bytes"
         private const val KEY_CACHE_LAST_RUN_MS = "predictive_cache_last_run_ms"
         private const val KEY_PLAYBACK_SPEED = "playback_speed"
+        private const val KEY_SLEEP_TIMER_PRESETS = "sleep_timer_presets"
+        private const val KEY_LAST_SLEEP_TIMER_MINUTES = "last_sleep_timer_minutes"
         private const val KEY_EP_SHOW_DATE = "ep_display_show_date"
         private const val KEY_EP_SHOW_DURATION = "ep_display_show_duration"
         private const val KEY_EP_DESC_LINES = "ep_display_desc_lines"

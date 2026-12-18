@@ -106,22 +106,20 @@ fun CountBadge(n: Int, modifier: Modifier = Modifier, onArt: Boolean = false) = 
         .padding(horizontal = if (onArt) 6.dp else 7.dp, vertical = if (onArt) 1.dp else 2.dp),
 )
 
-/** Play/pause glyph inside a progress ring: how far in, and what a tap does. [loading] spins the ring. */
+/** Play/pause glyph inside a progress ring: how far in, and what a tap does. Loading progress lives on the MiniPlayer hairline (One Indicator Per Fact). */
 @Composable
 fun PlayRing(fraction: Float, playing: Boolean, size: Dp = 36.dp, loading: Boolean = false) {
     val track = MaterialTheme.colorScheme.outlineVariant
     val fill = MaterialTheme.colorScheme.primary
     Box(Modifier.size(size), contentAlignment = Alignment.Center) {
-        if (loading) {
-            CircularProgressIndicator(Modifier.fillMaxSize(), strokeWidth = 2.5.dp, trackColor = track)
-        } else Canvas(Modifier.fillMaxSize()) {
+        Canvas(Modifier.fillMaxSize()) {
             val w = 2.5.dp.toPx()
             val inset = w / 2
             val arcSize = Size(this.size.width - w, this.size.height - w)
             drawArc(track, 0f, 360f, false, Offset(inset, inset), arcSize, style = Stroke(w))
             if (fraction > 0f) drawArc(fill, -90f, 360f * fraction.coerceIn(0f, 1f), false, Offset(inset, inset), arcSize, style = Stroke(w, cap = StrokeCap.Round))
         }
-        Icon(if (playing) Icons.Filled.Pause else Icons.Filled.PlayArrow, null, Modifier.size(size * 0.55f), tint = fill)
+        Icon(if (playing || loading) Icons.Filled.Pause else Icons.Filled.PlayArrow, null, Modifier.size(size * 0.55f), tint = fill)
     }
 }
 

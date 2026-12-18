@@ -49,6 +49,7 @@ import androidx.compose.material.icons.automirrored.filled.ViewList
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.GridView
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -62,6 +63,8 @@ import androidx.compose.material3.OutlinedCard
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
+import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -82,6 +85,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.mandel.layer.pods.art.ArtworkCache
@@ -124,13 +128,16 @@ fun HomeScreen(a: Actions, bottom: PaddingValues) {
     Column(Modifier.fillMaxSize()) {
         val refreshAll = { a.tick(); a.c.refreshAll(expedited = true) }
         val status = Fmt.homeStatus(home, now)
+        val activeTab = if (home.feeds.isEmpty()) HomeTab.FEEDS else vm.tab
+        val forYouEmptyRefreshing = !vm.searching && activeTab == HomeTab.FOR_YOU && predictions.predictions.isEmpty() && (home.refresh.active || predictions.isRefreshing)
+        // One Indicator Per Fact: the 2 dp hairline owns refresh progress (no duplicate spinning ⟳ icon).
         PillSearch(
             query = vm.query, count = home.totalFeedCount.takeIf { it > 0 } ?: home.feeds.size,
-            refreshing = home.refresh.active, modifier = Modifier.statusBarsPadding(),
+            refreshing = false, modifier = Modifier.statusBarsPadding(),
             onFocus = { vm.searchFocused = it }, onRefresh = refreshAll,
-            onChange = vm::updateQuery, attention = status?.action != null,
+            onChange = vm::updateQuery, attention = status?.action != null && !home.refresh.active,
         )
-        ActivityHairline(home)
+        ActivityHairline(home, suppressRefresh = forYouEmptyRefreshing)
         HomeStatusLine(status, onAction = refreshAll)
         if (vm.searchFocused || vm.searching) FilterChips(vm)
         else if (home.feeds.isNotEmpty()) ControlsRow(a, home, predictions)
@@ -156,11 +163,11 @@ fun HomeScreen(a: Actions, bottom: PaddingValues) {
 
 /** Refresh first (it's what the user asked for), then downloads. */
 @Composable
-private fun ActivityHairline(home: HomeState) {
+private fun ActivityHairline(home: HomeState, suppressRefresh: Boolean = false) {
     val r = home.refresh
     val d = home.download
     when {
-        r.active -> Hairline(true, if (r.total > 0) r.fraction else null)
+        r.active && !suppressRefresh -> Hairline(true, if (r.total > 0) r.fraction else null)
         d.activeCount > 0 -> Hairline(true, d.overallFraction.takeIf { it > 0f })
         else -> Hairline(false, null)
     }
@@ -303,7 +310,11 @@ private fun SortChip(mode: FeedSortMode, onSort: (FeedSortMode) -> Unit) {
 private fun FeedsPane(a: Actions, home: HomeState, now: Long, bottom: PaddingValues) {
     val vm = a.vm
     if (home.feeds.isEmpty()) {
-        LazyColumn(contentPadding = bottom, modifier = Modifier.fillMaxSize()) { item(key = "welcome", contentType = "welcome") { Welcome(a, home) } }
+        LazyColumn(contentPadding = bottom, modifier = Modifier.fillMaxSize()) {
+            item(key = "welcome", contentType = "welcome") {
+                Welcome(a, home, Modifier.fillMaxWidth().fillParentMaxHeight(0.75f))
+            }
+        }
         return
     }
     // A new sort starts at the top; otherwise only keep pinned to 0 when strictly at index 0, offset 0 (M6).
@@ -323,7 +334,23 @@ private fun FeedsPane(a: Actions, home: HomeState, now: Long, bottom: PaddingVal
         }
     }
     val showAccess = !home.sync.granted && home.sync.available
-    PullToRefreshBox(isRefreshing = home.refresh.active, onRefresh = { a.tick(); a.c.refreshAll(expedited = true) }) {
+    val pullState = rememberPullToRefreshState()
+    PullToRefreshBox(
+        isRefreshing = home.refresh.active,
+        onRefresh = { a.tick(); a.c.refreshAll(expedited = true) },
+        state = pullState,
+        indicator = {
+            // One Indicator Per Fact: only show pull-drag feedback before refresh starts;
+            // once active, the single 2 dp hairline owns refresh progress.
+            if (!home.refresh.active) {
+                PullToRefreshDefaults.Indicator(
+                    state = pullState,
+                    isRefreshing = false,
+                    modifier = Modifier.align(Alignment.TopCenter),
+                )
+            }
+        },
+    ) {
         when (home.viewMode) {
             FeedViewMode.TILES -> BoxWithConstraints(Modifier.fillMaxSize()) {
                 val cols = Fmt.tileColumns(maxWidth.value)
@@ -388,24 +415,45 @@ private fun Footer(a: Actions, home: HomeState, modifier: Modifier) = Row(modifi
 
 /** First run: no shows yet. One tap brings AntennaPod's over through Layer. */
 @Composable
-private fun Welcome(a: Actions, home: HomeState) = Column(Modifier.fillMaxWidth().padding(24.dp)) {
-    Text("Your shows, without the ads", style = MaterialTheme.typography.titleLarge)
+private fun Welcome(a: Actions, home: HomeState, modifier: Modifier = Modifier) = Column(
+    modifier.padding(horizontal = 32.dp, vertical = 24.dp),
+    horizontalAlignment = Alignment.CenterHorizontally,
+    verticalArrangement = Arrangement.Center,
+) {
+    Text(
+        "Your shows, without the ads",
+        style = MaterialTheme.typography.titleLarge,
+        textAlign = TextAlign.Center,
+        modifier = Modifier.fillMaxWidth(),
+    )
     Spacer(Modifier.height(8.dp))
     Text(
         if (home.sync.available) "Pods shares your AntennaPod subscriptions, positions and played episodes through Layer, so either app picks up where the other left off."
         else "Layer isn't on this phone. Import an OPML export (or feeds.tsv), or add a show by its feed address.",
-        style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
+        style = MaterialTheme.typography.bodyMedium,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        textAlign = TextAlign.Center,
+        modifier = Modifier.fillMaxWidth(),
     )
-    Spacer(Modifier.height(16.dp))
+    Spacer(Modifier.height(20.dp))
     if (home.sync.available && !home.sync.granted) {
-        FilledTonalButton(onClick = { a.act.requestLayer() }, modifier = Modifier.fillMaxWidth()) { Text("Use my AntennaPod shows") }
-        Spacer(Modifier.height(8.dp))
+        FilledTonalButton(onClick = { a.act.requestLayer() }, modifier = Modifier.widthIn(max = 320.dp).fillMaxWidth()) {
+            Text("Use my AntennaPod shows")
+        }
+        Spacer(Modifier.height(10.dp))
     }
     if (home.sync.granted) {
-        Text("Waiting for your shows to arrive from Layer…", style = MaterialTheme.typography.bodyMedium)
-        Spacer(Modifier.height(8.dp))
+        CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 2.5.dp)
+        Spacer(Modifier.height(10.dp))
+        Text(
+            "Waiting for your shows to arrive from Layer…",
+            style = MaterialTheme.typography.bodyMedium,
+            textAlign = TextAlign.Center,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        Spacer(Modifier.height(14.dp))
     }
-    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally)) {
         OutlinedButton(onClick = { a.act.startOpmlImport() }) { Text("Import OPML") }
         OutlinedButton(onClick = { a.vm.overlay = Overlay.AddByUrl }) { Text("Add by URL") }
     }
@@ -430,7 +478,13 @@ private fun SearchList(a: Actions, r: SearchResults, home: HomeState, now: Long,
     val display by a.c.episodeDisplayPrefs.collectAsState()
     LazyColumn(state = a.vm.searchList, contentPadding = bottom, modifier = Modifier.fillMaxSize()) {
         if (r.feeds.isEmpty() && r.episodes.isEmpty() && (r.query == a.vm.query.trim() || r.query == a.vm.query)) {
-            item(key = "empty", contentType = "notice") { Notice("No matches", if (a.vm.query.isBlank()) "No episodes match these filters" else "Nothing matches \"${a.vm.query}\"") }
+            item(key = "empty", contentType = "notice") {
+                PaneState(
+                    title = "No matches",
+                    subtitle = if (a.vm.query.isBlank()) "No episodes match these filters" else "Nothing matches \"${a.vm.query}\"",
+                    modifier = Modifier.fillMaxWidth().fillParentMaxHeight(0.65f),
+                )
+            }
         }
         items(r.feeds, key = { "sf-" + it.id }, contentType = { "show" }) { f -> ShowRow(a, f, now) }
         if (r.episodes.isNotEmpty()) {
@@ -463,18 +517,25 @@ fun ArchivedScreen(a: Actions, bottom: PaddingValues) {
             IconButton(onClick = { a.vm.back() }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") }
             Text("Archived", style = MaterialTheme.typography.titleLarge)
         }
-        if (archived.isEmpty()) Notice("Nothing archived", "Archive a show from its settings to tuck it away here.")
-        LazyColumn(contentPadding = bottom) {
-            items(archived, key = { it.id }) { f ->
-                TwoLineRow(
-                    title = f.title, subtitle = Fmt.showSubtitle(f, now),
-                    onClick = { a.openShow(f.id) }, onLongClick = { a.showSettings(f.id) },
-                    leading = { m -> Artwork(f.imageUrl, f.title, m) },
-                ) {
-                    TextButton(onClick = {
-                        a.c.setFeedArchived(f.id, false)
-                        a.snack("Restored ${f.title}")
-                    }) { Text("Restore") }
+        if (archived.isEmpty()) {
+            PaneState(
+                title = "Nothing archived",
+                subtitle = "Archive a show from its settings to tuck it away here.",
+                modifier = Modifier.fillMaxWidth().weight(1f),
+            )
+        } else {
+            LazyColumn(contentPadding = bottom, modifier = Modifier.fillMaxWidth().weight(1f)) {
+                items(archived, key = { it.id }) { f ->
+                    TwoLineRow(
+                        title = f.title, subtitle = Fmt.showSubtitle(f, now),
+                        onClick = { a.openShow(f.id) }, onLongClick = { a.showSettings(f.id) },
+                        leading = { m -> Artwork(f.imageUrl, f.title, m) },
+                    ) {
+                        TextButton(onClick = {
+                            a.c.setFeedArchived(f.id, false)
+                            a.snack("Restored ${f.title}")
+                        }) { Text("Restore") }
+                    }
                 }
             }
         }

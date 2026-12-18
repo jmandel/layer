@@ -189,6 +189,34 @@ offline. Don't spend battery or a metered connection on speculation.
 - [ ] Background work is idempotent and cheap when nothing changed, and it
       never makes visible state jump while the user is looking.
 
+## 8. One consistent indicator per fact
+
+Show at most one progress indicator for any single ongoing operation on screen
+at once, and render it consistently everywhere the same fact appears.
+
+*Lessons:*
+- Tapping Play on an episode showed a spinner inside the large Play button, a
+  second ring spinning around the MiniPlayer ⏸ button, and a sweeping hairline
+  across the top of the MiniPlayer all for the same playback connect.
+- Refreshing a show spun a header `⟳` button, dropped a `PullToRefreshBox`
+  spinner, and swept the 2 dp hairline simultaneously.
+
+- [ ] **Playback loading** has one owner: the persistent bottom MiniPlayer's
+      2 dp hairline (indeterminate while connecting/buffering → determinate
+      once playing) plus its live status text (`Connecting…`, `Buffering…`).
+      Row buttons and the Episode page Play button flip cleanly to `⏸` with no
+      extra spinner; the Full Player sheet mirrors the same single 2 dp
+      hairline + status text when it covers the MiniPlayer.
+- [ ] **Feed refresh** has one owner: when content is already on screen, only
+      the single 2 dp hairline under the header sweeps (no simultaneous header
+      `⟳` spin or lingering pull-to-refresh spinner). When the pane is empty
+      and auto-refreshing, hide the hairline and show only the single centered
+      progress indicator + centered copy.
+- [ ] **Empty, loading, and error panes** are always full-width and centered
+      horizontally and vertically (`fillMaxWidth().fillParentMaxHeight(0.65f)`
+      inside lists, `textAlign = TextAlign.Center`, `24–32 dp` horizontal
+      padding). Never use `fillParentMaxSize(fraction)` before `fillMaxWidth()`.
+
 ---
 
 ## Red flags reviewers can grep for
@@ -205,3 +233,5 @@ offline. Don't spend battery or a metered connection on speculation.
 | `TOGGLE` in a widget or notification intent | a stale icon that does the opposite of what it shows (§4) |
 | `fillMaxWidth(0.66f).aspectRatio(1f)` on hero art | controls pushed off the screen when unfolded (§5) |
 | `a.snack(` inside a `ModalBottomSheet` | feedback hidden behind the scrim (§4) |
+| `CircularProgressIndicator` on Play buttons alongside MiniPlayer `Hairline` | duplicate indicators for the same playback load (§8) |
+| `fillParentMaxSize(0.7f).fillMaxWidth()` | left-aligned 70%-wide empty/loading pane (§8) |

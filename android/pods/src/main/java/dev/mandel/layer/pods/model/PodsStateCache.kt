@@ -12,8 +12,8 @@ import java.util.concurrent.ConcurrentHashMap
  * Pure JVM (zero Android/SQLite dependencies) so every invariant is deterministically unit-testable.
  */
 class PodsStateCache(
-    private val maxCachedShows: Int = 48,
-    private val maxCachedEpisodes: Int = 3_000,
+    private val maxCachedShows: Int = 128,
+    private val maxCachedEpisodes: Int = 8_000,
 ) {
     private val feeds = ConcurrentHashMap<String, Feed>()
     private val episodes = ConcurrentHashMap<String, Episode>()
@@ -93,7 +93,12 @@ class PodsStateCache(
         } else {
             state.episodes
         }
-        val merged = if (mergedEpisodes !== state.episodes) state.copy(episodes = mergedEpisodes) else state
+        val mergedLoaded = state.episodesLoaded || (previous?.episodesLoaded == true)
+        val merged = if (mergedEpisodes !== state.episodes || mergedLoaded != state.episodesLoaded) {
+            state.copy(episodes = mergedEpisodes, episodesLoaded = mergedLoaded)
+        } else {
+            state
+        }
         for (ep in merged.episodes) {
             episodes[ep.mediaId] = ep
         }
@@ -102,6 +107,55 @@ class PodsStateCache(
         showFlows[merged.feed.id]?.value = merged
         trimShowsIfNeeded()
         trimEpisodesIfNeeded()
+    }
+
+    /** True once [feedId] has a DB-hydrated [ShowDetailState] in RAM. */
+    fun hasLoadedShow(feedId: String): Boolean = shows[feedId]?.episodesLoaded == true
+
+    /**
+     * Startup pre-warm insertion: stores [state] only if [feedId] does not already have a
+     * DB-hydrated show entry, so pre-warming never overwrites an actively viewed full episode list.
+     */
+    fun putShowIfAbsent(state: ShowDetailState): Boolean {
+        val feedId = state.feed.id
+        feeds.putIfAbsent(feedId, state.feed)
+        feedPrefs.putIfAbsent(feedId, state.prefs)
+        val existing = shows.putIfAbsent(feedId, state)
+        if (existing != null) return false
+        for (ep in state.episodes) {
+            episodes.putIfAbsent(ep.mediaId, ep)
+        }
+        showAccessOrder[feedId] = accessCounter.incrementAndGet()
+        showFlows[feedId]?.let { flow ->
+            val cur = flow.value
+            if (cur == null || !cur.episodesLoaded) {
+                flow.value = state
+            }
+        }
+        trimShowsIfNeeded()
+        trimEpisodesIfNeeded()
+        return true
+    }
+
+    /**
+     * Synchronously flips `isRefreshing = true` on both `shows[feedId]` and any active
+     * `showFlows[feedId]` (even an unhydrated synthesized shell) so the UI paints a progress
+     * indicator on Frame 0 before background IO starts.
+     */
+    fun markRefreshing(feedId: String) {
+        val updatedShow = shows.computeIfPresent(feedId) { _, existing ->
+            if (existing.isRefreshing && existing.lastFetchError == null) existing
+            else existing.copy(isRefreshing = true, lastFetchError = null)
+        }
+        val flow = showFlows[feedId] ?: return
+        if (updatedShow != null) {
+            flow.value = updatedShow
+        } else {
+            val cur = flow.value
+            if (cur != null && (!cur.isRefreshing || cur.lastFetchError != null)) {
+                flow.value = cur.copy(isRefreshing = true, lastFetchError = null)
+            }
+        }
     }
 
     fun getOrCreateShowFlow(feedId: String, initialProvider: () -> ShowDetailState?): MutableStateFlow<ShowDetailState?> =
@@ -183,6 +237,7 @@ class PodsStateCache(
             episodes = cachedEps,
             isRefreshing = isRefreshing,
             lastFetchError = lastErr,
+            episodesLoaded = false,
         )
     }
 
@@ -246,7 +301,7 @@ class PodsStateCache(
 
     /**
      * Stale-while-revalidate: flips `isRefreshing` and `lastFetchError` on cached shows
-     * without ever clearing existing `episodes`.
+     * and any active `showFlows` (including synthesized shells) without ever clearing existing `episodes`.
      */
     fun patchRefreshStates(
         feedStates: Map<String, FeedFetchState>,
@@ -261,6 +316,17 @@ class PodsStateCache(
                 val updated = existing.copy(isRefreshing = isRefreshing, lastFetchError = lastErr)
                 shows[feedId] = updated
                 showFlows[feedId]?.value = updated
+            }
+        }
+        for ((feedId, flow) in showFlows) {
+            if (shows.containsKey(feedId)) continue
+            val existing = flow.value ?: continue
+            val feedFetch = feedStates[feedId]
+            val isRefreshing = feedFetch?.isRefreshing == true ||
+                (refreshProgress.active && refreshProgress.currentTitle == existing.feed.title)
+            val lastErr = if (isRefreshing) null else (feedFetch?.lastFetchError ?: existing.feed.lastError)
+            if (isRefreshing != existing.isRefreshing || lastErr != existing.lastFetchError) {
+                flow.value = existing.copy(isRefreshing = isRefreshing, lastFetchError = lastErr)
             }
         }
     }

@@ -106,9 +106,9 @@ fun EpisodeScreen(a: Actions, feedId: String, episodeId: String, bottom: Padding
         val ready = load as? Load.Ready
         TopBar(a, feedId, ready?.s)
         when (val l = load) {
-            Load.Loading -> PaneState("Loading episode…", "", Modifier.fillMaxSize(), spinner = true)
+            Load.Loading -> PaneState("Loading episode…", "", Modifier.fillMaxWidth().weight(1f), spinner = true)
             Load.Missing -> PaneState(
-                "Episode not found", "It may have left the feed or the show was removed.", Modifier.fillMaxSize(),
+                "Episode not found", "It may have left the feed or the show was removed.", Modifier.fillMaxWidth().weight(1f),
                 action = "Go to show", onAction = { a.openShowFromEpisode(feedId) },
             )
             is Load.Ready -> Body(a, l.s, playback, bottom)
@@ -146,14 +146,13 @@ private fun TopBar(a: Actions, feedId: String, s: EpisodeDetailState?) {
 private fun Body(a: Actions, s: EpisodeDetailState, playback: PlaybackStateUi, bottom: PaddingValues) {
     val ep = s.episode
     val current = playback.episode?.let { it.id == ep.id && it.feedId == ep.feedId } == true
-    val loading = current && Fmt.loading(playback)
     // ⏸ from the moment Play is tapped (connecting counts), ▶ from the moment Pause is.
     val playing = current && (playback.isPlaying || playback.isLoading)
     val listState = rememberLazyListState()
     LazyColumn(state = listState, contentPadding = bottom, modifier = Modifier.fillMaxSize()) {
         item(key = "head") { Header(s) }
         item(key = "progress") { Progress(ep, current, playback) }
-        item(key = "actions") { ActionRow(a, ep, current, playing, loading, if (loading) Fmt.miniSubtitle(playback, 0L, 0L) else null) }
+        item(key = "actions") { ActionRow(a, ep, current, playing) }
         if (s.chapters.isNotEmpty()) {
             item(key = "ch-label") { SectionTitle("Chapters", "${s.chapters.size}") }
             // Feeds repeat chapter titles and times; the index is the only unique key.
@@ -209,36 +208,30 @@ private fun Progress(ep: Episode, current: Boolean, p: PlaybackStateUi) {
 
 /**
  * ▶/⏸ first and widest (left thumb), then download state and played, each a
- * 48 dp target with its label. While a play is in flight a ring spins round
- * the glyph and the live status shows underneath.
+ * 48 dp target with its label. Playback loading progress is owned exclusively
+ * by the persistent MiniPlayer bar underneath (One Indicator Per Fact).
  */
 @Composable
-private fun ActionRow(a: Actions, ep: Episode, current: Boolean, playing: Boolean, loading: Boolean, status: String?) {
+private fun ActionRow(a: Actions, ep: Episode, current: Boolean, playing: Boolean) {
     val pair = listOf(ep.feedId to ep.id)
-    Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Button(
-                onClick = { a.play(ep) }, modifier = Modifier.weight(1f).heightIn(min = 56.dp),
-                contentPadding = PaddingValues(start = 16.dp, end = 20.dp),
-            ) {
-                Box(Modifier.size(30.dp), contentAlignment = Alignment.Center) {
-                    if (loading) CircularProgressIndicator(Modifier.size(30.dp), color = MaterialTheme.colorScheme.onPrimary, strokeWidth = 2.dp)
-                    Icon(if (playing) Icons.Filled.Pause else Icons.Filled.PlayArrow, null, Modifier.size(if (loading) 18.dp else 26.dp))
-                }
-                Spacer(Modifier.width(8.dp))
-                val label = Fmt.playLabel(ep, current, playing)
-                val extra = if (!playing && ep.isInProgress) Fmt.left(ep) else if (!playing && !current) Fmt.words(ep.effectiveDurationMs) else ""
-                Text(listOf(label, extra).filter { it.isNotBlank() }.joinToString(" · "), style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            }
+    Row(
+        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Button(
+            onClick = { a.play(ep) }, modifier = Modifier.weight(1f).heightIn(min = 56.dp),
+            contentPadding = PaddingValues(start = 16.dp, end = 20.dp),
+        ) {
+            Icon(if (playing) Icons.Filled.Pause else Icons.Filled.PlayArrow, null, Modifier.size(26.dp))
             Spacer(Modifier.width(8.dp))
-            DownloadAction(a, ep, pair)
-            if (ep.played) ActionTile(Icons.Filled.RadioButtonUnchecked, "Unplayed") { a.markPlayed(ep, false) }
-            else ActionTile(Icons.Filled.CheckCircle, "Played") { a.markPlayed(ep, true) }
+            val label = Fmt.playLabel(ep, current, playing)
+            val extra = if (!playing && ep.isInProgress) Fmt.left(ep) else if (!playing && !current) Fmt.words(ep.effectiveDurationMs) else ""
+            Text(listOf(label, extra).filter { it.isNotBlank() }.joinToString(" · "), style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
-        Text(
-            status.orEmpty(), style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary, maxLines = 1,
-            modifier = Modifier.padding(start = 4.dp, top = 4.dp).height(20.dp).semantics { liveRegion = LiveRegionMode.Polite },
-        )
+        Spacer(Modifier.width(8.dp))
+        DownloadAction(a, ep, pair)
+        if (ep.played) ActionTile(Icons.Filled.RadioButtonUnchecked, "Unplayed") { a.markPlayed(ep, false) }
+        else ActionTile(Icons.Filled.CheckCircle, "Played") { a.markPlayed(ep, true) }
     }
 }
 
