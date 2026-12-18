@@ -3,8 +3,13 @@ package dev.mandel.layer.pods.ui
 import android.view.HapticFeedbackConstants
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -17,7 +22,9 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.Surface
@@ -124,6 +131,8 @@ fun PodsRoot(act: MainActivity) {
     val pb = c.playbackState.collectAsState()
     val hasEpisode by remember { derivedStateOf { pb.value.episode != null } }
     val playbackError by remember { derivedStateOf { pb.value.error } }
+    val downloads = c.downloadsState.collectAsState()
+    val hasDownloads by remember { derivedStateOf { downloads.value.hasActivity } }
     val snackbar = remember { SnackbarHostState() }
 
     LaunchedEffect(vm.snack) {
@@ -148,10 +157,10 @@ fun PodsRoot(act: MainActivity) {
     }
 
     val selectingHere = vm.selecting && (vm.top as? Screen.Show)?.feedId == vm.selectionFeed
-    val bar = selectingHere || hasEpisode
+    val bar = selectingHere || hasEpisode || hasDownloads
     // The gesture bar's height, minus whatever the keyboard already covers (imePadding below takes that).
     val navPad = WindowInsets.navigationBars.exclude(WindowInsets.ime).asPaddingValues().calculateBottomPadding()
-    // Lists end just above the bottom bar, or clear the gesture bar (scrolling behind it) when there is none.
+    // Lists end just above the bottom dock, or clear the gesture bar (scrolling behind it) when there is none.
     val listBottom: Dp = if (bar) 8.dp else navPad + 16.dp
     // Scroll positions (rememberLazyListState is saveable) survive going into an episode and back.
     val saved = rememberSaveableStateHolder()
@@ -162,7 +171,7 @@ fun PodsRoot(act: MainActivity) {
         live.filter { it !in keys }.forEach { saved.removeState(it); live -= it }
     }
 
-    // One column: the screen takes what's left above ONE bottom bar, so the bar pushes every
+    // One column: the screen takes what's left above ONE bottom dock, so the dock pushes every
     // screen up instead of covering its last row. The keyboard pushes both (imePadding here, once).
     // Surface (not a bare background) so text and icons get onBackground as their content colour.
     Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) { Column(Modifier.fillMaxSize().imePadding()) {
@@ -191,15 +200,21 @@ fun PodsRoot(act: MainActivity) {
             }
             SnackbarHost(snackbar, Modifier.align(Alignment.BottomCenter).padding(bottom = if (bar) 0.dp else navPad))
         }
-        when {
-            selectingHere -> (vm.top as? Screen.Show)?.let { SelectionBar(a, it.feedId) }
-            hasEpisode -> PlaybackBar(a)
+        // The player and selection bars are there on the next frame after a tap; a strip on its own slides in and out.
+        AnimatedVisibility(
+            visible = bar,
+            enter = if (selectingHere || hasEpisode) EnterTransition.None else expandVertically() + fadeIn(),
+            exit = shrinkVertically() + fadeOut(),
+        ) {
+            BottomDock(a, selectingHere, hasEpisode, hasDownloads)
         }
     } }
 
     when (val o = vm.overlay) {
         null -> {}
         Overlay.Player -> PlayerSheet(a)
+        Overlay.SleepTimer -> SleepTimerOverlay(a)
+        Overlay.Downloads -> DownloadsSheet(a)
         is Overlay.EpisodeActions -> EpisodeSheet(a, o.episode, o.fromShow, o.predicted)
         is Overlay.ShowSettings -> ShowSettingsSheet(a, o.feedId)
         is Overlay.AppSettings -> AppSettingsSheet(a, o.focusSmartCache)
@@ -208,7 +223,33 @@ fun PodsRoot(act: MainActivity) {
     }
 }
 
-/** The mini-player with its own subscription, so playback ticks recompose the bar alone. */
+/**
+ * Everything docked under the screen, with the navigation bar inset applied
+ * here and nowhere else: the selection bar alone while selecting, otherwise
+ * the download strip (while there's something to show) over the player deck.
+ */
+@Composable
+private fun BottomDock(a: Actions, selectingHere: Boolean, hasEpisode: Boolean, hasDownloads: Boolean) {
+    // The surface also fills the gesture area, so it matches whichever bar is at the very bottom.
+    val color = if (selectingHere || hasEpisode) MaterialTheme.colorScheme.surfaceContainer else MaterialTheme.colorScheme.surfaceContainerHigh
+    Surface(Modifier.fillMaxWidth(), color = color) {
+        Column(Modifier.fillMaxWidth().navigationBarsPadding()) {
+            AnimatedVisibility(
+                visible = hasDownloads && !selectingHere,
+                enter = expandVertically() + fadeIn(), exit = shrinkVertically() + fadeOut(),
+            ) {
+                Column(Modifier.fillMaxWidth()) {
+                    DownloadStatusStrip(a)
+                    if (hasEpisode) HorizontalDivider(thickness = 1.dp, color = MaterialTheme.colorScheme.outlineVariant)
+                }
+            }
+            if (selectingHere) (a.vm.top as? Screen.Show)?.let { SelectionBar(a, it.feedId) }
+            else if (hasEpisode) PlaybackBar(a)
+        }
+    }
+}
+
+/** The player deck with its own subscription, so playback ticks recompose the deck alone. */
 @Composable
 private fun PlaybackBar(a: Actions) {
     val p by a.c.playbackState.collectAsState()

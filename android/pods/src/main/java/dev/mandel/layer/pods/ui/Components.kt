@@ -38,9 +38,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Clear
-import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.rounded.Clear
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
@@ -158,9 +158,10 @@ private fun LetterTile(title: String, modifier: Modifier) {
 }
 
 /**
- * The 2 dp ambient hairline under the header (refresh, then downloads) or on
- * top of the mini-player (playback). Always takes its height, so nothing
- * below it moves when activity starts or stops. [fraction] null = indeterminate.
+ * The 2 dp ambient hairline: under the header (refresh), on top of the player
+ * deck (playback) or of the download strip (the batch). Always takes its
+ * height, so nothing below it moves when activity starts or stops.
+ * [fraction] null = indeterminate.
  */
 @Composable
 fun Hairline(active: Boolean, fraction: Float?, modifier: Modifier = Modifier, track: Color = Color.Transparent) {
@@ -201,9 +202,9 @@ fun PillSearch(
         onValueChange = onChange,
         modifier = modifier.onFocusChanged { onFocus(it.isFocused) },
         placeholder = { Text(if (count > 0) "Search ${Fmt.count(count)} shows" else "Search", maxLines = 1) },
-        leadingIcon = { Icon(Icons.Filled.Search, null) },
+        leadingIcon = { Icon(Icons.Rounded.Search, null) },
         trailingIcon = {
-            if (query.isNotEmpty()) IconButton(onClick = { onChange("") }) { Icon(Icons.Filled.Clear, "Clear search") }
+            if (query.isNotEmpty()) IconButton(onClick = { onChange("") }) { Icon(Icons.Rounded.Clear, "Clear search") }
             else IconButton(onClick = onRefresh) {
                 RefreshIcon(refreshing, attention, if (refreshing) "Refreshing" else "Refresh all shows")
             }
@@ -343,7 +344,7 @@ fun RefreshIcon(spinning: Boolean, attention: Boolean = false, description: Stri
         t.animateFloat(0f, 360f, infiniteRepeatable(tween(900, easing = LinearEasing)), label = "a")
     } else null
     Icon(
-        Icons.Filled.Refresh, description, Modifier.graphicsLayer { rotationZ = angleState?.value ?: 0f },
+        Icons.Rounded.Refresh, description, Modifier.graphicsLayer { rotationZ = angleState?.value ?: 0f },
         tint = if (attention && !spinning) MaterialTheme.colorScheme.primary else LocalContentColor.current,
     )
 }

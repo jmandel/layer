@@ -1,7 +1,11 @@
 package dev.mandel.layer.pods.ui
 
+import dev.mandel.layer.pods.model.Chapter
 import dev.mandel.layer.pods.model.DeleteDownloadsResult
+import dev.mandel.layer.pods.model.DownloadOrigin
+import dev.mandel.layer.pods.model.DownloadQueueItem
 import dev.mandel.layer.pods.model.DownloadState
+import dev.mandel.layer.pods.model.DownloadsActivityState
 import dev.mandel.layer.pods.model.Episode
 import dev.mandel.layer.pods.model.EpisodeDisplayPrefs
 import dev.mandel.layer.pods.model.Feed
@@ -85,6 +89,20 @@ object Fmt {
         }
     }
 
+    /** [words] for tight badges, with the same rounding: "34m", "1h 5m", "2h", "<1m"; "" for nothing. */
+    fun compactWords(ms: Long): String {
+        if (ms <= 0) return ""
+        val totalMin = (ms + 30_000) / MIN
+        if (totalMin < 1) return "<1m"
+        val h = totalMin / 60
+        val m = totalMin % 60
+        return when {
+            h == 0L -> "${m}m"
+            m == 0L -> "${h}h"
+            else -> "${h}h ${m}m"
+        }
+    }
+
     fun left(ep: Episode): String {
         val d = ep.effectiveDurationMs
         return if (d > 0) words(d - ep.positionMs) + " left" else ""
@@ -155,7 +173,7 @@ object Fmt {
         if (display.showEpisodeNumber) episodeNumber(ep.season, ep.episodeNumber).takeIf { it.isNotEmpty() }?.let { parts += it }
         when {
             ep.downloadState == DownloadState.DOWNLOADING -> parts += "Downloading ${percent(ep.downloadProgress)}"
-            ep.downloadState == DownloadState.QUEUED -> parts += "Waiting to download"
+            ep.downloadState == DownloadState.QUEUED -> parts += "Queued"
             ep.downloadState == DownloadState.FAILED -> parts += "Download failed"
         }
         when {
@@ -303,7 +321,7 @@ object Fmt {
         else -> "Play"
     }
 
-    /** Loading means a tap or seek is in flight: the bar shows the status and a ring spins round ⏸. */
+    /** Loading means a tap or seek is in flight: the player deck's hairline sweeps and its subtitle says why. */
     fun loading(p: PlaybackStateUi): Boolean = p.isLoading || (p.isBuffering && (p.isPlaying || !p.statusText.isNullOrBlank()))
 
     /**
@@ -320,6 +338,101 @@ object Fmt {
             else -> show
         }
     }
+
+    // ---- player deck ----
+
+    /** Right edge of the player deck: "34m left", "1h 5m left"; "" when the length is unknown or it's over. */
+    fun deckRemaining(positionMs: Long, durationMs: Long): String =
+        if (durationMs <= 0) "" else compactWords(durationMs - positionMs).let { if (it.isEmpty()) "" else "$it left" }
+
+    /** Sleep pill: "24m", "<1m", "1h 5m"; "" when no timer is running. */
+    fun sleepCountdown(remainingMs: Long?): String = compactWords(remainingMs ?: 0L)
+
+    /**
+     * The chapter title at a live position: [PlaybackStateUi.currentChapterTitle] for any position,
+     * without allocating, so a derivedStateOf can ask on every frame.
+     */
+    fun chapterTitleAt(chapters: List<Chapter>, positionMs: Long): String? {
+        var at: Chapter? = null
+        for (c in chapters) if (c.startMs <= positionMs && (at == null || c.startMs > at.startMs)) at = c
+        if (at == null || (at.endMs > at.startMs && positionMs >= at.endMs)) return null
+        return at.title.trim().ifEmpty { null }
+    }
+
+    /**
+     * Player deck second line, most useful fact first: live status while loading ("Connecting…"),
+     * the chapter that's playing, then the show and (quietly) how many ads were cut.
+     * Time left has its own slot ([deckRemaining]).
+     */
+    fun deckSubtitle(p: PlaybackStateUi, activeChapterTitle: String? = p.currentChapterTitle): String {
+        val ep = p.episode ?: return ""
+        if (loading(p)) return p.statusText?.takeIf { it.isNotBlank() } ?: if (p.isLoading) "Connecting…" else "Buffering…"
+        if (!activeChapterTitle.isNullOrBlank()) return activeChapterTitle.trim()
+        val show = p.feed?.title?.takeIf { it.isNotBlank() } ?: ep.showTitle
+        return listOf(show, if (p.adCutCount > 0) adsShort(p.adCutCount) else "").filter { it.isNotBlank() }.joinToString(" · ")
+    }
+
+    // ---- download strip & sheet ----
+
+    /** Which download of the batch is running, counting the finished ones: the 3 in "3 of 18". */
+    private fun batchPosition(s: DownloadsActivityState): Int = (s.completedInBatch + 1).coerceAtMost(s.batchTotal)
+
+    /**
+     * The strip without its trailing percent ("Downloading 3 of 18 · Reading Rainbow"), so the
+     * strip can ellipsize a long show name and still show [downloadStripPercent].
+     */
+    fun downloadStripLead(s: DownloadsActivityState): String {
+        val current = s.active.firstOrNull()
+        return when {
+            current != null -> listOf(
+                "Downloading ${count(batchPosition(s))} of ${count(s.batchTotal)}",
+                current.feedTitle.ifBlank { current.episodeTitle }.trim(),
+            ).filter { it.isNotEmpty() }.joinToString(" · ")
+            s.queued.isNotEmpty() -> "Queued " + downloads(s.queued.size)
+            s.failed.isNotEmpty() -> downloads(s.failed.size) + " failed · Review"
+            else -> ""
+        }
+    }
+
+    /** "42%" of the episode the strip names (the hairline above it is the whole batch); "" before the first byte. */
+    fun downloadStripPercent(s: DownloadsActivityState): String =
+        s.active.firstOrNull()?.progress?.takeIf { it > 0f }?.let { percent(it) }.orEmpty()
+
+    /** "Downloading 3 of 18 · Reading Rainbow · 42%", "Queued 4 downloads", "2 downloads failed · Review", "" when idle. */
+    fun downloadStripText(s: DownloadsActivityState): String =
+        listOf(downloadStripLead(s), downloadStripPercent(s)).filter { it.isNotEmpty() }.joinToString(" · ")
+
+    private fun downloads(n: Int): String = if (n == 1) "1 download" else "${count(n)} downloads"
+
+    /** Under the Downloads title: "3 of 18 · 240 MB left", "4 queued" before any has started, "2 failed" when that's all that's left. */
+    fun downloadsSheetHeader(s: DownloadsActivityState): String = when {
+        s.activeAndQueuedCount > 0 -> listOfNotNull(
+            if (s.active.isNotEmpty()) "${count(batchPosition(s))} of ${count(s.batchTotal)}" else "${count(s.queued.size)} queued",
+            s.remainingBytesEstimate.takeIf { it > 0 }?.let { bytes(it) + " left" },
+        ).joinToString(" · ")
+        s.failed.isNotEmpty() -> "${count(s.failed.size)} failed"
+        else -> ""
+    }
+
+    /** One active download: "42% · 14 / 33 MB", "42%" when the size is unknown, "Starting…" before the first byte. */
+    fun downloadItemProgress(item: DownloadQueueItem): String {
+        if (item.progress <= 0f && item.bytesDownloaded <= 0L) return "Starting…"
+        if (item.totalBytes <= 0L) return if (item.progress > 0f) percent(item.progress) else bytes(item.bytesDownloaded)
+        val done = if (item.bytesDownloaded > 0L) item.bytesDownloaded.coerceAtMost(item.totalBytes)
+        else (item.totalBytes * item.progress.coerceIn(0f, 1f).toDouble()).toLong()
+        val fraction = if (item.progress > 0f) item.progress else (done.toDouble() / item.totalBytes).toFloat()
+        return percent(fraction) + " · " + bytesOf(done, item.totalBytes)
+    }
+
+    /** "14 / 33 MB", "0.4 / 1.2 GB": one shared unit, chosen by the total. */
+    private fun bytesOf(done: Long, total: Long): String {
+        if (total >= GIB) return "%.1f / %.1f GB".format(Locale.US, done.toDouble() / GIB, total.toDouble() / GIB)
+        val (unit, name) = if (total >= MIB) MIB to "MB" else 1024L to "KB"
+        return "${(done.toDouble() / unit).roundToInt()} / ${(total.toDouble() / unit).roundToInt()} $name"
+    }
+
+    /** Who asked for this download: you, or Smart Cache. */
+    fun downloadOriginTag(origin: DownloadOrigin): String = if (origin == DownloadOrigin.AUTO_CACHE) "Smart cache" else "Manual"
 
     /** A bare web address in plain-text notes, as [start, end) plus the URL to open. */
     data class Link(val start: Int, val end: Int, val url: String)

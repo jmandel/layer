@@ -255,7 +255,27 @@ data class PlaybackStateUi(
     val canUndoAdSkip: Boolean = false,
     val lastSkippedAdLabel: String? = null,
     val error: String? = null,
-)
+) {
+    /** Active chapter at [positionMs], or null when no chapter covers the current position. */
+    val currentChapter: Chapter?
+        get() {
+            if (chapters.isEmpty()) return null
+            val candidate = chapters
+                .filter { it.startMs <= positionMs }
+                .maxByOrNull { it.startMs }
+                ?: return null
+            if (candidate.endMs > candidate.startMs && positionMs >= candidate.endMs) return null
+            return candidate
+        }
+
+    /** Trimmed title of [currentChapter], or null when none/blank. */
+    val currentChapterTitle: String?
+        get() = currentChapter?.title?.trim()?.takeIf { it.isNotEmpty() }
+
+    /** True during the ~15 s window after an automatic ad skip when Undo is available. */
+    val recentAdSkipActive: Boolean
+        get() = canUndoAdSkip
+}
 
 data class SearchResults(
     val query: String = "",
@@ -279,6 +299,58 @@ data class DownloadProgress(
     val overallFraction: Float = 0f,
     val currentTitle: String? = null,
 )
+
+data class DownloadQueueItem(
+    val feedId: String,
+    val episodeId: String,
+    val mediaId: String,
+    val episodeTitle: String,
+    val feedTitle: String,
+    val imageUrl: String,
+    val state: DownloadState, // DOWNLOADING, QUEUED, FAILED
+    val origin: DownloadOrigin, // MANUAL or AUTO_CACHE
+    val progress: Float, // 0f..1f
+    val bytesDownloaded: Long = 0L,
+    val totalBytes: Long = 0L,
+    val error: String? = null,
+)
+
+data class DownloadsActivityState(
+    val active: List<DownloadQueueItem> = emptyList(),
+    val queued: List<DownloadQueueItem> = emptyList(),
+    val failed: List<DownloadQueueItem> = emptyList(),
+    val completedInBatch: Int = 0,
+) {
+    val activeAndQueuedCount: Int get() = active.size + queued.size
+    val batchTotal: Int get() = completedInBatch + activeAndQueuedCount
+    val hasActivity: Boolean get() = active.isNotEmpty() || queued.isNotEmpty() || failed.isNotEmpty()
+    val overallFraction: Float
+        get() {
+            val total = batchTotal
+            if (total <= 0) return 0f
+            val activeSum = active.sumOf { it.progress.coerceIn(0f, 1f).toDouble() }
+            return ((completedInBatch.toDouble() + activeSum) / total.toDouble()).toFloat().coerceIn(0f, 1f)
+        }
+    val remainingBytesEstimate: Long
+        get() {
+            var remaining = 0L
+            for (item in active) {
+                val total = item.totalBytes.coerceAtLeast(0L)
+                if (total > 0L) {
+                    val done = if (item.bytesDownloaded > 0L) {
+                        item.bytesDownloaded.coerceAtMost(total)
+                    } else {
+                        (total.toDouble() * item.progress.coerceIn(0f, 1f)).toLong()
+                    }
+                    remaining += (total - done).coerceAtLeast(0L)
+                }
+            }
+            for (item in queued) {
+                remaining += item.totalBytes.coerceAtLeast(0L)
+            }
+            return remaining
+        }
+}
 
 data class LayerSyncState(
     val granted: Boolean = false,

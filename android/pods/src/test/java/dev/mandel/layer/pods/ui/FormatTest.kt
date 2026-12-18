@@ -1,7 +1,10 @@
 package dev.mandel.layer.pods.ui
 
+import dev.mandel.layer.pods.model.Chapter
 import dev.mandel.layer.pods.model.DeleteDownloadsResult
+import dev.mandel.layer.pods.model.DownloadQueueItem
 import dev.mandel.layer.pods.model.DownloadState
+import dev.mandel.layer.pods.model.DownloadsActivityState
 import dev.mandel.layer.pods.model.Episode
 import dev.mandel.layer.pods.model.EpisodeDisplayPrefs
 import dev.mandel.layer.pods.model.Feed
@@ -291,6 +294,141 @@ class FormatTest {
         // Playing: show and time left.
         assertEquals("Up First · 40 min left", Fmt.miniSubtitle(PlaybackStateUi(episode = e, isPlaying = true), 20 * min, hour))
         assertEquals("Ad skipped", Fmt.miniSubtitle(PlaybackStateUi(episode = e, isPlaying = true, canUndoAdSkip = true), 20 * min, hour))
+    }
+
+    // ---- player deck ----
+
+    @Test fun compactWordsForTightBadges() {
+        assertEquals("", Fmt.compactWords(0))
+        assertEquals("", Fmt.compactWords(-5_000))
+        assertEquals("<1m", Fmt.compactWords(29_000))
+        assertEquals("1m", Fmt.compactWords(30_000))
+        assertEquals("34m", Fmt.compactWords(34 * min))
+        assertEquals("1h", Fmt.compactWords(59 * min + 40_000)) // rounds up to the hour, never "60m"
+        assertEquals("1h 5m", Fmt.compactWords(65 * min))
+        assertEquals("2h", Fmt.compactWords(2 * hour))
+    }
+
+    @Test fun deckRemainingAndSleepCountdown() {
+        assertEquals("34m left", Fmt.deckRemaining(6 * min, 40 * min))
+        assertEquals("1h 5m left", Fmt.deckRemaining(0, 65 * min))
+        assertEquals("<1m left", Fmt.deckRemaining(40 * min - 10_000, 40 * min))
+        assertEquals("", Fmt.deckRemaining(40 * min, 40 * min)) // over
+        assertEquals("", Fmt.deckRemaining(41 * min, 40 * min)) // past the end
+        assertEquals("", Fmt.deckRemaining(5 * min, 0)) // length unknown
+
+        assertEquals("24m", Fmt.sleepCountdown(24 * min))
+        assertEquals("<1m", Fmt.sleepCountdown(12_000))
+        assertEquals("1h 5m", Fmt.sleepCountdown(65 * min))
+        assertEquals("", Fmt.sleepCountdown(null))
+        assertEquals("", Fmt.sleepCountdown(0))
+    }
+
+    @Test fun deckSubtitlePutsTheMostUsefulFactFirst() {
+        val playing = PlaybackStateUi(episode = e, feed = feed, isPlaying = true, positionMs = 2 * min, adCutCount = 2)
+        assertEquals("Up First · 2 ads removed", Fmt.deckSubtitle(playing))
+        assertEquals("Up First · 1 ad removed", Fmt.deckSubtitle(playing.copy(adCutCount = 1)))
+        assertEquals("Up First", Fmt.deckSubtitle(playing.copy(adCutCount = 0)))
+        // No feed yet: the episode knows its show.
+        assertEquals("Up First", Fmt.deckSubtitle(playing.copy(feed = null, adCutCount = 0)))
+        // A chapter beats the show, from the state or from the live position; a blank one doesn't.
+        val chaptered = playing.copy(chapters = listOf(Chapter(" Headlines ", startMs = 0)))
+        assertEquals("Headlines", Fmt.deckSubtitle(chaptered))
+        assertEquals("Interview", Fmt.deckSubtitle(chaptered, "Interview"))
+        assertEquals("Up First · 2 ads removed", Fmt.deckSubtitle(chaptered, null))
+        assertEquals("Up First · 2 ads removed", Fmt.deckSubtitle(playing, "  "))
+        // Loading beats everything.
+        assertEquals("Scanning for ads…", Fmt.deckSubtitle(chaptered.copy(isLoading = true, statusText = "Scanning for ads…")))
+        assertEquals("Connecting…", Fmt.deckSubtitle(chaptered.copy(isLoading = true)))
+        assertEquals("Buffering…", Fmt.deckSubtitle(chaptered.copy(isBuffering = true)))
+        assertEquals("", Fmt.deckSubtitle(PlaybackStateUi()))
+    }
+
+    @Test fun chapterTitleAtMatchesTheModel() {
+        val chapters = listOf(
+            Chapter("Intro", startMs = 0, endMs = 60_000),
+            Chapter("  ", startMs = 90_000, endMs = 100_000),
+            Chapter("Interview", startMs = 120_000), // open-ended
+        )
+        assertEquals("Intro", Fmt.chapterTitleAt(chapters, 0))
+        assertEquals(null, Fmt.chapterTitleAt(chapters, 60_000)) // a gap between chapters
+        assertEquals(null, Fmt.chapterTitleAt(chapters, 95_000)) // blank title
+        assertEquals("Interview", Fmt.chapterTitleAt(chapters, 500_000))
+        assertEquals(null, Fmt.chapterTitleAt(emptyList(), 0))
+        for (t in 0L..150_000L step 5_000L) {
+            assertEquals(PlaybackStateUi(chapters = chapters, positionMs = t).currentChapterTitle, Fmt.chapterTitleAt(chapters, t))
+        }
+        // Feeds don't always list them in order.
+        assertEquals("Interview", Fmt.chapterTitleAt(chapters.reversed(), 130_000))
+    }
+
+    // ---- downloads ----
+
+    private val mib = 1024L * 1024
+
+    private fun item(
+        id: String, state: DownloadState, progress: Float = 0f, bytes: Long = 0, total: Long = 0,
+        show: String = "Reading Rainbow", title: String = "Ep $id",
+    ) = DownloadQueueItem(
+        feedId = "f1", episodeId = id, mediaId = "f1.$id", episodeTitle = title, feedTitle = show, imageUrl = "",
+        state = state, origin = DownloadOrigin.MANUAL, progress = progress, bytesDownloaded = bytes, totalBytes = total,
+    )
+
+    private fun queued(n: Int, total: Long = 0) = (1..n).map { item("q$it", DownloadState.QUEUED, total = total) }
+    private fun failed(n: Int) = (1..n).map { item("x$it", DownloadState.FAILED) }
+
+    @Test fun episodeMetaSpeaksTheDownloadVocabulary() {
+        assertEquals("Queued · 3 h · 40 min", Fmt.episodeMeta(ep.copy(downloadState = DownloadState.QUEUED), now, zone))
+        assertEquals("Download failed · 3 h · 40 min", Fmt.episodeMeta(ep.copy(downloadState = DownloadState.FAILED), now, zone))
+    }
+
+    @Test fun downloadStripSaysTheOneThingThatMatters() {
+        val active = item("a", DownloadState.DOWNLOADING, progress = 0.42f)
+        val batch = DownloadsActivityState(active = listOf(active), queued = queued(15), failed = failed(1), completedInBatch = 2)
+        assertEquals("Downloading 3 of 18 · Reading Rainbow · 42%", Fmt.downloadStripText(batch))
+        assertEquals("Downloading 1 of 1 · Reading Rainbow · 42%", Fmt.downloadStripText(DownloadsActivityState(active = listOf(active))))
+        // The percent is split off so a long show name can't push it out.
+        assertEquals("Downloading 3 of 18 · Reading Rainbow", Fmt.downloadStripLead(batch))
+        assertEquals("42%", Fmt.downloadStripPercent(batch))
+        // Nothing received yet, and an item whose show isn't known yet.
+        assertEquals("Downloading 1 of 1 · Reading Rainbow", Fmt.downloadStripText(DownloadsActivityState(active = listOf(active.copy(progress = 0f)))))
+        assertEquals("Downloading 1 of 1 · Ep a · 42%", Fmt.downloadStripText(DownloadsActivityState(active = listOf(active.copy(feedTitle = "")))))
+        assertEquals("Downloading 1 of 1 · 42%", Fmt.downloadStripText(DownloadsActivityState(active = listOf(active.copy(feedTitle = "", episodeTitle = "")))))
+
+        assertEquals("Queued 4 downloads", Fmt.downloadStripText(DownloadsActivityState(queued = queued(4))))
+        assertEquals("Queued 1 download", Fmt.downloadStripText(DownloadsActivityState(queued = queued(1), failed = failed(2))))
+        assertEquals("2 downloads failed · Review", Fmt.downloadStripText(DownloadsActivityState(failed = failed(2))))
+        assertEquals("1 download failed · Review", Fmt.downloadStripText(DownloadsActivityState(failed = failed(1))))
+        assertEquals("", Fmt.downloadStripText(DownloadsActivityState()))
+    }
+
+    @Test fun downloadsSheetHeaderSummarizesTheBatch() {
+        val active = item("a", DownloadState.DOWNLOADING, progress = 0.5f, bytes = 20 * mib, total = 40 * mib)
+        val batch = DownloadsActivityState(active = listOf(active), queued = queued(15), completedInBatch = 2)
+        assertEquals("3 of 18 · 20 MB left", Fmt.downloadsSheetHeader(batch))
+        assertEquals("3 of 18 · 240 MB left", Fmt.downloadsSheetHeader(batch.copy(queued = queued(11, total = 20 * mib) + queued(4))))
+        assertEquals("3 of 18", Fmt.downloadsSheetHeader(batch.copy(active = listOf(active.copy(bytesDownloaded = 0, totalBytes = 0)))))
+        assertEquals("4 queued · 80 MB left", Fmt.downloadsSheetHeader(DownloadsActivityState(queued = queued(4, total = 20 * mib))))
+        assertEquals("2 failed", Fmt.downloadsSheetHeader(DownloadsActivityState(failed = failed(2))))
+        assertEquals("", Fmt.downloadsSheetHeader(DownloadsActivityState()))
+    }
+
+    @Test fun downloadItemProgressKeepsOneUnit() {
+        fun of(progress: Float, bytes: Long = 0, total: Long = 0) = Fmt.downloadItemProgress(item("a", DownloadState.DOWNLOADING, progress, bytes, total))
+        assertEquals("42% · 14 / 33 MB", of(0.42f, 14 * mib, 33 * mib))
+        assertEquals("50% · 20 / 40 MB", of(0.5f, 0, 40 * mib)) // no byte count: work it out
+        assertEquals("25% · 10 / 40 MB", of(0f, 10 * mib, 40 * mib)) // no fraction: work it out
+        assertEquals("50% · 0.8 / 1.5 GB", of(0.5f, 768 * mib, 1536 * mib))
+        assertEquals("50% · 256 / 512 KB", of(0.5f, 256L * 1024, 512L * 1024))
+        assertEquals("42%", of(0.42f))
+        assertEquals("14 MB", of(0f, 14 * mib)) // size never announced
+        assertEquals("Starting…", of(0f, 0, 33 * mib))
+        assertEquals("100% · 33 / 33 MB", of(1f, 40 * mib, 33 * mib)) // ran past the announced size
+    }
+
+    @Test fun downloadOriginTags() {
+        assertEquals("Manual", Fmt.downloadOriginTag(DownloadOrigin.MANUAL))
+        assertEquals("Smart cache", Fmt.downloadOriginTag(DownloadOrigin.AUTO_CACHE))
     }
 
     @Test fun linksInPlainNotes() {

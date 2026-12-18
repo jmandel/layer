@@ -6,7 +6,6 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -14,12 +13,15 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Check
-import androidx.compose.material.icons.filled.ErrorOutline
-import androidx.compose.material.icons.filled.OfflineBolt
-import androidx.compose.material.icons.filled.OfflinePin
-import androidx.compose.material.icons.filled.Pause
-import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.OfflineBolt
+import androidx.compose.material.icons.rounded.OfflinePin
+import androidx.compose.material.icons.rounded.Pause
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -36,8 +38,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -119,7 +124,7 @@ fun PlayRing(fraction: Float, playing: Boolean, size: Dp = 36.dp, loading: Boole
             drawArc(track, 0f, 360f, false, Offset(inset, inset), arcSize, style = Stroke(w))
             if (fraction > 0f) drawArc(fill, -90f, 360f * fraction.coerceIn(0f, 1f), false, Offset(inset, inset), arcSize, style = Stroke(w, cap = StrokeCap.Round))
         }
-        Icon(if (playing || loading) Icons.Filled.Pause else Icons.Filled.PlayArrow, null, Modifier.size(size * 0.55f), tint = fill)
+        Icon(if (playing || loading) Icons.Rounded.Pause else Icons.Rounded.PlayArrow, null, Modifier.size(size * 0.55f), tint = fill)
     }
 }
 
@@ -139,42 +144,72 @@ fun RowPlayButton(fraction: Float, playing: Boolean, loading: Boolean, title: St
 }
 
 /**
- * Whether an episode plays offline, and why: a bolt for Smart Cache, a pinned
- * check for a download you chose, a ring while downloading/queued, an error
- * mark if a download failed, nothing when it streams.
+ * The ring round a cancel ×, the same on rows and the episode page: dashed and
+ * still while queued, a filling arc while downloading, and a spin only until
+ * the first byte arrives.
  */
 @Composable
-fun OfflineBadge(ep: Episode, onPin: (() -> Unit)?) {
-    when {
-        ep.downloadState == DownloadState.QUEUED ->
-            Box(Modifier.size(28.dp), contentAlignment = Alignment.Center) {
-                CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-            }
-        ep.downloadState == DownloadState.DOWNLOADING ->
-            Box(Modifier.size(28.dp), contentAlignment = Alignment.Center) {
-                if (ep.downloadProgress > 0f) {
-                    CircularProgressIndicator(progress = { ep.downloadProgress }, modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-                } else {
-                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-                }
-            }
-        ep.downloadState == DownloadState.FAILED ->
-            Box(Modifier.size(28.dp), contentAlignment = Alignment.Center) {
-                Icon(Icons.Filled.ErrorOutline, "Download failed", Modifier.size(20.dp), tint = MaterialTheme.colorScheme.error)
-            }
-        ep.isAutoCached -> Box(
-            Modifier.size(28.dp).clip(CircleShape)
-                .then(if (onPin != null) Modifier.clickable(onClickLabel = "Keep download", onClick = onPin) else Modifier),
-            contentAlignment = Alignment.Center,
-        ) {
-            Icon(Icons.Filled.OfflineBolt, "Auto-cached by Smart Cache", Modifier.size(20.dp), tint = MaterialTheme.colorScheme.tertiary)
-        }
-        ep.downloadState == DownloadState.DOWNLOADED -> Box(Modifier.size(28.dp), contentAlignment = Alignment.Center) {
-            Icon(Icons.Filled.OfflinePin, "Downloaded", Modifier.size(20.dp), tint = MaterialTheme.colorScheme.primary)
-        }
-        else -> {}
+fun DownloadRing(state: DownloadState, progress: Float, modifier: Modifier) {
+    if (state == DownloadState.DOWNLOADING && progress <= 0f) {
+        CircularProgressIndicator(modifier = modifier, strokeWidth = 2.dp)
+        return
+    }
+    val queued = state == DownloadState.QUEUED
+    val track = if (queued) MaterialTheme.colorScheme.outline else MaterialTheme.colorScheme.outlineVariant
+    val fill = MaterialTheme.colorScheme.primary
+    Canvas(modifier) {
+        val w = 2.dp.toPx()
+        val inset = w / 2
+        val arcSize = Size(size.width - w, size.height - w)
+        val dash = if (queued) PathEffect.dashPathEffect(floatArrayOf(3.dp.toPx(), 3.dp.toPx())) else null
+        drawArc(track, 0f, 360f, false, Offset(inset, inset), arcSize, style = Stroke(w, pathEffect = dash))
+        if (!queued) drawArc(fill, -90f, 360f * progress.coerceIn(0f, 1f), false, Offset(inset, inset), arcSize, style = Stroke(w, cap = StrokeCap.Round))
     }
 }
+
+/**
+ * A row's download state and the one thing to do about it: × in a ring cancels
+ * a download or a queued one, ⟳ retries a failed one (48 dp targets). Once
+ * it's on the phone there is nothing to tap, only a small badge saying why it
+ * plays offline: a bolt for Smart Cache, a pinned check for one you chose.
+ * Nothing when it streams. Not [interactive] (previews, while selecting): badges only.
+ */
+@Composable
+fun EpisodeDownloadControl(ep: Episode, interactive: Boolean, onCancel: () -> Unit, onRetry: () -> Unit) {
+    when (ep.downloadState) {
+        DownloadState.DOWNLOADING, DownloadState.QUEUED -> {
+            val queued = ep.downloadState == DownloadState.QUEUED
+            if (interactive) DownloadTarget("Cancel download", onCancel) {
+                DownloadRing(ep.downloadState, ep.downloadProgress, Modifier.size(28.dp))
+                Icon(Icons.Rounded.Close, null, Modifier.size(16.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+            } else if (queued) DownloadBadge(Icons.Rounded.Schedule, "Queued", MaterialTheme.colorScheme.onSurfaceVariant)
+            else Box(Modifier.padding(end = 4.dp).size(28.dp), contentAlignment = Alignment.Center) {
+                DownloadRing(ep.downloadState, ep.downloadProgress, Modifier.size(18.dp))
+            }
+        }
+        DownloadState.FAILED ->
+            if (interactive) DownloadTarget("Retry download", onRetry) {
+                Icon(Icons.Rounded.Refresh, null, Modifier.size(22.dp), tint = MaterialTheme.colorScheme.error)
+            } else DownloadBadge(Icons.Rounded.ErrorOutline, "Download failed", MaterialTheme.colorScheme.error)
+        DownloadState.DOWNLOADED ->
+            if (ep.isAutoCached) DownloadBadge(Icons.Rounded.OfflineBolt, "Auto-cached by Smart Cache", MaterialTheme.colorScheme.tertiary)
+            else DownloadBadge(Icons.Rounded.OfflinePin, "Downloaded", MaterialTheme.colorScheme.primary)
+        DownloadState.NONE -> {}
+    }
+}
+
+@Composable
+private fun DownloadTarget(description: String, onClick: () -> Unit, glyph: @Composable () -> Unit) = Box(
+    Modifier.size(48.dp).clip(CircleShape)
+        .clickable(role = Role.Button, onClick = onClick)
+        .semantics { contentDescription = description },
+    contentAlignment = Alignment.Center,
+) { glyph() }
+
+@Composable
+private fun DownloadBadge(icon: ImageVector, description: String, tint: Color) = Box(
+    Modifier.padding(end = 4.dp).size(28.dp), contentAlignment = Alignment.Center,
+) { Icon(icon, description, Modifier.size(20.dp), tint = tint) }
 
 /**
  * Live progress ring strictly for the ONE currently-playing row (P6) so non-playing
@@ -241,9 +276,11 @@ fun EpisodeRow(
             )
         }),
     ) {
-        // Indicator only: "Keep" is on the episode page and the long-press sheet, away from ▶.
-        OfflineBadge(ep, onPin = null)
-        Spacer(Modifier.width(4.dp))
+        // Cancel and Retry only: "Keep" and "Delete" are on the episode page and the long-press sheet, away from ▶.
+        EpisodeDownloadControl(
+            ep, interactive = interactive && !selecting,
+            onCancel = { a.cancelDownload(ep) }, onRetry = { a.tick(); a.c.retryDownload(ep.feedId, ep.id) },
+        )
         val isPlaying = current && playing
         when {
             !interactive -> Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) { PlayRing(ep.progressFraction, playing = isPlaying) }
@@ -312,7 +349,7 @@ private fun SelectableArt(
             Modifier.fillMaxSize().background(MaterialTheme.colorScheme.primary.copy(alpha = 0.78f), ArtShape),
             contentAlignment = Alignment.Center,
         ) {
-            Icon(Icons.Filled.Check, "Selected", tint = MaterialTheme.colorScheme.onPrimary)
+            Icon(Icons.Rounded.Check, "Selected", tint = MaterialTheme.colorScheme.onPrimary)
         } else if (selecting) Box(
             Modifier.padding(4.dp).size(16.dp).align(Alignment.TopStart)
                 .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.6f), CircleShape)

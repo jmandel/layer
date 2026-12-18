@@ -20,22 +20,24 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.AddToHomeScreen
-import androidx.compose.material.icons.filled.Archive
-import androidx.compose.material.icons.filled.CheckCircle
-import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material.icons.filled.DoNotDisturbOn
-import androidx.compose.material.icons.filled.PushPin
-import androidx.compose.material.icons.filled.Download
-import androidx.compose.material.icons.filled.Pause
-import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.Podcasts
-import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Remove
-import androidx.compose.material.icons.filled.RadioButtonUnchecked
-import androidx.compose.material.icons.filled.SelectAll
-import androidx.compose.material.icons.filled.Unarchive
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.AddToHomeScreen
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.Downloading
+import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.DoNotDisturbOn
+import androidx.compose.material.icons.rounded.PushPin
+import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.Pause
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Podcasts
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Remove
+import androidx.compose.material.icons.rounded.RadioButtonUnchecked
+import androidx.compose.material.icons.rounded.SelectAll
+import androidx.compose.material.icons.rounded.Unarchive
 import androidx.compose.material.icons.rounded.Archive
 import androidx.compose.material.icons.rounded.CloudDone
 import androidx.compose.material.icons.rounded.CloudOff
@@ -93,7 +95,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Surface
@@ -165,35 +167,35 @@ fun EpisodeSheet(a: Actions, opened: Episode, fromShow: Boolean, predicted: Bool
             }
             HorizontalDivider(Modifier.padding(vertical = 4.dp))
             when {
-                current && (playback.isPlaying || playback.isLoading) -> SheetItem(Icons.Filled.Pause, "Pause") { done { a.togglePlayPause() } }
-                ep.isInProgress -> SheetItem(Icons.Filled.PlayArrow, "Resume", Fmt.left(ep)) { done { a.play(ep) } }
-                else -> SheetItem(Icons.Filled.PlayArrow, "Play", Fmt.words(ep.effectiveDurationMs).ifEmpty { null }) { done { a.play(ep) } }
+                current && (playback.isPlaying || playback.isLoading) -> SheetItem(Icons.Rounded.Pause, "Pause") { done { a.togglePlayPause() } }
+                ep.isInProgress -> SheetItem(Icons.Rounded.PlayArrow, "Resume", Fmt.left(ep)) { done { a.play(ep) } }
+                else -> SheetItem(Icons.Rounded.PlayArrow, "Play", Fmt.words(ep.effectiveDurationMs).ifEmpty { null }) { done { a.play(ep) } }
             }
-            if (ep.isAutoCached) SheetItem(Icons.Filled.PushPin, "Keep download", "Smart Cache saved this; keep it so it's never removed") {
+            if (ep.isAutoCached) SheetItem(Icons.Rounded.PushPin, "Keep download", "Smart Cache saved this; keep it so it's never removed") {
                 done { a.pin(ep) }
             }
             when (ep.downloadState) {
-                DownloadState.DOWNLOADED -> SheetItem(Icons.Filled.Delete, if (ep.isAutoCached) "Remove from cache" else "Delete download", if (ep.fileSizeBytes > 0) Fmt.bytes(ep.fileSizeBytes) else null) {
+                DownloadState.DOWNLOADED -> SheetItem(Icons.Rounded.Delete, if (ep.isAutoCached) "Remove from cache" else "Delete download", if (ep.fileSizeBytes > 0) Fmt.bytes(ep.fileSizeBytes) else null) {
                     done { a.deleteDownload(ep) }
                 }
-                DownloadState.DOWNLOADING, DownloadState.QUEUED -> SheetItem(Icons.Filled.Delete, "Cancel download") { done { a.cancelDownload(ep) } }
-                DownloadState.FAILED -> SheetItem(Icons.Filled.Refresh, "Retry download", if (ep.fileSizeBytes > 0) Fmt.bytes(ep.fileSizeBytes) else null) {
-                    done { a.c.enqueueDownloads(pair); a.snack("Retrying download") }
+                DownloadState.DOWNLOADING, DownloadState.QUEUED -> SheetItem(Icons.Rounded.Close, "Cancel download") { done { a.cancelDownload(ep) } }
+                DownloadState.FAILED -> SheetItem(Icons.Rounded.Refresh, "Retry download", if (ep.fileSizeBytes > 0) Fmt.bytes(ep.fileSizeBytes) else null) {
+                    done { a.tick(); a.c.retryDownload(ep.feedId, ep.id) }
                 }
-                else -> SheetItem(Icons.Filled.Download, "Download", if (ep.fileSizeBytes > 0) Fmt.bytes(ep.fileSizeBytes) else null) {
+                else -> SheetItem(Icons.Rounded.Download, "Download", if (ep.fileSizeBytes > 0) Fmt.bytes(ep.fileSizeBytes) else null) {
                     done { a.c.enqueueDownloads(pair); a.snack("Downloading…") }
                 }
             }
-            if (ep.played) SheetItem(Icons.Filled.RadioButtonUnchecked, "Mark unplayed") { done { a.markPlayed(ep, false) } }
-            else SheetItem(Icons.Filled.CheckCircle, "Mark played") {
+            if (ep.played) SheetItem(Icons.Rounded.RadioButtonUnchecked, "Mark unplayed") { done { a.markPlayed(ep, false) } }
+            else SheetItem(Icons.Rounded.CheckCircle, "Mark played") {
                 done { a.markPlayed(ep, true) }
             }
-            if (predicted) SheetItem(Icons.Filled.DoNotDisturbOn, "Not now", "Hide it from For You; Pods learns from this") {
+            if (predicted) SheetItem(Icons.Rounded.DoNotDisturbOn, "Not now", "Hide it from For You; Pods learns from this") {
                 done { a.c.dismissPrediction(ep.feedId, ep.id); a.snack("Hidden from For You") }
             }
-            if (fromShow) SheetItem(Icons.Filled.SelectAll, "Select") { done { a.vm.toggleSelect(ep.feedId, ep.id) } }
-            else SheetItem(Icons.Filled.Podcasts, "Go to ${feed?.title ?: "show"}") { done { a.openShow(ep.feedId) } }
-            if (feed != null) SheetItem(Icons.Filled.AddToHomeScreen, "Pin ${feed.title} to home screen", "One tap plays the latest episode") {
+            if (fromShow) SheetItem(Icons.Rounded.SelectAll, "Select") { done { a.vm.toggleSelect(ep.feedId, ep.id) } }
+            else SheetItem(Icons.Rounded.Podcasts, "Go to ${feed?.title ?: "show"}") { done { a.openShow(ep.feedId) } }
+            if (feed != null) SheetItem(Icons.Rounded.AddToHomeScreen, "Pin ${feed.title} to home screen", "One tap plays the latest episode") {
                 done { if (!PodsShortcuts.requestPin(ctx, feed)) a.snack("This launcher can't pin shortcuts") }
             }
         }
@@ -246,9 +248,9 @@ fun ShowSettingsSheet(a: Actions, feedId: String) {
             // 2. Auto-download · keep N
             SettingRow("Download new episodes", if (prefs.autoDownload) "Keep the latest ${prefs.keepCount}" else "Stream until you download", prefs.autoDownload, { set(prefs.copy(autoDownload = it)) }) {
                 if (prefs.autoDownload) Row(verticalAlignment = Alignment.CenterVertically) {
-                    IconButton(onClick = { set(prefs.copy(keepCount = (prefs.keepCount - 1).coerceAtLeast(1))) }) { Icon(Icons.Filled.Remove, "Keep fewer") }
+                    IconButton(onClick = { set(prefs.copy(keepCount = (prefs.keepCount - 1).coerceAtLeast(1))) }) { Icon(Icons.Rounded.Remove, "Keep fewer") }
                     Text("${prefs.keepCount}", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-                    IconButton(onClick = { set(prefs.copy(keepCount = (prefs.keepCount + 1).coerceAtMost(50))) }) { Icon(Icons.Filled.Add, "Keep more") }
+                    IconButton(onClick = { set(prefs.copy(keepCount = (prefs.keepCount + 1).coerceAtMost(50))) }) { Icon(Icons.Rounded.Add, "Keep more") }
                     Text("episodes", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }
@@ -300,18 +302,18 @@ fun ShowSettingsSheet(a: Actions, feedId: String) {
             }
 
             // 6. Per-show actions (kept together with "This show")
-            SheetItem(Icons.Filled.AddToHomeScreen, "Pin to home screen", "One tap plays the latest episode") {
+            SheetItem(Icons.Rounded.AddToHomeScreen, "Pin to home screen", "One tap plays the latest episode") {
                 if (!PodsShortcuts.requestPin(ctx, s.feed)) a.snack("This launcher can't pin shortcuts")
                 a.dismiss()
             }
-            if (s.feed.archived) SheetItem(Icons.Filled.Unarchive, "Unarchive") { a.c.setFeedArchived(feedId, false); a.dismiss() }
-            else SheetItem(Icons.Filled.Archive, "Archive", "Hide from the list; keeps syncing") {
+            if (s.feed.archived) SheetItem(Icons.Rounded.Unarchive, "Unarchive") { a.c.setFeedArchived(feedId, false); a.dismiss() }
+            else SheetItem(Icons.Rounded.Archive, "Archive", "Hide from the list; keeps syncing") {
                 a.c.setFeedArchived(feedId, true)
                 a.dismiss()
                 if ((a.vm.top as? Screen.Show)?.feedId == feedId) a.vm.back()
                 a.snack("Archived ${s.feed.title}", "Undo") { a.c.setFeedArchived(feedId, false) }
             }
-            SheetItem(Icons.Filled.Delete, "Unsubscribe", tint = MaterialTheme.colorScheme.error) {
+            SheetItem(Icons.Rounded.Delete, "Unsubscribe", tint = MaterialTheme.colorScheme.error) {
                 a.c.unsubscribeFeed(feedId)
                 a.dismiss()
                 if ((a.vm.top as? Screen.Show)?.feedId == feedId) a.vm.back()
@@ -392,7 +394,7 @@ private fun EpisodeDisplaySection(a: Actions, sample: Episode?, feedArt: String?
             )
             for ((label, on, toggle) in chips) FilterChip(
                 selected = on, onClick = { set(toggle(!on)) }, label = { Text(label) },
-                leadingIcon = if (on) ({ Icon(Icons.Filled.Check, null, Modifier.size(FilterChipDefaults.IconSize)) }) else null,
+                leadingIcon = if (on) ({ Icon(Icons.Rounded.Check, null, Modifier.size(FilterChipDefaults.IconSize)) }) else null,
             )
         }
     }
@@ -416,7 +418,7 @@ private fun SettingRow(
 
 /**
  * App Settings sheet (opened from the Home top-row Settings button or For You's Smart Cache pill):
- * Feeds & Library first (Add feed by URL, Import OPML, Archived shows), then Smart Cache
+ * Feeds & Library first (Add feed by URL, Import OPML, Archived shows, Downloads while there are any), then Smart Cache
  * (Charging + Wi-Fi), then quiet Layer sync status (action only when access needed or errored).
  */
 @OptIn(ExperimentalMaterial3Api::class)
@@ -462,6 +464,7 @@ fun AppSettingsSheet(a: Actions, focusSmartCache: Boolean = false) {
                 a.dismiss()
                 a.vm.open(Screen.Archived)
             }
+            DownloadsItem(a)
 
             HorizontalDivider(Modifier.padding(vertical = 8.dp))
 
@@ -492,6 +495,17 @@ fun AppSettingsSheet(a: Actions, focusSmartCache: Boolean = false) {
                 }
             }
         }
+    }
+}
+
+/** Downloads, only while there are some; its own subscription, so progress ticks redraw this row alone. */
+@Composable
+private fun DownloadsItem(a: Actions) {
+    val s by a.c.downloadsState.collectAsState()
+    if (!s.hasActivity) return
+    val onlyFailed = s.activeAndQueuedCount == 0
+    SheetItem(if (onlyFailed) Icons.Rounded.ErrorOutline else Icons.Rounded.Downloading, "Downloads", Fmt.downloadStripText(s)) {
+        a.vm.overlay = Overlay.Downloads
     }
 }
 

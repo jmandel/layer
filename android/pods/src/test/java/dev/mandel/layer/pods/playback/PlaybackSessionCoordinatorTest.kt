@@ -378,4 +378,39 @@ class PlaybackSessionCoordinatorTest {
         assertFalse(coord.state.value.isPlaying)
         assertFalse(coord.state.value.isLoading)
     }
+
+    @Test
+    fun playbackStateUiResolvesCurrentChapterTitleAndRecentAdSkipActive() {
+        val chapters = listOf(
+            Chapter(title = "  Intro  ", startMs = 10_000L, endMs = 60_000L),
+            Chapter(title = "Main Interview", startMs = 60_000L, endMs = 300_000L),
+            Chapter(title = "   ", startMs = 300_000L, endMs = 360_000L),
+            Chapter(title = "Closing Thoughts", startMs = 400_000L, endMs = 0L),
+        )
+
+        // Before first chapter -> null
+        assertNull(PlaybackStateUi(chapters = chapters, positionMs = 5_000L).currentChapterTitle)
+        // Inside first chapter (trimmed)
+        assertEquals("Intro", PlaybackStateUi(chapters = chapters, positionMs = 10_000L).currentChapterTitle)
+        assertEquals("Intro", PlaybackStateUi(chapters = chapters, positionMs = 59_999L).currentChapterTitle)
+        // Exact boundary transitions to second chapter
+        assertEquals("Main Interview", PlaybackStateUi(chapters = chapters, positionMs = 60_000L).currentChapterTitle)
+        // Blank chapter title -> null
+        assertNull(PlaybackStateUi(chapters = chapters, positionMs = 310_000L).currentChapterTitle)
+        // Gap between chapter endMs (360s) and next startMs (400s) -> null
+        assertNull(PlaybackStateUi(chapters = chapters, positionMs = 380_000L).currentChapterTitle)
+        // Open-ended final chapter (endMs == 0) covers all later positions
+        assertEquals("Closing Thoughts", PlaybackStateUi(chapters = chapters, positionMs = 900_000L).currentChapterTitle)
+
+        // Live optimistic seek updates currentChapterTitle immediately
+        val coord = PlaybackSessionCoordinator()
+        coord.beginPlayRequest(epA, feed, chapters = chapters, startPositionOverrideMs = 15_000L, alreadyReady = true)
+        assertEquals("Intro", coord.state.value.currentChapterTitle)
+        coord.applyOptimisticPosition(120_000L)
+        assertEquals("Main Interview", coord.state.value.currentChapterTitle)
+
+        // recentAdSkipActive mirrors canUndoAdSkip
+        assertFalse(PlaybackStateUi(canUndoAdSkip = false).recentAdSkipActive)
+        assertTrue(PlaybackStateUi(canUndoAdSkip = true, lastSkippedAdLabel = "Ad").recentAdSkipActive)
+    }
 }

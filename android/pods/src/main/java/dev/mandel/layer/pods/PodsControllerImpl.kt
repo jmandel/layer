@@ -11,13 +11,16 @@ import dev.mandel.layer.client.LayerSession
 import dev.mandel.layer.pods.db.FeedShellInput
 import dev.mandel.layer.pods.db.PodsLocalPrefs
 import dev.mandel.layer.pods.db.PodsRepository
+import dev.mandel.layer.pods.download.DownloadQueueTracker
 import dev.mandel.layer.pods.download.EpisodeDownloadPatch
 import dev.mandel.layer.pods.download.EpisodeDownloader
 import dev.mandel.layer.pods.download.PredictiveCacheManager
 import dev.mandel.layer.pods.model.Chapter
 import dev.mandel.layer.pods.model.DeleteDownloadsResult
 import dev.mandel.layer.pods.model.DownloadOrigin
+import dev.mandel.layer.pods.model.DownloadQueueItem
 import dev.mandel.layer.pods.model.DownloadState
+import dev.mandel.layer.pods.model.DownloadsActivityState
 import dev.mandel.layer.pods.model.Episode
 import dev.mandel.layer.pods.model.EpisodeDetailState
 import dev.mandel.layer.pods.model.EpisodeDisplayPrefs
@@ -99,6 +102,9 @@ class PodsControllerImpl(
     internal val playbackCoordinator = PlaybackSessionCoordinator()
     override val playbackState: StateFlow<PlaybackStateUi> = playbackCoordinator.state
 
+    internal val downloadTracker = DownloadQueueTracker()
+    override val downloadsState: StateFlow<DownloadsActivityState> = downloadTracker.state
+
     private val _archivedFeeds = MutableStateFlow<List<Feed>>(emptyList())
     override val archivedFeeds: StateFlow<List<Feed>> = _archivedFeeds.asStateFlow()
 
@@ -129,6 +135,7 @@ class PodsControllerImpl(
         // Phase 2 (deferred): Layer sync, ML predictions, cache stats, and WorkManager schedules.
         scope.launch {
             val activeFeeds = reloadHomeFeedsFast()
+            hydrateDownloadsFromDb()
             layerSync.start(initialPassDelayMs = if (activeFeeds.isEmpty()) 0L else 300L)
 
             delay(PHASE2_STARTUP_DELAY_MS)
@@ -172,10 +179,17 @@ class PodsControllerImpl(
                     stateCache.patchRefreshStates(fs, rp)
                 }
         }
-        // H4: Patch live download progress directly into memory caches & shared showFlows (zero SQLite re-query!)
+        // H4: Patch live download progress directly into memory caches, shared showFlows, & downloadsState (zero SQLite re-query!)
         scope.launch {
             downloader.episodePatches.collect { patch ->
+                val mediaId = Keys.queueId(patch.feedId, patch.episodeId)
+                if ((patch.state == DownloadState.DOWNLOADING || patch.state == DownloadState.QUEUED) &&
+                    downloader.cancelRegistry.isCancelled(mediaId)
+                ) {
+                    return@collect
+                }
                 stateCache.patchDownload(patch)
+                downloadTracker.onPatch(patch, ::resolveDownloadQueueMetaIo)
             }
         }
         scope.launch {
@@ -550,9 +564,11 @@ class PodsControllerImpl(
         preferForegroundService: Boolean = false,
     ) {
         val (optEp, optFeed) = resolveOptimisticTarget(target)
+        val optChapters = optEp?.let { stateCache.getChapters(it.feedId, it.id) }?.takeIf { it.isNotEmpty() }
         val seq = playbackCoordinator.beginPlayRequest(
             episode = optEp,
             feed = optFeed,
+            chapters = optChapters,
             startPositionOverrideMs = startPositionOverrideMs,
             alreadyReady = false,
         )
@@ -899,8 +915,58 @@ class PodsControllerImpl(
         }
     }
 
+    private fun hydrateDownloadsFromDb() {
+        val activeRows = repo.getEpisodesByDownloadStates(
+            states = listOf(DownloadState.DOWNLOADING, DownloadState.QUEUED, DownloadState.FAILED),
+        )
+        if (activeRows.isEmpty()) return
+        downloadTracker.hydrateFromDb(
+            episodes = activeRows,
+            feedTitleLookup = { fid -> resolveFeedTitleFast(fid) },
+            feedImageLookup = { fid -> resolveFeedImageFast(fid) },
+        )
+    }
+
+    private fun resolveFeedTitleFast(feedId: String): String =
+        stateCache.getFeed(feedId)?.title
+            ?: _homeState.value.feeds.firstOrNull { it.id == feedId }?.title
+            ?: _archivedFeeds.value.firstOrNull { it.id == feedId }?.title
+            ?: ""
+
+    private fun resolveFeedImageFast(feedId: String): String =
+        stateCache.getFeed(feedId)?.imageUrl
+            ?: _homeState.value.feeds.firstOrNull { it.id == feedId }?.imageUrl
+            ?: _archivedFeeds.value.firstOrNull { it.id == feedId }?.imageUrl
+            ?: ""
+
+    private fun resolveDownloadQueueMetaFast(feedId: String, episodeId: String): DownloadQueueItem? {
+        val ep = stateCache.getEpisode(feedId, episodeId)
+            ?: _predictionsState.value.predictions.firstOrNull {
+                it.episode.feedId == feedId && it.episode.id == episodeId
+            }?.episode
+            ?: playbackState.value.episode?.takeIf { it.feedId == feedId && it.id == episodeId }
+            ?: return null
+        return DownloadQueueTracker.fromEpisode(
+            ep = ep,
+            feedTitle = resolveFeedTitleFast(feedId),
+            feedImageUrl = resolveFeedImageFast(feedId),
+        )
+    }
+
+    private fun resolveDownloadQueueMetaIo(feedId: String, episodeId: String): DownloadQueueItem? {
+        resolveDownloadQueueMetaFast(feedId, episodeId)?.let { return it }
+        val ep = repo.getEpisode(feedId, episodeId) ?: return null
+        val feed = stateCache.getFeed(feedId) ?: repo.getFeed(feedId)
+        return DownloadQueueTracker.fromEpisode(
+            ep = ep,
+            feedTitle = feed?.title.orEmpty(),
+            feedImageUrl = feed?.imageUrl.orEmpty(),
+        )
+    }
+
     override fun enqueueDownloads(episodes: List<Pair<String, String>>) {
         if (episodes.isEmpty()) return
+        val optimisticItems = mutableListOf<DownloadQueueItem>()
         for ((feedId, epId) in episodes) {
             downloader.cancelRegistry.clearCancelled(Keys.queueId(feedId, epId))
             val cur = stateCache.getEpisode(feedId, epId)
@@ -914,8 +980,22 @@ class PodsControllerImpl(
                         origin = DownloadOrigin.MANUAL,
                     ),
                 )
+                val item = resolveDownloadQueueMetaFast(feedId, epId)
+                    ?: DownloadQueueItem(
+                        feedId = feedId,
+                        episodeId = epId,
+                        mediaId = Keys.queueId(feedId, epId),
+                        episodeTitle = "",
+                        feedTitle = resolveFeedTitleFast(feedId),
+                        imageUrl = resolveFeedImageFast(feedId),
+                        state = DownloadState.QUEUED,
+                        origin = DownloadOrigin.MANUAL,
+                        progress = 0f,
+                    )
+                optimisticItems += item.copy(state = DownloadState.QUEUED, origin = DownloadOrigin.MANUAL, progress = 0f)
             }
         }
+        downloadTracker.onEnqueued(optimisticItems)
         scope.launch {
             downloader.enqueue(episodes)
             predictiveCache.refreshStatus()
@@ -925,6 +1005,7 @@ class PodsControllerImpl(
     override fun cancelDownload(feedId: String, episodeId: String) {
         // C4: Synchronous lock-free OkHttp Call.cancel() + immediate memory state reset (<1 ms)
         downloader.cancelImmediate(feedId, episodeId)
+        downloadTracker.cancelItem(feedId, episodeId)
         stateCache.patchDownload(
             EpisodeDownloadPatch(
                 feedId = feedId,
@@ -938,6 +1019,111 @@ class PodsControllerImpl(
         scope.launch {
             downloader.cancelDownload(feedId, episodeId)
             predictiveCache.refreshStatus()
+        }
+    }
+
+    override fun cancelAllDownloads() {
+        val cancelled = downloadTracker.cancelAllActiveAndQueued()
+        val watermark = downloader.cancelAllImmediate(cancelled)
+        for ((feedId, epId) in cancelled) {
+            stateCache.patchDownload(
+                EpisodeDownloadPatch(
+                    feedId = feedId,
+                    episodeId = epId,
+                    state = DownloadState.NONE,
+                    progress = 0f,
+                    localPath = null,
+                    origin = DownloadOrigin.NONE,
+                ),
+            )
+        }
+        scope.launch {
+            downloader.cancelAllDownloads(cancelled, watermark)
+            predictiveCache.refreshStatus()
+        }
+    }
+
+    override fun retryDownload(feedId: String, episodeId: String) {
+        downloader.cancelRegistry.clearCancelled(Keys.queueId(feedId, episodeId))
+        downloadTracker.retryItem(feedId, episodeId, ::resolveDownloadQueueMetaFast)
+        stateCache.patchDownload(
+            EpisodeDownloadPatch(
+                feedId = feedId,
+                episodeId = episodeId,
+                state = DownloadState.QUEUED,
+                progress = 0f,
+                origin = DownloadOrigin.MANUAL,
+            ),
+        )
+        scope.launch {
+            downloader.enqueue(listOf(feedId to episodeId))
+            predictiveCache.refreshStatus()
+        }
+    }
+
+    override fun retryAllFailedDownloads() {
+        val retried = downloadTracker.retryAllFailed()
+        for ((feedId, epId) in retried) {
+            downloader.cancelRegistry.clearCancelled(Keys.queueId(feedId, epId))
+            stateCache.patchDownload(
+                EpisodeDownloadPatch(
+                    feedId = feedId,
+                    episodeId = epId,
+                    state = DownloadState.QUEUED,
+                    progress = 0f,
+                    origin = DownloadOrigin.MANUAL,
+                ),
+            )
+        }
+        scope.launch {
+            val dbFailed = repo.getEpisodesByDownloadStates(listOf(DownloadState.FAILED))
+                .map { it.feedId to it.id }
+            val allToRetry = (retried + dbFailed).distinct()
+            if (allToRetry.isNotEmpty()) {
+                downloader.enqueue(allToRetry)
+                predictiveCache.refreshStatus()
+            }
+        }
+    }
+
+    override fun dismissFailedDownload(feedId: String, episodeId: String) {
+        downloadTracker.dismissFailed(feedId, episodeId)
+        stateCache.patchDownload(
+            EpisodeDownloadPatch(
+                feedId = feedId,
+                episodeId = episodeId,
+                state = DownloadState.NONE,
+                progress = 0f,
+                localPath = null,
+                origin = DownloadOrigin.NONE,
+            ),
+        )
+        scope.launch {
+            downloader.dismissFailedDownloads(listOf(feedId to episodeId))
+        }
+    }
+
+    override fun dismissAllFailedDownloads() {
+        val dismissed = downloadTracker.dismissAllFailed()
+        for ((feedId, epId) in dismissed) {
+            stateCache.patchDownload(
+                EpisodeDownloadPatch(
+                    feedId = feedId,
+                    episodeId = epId,
+                    state = DownloadState.NONE,
+                    progress = 0f,
+                    localPath = null,
+                    origin = DownloadOrigin.NONE,
+                ),
+            )
+        }
+        scope.launch {
+            val dbFailed = repo.getEpisodesByDownloadStates(listOf(DownloadState.FAILED))
+                .map { it.feedId to it.id }
+            val allToDismiss = (dismissed + dbFailed).distinct()
+            if (allToDismiss.isNotEmpty()) {
+                downloader.dismissFailedDownloads(allToDismiss)
+            }
         }
     }
 
@@ -966,6 +1152,7 @@ class PodsControllerImpl(
                 deletable += feedId to epId
                 // C4: Immediately cancel any active OkHttp Call and reset memory state on Frame 0
                 downloader.cancelImmediate(feedId, epId)
+                downloadTracker.cancelItem(feedId, epId)
                 stateCache.patchDownload(
                     EpisodeDownloadPatch(
                         feedId = feedId,

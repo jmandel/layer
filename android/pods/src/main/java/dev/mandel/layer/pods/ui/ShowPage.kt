@@ -15,7 +15,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -28,14 +27,14 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.DoneAll
-import androidx.compose.material.icons.filled.Download
-import androidx.compose.material.icons.filled.Downloading
-import androidx.compose.material.icons.filled.ErrorOutline
-import androidx.compose.material.icons.filled.RemoveDone
-import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.DoneAll
+import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.Downloading
+import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.RemoveDone
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.Clear
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.AlertDialog
@@ -320,7 +319,7 @@ private fun ErrorBanner(message: String, onRetry: () -> Unit) = Surface(color = 
         Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp).semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Polite },
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Icon(Icons.Filled.ErrorOutline, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.error)
+        Icon(Icons.Rounded.ErrorOutline, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.error)
         Spacer(Modifier.width(10.dp))
         Text(
             "Couldn't refresh · $message", style = MaterialTheme.typography.bodySmall,
@@ -346,7 +345,7 @@ private fun ShowHeader(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         IconButton(onClick = { if (searchOpen && !selecting) onToggleSearch() else vm.back() }) {
-            Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back")
+            Icon(Icons.AutoMirrored.Rounded.ArrowBack, "Back")
         }
         if (s != null) Artwork(s.feed.imageUrl, s.feed.title, Modifier.size(56.dp))
         Spacer(Modifier.width(12.dp))
@@ -380,12 +379,12 @@ private fun ShowHeader(
                     tint = if (searchOpen) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
                 )
             }
-            IconButton(onClick = { a.showSettings(feedId) }) { Icon(Icons.Filled.Tune, "Show and episode display settings") }
+            IconButton(onClick = { a.showSettings(feedId) }) { Icon(Icons.Rounded.Tune, "Show and episode display settings") }
         }
     }
 }
 
-/** Replaces the mini-player while selecting, so bottom bars never stack. */
+/** Replaces the player deck and download strip while selecting. The dock in Root.kt owns the navigation bar inset. */
 @Composable
 fun SelectionBar(a: Actions, feedId: String) {
     val state by remember(feedId) { a.c.observeShow(feedId) }.collectAsState(initial = remember(feedId) { a.c.peekShow(feedId) })
@@ -396,21 +395,21 @@ fun SelectionBar(a: Actions, feedId: String) {
     val allPlayed = chosen.isNotEmpty() && chosen.all { it.played }
     Surface(color = MaterialTheme.colorScheme.surfaceContainer, tonalElevation = 2.dp) {
         Row(
-            Modifier.fillMaxWidth().navigationBarsPadding().height(64.dp).padding(horizontal = 4.dp),
+            Modifier.fillMaxWidth().height(64.dp).padding(horizontal = 4.dp),
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceEvenly,
         ) {
-            BarAction(Icons.Filled.Close, "Cancel") { vm.clearSelection() }
-            BarAction(Icons.Filled.Download, "Download") {
+            BarAction(Icons.Rounded.Close, "Cancel") { vm.clearSelection() }
+            BarAction(Icons.Rounded.Download, "Download") {
                 val todo = chosen.filter { it.downloadState != DownloadState.DOWNLOADED }.map { it.feedId to it.id }
                 if (todo.size > 5) vm.overlay = Overlay.ConfirmDownload(feedId, todo, all = false)
                 else if (todo.isNotEmpty()) { a.c.enqueueDownloads(todo); a.snack(if (todo.size == 1) "Downloading 1 episode" else "Downloading ${todo.size} episodes") }
                 vm.clearSelection()
             }
-            BarAction(if (allPlayed) Icons.Filled.RemoveDone else Icons.Filled.DoneAll, if (allPlayed) "Unplayed" else "Played") {
+            BarAction(if (allPlayed) Icons.Rounded.RemoveDone else Icons.Rounded.DoneAll, if (allPlayed) "Unplayed" else "Played") {
                 a.markPlayedBatch(pairs, !allPlayed)
                 vm.clearSelection()
             }
-            BarAction(Icons.Filled.Downloading, "All") {
+            BarAction(Icons.Rounded.Downloading, "All") {
                 val todo = eps.filter { it.downloadState != DownloadState.DOWNLOADED }.map { it.feedId to it.id }
                 vm.overlay = Overlay.ConfirmDownload(feedId, todo, all = true)
             }

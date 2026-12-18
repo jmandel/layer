@@ -18,7 +18,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.OfflineBolt
+import androidx.compose.material.icons.rounded.OfflineBolt
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -113,8 +113,10 @@ private fun PredictionRow(a: Actions, p: PredictedEpisode, current: Boolean, pla
         onClickLabel = "Open episode",
         leading = { m -> Artwork(ep.imageUrl, show, m, fallbackUrl = p.feed.imageUrl) },
     ) {
-        OfflineBadge(ep, onPin = null)
-        Spacer(Modifier.width(4.dp))
+        EpisodeDownloadControl(
+            ep, interactive = true,
+            onCancel = { a.cancelDownload(ep) }, onRetry = { a.tick(); a.c.retryDownload(ep.feedId, ep.id) },
+        )
         if (current) LiveRowPlayButton(a, ep, playing, loading)
         else RowPlayButton(fraction, playing, loading, ep.title) { a.play(ep) }
     }
@@ -139,7 +141,7 @@ fun CachePill(p: PredictionsState, modifier: Modifier = Modifier, onClick: () ->
         ) {
             if (s.isRunning) CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)
             else Icon(
-                Icons.Filled.OfflineBolt, null, Modifier.size(18.dp),
+                Icons.Rounded.OfflineBolt, null, Modifier.size(18.dp),
                 tint = if (s.enabled) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant,
             )
             Spacer(Modifier.width(6.dp))

@@ -43,12 +43,12 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.automirrored.filled.Sort
-import androidx.compose.material.icons.automirrored.filled.ViewList
-import androidx.compose.material.icons.filled.AutoAwesome
-import androidx.compose.material.icons.filled.Check
-import androidx.compose.material.icons.filled.GridView
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.Sort
+import androidx.compose.material.icons.automirrored.rounded.ViewList
+import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.GridView
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
@@ -181,16 +181,12 @@ fun HomeScreen(a: Actions, bottom: PaddingValues) {
     }
 }
 
-/** Refresh first (it's what the user asked for), then downloads. */
+/** Feed refresh only; download progress belongs to the strip at the bottom (One Indicator Per Fact). */
 @Composable
 private fun ActivityHairline(home: HomeState, suppressRefresh: Boolean = false) {
     val r = home.refresh
-    val d = home.download
-    when {
-        r.active && !suppressRefresh -> Hairline(true, if (r.total > 0) r.fraction else null)
-        d.activeCount > 0 -> Hairline(true, d.overallFraction.takeIf { it > 0f })
-        else -> Hairline(false, null)
-    }
+    if (r.active && !suppressRefresh) Hairline(true, if (r.total > 0) r.fraction else null)
+    else Hairline(false, null)
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -215,7 +211,7 @@ private fun ControlsRow(a: Actions, home: HomeState, p: PredictionsState) {
     ) {
         SegPill(HomeTab.entries, vm.tab, { if (vm.tab != it) { a.tick(); vm.tab = it } }, label = { it.label }) { t, sel ->
             if (t == HomeTab.FOR_YOU) Icon(
-                Icons.Filled.AutoAwesome, null, Modifier.padding(end = 6.dp).size(16.dp),
+                Icons.Rounded.AutoAwesome, null, Modifier.padding(end = 6.dp).size(16.dp),
                 tint = if (sel) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
             )
             Text(
@@ -231,7 +227,7 @@ private fun ControlsRow(a: Actions, home: HomeState, p: PredictionsState) {
                     Spacer(Modifier.width(8.dp))
                     SegPill(FeedViewMode.entries, home.viewMode, { if (it != home.viewMode) { a.tick(); a.c.setFeedViewMode(it) } }, label = { it.label }, compact = true) { m, sel ->
                         Icon(
-                            if (m == FeedViewMode.TILES) Icons.Filled.GridView else Icons.AutoMirrored.Filled.ViewList, null, Modifier.size(20.dp),
+                            if (m == FeedViewMode.TILES) Icons.Rounded.GridView else Icons.AutoMirrored.Rounded.ViewList, null, Modifier.size(20.dp),
                             tint = if (sel) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
@@ -307,7 +303,7 @@ private fun SortChip(mode: FeedSortMode, onSort: (FeedSortMode) -> Unit) {
                     .padding(start = 12.dp, end = 14.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Icon(Icons.AutoMirrored.Filled.Sort, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                Icon(Icons.AutoMirrored.Rounded.Sort, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
                 Spacer(Modifier.width(6.dp))
                 Text(mode.label, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurface, maxLines = 1)
             }
@@ -315,7 +311,7 @@ private fun SortChip(mode: FeedSortMode, onSort: (FeedSortMode) -> Unit) {
         DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
             for (m in FeedSortMode.entries) DropdownMenuItem(
                 text = { Text(Fmt.sortName(m)) },
-                leadingIcon = { if (m == mode) Icon(Icons.Filled.Check, null) else Spacer(Modifier.size(24.dp)) },
+                leadingIcon = { if (m == mode) Icon(Icons.Rounded.Check, null) else Spacer(Modifier.size(24.dp)) },
                 onClick = { open = false; if (m != mode) onSort(m) },
             )
         }
@@ -525,7 +521,7 @@ fun ArchivedScreen(a: Actions, bottom: PaddingValues) {
     val now = rememberMinute()
     Column(Modifier.fillMaxSize()) {
         Row(Modifier.statusBarsPadding().padding(horizontal = 4.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-            IconButton(onClick = { a.vm.back() }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") }
+            IconButton(onClick = { a.vm.back() }) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, "Back") }
             Text("Archived", style = MaterialTheme.typography.titleLarge)
         }
         if (archived.isEmpty()) {

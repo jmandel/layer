@@ -2,7 +2,10 @@ package dev.mandel.layer.pods.download
 
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.util.Log
@@ -23,6 +26,8 @@ import dev.mandel.layer.pods.model.DownloadState
 import dev.mandel.layer.pods.model.Episode
 import dev.mandel.layer.pods.model.UserAgentMode
 import dev.mandel.layer.pods.playback.AdCutPlaybackEngine
+import dev.mandel.layer.pods.sync.Keys
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -37,11 +42,15 @@ import okhttp3.Request
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
+import javax.net.ssl.SSLException
 
 /**
  * In-memory download state/progress patch broadcast to `PodsControllerImpl` so `showCache`/`showFlows`
- * update smoothly 4x/s without re-querying 1,000 SQLite rows on every progress tick (H4).
+ * and `downloadsState` update smoothly 4x/s without re-querying 30k+ SQLite rows on every progress tick (H4).
  */
 data class EpisodeDownloadPatch(
     val feedId: String,
@@ -51,6 +60,9 @@ data class EpisodeDownloadPatch(
     val localPath: String? = null,
     val origin: DownloadOrigin? = null,
     val fileSizeBytes: Long? = null,
+    val bytesDownloaded: Long = 0L,
+    val totalBytes: Long = 0L,
+    val error: String? = null,
 )
 
 /**
@@ -60,6 +72,8 @@ data class EpisodeDownloadPatch(
 class DownloadCancelRegistry {
     private val activeCalls = ConcurrentHashMap<String, Call>()
     private val cancelled = ConcurrentHashMap.newKeySet<String>()
+    private val seq = AtomicLong(0L)
+    private val clearedAtSeq = ConcurrentHashMap<String, Long>()
 
     /** Marks [mediaId] cancelled and immediately cancels any in-flight OkHttp [Call]. */
     fun cancel(mediaId: String) {
@@ -67,9 +81,33 @@ class DownloadCancelRegistry {
         activeCalls.remove(mediaId)?.cancel()
     }
 
+    /** Immediately marks every active in-flight OkHttp [Call] cancelled and aborts it. */
+    fun cancelAllActive(): Set<String> {
+        val ids = activeCalls.keys.toSet()
+        for (id in ids) {
+            cancelled.add(id)
+            activeCalls.remove(id)?.cancel()
+        }
+        return ids
+    }
+
+    /**
+     * Captures a monotonic cancel-all watermark and aborts all active OkHttp calls immediately.
+     * Any item re-enqueued after this watermark returns `true` from [wasReEnqueuedAfter].
+     */
+    fun beginCancelAll(): Pair<Long, Set<String>> {
+        val watermark = seq.incrementAndGet()
+        val activeIds = cancelAllActive()
+        return watermark to activeIds
+    }
+
+    fun wasReEnqueuedAfter(mediaId: String, cancelWatermark: Long): Boolean =
+        (clearedAtSeq[mediaId] ?: 0L) > cancelWatermark
+
     /** Clears cancellation when the user explicitly enqueues a fresh download for [mediaId]. */
     fun clearCancelled(mediaId: String) {
         cancelled.remove(mediaId)
+        clearedAtSeq[mediaId] = seq.incrementAndGet()
     }
 
     fun isCancelled(mediaId: String): Boolean = mediaId in cancelled
@@ -97,6 +135,13 @@ class DownloadCancelRegistry {
     }
 }
 
+internal fun formatDownloadError(error: Throwable): String = when (error) {
+    is UnknownHostException -> "No internet connection"
+    is SocketTimeoutException -> "Connection timed out"
+    is SSLException -> "Secure connection failed"
+    else -> error.message?.trim()?.takeIf { it.isNotEmpty() }?.take(80) ?: "Download failed"
+}
+
 internal class DownloadCancelledException : IOException("Download cancelled")
 
 internal sealed interface CancellableDownloadResult {
@@ -122,6 +167,7 @@ internal fun executeCancellableDownload(
     progressIntervalMs: Long = 250L,
     clockMs: () -> Long = { System.currentTimeMillis() },
     onProgress: (Float) -> Unit = {},
+    onProgressBytes: (bytesDownloaded: Long, totalBytes: Long, fraction: Float) -> Unit = { _, _, _ -> },
 ): CancellableDownloadResult {
     if (cancelRegistry.isCancelled(mediaId)) {
         runCatching { part.delete() }
@@ -139,7 +185,10 @@ internal fun executeCancellableDownload(
             }
             if (!resp.isSuccessful) error("HTTP ${resp.code}")
             val body = resp.body ?: error("Empty body")
-            val contentLen = body.contentLength().coerceAtLeast(expectedSizeBytes)
+            val contentLen = body.contentLength().coerceAtLeast(expectedSizeBytes).coerceAtLeast(0L)
+            if (contentLen > 0L) {
+                onProgressBytes(0L, contentLen, 0f)
+            }
             var written = 0L
             var lastEmitAt = 0L
             part.parentFile?.mkdirs()
@@ -164,6 +213,7 @@ internal fun executeCancellableDownload(
                             lastEmitAt = now
                             val frac = if (contentLen > 0L) (written.toFloat() / contentLen).coerceIn(0f, 1f) else 0f
                             onProgress(frac)
+                            onProgressBytes(written, contentLen, frac)
                         }
                     }
                 }
@@ -219,6 +269,9 @@ class EpisodeDownloader(
         localPath: String? = null,
         origin: DownloadOrigin? = null,
         fileSizeBytes: Long? = null,
+        bytesDownloaded: Long = 0L,
+        totalBytes: Long = 0L,
+        error: String? = null,
     ) {
         _episodePatches.tryEmit(
             EpisodeDownloadPatch(
@@ -229,6 +282,9 @@ class EpisodeDownloader(
                 localPath = localPath,
                 origin = origin,
                 fileSizeBytes = fileSizeBytes,
+                bytesDownloaded = bytesDownloaded,
+                totalBytes = totalBytes,
+                error = error,
             ),
         )
     }
@@ -250,6 +306,94 @@ class EpisodeDownloader(
         )
     }
 
+    /**
+     * Lock-free, main-thread-safe immediate cancel-all: aborts every active OkHttp Call and marks
+     * [knownTargets] cancelled right away, returning a monotonic watermark for IO cleanup.
+     */
+    fun cancelAllImmediate(knownTargets: List<Pair<String, String>>): Long {
+        val (watermark, activeIds) = cancelRegistry.beginCancelAll()
+        val seen = HashSet<String>(knownTargets.size + activeIds.size)
+        for ((feedId, epId) in knownTargets) {
+            val mediaId = "$feedId.$epId"
+            if (seen.add(mediaId)) {
+                cancelRegistry.cancel(mediaId)
+                emitPatch(
+                    feedId = feedId,
+                    episodeId = epId,
+                    state = DownloadState.NONE,
+                    progress = 0f,
+                    localPath = null,
+                    origin = DownloadOrigin.NONE,
+                )
+            }
+        }
+        for (mediaId in activeIds) {
+            if (seen.add(mediaId)) {
+                val parsed = Keys.parseQueueId(mediaId) ?: continue
+                emitPatch(
+                    feedId = parsed.first,
+                    episodeId = parsed.second,
+                    state = DownloadState.NONE,
+                    progress = 0f,
+                    localPath = null,
+                    origin = DownloadOrigin.NONE,
+                )
+            }
+        }
+        _progress.value = DownloadProgress()
+        return watermark
+    }
+
+    fun cancelAllDownloads(knownTargets: List<Pair<String, String>>, cancelWatermark: Long) {
+        runCatching { WorkManager.getInstance(context).cancelUniqueWork(WORK_NAME) }
+        val dbRows = repo.getEpisodesByDownloadStates(
+            states = listOf(DownloadState.DOWNLOADING, DownloadState.QUEUED),
+        ).map { it.feedId to it.id }
+
+        val toClear = LinkedHashSet<Pair<String, String>>(knownTargets.size + dbRows.size)
+        for (pair in knownTargets) {
+            val mediaId = "${pair.first}.${pair.second}"
+            if (!cancelRegistry.wasReEnqueuedAfter(mediaId, cancelWatermark)) {
+                cancelRegistry.cancel(mediaId)
+                runCatching { partFileFor(pair.first, pair.second).delete() }
+                toClear += pair
+            }
+        }
+        for (pair in dbRows) {
+            val mediaId = "${pair.first}.${pair.second}"
+            if (!cancelRegistry.wasReEnqueuedAfter(mediaId, cancelWatermark)) {
+                cancelRegistry.cancel(mediaId)
+                runCatching { partFileFor(pair.first, pair.second).delete() }
+                toClear += pair
+            }
+        }
+        if (toClear.isNotEmpty()) {
+            repo.clearDownloadStates(
+                episodes = toClear.toList(),
+                onlyIfStates = listOf(DownloadState.DOWNLOADING, DownloadState.QUEUED),
+            )
+            for ((feedId, epId) in toClear) {
+                emitPatch(
+                    feedId = feedId,
+                    episodeId = epId,
+                    state = DownloadState.NONE,
+                    progress = 0f,
+                    localPath = null,
+                    origin = DownloadOrigin.NONE,
+                )
+            }
+        }
+        _progress.value = DownloadProgress()
+    }
+
+    fun dismissFailedDownloads(episodes: List<Pair<String, String>>) {
+        if (episodes.isEmpty()) return
+        repo.clearDownloadStates(episodes = episodes, onlyIfStates = listOf(DownloadState.FAILED))
+        for ((feedId, epId) in episodes) {
+            runCatching { partFileFor(feedId, epId).delete() }
+        }
+    }
+
     fun enqueue(episodes: List<Pair<String, String>>) {
         if (episodes.isEmpty()) return
         var queuedAny = false
@@ -269,6 +413,8 @@ class EpisodeDownloader(
                         localPath = ep.localPath,
                         origin = DownloadOrigin.MANUAL,
                         fileSizeBytes = ep.fileSizeBytes,
+                        bytesDownloaded = ep.fileSizeBytes,
+                        totalBytes = ep.fileSizeBytes,
                     )
                 }
                 continue
@@ -280,12 +426,15 @@ class EpisodeDownloader(
                 progress = 0f,
                 origin = DownloadOrigin.MANUAL,
             )
+            val estTotal = ep.fileSizeBytes.takeIf { it > 0L }
+                ?: DownloadQueueTracker.estimateBytesFromDuration(ep.effectiveDurationMs)
             emitPatch(
                 feedId = feedId,
                 episodeId = epId,
                 state = DownloadState.QUEUED,
                 progress = 0f,
                 origin = DownloadOrigin.MANUAL,
+                totalBytes = estTotal,
             )
             queuedAny = true
         }
@@ -352,6 +501,8 @@ class EpisodeDownloader(
         val prefs = repo.getFeedPrefs(ep.feedId)
         val target = fileFor(ep.feedId, ep.id)
         val part = partFileFor(ep.feedId, ep.id)
+        val initialTotal = ep.fileSizeBytes.takeIf { it > 0L }
+            ?: DownloadQueueTracker.estimateBytesFromDuration(ep.effectiveDurationMs)
 
         repo.updateDownloadState(
             feedId = ep.feedId,
@@ -360,7 +511,15 @@ class EpisodeDownloader(
             progress = 0f,
             origin = origin,
         )
-        emitPatch(ep.feedId, ep.id, DownloadState.DOWNLOADING, 0f, origin = origin)
+        emitPatch(
+            feedId = ep.feedId,
+            episodeId = ep.id,
+            state = DownloadState.DOWNLOADING,
+            progress = 0f,
+            origin = origin,
+            bytesDownloaded = 0L,
+            totalBytes = initialTotal,
+        )
 
         val req = Request.Builder()
             .url(ep.mediaUrl)
@@ -376,16 +535,27 @@ class EpisodeDownloader(
                 target = target,
                 expectedSizeBytes = ep.fileSizeBytes,
                 cancelRegistry = cancelRegistry,
-                onProgress = { frac ->
+                onProgressBytes = { bytesDown, totalBytes, frac ->
                     if (!cancelRegistry.isCancelled(mediaId)) {
-                        repo.updateDownloadState(
+                        val effectiveTotal = if (totalBytes > 0L) totalBytes else initialTotal
+                        if (bytesDown > 0L || frac > 0f) {
+                            repo.updateDownloadState(
+                                feedId = ep.feedId,
+                                episodeId = ep.id,
+                                state = DownloadState.DOWNLOADING,
+                                progress = frac,
+                                origin = origin,
+                            )
+                        }
+                        emitPatch(
                             feedId = ep.feedId,
                             episodeId = ep.id,
                             state = DownloadState.DOWNLOADING,
                             progress = frac,
                             origin = origin,
+                            bytesDownloaded = bytesDown,
+                            totalBytes = effectiveTotal,
                         )
-                        emitPatch(ep.feedId, ep.id, DownloadState.DOWNLOADING, frac, origin = origin)
                         onProgress(frac)
                     }
                 },
@@ -409,6 +579,8 @@ class EpisodeDownloader(
                     localPath = outcome.file.absolutePath,
                     origin = origin,
                     fileSizeBytes = outcome.bytes,
+                    bytesDownloaded = outcome.bytes,
+                    totalBytes = outcome.bytes,
                 )
                 onDownloadComplete(ep.feedId, ep.id, outcome.file)
                 outcome.file
@@ -421,7 +593,8 @@ class EpisodeDownloader(
                 null
             }
             is CancellableDownloadResult.Failed -> {
-                Log.w(TAG, "download ($origin) failed for ${ep.title}: ${outcome.error.message}")
+                val errMsg = formatDownloadError(outcome.error)
+                Log.w(TAG, "download ($origin) failed for ${ep.title}: $errMsg")
                 runCatching { part.delete() }
                 if (origin == DownloadOrigin.AUTO_CACHE) {
                     // Don't leave failed error badges on speculative background auto-cache items
@@ -429,7 +602,14 @@ class EpisodeDownloader(
                     emitPatch(ep.feedId, ep.id, DownloadState.NONE, 0f, localPath = null, origin = DownloadOrigin.NONE)
                 } else {
                     repo.updateDownloadState(ep.feedId, ep.id, DownloadState.FAILED, progress = 0f, origin = origin)
-                    emitPatch(ep.feedId, ep.id, DownloadState.FAILED, 0f, origin = origin)
+                    emitPatch(
+                        feedId = ep.feedId,
+                        episodeId = ep.id,
+                        state = DownloadState.FAILED,
+                        progress = 0f,
+                        origin = origin,
+                        error = errMsg,
+                    )
                 }
                 null
             }
@@ -438,50 +618,53 @@ class EpisodeDownloader(
 
     suspend fun processQueued(onNotificationUpdate: suspend (title: String, pct: Int) -> Unit) =
         withContext(Dispatchers.IO) {
-            while (true) {
-                val queued = findQueuedManualEpisodes()
-                if (queued.isEmpty()) break
+            try {
+                while (true) {
+                    val queued = findQueuedManualEpisodes()
+                    if (queued.isEmpty()) break
 
-                val total = queued.size
-                for ((idx, ep) in queued.withIndex()) {
-                    // Re-read DB state AND check cancel registry right before dequeuing each item (C4)
-                    val fresh = repo.getEpisode(ep.feedId, ep.id)
-                    if (
-                        fresh == null ||
-                        cancelRegistry.isCancelled(ep.mediaId) ||
-                        (fresh.downloadState != DownloadState.QUEUED && fresh.downloadState != DownloadState.DOWNLOADING)
-                    ) {
-                        if (cancelRegistry.isCancelled(ep.mediaId)) {
-                            runCatching { partFileFor(ep.feedId, ep.id).delete() }
-                            if (fresh != null && fresh.downloadState != DownloadState.NONE) {
-                                repo.updateDownloadState(ep.feedId, ep.id, DownloadState.NONE, localPath = null, progress = 0f)
-                                emitPatch(ep.feedId, ep.id, DownloadState.NONE, 0f, localPath = null, origin = DownloadOrigin.NONE)
+                    val total = queued.size
+                    for ((idx, ep) in queued.withIndex()) {
+                        // Re-read DB state AND check cancel registry right before dequeuing each item (C4)
+                        val fresh = repo.getEpisode(ep.feedId, ep.id)
+                        if (
+                            fresh == null ||
+                            cancelRegistry.isCancelled(ep.mediaId) ||
+                            (fresh.downloadState != DownloadState.QUEUED && fresh.downloadState != DownloadState.DOWNLOADING)
+                        ) {
+                            if (cancelRegistry.isCancelled(ep.mediaId)) {
+                                runCatching { partFileFor(ep.feedId, ep.id).delete() }
+                                if (fresh != null && fresh.downloadState != DownloadState.NONE) {
+                                    repo.updateDownloadState(ep.feedId, ep.id, DownloadState.NONE, localPath = null, progress = 0f)
+                                    emitPatch(ep.feedId, ep.id, DownloadState.NONE, 0f, localPath = null, origin = DownloadOrigin.NONE)
+                                }
                             }
+                            continue
                         }
-                        continue
-                    }
 
-                    val prefs = repo.getFeedPrefs(fresh.feedId)
-                    _progress.value = DownloadProgress(
-                        activeCount = total - idx,
-                        overallFraction = idx.toFloat() / total.toFloat(),
-                        currentTitle = fresh.title,
-                    )
-                    onNotificationUpdate(fresh.title, (idx * 100) / total)
-
-                    val file = downloadSingleEpisode(fresh, origin = DownloadOrigin.MANUAL) { frac ->
+                        val prefs = repo.getFeedPrefs(fresh.feedId)
                         _progress.value = DownloadProgress(
                             activeCount = total - idx,
-                            overallFraction = ((idx + frac) / total).coerceIn(0f, 1f),
+                            overallFraction = idx.toFloat() / total.toFloat(),
                             currentTitle = fresh.title,
                         )
-                    }
-                    if (file != null) {
-                        trimKeepCount(fresh.feedId, prefs.keepCount)
+                        onNotificationUpdate(fresh.title, (idx * 100) / total)
+
+                        val file = downloadSingleEpisode(fresh, origin = DownloadOrigin.MANUAL) { frac ->
+                            _progress.value = DownloadProgress(
+                                activeCount = total - idx,
+                                overallFraction = ((idx + frac) / total).coerceIn(0f, 1f),
+                                currentTitle = fresh.title,
+                            )
+                        }
+                        if (file != null) {
+                            trimKeepCount(fresh.feedId, prefs.keepCount)
+                        }
                     }
                 }
+            } finally {
+                _progress.value = DownloadProgress()
             }
-            _progress.value = DownloadProgress()
         }
 
     private fun trimKeepCount(feedId: String, keepCount: Int) {
@@ -505,6 +688,15 @@ class EpisodeDownloader(
     }
 }
 
+class DownloadActionReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+        if (intent.action == DownloadWorker.ACTION_CANCEL_ALL) {
+            val app = context.applicationContext as? PodsApp ?: return
+            app.controllerImpl.cancelAllDownloads()
+        }
+    }
+}
+
 class DownloadWorker(
     appContext: Context,
     params: WorkerParameters,
@@ -514,10 +706,15 @@ class DownloadWorker(
         val app = applicationContext as? PodsApp ?: return Result.failure()
         ensureChannel()
         setForeground(createForegroundInfo("Downloading episodes…", 0))
-        app.downloader.processQueued { title, pct ->
-            setForeground(createForegroundInfo(title, pct))
+        return try {
+            app.downloader.processQueued { title, pct ->
+                setForeground(createForegroundInfo(title, pct))
+            }
+            Result.success()
+        } catch (ce: CancellationException) {
+            app.downloader.cancelRegistry.cancelAllActive()
+            throw ce
         }
-        return Result.success()
     }
 
     private fun ensureChannel() {
@@ -530,12 +727,26 @@ class DownloadWorker(
     }
 
     private fun createForegroundInfo(title: String, pct: Int): ForegroundInfo {
+        val openIntent = PendingIntent.getActivity(
+            applicationContext,
+            0,
+            Intent().setClassName(applicationContext, "dev.mandel.layer.pods.ui.MainActivity"),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val cancelIntent = PendingIntent.getBroadcast(
+            applicationContext,
+            1,
+            Intent(applicationContext, DownloadActionReceiver::class.java).setAction(ACTION_CANCEL_ALL),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
         val notif = NotificationCompat.Builder(applicationContext, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.stat_sys_download)
             .setContentTitle("Downloading")
             .setContentText(title)
+            .setContentIntent(openIntent)
             .setProgress(100, pct, pct == 0)
             .setOngoing(true)
+            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Cancel", cancelIntent)
             .build()
         return if (Build.VERSION.SDK_INT >= 29) {
             ForegroundInfo(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
@@ -545,6 +756,7 @@ class DownloadWorker(
     }
 
     companion object {
+        const val ACTION_CANCEL_ALL = "dev.mandel.layer.pods.ACTION_CANCEL_ALL_DOWNLOADS"
         private const val CHANNEL_ID = "pods_downloads"
         private const val NOTIF_ID = 4202
     }

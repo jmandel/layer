@@ -17,6 +17,7 @@ interface PodsController {
     val homeState: StateFlow<HomeState>
     val predictionsState: StateFlow<PredictionsState>
     val playbackState: StateFlow<PlaybackStateUi>
+    val downloadsState: StateFlow<DownloadsActivityState>
     val archivedFeeds: StateFlow<List<Feed>>
     val episodeDisplayPrefs: StateFlow<EpisodeDisplayPrefs>
     val sleepTimerPresets: StateFlow<List<Int>>
@@ -90,6 +91,16 @@ interface PodsController {
     fun enqueueDownloads(episodes: List<Pair<String, String>>)
     /** Immediately cancels an active or queued download (aborts OkHttp Call, resets state to NONE). */
     fun cancelDownload(feedId: String, episodeId: String)
+    /** Immediately cancels all active & queued downloads (aborts active OkHttp calls + clears queue). */
+    fun cancelAllDownloads()
+    /** Retries a single failed download (re-enqueues as MANUAL immediately). */
+    fun retryDownload(feedId: String, episodeId: String)
+    /** Retries all currently failed downloads (re-enqueues as MANUAL immediately). */
+    fun retryAllFailedDownloads()
+    /** Dismisses a single failed download back to NONE immediately. */
+    fun dismissFailedDownload(feedId: String, episodeId: String)
+    /** Dismisses all failed downloads back to NONE immediately. */
+    fun dismissAllFailedDownloads()
     /** Deletes downloads / cancels in-flight downloads, refusing to delete the file actively played by ExoPlayer. */
     fun deleteDownloads(episodes: List<Pair<String, String>>): DeleteDownloadsResult
     /** Count of played downloaded episodes for a feed (used to confirm "Immediately after play" auto-delete). */

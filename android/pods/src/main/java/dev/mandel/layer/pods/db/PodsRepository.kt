@@ -975,6 +975,47 @@ class PodsRepository(private val helper: PodsDbHelper) {
         notifyTables(tag)
     }
 
+    /**
+     * Batch-resets download state to NONE in a single SQLite transaction (emitting a single table change).
+     * When [onlyIfStates] is non-empty, only rows currently in those states are reset so concurrent
+     * re-enqueues or completed downloads are never clobbered.
+     */
+    fun clearDownloadStates(
+        episodes: List<Pair<String, String>>,
+        onlyIfStates: Collection<DownloadState> = emptyList(),
+    ): Int {
+        if (episodes.isEmpty()) return 0
+        var updated = 0
+        synchronized(lock) {
+            val d = db()
+            d.beginTransaction()
+            try {
+                val cv = ContentValues().apply {
+                    put("download_state", DownloadState.NONE.code)
+                    put("download_progress", 0f)
+                    putNull("local_path")
+                    put("download_origin", DownloadOrigin.NONE.wire)
+                }
+                val stateClause = if (onlyIfStates.isNotEmpty()) {
+                    " AND download_state IN (${onlyIfStates.joinToString(",") { it.code.toString() }})"
+                } else ""
+                for ((feedId, epId) in episodes) {
+                    updated += d.update(
+                        "episodes",
+                        cv,
+                        "feed_id = ? AND id = ?$stateClause",
+                        arrayOf(feedId, epId),
+                    )
+                }
+                d.setTransactionSuccessful()
+            } finally {
+                d.endTransaction()
+            }
+        }
+        if (updated > 0) notifyTables(TABLE_EPISODES)
+        return updated
+    }
+
     /** Promotes an AUTO_CACHE download to MANUAL so the predictive cache manager will never evict it. */
     fun pinDownload(feedId: String, episodeId: String): Boolean {
         val updated = synchronized(lock) {

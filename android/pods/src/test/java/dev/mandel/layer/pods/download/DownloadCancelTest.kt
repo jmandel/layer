@@ -222,4 +222,52 @@ class DownloadCancelTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun streamingDownloadEmitsByteProgressWithContentLength() {
+        val dir = Files.createTempDirectory("pods-dl-bytes-test").toFile()
+        try {
+            val part = File(dir, "f1_ep4.part")
+            val target = File(dir, "f1_ep4.audio")
+            val registry = DownloadCancelRegistry()
+            val payload = ByteArray(64 * 1024) { 0x2A }
+            var fakeClock = 0L
+            val byteTicks = mutableListOf<Triple<Long, Long, Float>>()
+
+            val callFactory = Call.Factory { req ->
+                FakeCancellableCall(
+                    req = req,
+                    contentLength = payload.size.toLong(),
+                    bodyFactory = { Buffer().write(payload) },
+                )
+            }
+
+            val result = executeCancellableDownload(
+                mediaId = "f1.ep4",
+                request = Request.Builder().url("https://cdn.example.com/ep4.mp3").build(),
+                callFactory = callFactory,
+                part = part,
+                target = target,
+                expectedSizeBytes = 0L,
+                cancelRegistry = registry,
+                progressIntervalMs = 100L,
+                clockMs = {
+                    fakeClock += 150L
+                    fakeClock
+                },
+                onProgressBytes = { downloaded, total, frac ->
+                    byteTicks += Triple(downloaded, total, frac)
+                },
+            )
+
+            assertTrue(result is CancellableDownloadResult.Completed)
+            assertTrue("Should emit initial + streaming byte ticks", byteTicks.size >= 2)
+            assertEquals(payload.size.toLong(), byteTicks.first().second)
+            assertEquals(payload.size.toLong(), byteTicks.last().first)
+            assertEquals(payload.size.toLong(), byteTicks.last().second)
+            assertEquals(1f, byteTicks.last().third, 0.001f)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
 }

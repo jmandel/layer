@@ -85,6 +85,20 @@ class PodsPlaybackService : MediaLibraryService() {
     private var sleepEndAtMs: Long? = null
     private var lastSavedAtMs: Long = 0L
 
+    private val expireUndoRunnable = Runnable {
+        if (lastSkippedCut != null && System.currentTimeMillis() - lastSkippedAtMs > UNDO_WINDOW_MS) {
+            lastSkippedCut = null
+            publishUiState()
+        }
+    }
+
+    private fun recordAdSkipForUndo(cut: AdCutSegment, nowMs: Long = System.currentTimeMillis()) {
+        lastSkippedCut = cut
+        lastSkippedAtMs = nowMs
+        main.removeCallbacks(expireUndoRunnable)
+        main.postDelayed(expireUndoRunnable, UNDO_WINDOW_MS + 50L)
+    }
+
     private val tickRunnable = object : Runnable {
         override fun run() {
             onPlaybackTick()
@@ -136,8 +150,9 @@ class PodsPlaybackService : MediaLibraryService() {
         val skipCtrl = AdSkipController(exoPlayer, adProcessor as? CrossfadeAudioProcessor).apply {
             setSkipListener { span ->
                 main.post {
-                    lastSkippedCut = AdCutSegment(span.startMs(), span.endMs(), span.rule ?: "Ad", if (span.provisional) 0.7f else 1f)
-                    lastSkippedAtMs = System.currentTimeMillis()
+                    recordAdSkipForUndo(
+                        AdCutSegment(span.startMs(), span.endMs(), span.rule ?: "Ad", if (span.provisional) 0.7f else 1f),
+                    )
                     publishUiState()
                 }
             }
@@ -840,8 +855,7 @@ class PodsPlaybackService : MediaLibraryService() {
             val rawPos = exoPlayer.currentPosition
             val hit = currentPlan.cutAtRaw(rawPos)
             if (hit != null && hit != undoBypassCut) {
-                lastSkippedCut = hit
-                lastSkippedAtMs = now
+                recordAdSkipForUndo(hit, now)
                 exoPlayer.seekTo(hit.endMs)
             } else if (undoBypassCut != null && rawPos >= undoBypassCut!!.endMs) {
                 undoBypassCut = null
@@ -901,6 +915,11 @@ class PodsPlaybackService : MediaLibraryService() {
 
         playingMediaIdSnapshot = if (playerIsPlaying) ep?.mediaId else null
 
+        val undoActive = lastSkippedCut != null && System.currentTimeMillis() - lastSkippedAtMs <= UNDO_WINDOW_MS
+        if (!undoActive && lastSkippedCut != null) {
+            lastSkippedCut = null
+        }
+
         val ui = PlaybackStateUi(
             episode = ep?.copy(positionMs = pos, programmeDurationMs = dur),
             feed = feed,
@@ -916,8 +935,8 @@ class PodsPlaybackService : MediaLibraryService() {
             adCutCount = currentPlan.cuts.size,
             adCutTotalMs = currentPlan.totalCutMs,
             adCutSegments = currentPlan.cuts,
-            canUndoAdSkip = lastSkippedCut != null,
-            lastSkippedAdLabel = lastSkippedCut?.label,
+            canUndoAdSkip = undoActive,
+            lastSkippedAdLabel = if (undoActive) lastSkippedCut?.label else null,
             error = errorMsg,
         )
         coordinator.updateFromService(

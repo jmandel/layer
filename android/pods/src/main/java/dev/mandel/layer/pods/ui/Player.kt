@@ -1,11 +1,21 @@
 package dev.mandel.layer.pods.ui
 
 import android.os.SystemClock
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.SizeTransform
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.indication
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -14,7 +24,6 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -28,20 +37,21 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.Backspace
-import androidx.compose.material.icons.automirrored.filled.QueueMusic
-import androidx.compose.material.icons.filled.Bedtime
-import androidx.compose.material.icons.filled.Check
-import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.Forward30
-import androidx.compose.material.icons.filled.Pause
-import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.Replay10
-import androidx.compose.material.icons.filled.Speed
-import androidx.compose.material.icons.automirrored.filled.Undo
+import androidx.compose.material.icons.automirrored.rounded.Backspace
+import androidx.compose.material.icons.automirrored.rounded.QueueMusic
+import androidx.compose.material.icons.rounded.Bedtime
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Forward30
+import androidx.compose.material.icons.rounded.Pause
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Replay10
+import androidx.compose.material.icons.rounded.Speed
+import androidx.compose.material.icons.automirrored.rounded.Undo
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -73,6 +83,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -81,6 +94,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import dev.mandel.layer.pods.model.Chapter
 import dev.mandel.layer.pods.model.Episode
@@ -122,67 +136,221 @@ fun rememberLivePosition(p: PlaybackStateUi): State<Long> {
 
 private fun PlaybackStateUi.duration(): Long = if (durationMs > 0) durationMs else episode?.effectiveDurationMs ?: 0L
 
+/** Width of [DeckTransport]: 48 dp, play 56 dp, 48 dp, and two 4 dp gaps. */
+private val TransportWidth = 160.dp
+
 /**
- * The one persistent bottom bar. Left-thumb first: the 52 dp ⏸/▶ sits at the
- * far left (a ring spins round it while a play is connecting, probing for ads
- * or buffering), then art + title + live status (tap opens the full player),
- * then −10 / +30 on the right — or a dismiss ✕ when paused/ended (P9).
+ * The persistent player deck, docked under every screen. Play sits dead centre
+ * (the two flanks have equal weight, whatever is in them), so either thumb
+ * reaches it and it never moves.
+ *
+ * Folded (<600 dp), two 48 dp rows: what's playing (tap opens the full
+ * player), then speed · −10 ⏯ +30 · sleep. Open or landscape: one 68 dp row,
+ * info left, transport centre, controls right.
+ *
+ * The flanks change with the moment: speed becomes Undo for the ~15 s after an
+ * ad skip, and folded, sleep gives way to dismiss once paused with no timer
+ * running (there's nothing left to put to sleep). Playback loading is the top
+ * hairline plus the status line, and nothing else. The dock in Root.kt owns
+ * the navigation bar inset.
  */
 @Composable
 fun MiniPlayer(a: Actions, p: PlaybackStateUi) {
     val ep = p.episode ?: return
-    // The live position is read only where it's drawn (hairline) or when the words change
-    // (a minute), so the bar doesn't recompose every frame while playing.
+    // The live position is read only where it's drawn (hairline), or derived into words that change
+    // once a minute or once a chapter, so the deck never recomposes per frame.
     val pos = rememberLivePosition(p)
     val dur = p.duration()
+    val chapters = p.chapters
+    val chapter by remember(pos, chapters) { derivedStateOf { Fmt.chapterTitleAt(chapters, pos.value) } }
+    val second = remember(pos) { derivedStateOf { pos.value / 1000L } }
+    val remaining by remember(second, dur) { derivedStateOf { Fmt.deckRemaining(second.value * 1000L, dur) } }
     val loading = Fmt.loading(p)
+    // ⏸ the moment Play is tapped (so Pause works mid-connect), ▶ the moment Pause is.
+    val playing = p.isPlaying || p.isLoading
     val canDismiss = !p.isPlaying && !p.isLoading && !p.isBuffering
-    val subtitle by remember(p, pos) { derivedStateOf { Fmt.miniSubtitle(p, pos.value, dur) } }
-    Surface(color = MaterialTheme.colorScheme.surfaceContainer, tonalElevation = 2.dp) {
-        Column(Modifier.navigationBarsPadding()) {
-            if (loading) Hairline(true, null, track = MaterialTheme.colorScheme.surfaceContainerHighest)
-            else ProgressHairline(pos, dur)
-            BoxWithConstraints(Modifier.fillMaxWidth()) {
-                val wide = maxWidth >= 500.dp
-                Row(
-                    Modifier.fillMaxWidth().height(64.dp).padding(start = 6.dp, end = 2.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    PlayPauseButton(a, p)
-                    Row(
-                        Modifier.weight(1f).fillMaxHeight().clip(RoundedCornerShape(12.dp))
-                            .clickable(onClickLabel = "Open player") { a.vm.overlay = Overlay.Player }
-                            .padding(horizontal = 6.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Artwork(ep.imageUrl, p.feed?.title ?: ep.showTitle, Modifier.fillMaxHeight().aspectRatio(1f), fallbackUrl = p.feed?.imageUrl)
-                        Spacer(Modifier.width(10.dp))
-                        Column(Modifier.weight(1f)) {
-                            Text(ep.title, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Text(
-                                subtitle, style = MaterialTheme.typography.bodyMedium,
-                                color = if (loading) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1, overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
-                            )
+    val undo = p.recentAdSkipActive
+    val sleeping = p.sleepTimerRemainingMs != null
+    val sleepLeft = Fmt.sleepCountdown(p.sleepTimerRemainingMs)
+    val subtitle = Fmt.deckSubtitle(p, chapter)
+    val show = p.feed?.title ?: ep.showTitle
+    val fontScale = LocalDensity.current.fontScale
+
+    Surface(color = MaterialTheme.colorScheme.surfaceContainer) {
+        BoxWithConstraints(Modifier.fillMaxWidth()) {
+            val width = maxWidth
+            if (width >= 600.dp) {
+                Row(Modifier.fillMaxWidth().height(68.dp).padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    DeckInfo(
+                        a, ep, show, p.feed?.imageUrl, subtitle, remaining, loading, art = 44.dp,
+                        modifier = Modifier.weight(1f).fillMaxHeight().padding(vertical = 4.dp).clip(RoundedCornerShape(16.dp)),
+                    )
+                    DeckTransport(a, playing)
+                    Row(Modifier.weight(1f), horizontalArrangement = Arrangement.End, verticalAlignment = Alignment.CenterVertically) {
+                        SpeedOrUndo(a, p.speed, undo, "Undo skip")
+                        SleepButton(a, sleepLeft, stacked = false)
+                        if (canDismiss) DismissButton(a)
+                    }
+                }
+            } else {
+                // What one flank has to itself; larger text needs more of it.
+                val flank = (width - 8.dp - TransportWidth) / 2
+                val undoLabel = if (flank >= 108.dp * fontScale) "Undo skip" else "Undo"
+                val showSleep = !canDismiss || sleeping
+                Column(Modifier.fillMaxWidth()) {
+                    DeckInfo(
+                        a, ep, show, p.feed?.imageUrl, subtitle, remaining, loading, art = 40.dp,
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                    )
+                    Row(Modifier.fillMaxWidth().height(48.dp).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) { SpeedOrUndo(a, p.speed, undo, undoLabel) }
+                        DeckTransport(a, playing)
+                        Row(Modifier.weight(1f), horizontalArrangement = Arrangement.End, verticalAlignment = Alignment.CenterVertically) {
+                            if (showSleep) SleepButton(a, sleepLeft, stacked = canDismiss && flank < 124.dp * fontScale)
+                            if (canDismiss) DismissButton(a)
                         }
-                    }
-                    if (!canDismiss || wide) {
-                        IconButton(onClick = { a.tick(); a.c.skipBackward() }) { Icon(Icons.Filled.Replay10, "Back 10 seconds") }
-                    }
-                    if (!canDismiss || wide || !ep.played) {
-                        IconButton(onClick = { a.tick(); a.c.skipForward() }) { Icon(Icons.Filled.Forward30, "Forward 30 seconds") }
-                    }
-                    if (canDismiss) {
-                        IconButton(onClick = { a.tick(); a.c.dismissMiniPlayer() }) { Icon(Icons.Filled.Close, "Dismiss player") }
                     }
                 }
             }
+            // Over the top edge rather than above it: the deck is 96 dp with both rows full 48 dp targets.
+            if (loading) Hairline(true, null, track = MaterialTheme.colorScheme.surfaceContainerHighest)
+            else ProgressHairline(pos, dur)
         }
     }
 }
 
-/** 2 dp progress over the bar; position is read in the draw phase only. */
+/** What's playing: art, title, one live line, time left. The whole area opens the full player. */
+@Composable
+private fun DeckInfo(
+    a: Actions, ep: Episode, show: String, showArt: String?, subtitle: String, remaining: String, loading: Boolean,
+    art: Dp, modifier: Modifier,
+) = Row(
+    modifier.clickable(role = Role.Button, onClickLabel = "Open player") { a.vm.overlay = Overlay.Player }
+        .padding(horizontal = 8.dp),
+    verticalAlignment = Alignment.CenterVertically,
+) {
+    Artwork(ep.imageUrl, show, Modifier.size(art), fallbackUrl = showArt)
+    Spacer(Modifier.width(10.dp))
+    Column(Modifier.weight(1f)) {
+        Text(ep.title, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text(
+            subtitle, style = MaterialTheme.typography.bodySmall,
+            color = if (loading) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1, overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+        )
+    }
+    if (remaining.isNotEmpty() && !loading) {
+        Spacer(Modifier.width(12.dp))
+        Text(
+            remaining, style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+            color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1,
+        )
+    }
+}
+
+/** −10, ⏯, +30: fixed width, so it stays centred between the flanks. */
+@Composable
+private fun DeckTransport(a: Actions, playing: Boolean) = Row(
+    Modifier.width(TransportWidth), horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically,
+) {
+    IconButton(onClick = { a.tick(); a.c.skipBackward(10_000L) }, modifier = Modifier.size(48.dp)) {
+        Icon(Icons.Rounded.Replay10, "Back 10 seconds", Modifier.size(28.dp))
+    }
+    PlayPauseButton(a, playing)
+    IconButton(onClick = { a.tick(); a.c.skipForward(30_000L) }, modifier = Modifier.size(48.dp)) {
+        Icon(Icons.Rounded.Forward30, "Forward 30 seconds", Modifier.size(28.dp))
+    }
+}
+
+/** The speed pill, which turns into Undo while an automatic ad skip can still be taken back. */
+@Composable
+private fun SpeedOrUndo(a: Actions, speed: Float, undo: Boolean, undoLabel: String) {
+    var open by remember { mutableStateOf(false) }
+    Box(contentAlignment = Alignment.Center) {
+        AnimatedContent(
+            targetState = undo,
+            transitionSpec = {
+                (fadeIn(tween(160)) + scaleIn(tween(160), initialScale = 0.92f)) togetherWith fadeOut(tween(90)) using SizeTransform(clip = false)
+            },
+            contentAlignment = Alignment.Center,
+            label = "speed or undo",
+        ) { canUndo ->
+            if (canUndo) DeckPill(
+                undoLabel, "Undo ad skip", MaterialTheme.colorScheme.tertiaryContainer, MaterialTheme.colorScheme.onTertiaryContainer,
+                icon = Icons.AutoMirrored.Rounded.Undo,
+            ) { a.tick(); a.c.undoLastAdSkip() }
+            else DeckPill(
+                Fmt.speed(speed), "Playback speed, ${Fmt.speed(speed)}",
+                MaterialTheme.colorScheme.surfaceContainerHighest, MaterialTheme.colorScheme.onSurfaceVariant,
+            ) { open = true }
+        }
+        // Outside the morph, so an ad skip doesn't snatch an open menu away.
+        SpeedMenu(a, speed, open) { open = false }
+    }
+}
+
+/**
+ * Sleep timer: a bare moon, or a tonal pill counting down while one runs.
+ * [stacked] puts the countdown under the moon in a plain 48 dp square, for a
+ * cover-screen flank that also holds dismiss.
+ */
+@Composable
+private fun SleepButton(a: Actions, left: String, stacked: Boolean) {
+    val open: () -> Unit = { a.tick(); a.vm.overlay = Overlay.SleepTimer }
+    val description = if (left.isEmpty()) "Sleep timer" else "Sleep timer, $left left"
+    when {
+        left.isEmpty() -> IconButton(onClick = open, modifier = Modifier.size(48.dp)) {
+            Icon(Icons.Rounded.Bedtime, description, Modifier.size(22.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        stacked -> Column(
+            Modifier.size(48.dp).clip(RoundedCornerShape(16.dp))
+                .clickable(role = Role.Button, onClick = open)
+                .semantics { contentDescription = description },
+            horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center,
+        ) {
+            Icon(Icons.Rounded.Bedtime, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.primary)
+            Text(
+                left, style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                color = MaterialTheme.colorScheme.primary, maxLines = 1, softWrap = false,
+            )
+        }
+        else -> DeckPill(
+            left, description, MaterialTheme.colorScheme.secondaryContainer, MaterialTheme.colorScheme.onSecondaryContainer,
+            icon = Icons.Rounded.Bedtime, onClick = open,
+        )
+    }
+}
+
+@Composable
+private fun DismissButton(a: Actions) = IconButton(onClick = { a.tick(); a.c.dismissMiniPlayer() }, modifier = Modifier.size(48.dp)) {
+    Icon(Icons.Rounded.Close, "Dismiss player", Modifier.size(22.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+}
+
+/** A 32 dp pill inside a 48 dp target. */
+@Composable
+private fun DeckPill(text: String, description: String, container: Color, content: Color, icon: ImageVector? = null, onClick: () -> Unit) = Box(
+    Modifier.heightIn(min = 48.dp).widthIn(min = 48.dp).clip(CircleShape)
+        .clickable(role = Role.Button, onClick = onClick)
+        .semantics { contentDescription = description },
+    contentAlignment = Alignment.Center,
+) {
+    Row(
+        Modifier.heightIn(min = 32.dp).clip(CircleShape).background(container).padding(horizontal = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (icon != null) {
+            Icon(icon, null, Modifier.size(16.dp), tint = content)
+            Spacer(Modifier.width(4.dp))
+        }
+        Text(
+            text, style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"),
+            color = content, maxLines = 1, softWrap = false,
+        )
+    }
+}
+
+/** 2 dp progress over the deck; position is read in the draw phase only. */
 @Composable
 private fun ProgressHairline(pos: State<Long>, dur: Long) {
     val fill = MaterialTheme.colorScheme.primary
@@ -194,16 +362,28 @@ private fun ProgressHairline(pos: State<Long>, dur: Long) {
 }
 
 /**
- * ⏸/▶ as a filled 44 dp disc in a 52 dp target. The glyph is what a tap does *now*:
- * it shows ⏸ the moment Play is tapped (so Pause works mid-connect) and ▶ the moment Pause is.
- * Loading progress is owned exclusively by the bar's single 2 dp hairline + status text.
+ * ⏸/▶ as a filled 56 × 44 dp pill in a 56 × 48 dp target. The glyph is what a tap does *now*.
+ * Loading progress is owned exclusively by the deck's single 2 dp hairline + status text.
  */
 @Composable
-private fun PlayPauseButton(a: Actions, p: PlaybackStateUi) {
-    val playing = p.isPlaying || p.isLoading
-    Box(Modifier.size(52.dp), contentAlignment = Alignment.Center) {
-        FilledIconButton(onClick = { a.togglePlayPause() }, modifier = Modifier.size(44.dp)) {
-            Icon(if (playing) Icons.Filled.Pause else Icons.Filled.PlayArrow, if (playing) "Pause" else "Play", Modifier.size(28.dp))
+private fun PlayPauseButton(a: Actions, playing: Boolean) {
+    // The whole box takes the tap; only the pill inside it ripples.
+    val touch = remember { MutableInteractionSource() }
+    Box(
+        Modifier.size(width = 56.dp, height = 48.dp)
+            .clickable(interactionSource = touch, indication = null, role = Role.Button) { a.togglePlayPause() },
+        contentAlignment = Alignment.Center,
+    ) {
+        Box(
+            Modifier.size(width = 56.dp, height = 44.dp).clip(CircleShape)
+                .background(MaterialTheme.colorScheme.primary)
+                .indication(touch, LocalIndication.current),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                if (playing) Icons.Rounded.Pause else Icons.Rounded.PlayArrow, if (playing) "Pause" else "Play",
+                Modifier.size(28.dp), tint = MaterialTheme.colorScheme.onPrimary,
+            )
         }
     }
 }
@@ -379,7 +559,7 @@ private fun Scrubber(a: Actions, p: PlaybackStateUi) {
                     onClick = { a.tick(); a.c.undoLastAdSkip() },
                     // The engine's label names its detector ("reservoir-free runs"); people just need to know an ad went by.
                     label = { Text("Ad skipped · Undo") },
-                    leadingIcon = { Icon(Icons.AutoMirrored.Filled.Undo, null, Modifier.size(18.dp)) },
+                    leadingIcon = { Icon(Icons.AutoMirrored.Rounded.Undo, null, Modifier.size(18.dp)) },
                 )
             }
         }
@@ -393,21 +573,45 @@ private fun currentChapter(chapters: List<Chapter>, pos: Long): Chapter? =
 private fun Transport(a: Actions, p: PlaybackStateUi) {
     Row(Modifier.fillMaxWidth().padding(vertical = 4.dp), horizontalArrangement = Arrangement.SpaceEvenly, verticalAlignment = Alignment.CenterVertically) {
         IconButton(onClick = { a.tick(); a.c.skipBackward() }, modifier = Modifier.size(64.dp)) {
-            Icon(Icons.Filled.Replay10, "Back 10 seconds", Modifier.size(36.dp))
+            Icon(Icons.Rounded.Replay10, "Back 10 seconds", Modifier.size(36.dp))
         }
         val playing = p.isPlaying || p.isLoading
         Box(Modifier.size(92.dp), contentAlignment = Alignment.Center) {
             FilledIconButton(onClick = { a.togglePlayPause() }, modifier = Modifier.size(80.dp)) {
-                Icon(if (playing) Icons.Filled.Pause else Icons.Filled.PlayArrow, if (playing) "Pause" else "Play", Modifier.size(44.dp))
+                Icon(if (playing) Icons.Rounded.Pause else Icons.Rounded.PlayArrow, if (playing) "Pause" else "Play", Modifier.size(44.dp))
             }
         }
         IconButton(onClick = { a.tick(); a.c.skipForward() }, modifier = Modifier.size(64.dp)) {
-            Icon(Icons.Filled.Forward30, "Forward 30 seconds", Modifier.size(36.dp))
+            Icon(Icons.Rounded.Forward30, "Forward 30 seconds", Modifier.size(36.dp))
         }
     }
 }
 
 private val SPEEDS = listOf(0.8f, 1.0f, 1.1f, 1.2f, 1.3f, 1.5f, 1.75f, 2.0f)
+
+/** The speeds, current one checked; anchored to whatever opened it (the deck's pill or the full player's chip). */
+@Composable
+private fun SpeedMenu(a: Actions, speed: Float, open: Boolean, onDismiss: () -> Unit) {
+    DropdownMenu(expanded = open, onDismissRequest = onDismiss) {
+        for (s in SPEEDS) {
+            val current = abs(s - speed) < 0.01f
+            DropdownMenuItem(
+                text = {
+                    Text(
+                        Fmt.speed(s), style = MaterialTheme.typography.bodyLarge.copy(fontFeatureSettings = "tnum"),
+                        fontWeight = if (current) FontWeight.SemiBold else FontWeight.Normal,
+                        color = if (current) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                    )
+                },
+                leadingIcon = {
+                    if (current) Icon(Icons.Rounded.Check, "Current speed", tint = MaterialTheme.colorScheme.primary)
+                    else Spacer(Modifier.size(24.dp))
+                },
+                onClick = { onDismiss(); a.tick(); a.c.setPlaybackSpeed(s) },
+            )
+        }
+    }
+}
 
 @Composable
 private fun Chips(
@@ -420,26 +624,30 @@ private fun Chips(
     Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally)) {
         Box {
             var open by remember { mutableStateOf(false) }
-            AssistChip(onClick = { open = true }, label = { Text(Fmt.speed(p.speed)) }, leadingIcon = { Icon(Icons.Filled.Speed, null, Modifier.size(18.dp)) })
-            DropdownMenu(open, { open = false }) {
-                for (s in SPEEDS) DropdownMenuItem(
-                    text = { Text(Fmt.speed(s), fontWeight = if (s == p.speed) FontWeight.SemiBold else FontWeight.Normal) },
-                    onClick = { open = false; a.c.setPlaybackSpeed(s) },
-                )
-            }
+            AssistChip(onClick = { open = true }, label = { Text(Fmt.speed(p.speed)) }, leadingIcon = { Icon(Icons.Rounded.Speed, null, Modifier.size(18.dp)) })
+            SpeedMenu(a, p.speed, open) { open = false }
         }
         val sleepLabel = p.sleepTimerRemainingMs?.let(Fmt::clock) ?: "Sleep"
         AssistChip(
             onClick = { a.tick(); onOpenSleep() },
             label = { Text(sleepLabel) },
-            leadingIcon = { Icon(Icons.Filled.Bedtime, null, Modifier.size(18.dp)) },
+            leadingIcon = { Icon(Icons.Rounded.Bedtime, null, Modifier.size(18.dp)) },
         )
         if (p.chapters.isNotEmpty()) AssistChip(
             onClick = onChapters,
             label = { Text(if (chaptersOpen) "Hide chapters" else "${p.chapters.size} chapters") },
-            leadingIcon = { Icon(Icons.AutoMirrored.Filled.QueueMusic, null, Modifier.size(18.dp)) },
+            leadingIcon = { Icon(Icons.AutoMirrored.Rounded.QueueMusic, null, Modifier.size(18.dp)) },
         )
     }
+}
+
+/** [SleepTimerSheet] opened from the player deck, over any screen; gone if the player is. */
+@Composable
+internal fun SleepTimerOverlay(a: Actions) {
+    val p by a.c.playbackState.collectAsState()
+    val ended = p.episode == null
+    LaunchedEffect(ended) { if (ended) a.dismiss() }
+    if (!ended) SleepTimerSheet(a = a, p = p, onDismiss = { a.dismiss() })
 }
 
 /**
@@ -448,7 +656,7 @@ private fun Chips(
  */
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class, ExperimentalFoundationApi::class)
 @Composable
-private fun SleepTimerSheet(a: Actions, p: PlaybackStateUi, onDismiss: () -> Unit) {
+internal fun SleepTimerSheet(a: Actions, p: PlaybackStateUi, onDismiss: () -> Unit) {
     val presets by a.c.sleepTimerPresets.collectAsState()
     var digits by remember { mutableStateOf("") }
     val parsed = SleepTimerKeypad.parseMinutes(digits)
@@ -549,7 +757,7 @@ private fun SleepTimerSheet(a: Actions, p: PlaybackStateUi, onDismiss: () -> Uni
                 ) {
                     KeypadIconKey(
                         modifier = Modifier.weight(1f),
-                        icon = Icons.AutoMirrored.Filled.Backspace,
+                        icon = Icons.AutoMirrored.Rounded.Backspace,
                         description = "Backspace",
                         enabled = digits.isNotEmpty(),
                         highlighted = false,
@@ -562,7 +770,7 @@ private fun SleepTimerSheet(a: Actions, p: PlaybackStateUi, onDismiss: () -> Uni
                     )
                     KeypadIconKey(
                         modifier = Modifier.weight(1f),
-                        icon = Icons.Filled.Check,
+                        icon = Icons.Rounded.Check,
                         description = "Start sleep timer",
                         enabled = parsed != null,
                         highlighted = true,
@@ -602,7 +810,7 @@ private fun SleepPresetChip(
             ),
     ) {
         Row(
-            modifier = Modifier.padding(start = 14.dp, end = if (removable) 6.dp else 14.dp),
+            modifier = Modifier.padding(start = 14.dp, end = if (removable) 0.dp else 14.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
@@ -612,17 +820,16 @@ private fun SleepPresetChip(
                 maxLines = 1,
             )
             if (removable) {
-                Spacer(Modifier.width(4.dp))
                 Box(
                     modifier = Modifier
-                        .size(32.dp)
+                        .size(48.dp)
                         .clip(RoundedCornerShape(16.dp))
                         .clickable(role = Role.Button, onClickLabel = "Remove $label") { onRemove() }
                         .semantics { contentDescription = "Remove $label preset" },
                     contentAlignment = Alignment.Center,
                 ) {
                     Icon(
-                        Icons.Filled.Close,
+                        Icons.Rounded.Close,
                         contentDescription = null,
                         modifier = Modifier.size(16.dp),
                         tint = MaterialTheme.colorScheme.onSecondaryContainer,
@@ -660,7 +867,7 @@ private fun KeypadKey(
 
 @Composable
 private fun KeypadIconKey(
-    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    icon: ImageVector,
     description: String,
     enabled: Boolean,
     highlighted: Boolean,
@@ -700,7 +907,7 @@ private fun Chapters(a: Actions, p: PlaybackStateUi) {
             val here = ch == cur
             Row(
                 Modifier.fillMaxWidth().heightIn(min = 48.dp)
-                    .background(if (here) MaterialTheme.colorScheme.secondaryContainer else androidx.compose.ui.graphics.Color.Transparent)
+                    .background(if (here) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent)
                     .clickable { a.tick(); a.c.seekTo(ch.startMs) }
                     .padding(horizontal = 24.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
