@@ -442,6 +442,13 @@ data class DownloadsActivityState(
         }
 }
 
+/**
+ * Single derived Layer mode shared across every UI surface (UX Manifesto §11):
+ * Layer being absent always wins over a remembered grant, and unchecked startup
+ * draws the calm standalone UI without flashing Layer prompts.
+ */
+enum class LayerSyncMode { STANDALONE, OFFERED, CONNECTED }
+
 data class LayerSyncState(
     val granted: Boolean = false,
     val available: Boolean = true,
@@ -449,7 +456,16 @@ data class LayerSyncState(
     val stale: Boolean = false,
     val lastOkAt: Long = 0L,
     val error: String? = null,
-)
+    val feedsSynced: Boolean = false,
+) {
+    val mode: LayerSyncMode
+        get() = when {
+            !available -> LayerSyncMode.STANDALONE
+            granted -> LayerSyncMode.CONNECTED
+            checked -> LayerSyncMode.OFFERED
+            else -> LayerSyncMode.STANDALONE
+        }
+}
 
 data class HomeState(
     val feeds: List<Feed> = emptyList(),
@@ -460,6 +476,7 @@ data class HomeState(
     val download: DownloadProgress = DownloadProgress(),
     val sync: LayerSyncState = LayerSyncState(),
     val totalFeedCount: Int = 0,
+    val layerCardDismissed: Boolean = false,
 )
 
 data class EpisodeDisplayPrefs(

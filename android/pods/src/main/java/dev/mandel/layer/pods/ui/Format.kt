@@ -12,6 +12,7 @@ import dev.mandel.layer.pods.model.EpisodeDisplayPrefs
 import dev.mandel.layer.pods.model.Feed
 import dev.mandel.layer.pods.model.FeedSortMode
 import dev.mandel.layer.pods.model.HomeState
+import dev.mandel.layer.pods.model.LayerSyncMode
 import dev.mandel.layer.pods.model.LayerSyncState
 import dev.mandel.layer.pods.model.PlaybackStateUi
 import dev.mandel.layer.pods.model.PredictedEpisode
@@ -753,7 +754,7 @@ object Fmt {
                 ).joinToString(" · ") + if (r.total <= 0 && r.currentTitle.isNullOrBlank()) "…" else "",
                 busy = true,
             )
-            s.granted && s.stale -> HomeStatus(
+            s.mode == LayerSyncMode.CONNECTED && s.stale -> HomeStatus(
                 "Layer sync offline · last synced " + if (s.lastOkAt <= 0L) "never" else ago(s.lastOkAt, now, zone).let {
                     if (it == "now") "just now" else if (now - s.lastOkAt < 7 * DAY) "$it ago" else it
                 },
@@ -857,8 +858,8 @@ object Fmt {
             (if (totalBytes > 0L) " (${bytes(totalBytes)})" else "") + " across shows using defaults."
 
     /**
-     * Quiet Layer sync status for App Settings: shows a one-tap action ONLY when
-     * Layer access isn't granted or sync errored/went stale (UX Manifesto §6).
+     * Quiet sync status for App Settings: derives strictly from [LayerSyncState.mode] so standalone
+     * phones read calmly ("Saved on this phone") and one-tap actions appear only when useful (UX Manifesto §6, §11).
      */
     fun layerSyncStatus(sync: LayerSyncState, now: Long, zone: ZoneId = ZoneId.systemDefault()): LayerSyncStatusUi {
         val lastSynced = if (sync.lastOkAt > 0L) {
@@ -868,31 +869,33 @@ object Fmt {
                 else it
             }
         } else null
-        return when {
-            !sync.available -> LayerSyncStatusUi(
+        return when (sync.mode) {
+            LayerSyncMode.STANDALONE -> LayerSyncStatusUi(
+                title = "Saved on this phone",
+                detail = "Shows, progress and downloads",
+            )
+            LayerSyncMode.OFFERED -> LayerSyncStatusUi(
                 title = "Layer sync",
-                detail = "Install Layer to sync subscriptions and listening progress across devices",
+                detail = "Sync shows and progress across devices",
+                action = "Connect",
             )
-            !sync.granted -> LayerSyncStatusUi(
-                title = "Layer sync",
-                detail = "Sync subscriptions and listening progress across devices",
-                action = "Allow",
-            )
-            sync.error != null -> LayerSyncStatusUi(
-                title = "Layer sync paused",
-                detail = fetchError(sync.error),
-                action = "Retry",
-                isError = true,
-            )
-            sync.stale -> LayerSyncStatusUi(
-                title = "Layer sync · offline",
-                detail = if (lastSynced != null) "Last synced $lastSynced" else "Waiting for Layer",
-                action = "Retry",
-            )
-            else -> LayerSyncStatusUi(
-                title = "Layer sync · active",
-                detail = if (lastSynced != null) "Synced via Layer · $lastSynced" else "Synced via Layer",
-            )
+            LayerSyncMode.CONNECTED -> when {
+                sync.error != null -> LayerSyncStatusUi(
+                    title = "Layer sync problem",
+                    detail = fetchError(sync.error),
+                    action = "Retry",
+                    isError = true,
+                )
+                sync.stale -> LayerSyncStatusUi(
+                    title = "Layer sync offline",
+                    detail = if (lastSynced != null) "Last synced $lastSynced" else "Not synced yet",
+                    action = "Retry",
+                )
+                else -> LayerSyncStatusUi(
+                    title = "Layer sync",
+                    detail = if (lastSynced != null) "Last synced $lastSynced" else "Connected",
+                )
+            }
         }
     }
 }

@@ -142,6 +142,10 @@ interface PodsController {
     fun requestLayerAccess()
     /** Background-thread check: true if Layer already grants `antennapod.` access (no prompt needed). */
     fun hasLayerAccessNow(): Boolean = false
+    /** Re-probes whether Layer is installed (off-main) and seamlessly attaches/detaches sync. */
+    fun refreshLayerAvailability() {}
+    /** Dismisses the optional Home Layer connect card permanently (Settings always keeps Connect). */
+    fun dismissLayerCard() {}
     fun triggerLayerSync()
     fun openLayerAccessIntent(): Intent
     fun openLayerTrash(activity: Activity)

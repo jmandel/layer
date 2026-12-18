@@ -49,6 +49,7 @@ import androidx.compose.material.icons.automirrored.rounded.Sort
 import androidx.compose.material.icons.automirrored.rounded.ViewList
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.GridView
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.CircularProgressIndicator
@@ -96,6 +97,7 @@ import dev.mandel.layer.pods.model.Feed
 import dev.mandel.layer.pods.model.FeedSortMode
 import dev.mandel.layer.pods.model.FeedViewMode
 import dev.mandel.layer.pods.model.HomeState
+import dev.mandel.layer.pods.model.LayerSyncMode
 import dev.mandel.layer.pods.model.PredictionsState
 import dev.mandel.layer.pods.model.SearchFilter
 import dev.mandel.layer.pods.model.SearchResults
@@ -396,7 +398,7 @@ private fun FeedsPane(a: Actions, home: HomeState, now: Long, bottom: PaddingVal
     if (home.feeds.isEmpty()) {
         LazyColumn(contentPadding = bottom, modifier = Modifier.fillMaxSize()) {
             item(key = "welcome", contentType = "welcome") {
-                Welcome(a, home, Modifier.fillMaxWidth().fillParentMaxHeight(0.75f))
+                Welcome(a, home, Modifier.fillMaxWidth())
             }
         }
         return
@@ -417,7 +419,7 @@ private fun FeedsPane(a: Actions, home: HomeState, now: Long, bottom: PaddingVal
             vm.feedList.scrollToItem(0)
         }
     }
-    val showAccess = home.sync.checked && !home.sync.granted && home.sync.available
+    val showAccess = home.sync.mode == LayerSyncMode.OFFERED && !home.layerCardDismissed
     val pullState = rememberPullToRefreshState()
     PullToRefreshBox(
         isRefreshing = home.refresh.active,
@@ -500,12 +502,14 @@ private fun FeedTile(a: Actions, f: Feed, modifier: Modifier = Modifier, active:
     }
 }
 
-/** First run: no shows yet. One tap connects Layer to sync shows across devices. */
+/**
+ * First run (or all shows archived): warm, complete standalone layout anchored from the top so
+ * optional Layer status arriving below never shifts the title or primary actions (UX Manifesto §3, §11).
+ */
 @Composable
 private fun Welcome(a: Actions, home: HomeState, modifier: Modifier = Modifier) = Column(
-    modifier.padding(horizontal = 32.dp, vertical = 24.dp),
+    modifier.padding(start = 32.dp, end = 32.dp, top = 56.dp, bottom = 24.dp),
     horizontalAlignment = Alignment.CenterHorizontally,
-    verticalArrangement = Arrangement.Center,
 ) {
     Text(
         "Your shows, without the ads",
@@ -515,46 +519,96 @@ private fun Welcome(a: Actions, home: HomeState, modifier: Modifier = Modifier) 
     )
     Spacer(Modifier.height(8.dp))
     Text(
-        if (home.sync.available) "Pods syncs your subscriptions, positions, and played episodes automatically through Layer across your devices."
-        else "Layer isn't on this phone. Import an OPML export (or feeds.tsv), or add a show by its feed address.",
+        "Add a show by its feed address, or bring your shows from another podcast app.",
         style = MaterialTheme.typography.bodyMedium,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
         textAlign = TextAlign.Center,
         modifier = Modifier.fillMaxWidth(),
     )
-    Spacer(Modifier.height(20.dp))
-    if (home.sync.available && home.sync.checked && !home.sync.granted) {
-        FilledTonalButton(onClick = { a.act.requestLayer() }, modifier = Modifier.widthIn(max = 320.dp).fillMaxWidth()) {
-            Text("Connect Layer")
+    Spacer(Modifier.height(24.dp))
+    val buttonModifier = Modifier.widthIn(max = 320.dp).fillMaxWidth().heightIn(min = 48.dp)
+    FilledTonalButton(onClick = { a.vm.overlay = Overlay.AddByUrl }, modifier = buttonModifier) {
+        Text("Add by URL")
+    }
+    Spacer(Modifier.height(10.dp))
+    OutlinedButton(onClick = { a.act.startOpmlImport() }, modifier = buttonModifier) {
+        Text("Import OPML")
+    }
+    if (home.archivedCount > 0) {
+        Spacer(Modifier.height(6.dp))
+        TextButton(onClick = { a.vm.openArchived() }) {
+            Text("View archived shows")
         }
-        Spacer(Modifier.height(10.dp))
     }
-    if (home.sync.granted) {
-        CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 2.5.dp)
-        Spacer(Modifier.height(10.dp))
-        Text(
-            "Waiting for your shows to arrive from Layer…",
-            style = MaterialTheme.typography.bodyMedium,
-            textAlign = TextAlign.Center,
-            modifier = Modifier.fillMaxWidth(),
-        )
-        Spacer(Modifier.height(14.dp))
-    }
-    Row(horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally)) {
-        OutlinedButton(onClick = { a.act.startOpmlImport() }) { Text("Import OPML") }
-        OutlinedButton(onClick = { a.vm.overlay = Overlay.AddByUrl }) { Text("Add by URL") }
+    when (home.sync.mode) {
+        LayerSyncMode.STANDALONE -> {}
+        LayerSyncMode.OFFERED -> {
+            Spacer(Modifier.height(24.dp))
+            Text(
+                "Already use Layer? Your shows and progress can sync here.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Spacer(Modifier.height(4.dp))
+            TextButton(onClick = { a.act.requestLayer() }) {
+                Text("Connect Layer")
+            }
+        }
+        LayerSyncMode.CONNECTED -> {
+            Spacer(Modifier.height(24.dp))
+            when {
+                home.sync.stale || home.sync.error != null -> Text(
+                    "Can't reach Layer sync right now. You can still add shows here.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                !home.sync.feedsSynced -> {
+                    CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        "Getting your shows from Layer…",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+                else -> Text(
+                    "No shows in Layer yet. Shows you add here will sync.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        }
     }
 }
 
-/** Shows are here (imported) but positions don't sync yet. */
+/** Optional Layer connect card when Layer is installed but not yet connected; stays dismissed once closed. */
 @Composable
 private fun AccessCard(a: Actions, modifier: Modifier) = OutlinedCard(modifier.fillMaxWidth()) {
-    Row(Modifier.padding(start = 16.dp, end = 8.dp, top = 8.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+    Row(Modifier.padding(start = 16.dp, end = 4.dp, top = 4.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
         Text(
-            "Sync subscriptions and listening progress across devices", style = MaterialTheme.typography.bodyMedium,
+            "Sync shows and progress with Layer",
+            style = MaterialTheme.typography.bodyMedium,
             modifier = Modifier.weight(1f),
         )
-        TextButton(onClick = { a.act.requestLayer() }) { Text("Allow") }
+        TextButton(onClick = { a.act.requestLayer() }) { Text("Connect") }
+        IconButton(
+            onClick = {
+                a.tick()
+                a.c.dismissLayerCard()
+                a.snack("You can connect Layer anytime in Settings")
+            },
+            modifier = Modifier.size(48.dp),
+        ) {
+            Icon(Icons.Rounded.Close, "Dismiss", tint = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
     }
 }
 

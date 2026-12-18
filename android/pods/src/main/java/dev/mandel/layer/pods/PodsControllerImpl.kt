@@ -94,6 +94,7 @@ class PodsControllerImpl(
             sortMode = localPrefs.feedSortMode,
             viewMode = localPrefs.feedViewMode,
             sync = layerSync.state.value,
+            layerCardDismissed = localPrefs.layerCardDismissed,
         ),
     )
     override val homeState: StateFlow<HomeState> = _homeState.asStateFlow()
@@ -1568,6 +1569,15 @@ class PodsControllerImpl(
 
     override fun hasLayerAccessNow(): Boolean = layerSync.hasGrantNow()
 
+    override fun refreshLayerAvailability() {
+        layerSync.refreshAvailability()
+    }
+
+    override fun dismissLayerCard() {
+        localPrefs.layerCardDismissed = true
+        _homeState.update { it.copy(layerCardDismissed = true) }
+    }
+
     override fun triggerLayerSync() {
         layerSync.schedulePass(delayMs = 0L)
     }
@@ -1581,7 +1591,7 @@ class PodsControllerImpl(
     override fun attachSession(activity: Activity): LayerSession =
         LayerSession(
             activity = activity,
-            colls = listOf(Keys.COLL_FEED, Keys.COLL_USAGE, Keys.COLL_FEEDPREF),
+            colls = listOf(Keys.COLL_FEED, Keys.COLL_USAGE, Keys.COLL_FEEDPREF, Keys.COLL_DEFAULTS),
             onStatus = { _ -> layerSync.schedulePass(delayMs = 300L) },
             onChange = { layerSync.schedulePass(delayMs = 300L) },
         )

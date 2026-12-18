@@ -132,9 +132,19 @@ class LayerClient(ctx: Context) {
     }
 
     companion object {
+        const val LAYER_PACKAGE = "dev.mandel.layer"
+
+        /**
+         * Fast PackageManager check for whether the Layer provider (`dev.mandel.layer`) is installed
+         * on this device, without touching Binder IPC to Layer or waking its process.
+         */
+        fun isAvailable(ctx: Context): Boolean = runCatching {
+            ctx.applicationContext.packageManager.resolveContentProvider(AUTHORITY, 0) != null
+        }.getOrDefault(false)
+
         /** Opens the layer app's Trash, filtered to [colls]. Prefer [openTrash]. */
         fun trashIntent(colls: List<String>): android.content.Intent = android.content.Intent()
-            .setClassName("dev.mandel.layer", "dev.mandel.layer.TrashActivity")
+            .setClassName(LAYER_PACKAGE, "dev.mandel.layer.TrashActivity")
             .putExtra("colls", colls.joinToString(","))
 
         /**

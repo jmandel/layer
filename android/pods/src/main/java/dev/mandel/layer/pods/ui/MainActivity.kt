@@ -49,6 +49,11 @@ class MainActivity : ComponentActivity() {
         setContent { PodsTheme { PodsRoot(this) } }
     }
 
+    override fun onResume() {
+        super.onResume()
+        controller.refreshLayerAvailability()
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         handle(intent)
@@ -126,14 +131,14 @@ class MainActivity : ComponentActivity() {
             }
             val r = runCatching { controller.requestLayerAccess() }
             main.post {
-                r.onFailure { vm.snack = Snack("Layer isn't available: ${it.message}") }
+                r.onFailure { vm.snack = Snack("Couldn't open Layer") }
                 r.onSuccess {
                     try {
                         startActivity(controller.openLayerAccessIntent())
                     } catch (_: ActivityNotFoundException) {
-                        vm.snack = Snack("Install the Layer app to sync across devices")
-                    } catch (e: Exception) {
-                        vm.snack = Snack("Couldn't open Layer: ${e.message}")
+                        vm.snack = Snack("Layer isn't on this phone")
+                    } catch (_: Exception) {
+                        vm.snack = Snack("Couldn't open Layer")
                     }
                 }
             }
@@ -141,7 +146,7 @@ class MainActivity : ComponentActivity() {
     }
 
     fun openTrash() = runCatching { controller.openLayerTrash(this) }
-        .onFailure { vm.snack = Snack("Couldn't open Trash: ${it.message}") }
+        .onFailure { vm.snack = Snack("Couldn't open Trash") }
 
     /**
      * Debug builds: a feeds file pushed to `files/import-feeds.{tsv,opml}`

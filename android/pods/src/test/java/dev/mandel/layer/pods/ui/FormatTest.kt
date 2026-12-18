@@ -12,6 +12,7 @@ import dev.mandel.layer.pods.model.DownloadOrigin
 import dev.mandel.layer.pods.model.FeedSortMode
 import dev.mandel.layer.pods.model.FeedViewMode
 import dev.mandel.layer.pods.model.HomeState
+import dev.mandel.layer.pods.model.LayerSyncMode
 import dev.mandel.layer.pods.model.PlaybackStateUi
 import dev.mandel.layer.pods.model.LayerSyncState
 import dev.mandel.layer.pods.model.PredictedEpisode
@@ -323,14 +324,23 @@ class FormatTest {
         val imported = HomeState(feeds = (1..79).map { feed.copy(id = "f$it") })
         assertEquals(null, Fmt.homeStatus(imported, now, zone))
 
-        // Whole-app Layer sync offline DOES show quietly
+        // Whole-app Layer sync offline DOES show quietly when connected
         assertEquals(
             HomeStatus("Layer sync offline · last synced 2 h ago"),
-            Fmt.homeStatus(home.copy(sync = LayerSyncState(granted = true, stale = true, lastOkAt = now - 2 * hour)), now, zone),
+            Fmt.homeStatus(home.copy(sync = LayerSyncState(granted = true, available = true, checked = true, stale = true, lastOkAt = now - 2 * hour)), now, zone),
         )
         assertEquals(
             HomeStatus("Layer sync offline · last synced Dec 2"),
-            Fmt.homeStatus(home.copy(sync = LayerSyncState(granted = true, stale = true, lastOkAt = now - 15 * day)), now, zone),
+            Fmt.homeStatus(home.copy(sync = LayerSyncState(granted = true, available = true, checked = true, stale = true, lastOkAt = now - 15 * day)), now, zone),
+        )
+        // When Layer is absent (even with a remembered grant) or not connected, NEVER show "Layer sync offline"!
+        assertEquals(
+            null,
+            Fmt.homeStatus(home.copy(sync = LayerSyncState(granted = true, available = false, checked = true, stale = true, lastOkAt = now - 2 * hour, error = "offline")), now, zone),
+        )
+        assertEquals(
+            null,
+            Fmt.homeStatus(home.copy(sync = LayerSyncState(granted = false, available = true, checked = true, stale = true, lastOkAt = now - 2 * hour)), now, zone),
         )
 
         // Transient snackbar copy triggers ONLY when every single feed in a manual refresh failed
@@ -627,24 +637,44 @@ class FormatTest {
         assertEquals(Triple(null, null, "hard fork"), dev.mandel.layer.pods.db.PodsRepository.parseSeasonEpisodeQuery("hard fork"))
     }
 
+    @Test fun layerSyncModeDerivesConsistentlyAcrossAllStates() {
+        // Absent Layer ALWAYS wins over a remembered grant or stale state
+        assertEquals(LayerSyncMode.STANDALONE, LayerSyncState(granted = true, available = false, checked = true, stale = true).mode)
+        assertEquals(LayerSyncMode.STANDALONE, LayerSyncState(granted = false, available = false, checked = true).mode)
+        // Unchecked startup without prior grant draws calm standalone UI (zero Frame-0 jump)
+        assertEquals(LayerSyncMode.STANDALONE, LayerSyncState(granted = false, available = true, checked = false).mode)
+        // Installed + checked + not yet granted -> OFFERED
+        assertEquals(LayerSyncMode.OFFERED, LayerSyncState(granted = false, available = true, checked = true).mode)
+        // Installed + granted -> CONNECTED
+        assertEquals(LayerSyncMode.CONNECTED, LayerSyncState(granted = true, available = true, checked = true).mode)
+        assertEquals(LayerSyncMode.CONNECTED, LayerSyncState(granted = true, available = true, checked = false).mode)
+    }
+
     @Test fun layerSyncStatusIsQuietWhenHealthyAndActionableOnlyWhenNeeded() {
-        val active = Fmt.layerSyncStatus(LayerSyncState(granted = true, available = true, lastOkAt = now - 5 * min), now, zone)
-        assertEquals(LayerSyncStatusUi("Layer sync · active", "Synced via Layer · 5 min ago", action = null, isError = false), active)
+        val active = Fmt.layerSyncStatus(LayerSyncState(granted = true, available = true, checked = true, lastOkAt = now - 5 * min), now, zone)
+        assertEquals(LayerSyncStatusUi("Layer sync", "Last synced 5 min ago", action = null, isError = false), active)
 
-        val activeFirst = Fmt.layerSyncStatus(LayerSyncState(granted = true, available = true, lastOkAt = 0L), now, zone)
-        assertEquals(LayerSyncStatusUi("Layer sync · active", "Synced via Layer", action = null, isError = false), activeFirst)
+        val activeFirst = Fmt.layerSyncStatus(LayerSyncState(granted = true, available = true, checked = true, lastOkAt = 0L), now, zone)
+        assertEquals(LayerSyncStatusUi("Layer sync", "Connected", action = null, isError = false), activeFirst)
 
-        val ungranted = Fmt.layerSyncStatus(LayerSyncState(granted = false, available = true), now, zone)
-        assertEquals(LayerSyncStatusUi("Layer sync", "Sync subscriptions and listening progress across devices", action = "Allow"), ungranted)
+        val ungranted = Fmt.layerSyncStatus(LayerSyncState(granted = false, available = true, checked = true), now, zone)
+        assertEquals(LayerSyncStatusUi("Layer sync", "Sync shows and progress across devices", action = "Connect"), ungranted)
 
-        val unavailable = Fmt.layerSyncStatus(LayerSyncState(granted = false, available = false), now, zone)
-        assertEquals(null, unavailable.action)
+        val unavailable = Fmt.layerSyncStatus(LayerSyncState(granted = false, available = false, checked = true), now, zone)
+        assertEquals(LayerSyncStatusUi("Saved on this phone", "Shows, progress and downloads", action = null, isError = false), unavailable)
 
-        val errored = Fmt.layerSyncStatus(LayerSyncState(granted = true, available = true, error = "java.io.IOException: timeout"), now, zone)
-        assertEquals(LayerSyncStatusUi("Layer sync paused", "The server took too long to respond", action = "Retry", isError = true), errored)
+        // Remembered grant after Layer uninstall STILL reads calmly as standalone!
+        val uninstalledAfterGrant = Fmt.layerSyncStatus(LayerSyncState(granted = true, available = false, checked = true, stale = true, error = "boom"), now, zone)
+        assertEquals(LayerSyncStatusUi("Saved on this phone", "Shows, progress and downloads", action = null, isError = false), uninstalledAfterGrant)
 
-        val stale = Fmt.layerSyncStatus(LayerSyncState(granted = true, available = true, stale = true, lastOkAt = now - 2 * hour), now, zone)
-        assertEquals(LayerSyncStatusUi("Layer sync · offline", "Last synced 2 h ago", action = "Retry", isError = false), stale)
+        val errored = Fmt.layerSyncStatus(LayerSyncState(granted = true, available = true, checked = true, error = "java.io.IOException: timeout"), now, zone)
+        assertEquals(LayerSyncStatusUi("Layer sync problem", "The server took too long to respond", action = "Retry", isError = true), errored)
+
+        val stale = Fmt.layerSyncStatus(LayerSyncState(granted = true, available = true, checked = true, stale = true, lastOkAt = now - 2 * hour), now, zone)
+        assertEquals(LayerSyncStatusUi("Layer sync offline", "Last synced 2 h ago", action = "Retry", isError = false), stale)
+
+        val staleNever = Fmt.layerSyncStatus(LayerSyncState(granted = true, available = true, checked = true, stale = true, lastOkAt = 0L), now, zone)
+        assertEquals(LayerSyncStatusUi("Layer sync offline", "Not synced yet", action = "Retry", isError = false), staleNever)
     }
 
     @Test fun pausedAutoRefreshShowsUpdatesPausedAndNeverErrors() {

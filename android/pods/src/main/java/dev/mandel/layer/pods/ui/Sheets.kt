@@ -44,6 +44,7 @@ import androidx.compose.material.icons.rounded.CloudOff
 import androidx.compose.material.icons.rounded.FileOpen
 import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.OfflineBolt
+import androidx.compose.material.icons.rounded.Smartphone
 import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material.icons.rounded.SyncProblem
 import androidx.compose.material3.AlertDialog
@@ -134,6 +135,7 @@ import dev.mandel.layer.pods.model.AutoDeletePolicy
 import dev.mandel.layer.pods.model.DownloadState
 import dev.mandel.layer.pods.model.Episode
 import dev.mandel.layer.pods.model.FeedPrefs
+import dev.mandel.layer.pods.model.LayerSyncMode
 import dev.mandel.layer.pods.model.PredictiveCacheStatus
 import dev.mandel.layer.pods.model.UserAgentMode
 import dev.mandel.layer.pods.widget.PodsShortcuts
@@ -437,7 +439,7 @@ private fun ThisShowContent(a: Actions, s: ShowDetailState, prefs: FeedPrefs, de
         a.dismiss()
     }
     if (s.feed.archived) SheetItem(Icons.Rounded.Unarchive, "Unarchive") { a.c.setFeedArchived(feedId, false); a.dismiss() }
-    else SheetItem(Icons.Rounded.Archive, "Archive", "Hide from the list; keeps syncing") {
+    else SheetItem(Icons.Rounded.Archive, "Archive", "Hide this show and stop checking for new episodes") {
         a.c.setFeedArchived(feedId, true)
         a.dismiss()
         a.vm.onFeedRemoved(feedId)
@@ -853,7 +855,7 @@ fun AppSettingsSheet(a: Actions, focusSmartCache: Boolean = false) {
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.weight(1f),
                 )
-                if (home.sync.available) {
+                if (home.sync.mode != LayerSyncMode.STANDALONE) {
                     TextButton(onClick = { a.dismiss(); a.act.openTrash() }) {
                         Text("Trash")
                     }
@@ -877,16 +879,18 @@ private fun DownloadsItem(a: Actions) {
 @Composable
 private fun LayerSyncStatusRow(a: Actions, sync: dev.mandel.layer.pods.model.LayerSyncState, now: Long) {
     val st = Fmt.layerSyncStatus(sync, now)
-    val icon = when {
-        !sync.available -> Icons.Rounded.CloudOff
-        !sync.granted -> Icons.Rounded.Sync
-        st.isError -> Icons.Rounded.SyncProblem
-        sync.stale -> Icons.Rounded.CloudOff
-        else -> Icons.Rounded.CloudDone
+    val icon = when (sync.mode) {
+        LayerSyncMode.STANDALONE -> Icons.Rounded.Smartphone
+        LayerSyncMode.OFFERED -> Icons.Rounded.Sync
+        LayerSyncMode.CONNECTED -> when {
+            st.isError -> Icons.Rounded.SyncProblem
+            sync.stale -> Icons.Rounded.CloudOff
+            else -> Icons.Rounded.CloudDone
+        }
     }
     val tint = when {
         st.isError -> MaterialTheme.colorScheme.error
-        sync.granted && !sync.stale -> MaterialTheme.colorScheme.primary
+        sync.mode == LayerSyncMode.CONNECTED && !sync.stale -> MaterialTheme.colorScheme.primary
         else -> MaterialTheme.colorScheme.onSurfaceVariant
     }
     Row(
@@ -910,7 +914,7 @@ private fun LayerSyncStatusRow(a: Actions, sync: dev.mandel.layer.pods.model.Lay
             TextButton(onClick = {
                 a.tick()
                 a.dismiss()
-                if (!sync.granted) a.act.requestLayer()
+                if (sync.mode == LayerSyncMode.OFFERED) a.act.requestLayer()
                 else a.c.triggerLayerSync()
             }) {
                 Text(actionLabel)

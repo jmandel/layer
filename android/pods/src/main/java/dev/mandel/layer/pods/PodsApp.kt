@@ -1,6 +1,12 @@
 package dev.mandel.layer.pods
 
 import android.app.Application
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.os.Build
+import dev.mandel.layer.client.LayerClient
 import dev.mandel.layer.pods.db.PodsLocalPrefs
 import dev.mandel.layer.pods.db.PodsRepository
 import dev.mandel.layer.pods.download.EpisodeDownloader
@@ -127,6 +133,34 @@ class PodsApp : Application(), PodsController.Provider {
 
         // All SQLite, WorkManager, and Layer Binder startup runs off-main inside controllerImpl's
         // two-phase startup so Application.onCreate() completes in a few milliseconds.
+        registerLayerPackageWatcher()
         PodsWidgets.install(this)
+    }
+
+    /**
+     * Watches for `dev.mandel.layer` being installed or uninstalled while Pods is alive so Pods
+     * upgrades to synced mode (or returns cleanly to standalone) without requiring a restart.
+     */
+    private fun registerLayerPackageWatcher() {
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_PACKAGE_ADDED)
+            addAction(Intent.ACTION_PACKAGE_REMOVED)
+            addAction(Intent.ACTION_PACKAGE_REPLACED)
+            addDataScheme("package")
+        }
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                if (intent?.data?.schemeSpecificPart == LayerClient.LAYER_PACKAGE) {
+                    layerSync.refreshAvailability()
+                }
+            }
+        }
+        runCatching {
+            if (Build.VERSION.SDK_INT >= 33) {
+                registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                registerReceiver(receiver, filter)
+            }
+        }
     }
 }

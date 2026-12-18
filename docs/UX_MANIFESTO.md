@@ -324,6 +324,30 @@ before deploying.
       lists, typography legibility, and interactive prominence visually — and
       iterate until zero optical flaws remain.
 
+## 11. Layer is an optional companion
+
+Apps with their own local data, such as Pods, are complete without Layer.
+When Layer is there, they use it. When it isn't, nothing looks missing,
+broken or unfinished.
+
+*Lessons:*
+- Pods' first-run screen opened with "Layer isn't on this phone", so a
+  working podcast app introduced itself with a fault.
+- Pods remembered its Layer grant after Layer was uninstalled, so an empty
+  Home waited forever for shows that could not arrive.
+
+- [ ] Every core task works without Layer. Local writes never wait for it.
+- [ ] Without Layer, the UI has no install prompt, warning, error tint or
+      dead button. Settings says where the data lives, in neutral words.
+- [ ] Derive one mode (standalone, offered, connected) and use it on every
+      surface. Layer being absent overrides a remembered grant.
+- [ ] Until Layer has been checked, draw the standalone UI. Layer may add to
+      that layout but never moves or replaces what is already there.
+- [ ] Offer to connect at most once outside first run, in a card that stays
+      dismissed. Settings always keeps the way back.
+- [ ] Test Layer absent, installed but not connected, connected, and
+      uninstalled after connecting.
+
 ---
 
 ## Red flags reviewers can grep for
@@ -351,3 +375,4 @@ before deploying.
 | `DELETE FROM *_fts WHERE col = ?` (without `MATCH`) inside a loop | O(N × table_size) full FTS table scan locking DB for tens of seconds (§2) |
 | Synthesizing partial `peek` lists from sparse RAM caches or showing un-delayed spinners for local WAL reads | 1–2 item fragment flash or 1-frame spinner flash before 3 ms local hydration (§2) |
 | Rendering raw `Throwable.message` / stored `lastError` directly in UI without a plain-English mapper | `XmlPullParser` / `CLEARTEXT` / Java exception jargon leaking to users (§6) |
+| `sync.granted` or `sync.available` read directly in UI code | a surface that disagrees about whether Layer is there (§11) |

@@ -41,6 +41,11 @@ class PodsLocalPrefs(context: Context) {
         get() = sp.getBoolean(KEY_LAYER_GRANTED, false)
         set(value) { sp.edit().putBoolean(KEY_LAYER_GRANTED, value).apply() }
 
+    /** Once dismissed on Home, the optional Layer connect card stays away (Settings still lets the user connect). */
+    var layerCardDismissed: Boolean
+        get() = sp.getBoolean(KEY_LAYER_CARD_DISMISSED, false)
+        set(value) { sp.edit().putBoolean(KEY_LAYER_CARD_DISMISSED, value).apply() }
+
     fun hasPlaybackSpeed(): Boolean = sp.contains(KEY_PLAYBACK_SPEED)
 
     var playbackSpeed: Float
@@ -104,6 +109,7 @@ class PodsLocalPrefs(context: Context) {
         private const val KEY_CACHE_BUDGET_BYTES = "predictive_cache_budget_bytes"
         private const val KEY_CACHE_LAST_RUN_MS = "predictive_cache_last_run_ms"
         private const val KEY_LAYER_GRANTED = "layer_granted"
+        private const val KEY_LAYER_CARD_DISMISSED = "layer_card_dismissed"
         private const val KEY_PLAYBACK_SPEED = "playback_speed"
         private const val KEY_GLOBAL_IMMEDIATE_DELETE_SINCE_MS = "global_immediate_delete_since_ms"
         private const val KEY_SLEEP_TIMER_PRESETS = "sleep_timer_presets"

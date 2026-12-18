@@ -39,17 +39,24 @@ class LayerSession(
     private val client = LayerClient(activity)
     private val cr = activity.applicationContext.contentResolver
     private val main = Handler(Looper.getMainLooper())
-    private val io = Executors.newSingleThreadExecutor()
-    private var lastRenew = 0L
-    private var onScreen = false
+    private val io = Executors.newSingleThreadExecutor { r -> Thread(r, "layer-session") }
+    @Volatile private var lastRenew = 0L
+    @Volatile private var onScreen = false
+    @Volatile private var available = false
 
     private val observer = object : ContentObserver(main) {
-        override fun onChange(selfChange: Boolean) = this@LayerSession.onChange()
+        override fun onChange(selfChange: Boolean) {
+            if (available) this@LayerSession.onChange()
+        }
     }
 
     private val statusObserver = object : ContentObserver(main) {
         override fun onChange(selfChange: Boolean) {
-            io.execute { runCatching { client.status() }.onSuccess { st -> main.post { onStatus(st) } } }
+            if (!available) return
+            io.execute {
+                if (!available) return@execute
+                runCatching { client.status() }.onSuccess { st -> main.post { if (onScreen) onStatus(st) } }
+            }
         }
     }
 
@@ -60,37 +67,70 @@ class LayerSession(
         override fun onServiceDisconnected(name: ComponentName?) {}
     }
     private var bound = false
+    private var observersRegistered = false
 
     override fun onResume(owner: LifecycleOwner) {
         onScreen = true
-        bound = runCatching {
-            app.bindService(
-                Intent().setClassName("dev.mandel.layer", "dev.mandel.layer.WatchService"), conn,
-                Context.BIND_AUTO_CREATE or Context.BIND_INCLUDE_CAPABILITIES,
-            )
-        }.getOrDefault(false)
-        for (c in colls) runCatching { cr.registerContentObserver(LayerClient.uri(c), false, observer) }
-        runCatching { cr.registerContentObserver(LayerClient.uri("_sync"), false, statusObserver) }
-        statusObserver.onChange(false)
         lastRenew = System.currentTimeMillis()
-        io.execute { runCatching { client.watch(LEASE_MS, syncNow = true) } }
+        io.execute {
+            if (!onScreen) return@execute
+            val nowAvail = LayerClient.isAvailable(app)
+            available = nowAvail
+            if (!nowAvail) {
+                detachLocked()
+                return@execute
+            }
+            if (!bound) {
+                bound = runCatching {
+                    app.bindService(
+                        Intent().setClassName(LayerClient.LAYER_PACKAGE, "dev.mandel.layer.WatchService"),
+                        conn,
+                        Context.BIND_AUTO_CREATE or Context.BIND_INCLUDE_CAPABILITIES,
+                    )
+                }.getOrDefault(false)
+            }
+            if (!observersRegistered) {
+                for (c in colls) runCatching { cr.registerContentObserver(LayerClient.uri(c), false, observer) }
+                runCatching { cr.registerContentObserver(LayerClient.uri("_sync"), false, statusObserver) }
+                observersRegistered = true
+            }
+            runCatching { client.status() }.onSuccess { st ->
+                main.post { if (onScreen) onStatus(st) }
+            }
+            runCatching { client.watch(LEASE_MS, syncNow = true) }
+        }
     }
 
     override fun onPause(owner: LifecycleOwner) {
         onScreen = false
-        if (bound) runCatching { app.unbindService(conn) }
-        bound = false
-        cr.unregisterContentObserver(observer)
-        cr.unregisterContentObserver(statusObserver)
-        io.execute { runCatching { client.unwatch() } }
+        io.execute {
+            val wasAvail = available
+            detachLocked()
+            if (wasAvail) runCatching { client.unwatch() }
+        }
+    }
+
+    private fun detachLocked() {
+        if (bound) {
+            runCatching { app.unbindService(conn) }
+            bound = false
+        }
+        if (observersRegistered) {
+            runCatching { cr.unregisterContentObserver(observer) }
+            runCatching { cr.unregisterContentObserver(statusObserver) }
+            observersRegistered = false
+        }
     }
 
     /** Call on user activity (touches); renews the on-screen sync at most every 30 s. */
     fun active() {
+        if (!onScreen || !available) return
         val now = System.currentTimeMillis()
-        if (!onScreen || now - lastRenew < RENEW_EVERY_MS) return
+        if (now - lastRenew < RENEW_EVERY_MS) return
         lastRenew = now
-        io.execute { runCatching { client.watch(LEASE_MS, syncNow = false) } }
+        io.execute {
+            if (onScreen && available) runCatching { client.watch(LEASE_MS, syncNow = false) }
+        }
     }
 
     companion object {
