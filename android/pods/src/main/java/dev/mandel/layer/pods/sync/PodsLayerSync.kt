@@ -14,10 +14,9 @@ import dev.mandel.layer.pods.db.LayerEpisodeStateUpdate
 import dev.mandel.layer.pods.db.PodsLocalPrefs
 import dev.mandel.layer.pods.db.PodsRepository
 import dev.mandel.layer.pods.db.UsageRecord
-import dev.mandel.layer.pods.model.AutoDeletePolicy
 import dev.mandel.layer.pods.model.FeedPrefs
 import dev.mandel.layer.pods.model.LayerSyncState
-import dev.mandel.layer.pods.model.UserAgentMode
+import dev.mandel.layer.pods.model.ShowDefaults
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -44,6 +43,7 @@ class PodsLayerSync(
     private val app = context.applicationContext
     private val client = LayerClient(app)
     private val base: BaseStore by lazy { BaseStore(File(app.filesDir, "layer")) }
+    private val feedPrefsBase: FeedPrefsBaseStore by lazy { FeedPrefsBaseStore(File(app.filesDir, "layer")) }
     private val exec = Executors.newSingleThreadExecutor { r -> Thread(r, "pods-layer-sync") }
     private val main = Handler(Looper.getMainLooper())
     private val scheduled = AtomicBoolean(false)
@@ -83,7 +83,7 @@ class PodsLayerSync(
             if (!observing) {
                 observing = true
                 val cr = app.contentResolver
-                for (coll in listOf(Keys.COLL_FEED, Keys.COLL_USAGE, Keys.COLL_FEEDPREF)) {
+                for (coll in listOf(Keys.COLL_FEED, Keys.COLL_USAGE, Keys.COLL_FEEDPREF, Keys.COLL_DEFAULTS)) {
                     runCatching { cr.registerContentObserver(LayerClient.uri(coll), false, observer) }
                 }
             }
@@ -164,10 +164,31 @@ class PodsLayerSync(
         }
     }
 
-    fun pushFeedPrefs(prefs: FeedPrefs) {
+    fun pushShowDefaults(
+        previous: ShowDefaults,
+        next: ShowDefaults,
+        timestamps: ShowDefaultsTimestamps,
+    ) {
+        val diff = PrefsSyncMerge.showDefaultsDiffJson(previous, next, timestamps) ?: return
         exec.execute {
             runCatching {
-                client.set(Keys.COLL_FEEDPREF, prefs.feedId, feedPrefsToJson(prefs))
+                client.set(Keys.COLL_DEFAULTS, Keys.ID_GLOBAL_DEFAULTS, diff)
+            }
+        }
+    }
+
+    fun pushFeedPrefs(
+        previous: FeedPrefs,
+        next: FeedPrefs,
+        updatedAt: Long = System.currentTimeMillis(),
+    ) {
+        val diff = PrefsSyncMerge.feedPrefsDiffJson(previous, next, updatedAt = updatedAt) ?: return
+        exec.execute {
+            val ok = runCatching {
+                client.set(Keys.COLL_FEEDPREF, next.feedId, diff)
+            }.isSuccess
+            if (ok) {
+                runCatching { feedPrefsBase.patchSingle(next) }
             }
         }
     }
@@ -181,9 +202,11 @@ class PodsLayerSync(
 
             // Sync Pods-owned collections first (always allowed for dev.mandel.layer.pods)
             runCatching {
+                client.describe(Keys.COLL_DEFAULTS, "Pods", listOf("id"), listOf("autoDeletePolicy"))
                 client.describe(Keys.COLL_FEEDPREF, "Pods", listOf("feedId"), listOf("autoDeletePolicy"))
             }
             syncUsageLocked()
+            syncShowDefaultsLocked()
             syncFeedPrefsLocked()
 
             // Now attempt antennapod.* (requires one-time owner grant)
@@ -420,16 +443,63 @@ class PodsLayerSync(
         }
     }
 
+    private fun syncShowDefaultsLocked() {
+        val remoteAll = runCatching { client.list(Keys.COLL_DEFAULTS) }.getOrNull() ?: return
+        val remoteObj = remoteAll.optJSONObject(Keys.ID_GLOBAL_DEFAULTS)
+        val local = repo.getShowDefaultsRecord()
+        val outcome = PrefsSyncMerge.mergeShowDefaults(local = local, remoteJson = remoteObj)
+        if (outcome.writeLocal) {
+            repo.upsertShowDefaults(
+                defaults = outcome.merged.defaults,
+                timestamps = outcome.merged.timestamps,
+            )
+            localPrefs.playbackSpeed = outcome.merged.defaults.playbackSpeed
+        }
+        outcome.toLayer?.let { payload ->
+            runCatching { client.set(Keys.COLL_DEFAULTS, Keys.ID_GLOBAL_DEFAULTS, payload) }
+        }
+    }
+
     private fun syncFeedPrefsLocked() {
-        val remote = runCatching { client.list(Keys.COLL_FEEDPREF) }.getOrNull() ?: return
-        val local = repo.getAllFeedPrefs()
-        for (feedId in remote.keys()) {
-            val obj = remote.optJSONObject(feedId) ?: continue
-            val parsed = jsonToFeedPrefs(feedId, obj)
-            if (local[feedId] == null) {
-                repo.upsertFeedPrefs(parsed)
+        val remoteAll = runCatching { client.list(Keys.COLL_FEEDPREF) }.getOrNull() ?: return
+        val baseRecs = feedPrefsBase.load()
+        val first = baseRecs == null
+        val localRecs = repo.getAllFeedPrefsRecords()
+        val remoteIds = buildSet {
+            for (k in remoteAll.keys()) add(k)
+        }
+        val allIds = localRecs.keys + baseRecs.orEmpty().keys + remoteIds
+        if (allIds.isEmpty()) return
+
+        val writes = mutableListOf<LayerClient.Write>()
+        val newBase = mutableMapOf<String, FeedPrefs>()
+        val now = System.currentTimeMillis()
+
+        for (feedId in allIds) {
+            val remoteObj = remoteAll.optJSONObject(feedId)
+            val remoteRec = remoteObj?.let { PrefsSyncMerge.jsonToFeedPrefsRecord(feedId, it) }
+            val outcome = PrefsSyncMerge.mergeFeedPrefs(
+                feedId = feedId,
+                local = localRecs[feedId],
+                base = baseRecs?.get(feedId),
+                remote = remoteRec,
+                remoteRawJson = remoteObj,
+                first = first,
+                now = now,
+            )
+            newBase[feedId] = outcome.merged
+            if (outcome.writeLocal) {
+                repo.upsertFeedPrefs(outcome.merged, now = outcome.mergedUpdatedAt)
+            }
+            outcome.toLayer?.let { payload ->
+                writes += LayerClient.Write(Keys.COLL_FEEDPREF, feedId, payload)
             }
         }
+
+        if (writes.isNotEmpty()) {
+            runCatching { client.batch(writes) }
+        }
+        feedPrefsBase.save(newBase, baseRecs)
     }
 
     private fun refreshStatusLocked(grantedOverride: Boolean?) {
@@ -505,25 +575,9 @@ class PodsLayerSync(
             return out.toList()
         }
 
-        fun feedPrefsToJson(p: FeedPrefs): JSONObject = JSONObject()
-            .put("feedId", p.feedId)
-            .put("autoDownload", p.autoDownload)
-            .put("keepCount", p.keepCount)
-            .put("autoDeletePolicy", p.autoDeletePolicy.wire)
-            .put("removeAds", p.removeAds)
-            .put("userAgent", p.userAgent.wire)
-            .put("pinnedExactWake", p.pinnedExactWake)
-            .put("autoRefresh", p.autoRefresh)
+        fun feedPrefsToJson(p: FeedPrefs): JSONObject = PrefsSyncMerge.feedPrefsToJson(p)
 
-        fun jsonToFeedPrefs(feedId: String, o: JSONObject): FeedPrefs = FeedPrefs(
-            feedId = feedId,
-            autoDownload = o.optBoolean("autoDownload", false),
-            keepCount = o.optInt("keepCount", 3).coerceAtLeast(1),
-            autoDeletePolicy = AutoDeletePolicy.fromWire(o.optString("autoDeletePolicy")),
-            removeAds = o.optBoolean("removeAds", true),
-            userAgent = UserAgentMode.fromWire(o.optString("userAgent")),
-            pinnedExactWake = o.optBoolean("pinnedExactWake", false),
-            autoRefresh = o.optBoolean("autoRefresh", true),
-        )
+        fun jsonToFeedPrefs(feedId: String, o: JSONObject): FeedPrefs =
+            PrefsSyncMerge.jsonToFeedPrefsRecord(feedId, o).prefs
     }
 }

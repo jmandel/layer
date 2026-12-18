@@ -98,16 +98,102 @@ enum class SearchFilter {
     PLAYED,
 }
 
+data class ShowDefaults(
+    val autoRefresh: Boolean = DEFAULT_AUTO_REFRESH,
+    val autoDownload: Boolean = DEFAULT_AUTO_DOWNLOAD,
+    val autoDownloadKeep: Int = DEFAULT_AUTO_DOWNLOAD_KEEP,
+    val autoDeletePolicy: AutoDeletePolicy = DEFAULT_AUTO_DELETE_POLICY,
+    val removeAds: Boolean = DEFAULT_REMOVE_ADS,
+    val playbackSpeed: Float = DEFAULT_PLAYBACK_SPEED,
+) {
+    companion object {
+        const val DEFAULT_AUTO_REFRESH = true
+        const val DEFAULT_AUTO_DOWNLOAD = false
+        const val DEFAULT_AUTO_DOWNLOAD_KEEP = 3
+        val DEFAULT_AUTO_DELETE_POLICY = AutoDeletePolicy.AFTER_24H
+        const val DEFAULT_REMOVE_ADS = true
+        const val DEFAULT_PLAYBACK_SPEED = 1.2f
+        val DEFAULT = ShowDefaults()
+
+        fun clampSpeed(speed: Float): Float =
+            (kotlin.math.round(speed.coerceIn(0.5f, 3.0f) * 100f) / 100f)
+    }
+}
+
+data class EffectiveFeedPrefs(
+    val feedId: String,
+    val autoRefresh: Boolean,
+    val autoDownload: Boolean,
+    val keepCount: Int,
+    val autoDeletePolicy: AutoDeletePolicy,
+    val removeAds: Boolean,
+    val playbackSpeed: Float,
+    val userAgent: UserAgentMode,
+    val pinnedExactWake: Boolean,
+)
+
+data class ShowDefaultsSummary(
+    val totalActiveShows: Int = 0,
+    val autoRefreshCustomCount: Int = 0,
+    val autoDownloadCustomCount: Int = 0,
+    val autoDeleteCustomCount: Int = 0,
+    val removeAdsCustomCount: Int = 0,
+    val playbackSpeedCustomCount: Int = 0,
+    val anyCustomShowCount: Int = 0,
+) {
+    val autoRefreshFollowCount: Int get() = (totalActiveShows - autoRefreshCustomCount).coerceAtLeast(0)
+    val autoDownloadFollowCount: Int get() = (totalActiveShows - autoDownloadCustomCount).coerceAtLeast(0)
+    val autoDeleteFollowCount: Int get() = (totalActiveShows - autoDeleteCustomCount).coerceAtLeast(0)
+    val removeAdsFollowCount: Int get() = (totalActiveShows - removeAdsCustomCount).coerceAtLeast(0)
+    val playbackSpeedFollowCount: Int get() = (totalActiveShows - playbackSpeedCustomCount).coerceAtLeast(0)
+    val fullyFollowingShowCount: Int get() = (totalActiveShows - anyCustomShowCount).coerceAtLeast(0)
+}
+
+data class PlayedDownloadsStats(
+    val count: Int = 0,
+    val totalBytes: Long = 0L,
+)
+
+/**
+ * Sparse per-show preferences. Nullable inheritable fields (`null` = inherit from [ShowDefaults]);
+ * [autoDownload] and [keepCount] are coupled as a single override unit.
+ */
 data class FeedPrefs(
     val feedId: String,
-    val autoDownload: Boolean = false,
-    val keepCount: Int = 3,
-    val autoDeletePolicy: AutoDeletePolicy = AutoDeletePolicy.AFTER_24H,
-    val removeAds: Boolean = true,
+    val autoDownload: Boolean? = null,
+    val keepCount: Int? = null,
+    val autoDeletePolicy: AutoDeletePolicy? = null,
+    val removeAds: Boolean? = null,
     val userAgent: UserAgentMode = UserAgentMode.AUTO,
     val pinnedExactWake: Boolean = false,
-    val autoRefresh: Boolean = true,
-)
+    val autoRefresh: Boolean? = null,
+    val playbackSpeed: Float? = null,
+) {
+    val isAutoRefreshCustom: Boolean get() = autoRefresh != null
+    val isAutoDownloadCustom: Boolean get() = autoDownload != null || keepCount != null
+    val isAutoDeleteCustom: Boolean get() = autoDeletePolicy != null
+    val isRemoveAdsCustom: Boolean get() = removeAds != null
+    val isPlaybackSpeedCustom: Boolean get() = playbackSpeed != null
+
+    val customCount: Int
+        get() = (if (isAutoRefreshCustom) 1 else 0) +
+            (if (isAutoDownloadCustom) 1 else 0) +
+            (if (isAutoDeleteCustom) 1 else 0) +
+            (if (isRemoveAdsCustom) 1 else 0) +
+            (if (isPlaybackSpeedCustom) 1 else 0)
+
+    fun resolve(defaults: ShowDefaults = ShowDefaults.DEFAULT): EffectiveFeedPrefs = EffectiveFeedPrefs(
+        feedId = feedId,
+        autoRefresh = autoRefresh ?: defaults.autoRefresh,
+        autoDownload = autoDownload ?: defaults.autoDownload,
+        keepCount = (keepCount ?: defaults.autoDownloadKeep).coerceIn(1, 50),
+        autoDeletePolicy = autoDeletePolicy ?: defaults.autoDeletePolicy,
+        removeAds = removeAds ?: defaults.removeAds,
+        playbackSpeed = ShowDefaults.clampSpeed(playbackSpeed ?: defaults.playbackSpeed),
+        userAgent = userAgent,
+        pinnedExactWake = pinnedExactWake,
+    )
+}
 
 data class Feed(
     val id: String,
@@ -246,7 +332,8 @@ data class PlaybackStateUi(
     val statusText: String? = null,
     val positionMs: Long = 0L,
     val durationMs: Long = 0L,
-    val speed: Float = 1.0f,
+    val speed: Float = ShowDefaults.DEFAULT_PLAYBACK_SPEED,
+    val isSpeedCustomForShow: Boolean = false,
     val sleepTimerRemainingMs: Long? = null,
     val chapters: List<Chapter> = emptyList(),
     val adCutCount: Int = 0,
@@ -397,7 +484,10 @@ data class ShowDetailState(
     val isRefreshing: Boolean = false,
     val lastFetchError: String? = null,
     val episodesLoaded: Boolean = true,
-)
+    val defaults: ShowDefaults = ShowDefaults.DEFAULT,
+) {
+    val effectivePrefs: EffectiveFeedPrefs get() = prefs.resolve(defaults)
+}
 
 data class EpisodeDetailState(
     val episode: Episode,

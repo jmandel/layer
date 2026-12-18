@@ -29,12 +29,16 @@ sealed interface Overlay {
     data object Player : Overlay
     /** The sleep picker straight from the player deck, over any screen. */
     data object SleepTimer : Overlay
+    /** The speed picker straight from the player deck, over any screen. */
+    data object SpeedPicker : Overlay
     /** What's downloading, queued and failed (from the download strip or App Settings). */
     data object Downloads : Overlay
     /** [predicted]: opened from For You, so the sheet offers "Not now" (teaches the predictor). */
     data class EpisodeActions(val episode: Episode, val fromShow: Boolean, val predicted: Boolean = false) : Overlay
     data class ShowSettings(val feedId: String) : Overlay
     data class AppSettings(val focusSmartCache: Boolean = false) : Overlay
+    /** Defaults for all shows, from App Settings (the same content as a show's "All shows" tab). */
+    data object GlobalDefaults : Overlay
     data object AddByUrl : Overlay
     data class ConfirmDownload(val feedId: String, val episodes: List<Pair<String, String>>, val all: Boolean) : Overlay
 }

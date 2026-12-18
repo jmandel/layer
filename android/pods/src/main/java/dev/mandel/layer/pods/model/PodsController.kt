@@ -21,6 +21,8 @@ interface PodsController {
     val archivedFeeds: StateFlow<List<Feed>>
     val episodeDisplayPrefs: StateFlow<EpisodeDisplayPrefs>
     val sleepTimerPresets: StateFlow<List<Int>>
+    val showDefaults: StateFlow<ShowDefaults>
+    val showDefaultsSummary: StateFlow<ShowDefaultsSummary>
 
     /** Synchronous, lock-free Frame-0 peek for ShowPage (never touches SQLite). */
     fun peekShow(feedId: String): ShowDetailState?
@@ -69,6 +71,10 @@ interface PodsController {
     fun skipBackward(deltaMs: Long = 10_000L)
     fun undoLastAdSkip()
     fun setPlaybackSpeed(speed: Float)
+    /** Updates the global default playback speed (applies immediately if current show inherits speed). */
+    fun setGlobalPlaybackSpeed(speed: Float)
+    /** Sets a per-show playback speed override, or clears it (`null`) to inherit the global default. */
+    fun setShowPlaybackSpeed(feedId: String, speed: Float?)
     /** Set sleep timer in minutes (`1..480`); null cancels. */
     fun setSleepTimer(minutes: Int?)
     /** Sets a custom sleep timer in minutes (`1..480`) and remembers it in [sleepTimerPresets]. */
@@ -105,6 +111,8 @@ interface PodsController {
     fun deleteDownloads(episodes: List<Pair<String, String>>): DeleteDownloadsResult
     /** Count of played downloaded episodes for a feed (used to confirm "Immediately after play" auto-delete). */
     fun countPlayedDownloads(feedId: String): Int
+    /** Count + total bytes of played downloads across shows inheriting global `autoDeletePolicy`. */
+    fun getGlobalDefaultPlayedDownloadsStats(): PlayedDownloadsStats
     fun estimateDownloadBytes(episodes: List<Pair<String, String>>): Long
 
     // Feeds & Preferences
@@ -121,6 +129,8 @@ interface PodsController {
     /** Forces an immediate high-priority single-feed fetch, bypassing any background bulk refresh queue (deduplicated per feedId). */
     fun refreshFeed(feedId: String, onError: ((String) -> Unit)? = null)
     fun updateFeedPrefs(prefs: FeedPrefs, refreshAfter: Boolean = false)
+    /** Updates global [ShowDefaults]. When switching auto-delete to IMMEDIATE, [deletePlayedDownloadsNow] controls whether pre-existing played downloads are swept immediately or spared ("Only from now on"). */
+    fun updateShowDefaults(defaults: ShowDefaults, deletePlayedDownloadsNow: Boolean = false)
     fun setFeedArchived(feedId: String, archived: Boolean)
     fun unsubscribeFeed(feedId: String)
     fun restoreFeed(feedId: String)

@@ -41,9 +41,21 @@ class PodsLocalPrefs(context: Context) {
         get() = sp.getBoolean(KEY_LAYER_GRANTED, false)
         set(value) { sp.edit().putBoolean(KEY_LAYER_GRANTED, value).apply() }
 
+    fun hasPlaybackSpeed(): Boolean = sp.contains(KEY_PLAYBACK_SPEED)
+
     var playbackSpeed: Float
-        get() = sp.getFloat(KEY_PLAYBACK_SPEED, 1.0f).coerceIn(0.5f, 3.0f)
+        get() = sp.getFloat(KEY_PLAYBACK_SPEED, dev.mandel.layer.pods.model.ShowDefaults.DEFAULT_PLAYBACK_SPEED)
+            .coerceIn(0.5f, 3.0f)
         set(value) { sp.edit().putFloat(KEY_PLAYBACK_SPEED, value.coerceIn(0.5f, 3.0f)).apply() }
+
+    /**
+     * When the user switches global `Delete after playing` to `Right away` and chooses
+     * "Only from now on", stores the cutoff timestamp so pre-existing played downloads are spared
+     * while newly finished episodes delete immediately. `0L` means sweep all played downloads.
+     */
+    var globalImmediateDeleteSinceMs: Long
+        get() = sp.getLong(KEY_GLOBAL_IMMEDIATE_DELETE_SINCE_MS, 0L)
+        set(value) { sp.edit().putLong(KEY_GLOBAL_IMMEDIATE_DELETE_SINCE_MS, value.coerceAtLeast(0L)).apply() }
 
     var sleepTimerPresets: List<Int>
         get() = SleepTimerPresets.parse(sp.getString(KEY_SLEEP_TIMER_PRESETS, null))
@@ -93,6 +105,7 @@ class PodsLocalPrefs(context: Context) {
         private const val KEY_CACHE_LAST_RUN_MS = "predictive_cache_last_run_ms"
         private const val KEY_LAYER_GRANTED = "layer_granted"
         private const val KEY_PLAYBACK_SPEED = "playback_speed"
+        private const val KEY_GLOBAL_IMMEDIATE_DELETE_SINCE_MS = "global_immediate_delete_since_ms"
         private const val KEY_SLEEP_TIMER_PRESETS = "sleep_timer_presets"
         private const val KEY_LAST_SLEEP_TIMER_MINUTES = "last_sleep_timer_minutes"
         private const val KEY_EP_SHOW_DATE = "ep_display_show_date"

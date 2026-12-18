@@ -6,9 +6,9 @@ import androidx.media3.common.audio.AudioProcessor
 import androidx.media3.datasource.DataSource
 import androidx.media3.exoplayer.source.MediaSource
 import dev.mandel.layer.pods.model.AdCutSegment
+import dev.mandel.layer.pods.model.EffectiveFeedPrefs
 import dev.mandel.layer.pods.model.Episode
 import dev.mandel.layer.pods.model.Feed
-import dev.mandel.layer.pods.model.FeedPrefs
 import java.io.File
 
 /**
@@ -80,7 +80,7 @@ interface AdCutEngine {
         context: Context,
         episode: Episode,
         feed: Feed? = null,
-        prefs: FeedPrefs,
+        prefs: EffectiveFeedPrefs,
         cachedEditMapJson: String?,
         dataSourceFactory: DataSource.Factory,
         onProbingChanged: (Boolean) -> Unit,
@@ -97,7 +97,7 @@ interface AdCutEngine {
     fun analyzeDownloadedFile(
         file: File,
         episode: Episode,
-        prefs: FeedPrefs,
+        prefs: EffectiveFeedPrefs,
     ): AdCutPlan = AdCutPlan.EMPTY
 }
 

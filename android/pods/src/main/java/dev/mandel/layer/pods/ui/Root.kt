@@ -257,10 +257,12 @@ fun PodsRoot(act: MainActivity) {
         null -> {}
         Overlay.Player -> PlayerSheet(a)
         Overlay.SleepTimer -> SleepTimerOverlay(a)
+        Overlay.SpeedPicker -> SpeedOverlay(a)
         Overlay.Downloads -> DownloadsSheet(a)
         is Overlay.EpisodeActions -> EpisodeSheet(a, o.episode, o.fromShow, o.predicted)
         is Overlay.ShowSettings -> ShowSettingsSheet(a, o.feedId)
         is Overlay.AppSettings -> AppSettingsSheet(a, o.focusSmartCache)
+        Overlay.GlobalDefaults -> GlobalDefaultsSheet(a)
         Overlay.AddByUrl -> AddByUrlDialog(a)
         is Overlay.ConfirmDownload -> ConfirmDownloadDialog(a, o)
     }

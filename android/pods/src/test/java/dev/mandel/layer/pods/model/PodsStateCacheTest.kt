@@ -364,9 +364,28 @@ class PodsStateCacheTest {
         assertEquals("CLEARTEXT not permitted", flow.value!!.lastFetchError)
 
         cache.putFeedPrefs(FeedPrefs("kuow", autoRefresh = false))
-        assertFalse(flow.value!!.prefs.autoRefresh)
+        assertEquals(false, flow.value!!.prefs.autoRefresh)
+        assertFalse(flow.value!!.effectivePrefs.autoRefresh)
         assertNull(flow.value!!.lastFetchError)
         assertNull(flow.value!!.feed.lastError)
         assertEquals(0, flow.value!!.feed.consecutiveMisses)
+    }
+
+    @Test
+    fun updatingGlobalShowDefaultsPropagatesToCachedShowsAndClearsInheritedErrors() {
+        val cache = PodsStateCache()
+        val broken = feed.copy(id = "f1", title = "Show 1", lastError = "Timeout", consecutiveMisses = 2)
+        val pinnedOn = feed.copy(id = "f2", title = "Show 2", lastError = "Timeout", consecutiveMisses = 2)
+        cache.putShow(ShowDetailState(feed = broken, prefs = FeedPrefs("f1"), episodes = emptyList(), lastFetchError = "Timeout"))
+        cache.putShow(ShowDetailState(feed = pinnedOn, prefs = FeedPrefs("f2", autoRefresh = true), episodes = emptyList(), lastFetchError = "Timeout"))
+        val flow1 = cache.getOrCreateShowFlow("f1") { cache.peekShow("f1", listOf(broken), emptyList(), null, RefreshProgress()) }
+        val flow2 = cache.getOrCreateShowFlow("f2") { cache.peekShow("f2", listOf(pinnedOn), emptyList(), null, RefreshProgress()) }
+
+        // Turn off global autoRefresh: inheriting show (f1) turns off & clears error; custom show (f2) keeps autoRefresh = true!
+        cache.putShowDefaults(ShowDefaults(autoRefresh = false))
+        assertFalse(flow1.value!!.effectivePrefs.autoRefresh)
+        assertNull(flow1.value!!.lastFetchError)
+        assertTrue(flow2.value!!.effectivePrefs.autoRefresh)
+        assertEquals("Timeout", flow2.value!!.lastFetchError)
     }
 }

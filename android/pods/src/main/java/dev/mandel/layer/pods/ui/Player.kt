@@ -12,6 +12,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.indication
@@ -38,6 +39,9 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -54,10 +58,9 @@ import androidx.compose.material.icons.rounded.Replay
 import androidx.compose.material.icons.rounded.Replay10
 import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material3.AssistChip
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledIconButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -65,6 +68,7 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -289,29 +293,24 @@ private fun DeckTransport(a: Actions, playing: Boolean, m: DeckMetrics) = Row(
 /** The speed pill, which turns into "↺ Ad" while an ad that was just skipped can still be played. */
 @Composable
 private fun SpeedOrAd(a: Actions, speed: Float, skippedAd: Boolean, adIcon: Boolean) {
-    var open by remember { mutableStateOf(false) }
-    Box(Modifier.fillMaxHeight(), contentAlignment = Alignment.CenterStart) {
-        AnimatedContent(
-            targetState = skippedAd,
-            modifier = Modifier.fillMaxHeight(),
-            transitionSpec = {
-                (fadeIn(tween(160)) + scaleIn(tween(160), initialScale = 0.92f)) togetherWith fadeOut(tween(90)) using SizeTransform(clip = false)
-            },
-            contentAlignment = Alignment.CenterStart,
-            label = "speed or ad",
-        ) { offerAd ->
-            if (offerAd) DeckPill(
-                "Ad", "Play skipped ad", MaterialTheme.colorScheme.tertiaryContainer, MaterialTheme.colorScheme.onTertiaryContainer,
-                align = Alignment.CenterStart, start = DeckEdge, icon = if (adIcon) Icons.Rounded.Replay else null,
-            ) { a.tick(); a.c.undoLastAdSkip() }
-            else DeckPill(
-                Fmt.speed(speed), "Playback speed, ${Fmt.speed(speed)}",
-                MaterialTheme.colorScheme.surfaceContainerHighest, MaterialTheme.colorScheme.onSurfaceVariant,
-                align = Alignment.CenterStart, start = DeckEdge,
-            ) { open = true }
-        }
-        // Outside the morph, so an ad skip doesn't snatch an open menu away; inset to line up with the visible pill.
-        Box(Modifier.matchParentSize().padding(start = DeckEdge)) { SpeedMenu(a, speed, open) { open = false } }
+    AnimatedContent(
+        targetState = skippedAd,
+        modifier = Modifier.fillMaxHeight(),
+        transitionSpec = {
+            (fadeIn(tween(160)) + scaleIn(tween(160), initialScale = 0.92f)) togetherWith fadeOut(tween(90)) using SizeTransform(clip = false)
+        },
+        contentAlignment = Alignment.CenterStart,
+        label = "speed or ad",
+    ) { offerAd ->
+        if (offerAd) DeckPill(
+            "Ad", "Play skipped ad", MaterialTheme.colorScheme.tertiaryContainer, MaterialTheme.colorScheme.onTertiaryContainer,
+            align = Alignment.CenterStart, start = DeckEdge, icon = if (adIcon) Icons.Rounded.Replay else null,
+        ) { a.tick(); a.c.undoLastAdSkip() }
+        else DeckPill(
+            Fmt.speed(speed), "Playback speed, ${Fmt.speed(speed)}",
+            MaterialTheme.colorScheme.surfaceContainerHighest, MaterialTheme.colorScheme.onSurfaceVariant,
+            align = Alignment.CenterStart, start = DeckEdge,
+        ) { a.tick(); a.vm.overlay = Overlay.SpeedPicker }
     }
 }
 
@@ -473,6 +472,7 @@ fun PlayerSheet(a: Actions) {
     if (ep == null) return
     var chaptersOpen by remember { mutableStateOf(false) }
     var sleepSheetOpen by remember { mutableStateOf(false) }
+    var speedSheetOpen by remember { mutableStateOf(false) }
     val listState = rememberLazyListState()
     val loading = Fmt.loading(p)
 
@@ -509,6 +509,7 @@ fun PlayerSheet(a: Actions) {
                                     chaptersOpen = chaptersOpen,
                                     onChapters = { chaptersOpen = !chaptersOpen },
                                     onOpenSleep = { sleepSheetOpen = true },
+                                    onOpenSpeed = { speedSheetOpen = true },
                                 )
                             }
                             if (chaptersOpen && p.chapters.isNotEmpty()) {
@@ -537,6 +538,7 @@ fun PlayerSheet(a: Actions) {
                                 chaptersOpen = chaptersOpen,
                                 onChapters = { chaptersOpen = !chaptersOpen },
                                 onOpenSleep = { sleepSheetOpen = true },
+                                onOpenSpeed = { speedSheetOpen = true },
                             )
                         }
                         if (chaptersOpen && p.chapters.isNotEmpty()) {
@@ -551,6 +553,9 @@ fun PlayerSheet(a: Actions) {
 
     if (sleepSheetOpen) {
         SleepTimerSheet(a = a, p = p, onDismiss = { sleepSheetOpen = false })
+    }
+    if (speedSheetOpen) {
+        SpeedSheet(a = a, p = p, onDismiss = { speedSheetOpen = false })
     }
 }
 
@@ -659,26 +664,107 @@ private fun Transport(a: Actions, p: PlaybackStateUi) {
 
 private val SPEEDS = listOf(0.8f, 1.0f, 1.1f, 1.2f, 1.3f, 1.5f, 1.75f, 2.0f)
 
-/** The speeds, current one checked; anchored to whatever opened it (the deck's pill or the full player's chip). */
+/** Every speed as a 48 dp chip, the current one filled; shared by [SpeedSheet] and the defaults for all shows. */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun SpeedMenu(a: Actions, speed: Float, open: Boolean, onDismiss: () -> Unit) {
-    DropdownMenu(expanded = open, onDismissRequest = onDismiss) {
-        for (s in SPEEDS) {
-            val current = abs(s - speed) < 0.01f
-            DropdownMenuItem(
-                text = {
-                    Text(
-                        Fmt.speed(s), style = MaterialTheme.typography.bodyLarge.copy(fontFeatureSettings = "tnum"),
-                        fontWeight = if (current) FontWeight.SemiBold else FontWeight.Normal,
-                        color = if (current) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
-                    )
-                },
-                leadingIcon = {
-                    if (current) Icon(Icons.Rounded.Check, "Current speed", tint = MaterialTheme.colorScheme.primary)
-                    else Spacer(Modifier.size(24.dp))
-                },
-                onClick = { onDismiss(); a.tick(); a.c.setPlaybackSpeed(s) },
+internal fun SpeedChips(speed: Float, modifier: Modifier = Modifier, onPick: (Float) -> Unit) = FlowRow(
+    modifier = modifier.fillMaxWidth().selectableGroup(),
+    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+    verticalArrangement = Arrangement.spacedBy(8.dp),
+) {
+    val shape = RoundedCornerShape(12.dp)
+    for (s in SPEEDS) {
+        val current = abs(s - speed) < 0.01f
+        Box(
+            Modifier.widthIn(min = 64.dp).heightIn(min = 48.dp).clip(shape)
+                .background(if (current) MaterialTheme.colorScheme.primaryContainer else Color.Transparent)
+                .border(1.dp, if (current) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant, shape)
+                .selectable(selected = current, role = Role.RadioButton) { onPick(s) }
+                .padding(horizontal = 12.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                Fmt.speed(s), style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"), maxLines = 1,
+                fontWeight = if (current) FontWeight.SemiBold else FontWeight.Medium,
+                color = if (current) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
             )
+        }
+    }
+}
+
+/** [SpeedSheet] opened from the player deck, over any screen; gone if the player is. */
+@Composable
+internal fun SpeedOverlay(a: Actions) {
+    val p by a.c.playbackState.collectAsState()
+    val ended = p.episode == null
+    LaunchedEffect(ended) { if (ended) a.dismiss() }
+    if (!ended) SpeedSheet(a = a, p = p, onDismiss = { a.dismiss() })
+}
+
+/**
+ * Playback speed picker. The chip in the header says what a tap changes: the
+ * default for all shows, or only this show once "Only for …" is on. It stays
+ * open, so speed can be nudged and its scope switched in one visit.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun SpeedSheet(a: Actions, p: PlaybackStateUi, onDismiss: () -> Unit) {
+    val defaults by a.c.showDefaults.collectAsState()
+    val ep = p.episode
+    val onlyThisShow = ep != null && p.isSpeedCustomForShow
+
+    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
+        Column(
+            Modifier.fillMaxWidth().navigationBarsPadding().verticalScroll(rememberScrollState()).padding(bottom = 12.dp),
+        ) {
+            Row(Modifier.fillMaxWidth().padding(horizontal = 24.dp), verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Rounded.Speed, null, tint = MaterialTheme.colorScheme.primary)
+                Spacer(Modifier.width(12.dp))
+                Text(
+                    "Playback speed · ${Fmt.speed(p.speed)}", style = MaterialTheme.typography.titleMedium.copy(fontFeatureSettings = "tnum"),
+                    modifier = Modifier.weight(1f),
+                )
+                Spacer(Modifier.width(8.dp))
+                Surface(
+                    shape = CircleShape,
+                    color = if (onlyThisShow) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHighest,
+                    contentColor = if (onlyThisShow) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                ) {
+                    Text(
+                        if (onlyThisShow) "This show" else "All shows", style = MaterialTheme.typography.labelMedium, maxLines = 1,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                    )
+                }
+            }
+            Spacer(Modifier.height(16.dp))
+            SpeedChips(p.speed, Modifier.padding(horizontal = 24.dp)) { s ->
+                a.tick()
+                if (ep != null && p.isSpeedCustomForShow) a.c.setShowPlaybackSpeed(ep.feedId, s)
+                else a.c.setGlobalPlaybackSpeed(s)
+            }
+            if (ep != null) {
+                val show = (p.feed?.title ?: ep.showTitle).ifBlank { "this show" }
+                HorizontalDivider(Modifier.padding(start = 24.dp, end = 24.dp, top = 16.dp, bottom = 4.dp), color = MaterialTheme.colorScheme.outlineVariant)
+                Row(
+                    Modifier.fillMaxWidth()
+                        .toggleable(value = onlyThisShow, role = Role.Switch) { on ->
+                            a.tick()
+                            a.c.setShowPlaybackSpeed(ep.feedId, if (on) p.speed else null)
+                        }
+                        .heightIn(min = 56.dp).padding(horizontal = 24.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Only for $show", style = MaterialTheme.typography.bodyLarge, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        Text(
+                            if (onlyThisShow) "Default is ${Fmt.speed(defaults.playbackSpeed)}" else "Leave off to update all shows",
+                            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Spacer(Modifier.width(12.dp))
+                    Switch(checked = onlyThisShow, onCheckedChange = null)
+                }
+            }
         }
     }
 }
@@ -690,13 +776,14 @@ private fun Chips(
     chaptersOpen: Boolean,
     onChapters: () -> Unit,
     onOpenSleep: () -> Unit,
+    onOpenSpeed: () -> Unit,
 ) {
     Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally)) {
-        Box {
-            var open by remember { mutableStateOf(false) }
-            AssistChip(onClick = { open = true }, label = { Text(Fmt.speed(p.speed)) }, leadingIcon = { Icon(Icons.Rounded.Speed, null, Modifier.size(18.dp)) })
-            SpeedMenu(a, p.speed, open) { open = false }
-        }
+        AssistChip(
+            onClick = { a.tick(); onOpenSpeed() },
+            label = { Text(Fmt.speed(p.speed)) },
+            leadingIcon = { Icon(Icons.Rounded.Speed, "Playback speed", Modifier.size(18.dp)) },
+        )
         val sleepLabel = p.sleepTimerRemainingMs?.let(Fmt::clock) ?: "Sleep"
         AssistChip(
             onClick = { a.tick(); onOpenSleep() },

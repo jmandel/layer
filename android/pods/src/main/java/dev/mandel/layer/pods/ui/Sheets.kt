@@ -101,7 +101,34 @@ import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.RowScope
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.Layers
+import androidx.compose.material.icons.rounded.Replay
+import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material3.SwitchDefaults
+import androidx.compose.runtime.key
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.LayoutDirection
 import dev.mandel.layer.pods.model.EpisodeDisplayPrefs
+import dev.mandel.layer.pods.model.PlayedDownloadsStats
+import dev.mandel.layer.pods.model.ShowDefaults
+import dev.mandel.layer.pods.model.ShowDetailState
 import dev.mandel.layer.pods.BuildConfig
 import dev.mandel.layer.pods.model.AutoDeletePolicy
 import dev.mandel.layer.pods.model.DownloadState
@@ -111,7 +138,9 @@ import dev.mandel.layer.pods.model.PredictiveCacheStatus
 import dev.mandel.layer.pods.model.UserAgentMode
 import dev.mandel.layer.pods.widget.PodsShortcuts
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 @Composable
@@ -203,142 +232,228 @@ fun EpisodeSheet(a: Actions, opened: Episode, fromShow: Boolean, predicted: Bool
 }
 
 /**
- * The show page's one ⚙: "This show" (four per-show rows), then
- * "All shows · Episode display" (global, with a live preview row, and
- * the list behind updates as you toggle), then the show's own actions.
- * Episode display lives only here, next to the episodes it changes.
+ * The show page's one settings sheet, split by what a change reaches. "This
+ * show": the five settings a show can take from the defaults or set for itself
+ * (custom ones carry a rail and a reset), then its own actions. "All shows":
+ * the defaults themselves and the episode display ([AllShowsDefaultsContent]).
+ * The switcher stays put while the tab scrolls, so the scope is always in sight.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ShowSettingsSheet(a: Actions, feedId: String) {
-    val ctx = LocalContext.current
     val state by remember(feedId) { a.c.observeShow(feedId) }
         .collectAsState(initial = remember(feedId) { a.c.peekShow(feedId) })
+    val defaults by a.c.showDefaults.collectAsState()
+    val summary by a.c.showDefaultsSummary.collectAsState()
     val s = state
-    var confirmImmediateDelete by remember(feedId) { mutableStateOf(false) }
-    val playedDownloads by produceState(0, feedId, s?.episodes) {
-        value = withContext(Dispatchers.IO) { runCatching { a.c.countPlayedDownloads(feedId) }.getOrDefault(0) }
-    }
+    var allShows by remember(feedId) { mutableStateOf(false) }
     // A light scrim, so display changes are visible on the list behind the sheet.
-    ModalBottomSheet(onDismissRequest = { a.dismiss() }, scrimColor = MaterialTheme.colorScheme.scrim.copy(alpha = 0.16f)) {
+    ModalBottomSheet(
+        onDismissRequest = { a.dismiss() },
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        scrimColor = MaterialTheme.colorScheme.scrim.copy(alpha = 0.16f),
+    ) {
         if (s == null) { Spacer(Modifier.height(120.dp)); return@ModalBottomSheet }
         var prefs by remember(s.prefs) { mutableStateOf(s.prefs) }
-        fun set(p: FeedPrefs) { prefs = p; a.c.updateFeedPrefs(p) }
-        Column(Modifier.navigationBarsPadding().padding(bottom = 12.dp).verticalScroll(rememberScrollState())) {
-            Row(Modifier.padding(horizontal = 24.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                Artwork(s.feed.imageUrl, s.feed.title, Modifier.size(40.dp))
-                Spacer(Modifier.width(12.dp))
-                Column(Modifier.weight(1f)) {
-                    Text(s.feed.title, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Fmt.cadenceLine(s.feed, autoRefresh = prefs.autoRefresh).takeIf { it.isNotBlank() }?.let {
-                        Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
+        val effective = prefs.resolve(defaults)
+        Row(Modifier.padding(horizontal = 24.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+            Artwork(s.feed.imageUrl, s.feed.title, Modifier.size(40.dp))
+            Spacer(Modifier.width(12.dp))
+            Column(Modifier.weight(1f)) {
+                Text(s.feed.title, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Fmt.cadenceLine(s.feed, autoRefresh = effective.autoRefresh).takeIf { it.isNotBlank() }?.let {
+                    Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }
-            SectionLabel("This show")
-
-            // 1. Check for new episodes (pause for offline / self-hosted / completed archive shows)
-            SettingRow(
-                "Check for new episodes",
-                if (prefs.autoRefresh) "Automatically check this feed for new episodes"
-                else "Paused · keeps local episodes without checking or showing errors",
-                prefs.autoRefresh,
-                { set(prefs.copy(autoRefresh = it)) },
-            )
-            // 2. Auto-download · keep N
-            SettingRow("Download new episodes", if (prefs.autoDownload) "Keep the latest ${prefs.keepCount}" else "Stream until you download", prefs.autoDownload, { set(prefs.copy(autoDownload = it)) }) {
-                if (prefs.autoDownload) Row(verticalAlignment = Alignment.CenterVertically) {
-                    IconButton(onClick = { set(prefs.copy(keepCount = (prefs.keepCount - 1).coerceAtLeast(1))) }) { Icon(Icons.Rounded.Remove, "Keep fewer") }
-                    Text("${prefs.keepCount}", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-                    IconButton(onClick = { set(prefs.copy(keepCount = (prefs.keepCount + 1).coerceAtMost(50))) }) { Icon(Icons.Rounded.Add, "Keep more") }
-                    Text("episodes", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
-            }
-            // 3. Auto-delete after playing
-            Column(Modifier.padding(horizontal = 24.dp, vertical = 8.dp)) {
-                Text("Delete after playing", style = MaterialTheme.typography.bodyLarge)
-                Spacer(Modifier.height(6.dp))
-                val opts = listOf(AutoDeletePolicy.IMMEDIATE to "Right away", AutoDeletePolicy.AFTER_24H to "After 24 h", AutoDeletePolicy.NEVER to "Never")
-                SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
-                    opts.forEachIndexed { i, (p, label) ->
-                        SegmentedButton(
-                            selected = prefs.autoDeletePolicy == p,
-                            onClick = {
-                                if (p == AutoDeletePolicy.IMMEDIATE && prefs.autoDeletePolicy != AutoDeletePolicy.IMMEDIATE && playedDownloads > 0) {
-                                    confirmImmediateDelete = true
-                                } else {
-                                    set(prefs.copy(autoDeletePolicy = p))
-                                }
-                            },
-                            shape = SegmentedButtonDefaults.itemShape(i, opts.size),
-                        ) { Text(label, maxLines = 1) }
-                    }
-                }
-            }
-            // 4. Remove ads · fetch as
-            SettingRow("Remove ads", if (prefs.removeAds) "Cut inserted ads while playing; nothing is deleted" else "Play the episode as published", prefs.removeAds, { set(prefs.copy(removeAds = it)) }) {
-                Column {
-                    Text("Fetch as", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    Spacer(Modifier.height(4.dp))
-                    val modes = UserAgentMode.entries
-                    SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
-                        modes.forEachIndexed { i, m ->
-                            SegmentedButton(
-                                selected = prefs.userAgent == m, onClick = { set(prefs.copy(userAgent = m)) },
-                                shape = SegmentedButtonDefaults.itemShape(i, modes.size),
-                                icon = {},
-                            ) { Text(if (m == UserAgentMode.ANTENNAPOD) "AP" else m.label, maxLines = 1, style = MaterialTheme.typography.labelMedium) }
-                        }
-                    }
-                }
-            }
-            // 5. Exact wake at release (only relevant when auto-refresh is enabled)
-            if (prefs.autoRefresh) {
-                SettingRow(
-                    "Check right at release",
-                    "Wake exactly when new episodes usually appear" + (Fmt.cadence(s.feed).takeIf { it.isNotBlank() }?.let { " ($it)" } ?: ""),
-                    prefs.pinnedExactWake, { set(prefs.copy(pinnedExactWake = it)) },
-                )
-            }
-
-            // 6. Per-show actions (kept together with "This show")
-            SheetItem(Icons.Rounded.AddToHomeScreen, "Pin to home screen", "One tap plays the latest episode") {
-                if (!PodsShortcuts.requestPin(ctx, s.feed)) a.snack("This launcher can't pin shortcuts")
-                a.dismiss()
-            }
-            if (s.feed.archived) SheetItem(Icons.Rounded.Unarchive, "Unarchive") { a.c.setFeedArchived(feedId, false); a.dismiss() }
-            else SheetItem(Icons.Rounded.Archive, "Archive", "Hide from the list; keeps syncing") {
-                a.c.setFeedArchived(feedId, true)
-                a.dismiss()
-                a.vm.onFeedRemoved(feedId)
-                a.snack("Archived ${s.feed.title}", "Undo") { a.c.setFeedArchived(feedId, false) }
-            }
-            SheetItem(Icons.Rounded.Delete, "Unsubscribe", tint = MaterialTheme.colorScheme.error) {
-                a.c.unsubscribeFeed(feedId)
-                a.dismiss()
-                a.vm.onFeedRemoved(feedId)
-                a.snack("Unsubscribed from ${s.feed.title}", "Undo") { a.c.restoreFeed(feedId) }
-            }
-
-            HorizontalDivider(Modifier.padding(top = 8.dp))
-            SectionLabel("All shows", "Episode display")
-            EpisodeDisplaySection(a, s.episodes.firstOrNull { !it.played } ?: s.episodes.firstOrNull(), s.feed.imageUrl, s.feed.title)
         }
-        if (confirmImmediateDelete) {
-            AlertDialog(
-                onDismissRequest = { confirmImmediateDelete = false },
-                title = { Text("Delete played downloads?") },
-                text = { Text(Fmt.autoDeleteConfirmBody(playedDownloads)) },
-                confirmButton = {
-                    TextButton(onClick = {
-                        confirmImmediateDelete = false
-                        set(prefs.copy(autoDeletePolicy = AutoDeletePolicy.IMMEDIATE))
-                    }) { Text("Delete & switch") }
-                },
-                dismissButton = { TextButton(onClick = { confirmImmediateDelete = false }) { Text("Cancel") } },
+        ScopeSwitcher(allShows, prefs.customCount, summary.totalActiveShows) { if (it != allShows) { a.tick(); allShows = it } }
+        // Keyed, so each tab opens at its own top.
+        key(allShows) {
+            Column(Modifier.verticalScroll(rememberScrollState()).navigationBarsPadding().padding(bottom = 12.dp)) {
+                if (allShows) {
+                    AllShowsDefaultsContent(a, s.episodes.firstOrNull { !it.played } ?: s.episodes.firstOrNull(), s.feed.imageUrl, s.feed.title)
+                } else {
+                    ThisShowContent(a, s, prefs, defaults) { p ->
+                        if (p != prefs) { a.tick(); prefs = p; a.c.updateFeedPrefs(p) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** "This show · 2 custom | All shows · 79". The first segment is a little wider while it carries the count. */
+@Composable
+private fun ScopeSwitcher(allShows: Boolean, customCount: Int, totalShows: Int, onPick: (Boolean) -> Unit) {
+    val colors = SegmentedButtonDefaults.colors(
+        activeContainerColor = MaterialTheme.colorScheme.primaryContainer,
+        activeContentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+        inactiveContainerColor = Color.Transparent,
+    )
+    SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
+        SegmentedButton(
+            selected = !allShows, onClick = { onPick(false) }, shape = SegmentedButtonDefaults.itemShape(0, 2), colors = colors,
+            modifier = Modifier.weight(if (customCount > 0) 1.2f else 1f),
+        ) { Text(if (customCount > 0) "This show · $customCount custom" else "This show", maxLines = 1, overflow = TextOverflow.Ellipsis) }
+        SegmentedButton(
+            selected = allShows, onClick = { onPick(true) }, shape = SegmentedButtonDefaults.itemShape(1, 2), colors = colors,
+        ) { Text(if (totalShows > 0) "All shows · ${Fmt.count(totalShows)}" else "All shows", maxLines = 1, overflow = TextOverflow.Ellipsis) }
+    }
+}
+
+/** Choosing what the default already is clears the override, so a setting toggled there and back follows the default again. */
+@Composable
+private fun ThisShowContent(a: Actions, s: ShowDetailState, prefs: FeedPrefs, defaults: ShowDefaults, set: (FeedPrefs) -> Unit) {
+    val ctx = LocalContext.current
+    val feedId = s.feed.id
+    val effective = prefs.resolve(defaults)
+    var advanced by remember(feedId) { mutableStateOf(false) }
+    var confirmImmediateDelete by remember(feedId) { mutableStateOf(false) }
+    val playedDownloads by produceState(0, feedId, s.episodes) {
+        value = withContext(Dispatchers.IO) { runCatching { a.c.countPlayedDownloads(feedId) }.getOrDefault(0) }
+    }
+    fun applyDelete(p: AutoDeletePolicy) = set(prefs.copy(autoDeletePolicy = if (p == defaults.autoDeletePolicy) null else p))
+    // Also for Reset: going back to a "Right away" default can delete files just the same.
+    fun pickDelete(p: AutoDeletePolicy) {
+        if (p == AutoDeletePolicy.IMMEDIATE && effective.autoDeletePolicy != p && playedDownloads > 0) confirmImmediateDelete = true
+        else applyDelete(p)
+    }
+
+    // 1. Check for new episodes (pause for offline / self-hosted / completed archive shows)
+    val refreshScope = scopeOf(prefs.isAutoRefreshCustom)
+    SettingBlock(refreshScope) {
+        SwitchRow(
+            "Check for new episodes",
+            if (prefs.isAutoRefreshCustom) "Custom · ${if (effective.autoRefresh) "On" else "Paused"} · Default is ${if (defaults.autoRefresh) "On" else "Paused"}"
+            else if (effective.autoRefresh) "Default · Automatically check this feed" else "Default · Paused",
+            effective.autoRefresh, { v -> set(prefs.copy(autoRefresh = if (v == defaults.autoRefresh) null else v)) },
+            refreshScope, onReset = { set(prefs.copy(autoRefresh = null)) },
+        )
+    }
+    // 2. Auto-download and keep N: one override between them
+    val downloadScope = scopeOf(prefs.isAutoDownloadCustom)
+    SettingBlock(downloadScope) {
+        SwitchRow(
+            "Download new episodes",
+            (if (prefs.isAutoDownloadCustom) "Custom · " else "Default · ") + when {
+                effective.autoDownload -> Fmt.keepLatest(effective.keepCount)
+                prefs.isAutoDownloadCustom -> "Off · Default is ${if (defaults.autoDownload) "On" else "Off"}"
+                else -> "Stream until you download"
+            },
+            effective.autoDownload,
+            { on ->
+                set(
+                    if (on == defaults.autoDownload && (!on || effective.keepCount == defaults.autoDownloadKeep)) prefs.copy(autoDownload = null, keepCount = null)
+                    else prefs.copy(autoDownload = on, keepCount = if (on) effective.keepCount else null),
+                )
+            },
+            downloadScope, onReset = { set(prefs.copy(autoDownload = null, keepCount = null)) },
+        )
+        if (effective.autoDownload) KeepStepper(effective.keepCount) { n ->
+            set(
+                if (effective.autoDownload == defaults.autoDownload && n == defaults.autoDownloadKeep) prefs.copy(autoDownload = null, keepCount = null)
+                else prefs.copy(autoDownload = true, keepCount = n),
             )
         }
     }
+    // 3. Auto-delete after playing
+    val deleteScope = scopeOf(prefs.isAutoDeleteCustom)
+    SettingBlock(deleteScope) {
+        SettingHeader(
+            "Delete after playing",
+            if (prefs.isAutoDeleteCustom) "Custom · Default is ${Fmt.autoDeleteShortLabel(defaults.autoDeletePolicy)}"
+            else "Default · ${Fmt.autoDeleteShortLabel(defaults.autoDeletePolicy)}",
+            deleteScope,
+        ) { if (prefs.isAutoDeleteCustom) ResetButton("Delete after playing") { pickDelete(defaults.autoDeletePolicy) } }
+        DeletePolicyButtons(effective.autoDeletePolicy, deleteScope) { pickDelete(it) }
+    }
+    // 4. Remove ads
+    val adsScope = scopeOf(prefs.isRemoveAdsCustom)
+    SettingBlock(adsScope) {
+        SwitchRow(
+            "Remove ads",
+            if (prefs.isRemoveAdsCustom) "Custom · ${if (effective.removeAds) "Ads cut" else "Ads kept"} · Default is ${if (defaults.removeAds) "On" else "Off"}"
+            else if (effective.removeAds) "Default · Cut inserted ads while playing" else "Default · Play episodes as published",
+            effective.removeAds, { v -> set(prefs.copy(removeAds = if (v == defaults.removeAds) null else v)) },
+            adsScope, onReset = { set(prefs.copy(removeAds = null)) },
+        )
+    }
+    // 5. Playback speed: shown here, changed while listening
+    val speedScope = scopeOf(prefs.isPlaybackSpeedCustom)
+    SettingBlock(speedScope) {
+        val adjust = "Adjust from the player speed button"
+        SettingHeader(
+            "Playback speed",
+            if (prefs.isPlaybackSpeedCustom) "Custom · ${Fmt.speed(effective.playbackSpeed)} · Default is ${Fmt.speed(defaults.playbackSpeed)}"
+            else "Default · ${Fmt.speed(effective.playbackSpeed)} · $adjust",
+            speedScope, hint = if (prefs.isPlaybackSpeedCustom) adjust else null,
+        ) {
+            if (prefs.isPlaybackSpeedCustom) {
+                ResetButton("Playback speed") { set(prefs.copy(playbackSpeed = null)) }
+                Spacer(Modifier.width(4.dp))
+            }
+            SpeedPill(effective.playbackSpeed, prefs.isPlaybackSpeedCustom)
+        }
+    }
+
+    HorizontalDivider(Modifier.padding(vertical = 8.dp))
+
+    ListItem(
+        headlineContent = { Text("Advanced") },
+        supportingContent = if (advanced) null else ({
+            Text("Fetch as ${prefs.userAgent.label} · Check right at release ${if (prefs.pinnedExactWake) "on" else "off"}")
+        }),
+        leadingContent = { Icon(Icons.Rounded.Tune, null, tint = MaterialTheme.colorScheme.onSurfaceVariant) },
+        trailingContent = { Icon(if (advanced) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore, null, tint = MaterialTheme.colorScheme.onSurfaceVariant) },
+        colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+        modifier = Modifier.clickable(role = Role.Button, onClickLabel = if (advanced) "Collapse" else "Expand") { advanced = !advanced },
+    )
+    AnimatedVisibility(advanced) {
+        Column(Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(horizontal = 24.dp, vertical = 8.dp)) {
+                Text("Fetch as", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Spacer(Modifier.height(4.dp))
+                val modes = UserAgentMode.entries
+                SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+                    modes.forEachIndexed { i, m ->
+                        SegmentedButton(
+                            selected = prefs.userAgent == m, onClick = { set(prefs.copy(userAgent = m)) },
+                            shape = SegmentedButtonDefaults.itemShape(i, modes.size),
+                            icon = {},
+                        ) { Text(if (m == UserAgentMode.ANTENNAPOD) "AP" else m.label, maxLines = 1, style = MaterialTheme.typography.labelMedium) }
+                    }
+                }
+            }
+            // Exact wake at release only means something while the show is being checked.
+            if (effective.autoRefresh) SwitchRow(
+                "Check right at release",
+                "Wake exactly when new episodes usually appear" + (Fmt.cadence(s.feed).takeIf { it.isNotBlank() }?.let { " ($it)" } ?: ""),
+                prefs.pinnedExactWake, { set(prefs.copy(pinnedExactWake = it)) },
+            )
+        }
+    }
+    SheetItem(Icons.Rounded.AddToHomeScreen, "Pin to home screen", "One tap plays the latest episode") {
+        if (!PodsShortcuts.requestPin(ctx, s.feed)) a.snack("This launcher can't pin shortcuts")
+        a.dismiss()
+    }
+    if (s.feed.archived) SheetItem(Icons.Rounded.Unarchive, "Unarchive") { a.c.setFeedArchived(feedId, false); a.dismiss() }
+    else SheetItem(Icons.Rounded.Archive, "Archive", "Hide from the list; keeps syncing") {
+        a.c.setFeedArchived(feedId, true)
+        a.dismiss()
+        a.vm.onFeedRemoved(feedId)
+        a.snack("Archived ${s.feed.title}", "Undo") { a.c.setFeedArchived(feedId, false) }
+    }
+    SheetItem(Icons.Rounded.Delete, "Unsubscribe", tint = MaterialTheme.colorScheme.error) {
+        a.c.unsubscribeFeed(feedId)
+        a.dismiss()
+        a.vm.onFeedRemoved(feedId)
+        a.snack("Unsubscribed from ${s.feed.title}", "Undo") { a.c.restoreFeed(feedId) }
+    }
+
+    if (confirmImmediateDelete) ConfirmDialog(
+        "Delete played downloads?", Fmt.autoDeleteConfirmBody(playedDownloads), "Delete & switch",
+        onDismiss = { confirmImmediateDelete = false },
+    ) { applyDelete(AutoDeletePolicy.IMMEDIATE) }
 }
 
 @Composable
@@ -400,25 +515,271 @@ private fun EpisodeDisplaySection(a: Actions, sample: Episode?, feedArt: String?
     }
 }
 
+/** How a setting's control is drawn: following the defaults (quiet), or set here (full colour). */
+private enum class Scope { INHERITED, CUSTOM, PLAIN }
+
+private fun scopeOf(custom: Boolean) = if (custom) Scope.CUSTOM else Scope.INHERITED
+
+/** One setting and whatever belongs under it. A custom one gets the 3 dp accent rail and a warm tint; neighbours join into one rail. */
 @Composable
-private fun SettingRow(
-    title: String, detail: String, checked: Boolean, onChange: (Boolean) -> Unit,
-    extra: (@Composable () -> Unit)? = null,
-) = Column(Modifier.fillMaxWidth().clickable { onChange(!checked) }.padding(horizontal = 24.dp, vertical = 8.dp)) {
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        Column(Modifier.weight(1f)) {
-            Text(title, style = MaterialTheme.typography.bodyLarge)
-            Text(detail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+private fun SettingBlock(scope: Scope = Scope.PLAIN, content: @Composable ColumnScope.() -> Unit) {
+    val accent = MaterialTheme.colorScheme.primary
+    val rail = if (scope != Scope.CUSTOM) Modifier else Modifier
+        .background(accent.copy(alpha = 0.06f))
+        .drawBehind {
+            val w = 3.dp.toPx()
+            drawRect(accent, Offset(if (layoutDirection == LayoutDirection.Rtl) size.width - w else 0f, 0f), Size(w, size.height))
         }
-        Spacer(Modifier.width(12.dp))
-        Switch(checked = checked, onCheckedChange = onChange)
+    Column(Modifier.fillMaxWidth().then(rail), content = content)
+}
+
+/** Title, what it's doing now, then the reset button and control. [modifier] makes the whole row tappable. */
+@Composable
+private fun SettingHeader(
+    title: String, detail: String, scope: Scope, modifier: Modifier = Modifier, hint: String? = null,
+    trailing: @Composable RowScope.() -> Unit = {},
+) = Row(
+    modifier.fillMaxWidth().heightIn(min = 56.dp).padding(horizontal = 24.dp, vertical = 6.dp),
+    verticalAlignment = Alignment.CenterVertically,
+) {
+    Column(Modifier.weight(1f)) {
+        Text(
+            title, style = MaterialTheme.typography.bodyLarge,
+            color = MaterialTheme.colorScheme.onSurface.copy(alpha = if (scope == Scope.INHERITED) 0.82f else 1f),
+        )
+        if (detail.isNotBlank()) Text(
+            detail, style = MaterialTheme.typography.bodySmall,
+            color = if (scope == Scope.CUSTOM) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        if (hint != null) Text(hint, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
-    if (extra != null && checked) { Spacer(Modifier.height(4.dp)); extra() }
+    Spacer(Modifier.width(8.dp))
+    trailing()
+}
+
+/** A [SettingHeader] with a switch; [onReset] adds the button back to the default while the setting is custom. */
+@Composable
+private fun SwitchRow(
+    title: String, detail: String, checked: Boolean, onChange: (Boolean) -> Unit,
+    scope: Scope = Scope.PLAIN, onReset: (() -> Unit)? = null,
+) = SettingHeader(title, detail, scope, Modifier.toggleable(value = checked, role = Role.Switch, onValueChange = onChange)) {
+    if (scope == Scope.CUSTOM && onReset != null) ResetButton(title, onReset)
+    Spacer(Modifier.width(4.dp))
+    val scheme = MaterialTheme.colorScheme
+    Switch(
+        checked = checked, onCheckedChange = null,
+        thumbContent = if (checked) ({ Icon(Icons.Rounded.Check, null, Modifier.size(SwitchDefaults.IconSize)) }) else null,
+        colors = if (scope != Scope.INHERITED) SwitchDefaults.colors() else SwitchDefaults.colors(
+            checkedThumbColor = scheme.onSurfaceVariant, checkedTrackColor = scheme.surfaceContainerHighest,
+            checkedBorderColor = scheme.outline, checkedIconColor = scheme.surfaceContainerHighest,
+            uncheckedThumbColor = scheme.outline, uncheckedTrackColor = Color.Transparent, uncheckedBorderColor = scheme.outline,
+        ),
+    )
+}
+
+/** A 40 dp tonal circle in a 48 dp target. */
+@Composable
+private fun CircleButton(icon: ImageVector, description: String, tint: Color, enabled: Boolean = true, onClick: () -> Unit) = Box(
+    Modifier.size(48.dp).clip(CircleShape).clickable(enabled = enabled, role = Role.Button, onClick = onClick).alpha(if (enabled) 1f else 0.38f),
+    contentAlignment = Alignment.Center,
+) {
+    Box(Modifier.size(40.dp).background(MaterialTheme.colorScheme.surfaceContainerHighest, CircleShape), contentAlignment = Alignment.Center) {
+        Icon(icon, description, Modifier.size(20.dp), tint = tint)
+    }
+}
+
+@Composable
+private fun ResetButton(setting: String, onReset: () -> Unit) =
+    CircleButton(Icons.Rounded.Replay, "Reset ${setting.lowercase()} to default", MaterialTheme.colorScheme.primary, onClick = onReset)
+
+/** "− 3 + episodes", how many downloads to keep (1 to 50). */
+@Composable
+private fun KeepStepper(keep: Int, onChange: (Int) -> Unit) = Row(
+    // The 48 dp targets overhang their circles by 4 dp, so 20 lines the first circle up with the text above.
+    Modifier.padding(start = 20.dp, end = 24.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically,
+) {
+    CircleButton(Icons.Rounded.Remove, "Keep fewer", MaterialTheme.colorScheme.onSurface, enabled = keep > 1) { onChange(keep - 1) }
+    Text(
+        "$keep", style = MaterialTheme.typography.titleMedium.copy(fontFeatureSettings = "tnum"), fontWeight = FontWeight.SemiBold,
+        textAlign = TextAlign.Center, modifier = Modifier.widthIn(min = 32.dp),
+    )
+    CircleButton(Icons.Rounded.Add, "Keep more", MaterialTheme.colorScheme.onSurface, enabled = keep < 50) { onChange(keep + 1) }
+    Spacer(Modifier.width(8.dp))
+    Text(if (keep == 1) "episode" else "episodes", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+}
+
+@Composable
+private fun DeletePolicyButtons(policy: AutoDeletePolicy, scope: Scope, onPick: (AutoDeletePolicy) -> Unit) {
+    val opts = listOf(AutoDeletePolicy.IMMEDIATE, AutoDeletePolicy.AFTER_24H, AutoDeletePolicy.NEVER)
+    val scheme = MaterialTheme.colorScheme
+    val inherited = scope == Scope.INHERITED
+    val colors = SegmentedButtonDefaults.colors(
+        activeContainerColor = if (inherited) scheme.surfaceContainerHighest else scheme.primaryContainer,
+        activeContentColor = if (inherited) scheme.onSurfaceVariant else scheme.onPrimaryContainer,
+        inactiveContainerColor = Color.Transparent,
+        inactiveContentColor = if (inherited) scheme.onSurfaceVariant else scheme.onSurface,
+    )
+    SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth().padding(start = 24.dp, end = 24.dp, bottom = 12.dp)) {
+        opts.forEachIndexed { i, p ->
+            SegmentedButton(
+                selected = policy == p, onClick = { onPick(p) },
+                shape = SegmentedButtonDefaults.itemShape(i, opts.size), colors = colors,
+            ) { Text(Fmt.autoDeleteShortLabel(p), maxLines = 1) }
+        }
+    }
+}
+
+@Composable
+private fun SpeedPill(speed: Float, custom: Boolean = false) = Surface(
+    shape = CircleShape,
+    color = if (custom) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHighest,
+    contentColor = if (custom) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+) {
+    Text(
+        Fmt.speed(speed), style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"), maxLines = 1,
+        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+    )
+}
+
+/**
+ * The defaults every show follows unless it has its own setting, each with how
+ * many shows that is, then the episode display. The one editor for them: a
+ * show's "All shows" tab and App Settings both draw this (the caller scrolls).
+ * [sample], [feedArt] and [showTitle] feed the display preview when a show is at hand.
+ *
+ * Changes that reach far or delete files ask first.
+ */
+@Composable
+fun AllShowsDefaultsContent(a: Actions, sample: Episode? = null, feedArt: String? = null, showTitle: String? = null) {
+    val defaults by a.c.showDefaults.collectAsState()
+    val reach by a.c.showDefaultsSummary.collectAsState()
+    val io = rememberCoroutineScope()
+    var statsJob by remember { mutableStateOf<Job?>(null) }
+    var confirmStop by remember { mutableStateOf(false) }
+    var confirmDownload by remember { mutableStateOf(false) }
+    var confirmDelete by remember { mutableStateOf<PlayedDownloadsStats?>(null) }
+    var speedOpen by remember { mutableStateOf(false) }
+
+    // Edits start from the controller's current value, so quick taps never undo each other.
+    fun set(deleteNow: Boolean = false, change: (ShowDefaults) -> ShowDefaults) {
+        val now = a.c.showDefaults.value
+        val next = change(now)
+        if (next == now) return
+        a.tick()
+        a.c.updateShowDefaults(next, deletePlayedDownloadsNow = deleteNow)
+    }
+    fun pickDelete(p: AutoDeletePolicy) {
+        statsJob?.cancel()
+        if (p != AutoDeletePolicy.IMMEDIATE || defaults.autoDeletePolicy == p) { set { it.copy(autoDeletePolicy = p) }; return }
+        statsJob = io.launch {
+            // If the count fails, switch without deleting anything that's already there.
+            val stats = withContext(Dispatchers.IO) { runCatching { a.c.getGlobalDefaultPlayedDownloadsStats() }.getOrDefault(PlayedDownloadsStats()) }
+            if (stats.count > 0) confirmDelete = stats else set { it.copy(autoDeletePolicy = p) }
+        }
+    }
+
+    Column(Modifier.fillMaxWidth()) {
+        Surface(
+            color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.45f), contentColor = MaterialTheme.colorScheme.onSurface,
+            shape = RoundedCornerShape(14.dp), border = BorderStroke(1.dp, MaterialTheme.colorScheme.tertiary.copy(alpha = 0.35f)),
+            modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 8.dp),
+        ) {
+            Row(Modifier.padding(horizontal = 14.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Rounded.Layers, null, tint = MaterialTheme.colorScheme.tertiary)
+                Spacer(Modifier.width(12.dp))
+                Text("Applies to shows using defaults. Shows with custom settings keep theirs.", style = MaterialTheme.typography.bodyMedium)
+            }
+        }
+
+        SwitchRow(
+            "Check for new episodes", Fmt.defaultsReach(reach.autoRefreshFollowCount, reach.autoRefreshCustomCount), defaults.autoRefresh,
+            { on -> if (!on && reach.autoRefreshFollowCount > 0) confirmStop = true else set { it.copy(autoRefresh = on) } },
+        )
+        SwitchRow(
+            "Download new episodes", Fmt.defaultsReach(reach.autoDownloadFollowCount, reach.autoDownloadCustomCount), defaults.autoDownload,
+            { on -> if (on && reach.autoDownloadFollowCount > 0) confirmDownload = true else set { it.copy(autoDownload = on) } },
+        )
+        if (defaults.autoDownload) KeepStepper(defaults.autoDownloadKeep) { n -> set { it.copy(autoDownloadKeep = n) } }
+        SettingHeader("Delete after playing", Fmt.defaultsReach(reach.autoDeleteFollowCount, reach.autoDeleteCustomCount), Scope.PLAIN)
+        DeletePolicyButtons(defaults.autoDeletePolicy, Scope.PLAIN, ::pickDelete)
+        SwitchRow(
+            "Remove ads", Fmt.defaultsReach(reach.removeAdsFollowCount, reach.removeAdsCustomCount), defaults.removeAds,
+            { on -> set { it.copy(removeAds = on) } },
+        )
+        SettingHeader(
+            "Playback speed", Fmt.speedReach(defaults.playbackSpeed, reach.playbackSpeedFollowCount, reach.playbackSpeedCustomCount), Scope.PLAIN,
+            Modifier.clickable(role = Role.Button, onClickLabel = if (speedOpen) "Hide speeds" else "Choose a speed") { speedOpen = !speedOpen },
+        ) { SpeedPill(defaults.playbackSpeed) }
+        AnimatedVisibility(speedOpen) {
+            SpeedChips(defaults.playbackSpeed, Modifier.padding(start = 24.dp, end = 24.dp, top = 4.dp, bottom = 12.dp)) { s ->
+                a.tick()
+                a.c.setGlobalPlaybackSpeed(s)
+            }
+        }
+
+        HorizontalDivider(Modifier.padding(top = 8.dp))
+        SectionLabel("All shows", "Episode display")
+        EpisodeDisplaySection(a, sample, feedArt, showTitle ?: "")
+    }
+
+    if (confirmStop) ConfirmDialog(
+        "Stop checking for new episodes?", Fmt.stopCheckingConfirmBody(reach.autoRefreshFollowCount, reach.autoRefreshCustomCount), "Turn off",
+        onDismiss = { confirmStop = false },
+    ) { set { it.copy(autoRefresh = false) } }
+    if (confirmDownload) ConfirmDialog(
+        "Download new episodes for all shows?", Fmt.autoDownloadConfirmBody(reach.autoDownloadFollowCount, defaults.autoDownloadKeep), "Turn on",
+        onDismiss = { confirmDownload = false },
+    ) { set { it.copy(autoDownload = true) } }
+    confirmDelete?.let { stats ->
+        fun switch(deleteNow: Boolean) {
+            confirmDelete = null
+            set(deleteNow) { it.copy(autoDeletePolicy = AutoDeletePolicy.IMMEDIATE) }
+        }
+        AlertDialog(
+            onDismissRequest = { confirmDelete = null },
+            title = { Text("Delete played downloads?") },
+            text = { Text(Fmt.globalImmediateDeleteConfirmBody(stats.count, stats.totalBytes)) },
+            confirmButton = {
+                // The dialog lays its buttons out in a wrapping row, so all three fit at any width.
+                TextButton(onClick = { switch(deleteNow = false) }) { Text("Only from now on") }
+                TextButton(onClick = { switch(deleteNow = true) }) { Text("Delete now", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = { TextButton(onClick = { confirmDelete = null }) { Text("Cancel") } },
+        )
+    }
+}
+
+@Composable
+private fun ConfirmDialog(title: String, body: String, confirm: String, onDismiss: () -> Unit, onConfirm: () -> Unit) = AlertDialog(
+    onDismissRequest = onDismiss,
+    title = { Text(title) },
+    text = { Text(body) },
+    confirmButton = { TextButton(onClick = { onDismiss(); onConfirm() }) { Text(confirm) } },
+    dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+)
+
+/** [AllShowsDefaultsContent] on its own, from App Settings; the arrow goes back there. */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun GlobalDefaultsSheet(a: Actions) {
+    ModalBottomSheet(
+        onDismissRequest = { a.dismiss() }, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        scrimColor = MaterialTheme.colorScheme.scrim.copy(alpha = 0.16f), // episode display changes show on the list behind
+    ) {
+        Row(Modifier.fillMaxWidth().padding(start = 12.dp, end = 24.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+            IconButton(onClick = { a.appSettings() }) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, "Back to settings") }
+            Spacer(Modifier.width(4.dp))
+            Text("Defaults for all shows", style = MaterialTheme.typography.titleLarge)
+        }
+        Column(Modifier.verticalScroll(rememberScrollState()).navigationBarsPadding().padding(bottom = 12.dp)) {
+            AllShowsDefaultsContent(a)
+        }
+    }
 }
 
 /**
  * App Settings sheet (opened from the Home top-row Settings button or For You's Smart Cache pill):
- * Feeds & Library first (Add feed by URL, Import OPML, Archived shows, Downloads while there are any), then Smart Cache
+ * Feeds & Library first (Defaults for all shows, Add feed by URL, Import OPML, Archived shows, Downloads while there are any), then Smart Cache
  * (Charging + Wi-Fi), then quiet Layer sync status (action only when access needed or errored).
  */
 @OptIn(ExperimentalMaterial3Api::class)
@@ -426,6 +787,7 @@ private fun SettingRow(
 fun AppSettingsSheet(a: Actions, focusSmartCache: Boolean = false) {
     val home by a.c.homeState.collectAsState()
     val predictions by a.c.predictionsState.collectAsState()
+    val defaults by a.c.showDefaults.collectAsState()
     val now = rememberMinute()
     val scrollState = rememberScrollState()
     var smartCacheY by remember { mutableIntStateOf(0) }
@@ -449,6 +811,9 @@ fun AppSettingsSheet(a: Actions, focusSmartCache: Boolean = false) {
                 color = MaterialTheme.colorScheme.primary,
                 modifier = Modifier.padding(start = 24.dp, end = 24.dp, top = 8.dp, bottom = 2.dp),
             )
+            SheetItem(Icons.Rounded.Layers, "Defaults for all shows", Fmt.showDefaultsSummaryLine(defaults)) {
+                a.vm.overlay = Overlay.GlobalDefaults
+            }
             SheetItem(Icons.Rounded.Link, "Add feed by URL", "Paste an RSS or podcast feed address") {
                 a.vm.overlay = Overlay.AddByUrl
             }

@@ -498,7 +498,7 @@ class EpisodeDownloader(
             return@withContext null
         }
 
-        val prefs = repo.getFeedPrefs(ep.feedId)
+        val prefs = repo.getEffectiveFeedPrefs(ep.feedId)
         val target = fileFor(ep.feedId, ep.id)
         val part = partFileFor(ep.feedId, ep.id)
         val initialTotal = ep.fileSizeBytes.takeIf { it > 0L }
@@ -642,7 +642,7 @@ class EpisodeDownloader(
                             continue
                         }
 
-                        val prefs = repo.getFeedPrefs(fresh.feedId)
+                        val prefs = repo.getEffectiveFeedPrefs(fresh.feedId)
                         _progress.value = DownloadProgress(
                             activeCount = total - idx,
                             overallFraction = idx.toFloat() / total.toFloat(),
@@ -668,7 +668,7 @@ class EpisodeDownloader(
         }
 
     private fun trimKeepCount(feedId: String, keepCount: Int) {
-        val prefs = repo.getFeedPrefs(feedId)
+        val prefs = repo.getEffectiveFeedPrefs(feedId)
         if (!prefs.autoDownload) return
         val downloaded = repo.getDownloadedEpisodesForFeed(feedId, origin = DownloadOrigin.MANUAL)
         if (downloaded.size > keepCount) {

@@ -71,7 +71,7 @@ class PodsApp : Application(), PodsController.Provider {
             http = httpClient,
             onDownloadComplete = { feedId, epId, file ->
                 val ep = repo.getEpisode(feedId, epId) ?: return@EpisodeDownloader
-                val prefs = repo.getFeedPrefs(feedId)
+                val prefs = repo.getEffectiveFeedPrefs(feedId)
                 if (prefs.removeAds) {
                     val plan = adCutEngine.analyzeDownloadedFile(file, ep, prefs)
                     if (plan.cuts.isNotEmpty() || plan.editMapJson != null) {

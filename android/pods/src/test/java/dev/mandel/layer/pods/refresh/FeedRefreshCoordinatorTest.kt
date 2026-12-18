@@ -1,7 +1,9 @@
 package dev.mandel.layer.pods.refresh
 
+import dev.mandel.layer.pods.model.EffectiveFeedPrefs
 import dev.mandel.layer.pods.model.Feed
 import dev.mandel.layer.pods.model.FeedPrefs
+import dev.mandel.layer.pods.model.ShowDefaults
 import dev.mandel.layer.pods.model.UserAgentMode
 import dev.mandel.layer.pods.rss.RssParser
 import kotlinx.coroutines.Dispatchers
@@ -38,6 +40,7 @@ class FeedRefreshCoordinatorTest {
             for (f in initialFeeds) put(f.id, f)
         }
         val prefsById = ConcurrentHashMap<String, FeedPrefs>()
+        @Volatile var defaults: ShowDefaults = ShowDefaults.DEFAULT
         val playable = ConcurrentHashMap<String, Boolean>()
         val fetchCounts = ConcurrentHashMap<String, AtomicInteger>()
         val unconditionalFlags = ConcurrentHashMap<String, MutableList<Boolean>>()
@@ -47,7 +50,8 @@ class FeedRefreshCoordinatorTest {
         override fun getAllActiveFeeds(): List<Feed> = feeds.values.filter { !it.archived }.sortedBy { it.id }
         override fun getFeed(feedId: String): Feed? = feeds[feedId]
         override fun hasPlayableEpisodes(feedId: String): Boolean = playable[feedId] == true
-        override fun getFeedPrefs(feedId: String): FeedPrefs = prefsById[feedId] ?: FeedPrefs(feedId = feedId)
+        override fun getFeedPrefs(feedId: String): EffectiveFeedPrefs =
+            (prefsById[feedId] ?: FeedPrefs(feedId = feedId)).resolve(defaults)
         override fun fetchAndApply(feed: Feed, forceUnconditional: Boolean): SingleFeedRefreshResult {
             fetchCounts.computeIfAbsent(feed.id) { AtomicInteger(0) }.incrementAndGet()
             unconditionalFlags.computeIfAbsent(feed.id) { java.util.Collections.synchronizedList(mutableListOf()) }

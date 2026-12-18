@@ -32,7 +32,7 @@ import dev.mandel.antennapod.adcut.StreamingMp3Analyzer
 import dev.mandel.layer.pods.model.AdCutSegment
 import dev.mandel.layer.pods.model.Episode
 import dev.mandel.layer.pods.model.Feed
-import dev.mandel.layer.pods.model.FeedPrefs
+import dev.mandel.layer.pods.model.EffectiveFeedPrefs
 import dev.mandel.layer.pods.model.UserAgentMode
 import okhttp3.Call
 import okhttp3.OkHttpClient
@@ -118,7 +118,7 @@ class AdCutPlaybackEngine(
         context: Context,
         episode: Episode,
         feed: Feed?,
-        prefs: FeedPrefs,
+        prefs: EffectiveFeedPrefs,
         cachedEditMapJson: String?,
         dataSourceFactory: DataSource.Factory,
         onProbingChanged: (Boolean) -> Unit,
@@ -163,7 +163,7 @@ class AdCutPlaybackEngine(
         file: File,
         episode: Episode,
         feed: Feed?,
-        prefs: FeedPrefs,
+        prefs: EffectiveFeedPrefs,
         cachedEditMapJson: String?,
         dataSourceFactory: DataSource.Factory,
         onPlanUpdated: (AdCutPlan) -> Unit,
@@ -217,7 +217,7 @@ class AdCutPlaybackEngine(
     private fun createStreamMediaSource(
         episode: Episode,
         feed: Feed?,
-        prefs: FeedPrefs,
+        prefs: EffectiveFeedPrefs,
         passthroughFactory: DataSource.Factory,
         onProbingChanged: (Boolean) -> Unit,
         onPlanUpdated: (AdCutPlan) -> Unit,
@@ -315,7 +315,7 @@ class AdCutPlaybackEngine(
     override fun analyzeDownloadedFile(
         file: File,
         episode: Episode,
-        prefs: FeedPrefs,
+        prefs: EffectiveFeedPrefs,
     ): AdCutPlan {
         if (!prefs.removeAds || !file.exists() || file.length() <= 0L) return AdCutPlan.EMPTY
         return runCatching {

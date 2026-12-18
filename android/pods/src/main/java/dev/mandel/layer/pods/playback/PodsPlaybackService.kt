@@ -52,13 +52,14 @@ import dev.mandel.layer.pods.db.PodsRepository
 import dev.mandel.layer.pods.model.AdCutSegment
 import dev.mandel.layer.pods.model.Chapter
 import dev.mandel.layer.pods.model.DownloadState
+import dev.mandel.layer.pods.model.EffectiveFeedPrefs
 import dev.mandel.layer.pods.model.Episode
 import dev.mandel.layer.pods.model.Feed
-import dev.mandel.layer.pods.model.FeedPrefs
 import dev.mandel.layer.pods.model.FeedSortMode
 import dev.mandel.layer.pods.model.PlayTarget
 import dev.mandel.layer.pods.model.PlaybackStateUi
 import dev.mandel.layer.pods.model.PredictedEpisode
+import dev.mandel.layer.pods.model.ShowDefaults
 import dev.mandel.layer.pods.refresh.RefreshEngine
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -102,6 +103,7 @@ class PodsPlaybackService : MediaLibraryService() {
 
     @Volatile private var currentEpisode: Episode? = null
     @Volatile private var currentFeed: Feed? = null
+    @Volatile private var currentSpeedCustomForShow: Boolean = false
     private var currentChapters: List<Chapter> = emptyList()
     private var currentPlan: AdCutPlan = AdCutPlan.EMPTY
     private var activePlaySeq: Long = 0L
@@ -558,7 +560,10 @@ class PodsPlaybackService : MediaLibraryService() {
     ) {
         if (autoPlay && !coordinator.isRequestActive(seq)) return
         val feed = app.repo.getFeed(ep.feedId)
-        val prefs = app.repo.getFeedPrefs(ep.feedId)
+        val defaults = app.repo.getShowDefaults()
+        val rawPrefs = app.repo.getFeedPrefs(ep.feedId)
+        val prefs = rawPrefs.resolve(defaults)
+        val isSpeedCustom = rawPrefs.isPlaybackSpeedCustom
         val cachedEditMap = app.repo.getEditMapJson(ep.feedId, ep.id)
         val chapters = app.repo.getChapters(ep.feedId, ep.id)
         if (autoPlay && !coordinator.isRequestActive(seq)) return
@@ -588,6 +593,7 @@ class PodsPlaybackService : MediaLibraryService() {
                 ep = ep,
                 feed = feed,
                 prefs = prefs,
+                isSpeedCustomForShow = isSpeedCustom,
                 cachedEditMap = cachedEditMap,
                 chapters = chapters,
                 startPositionOverrideMs = startPositionOverrideMs,
@@ -647,9 +653,14 @@ class PodsPlaybackService : MediaLibraryService() {
         publishUiState()
     }
 
-    fun setPlaybackSpeed(speed: Float) = runOnMainImmediate {
-        val clamped = speed.coerceIn(0.5f, 3.0f)
-        exoPlayer.playbackParameters = PlaybackParameters(clamped)
+    fun setPlaybackSpeed(speed: Float, isCustomForShow: Boolean? = null) = runOnMainImmediate {
+        val clamped = ShowDefaults.clampSpeed(speed)
+        if (isCustomForShow != null) {
+            currentSpeedCustomForShow = isCustomForShow
+        }
+        if (::exoPlayer.isInitialized) {
+            exoPlayer.playbackParameters = PlaybackParameters(clamped)
+        }
         (app.adCutEngine as? AdCutPlaybackEngine)?.setStreamPlaybackSpeed(currentEpisode?.mediaUrl, clamped)
         updateMediaButtonPreferencesIfChanged()
         publishUiState()
@@ -658,9 +669,7 @@ class PodsPlaybackService : MediaLibraryService() {
     fun cyclePlaybackSpeed() = runOnMainImmediate {
         val current = if (::exoPlayer.isInitialized) exoPlayer.playbackParameters.speed else app.localPrefs.playbackSpeed
         val next = AndroidAutoLibrary.nextCycleSpeed(current)
-        app.localPrefs.playbackSpeed = next
-        coordinator.applyOptimisticSpeed(next)
-        setPlaybackSpeed(next)
+        app.controllerImpl.setPlaybackSpeed(next)
     }
 
     fun setSleepTimer(minutes: Int?) = runOnMainImmediate {
@@ -756,7 +765,8 @@ class PodsPlaybackService : MediaLibraryService() {
         seq: Long,
         ep: Episode,
         feed: Feed?,
-        prefs: FeedPrefs,
+        prefs: EffectiveFeedPrefs,
+        isSpeedCustomForShow: Boolean,
         cachedEditMap: String?,
         chapters: List<Chapter>,
         startPositionOverrideMs: Long? = null,
@@ -782,7 +792,12 @@ class PodsPlaybackService : MediaLibraryService() {
         episodeReachedReady = false
         currentEpisode = ep
         currentFeed = feed
+        currentSpeedCustomForShow = isSpeedCustomForShow
         currentChapters = chapters
+        val resolvedSpeed = ShowDefaults.clampSpeed(prefs.playbackSpeed)
+        exoPlayer.playbackParameters = PlaybackParameters(resolvedSpeed)
+        coordinator.applyOptimisticSpeed(resolvedSpeed, isCustomForShow = isSpeedCustomForShow)
+        (app.adCutEngine as? AdCutPlaybackEngine)?.setStreamPlaybackSpeed(ep.mediaUrl, resolvedSpeed)
         loadedMediaIdSnapshot = ep.mediaId
         playingLocalPathSnapshot = localFile?.absolutePath
         currentPlan = AdCutPlan.EMPTY
@@ -1040,7 +1055,10 @@ class PodsPlaybackService : MediaLibraryService() {
             )
             app.controllerImpl.onEpisodePlayedAsync(ep.feedId, ep.id, completed = true)
             app.layerSync.schedulePass(delayMs = 500L)
-            app.repo.sweepAutoDeleteDownloads(excludeMediaIds = app.controllerImpl.protectedAutoDeleteMediaIds())
+            app.repo.sweepAutoDeleteDownloads(
+                excludeMediaIds = app.controllerImpl.protectedAutoDeleteMediaIds(),
+                globalImmediateSinceMs = app.localPrefs.globalImmediateDeleteSinceMs,
+            )
             notifyBrowseTreeChanged(feedId = ep.feedId, includeDownloads = true)
         }
 
@@ -1150,7 +1168,8 @@ class PodsPlaybackService : MediaLibraryService() {
             statusText = loadStage.statusText,
             positionMs = pos,
             durationMs = dur,
-            speed = if (::exoPlayer.isInitialized) exoPlayer.playbackParameters.speed else 1f,
+            speed = if (::exoPlayer.isInitialized) exoPlayer.playbackParameters.speed else app.localPrefs.playbackSpeed,
+            isSpeedCustomForShow = currentSpeedCustomForShow,
             sleepTimerRemainingMs = sleepRem,
             chapters = currentChapters,
             adCutCount = currentPlan.cuts.size,

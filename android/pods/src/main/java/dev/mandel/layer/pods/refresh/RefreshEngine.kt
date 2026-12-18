@@ -20,9 +20,9 @@ import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import dev.mandel.layer.pods.PodsApp
 import dev.mandel.layer.pods.db.PodsRepository
+import dev.mandel.layer.pods.model.EffectiveFeedPrefs
 import dev.mandel.layer.pods.model.Feed
 import dev.mandel.layer.pods.model.FeedFetchState
-import dev.mandel.layer.pods.model.FeedPrefs
 import dev.mandel.layer.pods.model.RefreshProgress
 import dev.mandel.layer.pods.model.UserAgentMode
 import dev.mandel.layer.pods.rss.RssParser
@@ -54,22 +54,25 @@ class RefreshEngine(
             override fun getAllActiveFeeds(): List<Feed> = repo.getAllFeeds(includeArchived = false)
             override fun getFeed(feedId: String): Feed? = repo.getFeed(feedId)
             override fun hasPlayableEpisodes(feedId: String): Boolean = repo.hasPlayableEpisodes(feedId)
-            override fun getFeedPrefs(feedId: String): FeedPrefs = repo.getFeedPrefs(feedId)
+            override fun getFeedPrefs(feedId: String): EffectiveFeedPrefs = repo.getEffectiveFeedPrefs(feedId)
             override fun fetchAndApply(feed: Feed, forceUnconditional: Boolean): SingleFeedRefreshResult =
                 refreshOne(feed, forceUnconditional = forceUnconditional)
             override fun sweepAfterBulkRefresh() {
-                val protected = (context.applicationContext as? PodsApp)
-                    ?.let { app -> runCatching { app.controllerImpl.protectedAutoDeleteMediaIds() }.getOrNull() }
+                val app = context.applicationContext as? PodsApp
+                val protected = app
+                    ?.let { runCatching { it.controllerImpl.protectedAutoDeleteMediaIds() }.getOrNull() }
                     .orEmpty()
-                repo.sweepAutoDeleteDownloads(excludeMediaIds = protected)
+                val sinceMs = app?.localPrefs?.globalImmediateDeleteSinceMs ?: 0L
+                repo.sweepAutoDeleteDownloads(excludeMediaIds = protected, globalImmediateSinceMs = sinceMs)
             }
             override fun scheduleNextWake() {
                 this@RefreshEngine.scheduleNextWake()
             }
             override fun firstFeedError(): String? {
+                val defaults = repo.getShowDefaults()
                 val prefsById = repo.getAllFeedPrefs()
                 return repo.getAllFeeds(includeArchived = false)
-                    .firstOrNull { (prefsById[it.id]?.autoRefresh ?: true) && !it.lastError.isNullOrBlank() }
+                    .firstOrNull { (prefsById[it.id]?.autoRefresh ?: defaults.autoRefresh) && !it.lastError.isNullOrBlank() }
                     ?.lastError
             }
         },
@@ -128,7 +131,7 @@ class RefreshEngine(
         RefreshPlanner.likelyUpdatedFeeds(repo.getFeedScheduleInputs(), now).map { it.feedId }
 
     private fun refreshOne(feed: Feed, forceUnconditional: Boolean = false): SingleFeedRefreshResult {
-        val prefs = repo.getFeedPrefs(feed.id)
+        val prefs = repo.getEffectiveFeedPrefs(feed.id)
         val existingPlayableCount = if (repo.hasPlayableEpisodes(feed.id)) 1 else 0
         val request = buildFeedRequest(
             feed = feed,

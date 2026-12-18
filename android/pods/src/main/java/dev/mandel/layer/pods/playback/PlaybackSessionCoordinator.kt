@@ -270,9 +270,14 @@ class PlaybackSessionCoordinator {
     }
 
     /** Optimistically updates playback speed synchronously (works even when service is dead — H10). */
-    fun applyOptimisticSpeed(speed: Float) = synchronized(lock) {
-        val clamped = speed.coerceIn(0.5f, 3.0f)
-        _state.update { it.copy(speed = clamped) }
+    fun applyOptimisticSpeed(speed: Float, isCustomForShow: Boolean? = null) = synchronized(lock) {
+        val clamped = dev.mandel.layer.pods.model.ShowDefaults.clampSpeed(speed)
+        _state.update { cur ->
+            cur.copy(
+                speed = clamped,
+                isSpeedCustomForShow = isCustomForShow ?: cur.isSpeedCustomForShow,
+            )
+        }
     }
 
     /** Optimistically updates sleep timer synchronously (works even when service is dead — H10). */

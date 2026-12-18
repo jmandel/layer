@@ -110,10 +110,10 @@ fun ShowScreen(a: Actions, feedId: String, bottom: PaddingValues, showBack: Bool
     val minute = rememberMinute()
     val vm = a.vm
     val s = state
-    val autoRefresh = s?.prefs?.autoRefresh ?: true
+    val autoRefresh = s?.effectivePrefs?.autoRefresh ?: true
     val refresh = {
         a.tick()
-        val paused = s?.prefs?.autoRefresh == false
+        val paused = s?.effectivePrefs?.autoRefresh == false
         a.c.refreshFeed(
             feedId = feedId,
             onError = if (paused) ({ err -> a.snack("Couldn't refresh · ${Fmt.fetchError(err)}") }) else null,
@@ -122,10 +122,11 @@ fun ShowScreen(a: Actions, feedId: String, bottom: PaddingValues, showBack: Bool
     val pauseUpdates = {
         s?.let { current ->
             a.tick()
+            val prevOverride = current.prefs.autoRefresh
             a.c.updateFeedPrefs(current.prefs.copy(autoRefresh = false))
             a.snack("Updates paused", "Undo") {
                 val latestPrefs = a.c.peekShow(feedId)?.prefs ?: current.prefs
-                a.c.updateFeedPrefs(latestPrefs.copy(autoRefresh = true), refreshAfter = true)
+                a.c.updateFeedPrefs(latestPrefs.copy(autoRefresh = prevOverride), refreshAfter = true)
             }
         }
         Unit
@@ -149,10 +150,10 @@ fun ShowScreen(a: Actions, feedId: String, bottom: PaddingValues, showBack: Bool
 
     // Unfetched or empty show: automatically trigger an unconditional refresh (deduplicated & cooldown-guarded).
     LaunchedEffect(feedId) {
-        if (s?.prefs?.autoRefresh != false) a.c.ensureFeedLoaded(feedId)
+        if (s?.effectivePrefs?.autoRefresh != false) a.c.ensureFeedLoaded(feedId)
     }
-    LaunchedEffect(feedId, s?.episodesLoaded, s?.episodes?.isEmpty(), s?.prefs?.autoRefresh) {
-        if (s != null && s.prefs.autoRefresh && s.episodesLoaded && s.episodes.isEmpty() && !s.isRefreshing) {
+    LaunchedEffect(feedId, s?.episodesLoaded, s?.episodes?.isEmpty(), s?.effectivePrefs?.autoRefresh) {
+        if (s != null && s.effectivePrefs.autoRefresh && s.episodesLoaded && s.episodes.isEmpty() && !s.isRefreshing) {
             a.c.ensureFeedLoaded(feedId)
         }
     }
@@ -224,7 +225,7 @@ fun ShowScreen(a: Actions, feedId: String, bottom: PaddingValues, showBack: Bool
             PaneState("Loading show…", "", Modifier.fillMaxWidth().weight(1f), spinner = true)
             return@Column
         }
-        val bannerError = if (!s.prefs.autoRefresh) null else s.lastFetchError?.takeIf { s.episodes.isNotEmpty() && !s.isRefreshing }
+        val bannerError = if (!s.effectivePrefs.autoRefresh) null else s.lastFetchError?.takeIf { s.episodes.isNotEmpty() && !s.isRefreshing }
         var lastBanner by remember(feedId) { mutableStateOf("") }
         if (bannerError != null) lastBanner = bannerError
         AnimatedVisibility(bannerError != null, enter = expandVertically() + fadeIn(), exit = shrinkVertically() + fadeOut()) {
@@ -445,7 +446,7 @@ private fun ShowHeader(
             val line = when {
                 selecting -> "${vm.selected.size} selected"
                 s != null -> listOf(
-                    Fmt.cadenceLine(s.feed, autoRefresh = s.prefs.autoRefresh),
+                    Fmt.cadenceLine(s.feed, autoRefresh = s.effectivePrefs.autoRefresh),
                     // "N new" only says something when some have been heard.
                     if (s.feed.unplayedCount > 0 && s.feed.unplayedCount < s.feed.episodeCount) "${s.feed.unplayedCount} new" else "",
                 ).filter { it.isNotBlank() }.joinToString(" · ")

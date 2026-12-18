@@ -654,4 +654,42 @@ class FormatTest {
         assertEquals(ShowBody.EMPTY, Fmt.showBody(episodes = 0, refreshing = false, fetchedAt = 0L, error = "Timeout", episodesLoaded = true, autoRefresh = false))
         assertEquals(ShowBody.LIST, Fmt.showBody(episodes = 155, refreshing = false, fetchedAt = 0L, error = "Timeout", episodesLoaded = true, autoRefresh = false))
     }
+
+    @Test fun showDefaultsReachSummaryAndConfirmationsFormatCleanly() {
+        assertEquals("78 shows follow · 1 custom", Fmt.defaultsReach(78, 1))
+        assertEquals("79 shows follow", Fmt.defaultsReach(79, 0))
+        assertEquals("1 show follows", Fmt.defaultsReach(1, 0))
+        assertEquals("Default 1.2× · 2 shows custom", Fmt.speedReach(1.2f, 77, 2))
+        assertEquals("Default 1.2× · 79 shows follow", Fmt.speedReach(1.2f, 79, 0))
+
+        assertEquals(
+            "Check on · After 24 h · Stream · Ads cut · 1.2×",
+            Fmt.showDefaultsSummaryLine(dev.mandel.layer.pods.model.ShowDefaults.DEFAULT),
+        )
+        assertEquals(
+            "Paused · Never · Download 5 · Ads kept · 1.5×",
+            Fmt.showDefaultsSummaryLine(
+                dev.mandel.layer.pods.model.ShowDefaults(
+                    autoRefresh = false,
+                    autoDownload = true,
+                    autoDownloadKeep = 5,
+                    autoDeletePolicy = dev.mandel.layer.pods.model.AutoDeletePolicy.NEVER,
+                    removeAds = false,
+                    playbackSpeed = 1.5f,
+                ),
+            ),
+        )
+        assertEquals(
+            "78 shows will stop checking for new episodes. 1 show with a custom setting keeps it.",
+            Fmt.stopCheckingConfirmBody(78, 1),
+        )
+        assertEquals(
+            "New episodes for 75 shows will download automatically (up to 3 per show).",
+            Fmt.autoDownloadConfirmBody(75, 3),
+        )
+        assertEquals(
+            "12 played downloads (640 MB) across shows using defaults.",
+            Fmt.globalImmediateDeleteConfirmBody(12, 640L * 1024L * 1024L),
+        )
+    }
 }

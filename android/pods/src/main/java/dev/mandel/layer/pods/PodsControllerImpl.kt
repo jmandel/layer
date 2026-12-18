@@ -15,6 +15,7 @@ import dev.mandel.layer.pods.download.DownloadQueueTracker
 import dev.mandel.layer.pods.download.EpisodeDownloadPatch
 import dev.mandel.layer.pods.download.EpisodeDownloader
 import dev.mandel.layer.pods.download.PredictiveCacheManager
+import dev.mandel.layer.pods.model.AutoDeletePolicy
 import dev.mandel.layer.pods.model.Chapter
 import dev.mandel.layer.pods.model.DeleteDownloadsResult
 import dev.mandel.layer.pods.model.DownloadOrigin
@@ -31,6 +32,7 @@ import dev.mandel.layer.pods.model.FeedViewMode
 import dev.mandel.layer.pods.model.HomeState
 import dev.mandel.layer.pods.model.PlayTarget
 import dev.mandel.layer.pods.model.PlaybackStateUi
+import dev.mandel.layer.pods.model.PlayedDownloadsStats
 import dev.mandel.layer.pods.model.PlayedUndoSnapshot
 import dev.mandel.layer.pods.model.PodsController
 import dev.mandel.layer.pods.model.PodsStateCache
@@ -38,6 +40,8 @@ import dev.mandel.layer.pods.model.PredictedEpisode
 import dev.mandel.layer.pods.model.PredictionsState
 import dev.mandel.layer.pods.model.SearchFilter
 import dev.mandel.layer.pods.model.SearchResults
+import dev.mandel.layer.pods.model.ShowDefaults
+import dev.mandel.layer.pods.model.ShowDefaultsSummary
 import dev.mandel.layer.pods.model.ShowDetailState
 import dev.mandel.layer.pods.model.SleepTimerPresets
 import dev.mandel.layer.pods.playback.PlaybackSessionCoordinator
@@ -114,6 +118,14 @@ class PodsControllerImpl(
     private val _sleepTimerPresets = MutableStateFlow(localPrefs.sleepTimerPresets)
     override val sleepTimerPresets: StateFlow<List<Int>> = _sleepTimerPresets.asStateFlow()
 
+    private val _showDefaults = MutableStateFlow(
+        ShowDefaults(playbackSpeed = localPrefs.playbackSpeed),
+    )
+    override val showDefaults: StateFlow<ShowDefaults> = _showDefaults.asStateFlow()
+
+    private val _showDefaultsSummary = MutableStateFlow(ShowDefaultsSummary())
+    override val showDefaultsSummary: StateFlow<ShowDefaultsSummary> = _showDefaultsSummary.asStateFlow()
+
     // Lock-free synchronous cache for zero-frame push/Back (M12), H4 download patching, and C5 Undo
     internal val stateCache = PodsStateCache()
     private val showCollectorJobs = ConcurrentHashMap<String, Job>()
@@ -134,7 +146,9 @@ class PodsControllerImpl(
         // Phase 1 (immediate): indexed feeds query only -> paints Home in <30 ms.
         // Phase 2 (deferred): Layer sync, ML predictions, cache stats, and WorkManager schedules.
         scope.launch {
+            bootstrapShowDefaultsFromDb()
             val activeFeeds = reloadHomeFeedsFast()
+            reloadShowDefaultsSummaryFast()
             hydrateDownloadsFromDb()
             layerSync.start(initialPassDelayMs = if (activeFeeds.isEmpty()) 0L else 300L)
 
@@ -161,7 +175,16 @@ class PodsControllerImpl(
                         )
                 }
                 .conflate()
-                .collect {
+                .collect { tables ->
+                    if (PodsRepository.TABLE_SHOW_DEFAULTS in tables) {
+                        syncShowDefaultsFromDb()
+                    }
+                    if (PodsRepository.TABLE_SHOW_DEFAULTS in tables ||
+                        PodsRepository.TABLE_FEED_PREFS in tables ||
+                        PodsRepository.TABLE_FEEDS in tables
+                    ) {
+                        reloadShowDefaultsSummaryFast()
+                    }
                     val activeFeeds = reloadHomeFeedsFast()
                     schedulePredictionsRefresh(activeFeeds)
                 }
@@ -198,6 +221,54 @@ class PodsControllerImpl(
                 _predictionsState.update { it.copy(cacheStatus = cs) }
             }
         }
+    }
+
+    /**
+     * Loads [ShowDefaults] from SQLite, migrating any pre-existing `PodsLocalPrefs.playbackSpeed`
+     * into `show_defaults` once (with timestamp `1L` so a newer Layer remote update still wins
+     * while local preference is preserved losslessly).
+     */
+    private fun bootstrapShowDefaultsFromDb() {
+        val rec = runCatching { repo.getShowDefaultsRecord() }.getOrNull() ?: return
+        val resolved = if (rec.timestamps.playbackSpeedUpdatedAt == 0L && localPrefs.hasPlaybackSpeed()) {
+            val legacySpeed = ShowDefaults.clampSpeed(localPrefs.playbackSpeed)
+            val migrated = rec.defaults.copy(playbackSpeed = legacySpeed)
+            val ts = rec.timestamps.copy(playbackSpeedUpdatedAt = 1L)
+            runCatching { repo.upsertShowDefaults(migrated, timestamps = ts) }
+            migrated
+        } else {
+            localPrefs.playbackSpeed = rec.defaults.playbackSpeed
+            rec.defaults
+        }
+        _showDefaults.value = resolved
+        stateCache.putShowDefaults(resolved)
+        applyEffectiveSpeedForCurrentPlayback(resolved)
+    }
+
+    private fun syncShowDefaultsFromDb() {
+        val fresh = runCatching { repo.getShowDefaults() }.getOrNull() ?: return
+        _showDefaults.value = fresh
+        localPrefs.playbackSpeed = fresh.playbackSpeed
+        stateCache.putShowDefaults(fresh)
+        applyEffectiveSpeedForCurrentPlayback(fresh)
+    }
+
+    private fun reloadShowDefaultsSummaryFast() {
+        val summary = runCatching { repo.getShowDefaultsSummary() }.getOrNull() ?: return
+        _showDefaultsSummary.value = summary
+    }
+
+    private fun applyEffectiveSpeedForCurrentPlayback(defaults: ShowDefaults = _showDefaults.value) {
+        val playingFeedId = playbackState.value.episode?.feedId
+        if (playingFeedId == null) {
+            playbackCoordinator.applyOptimisticSpeed(defaults.playbackSpeed, isCustomForShow = false)
+            return
+        }
+        val prefs = stateCache.getFeedPrefs(playingFeedId) ?: runCatching { repo.getFeedPrefs(playingFeedId) }.getOrNull()
+        val effectiveSpeed = ShowDefaults.clampSpeed(prefs?.playbackSpeed ?: defaults.playbackSpeed)
+        val isCustom = prefs?.isPlaybackSpeedCustom == true
+        playbackCoordinator.applyOptimisticSpeed(effectiveSpeed, isCustomForShow = isCustom)
+        PodsPlaybackService.instance?.setPlaybackSpeed(effectiveSpeed, isCustomForShow = isCustom)
     }
 
     /** Phase 1: fast indexed feeds snapshot only (no predictions scan, no WorkManager). */
@@ -259,19 +330,21 @@ class PodsControllerImpl(
         )
         if (candidateIds.isEmpty()) return
         val feedsById = activeFeeds.associateBy { it.id }
+        val defaults = _showDefaults.value
         val allPrefs = runCatching { repo.getAllFeedPrefs() }.getOrDefault(emptyMap())
         for (feedId in candidateIds) {
             yield()
             if (stateCache.hasLoadedShow(feedId)) continue
             val feed = feedsById[feedId] ?: continue
             val prefs = allPrefs[feedId] ?: FeedPrefs(feedId = feedId)
+            val effective = prefs.resolve(defaults)
             val eps = runCatching { repo.getEpisodesForFeed(feedId) }.getOrNull() ?: continue
             if (eps.isEmpty() && feed.lastRefreshAt <= 0L && feed.lastError.isNullOrBlank()) continue
             val feedFetch = refreshEngine.feedStates.value[feedId]
             val rp = refreshEngine.progress.value
             val isRefreshing = feedFetch?.isRefreshing == true ||
                 (rp.active && rp.currentTitle == feed.title)
-            val lastFetchError = if (isRefreshing || !prefs.autoRefresh) null else (feedFetch?.lastFetchError ?: feed.lastError)
+            val lastFetchError = if (isRefreshing || !effective.autoRefresh) null else (feedFetch?.lastFetchError ?: feed.lastError)
             stateCache.putShowIfAbsent(
                 ShowDetailState(
                     feed = feed,
@@ -280,6 +353,7 @@ class PodsControllerImpl(
                     isRefreshing = isRefreshing,
                     lastFetchError = lastFetchError,
                     episodesLoaded = true,
+                    defaults = defaults,
                 ),
             )
         }
@@ -395,20 +469,22 @@ class PodsControllerImpl(
 
     private suspend fun refreshShowFromDb(feedId: String) = withContext(Dispatchers.IO) {
         val feed = repo.getFeed(feedId) ?: return@withContext
+        val defaults = repo.getShowDefaults()
         val prefs = repo.getFeedPrefs(feedId)
+        val effective = prefs.resolve(defaults)
         val eps = repo.getEpisodesForFeed(feedId)
         val feedFetch = refreshEngine.feedStates.value[feedId]
         val rp = refreshEngine.progress.value
         var isRefreshing = feedFetch?.isRefreshing == true ||
             (rp.active && rp.currentTitle == feed.title)
-        val shouldAutoRefresh = prefs.autoRefresh && eps.isEmpty() && !isRefreshing &&
+        val shouldAutoRefresh = effective.autoRefresh && eps.isEmpty() && !isRefreshing &&
             feed.lastError.isNullOrBlank() &&
             ((feed.lastRefreshAt <= 0L && feed.consecutiveMisses == 0) || refreshEngine.canAutoRefreshEmpty(feedId))
         if (shouldAutoRefresh) {
             refreshEngine.markRefreshingPending(feedId)
             isRefreshing = true
         }
-        val lastFetchError = if (isRefreshing || !prefs.autoRefresh) null else (feedFetch?.lastFetchError ?: feed.lastError)
+        val lastFetchError = if (isRefreshing || !effective.autoRefresh) null else (feedFetch?.lastFetchError ?: feed.lastError)
         stateCache.putShow(
             ShowDetailState(
                 feed = feed,
@@ -417,6 +493,7 @@ class PodsControllerImpl(
                 isRefreshing = isRefreshing,
                 lastFetchError = lastFetchError,
                 episodesLoaded = true,
+                defaults = defaults,
             ),
         )
         if (shouldAutoRefresh) {
@@ -825,10 +902,41 @@ class PodsControllerImpl(
     }
 
     override fun setPlaybackSpeed(speed: Float) {
-        val clamped = speed.coerceIn(0.5f, 3.0f)
-        localPrefs.playbackSpeed = clamped
-        playbackCoordinator.applyOptimisticSpeed(clamped)
-        PodsPlaybackService.instance?.setPlaybackSpeed(clamped)
+        val clamped = ShowDefaults.clampSpeed(speed)
+        val cur = playbackState.value
+        val feedId = cur.episode?.feedId
+        if (feedId != null && cur.isSpeedCustomForShow) {
+            setShowPlaybackSpeed(feedId, clamped)
+        } else {
+            setGlobalPlaybackSpeed(clamped)
+        }
+    }
+
+    override fun setGlobalPlaybackSpeed(speed: Float) {
+        val clamped = ShowDefaults.clampSpeed(speed)
+        val current = _showDefaults.value
+        updateShowDefaults(current.copy(playbackSpeed = clamped))
+    }
+
+    override fun setShowPlaybackSpeed(feedId: String, speed: Float?) {
+        val clamped = speed?.let(ShowDefaults::clampSpeed)
+        val existing = stateCache.getFeedPrefs(feedId) ?: FeedPrefs(feedId = feedId)
+        val updated = existing.copy(playbackSpeed = clamped)
+        if (playbackState.value.episode?.feedId == feedId) {
+            val effective = clamped ?: _showDefaults.value.playbackSpeed
+            val isCustom = clamped != null
+            playbackCoordinator.applyOptimisticSpeed(effective, isCustomForShow = isCustom)
+            PodsPlaybackService.instance?.setPlaybackSpeed(effective, isCustomForShow = isCustom)
+        }
+        scope.launch {
+            val dbPrev = repo.getFeedPrefs(feedId)
+            val dbNext = dbPrev.copy(playbackSpeed = clamped)
+            stateCache.putFeedPrefs(dbNext)
+            val now = System.currentTimeMillis()
+            repo.upsertFeedPrefs(dbNext, now = now)
+            layerSync.pushFeedPrefs(dbPrev, dbNext, updatedAt = now)
+            reloadShowDefaultsSummaryFast()
+        }
     }
 
     override fun setSleepTimer(minutes: Int?) {
@@ -926,7 +1034,10 @@ class PodsControllerImpl(
                     } finally {
                         pendingAutoDeleteSweeps.remove(mediaId)
                     }
-                    repo.sweepAutoDeleteDownloads(excludeMediaIds = protectedAutoDeleteMediaIds())
+                    repo.sweepAutoDeleteDownloads(
+                        excludeMediaIds = protectedAutoDeleteMediaIds(),
+                        globalImmediateSinceMs = localPrefs.globalImmediateDeleteSinceMs,
+                    )
                     predictiveCache.refreshStatus()
                 }
             }
@@ -1239,6 +1350,9 @@ class PodsControllerImpl(
     override fun countPlayedDownloads(feedId: String): Int =
         stateCache.countPlayedDownloadsIfCached(feedId) ?: repo.countPlayedDownloads(feedId)
 
+    override fun getGlobalDefaultPlayedDownloadsStats(): PlayedDownloadsStats =
+        repo.getGlobalDefaultPlayedDownloadsStats()
+
     override fun estimateDownloadBytes(episodes: List<Pair<String, String>>): Long =
         repo.estimateDownloadBytes(episodes)
 
@@ -1267,7 +1381,7 @@ class PodsControllerImpl(
 
     override fun ensureFeedLoaded(feedId: String) {
         val peeked = peekShow(feedId)
-        if (peeked != null && !peeked.prefs.autoRefresh) return
+        if (peeked != null && !peeked.effectivePrefs.autoRefresh) return
         if (peeked != null && (!peeked.feed.lastError.isNullOrBlank() || peeked.feed.consecutiveMisses > 0) && peeked.episodes.isEmpty()) {
             return
         }
@@ -1295,23 +1409,86 @@ class PodsControllerImpl(
     }
 
     override fun updateFeedPrefs(prefs: FeedPrefs, refreshAfter: Boolean) {
+        val defaults = _showDefaults.value
+        val effective = prefs.resolve(defaults)
+        val cachedPrev = stateCache.getFeedPrefs(prefs.feedId)
         stateCache.putFeedPrefs(prefs)
-        if (!prefs.autoRefresh) {
+        if (playbackState.value.episode?.feedId == prefs.feedId) {
+            playbackCoordinator.applyOptimisticSpeed(effective.playbackSpeed, isCustomForShow = prefs.isPlaybackSpeedCustom)
+            PodsPlaybackService.instance?.setPlaybackSpeed(effective.playbackSpeed, isCustomForShow = prefs.isPlaybackSpeedCustom)
+        }
+        if (!effective.autoRefresh) {
             refreshEngine.clearFeedError(prefs.feedId, refreshBulkError = false)
         } else if (refreshAfter) {
             refreshEngine.markRefreshingPending(prefs.feedId)
             stateCache.markRefreshing(prefs.feedId)
         }
         scope.launch {
-            repo.upsertFeedPrefs(prefs)
-            if (!prefs.autoRefresh) {
+            val prev = cachedPrev ?: repo.getFeedPrefs(prefs.feedId)
+            val now = System.currentTimeMillis()
+            repo.upsertFeedPrefs(prefs, now = now)
+            reloadShowDefaultsSummaryFast()
+            if (!effective.autoRefresh) {
                 refreshEngine.clearFeedError(prefs.feedId, refreshBulkError = true)
             }
-            layerSync.pushFeedPrefs(prefs)
+            layerSync.pushFeedPrefs(prev, prefs, updatedAt = now)
             refreshEngine.scheduleNextWake()
-            repo.sweepAutoDeleteDownloads(excludeMediaIds = protectedAutoDeleteMediaIds())
-            if (refreshAfter && prefs.autoRefresh) {
+            repo.sweepAutoDeleteDownloads(
+                excludeMediaIds = protectedAutoDeleteMediaIds(),
+                globalImmediateSinceMs = localPrefs.globalImmediateDeleteSinceMs,
+            )
+            if (refreshAfter && effective.autoRefresh) {
                 refreshEngine.refreshSingleFeed(prefs.feedId, forceUnconditional = true)
+            }
+        }
+    }
+
+    override fun updateShowDefaults(defaults: ShowDefaults, deletePlayedDownloadsNow: Boolean) {
+        val previous = _showDefaults.value
+        val clamped = defaults.copy(
+            autoDownloadKeep = defaults.autoDownloadKeep.coerceIn(1, 50),
+            playbackSpeed = ShowDefaults.clampSpeed(defaults.playbackSpeed),
+        )
+        _showDefaults.value = clamped
+        localPrefs.playbackSpeed = clamped.playbackSpeed
+        stateCache.putShowDefaults(clamped)
+
+        if (clamped.autoDeletePolicy == AutoDeletePolicy.IMMEDIATE && previous.autoDeletePolicy != AutoDeletePolicy.IMMEDIATE) {
+            localPrefs.globalImmediateDeleteSinceMs = if (deletePlayedDownloadsNow) 0L else System.currentTimeMillis()
+        } else if (clamped.autoDeletePolicy != AutoDeletePolicy.IMMEDIATE) {
+            localPrefs.globalImmediateDeleteSinceMs = 0L
+        }
+
+        if (kotlin.math.abs(clamped.playbackSpeed - previous.playbackSpeed) >= 0.005f) {
+            val playingFeedId = playbackState.value.episode?.feedId
+            val customForCurrent = playingFeedId != null && playbackState.value.isSpeedCustomForShow
+            if (!customForCurrent) {
+                playbackCoordinator.applyOptimisticSpeed(clamped.playbackSpeed, isCustomForShow = false)
+                PodsPlaybackService.instance?.setPlaybackSpeed(clamped.playbackSpeed, isCustomForShow = false)
+            }
+        }
+
+        scope.launch {
+            val dbBefore = repo.getShowDefaults()
+            val saved = repo.upsertShowDefaults(clamped)
+            layerSync.pushShowDefaults(dbBefore, saved.defaults, saved.timestamps)
+            refreshEngine.scheduleNextWake()
+            if (!clamped.autoRefresh) {
+                val customPrefs = repo.getAllFeedPrefs()
+                for (fid in repo.getAllFeedIds(includeArchived = false)) {
+                    if (customPrefs[fid]?.autoRefresh != true) {
+                        refreshEngine.clearFeedError(fid, refreshBulkError = false)
+                    }
+                }
+            }
+            if (clamped.autoDeletePolicy != AutoDeletePolicy.NEVER &&
+                (clamped.autoDeletePolicy != AutoDeletePolicy.IMMEDIATE || deletePlayedDownloadsNow)
+            ) {
+                repo.sweepAutoDeleteDownloads(
+                    excludeMediaIds = protectedAutoDeleteMediaIds(),
+                    globalImmediateSinceMs = localPrefs.globalImmediateDeleteSinceMs,
+                )
+                predictiveCache.refreshStatus()
             }
         }
     }

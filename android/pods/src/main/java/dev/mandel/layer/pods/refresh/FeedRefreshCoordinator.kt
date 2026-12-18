@@ -1,8 +1,8 @@
 package dev.mandel.layer.pods.refresh
 
+import dev.mandel.layer.pods.model.EffectiveFeedPrefs
 import dev.mandel.layer.pods.model.Feed
 import dev.mandel.layer.pods.model.FeedFetchState
-import dev.mandel.layer.pods.model.FeedPrefs
 import dev.mandel.layer.pods.model.RefreshProgress
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -38,7 +38,7 @@ interface FeedRefreshBackend {
     fun getAllActiveFeeds(): List<Feed>
     fun getFeed(feedId: String): Feed?
     fun hasPlayableEpisodes(feedId: String): Boolean
-    fun getFeedPrefs(feedId: String): FeedPrefs
+    fun getFeedPrefs(feedId: String): EffectiveFeedPrefs
     fun fetchAndApply(feed: Feed, forceUnconditional: Boolean = false): SingleFeedRefreshResult
     fun sweepAfterBulkRefresh()
     fun scheduleNextWake()

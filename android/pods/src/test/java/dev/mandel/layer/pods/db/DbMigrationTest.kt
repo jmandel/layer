@@ -340,7 +340,7 @@ class DbMigrationTest {
         try {
             val now = 1_760_000_000_000L
             val setupSql = buildString {
-                for (stmt in PodsDbSchema.V6_CREATE_STATEMENTS) {
+                for (stmt in PodsDbSchema.V7_CREATE_STATEMENTS) {
                     append(stmt).append(";\n")
                 }
                 append(
@@ -436,6 +436,100 @@ class DbMigrationTest {
             db.delete()
             File(db.absolutePath + "-wal").delete()
             File(db.absolutePath + "-shm").delete()
+        }
+    }
+
+    @Test
+    fun migrateV6ToV7PreservesReadingRainbowCustomOverridesAndConvertsDefaultRowsToInherit() {
+        val db = File.createTempFile("pods-v7-", ".db")
+        try {
+            val now = 1_760_000_000_000L
+            val v6Sql = buildString {
+                for (stmt in PodsDbSchema.V6_CREATE_STATEMENTS) {
+                    append(stmt).append(";\n")
+                }
+                append(
+                    """
+                    INSERT INTO feeds(id, url, title, last_refresh_at, consecutive_misses, next_check_at)
+                    VALUES ('rr', 'https://rr/rss', 'Reading Rainbow', 0, 0, $now);
+                    INSERT INTO feeds(id, url, title, last_refresh_at, consecutive_misses, next_check_at)
+                    VALUES ('std', 'https://std/rss', 'Standard Show', 0, 0, $now);
+                    INSERT INTO feeds(id, url, title, last_refresh_at, consecutive_misses, next_check_at)
+                    VALUES ('dlshow', 'https://dl/rss', 'Auto DL Show', 0, 0, $now);
+
+                    -- Reading Rainbow: auto_refresh = 0, auto_delete_policy = 'never', rest at defaults
+                    INSERT INTO feed_prefs(feed_id, auto_download, keep_count, auto_delete_policy, remove_ads, user_agent, pinned_exact_wake, auto_refresh, updated_at)
+                    VALUES ('rr', 0, 3, 'never', 1, 'auto', 0, 0, 4200);
+
+                    -- Standard show: all columns at v6 defaults + custom user_agent
+                    INSERT INTO feed_prefs(feed_id, auto_download, keep_count, auto_delete_policy, remove_ads, user_agent, pinned_exact_wake, auto_refresh, updated_at)
+                    VALUES ('std', 0, 3, '24h', 1, 'chrome', 1, 1, 5000);
+
+                    -- Auto-download show: auto_download = 1, keep_count = 5, remove_ads = 0
+                    INSERT INTO feed_prefs(feed_id, auto_download, keep_count, auto_delete_policy, remove_ads, user_agent, pinned_exact_wake, auto_refresh, updated_at)
+                    VALUES ('dlshow', 1, 5, '24h', 0, 'ap', 0, 1, 6000);
+                    """.trimIndent(),
+                )
+            }
+            runSqlite(db, v6Sql)
+
+            // Apply v6 -> v7 lossless migration
+            runSqlite(db, PodsDbSchema.MIGRATE_V6_TO_V7_STATEMENTS.joinToString(";\n") + ";\n")
+
+            // 1. Verify show_defaults singleton row created with expected defaults
+            val defaultsRow = runSqlite(
+                db,
+                "SELECT id, auto_refresh, auto_download, auto_download_keep, auto_delete_policy, remove_ads, playback_speed FROM show_defaults;",
+            )
+            assertEquals("1|1|0|3|24h|1|1.2", defaultsRow)
+
+            // 2. Verify Reading Rainbow preserved auto_refresh = 0 & auto_delete_policy = 'never', while default-matching fields became NULL
+            val rrRow = runSqlite(
+                db,
+                """
+                SELECT COALESCE(auto_download, -1), COALESCE(keep_count, -1), COALESCE(auto_delete_policy, 'NULL'),
+                       COALESCE(remove_ads, -1), user_agent, pinned_exact_wake, COALESCE(auto_refresh, -1),
+                       COALESCE(playback_speed, -1), updated_at
+                FROM feed_prefs WHERE feed_id = 'rr';
+                """.trimIndent(),
+            )
+            assertEquals("-1|-1|never|-1|auto|0|0|-1|4200", rrRow)
+
+            // 3. Verify standard show became all-NULL (inherit) while preserving per-show user_agent & pinned_exact_wake
+            val stdRow = runSqlite(
+                db,
+                """
+                SELECT COALESCE(auto_download, -1), COALESCE(keep_count, -1), COALESCE(auto_delete_policy, 'NULL'),
+                       COALESCE(remove_ads, -1), user_agent, pinned_exact_wake, COALESCE(auto_refresh, -1)
+                FROM feed_prefs WHERE feed_id = 'std';
+                """.trimIndent(),
+            )
+            assertEquals("-1|-1|NULL|-1|chrome|1|-1", stdRow)
+
+            // 4. Verify auto-download show preserved auto_download = 1, keep_count = 5, remove_ads = 0
+            val dlRow = runSqlite(
+                db,
+                """
+                SELECT COALESCE(auto_download, -1), COALESCE(keep_count, -1), COALESCE(auto_delete_policy, 'NULL'),
+                       COALESCE(remove_ads, -1), user_agent, COALESCE(auto_refresh, -1)
+                FROM feed_prefs WHERE feed_id = 'dlshow';
+                """.trimIndent(),
+            )
+            assertEquals("1|5|NULL|0|ap|-1", dlRow)
+
+            // 5. Verify UNFETCHED_FEEDS_SQL respects both global show_defaults.auto_refresh AND per-show overrides!
+            val query = PodsDbSchema.UNFETCHED_FEEDS_SQL.replace("?", now.toString()) + ";"
+            // With global auto_refresh = 1: rr (0) skipped; dlshow & std returned
+            assertEquals(listOf("dlshow", "std"), runSqlite(db, query).lines().filter { it.isNotBlank() })
+
+            // Flip global auto_refresh = 0, override dlshow to auto_refresh = 1 -> ONLY dlshow returned!
+            runSqlite(
+                db,
+                "UPDATE show_defaults SET auto_refresh = 0 WHERE id = 1; UPDATE feed_prefs SET auto_refresh = 1 WHERE feed_id = 'dlshow';",
+            )
+            assertEquals(listOf("dlshow"), runSqlite(db, query).lines().filter { it.isNotBlank() })
+        } finally {
+            db.delete()
         }
     }
 }

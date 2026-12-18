@@ -10,7 +10,7 @@ import android.database.sqlite.SQLiteOpenHelper
  */
 object PodsDbSchema {
     const val DB_NAME = "pods.db"
-    const val DB_VERSION = 6
+    const val DB_VERSION = 7
 
     val V1_STATEMENTS: List<String> = listOf(
         """
@@ -192,17 +192,87 @@ object PodsDbSchema {
     val V6_CREATE_STATEMENTS: List<String> = V5_CREATE_STATEMENTS + MIGRATE_V5_TO_V6_STATEMENTS
 
     /**
-     * Active (non-deleted, non-archived, auto-refreshing) feeds that have NEVER been attempted yet
-     * (`last_refresh_at = 0`, `consecutive_misses = 0`, no recorded `last_error`) and are due now.
-     * Dead/failing feeds with backoff are intentionally excluded so cold launch never hammers them.
+     * Clean v6 -> v7 lossless migration:
+     * - Creates `show_defaults` (single-row global defaults for the 5 inheritable settings + per-field
+     *   LWW timestamps for `pods.defaults/global` Layer sync).
+     * - Rebuilds `feed_prefs` so the 5 inheritable settings become nullable (`NULL` = inherit global
+     *   default) and adds nullable `playback_speed` override:
+     *   - Existing non-default values (e.g. Reading Rainbow `auto_refresh = 0`, `auto_delete_policy = 'never'`)
+     *     are preserved verbatim as explicit custom overrides.
+     *   - Existing default-matching values (`auto_refresh = 1`, `auto_download = 0`, `auto_delete_policy = '24h'`,
+     *     `remove_ads = 1`) become `NULL` so those shows cleanly inherit global defaults.
+     *   - Per-show-only fields (`user_agent`, `pinned_exact_wake`, `updated_at`) are preserved verbatim.
+     */
+    val MIGRATE_V6_TO_V7_STATEMENTS: List<String> = listOf(
+        """
+        CREATE TABLE IF NOT EXISTS show_defaults (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            auto_refresh INTEGER NOT NULL DEFAULT 1,
+            auto_download INTEGER NOT NULL DEFAULT 0,
+            auto_download_keep INTEGER NOT NULL DEFAULT 3,
+            auto_delete_policy TEXT NOT NULL DEFAULT '24h',
+            remove_ads INTEGER NOT NULL DEFAULT 1,
+            playback_speed REAL NOT NULL DEFAULT 1.2,
+            auto_refresh_updated_at INTEGER NOT NULL DEFAULT 0,
+            auto_download_updated_at INTEGER NOT NULL DEFAULT 0,
+            auto_delete_policy_updated_at INTEGER NOT NULL DEFAULT 0,
+            remove_ads_updated_at INTEGER NOT NULL DEFAULT 0,
+            playback_speed_updated_at INTEGER NOT NULL DEFAULT 0
+        )
+        """.trimIndent(),
+        "INSERT OR IGNORE INTO show_defaults(id) VALUES (1)",
+        """
+        CREATE TABLE feed_prefs_v7 (
+            feed_id TEXT PRIMARY KEY,
+            auto_download INTEGER,
+            keep_count INTEGER,
+            auto_delete_policy TEXT,
+            remove_ads INTEGER,
+            user_agent TEXT NOT NULL DEFAULT 'auto',
+            pinned_exact_wake INTEGER NOT NULL DEFAULT 0,
+            auto_refresh INTEGER,
+            playback_speed REAL,
+            updated_at INTEGER NOT NULL DEFAULT 0
+        )
+        """.trimIndent(),
+        """
+        INSERT INTO feed_prefs_v7 (
+            feed_id, auto_download, keep_count, auto_delete_policy, remove_ads,
+            user_agent, pinned_exact_wake, auto_refresh, playback_speed, updated_at
+        )
+        SELECT
+            feed_id,
+            CASE WHEN auto_download != 0 THEN 1 ELSE NULL END,
+            CASE WHEN auto_download != 0 THEN CASE WHEN keep_count < 1 THEN 3 ELSE keep_count END ELSE NULL END,
+            CASE WHEN auto_delete_policy IS NOT NULL AND auto_delete_policy != '' AND auto_delete_policy != '24h' THEN auto_delete_policy ELSE NULL END,
+            CASE WHEN remove_ads = 0 THEN 0 ELSE NULL END,
+            COALESCE(NULLIF(user_agent, ''), 'auto'),
+            COALESCE(pinned_exact_wake, 0),
+            CASE WHEN auto_refresh = 0 THEN 0 ELSE NULL END,
+            NULL,
+            COALESCE(updated_at, 0)
+        FROM feed_prefs
+        """.trimIndent(),
+        "DROP TABLE feed_prefs",
+        "ALTER TABLE feed_prefs_v7 RENAME TO feed_prefs",
+    )
+
+    val V7_CREATE_STATEMENTS: List<String> = V6_CREATE_STATEMENTS + MIGRATE_V6_TO_V7_STATEMENTS
+
+    /**
+     * Active (non-deleted, non-archived, effectively auto-refreshing) feeds that have NEVER been
+     * attempted yet (`last_refresh_at = 0`, `consecutive_misses = 0`, no recorded `last_error`)
+     * and are due now. Dead/failing feeds with backoff are intentionally excluded so cold launch
+     * never hammers them.
      */
     const val UNFETCHED_FEEDS_SQL = """
         SELECT f.id FROM feeds f
         LEFT JOIN feed_prefs p ON p.feed_id = f.id
+        LEFT JOIN show_defaults d ON d.id = 1
         WHERE f.deleted = 0
           AND f.archived = 0
           AND f.last_refresh_at = 0
-          AND COALESCE(p.auto_refresh, 1) != 0
+          AND COALESCE(p.auto_refresh, d.auto_refresh, 1) != 0
           AND f.consecutive_misses = 0
           AND (f.last_error IS NULL OR f.last_error = '')
           AND (f.next_check_at <= 0 OR f.next_check_at <= ?)
@@ -263,7 +333,7 @@ class PodsDbHelper(context: Context, name: String? = DB_NAME) :
     }
 
     override fun onCreate(db: SQLiteDatabase) {
-        for (sql in PodsDbSchema.V6_CREATE_STATEMENTS) {
+        for (sql in PodsDbSchema.V7_CREATE_STATEMENTS) {
             db.execSQL(sql)
         }
     }
@@ -291,6 +361,11 @@ class PodsDbHelper(context: Context, name: String? = DB_NAME) :
         }
         if (oldVersion < 6) {
             for (sql in PodsDbSchema.MIGRATE_V5_TO_V6_STATEMENTS) {
+                db.execSQL(sql)
+            }
+        }
+        if (oldVersion < 7) {
+            for (sql in PodsDbSchema.MIGRATE_V6_TO_V7_STATEMENTS) {
                 db.execSQL(sql)
             }
         }

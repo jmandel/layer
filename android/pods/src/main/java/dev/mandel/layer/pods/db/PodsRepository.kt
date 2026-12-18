@@ -9,20 +9,27 @@ import dev.mandel.layer.pods.model.AutoDeletePolicy
 import dev.mandel.layer.pods.model.Chapter
 import dev.mandel.layer.pods.model.DownloadOrigin
 import dev.mandel.layer.pods.model.DownloadState
+import dev.mandel.layer.pods.model.EffectiveFeedPrefs
 import dev.mandel.layer.pods.model.Episode
 import dev.mandel.layer.pods.model.Feed
 import dev.mandel.layer.pods.model.FeedPrefs
+import dev.mandel.layer.pods.model.PlayedDownloadsStats
 import dev.mandel.layer.pods.model.PlayedUndoSnapshot
 import dev.mandel.layer.pods.model.PredictedEpisode
 import dev.mandel.layer.pods.model.SearchFilter
 import dev.mandel.layer.pods.model.SearchResults
+import dev.mandel.layer.pods.model.ShowDefaults
+import dev.mandel.layer.pods.model.ShowDefaultsSummary
 import dev.mandel.layer.pods.model.UserAgentMode
 import dev.mandel.layer.pods.playback.AdCutPlaybackEngine
 import dev.mandel.layer.pods.predict.ListenPredictor
 import dev.mandel.layer.pods.refresh.RefreshPlanner
 import dev.mandel.layer.pods.rss.ParsedEpisode
 import dev.mandel.layer.pods.rss.ParsedFeed
+import dev.mandel.layer.pods.sync.FeedPrefsRecord
 import dev.mandel.layer.pods.sync.Keys
+import dev.mandel.layer.pods.sync.ShowDefaultsRecord
+import dev.mandel.layer.pods.sync.ShowDefaultsTimestamps
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
@@ -471,10 +478,11 @@ class PodsRepository(private val helper: PodsDbHelper) {
                    f.median_gap_hours, f.pub_hist_json,
                    COALESCE((SELECT MAX(e.published_at) FROM episodes e WHERE e.feed_id = f.id AND e.media_url != ''), 0),
                    COALESCE(p.pinned_exact_wake, 0),
-                   COALESCE(p.auto_refresh, 1),
+                   COALESCE(p.auto_refresh, d.auto_refresh, 1),
                    f.last_error
             FROM feeds f
             LEFT JOIN feed_prefs p ON p.feed_id = f.id
+            LEFT JOIN show_defaults d ON d.id = 1
             WHERE f.deleted = 0
         """.trimIndent()
         rdb().rawQuery(sql, null).use { c ->
@@ -503,10 +511,11 @@ class PodsRepository(private val helper: PodsDbHelper) {
                    f.median_gap_hours, f.pub_hist_json,
                    COALESCE((SELECT MAX(e.published_at) FROM episodes e WHERE e.feed_id = f.id AND e.media_url != ''), 0),
                    COALESCE(p.pinned_exact_wake, 0),
-                   COALESCE(p.auto_refresh, 1),
+                   COALESCE(p.auto_refresh, d.auto_refresh, 1),
                    f.last_error
             FROM feeds f
             LEFT JOIN feed_prefs p ON p.feed_id = f.id
+            LEFT JOIN show_defaults d ON d.id = 1
             WHERE f.id = ?
         """.trimIndent()
         d.rawQuery(sql, arrayOf(feedId)).use { c ->
@@ -567,48 +576,197 @@ class PodsRepository(private val helper: PodsDbHelper) {
     }
 
     // -------------------------------------------------------------------------
-    // Feed Prefs
+    // Global Show Defaults & Sparse Feed Prefs
     // -------------------------------------------------------------------------
 
-    fun getFeedPrefs(feedId: String): FeedPrefs =
+    fun getShowDefaults(): ShowDefaults = getShowDefaultsRecord().defaults
+
+    fun getShowDefaultsRecord(): ShowDefaultsRecord =
         rdb().rawQuery(
-            "SELECT auto_download, keep_count, auto_delete_policy, remove_ads, user_agent, pinned_exact_wake, auto_refresh FROM feed_prefs WHERE feed_id = ?",
-            arrayOf(feedId),
+            """
+            SELECT auto_refresh, auto_download, auto_download_keep, auto_delete_policy, remove_ads, playback_speed,
+                   auto_refresh_updated_at, auto_download_updated_at, auto_delete_policy_updated_at,
+                   remove_ads_updated_at, playback_speed_updated_at
+            FROM show_defaults WHERE id = 1
+            """.trimIndent(),
+            null,
         ).use { c ->
-            if (!c.moveToNext()) return FeedPrefs(feedId = feedId)
-            FeedPrefs(
-                feedId = feedId,
-                autoDownload = c.getInt(0) != 0,
-                keepCount = c.getInt(1).coerceAtLeast(1),
-                autoDeletePolicy = AutoDeletePolicy.fromWire(c.getString(2)),
-                removeAds = c.getInt(3) != 0,
-                userAgent = UserAgentMode.fromWire(c.getString(4)),
-                pinnedExactWake = c.getInt(5) != 0,
-                autoRefresh = c.getInt(6) != 0,
+            if (!c.moveToFirst()) return ShowDefaultsRecord()
+            ShowDefaultsRecord(
+                defaults = ShowDefaults(
+                    autoRefresh = c.getInt(0) != 0,
+                    autoDownload = c.getInt(1) != 0,
+                    autoDownloadKeep = c.getInt(2).coerceIn(1, 50),
+                    autoDeletePolicy = AutoDeletePolicy.fromWire(c.getString(3)),
+                    removeAds = c.getInt(4) != 0,
+                    playbackSpeed = ShowDefaults.clampSpeed(c.getDouble(5).toFloat()),
+                ),
+                timestamps = ShowDefaultsTimestamps(
+                    autoRefreshUpdatedAt = c.getLong(6),
+                    autoDownloadUpdatedAt = c.getLong(7),
+                    autoDeletePolicyUpdatedAt = c.getLong(8),
+                    removeAdsUpdatedAt = c.getLong(9),
+                    playbackSpeedUpdatedAt = c.getLong(10),
+                ),
             )
         }
 
-    fun getAllFeedPrefs(): Map<String, FeedPrefs> {
-        val out = mutableMapOf<String, FeedPrefs>()
+    /**
+     * Persists [defaults] with per-field LWW timestamps (automatically advancing timestamps for
+     * fields that changed unless explicit [timestamps] are supplied, e.g., from Layer sync).
+     */
+    fun upsertShowDefaults(
+        defaults: ShowDefaults,
+        timestamps: ShowDefaultsTimestamps? = null,
+        now: Long = System.currentTimeMillis(),
+    ): ShowDefaultsRecord {
+        var clearedErrors = false
+        val saved: ShowDefaultsRecord
+        synchronized(writeLock) {
+            val d = db()
+            val cur = getShowDefaultsRecord()
+            val ts = timestamps ?: ShowDefaultsTimestamps(
+                autoRefreshUpdatedAt = if (defaults.autoRefresh != cur.defaults.autoRefresh) now else cur.timestamps.autoRefreshUpdatedAt,
+                autoDownloadUpdatedAt = if (defaults.autoDownload != cur.defaults.autoDownload || defaults.autoDownloadKeep != cur.defaults.autoDownloadKeep) now else cur.timestamps.autoDownloadUpdatedAt,
+                autoDeletePolicyUpdatedAt = if (defaults.autoDeletePolicy != cur.defaults.autoDeletePolicy) now else cur.timestamps.autoDeletePolicyUpdatedAt,
+                removeAdsUpdatedAt = if (defaults.removeAds != cur.defaults.removeAds) now else cur.timestamps.removeAdsUpdatedAt,
+                playbackSpeedUpdatedAt = if (kotlin.math.abs(defaults.playbackSpeed - cur.defaults.playbackSpeed) >= 0.005f) now else cur.timestamps.playbackSpeedUpdatedAt,
+            )
+            val clamped = defaults.copy(
+                autoDownloadKeep = defaults.autoDownloadKeep.coerceIn(1, 50),
+                playbackSpeed = ShowDefaults.clampSpeed(defaults.playbackSpeed),
+            )
+            val cv = ContentValues().apply {
+                put("id", 1)
+                put("auto_refresh", if (clamped.autoRefresh) 1 else 0)
+                put("auto_download", if (clamped.autoDownload) 1 else 0)
+                put("auto_download_keep", clamped.autoDownloadKeep)
+                put("auto_delete_policy", clamped.autoDeletePolicy.wire)
+                put("remove_ads", if (clamped.removeAds) 1 else 0)
+                put("playback_speed", clamped.playbackSpeed.toDouble())
+                put("auto_refresh_updated_at", ts.autoRefreshUpdatedAt)
+                put("auto_download_updated_at", ts.autoDownloadUpdatedAt)
+                put("auto_delete_policy_updated_at", ts.autoDeletePolicyUpdatedAt)
+                put("remove_ads_updated_at", ts.removeAdsUpdatedAt)
+                put("playback_speed_updated_at", ts.playbackSpeedUpdatedAt)
+            }
+            d.insertWithOnConflict("show_defaults", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+            if (!clamped.autoRefresh) {
+                val clearCv = ContentValues().apply {
+                    putNull("last_error")
+                    put("consecutive_misses", 0)
+                }
+                clearedErrors = d.update(
+                    "feeds",
+                    clearCv,
+                    "id NOT IN (SELECT feed_id FROM feed_prefs WHERE auto_refresh = 1)",
+                    null,
+                ) > 0
+            }
+            saved = ShowDefaultsRecord(clamped, ts)
+        }
+        if (clearedErrors) {
+            notifyTables(TABLE_SHOW_DEFAULTS, TABLE_FEEDS)
+        } else {
+            notifyTables(TABLE_SHOW_DEFAULTS)
+        }
+        return saved
+    }
+
+    fun getShowDefaultsSummary(): ShowDefaultsSummary =
         rdb().rawQuery(
-            "SELECT feed_id, auto_download, keep_count, auto_delete_policy, remove_ads, user_agent, pinned_exact_wake, auto_refresh FROM feed_prefs",
+            """
+            SELECT
+                COUNT(*) AS total,
+                SUM(CASE WHEN p.auto_refresh IS NOT NULL THEN 1 ELSE 0 END) AS c_refresh,
+                SUM(CASE WHEN p.auto_download IS NOT NULL OR p.keep_count IS NOT NULL THEN 1 ELSE 0 END) AS c_dl,
+                SUM(CASE WHEN p.auto_delete_policy IS NOT NULL THEN 1 ELSE 0 END) AS c_del,
+                SUM(CASE WHEN p.remove_ads IS NOT NULL THEN 1 ELSE 0 END) AS c_ads,
+                SUM(CASE WHEN p.playback_speed IS NOT NULL THEN 1 ELSE 0 END) AS c_speed,
+                SUM(CASE WHEN p.auto_refresh IS NOT NULL OR p.auto_download IS NOT NULL OR p.keep_count IS NOT NULL
+                              OR p.auto_delete_policy IS NOT NULL OR p.remove_ads IS NOT NULL OR p.playback_speed IS NOT NULL
+                         THEN 1 ELSE 0 END) AS c_any
+            FROM feeds f
+            LEFT JOIN feed_prefs p ON p.feed_id = f.id
+            WHERE f.deleted = 0 AND f.archived = 0
+            """.trimIndent(),
+            null,
+        ).use { c ->
+            if (!c.moveToFirst()) return ShowDefaultsSummary()
+            ShowDefaultsSummary(
+                totalActiveShows = c.getInt(0),
+                autoRefreshCustomCount = c.getInt(1),
+                autoDownloadCustomCount = c.getInt(2),
+                autoDeleteCustomCount = c.getInt(3),
+                removeAdsCustomCount = c.getInt(4),
+                playbackSpeedCustomCount = c.getInt(5),
+                anyCustomShowCount = c.getInt(6),
+            )
+        }
+
+    fun getFeedPrefs(feedId: String): FeedPrefs =
+        rdb().rawQuery(
+            """
+            SELECT auto_download, keep_count, auto_delete_policy, remove_ads, user_agent, pinned_exact_wake, auto_refresh, playback_speed
+            FROM feed_prefs WHERE feed_id = ?
+            """.trimIndent(),
+            arrayOf(feedId),
+        ).use { c ->
+            if (!c.moveToNext()) return FeedPrefs(feedId = feedId)
+            cursorToFeedPrefs(feedId, c, offset = 0)
+        }
+
+    fun getEffectiveFeedPrefs(feedId: String): EffectiveFeedPrefs =
+        getFeedPrefs(feedId).resolve(getShowDefaults())
+
+    fun getAllFeedPrefs(): Map<String, FeedPrefs> =
+        getAllFeedPrefsRecords().mapValues { it.value.prefs }
+
+    fun getAllEffectiveFeedPrefs(): Map<String, EffectiveFeedPrefs> {
+        val defaults = getShowDefaults()
+        return getAllFeedPrefs().mapValues { it.value.resolve(defaults) }
+    }
+
+    fun getAllFeedPrefsRecords(): Map<String, FeedPrefsRecord> {
+        val out = mutableMapOf<String, FeedPrefsRecord>()
+        rdb().rawQuery(
+            """
+            SELECT feed_id, auto_download, keep_count, auto_delete_policy, remove_ads, user_agent, pinned_exact_wake, auto_refresh, playback_speed, updated_at
+            FROM feed_prefs
+            """.trimIndent(),
             null,
         ).use { c ->
             while (c.moveToNext()) {
                 val fid = c.getString(0)
-                out[fid] = FeedPrefs(
-                    feedId = fid,
-                    autoDownload = c.getInt(1) != 0,
-                    keepCount = c.getInt(2).coerceAtLeast(1),
-                    autoDeletePolicy = AutoDeletePolicy.fromWire(c.getString(3)),
-                    removeAds = c.getInt(4) != 0,
-                    userAgent = UserAgentMode.fromWire(c.getString(5)),
-                    pinnedExactWake = c.getInt(6) != 0,
-                    autoRefresh = c.getInt(7) != 0,
+                out[fid] = FeedPrefsRecord(
+                    prefs = cursorToFeedPrefs(fid, c, offset = 1),
+                    updatedAt = c.getLong(9),
                 )
             }
         }
         return out
+    }
+
+    private fun cursorToFeedPrefs(feedId: String, c: Cursor, offset: Int): FeedPrefs {
+        val autoDl = if (c.isNull(offset + 0)) null else c.getInt(offset + 0) != 0
+        val keep = if (c.isNull(offset + 1)) null else c.getInt(offset + 1).coerceIn(1, 50)
+        val del = if (c.isNull(offset + 2)) null else AutoDeletePolicy.fromWire(c.getString(offset + 2))
+        val ads = if (c.isNull(offset + 3)) null else c.getInt(offset + 3) != 0
+        val ua = UserAgentMode.fromWire(c.getString(offset + 4))
+        val exactWake = c.getInt(offset + 5) != 0
+        val autoRefresh = if (c.isNull(offset + 6)) null else c.getInt(offset + 6) != 0
+        val speed = if (c.isNull(offset + 7)) null else ShowDefaults.clampSpeed(c.getDouble(offset + 7).toFloat())
+        return FeedPrefs(
+            feedId = feedId,
+            autoDownload = autoDl,
+            keepCount = if (autoDl != null || keep != null) keep else null,
+            autoDeletePolicy = del,
+            removeAds = ads,
+            userAgent = ua,
+            pinnedExactWake = exactWake,
+            autoRefresh = autoRefresh,
+            playbackSpeed = speed,
+        )
     }
 
     fun upsertFeedPrefs(prefs: FeedPrefs, now: Long = System.currentTimeMillis()) {
@@ -617,17 +775,19 @@ class PodsRepository(private val helper: PodsDbHelper) {
             val d = db()
             val cv = ContentValues().apply {
                 put("feed_id", prefs.feedId)
-                put("auto_download", if (prefs.autoDownload) 1 else 0)
-                put("keep_count", prefs.keepCount.coerceAtLeast(1))
-                put("auto_delete_policy", prefs.autoDeletePolicy.wire)
-                put("remove_ads", if (prefs.removeAds) 1 else 0)
+                if (prefs.autoDownload == null) putNull("auto_download") else put("auto_download", if (prefs.autoDownload) 1 else 0)
+                if (prefs.keepCount == null) putNull("keep_count") else put("keep_count", prefs.keepCount.coerceIn(1, 50))
+                if (prefs.autoDeletePolicy == null) putNull("auto_delete_policy") else put("auto_delete_policy", prefs.autoDeletePolicy.wire)
+                if (prefs.removeAds == null) putNull("remove_ads") else put("remove_ads", if (prefs.removeAds) 1 else 0)
                 put("user_agent", prefs.userAgent.wire)
                 put("pinned_exact_wake", if (prefs.pinnedExactWake) 1 else 0)
-                put("auto_refresh", if (prefs.autoRefresh) 1 else 0)
+                if (prefs.autoRefresh == null) putNull("auto_refresh") else put("auto_refresh", if (prefs.autoRefresh) 1 else 0)
+                if (prefs.playbackSpeed == null) putNull("playback_speed") else put("playback_speed", ShowDefaults.clampSpeed(prefs.playbackSpeed).toDouble())
                 put("updated_at", now)
             }
             d.insertWithOnConflict("feed_prefs", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
-            if (!prefs.autoRefresh) {
+            val effectiveAutoRefresh = prefs.autoRefresh ?: getShowDefaults().autoRefresh
+            if (!effectiveAutoRefresh) {
                 val clearCv = ContentValues().apply {
                     putNull("last_error")
                     put("consecutive_misses", 0)
@@ -982,6 +1142,28 @@ class PodsRepository(private val helper: PodsDbHelper) {
             if (c.moveToFirst()) c.getInt(0) else 0
         }
 
+    /**
+     * Count & total bytes of played downloaded episodes across non-deleted shows that inherit
+     * the global `autoDeletePolicy` (i.e. `feed_prefs.auto_delete_policy IS NULL`).
+     */
+    fun getGlobalDefaultPlayedDownloadsStats(): PlayedDownloadsStats =
+        rdb().rawQuery(
+            """
+            SELECT COUNT(*), COALESCE(SUM(e.file_size_bytes), 0)
+            FROM episodes e
+            JOIN feeds f ON f.id = e.feed_id
+            LEFT JOIN feed_prefs p ON p.feed_id = e.feed_id
+            WHERE f.deleted = 0
+              AND e.played = 1
+              AND e.download_state = ?
+              AND p.auto_delete_policy IS NULL
+            """.trimIndent(),
+            arrayOf(DownloadState.DOWNLOADED.code.toString()),
+        ).use { c ->
+            if (c.moveToFirst()) PlayedDownloadsStats(count = c.getInt(0), totalBytes = c.getLong(1))
+            else PlayedDownloadsStats()
+        }
+
     fun updateDownloadState(
         feedId: String,
         episodeId: String,
@@ -1221,14 +1403,17 @@ class PodsRepository(private val helper: PodsDbHelper) {
     }
 
     /**
-     * Deletes downloaded files eligible under each show's `AutoDeletePolicy` (IMMEDIATE, AFTER_24H, NEVER)
-     * plus trims downloads beyond `keepCount` for shows with `autoDownload` enabled.
+     * Deletes downloaded files eligible under each show's resolved `AutoDeletePolicy`
+     * (IMMEDIATE, AFTER_24H, NEVER). When [globalImmediateSinceMs] > 0, shows inheriting global
+     * IMMEDIATE only auto-delete episodes finished at or after that cutoff ("Only from now on").
      */
     fun sweepAutoDeleteDownloads(
         now: Long = System.currentTimeMillis(),
         excludeMediaIds: Set<String> = emptySet(),
+        globalImmediateSinceMs: Long = 0L,
     ): Int {
         val toDelete = mutableListOf<Triple<String, String, String>>() // feedId, epId, localPath
+        val defaults = getShowDefaults()
         val prefs = getAllFeedPrefs()
         rdb().rawQuery(
             """
@@ -1246,9 +1431,16 @@ class PodsRepository(private val helper: PodsDbHelper) {
                 val played = c.getInt(3) != 0
                 val completedAt = c.getLong(4).takeIf { it > 0L } ?: c.getLong(5)
                 if (!played) continue
-                val policy = prefs[feedId]?.autoDeletePolicy ?: AutoDeletePolicy.AFTER_24H
+                val overridePolicy = prefs[feedId]?.autoDeletePolicy
+                val policy = overridePolicy ?: defaults.autoDeletePolicy
                 val eligible = when (policy) {
-                    AutoDeletePolicy.IMMEDIATE -> true
+                    AutoDeletePolicy.IMMEDIATE -> {
+                        if (overridePolicy == null && globalImmediateSinceMs > 0L) {
+                            completedAt >= globalImmediateSinceMs
+                        } else {
+                            true
+                        }
+                    }
                     AutoDeletePolicy.AFTER_24H -> completedAt > 0L && now - completedAt >= 24 * 3_600_000L
                     AutoDeletePolicy.NEVER -> false
                 }
@@ -1826,6 +2018,7 @@ class PodsRepository(private val helper: PodsDbHelper) {
         const val TABLE_FEEDS = "feeds"
         const val TABLE_EPISODES = "episodes"
         const val TABLE_FEED_PREFS = "feed_prefs"
+        const val TABLE_SHOW_DEFAULTS = "show_defaults"
         const val TABLE_PROGRESS = "progress"
         const val TABLE_USAGE = "usage"
         const val TABLE_PREDICTOR = "predictor"

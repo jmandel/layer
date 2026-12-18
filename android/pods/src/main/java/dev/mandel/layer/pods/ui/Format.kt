@@ -1,5 +1,6 @@
 package dev.mandel.layer.pods.ui
 
+import dev.mandel.layer.pods.model.AutoDeletePolicy
 import dev.mandel.layer.pods.model.Chapter
 import dev.mandel.layer.pods.model.DeleteDownloadsResult
 import dev.mandel.layer.pods.model.DownloadOrigin
@@ -15,6 +16,7 @@ import dev.mandel.layer.pods.model.LayerSyncState
 import dev.mandel.layer.pods.model.PlaybackStateUi
 import dev.mandel.layer.pods.model.PredictedEpisode
 import dev.mandel.layer.pods.model.PredictiveCacheStatus
+import dev.mandel.layer.pods.model.ShowDefaults
 import java.text.NumberFormat
 import java.time.Instant
 import java.time.ZoneId
@@ -794,6 +796,65 @@ object Fmt {
     } else {
         "This will immediately delete ${count(playedDownloadCount)} played downloads for this show."
     }
+
+    // ---- defaults for all shows ----
+
+    private fun shows(n: Int): String = if (n == 1) "1 show" else "${count(n)} shows"
+
+    /**
+     * How far a global default reaches: "78 shows follow · 1 custom", "79 shows follow", "1 show follows".
+     * [detail] leads when given ("Stream · 79 shows follow") and stands alone while there are no shows.
+     */
+    fun defaultsReach(followCount: Int, customCount: Int, detail: String? = null): String {
+        if (followCount <= 0 && customCount <= 0) return detail ?: ""
+        return listOfNotNull(
+            detail?.takeIf { it.isNotBlank() },
+            shows(followCount) + if (followCount == 1) " follows" else " follow",
+            if (customCount > 0) "${count(customCount)} custom" else null,
+        ).joinToString(" · ")
+    }
+
+    /** The default speed's reach: "Default 1.2× · 2 shows custom", "Default 1.2× · 79 shows follow". */
+    fun speedReach(speed: Float, followCount: Int, customCount: Int): String {
+        val detail = "Default ${Fmt.speed(speed)}"
+        return if (customCount > 0) "$detail · ${shows(customCount)} custom" else defaultsReach(followCount, 0, detail)
+    }
+
+    /** "Delete after playing" choices, short enough for three segments. */
+    fun autoDeleteShortLabel(policy: AutoDeletePolicy): String = when (policy) {
+        AutoDeletePolicy.IMMEDIATE -> "Right away"
+        AutoDeletePolicy.AFTER_24H -> "After 24 h"
+        AutoDeletePolicy.NEVER -> "Never"
+    }
+
+    /** "Keep latest 3 episodes", "Keep latest episode". */
+    fun keepLatest(n: Int): String = if (n == 1) "Keep latest episode" else "Keep latest ${count(n)} episodes"
+
+    /** App Settings: every default in one line, "Check on · After 24 h · Stream · Ads cut · 1.2×". */
+    fun showDefaultsSummaryLine(d: ShowDefaults): String = listOf(
+        if (d.autoRefresh) "Check on" else "Paused",
+        autoDeleteShortLabel(d.autoDeletePolicy),
+        if (d.autoDownload) "Download ${count(d.autoDownloadKeep)}" else "Stream",
+        if (d.removeAds) "Ads cut" else "Ads kept",
+        speed(d.playbackSpeed),
+    ).joinToString(" · ")
+
+    /** Before pausing checks globally: "78 shows will stop checking for new episodes. 1 show with a custom setting keeps it." */
+    fun stopCheckingConfirmBody(followCount: Int, customCount: Int): String =
+        "${shows(followCount)} will stop checking for new episodes." + when {
+            customCount <= 0 -> ""
+            customCount == 1 -> " 1 show with a custom setting keeps it."
+            else -> " ${shows(customCount)} with custom settings keep theirs."
+        }
+
+    /** Before downloading globally: "New episodes for 75 shows will download automatically (up to 3 per show)." */
+    fun autoDownloadConfirmBody(followCount: Int, keep: Int): String =
+        "New episodes for ${shows(followCount)} will download automatically (up to ${count(keep)} per show)."
+
+    /** Before the global "Right away": "12 played downloads (1.2 GB) across shows using defaults." */
+    fun globalImmediateDeleteConfirmBody(count: Int, totalBytes: Long): String =
+        (if (count == 1) "1 played download" else "${Fmt.count(count)} played downloads") +
+            (if (totalBytes > 0L) " (${bytes(totalBytes)})" else "") + " across shows using defaults."
 
     /**
      * Quiet Layer sync status for App Settings: shows a one-tap action ONLY when

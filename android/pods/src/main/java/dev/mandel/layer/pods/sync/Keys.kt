@@ -11,6 +11,8 @@ object Keys {
     const val COLL_QUEUE = "antennapod.queue"
     const val COLL_USAGE = "pods.usage"
     const val COLL_FEEDPREF = "pods.feedpref"
+    const val COLL_DEFAULTS = "pods.defaults"
+    const val ID_GLOBAL_DEFAULTS = "global"
 
     fun epColl(feedId: String): String = "antennapod.ep.$feedId"
 
