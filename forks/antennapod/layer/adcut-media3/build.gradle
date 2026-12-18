@@ -1,0 +1,43 @@
+// Shared Media3 ad-unsplicing glue (android/adcut-media3 in the monorepo),
+// compiled directly from its canonical sources in place (zero forked copies).
+plugins {
+    alias(libs.plugins.android.library)
+}
+
+def adcutMedia3Dir = rootProject.file("../../android/adcut-media3")
+
+android {
+    namespace "dev.mandel.adcut.media3"
+    compileSdk 36
+
+    defaultConfig {
+        minSdk 29
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    sourceSets {
+        main {
+            java.srcDirs = [new File(adcutMedia3Dir, "src/main/java")]
+        }
+        test {
+            java.srcDirs = [new File(adcutMedia3Dir, "src/test/java")]
+        }
+    }
+
+    testOptions {
+        unitTests.returnDefaultValues = true
+    }
+}
+
+dependencies {
+    api project(':layer:adcut')
+    implementation libs.androidx.annotation
+    implementation libs.androidx.media3.exoplayer
+    implementation libs.androidx.media3.common
+    testImplementation libs.junit
+    testImplementation libs.robolectric
+}

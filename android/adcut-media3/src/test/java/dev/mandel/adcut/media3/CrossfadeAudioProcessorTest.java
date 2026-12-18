@@ -1,4 +1,4 @@
-package de.danoeh.antennapod.playback.service.internal;
+package dev.mandel.adcut.media3;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;

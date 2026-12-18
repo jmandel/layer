@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Pods: a play triangle between two pairs of broadcast arcs. Kept inside the 66 dp safe zone. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+    <path android:fillColor="#FFFFFFFF" android:strokeColor="#FFFFFFFF" android:strokeWidth="3"
+        android:strokeLineJoin="round" android:pathData="M48,43.5 L48,64.5 L65,54 Z" />
+    <path android:strokeColor="#FFFFFFFF" android:strokeWidth="4.5" android:strokeLineCap="round"
+        android:pathData="M72.4,38.6 A24,24 0 0,1 72.4,69.4 M35.6,69.4 A24,24 0 0,1 35.6,38.6" />
+    <path android:strokeColor="#B3FFFFFF" android:strokeWidth="4.5" android:strokeLineCap="round"
+        android:pathData="M81,35.1 A33,33 0 0,1 81,72.9 M27,72.9 A33,33 0 0,1 27,35.1" />
+</vector>

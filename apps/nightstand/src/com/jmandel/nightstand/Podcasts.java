@@ -2,6 +2,8 @@ package com.jmandel.nightstand;
 
 import android.content.ComponentName;
 import android.content.Context;
+import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.media.browse.MediaBrowser;
 import android.media.session.MediaController;
 import android.os.Bundle;
@@ -12,16 +14,23 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 
-/** Connects to AntennaPod's media browser to find and play episodes. */
+/**
+ * Connects to Pods (preferred when installed) or AntennaPod L's media browser
+ * to find and play episodes.
+ */
 class Podcasts {
     static final String TAG = "Nightstand";
-    /** AntennaPod L: its own app id; its classes keep upstream's Java package. */
+    /** Pods: first-class Layer podcast player, preferred automatically when installed. */
+    static final String PODS_PKG = "dev.mandel.layer.pods";
+    static final String PODS_SERVICE_CLASS = "dev.mandel.layer.pods.playback.PodsPlaybackService";
+    /** AntennaPod L: fallback when Pods isn't installed on this device. */
     static final String PKG = "dev.mandel.antennapod";
-    static ComponentName SERVICE =
-            new ComponentName(PKG, "de.danoeh.antennapod.playback.service.Media3PlaybackService");
-    /** AntennaPod returns at most this many children per page. */
+    static final String ANTENNAPOD_SERVICE_CLASS = "de.danoeh.antennapod.playback.service.Media3PlaybackService";
+    /** Optional debug override (null = auto-prefer Pods with fallback to AntennaPod L). */
+    static ComponentName SERVICE = null;
+    /** Maximum children returned per browse page. */
     static final int PAGE_SIZE = 100;
-    /** Extras AntennaPod L puts on each episode's browse item. */
+    /** Extras Pods and AntennaPod L put on each episode's browse item. */
     private static final String PLAYED = "dev.mandel.antennapod.PLAYED",
             POSITION = "dev.mandel.antennapod.POSITION_MS", DURATION = "dev.mandel.antennapod.DURATION_MS";
 
@@ -37,29 +46,76 @@ class Podcasts {
         }
     }
 
-    /** AntennaPod's state for a browse item, or null when it carries none. */
+    /** Player's state for a browse item, or null when it carries none. */
     static Episode episode(MediaBrowser.MediaItem it) {
         Bundle ex = it.getDescription().getExtras();
         if (ex == null || !ex.containsKey(PLAYED)) return null;
         return new Episode(ex.getBoolean(PLAYED), ex.getLong(POSITION), ex.getLong(DURATION));
     }
 
+    static String pickPackage(boolean podsInstalled, String overridePkg) {
+        if (overridePkg != null && !overridePkg.isEmpty()) return overridePkg;
+        return podsInstalled ? PODS_PKG : PKG;
+    }
+
+    static String serviceClassForPackage(String pkg) {
+        return PODS_PKG.equals(pkg) ? PODS_SERVICE_CLASS : ANTENNAPOD_SERVICE_CLASS;
+    }
+
+    static boolean isPodsPackage(String pkg) {
+        return PODS_PKG.equals(pkg);
+    }
+
+    static ComponentName pickService(boolean podsInstalled, ComponentName override) {
+        if (override != null) return override;
+        String pkg = pickPackage(podsInstalled, null);
+        return new ComponentName(pkg, serviceClassForPackage(pkg));
+    }
+
+    static boolean isPodsService(ComponentName service) {
+        return service != null && isPodsPackage(service.getPackageName());
+    }
+
+    static boolean isPodsInstalled(Context ctx) {
+        PackageManager pm = ctx.getPackageManager();
+        if (pm == null) return false;
+        ComponentName podsSvc = new ComponentName(PODS_PKG, PODS_SERVICE_CLASS);
+        return pm.resolveService(new Intent().setComponent(podsSvc), 0) != null;
+    }
+
     private final Context ctx;
     private MediaBrowser browser;
+    private ComponentName boundService;
 
     Podcasts(Context ctx) {
         this.ctx = ctx;
+        this.boundService = pickService(isPodsInstalled(ctx), SERVICE);
+    }
+
+    ComponentName activeService() {
+        return boundService;
+    }
+
+    /** True when bound to Pods (so Nightstand can trust authoritative episode state and skip legacy history hacks). */
+    boolean isPods() {
+        return isPodsService(boundService);
+    }
+
+    String playerName() {
+        return isPods() ? "Pods" : "AntennaPod";
     }
 
     private CompletableFuture<MediaController> connection;
     private final Map<String, CompletableFuture<List<MediaBrowser.MediaItem>>> browsing = new HashMap<>();
 
-    /** All callers share one connection, including while AntennaPod is still starting. */
+    /** All callers share one connection, including while the player service is still starting. */
     CompletableFuture<MediaController> connect() {
         if (connection != null) return connection;
+        boundService = pickService(isPodsInstalled(ctx), SERVICE);
         CompletableFuture<MediaController> pending = new CompletableFuture<>();
         connection = pending;
-        browser = new MediaBrowser(ctx, SERVICE, new MediaBrowser.ConnectionCallback() {
+        Log.i(TAG, "connecting to " + boundService.flattenToShortString());
+        browser = new MediaBrowser(ctx, boundService, new MediaBrowser.ConnectionCallback() {
             @Override
             public void onConnected() {
                 if (connection == pending) pending.complete(new MediaController(ctx, browser.getSessionToken()));

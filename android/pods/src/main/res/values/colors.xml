@@ -1,0 +1,12 @@
+<resources>
+    <!-- Fallbacks before Android 12; values-v31 uses the wallpaper (Material You) palette. -->
+    <color name="window_bg">#FFFEF7FF</color>
+    <color name="widget_bg">#FFF3EDF7</color>
+    <color name="widget_on">#FF1D1B20</color>
+    <color name="widget_on_variant">#FF49454F</color>
+    <color name="widget_accent">#FF6750A4</color>
+    <color name="widget_accent_container">#FFEADDFF</color>
+    <color name="widget_on_accent_container">#FF21005D</color>
+    <color name="widget_track">#33000000</color>
+    <color name="ic_launcher_bg">#FF4A3F9C</color>
+</resources>

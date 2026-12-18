@@ -1,0 +1,11 @@
+<resources>
+    <!-- Compose draws everything; the platform theme only supplies the window, with no action bar. -->
+    <style name="Pods" parent="@android:style/Theme.DeviceDefault.DayNight">
+        <item name="android:windowActionBar">false</item>
+        <item name="android:windowNoTitle">true</item>
+        <item name="android:windowBackground">@color/window_bg</item>
+    </style>
+
+    <!-- Widget config: same look, as a regular screen. -->
+    <style name="Pods.Config" parent="Pods" />
+</resources>

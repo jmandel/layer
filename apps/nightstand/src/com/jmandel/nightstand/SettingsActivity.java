@@ -298,17 +298,18 @@ public class SettingsActivity extends Activity {
     private void podcastPicker() {
         List<String> names = new ArrayList<>();
         Spinner spinner = picker(names, settings.podcast(), R.layout.handwriting_choice, v -> settings.set("podcast", v));
-        TextView note = text("Loading your AntennaPod subscriptions…", 13, false);
         Podcasts podcasts = new Podcasts(this);
+        String player = podcasts.playerName();
+        TextView note = text("Loading your " + player + " subscriptions…", 13, false);
         podcasts.connect().thenCompose(c -> podcasts.children("subscriptions")).thenAccept(feeds -> {
             List<String> titles = new ArrayList<>();
             for (MediaBrowser.MediaItem f : feeds) titles.add(String.valueOf(f.getDescription().getTitle()));
             titles.sort(String.CASE_INSENSITIVE_ORDER);
             fill(spinner, titles, settings.podcast(), R.layout.handwriting_choice);
-            note.setText("Plays the newest unfinished episode with enough time left.");
+            note.setText("Plays the newest unfinished episode from " + player + " with enough time left.");
             podcasts.disconnect();
         }).exceptionally(error -> {
-            note.setText("Couldn’t load AntennaPod subscriptions.");
+            note.setText("Couldn’t load " + player + " subscriptions.");
             podcasts.disconnect();
             return null;
         });

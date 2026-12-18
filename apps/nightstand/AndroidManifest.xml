@@ -10,6 +10,7 @@
     <uses-permission android:name="android.permission.WRITE_SECURE_SETTINGS" />
 
     <queries>
+        <package android:name="dev.mandel.layer.pods" />
         <package android:name="dev.mandel.antennapod" />
         <intent><action android:name="android.intent.action.TTS_SERVICE" /></intent>
     </queries>

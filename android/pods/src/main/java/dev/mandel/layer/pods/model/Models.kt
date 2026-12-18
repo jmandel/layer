@@ -1,0 +1,212 @@
+package dev.mandel.layer.pods.model
+
+enum class AutoDeletePolicy(val wire: String, val label: String) {
+    IMMEDIATE("immediate", "Immediately after play"),
+    AFTER_24H("24h", "24 h after play"),
+    NEVER("never", "Never");
+
+    companion object {
+        fun fromWire(v: String?): AutoDeletePolicy = entries.firstOrNull { it.wire == v } ?: AFTER_24H
+    }
+}
+
+enum class UserAgentMode(val wire: String, val label: String) {
+    AUTO("auto", "Auto"),
+    ANTENNAPOD("ap", "AntennaPod"),
+    NONE("none", "None"),
+    CHROME("chrome", "Chrome");
+
+    companion object {
+        fun fromWire(v: String?): UserAgentMode = entries.firstOrNull { it.wire == v } ?: AUTO
+    }
+}
+
+enum class DownloadState(val code: Int) {
+    NONE(0),
+    QUEUED(1),
+    DOWNLOADING(2),
+    DOWNLOADED(3),
+    FAILED(4);
+
+    companion object {
+        fun fromCode(code: Int): DownloadState = entries.firstOrNull { it.code == code } ?: NONE
+    }
+}
+
+enum class NowPickReason {
+    IN_PROGRESS,
+    SUGGESTED,
+    QUEUE_HEAD,
+}
+
+enum class SearchFilter {
+    DOWNLOADED,
+    IN_PROGRESS,
+    PLAYED,
+}
+
+data class FeedPrefs(
+    val feedId: String,
+    val autoDownload: Boolean = false,
+    val keepCount: Int = 3,
+    val autoDeletePolicy: AutoDeletePolicy = AutoDeletePolicy.AFTER_24H,
+    val removeAds: Boolean = true,
+    val userAgent: UserAgentMode = UserAgentMode.AUTO,
+    val pinnedExactWake: Boolean = false,
+)
+
+data class Feed(
+    val id: String,
+    val url: String,
+    val title: String,
+    val author: String = "",
+    val description: String = "",
+    val imageUrl: String = "",
+    val archived: Boolean = false,
+    val lastRefreshAt: Long = 0L,
+    val etag: String? = null,
+    val lastModified: String? = null,
+    val nextCheckAt: Long = 0L,
+    val consecutiveMisses: Int = 0,
+    val medianGapHours: Double = 168.0,
+    val cadenceSummary: String = "",
+    val newestReleaseAt: Long = 0L,
+    val lastListenAt: Long = 0L,
+    val unplayedCount: Int = 0,
+    val episodeCount: Int = 0,
+    val latestEpisodeTitle: String? = null,
+    val latestEpisodePublishedAt: Long = 0L,
+    val inProgressEpisodeTitle: String? = null,
+    val inProgressFraction: Float? = null,
+    val lastError: String? = null,
+) {
+    val recencyAt: Long get() = maxOf(newestReleaseAt, lastListenAt)
+}
+
+data class Episode(
+    val id: String,
+    val feedId: String,
+    val guid: String? = null,
+    val mediaUrl: String,
+    val title: String,
+    val showTitle: String = "",
+    val summary: String = "",
+    val imageUrl: String = "",
+    val publishedAt: Long = 0L,
+    val durationMs: Long = 0L,
+    val programmeDurationMs: Long = 0L,
+    val positionMs: Long = 0L,
+    val played: Boolean = false,
+    val playedAt: Long = 0L,
+    val fileSizeBytes: Long = 0L,
+    val downloadState: DownloadState = DownloadState.NONE,
+    val localPath: String? = null,
+    val downloadProgress: Float = 0f,
+    val adCutCount: Int = 0,
+    val adCutTotalMs: Long = 0L,
+    val inQueue: Boolean = false,
+    val queueIndex: Int = -1,
+) {
+    /** Effective duration in ms: prefers settled ad-free programme duration when known. */
+    val effectiveDurationMs: Long get() = if (programmeDurationMs > 0L) programmeDurationMs else durationMs
+
+    /** Stable composite key matching Layer's `antennapod.queue` record id and Media3 mediaId. */
+    val mediaId: String get() = "$feedId.$id"
+
+    val progressFraction: Float
+        get() {
+            val d = effectiveDurationMs
+            return if (d > 0L) (positionMs.toFloat() / d.toFloat()).coerceIn(0f, 1f) else 0f
+        }
+
+    val isInProgress: Boolean
+        get() = !played && positionMs > 10_000L && (effectiveDurationMs <= 0L || positionMs < effectiveDurationMs - 30_000L)
+}
+
+data class NowPick(
+    val episode: Episode,
+    val feed: Feed,
+    val reason: NowPickReason,
+    val score: Double,
+)
+
+data class Chapter(
+    val title: String,
+    val startMs: Long,
+    val endMs: Long = 0L,
+    val url: String? = null,
+)
+
+data class AdCutSegment(
+    val startMs: Long,
+    val endMs: Long,
+    val label: String = "Ad",
+    val confidence: Float = 1f,
+)
+
+data class PlaybackStateUi(
+    val episode: Episode? = null,
+    val feed: Feed? = null,
+    val isPlaying: Boolean = false,
+    val isBuffering: Boolean = false,
+    val positionMs: Long = 0L,
+    val durationMs: Long = 0L,
+    val speed: Float = 1.0f,
+    val sleepTimerRemainingMs: Long? = null,
+    val sleepAtEndOfEpisode: Boolean = false,
+    val chapters: List<Chapter> = emptyList(),
+    val adCutCount: Int = 0,
+    val adCutTotalMs: Long = 0L,
+    val adCutSegments: List<AdCutSegment> = emptyList(),
+    val canUndoAdSkip: Boolean = false,
+    val lastSkippedAdLabel: String? = null,
+    val error: String? = null,
+)
+
+data class SearchResults(
+    val query: String = "",
+    val activeFilters: Set<SearchFilter> = emptySet(),
+    val feeds: List<Feed> = emptyList(),
+    val episodes: List<Episode> = emptyList(),
+)
+
+data class RefreshProgress(
+    val active: Boolean = false,
+    val completed: Int = 0,
+    val total: Int = 0,
+    val currentTitle: String? = null,
+    val lastError: String? = null,
+) {
+    val fraction: Float get() = if (total > 0) (completed.toFloat() / total.toFloat()).coerceIn(0f, 1f) else 0f
+}
+
+data class DownloadProgress(
+    val activeCount: Int = 0,
+    val overallFraction: Float = 0f,
+    val currentTitle: String? = null,
+)
+
+data class LayerSyncState(
+    val granted: Boolean = false,
+    val available: Boolean = true,
+    val stale: Boolean = false,
+    val lastOkAt: Long = 0L,
+    val error: String? = null,
+)
+
+data class HomeState(
+    val nowPicks: List<NowPick> = emptyList(),
+    val feeds: List<Feed> = emptyList(),
+    val archivedCount: Int = 0,
+    val refresh: RefreshProgress = RefreshProgress(),
+    val download: DownloadProgress = DownloadProgress(),
+    val sync: LayerSyncState = LayerSyncState(),
+    val totalFeedCount: Int = 0,
+)
+
+data class ShowDetailState(
+    val feed: Feed,
+    val prefs: FeedPrefs,
+    val episodes: List<Episode>,
+    val isRefreshing: Boolean = false,
+)

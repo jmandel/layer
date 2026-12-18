@@ -1,0 +1,96 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 4×1 strip: now playing (or what's next), play/pause, +30. -->
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/strip_root"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@drawable/widget_bg"
+    android:gravity="center_vertical"
+    android:orientation="horizontal"
+    android:paddingStart="@dimen/widget_pad"
+    android:paddingTop="@dimen/widget_pad"
+    android:paddingEnd="4dp"
+    android:paddingBottom="@dimen/widget_pad">
+
+    <ImageView
+        android:id="@+id/strip_art"
+        android:layout_width="wrap_content"
+        android:layout_height="match_parent"
+        android:adjustViewBounds="true"
+        android:importantForAccessibility="no"
+        android:scaleType="fitCenter"
+        android:src="@drawable/widget_art_placeholder" />
+
+    <LinearLayout
+        android:id="@+id/strip_text"
+        android:layout_width="0dp"
+        android:layout_height="wrap_content"
+        android:layout_marginStart="12dp"
+        android:layout_weight="1"
+        android:orientation="vertical">
+
+        <TextView
+            android:id="@+id/strip_title"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:ellipsize="end"
+            android:maxLines="1"
+            android:text="@string/widget_nothing"
+            android:textColor="@color/widget_on"
+            android:textSize="14sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:id="@+id/strip_subtitle"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:ellipsize="end"
+            android:maxLines="1"
+            android:text="@string/widget_tap_to_start"
+            android:textColor="@color/widget_on_variant"
+            android:textSize="12sp" />
+    </LinearLayout>
+
+    <FrameLayout
+        android:id="@+id/strip_play"
+        android:layout_width="48dp"
+        android:layout_height="48dp"
+        android:layout_marginStart="4dp"
+        android:background="@drawable/widget_play_bg">
+
+        <ImageView
+            android:id="@+id/strip_play_icon"
+            android:layout_width="28dp"
+            android:layout_height="28dp"
+            android:layout_gravity="center"
+            android:contentDescription="@string/widget_play"
+            android:src="@drawable/ic_play"
+            android:tint="@color/widget_on_accent_container" />
+    </FrameLayout>
+
+    <FrameLayout
+        android:id="@+id/strip_skip"
+        android:layout_width="48dp"
+        android:layout_height="48dp"
+        android:contentDescription="@string/widget_skip_forward">
+
+        <ImageView
+            android:layout_width="30dp"
+            android:layout_height="30dp"
+            android:layout_gravity="center"
+            android:importantForAccessibility="no"
+            android:src="@drawable/ic_forward_ring"
+            android:tint="@color/widget_on" />
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_gravity="center"
+            android:layout_marginTop="2dp"
+            android:importantForAccessibility="no"
+            android:text="30"
+            android:textColor="@color/widget_on"
+            android:textSize="8sp"
+            android:textStyle="bold" />
+    </FrameLayout>
+</LinearLayout>

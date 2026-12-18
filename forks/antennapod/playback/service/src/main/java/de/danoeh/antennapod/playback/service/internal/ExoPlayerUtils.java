@@ -40,6 +40,8 @@ import de.danoeh.antennapod.net.common.NetworkUtils;
 import de.danoeh.antennapod.playback.base.MediaItemAdapter;
 import de.danoeh.antennapod.playback.service.R;
 import de.danoeh.antennapod.storage.preferences.UserPreferences;
+import dev.mandel.adcut.media3.CrossfadeAudioProcessor;
+import dev.mandel.adcut.media3.IndexedMp3Extractor;
 
 import java.io.File;
 import java.io.IOException;

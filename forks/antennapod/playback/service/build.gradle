@@ -32,6 +32,7 @@ dependencies {
     implementation project(':ui:widget')
     implementation project(':ui:chapters')
     implementation project(':layer:adcut')
+    implementation project(':layer:adcut-media3')
 
     annotationProcessor libs.androidx.annotation
     implementation libs.androidx.car.app

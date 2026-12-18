@@ -1,0 +1,269 @@
+package dev.mandel.layer.pods.ui
+
+import android.graphics.Bitmap
+import android.os.Build
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Clear
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextField
+import androidx.compose.material3.TextFieldDefaults
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.dynamicDarkColorScheme
+import androidx.compose.material3.dynamicLightColorScheme
+import androidx.compose.material3.lightColorScheme
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import dev.mandel.layer.pods.art.ArtworkCache
+
+@Composable
+fun PodsTheme(content: @Composable () -> Unit) {
+    val dark = isSystemInDarkTheme()
+    val ctx = LocalContext.current
+    val scheme = when {
+        Build.VERSION.SDK_INT >= 31 -> if (dark) dynamicDarkColorScheme(ctx) else dynamicLightColorScheme(ctx)
+        dark -> darkColorScheme()
+        else -> lightColorScheme()
+    }
+    MaterialTheme(colorScheme = scheme, content = content)
+}
+
+/** The app's one corner: rounded-25% squares for every piece of artwork. */
+val ArtShape: Shape = RoundedCornerShape(25)
+
+/**
+ * Show/episode art from [ArtworkCache]: a memory hit draws on the first frame;
+ * otherwise a letter tile (stable colour per show) fades into the art.
+ */
+@Composable
+fun Artwork(
+    url: String?, title: String, modifier: Modifier, shape: Shape = ArtShape, fallbackUrl: String? = null,
+    size: Int = ArtworkCache.SIZE,
+) {
+    val ctx = LocalContext.current
+    val cache = remember { ArtworkCache.get(ctx) }
+    val first = url?.takeIf { it.isNotBlank() } ?: fallbackUrl
+    // Large art starts from the row-sized copy (already in memory) and sharpens when the big one lands.
+    var bmp by remember(first, size) { mutableStateOf<Bitmap?>(cache.peek(first, size) ?: if (size != ArtworkCache.SIZE) cache.peek(first) else null) }
+    val hadIt = remember(first, size) { bmp != null }
+    LaunchedEffect(first, size) {
+        if (size != ArtworkCache.SIZE && cache.peek(first, size) == null) {
+            if (bmp == null) bmp = cache.load(first)
+            cache.load(first, size)?.let { bmp = it }
+            return@LaunchedEffect
+        }
+        if (bmp == null) bmp = cache.load(first) ?: if (first != fallbackUrl) cache.load(fallbackUrl) else null
+    }
+    val alpha by animateFloatAsState(if (bmp != null) 1f else 0f, tween(if (hadIt) 0 else 180), label = "art")
+    Box(modifier.clip(shape)) {
+        LetterTile(title, Modifier.fillMaxSize())
+        bmp?.let { b ->
+            val img = remember(b) { b.asImageBitmap() }
+            Image(img, null, Modifier.fillMaxSize().alpha(alpha), contentScale = ContentScale.Crop)
+        }
+    }
+}
+
+@Composable
+private fun LetterTile(title: String, modifier: Modifier) {
+    val palette = listOf(
+        MaterialTheme.colorScheme.primaryContainer to MaterialTheme.colorScheme.onPrimaryContainer,
+        MaterialTheme.colorScheme.secondaryContainer to MaterialTheme.colorScheme.onSecondaryContainer,
+        MaterialTheme.colorScheme.tertiaryContainer to MaterialTheme.colorScheme.onTertiaryContainer,
+    )
+    val clean = title.removePrefix("The ").trim()
+    val (bg, fg) = palette[Math.floorMod(clean.lowercase().hashCode(), palette.size)]
+    Box(modifier.background(bg).clearAndSetSemantics {}, contentAlignment = Alignment.Center) {
+        Text(
+            clean.firstOrNull()?.uppercase() ?: "?", color = fg, fontWeight = FontWeight.SemiBold,
+            style = MaterialTheme.typography.titleMedium, maxLines = 1,
+        )
+    }
+}
+
+/**
+ * The 2 dp ambient hairline under the header (refresh, then downloads) or on
+ * top of the mini-player (playback). Always takes its height, so nothing
+ * below it moves when activity starts or stops. [fraction] null = indeterminate.
+ */
+@Composable
+fun Hairline(active: Boolean, fraction: Float?, modifier: Modifier = Modifier, track: Color = Color.Transparent) {
+    val fill = MaterialTheme.colorScheme.primary
+    val shown by animateFloatAsState((fraction ?: 0f).coerceIn(0f, 1f), tween(250), label = "hairline")
+    val sweep = if (active && fraction == null) {
+        val t = rememberInfiniteTransition(label = "sweep")
+        t.animateFloat(0f, 1f, infiniteRepeatable(tween(1100, easing = LinearEasing), RepeatMode.Restart), label = "x").value
+    } else 0f
+    Canvas(modifier.fillMaxWidth().height(2.dp)) {
+        if (track != Color.Transparent) drawRect(track)
+        if (!active) return@Canvas
+        if (fraction != null) {
+            drawRect(fill, size = Size(size.width * shown, size.height))
+        } else {
+            val w = size.width * 0.3f
+            val x = (size.width + w) * sweep - w
+            drawRect(fill, topLeft = androidx.compose.ui.geometry.Offset(x, 0f), size = Size(w, size.height))
+        }
+    }
+}
+
+/**
+ * The header: a rounded pill that is the search field. Trailing ⟳ refreshes
+ * (spinning while a refresh runs); ✕ clears once something is typed.
+ */
+@Composable
+fun PillSearch(
+    query: String, count: Int, refreshing: Boolean, modifier: Modifier,
+    onFocus: (Boolean) -> Unit, onRefresh: () -> Unit, onChange: (String) -> Unit,
+) {
+    TextField(
+        value = query,
+        onValueChange = onChange,
+        modifier = modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp).onFocusChanged { onFocus(it.isFocused) },
+        placeholder = { Text(if (count > 0) "Search ${Fmt.count(count)} shows" else "Search", maxLines = 1) },
+        leadingIcon = { Icon(Icons.Filled.Search, null) },
+        trailingIcon = {
+            if (query.isNotEmpty()) IconButton(onClick = { onChange("") }) { Icon(Icons.Filled.Clear, "Clear search") }
+            else IconButton(onClick = onRefresh) {
+                val angle = if (refreshing) {
+                    val t = rememberInfiniteTransition(label = "spin")
+                    t.animateFloat(0f, 360f, infiniteRepeatable(tween(900, easing = LinearEasing)), label = "a").value
+                } else 0f
+                Icon(Icons.Filled.Refresh, if (refreshing) "Refreshing" else "Refresh all shows", Modifier.rotate(angle))
+            }
+        },
+        singleLine = true,
+        shape = RoundedCornerShape(28.dp),
+        colors = TextFieldDefaults.colors(focusedIndicatorColor = Color.Transparent, unfocusedIndicatorColor = Color.Transparent),
+        keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.None, autoCorrect = false, imeAction = ImeAction.Search),
+    )
+}
+
+/**
+ * Every list row has this shape (Codes): a square art exactly as tall as two
+ * text lines (so art forms an even column and grows with the text size), a
+ * title over one subtitle line, and a trailing slot. [tinted] rows are the
+ * "now" cluster: surfaceContainerHigh with a semibold title.
+ */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+fun TwoLineRow(
+    title: String,
+    subtitle: String,
+    modifier: Modifier = Modifier,
+    tinted: Boolean = false,
+    dim: Boolean = false,
+    description: String? = null,
+    onClick: () -> Unit,
+    onLongClick: (() -> Unit)? = null,
+    onClickLabel: String? = null,
+    leading: @Composable (Modifier) -> Unit,
+    trailing: @Composable RowScope.() -> Unit = {},
+) {
+    Row(
+        modifier.fillMaxWidth()
+            .background(if (tinted) MaterialTheme.colorScheme.surfaceContainerHigh else Color.Transparent)
+            .combinedClickable(onClick = onClick, onLongClick = onLongClick, onClickLabel = onClickLabel)
+            .then(if (description != null) Modifier.semantics { contentDescription = description } else Modifier)
+            .padding(horizontal = 16.dp, vertical = 6.dp)
+            .height(IntrinsicSize.Min),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        // At very large text sizes the art stops growing, so titles keep their room.
+        leading(Modifier.heightIn(max = 56.dp).fillMaxHeight().aspectRatio(1f))
+        Spacer(Modifier.width(12.dp))
+        Box(Modifier.weight(1f).alpha(if (dim) 0.62f else 1f), contentAlignment = Alignment.CenterStart) {
+            // Invisible two-line stand-in: every row is two lines tall.
+            Column(Modifier.alpha(0f).clearAndSetSemantics {}) {
+                Text(" ", style = MaterialTheme.typography.bodyLarge, maxLines = 1)
+                Text(" ", style = MaterialTheme.typography.bodyMedium, maxLines = 1)
+            }
+            Column {
+                Text(
+                    title, style = MaterialTheme.typography.bodyLarge,
+                    fontWeight = if (tinted) FontWeight.SemiBold else FontWeight.Normal,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis,
+                )
+                if (subtitle.isNotEmpty()) Text(
+                    subtitle, style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+        Spacer(Modifier.width(8.dp))
+        trailing()
+    }
+}
+
+/** Status line under the header, only when something is wrong. */
+@Composable
+fun StatusLine(text: String) = Text(
+    text,
+    style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
+    modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+    maxLines = 2, overflow = TextOverflow.Ellipsis,
+)
+
+@Composable
+fun Notice(title: String, body: String) = Column(Modifier.fillMaxWidth().padding(32.dp)) {
+    Text(title, style = MaterialTheme.typography.titleMedium)
+    Spacer(Modifier.height(4.dp))
+    Text(body, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+}

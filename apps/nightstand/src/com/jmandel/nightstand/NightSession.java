@@ -436,7 +436,7 @@ final class NightSession implements ClockGestures.Actions {
                 .whenComplete((matches, error) -> handler.post(() -> {
                     if (request != matchRequest) return;
                     if (error != null) {
-                        voice.message("AntennaPod is unavailable.");
+                        voice.message(podcasts.playerName() + " is unavailable.");
                     } else if (matches.isEmpty()) {
                         voice.message("No match. Try again.");
                     } else {
@@ -515,12 +515,36 @@ final class NightSession implements ClockGestures.Actions {
 
     /** Unfinished, with at least the configured minutes to go from the furthest known position. */
     private boolean worthPlaying(String id, Podcasts.Episode e) {
-        SharedPreferences h = history();
-        if (h.getStringSet("finished", new HashSet<>()).contains(id)) return false;
+        boolean useLegacyHistory = !podcasts.isPods();
+        boolean historyFinished = false;
+        long historyDur = 0;
+        long historyPos = 0;
+        if (useLegacyHistory) {
+            SharedPreferences h = history();
+            historyFinished = h.getStringSet("finished", new HashSet<>()).contains(id);
+            historyDur = h.getLong("dur:" + id, 0);
+            historyPos = h.getLong("pos:" + id, 0);
+        }
+        return worthPlayingEpisode(e, useLegacyHistory, historyFinished, historyDur, historyPos,
+                settings.minMinutesLeft());
+    }
+
+    static boolean worthPlayingEpisode(
+            Podcasts.Episode e,
+            boolean useLegacyHistory,
+            boolean historyFinished,
+            long historyDur,
+            long historyPos,
+            int minMinutesLeft) {
+        if (useLegacyHistory && historyFinished) return false;
         if (e != null && e.played) return false;
-        long duration = Math.max(e == null ? 0 : e.duration, h.getLong("dur:" + id, 0));
-        long position = Math.max(e == null ? 0 : e.position, h.getLong("pos:" + id, 0));
-        return duration <= 0 || duration - position >= settings.minMinutesLeft() * 60_000L;
+        long duration = useLegacyHistory
+                ? Math.max(e == null ? 0 : e.duration, historyDur)
+                : (e == null ? 0 : e.duration);
+        long position = useLegacyHistory
+                ? Math.max(e == null ? 0 : e.position, historyPos)
+                : (e == null ? 0 : e.position);
+        return duration <= 0 || duration - position >= minMinutesLeft * 60_000L;
     }
 
     private void play(MediaItem it) {
@@ -536,8 +560,11 @@ final class NightSession implements ClockGestures.Actions {
      * once it gets within 90 s of the end. Runs on every playback change and
      * from the 2 s guard, because AntennaPod sends nothing useful when an
      * episode simply runs out: the session just stops or goes away.
+     * Bypassed when bound to Pods, which tracks programme-time progress and
+     * marks finished episodes authoritatively itself.
      */
     private void trackProgress() {
+        if (podcasts.isPods()) return;
         MediaMetadata m = controller == null ? null : controller.getMetadata();
         PlaybackState s = controller == null ? null : controller.getPlaybackState();
         String id = m == null ? null : m.getString(MediaMetadata.METADATA_KEY_MEDIA_ID);

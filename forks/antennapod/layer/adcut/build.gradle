@@ -1,11 +1,23 @@
-// Removes inserted (dynamically stitched) audio from downloaded MP3s (see LAYER.md). Plain Java, no Android.
+// Shared pure-Java MP3 ad-unsplicing library (android/adcut in the monorepo),
+// compiled directly from its canonical sources in place (zero forked copies).
 plugins {
     id 'java-library'
 }
 
+def adcutDir = rootProject.file("../../android/adcut")
+
 java {
     sourceCompatibility = JavaVersion.VERSION_17
     targetCompatibility = JavaVersion.VERSION_17
+}
+
+sourceSets {
+    main {
+        java.srcDirs = [new File(adcutDir, "src/main/java")]
+    }
+    test {
+        java.srcDirs = [new File(adcutDir, "src/test/java")]
+    }
 }
 
 dependencies {
