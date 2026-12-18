@@ -24,7 +24,6 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.Surface
@@ -238,10 +237,8 @@ private fun BottomDock(a: Actions, selectingHere: Boolean, hasEpisode: Boolean, 
                 visible = hasDownloads && !selectingHere,
                 enter = expandVertically() + fadeIn(), exit = shrinkVertically() + fadeOut(),
             ) {
-                Column(Modifier.fillMaxWidth()) {
-                    DownloadStatusStrip(a)
-                    if (hasEpisode) HorizontalDivider(thickness = 1.dp, color = MaterialTheme.colorScheme.outlineVariant)
-                }
+                // No divider: the deck's own hairline and the tone step already separate the two.
+                DownloadStatusStrip(a)
             }
             if (selectingHere) (a.vm.top as? Screen.Show)?.let { SelectionBar(a, it.feedId) }
             else if (hasEpisode) PlaybackBar(a)

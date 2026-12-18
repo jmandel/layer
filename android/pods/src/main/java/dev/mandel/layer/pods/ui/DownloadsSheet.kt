@@ -5,7 +5,6 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
@@ -18,6 +17,7 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
@@ -76,13 +76,19 @@ fun DownloadStatusStrip(a: Actions, modifier: Modifier = Modifier) {
     val tone = if (busy) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error
     val words = if (busy) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.error
     val style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum")
-    Box(
+    Column(
         modifier.fillMaxWidth()
             .background(MaterialTheme.colorScheme.surfaceContainerHigh)
             .clickable(role = Role.Button, onClickLabel = "Show downloads") { a.vm.overlay = Overlay.Downloads },
+        horizontalAlignment = Alignment.CenterHorizontally,
     ) {
+        Hairline(
+            active = busy, fraction = s.overallFraction.takeIf { it > 0f },
+            track = if (busy) MaterialTheme.colorScheme.surfaceContainerHighest else MaterialTheme.colorScheme.surfaceContainerHigh,
+        )
+        // Same centred column as the player deck below. The chevron's own margin puts its point 16 dp from the edge.
         Row(
-            Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(start = 16.dp, end = 12.dp),
+            Modifier.widthIn(max = DockMaxWidth).fillMaxWidth().heightIn(min = 46.dp).padding(start = 16.dp, end = 9.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Icon(if (busy) Icons.Rounded.Downloading else Icons.Rounded.ErrorOutline, null, Modifier.size(18.dp), tint = tone)
@@ -99,11 +105,6 @@ fun DownloadStatusStrip(a: Actions, modifier: Modifier = Modifier) {
             Spacer(Modifier.width(8.dp))
             Icon(Icons.Rounded.ChevronRight, null, Modifier.size(20.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
         }
-        Hairline(
-            active = busy, fraction = s.overallFraction.takeIf { it > 0f },
-            modifier = Modifier.align(Alignment.TopCenter),
-            track = if (busy) MaterialTheme.colorScheme.surfaceContainerHighest else MaterialTheme.colorScheme.surfaceContainerHigh,
-        )
     }
 }
 

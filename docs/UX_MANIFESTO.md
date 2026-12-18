@@ -2,7 +2,10 @@
 
 These are the rules for every app in this repo: Codes, Pass, Layer, Pods,
 Nightstand and anything added later. [DESIGN.md](../DESIGN.md) says what the
-system guarantees about keys and data. This page says what the person holding
+system guarantees about keys and data, and
+[VISUAL_LANGUAGE.md](VISUAL_LANGUAGE.md) specifies the shared color roles,
+spacing, shapes, adaptive launcher family, and custom `24 × 24` vector
+iconography. This page says what the person holding
 the phone is promised. That person is one user, often using one hand, on a
 Pixel Fold that is sometimes folded (about 360 dp wide) and sometimes open
 (about 673 dp).
@@ -132,14 +135,22 @@ flight. Destructive actions offer an Undo that loses nothing.
 
 ## 5. Physical thumb and Fold ergonomics
 
-Primary transport sits bottom-left, where a left thumb rests. Every target
-is at least 48 dp with safe spacing between targets. Layouts adapt between
-the cover screen and the open Fold (and landscape) without pushing controls
-off the screen.
+Primary transport in the persistent two-row player deck sits dead centre on
+its own 56 dp control row (play/pause as the unmistakable 64 × 52 dp hero
+flanked symmetrically by −10 / +30, speed/undo, and sleep/dismiss on one
+shared vertical centerline), so either thumb reaches it on both the cover
+screen and the open Fold without ever squishing the full-width artwork +
+title row above it. Every target is at least 48 dp with safe spacing between
+targets. Layouts adapt between the cover screen and the open Fold (and
+landscape) without pushing controls off the screen.
 
 *Lessons:*
 - The full-player art took 66% of a 640 dp sheet, which pushed Play/Pause
   below the screen on the open Fold.
+- Collapsing the bottom player deck into a single row at `>= 600 dp` squished
+  artwork and title into a narrow left third on the open Fold, while an
+  undersized 44 dp Play button and default Android font padding left the
+  flanking pills visibly off-center.
 - Segmented pills and chips were 36–42 dp tall.
 
 - [ ] Use `Modifier.minimumInteractiveComponentSize()` or `heightIn(min = 48.dp)`
@@ -148,8 +159,12 @@ off the screen.
 - [ ] Screens with a large hero (art) switch to two panes at
       `maxWidth >= 600.dp` or a compact height. Otherwise, size the hero
       from the space left after the controls, never from width alone.
-- [ ] The left side of persistent bars is for the most frequent action
-      (⏸/▶). Rarer actions go right or into a menu.
+- [ ] Keep the persistent bottom player deck as one generous two-row layout
+      on both folded and unfolded Fold widths (full-width art + title + time
+      left over a centered 5-control transport row aligned flush with the
+      16 dp list rails), with `includeFontPadding = false` and centered
+      `LineHeightStyle` on pill labels so every control shares one exact
+      vertical centerline.
 - [ ] Test every screen at 360 dp and 673 dp wide, and in landscape, before
       calling it done.
 
@@ -247,6 +262,28 @@ across font updates, and look amateur next to Material 3 typography.
 - [ ] Zero emoji or dingbat Unicode characters rendered as UI icons inside
       `@Composable` `Text(...)` or widget layouts.
 
+## 10. Visually inspect rendered UI before shipping
+
+Never ship a layout, component, or visual polish change from source code and
+unit tests alone. Render it on an emulator (or device), capture full-screen
+and zoomed crops across both folded phone width (`1080 × 2400`) and unfolded
+Fold width (`1768 × 2208`) in dark and light themes and key states (playing,
+paused, active timers/banners), and inspect every rendered image directly
+before deploying.
+
+*Lessons:*
+- The initial two-row player deck compiled cleanly and passed unit tests, yet
+  collapsed into a squished left-third strip when unfolded, shipped an
+  undersized Play button, and left flanking pills misaligned — bugs obvious
+  in one glance at a real screenshot.
+
+- [ ] Capture and inspect rendered screenshots (full screen + zoomed crop of
+      changed chrome) at both folded (`~360–411 dp`) and unfolded Fold
+      (`~673 dp`) widths in light and dark modes before installing to a phone.
+- [ ] Audit vertical centerlines, left/right rail alignment against adjacent
+      lists, typography legibility, and interactive prominence visually — and
+      iterate until zero optical flaws remain.
+
 ---
 
 ## Red flags reviewers can grep for
@@ -268,3 +305,4 @@ across font updates, and look amateur next to Material 3 typography.
 | Emoji / dingbat glyphs (`🔍`, `⚙`, `⚡`, `✦`) inside `Text(...)` as icons | unthemed, inconsistent UI chrome (§9) |
 | Hardcoded `LIMIT 40` / `LIMIT 1000` on user history lists | silent truncation instead of indexed virtualization (§7) |
 | Item actions placed below a global section in a sheet | split local/global scopes (§6) |
+| Shipping UI changes without inspecting folded + unfolded screenshots | squished layouts, off-center pills, and misaligned rails (§10) |
