@@ -48,6 +48,21 @@ func DeviceID(secret []byte) (string, error) {
 	return d.ID(), nil
 }
 
+// SignRequest signs an HTTP request (method, target RequestURI, unix-ms timestamp, body)
+// using the device's Ed25519 + ML-DSA-65 keys and returns the base64 X-Layer-Sig value.
+func SignRequest(secret []byte, method, target, when string, body []byte) (string, error) {
+	d, err := core.LoadDevice(secret)
+	if err != nil {
+		return "", err
+	}
+	defer d.Wipe()
+	sig, err := d.SignHTTP(method, target, when, body)
+	if err != nil {
+		return "", err
+	}
+	return base64.StdEncoding.EncodeToString(sig), nil
+}
+
 // VaultFingerprint is a vault member's key code, the one the vault apps
 // (core/vaultmobile) and `layer codes pending` show, for the layer app's
 // "Waiting for you".
@@ -303,6 +318,20 @@ func (n *Node) ServeLoopback() (int, error) {
 	return ln.Addr().(*net.TCPAddr).Port, nil
 }
 
+// SignRequest signs an HTTP request using this open node's Ed25519 + ML-DSA-65
+// keys and returns the base64 X-Layer-Sig value.
+func (n *Node) SignRequest(method, target, when string, body []byte) (string, error) {
+	n.mu.Lock()
+	dev := n.l.Device()
+	n.mu.Unlock()
+	sig, err := dev.SignHTTP(method, target, when, body)
+	if err != nil {
+		return "", err
+	}
+	return base64.StdEncoding.EncodeToString(sig), nil
+}
+
+// StopServe stops the loopback HTTP server.
 func (n *Node) StopServe() {
 	n.mu.Lock()
 	srv := n.srv

@@ -1,14 +1,19 @@
 package main
 
 import (
+	"bufio"
+	"context"
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
+	"strconv"
 	"time"
 
 	"personal-layer/core"
+	"personal-layer/core/agentdoor"
 )
 
 // cmdServe runs the keyless relay: it serves $LAYER_HOME/store to member
@@ -16,10 +21,17 @@ import (
 // known roster authors without reading them (it never loads a device key,
 // even if one is present). Its own device (config.self) may prune what its
 // checkpoints cover. On woodear it runs as the `layer` system user.
+//
+// It also terminates authenticated outbound reverse tunnels on /v1/agent-tunnel
+// (still keyless: verified against the trusted roster public keys) and exposes
+// them locally over a SO_PEERCRED-gated Unix socket for `layer phone`.
 func cmdServe(args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	listen := fs.String("listen", ":7321", "listen address")
 	received := fs.String("received", "", "file to rewrite after another device uploads (layer-helpers.path watches it)")
+	doorSock := fs.String("agent-door-sock", "", "Unix socket for `layer phone` (default $LAYER_HOME/agent-door.sock; 'none' disables)")
+	var doorUIDs intMulti
+	fs.Var(&doorUIDs, "agent-door-uid", "additional local UID permitted on the agent-door Unix socket (repeatable)")
 	if fs.Parse(args) != nil {
 		return errUsage
 	}
@@ -37,6 +49,32 @@ func cmdServe(args []string, out io.Writer) error {
 	if srv.Owner == "" {
 		srv.Owner = c.Pinned
 	}
+
+	sockPath := *doorSock
+	if sockPath == "" {
+		sockPath = homeFile("agent-door.sock")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	if sockPath != "none" {
+		hub := agentdoor.NewHub()
+		hub.Logf = func(format string, args ...any) {
+			fmt.Fprintf(out, format+"\n", args...)
+		}
+		srv.AgentTunnel = hub
+		defer hub.CloseAll()
+
+		allowed := append([]int(nil), c.AgentDoorUIDs...)
+		allowed = append(allowed, doorUIDs...)
+		go func() {
+			if err := hub.ServeUnix(ctx, sockPath, allowed); err != nil {
+				fmt.Fprintf(out, "agent-door unix socket error: %v\n", err)
+			}
+		}()
+		fmt.Fprintf(out, "agent-door local socket: %s\n", sockPath)
+	}
+
 	hs := &http.Server{
 		Addr:              *listen,
 		Handler:           logRequests(markReceived(srv, *received, srv.Owner), out),
@@ -44,6 +82,18 @@ func cmdServe(args []string, out io.Writer) error {
 	}
 	fmt.Fprintf(out, "relaying %s on %s without a device key (LAN + Tailscale clients only)\n", store.Root, *listen)
 	return hs.ListenAndServe()
+}
+
+type intMulti []int
+
+func (m *intMulti) String() string { return fmt.Sprint([]int(*m)) }
+func (m *intMulti) Set(v string) error {
+	n, err := strconv.Atoi(v)
+	if err != nil || n < 0 {
+		return fmt.Errorf("bad uid %q", v)
+	}
+	*m = append(*m, n)
+	return nil
 }
 
 // markReceived rewrites stamp (mode 0644: it holds only a time) after a
@@ -69,6 +119,12 @@ type statusWriter struct {
 }
 
 func (w *statusWriter) WriteHeader(c int) { w.code = c; w.ResponseWriter.WriteHeader(c) }
+func (w *statusWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+func (w *statusWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	return http.NewResponseController(w.ResponseWriter).Hijack()
+}
 
 func logRequests(h http.Handler, out io.Writer) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

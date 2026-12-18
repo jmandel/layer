@@ -50,6 +50,18 @@ func requestMessage(method, target, when string, body []byte) []byte {
 	return []byte("request\x00" + method + "\x00" + target + "\x00" + when + "\x00" + hex.EncodeToString(h[:]))
 }
 
+// SignHTTP signs an HTTP request (method, RequestURI, unix-ms timestamp, body)
+// using this device's Ed25519 + ML-DSA-65 keys, matching Server.authenticate.
+func (d *Device) SignHTTP(method, target, when string, body []byte) ([]byte, error) {
+	return d.sign(requestMessage(method, target, when, body))
+}
+
+// AgentTunnelHandler handles an authenticated reverse-tunnel HTTP Upgrade on
+// /v1/agent-tunnel. card is the cryptographically verified roster member card.
+type AgentTunnelHandler interface {
+	HandleAgentTunnel(w http.ResponseWriter, r *http.Request, card Card)
+}
+
 // Server serves a member device's local copy to its other devices.
 type Server struct {
 	mu sync.Locker // guards l; shared with other users of the same Layer
@@ -60,6 +72,11 @@ type Server struct {
 	// Owner is the device allowed to delete segments and checkpoints (the
 	// relay's own device, pruning what its checkpoints cover). Empty: nobody.
 	Owner string
+	// AgentTunnel handles authenticated outbound phone tunnels on /v1/agent-tunnel.
+	AgentTunnel AgentTunnelHandler
+
+	replayMu sync.Mutex
+	replays  map[string]time.Time // prevents replaying a captured tunnel Upgrade within clockSkew
 }
 
 func NewServer(l *Layer) *Server { return &Server{l: l, mu: &sync.Mutex{}} }
@@ -86,6 +103,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.URL.Path == "/v1/ping" {
 		io.WriteString(w, "layer\n")
+		return
+	}
+	if r.Method == http.MethodPost && r.URL.Path == "/v1/agent-tunnel" {
+		s.serveAgentTunnel(w, r)
 		return
 	}
 	body, err := io.ReadAll(io.LimitReader(r.Body, maxFile+1))
@@ -160,6 +181,56 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	default:
 		http.Error(w, "not found", http.StatusNotFound)
 	}
+}
+
+func (s *Server) serveAgentTunnel(w http.ResponseWriter, r *http.Request) {
+	if s.AgentTunnel == nil {
+		http.Error(w, "agent tunnel not enabled", http.StatusNotFound)
+		return
+	}
+	s.mu.Lock()
+	if err := s.l.syncRoster(); err != nil {
+		s.mu.Unlock()
+		http.Error(w, "server roster: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if err := s.authenticate(r, nil); err != nil {
+		s.mu.Unlock()
+		http.Error(w, "unauthorized: "+err.Error(), http.StatusUnauthorized)
+		return
+	}
+	card, ok := s.l.roster.member(r.Header.Get("X-Layer-Device"))
+	s.mu.Unlock()
+	if !ok {
+		http.Error(w, "unauthorized: not a member device", http.StatusUnauthorized)
+		return
+	}
+	// Reject replayed tunnel upgrade requests within the clockSkew window.
+	replayKey := card.ID + "\x00" + r.Header.Get("X-Layer-Time") + "\x00" + r.URL.RequestURI()
+	if !s.claimReplayKey(replayKey) {
+		http.Error(w, "unauthorized: replayed tunnel request", http.StatusUnauthorized)
+		return
+	}
+	s.AgentTunnel.HandleAgentTunnel(w, r, card)
+}
+
+func (s *Server) claimReplayKey(key string) bool {
+	s.replayMu.Lock()
+	defer s.replayMu.Unlock()
+	now := time.Now()
+	if s.replays == nil {
+		s.replays = map[string]time.Time{}
+	}
+	for k, exp := range s.replays {
+		if now.After(exp) {
+			delete(s.replays, k)
+		}
+	}
+	if _, seen := s.replays[key]; seen {
+		return false
+	}
+	s.replays[key] = now.Add(2 * clockSkew)
+	return true
 }
 
 func (s *Server) authenticate(r *http.Request, body []byte) error {

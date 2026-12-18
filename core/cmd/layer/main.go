@@ -52,8 +52,9 @@ type config struct {
 	// TouchFor: reads through an unlock agent of these collections' fields
 	// (empty list: every field) need a fresh touch of an enrolled key; off
 	// unless set. TouchCache: seconds one touch lasts (default 30).
-	TouchFor   map[string][]string `json:"touch_for,omitempty"`
-	TouchCache int                 `json:"touch_cache_seconds,omitempty"`
+	TouchFor      map[string][]string `json:"touch_for,omitempty"`
+	TouchCache    int                 `json:"touch_cache_seconds,omitempty"`
+	AgentDoorUIDs []int               `json:"agent_door_uids,omitempty"` // local UIDs permitted on layer serve's agent-door Unix socket
 }
 
 // authenticator is the FIDO2 key; tests swap in a fake.
@@ -86,6 +87,7 @@ const usageText = `usage: layer <command> [args]
   sync [URL...]                    exchange files with the first reachable peer
   compact                          write a checkpoint now (also automatic at 200 segments)
   serve [--listen ADDR]            keyless relay of the local copy (default :7321)
+  phone ...                        remote agent door on connected phones (layer phone for help)
   pass ...                         password manager, TEST VAULT prototype (layer pass for help)
   codes ...                        Codes (TOTP) vault: devices, ls, otp (layer codes for help)
   trash COLL                       deleted records of COLL with their last values (owner only)
@@ -152,6 +154,8 @@ func run(cmd string, args []string, out io.Writer) error {
 		return saveConfig(c)
 	case "serve":
 		return cmdServe(args, out)
+	case "phone":
+		return cmdPhone(args, out)
 	case "key":
 		return cmdKey(args, out)
 	case "unlock":

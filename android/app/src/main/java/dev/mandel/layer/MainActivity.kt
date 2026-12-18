@@ -22,6 +22,15 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import dev.mandel.layer.remote.DoorLabels
+import dev.mandel.layer.remote.RemoteDoorActivity
+import dev.mandel.layer.remote.RemoteDoorController
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.MainScope
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.Executors
@@ -32,6 +41,8 @@ class MainActivity : Activity() {
     private lateinit var col: LinearLayout
     private lateinit var status: TextView
     private var waitingBox: LinearLayout? = null
+    private var doorButton: Button? = null
+    private var doorWatch: CoroutineScope? = null
     private var waiting: List<Waiting.Item> = emptyList()
     private val main = Handler(Looper.getMainLooper())
     private val io = Executors.newSingleThreadExecutor()
@@ -46,6 +57,7 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         Layer.init(this)
+        RemoteDoorController.init(this)
         intent?.data?.let(::handleJoin)
         val perms = buildList {
             add(Manifest.permission.BLUETOOTH_CONNECT)
@@ -67,11 +79,35 @@ class MainActivity : Activity() {
         if (Layer.hasDevice && Layer.joined) background { Layer.syncNow() }
         contentResolver.registerContentObserver(android.net.Uri.parse("content://${Layer.AUTHORITY}"), true, changes)
         refreshWaiting()
+        RemoteDoorController.refreshHelperStatus(this)
+        watchDoor()
     }
 
     override fun onPause() {
         super.onPause()
+        doorWatch?.cancel()
+        doorWatch = null
         contentResolver.unregisterContentObserver(changes)
+    }
+
+    /** Keep the "Remote agent access" button's state and time left current while on screen. */
+    private fun watchDoor() {
+        doorWatch?.cancel()
+        doorWatch = MainScope().also { scope ->
+            scope.launch {
+                RemoteDoorController.state.collectLatest { s ->
+                    while (true) {
+                        showDoor()
+                        if (!s.doorOpen) break
+                        delay(5_000)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun showDoor() {
+        doorButton?.text = DoorLabels.homeEntry(RemoteDoorController.state.value, System.currentTimeMillis())
     }
 
     /** Recompute "Waiting for you" off the main thread; coalesces bursts of change notifications. */
@@ -153,6 +189,7 @@ class MainActivity : Activity() {
 
     private fun render() {
         waitingBox = null
+        doorButton = null
         val pad = (16 * resources.displayMetrics.density).toInt()
         col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(pad, pad, pad, pad) }
         setContentView(ScrollView(this).apply { addView(col) })
@@ -221,6 +258,8 @@ class MainActivity : Activity() {
         }
 
         button("Apps with access") { startActivity(Intent(this, AccessActivity::class.java)) }
+        doorButton = button("Remote agent access") { startActivity(Intent(this, RemoteDoorActivity::class.java)) }
+        showDoor()
         button("Trash") { startActivity(Intent(this, TrashActivity::class.java)) }
 
         heading("Test records")
@@ -256,8 +295,8 @@ class MainActivity : Activity() {
         text = s; typeface = Typeface.MONOSPACE; textSize = 13f; setTextIsSelectable(true); setPadding(0, 8, 0, 8)
     })
 
-    private fun button(label: String, onClick: () -> Unit) = col.addView(Button(this).apply {
+    private fun button(label: String, onClick: () -> Unit): Button = Button(this).apply {
         text = label
         setOnClickListener(View.OnClickListener { runCatching(onClick).onFailure { toast(it.message ?: "$it") } })
-    })
+    }.also { col.addView(it) }
 }

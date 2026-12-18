@@ -1,7 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Debug builds only: lets tools/e2e-sync drive the layer over adb. -->
+<!-- Debug builds only: lets tools/e2e-sync drive the layer over adb, and renders
+     the remote access screen in fixed states for screenshots. -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <application>
         <receiver android:name=".E2eReceiver" android:exported="true" />
+        <activity
+            android:name=".RemoteDoorPreviewActivity"
+            android:exported="true"
+            android:label="Remote access preview"
+            android:theme="@style/LayerNoBar" />
     </application>
 </manifest>

@@ -1,0 +1,662 @@
+package dev.mandel.layer.remote
+
+import androidx.annotation.DrawableRes
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsBottomHeight
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import dev.mandel.layer.R
+
+private val TileShape = RoundedCornerShape(16.dp)
+private val PillShape = RoundedCornerShape(50)
+
+/** Two panes need 24 dp gutters, a 16 dp gap and about 300 dp each: the open Fold (673 dp) fits. */
+private val TwoPaneMin = 664.dp
+
+/**
+ * "Remote agent access": whether agents on woodear may use this phone, for how
+ * long, and the helper that makes it possible. Stateless: everything drawn
+ * comes from [state], [nowMs] and [refreshing]; every tap goes to a callback.
+ */
+@Composable
+fun RemoteDoorScreen(
+    state: DoorSnapshot,
+    nowMs: Long,
+    onBack: () -> Unit,
+    onRefresh: () -> Unit,
+    onTurnOn: () -> Unit,
+    onTurnOff: () -> Unit,
+    onSelectDuration: (DoorDuration) -> Unit,
+    onPair: () -> Unit,
+    onEnterCode: () -> Unit,
+    onStartHelper: () -> Unit,
+    onStopHelper: () -> Unit,
+    onOpenWirelessDebugging: () -> Unit,
+    onOpenLayer: () -> Unit,
+    onDismissNotice: () -> Unit,
+    modifier: Modifier = Modifier,
+    refreshing: Boolean = false,
+) {
+    Surface(modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+        BoxWithConstraints(
+            Modifier.windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)),
+        ) {
+            val gutter = if (maxWidth >= 600.dp) 24.dp else 16.dp
+            val twoPane = maxWidth >= TwoPaneMin
+            Column(Modifier.fillMaxSize()) {
+                TopBar(gutter, refreshing, onBack, onRefresh)
+                BusyLine(
+                    refreshing || state.helperStatus is HelperStatus.Starting ||
+                        state.helperStatus is HelperStatus.Checking || isProgress(state.statusNotice),
+                )
+                Column(
+                    Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    val hero: @Composable () -> Unit = {
+                        NoticeBanner(state, onPair, onOpenWirelessDebugging, onDismissNotice)
+                        HeroCard(state, nowMs, onTurnOn, onTurnOff, onSelectDuration, onPair, onStartHelper, onOpenLayer)
+                    }
+                    val details: @Composable () -> Unit = {
+                        HelperCard(state, onPair, onEnterCode, onStartHelper, onStopHelper)
+                        Spacer(Modifier.height(24.dp))
+                        ActivitySection(state, nowMs)
+                        Spacer(Modifier.height(24.dp))
+                        SecuritySection()
+                    }
+                    if (twoPane) {
+                        Row(
+                            Modifier.widthIn(max = 960.dp).fillMaxWidth().padding(horizontal = gutter, vertical = 8.dp),
+                            horizontalArrangement = Arrangement.spacedBy(16.dp),
+                        ) {
+                            Column(Modifier.weight(1f)) { hero() }
+                            Column(Modifier.weight(1f)) { details() }
+                        }
+                    } else {
+                        Column(Modifier.widthIn(max = 560.dp + gutter * 2).fillMaxWidth().padding(horizontal = gutter, vertical = 8.dp)) {
+                            hero()
+                            Spacer(Modifier.height(16.dp))
+                            details()
+                        }
+                    }
+                    Spacer(Modifier.height(16.dp))
+                    Spacer(Modifier.windowInsetsBottomHeight(WindowInsets.navigationBars))
+                }
+            }
+        }
+    }
+}
+
+// ---- top bar ----
+
+@Composable
+private fun TopBar(gutter: Dp, refreshing: Boolean, onBack: () -> Unit, onRefresh: () -> Unit) {
+    // The 24 dp glyphs, not their 48 dp hit boxes, line up with the content rails.
+    Row(
+        Modifier.fillMaxWidth().heightIn(min = 64.dp).padding(horizontal = gutter - 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        IconButton(onClick = onBack, modifier = Modifier.size(48.dp)) {
+            Icon(painterResource(R.drawable.pl_door_back), contentDescription = "Back", tint = MaterialTheme.colorScheme.onSurface)
+        }
+        Text(
+            DoorLabels.TITLE,
+            style = MaterialTheme.typography.titleLarge,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f).padding(horizontal = 4.dp).semantics { heading() },
+        )
+        IconButton(onClick = onRefresh, enabled = !refreshing, modifier = Modifier.size(48.dp)) {
+            Icon(painterResource(R.drawable.pl_door_refresh), contentDescription = "Refresh helper status")
+        }
+    }
+}
+
+/** The screen's only progress indicator. Its 2 dp are always reserved. */
+@Composable
+private fun BusyLine(busy: Boolean) {
+    Box(Modifier.fillMaxWidth().height(2.dp)) {
+        if (busy) {
+            LinearProgressIndicator(
+                Modifier.fillMaxWidth().height(2.dp),
+                color = MaterialTheme.colorScheme.primary,
+                trackColor = Color.Transparent,
+            )
+        }
+    }
+}
+
+// ---- notice ----
+
+/** The controller ends a notice with an ellipsis while the work is still running. */
+private fun isProgress(notice: String?) = notice?.endsWith("…") == true
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun NoticeBanner(
+    state: DoorSnapshot,
+    onPair: () -> Unit,
+    onOpenWirelessDebugging: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val error = (state.helperStatus as? HelperStatus.Error)?.message
+    val text = error ?: state.statusNotice
+    val scheme = MaterialTheme.colorScheme
+    val onColor = if (error != null) scheme.onErrorContainer else scheme.onTertiaryContainer
+    Column(Modifier.animateContentSize(tween(180))) {
+        if (text != null) {
+            Column(
+                Modifier
+                    .padding(bottom = 16.dp)
+                    .fillMaxWidth()
+                    .clip(TileShape)
+                    .background(if (error != null) scheme.errorContainer else scheme.tertiaryContainer)
+                    .padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = if (error == null && isProgress(text)) 12.dp else 4.dp)
+                    .semantics { liveRegion = LiveRegionMode.Polite },
+            ) {
+                Text(text, style = MaterialTheme.typography.bodyMedium, color = onColor)
+                val colors = ButtonDefaults.textButtonColors(contentColor = onColor)
+                val pad = PaddingValues(horizontal = 12.dp)
+                if (error != null || !isProgress(text)) {
+                    FlowRow(Modifier.align(Alignment.End)) {
+                        if (error != null) {
+                            TextButton(onOpenWirelessDebugging, Modifier.heightIn(min = 48.dp), colors = colors, contentPadding = pad) {
+                                Text("Open Wireless debugging")
+                            }
+                        } else {
+                            if (state.layerJoined && !state.paired) {
+                                TextButton(onPair, Modifier.heightIn(min = 48.dp), colors = colors, contentPadding = pad) { Text("Pair again") }
+                            }
+                            TextButton(onDismiss, Modifier.heightIn(min = 48.dp), colors = colors, contentPadding = pad) { Text("Dismiss") }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---- hero ----
+
+@Composable
+private fun HeroCard(
+    state: DoorSnapshot,
+    nowMs: Long,
+    onTurnOn: () -> Unit,
+    onTurnOff: () -> Unit,
+    onSelectDuration: (DoorDuration) -> Unit,
+    onPair: () -> Unit,
+    onStartHelper: () -> Unit,
+    onOpenLayer: () -> Unit,
+) {
+    val scheme = MaterialTheme.colorScheme
+    val on = state.doorOpen
+    Surface(
+        color = if (on) scheme.primaryContainer else scheme.surfaceContainerHigh,
+        contentColor = if (on) scheme.onPrimaryContainer else scheme.onSurface,
+        shape = TileShape,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(Modifier.padding(16.dp)) {
+            if (on) OnStatus(state, nowMs) else OffStatus(state)
+
+            val canChooseTime = state.layerJoined && (on || state.helperReady || state.helperStatus is HelperStatus.Checking)
+            if (canChooseTime) {
+                Spacer(Modifier.height(20.dp))
+                DurationPicker(state.duration, on, onSelectDuration)
+            }
+            Spacer(Modifier.height(16.dp))
+
+            when {
+                on -> HeroButton("Turn off access", R.drawable.pl_door_stop, onTurnOff)
+                !state.layerJoined -> HeroButton("Set up Layer", null, onOpenLayer)
+                else -> when (state.helperStatus) {
+                    is HelperStatus.Running -> HeroButton("Turn on access", R.drawable.pl_door_shield, onTurnOn)
+                    HelperStatus.Checking -> HeroButton("Turn on access", R.drawable.pl_door_shield, onTurnOn, enabled = false)
+                    HelperStatus.Starting -> HeroButton("Starting helper…", null, onStartHelper, enabled = false)
+                    HelperStatus.NotPaired -> HeroButton("Pair with Wireless debugging", R.drawable.pl_door_wireless, onPair)
+                    HelperStatus.Stopped -> HeroButton("Start helper", R.drawable.pl_door_terminal, onStartHelper)
+                    is HelperStatus.Error -> HeroButton("Try starting helper again", R.drawable.pl_door_refresh, onStartHelper)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun HeroHeader(@DrawableRes icon: Int, disc: Color, onDisc: Color, title: String, subtitle: String, subtitleColor: Color) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Box(Modifier.size(48.dp).background(disc, CircleShape), contentAlignment = Alignment.Center) {
+            Icon(painterResource(icon), contentDescription = null, tint = onDisc, modifier = Modifier.size(24.dp))
+        }
+        Spacer(Modifier.width(12.dp))
+        Column(Modifier.weight(1f)) {
+            Text(title, style = MaterialTheme.typography.titleLarge, modifier = Modifier.semantics { heading() })
+            Text(
+                subtitle,
+                style = MaterialTheme.typography.bodyMedium,
+                color = subtitleColor,
+                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+            )
+        }
+    }
+}
+
+@Composable
+private fun OffStatus(state: DoorSnapshot) {
+    val scheme = MaterialTheme.colorScheme
+    val (subtitle, body) = when {
+        !state.layerJoined -> "Layer isn't set up" to
+            "Remote access uses this phone's Layer key, so the phone has to join Layer first."
+        else -> when (state.helperStatus) {
+            is HelperStatus.Running -> "Ready to turn on" to
+                "Agents can't reach this phone. No ports are open."
+            HelperStatus.Checking -> "Checking the helper…" to
+                "Agents can't reach this phone. No ports are open."
+            HelperStatus.Starting -> "Starting the helper…" to
+                "This takes a few seconds. Leave Wireless debugging on until it finishes."
+            HelperStatus.NotPaired -> "One-time setup needed" to
+                "Agents run commands through a small helper on this phone. Pair it once using Android's Wireless debugging."
+            HelperStatus.Stopped -> "Helper needs a start" to
+                "Restarting the phone stops the helper. Turn on Wireless debugging, then start it. After that Wireless debugging can go back off."
+            is HelperStatus.Error -> "The helper didn't start" to
+                "Check that the phone is on Wi-Fi and Wireless debugging is on, then try again."
+        }
+    }
+    HeroHeader(R.drawable.pl_door_shield, scheme.surfaceContainerHighest, scheme.onSurfaceVariant, "Access is off", subtitle, scheme.onSurfaceVariant)
+    Spacer(Modifier.height(12.dp))
+    Text(body, style = MaterialTheme.typography.bodyMedium, color = scheme.onSurfaceVariant)
+}
+
+@Composable
+private fun OnStatus(state: DoorSnapshot, nowMs: Long) {
+    val scheme = MaterialTheme.colorScheme
+    HeroHeader(
+        R.drawable.pl_door_shield, scheme.primary, scheme.onPrimary,
+        "Access is on", DoorLabels.connection(state.tunnelStatus), scheme.onPrimaryContainer,
+    )
+    Spacer(Modifier.height(16.dp))
+    val remaining = state.remainingMs(nowMs)
+    if (remaining == null) {
+        Text("Until you turn it off", style = MaterialTheme.typography.headlineMedium)
+    } else {
+        val spoken = DoorStateMachine.formatRemaining(remaining)
+        Row(Modifier.semantics(mergeDescendants = true) { contentDescription = spoken }) {
+            Text(
+                DoorStateMachine.formatTimerDigits(remaining),
+                style = MaterialTheme.typography.displayMedium.copy(fontFeatureSettings = "tnum"),
+                maxLines = 1,
+                softWrap = false,
+                modifier = Modifier.alignByBaseline(),
+            )
+            Spacer(Modifier.width(8.dp))
+            Text("left", style = MaterialTheme.typography.titleMedium, modifier = Modifier.alignByBaseline())
+        }
+    }
+    Spacer(Modifier.height(8.dp))
+    val helperDown = !state.helperReady && state.helperStatus !is HelperStatus.Checking
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Icon(painterResource(R.drawable.pl_door_terminal), contentDescription = null, modifier = Modifier.size(20.dp))
+        Spacer(Modifier.width(8.dp))
+        Text(
+            when {
+                helperDown -> "The helper has stopped, so commands can't run. Start it below."
+                state.activeCommands == 1 -> "1 command running"
+                state.activeCommands > 1 -> "${state.activeCommands} commands running"
+                else -> "No commands running"
+            },
+            style = MaterialTheme.typography.bodyMedium.copy(fontFeatureSettings = "tnum"),
+            fontWeight = if (helperDown || state.activeCommands > 0) FontWeight.SemiBold else FontWeight.Normal,
+        )
+    }
+}
+
+@Composable
+private fun HeroButton(label: String, @DrawableRes icon: Int?, onClick: () -> Unit, enabled: Boolean = true) {
+    Button(
+        onClick = onClick,
+        enabled = enabled,
+        shape = PillShape,
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+        modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp),
+    ) {
+        if (icon != null) {
+            Icon(painterResource(icon), contentDescription = null, modifier = Modifier.size(20.dp))
+            Spacer(Modifier.width(8.dp))
+        }
+        Text(label, style = MaterialTheme.typography.labelLarge)
+    }
+}
+
+@Composable
+private fun DurationPicker(selected: DoorDuration, on: Boolean, onSelect: (DoorDuration) -> Unit) {
+    val scheme = MaterialTheme.colorScheme
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Icon(painterResource(R.drawable.pl_door_clock), contentDescription = null, modifier = Modifier.size(18.dp))
+        Spacer(Modifier.width(8.dp))
+        Text(
+            when {
+                selected == DoorDuration.MANUAL -> "Stays on until you turn it off"
+                on -> "New time limit, starting now"
+                else -> "Turns off by itself after"
+            },
+            style = MaterialTheme.typography.labelLarge,
+        )
+    }
+    Spacer(Modifier.height(4.dp))
+    // A 42 dp track drawn inside 48 dp targets.
+    Box(Modifier.fillMaxWidth().height(48.dp), contentAlignment = Alignment.Center) {
+        Box(Modifier.fillMaxWidth().height(42.dp).background(scheme.surface, PillShape))
+        Row(Modifier.fillMaxSize().padding(horizontal = 3.dp).selectableGroup()) {
+            for (d in DoorDuration.entries) {
+                val sel = d == selected
+                Box(
+                    Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .clip(PillShape)
+                        .selectable(selected = sel, role = Role.RadioButton, onClick = { onSelect(d) })
+                        .semantics { contentDescription = spokenDuration(d) },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Box(
+                        Modifier
+                            .fillMaxWidth()
+                            .height(36.dp)
+                            .background(if (sel) scheme.secondaryContainer else Color.Transparent, PillShape),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            d.label,
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Medium,
+                            color = if (sel) scheme.onSecondaryContainer else scheme.onSurfaceVariant,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun spokenDuration(d: DoorDuration) = when (d) {
+    DoorDuration.MIN_30 -> "30 minutes"
+    DoorDuration.HOUR_1 -> "1 hour"
+    DoorDuration.HOUR_4 -> "4 hours"
+    DoorDuration.MANUAL -> "Manual, until you turn it off"
+}
+
+// ---- helper ----
+
+@Composable
+private fun HelperCard(
+    state: DoorSnapshot,
+    onPair: () -> Unit,
+    onEnterCode: () -> Unit,
+    onStartHelper: () -> Unit,
+    onStopHelper: () -> Unit,
+) {
+    val h = state.helperStatus
+    val running = h as? HelperStatus.Running
+    val paired = state.paired || running != null
+    Surface(color = MaterialTheme.colorScheme.surfaceContainer, shape = TileShape, modifier = Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 8.dp)) {
+            SectionTitle("Helper on this phone")
+            Spacer(Modifier.height(12.dp))
+
+            SetupStep(
+                icon = R.drawable.pl_door_wireless,
+                done = paired,
+                title = if (paired) "Paired" else "Not paired",
+                body = if (paired) "Done once. It lasts across restarts."
+                else "Do this once. In Wireless debugging, tap Pair device with pairing code, then type the code into Layer's notification.",
+            ) {
+                if (!paired) {
+                    FilledTonalButton(onPair, Modifier.heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 16.dp)) { Text("Pair with Wireless debugging") }
+                    TextButton(onEnterCode, Modifier.heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 12.dp)) { Text("Enter code here") }
+                } else if (h is HelperStatus.Stopped || h is HelperStatus.Error) {
+                    // Android can forget a pairing, and a failed attempt can look like one.
+                    TextButton(onPair, Modifier.heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 12.dp)) { Text("Pair again") }
+                    TextButton(onEnterCode, Modifier.heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 12.dp)) { Text("Enter code here") }
+                }
+            }
+            Spacer(Modifier.height(12.dp))
+            SetupStep(
+                icon = R.drawable.pl_door_terminal,
+                done = running != null,
+                title = when (h) {
+                    is HelperStatus.Running -> "Running on 127.0.0.1:${h.port}"
+                    HelperStatus.Starting -> "Starting…"
+                    HelperStatus.Checking -> "Checking…"
+                    HelperStatus.NotPaired -> "Not started"
+                    HelperStatus.Stopped, is HelperStatus.Error -> "Stopped"
+                },
+                body = when (h) {
+                    is HelperStatus.Running ->
+                        "Wireless debugging can stay off. Works on 5G and any Wi-Fi until the phone restarts."
+                    HelperStatus.NotPaired -> "Pair first. Then it's one tap after each restart."
+                    else ->
+                        "One tap after each restart, with Wireless debugging on for a moment. You can turn it right back off, and access then works on 5G and any Wi-Fi."
+                },
+            ) {
+                when (h) {
+                    is HelperStatus.Running ->
+                        TextButton(onStopHelper, Modifier.heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 12.dp)) { Text("Stop helper") }
+                    HelperStatus.Stopped, is HelperStatus.Error ->
+                        FilledTonalButton(onStartHelper, Modifier.heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 16.dp)) { Text("Start helper") }
+                    else -> Unit
+                }
+            }
+        }
+    }
+}
+
+/** A setup step: its state, what it means, and the one or two things to do about it. */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun SetupStep(
+    @DrawableRes icon: Int,
+    done: Boolean,
+    title: String,
+    body: String,
+    actions: @Composable () -> Unit,
+) {
+    val scheme = MaterialTheme.colorScheme
+    Row {
+        Icon(
+            painterResource(if (done) R.drawable.pl_door_check else icon),
+            contentDescription = null,
+            tint = if (done) scheme.primary else scheme.onSurfaceVariant,
+            modifier = Modifier.size(24.dp),
+        )
+        Spacer(Modifier.width(12.dp))
+        Column(Modifier.weight(1f)) {
+            Text(title, style = MaterialTheme.typography.bodyLarge.copy(fontFeatureSettings = "tnum"))
+            Text(body, style = MaterialTheme.typography.bodyMedium, color = scheme.onSurfaceVariant)
+            FlowRow(
+                Modifier.padding(top = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) { actions() }
+        }
+    }
+}
+
+// ---- activity and security ----
+
+@Composable
+private fun ActivitySection(state: DoorSnapshot, nowMs: Long) {
+    Column(Modifier.padding(horizontal = 16.dp)) {
+        SectionTitle("Last command")
+        Spacer(Modifier.height(8.dp))
+        val last = state.lastCommand
+        InfoRow(
+            R.drawable.pl_door_terminal,
+            if (last == null) "No commands since Layer started." else "${last.summary} · ${DoorLabels.ago(nowMs, last.atMs)}",
+        )
+    }
+}
+
+@Composable
+private fun SecuritySection() {
+    Column(Modifier.padding(horizontal = 16.dp)) {
+        SectionTitle("How it stays safe")
+        Spacer(Modifier.height(8.dp))
+        InfoRow(R.drawable.pl_door_shield, "No open ports. The phone connects out to woodear; nothing can connect in.")
+        Spacer(Modifier.height(12.dp))
+        InfoRow(R.drawable.pl_door_check, "Every connection is signed with this phone's Layer key.")
+        Spacer(Modifier.height(12.dp))
+        InfoRow(R.drawable.pl_door_clock, "Access closes when the timer ends. Choose Manual to keep it on until you turn it off.")
+    }
+}
+
+@Composable
+private fun InfoRow(@DrawableRes icon: Int, text: String) {
+    Row {
+        Icon(
+            painterResource(icon),
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.size(20.dp),
+        )
+        Spacer(Modifier.width(12.dp))
+        Text(
+            text,
+            style = MaterialTheme.typography.bodyMedium.copy(fontFeatureSettings = "tnum"),
+            color = MaterialTheme.colorScheme.onSurface,
+            modifier = Modifier.weight(1f),
+        )
+    }
+}
+
+@Composable
+private fun SectionTitle(text: String) = Text(
+    text,
+    style = MaterialTheme.typography.labelLarge,
+    color = MaterialTheme.colorScheme.primary,
+    modifier = Modifier.semantics { heading() },
+)
+
+// ---- dialogs (shown by RemoteDoorActivity) ----
+
+/** The fallback for when the notification reply isn't available. */
+@Composable
+fun PairingCodeDialog(onPair: (String) -> Unit, onOpenWirelessDebugging: () -> Unit, onDismiss: () -> Unit) {
+    var code by rememberSaveable { mutableStateOf("") }
+    val valid = code.length == 6
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Enter pairing code") },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                Text(
+                    "Android closes the pairing code if you leave Settings. Keep Settings and Layer side by side in split screen, or reply to Layer's notification instead.",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                TextButton(
+                    onOpenWirelessDebugging,
+                    Modifier.heightIn(min = 48.dp),
+                    contentPadding = PaddingValues(horizontal = 0.dp),
+                ) { Text("Open Wireless debugging") }
+                OutlinedTextField(
+                    value = code,
+                    onValueChange = { v -> code = v.filter { it in '0'..'9' }.take(6) },
+                    label = { Text("6-digit code") },
+                    singleLine = true,
+                    textStyle = MaterialTheme.typography.headlineSmall.copy(fontFamily = FontFamily.Monospace),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword, imeAction = ImeAction.Done),
+                    keyboardActions = KeyboardActions(onDone = { if (valid) onPair(code) }),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        },
+        confirmButton = {
+            TextButton({ onPair(code) }, Modifier.heightIn(min = 48.dp), enabled = valid) { Text("Pair") }
+        },
+        dismissButton = { TextButton(onDismiss, Modifier.heightIn(min = 48.dp)) { Text("Cancel") } },
+    )
+}
+
+/** Stopping can't be undone away from Wi-Fi, so it asks first. */
+@Composable
+fun StopHelperDialog(doorOpen: Boolean, onStop: () -> Unit, onDismiss: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Stop helper?") },
+        text = {
+            Text(
+                (if (doorOpen) "This also turns off remote access. " else "") +
+                    "Starting the helper again needs Wi-Fi and Wireless debugging.",
+            )
+        },
+        confirmButton = { TextButton(onStop, Modifier.heightIn(min = 48.dp)) { Text("Stop helper") } },
+        dismissButton = { TextButton(onDismiss, Modifier.heightIn(min = 48.dp)) { Text("Cancel") } },
+    )
+}
