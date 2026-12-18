@@ -48,6 +48,7 @@ data class DoorSnapshot(
     val lastCommand: CommandActivity? = null,
     val statusNotice: String? = null,
     val layerJoined: Boolean = true,
+    val localNetworkPermissionMissing: Boolean = false,
 ) {
     val helperReady: Boolean get() = helperStatus is HelperStatus.Running
 
@@ -116,6 +117,17 @@ object DoorStateMachine {
             String.format("%02d:%02d", mins, secs)
         }
     }
+
+    /** Progress notice shown while pairing is running (always ends with an ellipsis so the busy hairline sweeps). */
+    fun pairingProgressNotice(portOverride: Int?): String =
+        if (portOverride != null) "Pairing on port $portOverride…" else "Pairing with Wireless debugging…"
+
+    /** True while a status notice describes work currently in progress. */
+    fun isProgressNotice(notice: String?): Boolean = notice?.endsWith("…") == true
+
+    /** Plain-English failure notice shown in the pinned banner when pairing fails. */
+    fun pairingFailureNotice(errorMessage: String?): String =
+        errorMessage?.trim()?.takeIf { it.isNotEmpty() } ?: "Pairing failed. Check the code and try again."
 
     /** Formats a human-readable activity label from an incoming REQ_OPEN payload. */
     fun summarizeRequest(op: String, command: String?, argv: List<String>?, path: String?, size: Long): String {

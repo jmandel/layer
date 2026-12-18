@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Layer launcher silhouette (stacked isometric planes, docs/VISUAL_LANGUAGE.md §6). -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:fillType="evenOdd"
+        android:pathData="M51.36 31.12 Q54 29.36 56.64 31.12 L78.64 44.32 Q82.16 46.96 78.64 49.6 L56.64 62.8 Q54 64.56 51.36 62.8 L29.36 49.6 Q25.84 46.96 29.36 44.32 Z M29.36 56.64 Q27.6 58.4 30.24 61.04 L51.36 75.12 Q54 76.88 56.64 75.12 L77.76 61.04 Q80.4 58.4 78.64 56.64 L75.12 54.88 L56.64 66.32 Q54 68.08 51.36 66.32 L32.88 54.88 Z" />
+</vector>

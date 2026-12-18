@@ -6,43 +6,56 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedCard
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.darkColorScheme
-import androidx.compose.material3.dynamicDarkColorScheme
-import androidx.compose.material3.dynamicLightColorScheme
-import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.lifecycleScope
+import dev.mandel.layer.ui.BusyLine
+import dev.mandel.layer.ui.LayerTheme
+import dev.mandel.layer.ui.LayerTopBar
+import dev.mandel.layer.ui.SectionTitle
+import dev.mandel.layer.ui.TileShape
+import dev.mandel.layer.ui.formatRelativeTime
+import dev.mandel.layer.ui.screenGutter
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -57,16 +70,18 @@ import kotlinx.coroutines.withContext
  */
 class AccessActivity : ComponentActivity() {
     private var screen by mutableStateOf<AccessScreen?>(null)
+    private var loading by mutableStateOf(true)
+    private var errorText by mutableStateOf<String?>(null)
 
     /** One at a time, in order: an allow/deny/revoke and the reload after it. */
-    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    @OptIn(ExperimentalCoroutinesApi::class)
     private val io = Dispatchers.IO.limitedParallelism(1)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         Layer.init(this)
-        setContent { Screen() }
+        setContent { LayerTheme { Screen() } }
     }
 
     override fun onResume() {
@@ -78,12 +93,21 @@ class AccessActivity : ComponentActivity() {
 
     /** Run a policy change (if any) off the main thread, then rebuild the screen from a fresh snapshot. */
     private fun act(change: (() -> Unit)?) {
+        loading = true
         lifecycleScope.launch {
-            val next = withContext(io) {
-                change?.let { runCatching(it) }
-                runCatching { AccessModel.parse(Layer.access.snapshot(), ::appMeta) }.getOrDefault(AccessScreen.EMPTY)
+            val result = withContext(io) {
+                runCatching {
+                    change?.invoke()
+                    AccessModel.parse(Layer.access.snapshot(), ::appMeta)
+                }
             }
-            screen = next
+            loading = false
+            result.onSuccess { next ->
+                screen = next
+                errorText = null
+            }.onFailure {
+                errorText = "Couldn't load app access settings. Try again."
+            }
         }
     }
 
@@ -96,86 +120,173 @@ class AccessActivity : ComponentActivity() {
         AppMeta(pkg, installed = true)
     }
 
-    @OptIn(ExperimentalLayoutApi::class)
     @Composable
     private fun Screen() {
-        val dark = isSystemInDarkTheme()
-        val ctx = LocalContext.current
-        val scheme = remember(dark) {
-            when {
-                Build.VERSION.SDK_INT >= 31 -> if (dark) dynamicDarkColorScheme(ctx) else dynamicLightColorScheme(ctx)
-                dark -> darkColorScheme()
-                else -> lightColorScheme()
-            }
-        }
         val s = screen
+        val scheme = MaterialTheme.colorScheme
+        val nowMs = System.currentTimeMillis()
+        val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
 
-        MaterialTheme(colorScheme = scheme) {
-            Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
-                LazyColumn(Modifier.statusBarsPadding().navigationBarsPadding(), contentPadding = PaddingValues(bottom = 24.dp)) {
-                    item(key = "title") { Text("Apps with access", style = MaterialTheme.typography.headlineSmall, modifier = Modifier.padding(20.dp, 12.dp)) }
-                    if (s == null) return@LazyColumn
-                    if (s.requests.isNotEmpty()) {
-                        item(key = "h:requests") { Section("Asking for access") }
-                        items(s.requests, key = { it.key }, contentType = { "request" }) { r ->
-                            OutlinedCard(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp)) {
-                                Column(Modifier.padding(16.dp)) {
-                                    Text(r.question, style = MaterialTheme.typography.titleMedium)
-                                    r.reason?.let { Text("“$it”", style = MaterialTheme.typography.bodyMedium) }
-                                    Text("Applies on this phone only.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                    FlowRow {
-                                        TextButton(onClick = { act { Layer.access.deny(r.principal, r.prefix) } }) { Text("Deny") }
-                                        TextButton(onClick = { act { Layer.access.allow(r.principal, r.prefix) } }) { Text("Allow") }
+        Surface(Modifier.fillMaxSize(), color = scheme.background) {
+            BoxWithConstraints(
+                Modifier.windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)),
+            ) {
+                val gutter = screenGutter(maxWidth)
+                Column(Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally) {
+                    LayerTopBar(
+                        title = "Apps with access",
+                        gutter = gutter,
+                        leadingIcon = R.drawable.pl_door_back,
+                        leadingDescription = "Back",
+                        onLeadingClick = ::finish,
+                    )
+                    BusyLine(loading)
+                    errorText?.let { err ->
+                        Surface(
+                            color = scheme.errorContainer,
+                            shape = TileShape,
+                            modifier = Modifier
+                                .widthIn(max = 560.dp + gutter * 2)
+                                .fillMaxWidth()
+                                .padding(horizontal = gutter, vertical = 8.dp),
+                        ) {
+                            Row(
+                                Modifier.padding(start = 16.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(err, style = MaterialTheme.typography.bodyMedium, color = scheme.onErrorContainer, modifier = Modifier.weight(1f))
+                                TextButton(
+                                    onClick = ::reload,
+                                    modifier = Modifier.heightIn(min = 48.dp),
+                                    colors = ButtonDefaults.textButtonColors(contentColor = scheme.onErrorContainer),
+                                ) { Text("Retry") }
+                            }
+                        }
+                    }
+
+                    LazyColumn(
+                        Modifier
+                            .weight(1f)
+                            .widthIn(max = 560.dp + gutter * 2)
+                            .fillMaxWidth(),
+                        contentPadding = PaddingValues(bottom = navBottom + 24.dp),
+                    ) {
+                        if (s == null) return@LazyColumn
+
+                        if (s.requests.isNotEmpty()) {
+                            item(key = "h:requests") {
+                                SectionTitle("Asking for access", Modifier.padding(start = gutter, end = gutter, top = 12.dp, bottom = 8.dp))
+                            }
+                            items(s.requests, key = { it.key }, contentType = { "request" }) { r ->
+                                Surface(
+                                    color = scheme.secondaryContainer,
+                                    contentColor = scheme.onSecondaryContainer,
+                                    shape = TileShape,
+                                    modifier = Modifier.fillMaxWidth().padding(horizontal = gutter, vertical = 6.dp),
+                                ) {
+                                    Column(Modifier.padding(16.dp)) {
+                                        Text(r.question, style = MaterialTheme.typography.titleMedium)
+                                        r.reason?.let {
+                                            Spacer(Modifier.height(4.dp))
+                                            Text("“$it”", style = MaterialTheme.typography.bodyMedium)
+                                        }
+                                        Spacer(Modifier.height(4.dp))
+                                        Text(
+                                            "Applies on this phone only.",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = scheme.onSecondaryContainer.copy(alpha = 0.8f),
+                                        )
+                                        Spacer(Modifier.height(10.dp))
+                                        Row(
+                                            Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                                        ) {
+                                            TextButton(
+                                                onClick = { act { Layer.access.deny(r.principal, r.prefix) } },
+                                                modifier = Modifier.heightIn(min = 48.dp),
+                                                colors = ButtonDefaults.textButtonColors(contentColor = scheme.onSecondaryContainer),
+                                            ) { Text("Deny") }
+                                            FilledTonalButton(
+                                                onClick = { act { Layer.access.allow(r.principal, r.prefix) } },
+                                                modifier = Modifier.heightIn(min = 48.dp),
+                                            ) { Text("Allow") }
+                                        }
                                     }
                                 }
                             }
                         }
-                    }
-                    item(key = "h:apps") { Section("Apps") }
-                    items(s.apps, key = { it.key }, contentType = { "app" }) { app ->
-                        Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 8.dp)) {
-                            Text(app.label, style = MaterialTheme.typography.titleMedium)
-                            app.owns?.let { Text(it, style = MaterialTheme.typography.bodyMedium) }
-                            for (g in app.grants) {
-                                FlowRow {
-                                    Text(g.text, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(top = 12.dp))
-                                    TextButton(onClick = { act { Layer.access.revoke(app.principal, g.prefix) } }) { Text("Revoke") }
-                                }
-                            }
-                            if (app.notInstalled) {
-                                TextButton(onClick = { act { Layer.access.forget(app.principal) } }) { Text("Not installed: forget") }
+
+                        item(key = "h:apps") {
+                            SectionTitle("Apps", Modifier.padding(start = gutter, end = gutter, top = 16.dp, bottom = 4.dp))
+                        }
+                        if (s.apps.isEmpty()) {
+                            item(key = "apps:none") {
+                                Text(
+                                    "No apps have connected to Layer yet.",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = scheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(horizontal = gutter, vertical = 8.dp),
+                                )
                             }
                         }
-                        HorizontalDivider()
-                    }
-                    item(key = "h:recent") { Section("Recent access (this phone)") }
-                    if (s.recent.isEmpty()) item(key = "recent:none") { Text("Nothing yet.", modifier = Modifier.padding(horizontal = 20.dp)) }
-                    items(s.recent, key = { it.key }, contentType = { "log" }) { e ->
-                        Text(
-                            e.text + " · " + ago(e.at),
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = if (e.denied) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
-                            modifier = Modifier.padding(horizontal = 20.dp, vertical = 3.dp),
-                        )
+                        items(s.apps, key = { it.key }, contentType = { "app" }) { app ->
+                            Column(Modifier.fillMaxWidth().padding(horizontal = gutter, vertical = 10.dp)) {
+                                Text(app.label, style = MaterialTheme.typography.titleMedium)
+                                app.owns?.let {
+                                    Spacer(Modifier.height(2.dp))
+                                    Text(it, style = MaterialTheme.typography.bodyMedium, color = scheme.onSurfaceVariant)
+                                }
+                                for (g in app.grants) {
+                                    Row(
+                                        Modifier.fillMaxWidth().padding(top = 4.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Text(g.text, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
+                                        Spacer(Modifier.width(8.dp))
+                                        TextButton(
+                                            onClick = { act { Layer.access.revoke(app.principal, g.prefix) } },
+                                            modifier = Modifier.heightIn(min = 48.dp),
+                                        ) { Text("Revoke") }
+                                    }
+                                }
+                                if (app.notInstalled) {
+                                    TextButton(
+                                        onClick = { act { Layer.access.forget(app.principal) } },
+                                        modifier = Modifier.heightIn(min = 48.dp),
+                                        contentPadding = PaddingValues(horizontal = 0.dp),
+                                    ) { Text("Not installed: forget") }
+                                }
+                            }
+                            HorizontalDivider(
+                                modifier = Modifier.padding(horizontal = gutter),
+                                color = scheme.outlineVariant.copy(alpha = 0.5f),
+                            )
+                        }
+
+                        item(key = "h:recent") {
+                            SectionTitle("Recent access (this phone)", Modifier.padding(start = gutter, end = gutter, top = 20.dp, bottom = 6.dp))
+                        }
+                        if (s.recent.isEmpty()) {
+                            item(key = "recent:none") {
+                                Text(
+                                    "Nothing yet.",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = scheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(horizontal = gutter, vertical = 4.dp),
+                                )
+                            }
+                        }
+                        items(s.recent, key = { it.key }, contentType = { "log" }) { e ->
+                            Text(
+                                "${e.text} · ${formatRelativeTime(nowMs, e.at)}",
+                                style = MaterialTheme.typography.bodyMedium.copy(fontFeatureSettings = "tnum"),
+                                color = if (e.denied) scheme.error else scheme.onSurface,
+                                modifier = Modifier.padding(horizontal = gutter, vertical = 4.dp),
+                            )
+                        }
                     }
                 }
             }
-        }
-    }
-
-    @Composable
-    private fun Section(title: String) = Text(
-        title, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary,
-        modifier = Modifier.padding(start = 20.dp, end = 20.dp, top = 16.dp, bottom = 4.dp),
-    )
-
-    private fun ago(t: Long): String {
-        val m = (System.currentTimeMillis() - t) / 60_000
-        return when {
-            m < 1 -> "just now"
-            m < 60 -> "$m min ago"
-            m < 48 * 60 -> "${m / 60} h ago"
-            else -> "${m / 60 / 24} days ago"
         }
     }
 
@@ -192,7 +303,7 @@ class AccessActivity : ComponentActivity() {
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
             )
             val n = android.app.Notification.Builder(ctx, CHANNEL)
-                .setSmallIcon(android.R.drawable.ic_lock_lock)
+                .setSmallIcon(R.drawable.pl_layer_mark)
                 .setContentTitle("$label asks for access")
                 .setContentText("To ${prefix.trimEnd('/', '.')}. Tap to allow or deny.")
                 .setContentIntent(pi).setAutoCancel(true).build()

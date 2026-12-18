@@ -7,10 +7,15 @@ import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import dev.mandel.layer.remote.CommandActivity
 import dev.mandel.layer.remote.DoorDuration
 import dev.mandel.layer.remote.DoorSnapshot
 import dev.mandel.layer.remote.HelperStatus
+import dev.mandel.layer.remote.PairingCodeDialog
 import dev.mandel.layer.remote.RemoteDoorScreen
 import dev.mandel.layer.remote.RemoteDoorTheme
 import dev.mandel.layer.remote.TunnelStatus
@@ -20,7 +25,7 @@ import dev.mandel.layer.remote.TunnelStatus
  * Its buttons do nothing, and it never touches the real door.
  *
  *   adb shell am start -S -n dev.mandel.layer/.RemoteDoorPreviewActivity \
- *       --es state setup|stopped|error|off|on --ez dark true|false
+ *       --es state setup|pairing|localnet_denied|stopped|error|off|on --ez dark true|false --ez dialog true|false
  */
 class RemoteDoorPreviewActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -31,7 +36,9 @@ class RemoteDoorPreviewActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         val now = System.currentTimeMillis()
         val state = snapshot(intent.getStringExtra("state"), now)
+        val initialDialog = intent.getBooleanExtra("dialog", false)
         setContent {
+            var showDialog by remember { mutableStateOf(initialDialog) }
             RemoteDoorTheme(dark) {
                 RemoteDoorScreen(
                     state = state,
@@ -42,13 +49,23 @@ class RemoteDoorPreviewActivity : ComponentActivity() {
                     onTurnOff = {},
                     onSelectDuration = {},
                     onPair = {},
-                    onEnterCode = {},
+                    onEnterCode = { showDialog = true },
                     onStartHelper = {},
+                    onStartHelperWithPort = {},
                     onStopHelper = {},
                     onOpenWirelessDebugging = {},
                     onOpenLayer = {},
+                    onRequestLocalNetwork = {},
                     onDismissNotice = {},
                 )
+                if (showDialog) {
+                    PairingCodeDialog(
+                        onPair = { _, _ -> showDialog = false },
+                        onOpenWirelessDebugging = {},
+                        onDismiss = { showDialog = false },
+                        portRequired = state.localNetworkPermissionMissing,
+                    )
+                }
             }
         }
     }
@@ -69,11 +86,22 @@ class RemoteDoorPreviewActivity : ComponentActivity() {
                 activeCommands = 1,
                 lastCommand = CommandActivity("Shell: getprop ro.product.model", now - 12_000L),
             )
+            "pairing" -> DoorSnapshot(
+                paired = false,
+                helperStatus = HelperStatus.NotPaired,
+                statusNotice = "Pairing on port 36949…",
+            )
+            "localnet_denied" -> DoorSnapshot(
+                paired = false,
+                helperStatus = HelperStatus.NotPaired,
+                localNetworkPermissionMissing = true,
+                statusNotice = "Local network permission is required to find Wireless debugging automatically, or enter the port manually.",
+            )
             "stopped" -> DoorSnapshot(paired = true, helperStatus = HelperStatus.Stopped)
             "error" -> DoorSnapshot(
                 paired = true,
                 helperStatus = HelperStatus.Error(
-                    "Wireless debugging is off. Turn it on briefly in Developer options (requires Wi-Fi) and try again.",
+                    "Wireless debugging is off. Turn it on briefly in Developer options (requires Wi-Fi), or enter the port shown on the Wireless debugging screen.",
                 ),
             )
             else -> DoorSnapshot(paired = false, helperStatus = HelperStatus.NotPaired)

@@ -32,7 +32,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
@@ -42,7 +41,6 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
@@ -56,7 +54,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
@@ -68,16 +69,16 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import dev.mandel.layer.R
-
-private val TileShape = RoundedCornerShape(16.dp)
-private val PillShape = RoundedCornerShape(50)
-
-/** Two panes need 24 dp gutters, a 16 dp gap and about 300 dp each: the open Fold (673 dp) fits. */
-private val TwoPaneMin = 664.dp
+import dev.mandel.layer.ui.BusyLine
+import dev.mandel.layer.ui.LayerTopBar
+import dev.mandel.layer.ui.PillShape
+import dev.mandel.layer.ui.SectionTitle
+import dev.mandel.layer.ui.TileShape
+import dev.mandel.layer.ui.TwoPaneMin
+import dev.mandel.layer.ui.screenGutter
 
 /**
  * "Remote agent access": whether agents on woodear may use this phone, for how
@@ -96,9 +97,11 @@ fun RemoteDoorScreen(
     onPair: () -> Unit,
     onEnterCode: () -> Unit,
     onStartHelper: () -> Unit,
+    onStartHelperWithPort: () -> Unit = onStartHelper,
     onStopHelper: () -> Unit,
     onOpenWirelessDebugging: () -> Unit,
     onOpenLayer: () -> Unit,
+    onRequestLocalNetwork: () -> Unit = {},
     onDismissNotice: () -> Unit,
     modifier: Modifier = Modifier,
     refreshing: Boolean = false,
@@ -107,24 +110,51 @@ fun RemoteDoorScreen(
         BoxWithConstraints(
             Modifier.windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)),
         ) {
-            val gutter = if (maxWidth >= 600.dp) 24.dp else 16.dp
+            val gutter = screenGutter(maxWidth)
             val twoPane = maxWidth >= TwoPaneMin
-            Column(Modifier.fillMaxSize()) {
-                TopBar(gutter, refreshing, onBack, onRefresh)
+            val maxContentWidth = if (twoPane) 960.dp else 560.dp + gutter * 2
+            val bannerMaxHeight = (maxHeight * 0.36f).coerceAtLeast(120.dp)
+
+            Column(Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally) {
+                LayerTopBar(
+                    title = DoorLabels.TITLE,
+                    gutter = gutter,
+                    leadingIcon = R.drawable.pl_door_back,
+                    leadingDescription = "Back",
+                    onLeadingClick = onBack,
+                    trailing = {
+                        IconButton(onClick = onRefresh, enabled = !refreshing, modifier = Modifier.size(48.dp)) {
+                            Icon(painterResource(R.drawable.pl_door_refresh), contentDescription = "Refresh helper status")
+                        }
+                    },
+                )
                 BusyLine(
                     refreshing || state.helperStatus is HelperStatus.Starting ||
-                        state.helperStatus is HelperStatus.Checking || isProgress(state.statusNotice),
+                        state.helperStatus is HelperStatus.Checking ||
+                        DoorStateMachine.isProgressNotice(state.statusNotice),
+                )
+                // Always pinned right below the TopAppBar so split-screen pairing feedback is never scrolled away.
+                PinnedNoticeBanner(
+                    state = state,
+                    gutter = gutter,
+                    maxContentWidth = maxContentWidth,
+                    maxHeight = bannerMaxHeight,
+                    onEnterCode = onEnterCode,
+                    onStartHelper = onStartHelper,
+                    onStartHelperWithPort = onStartHelperWithPort,
+                    onOpenWirelessDebugging = onOpenWirelessDebugging,
+                    onRequestLocalNetwork = onRequestLocalNetwork,
+                    onDismiss = onDismissNotice,
                 )
                 Column(
                     Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()),
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
                     val hero: @Composable () -> Unit = {
-                        NoticeBanner(state, onPair, onOpenWirelessDebugging, onDismissNotice)
                         HeroCard(state, nowMs, onTurnOn, onTurnOff, onSelectDuration, onPair, onStartHelper, onOpenLayer)
                     }
                     val details: @Composable () -> Unit = {
-                        HelperCard(state, onPair, onEnterCode, onStartHelper, onStopHelper)
+                        HelperCard(state, onPair, onEnterCode, onStartHelper, onStartHelperWithPort, onStopHelper)
                         Spacer(Modifier.height(24.dp))
                         ActivitySection(state, nowMs)
                         Spacer(Modifier.height(24.dp))
@@ -153,93 +183,100 @@ fun RemoteDoorScreen(
     }
 }
 
-// ---- top bar ----
-
-@Composable
-private fun TopBar(gutter: Dp, refreshing: Boolean, onBack: () -> Unit, onRefresh: () -> Unit) {
-    // The 24 dp glyphs, not their 48 dp hit boxes, line up with the content rails.
-    Row(
-        Modifier.fillMaxWidth().heightIn(min = 64.dp).padding(horizontal = gutter - 12.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        IconButton(onClick = onBack, modifier = Modifier.size(48.dp)) {
-            Icon(painterResource(R.drawable.pl_door_back), contentDescription = "Back", tint = MaterialTheme.colorScheme.onSurface)
-        }
-        Text(
-            DoorLabels.TITLE,
-            style = MaterialTheme.typography.titleLarge,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f).padding(horizontal = 4.dp).semantics { heading() },
-        )
-        IconButton(onClick = onRefresh, enabled = !refreshing, modifier = Modifier.size(48.dp)) {
-            Icon(painterResource(R.drawable.pl_door_refresh), contentDescription = "Refresh helper status")
-        }
-    }
-}
-
-/** The screen's only progress indicator. Its 2 dp are always reserved. */
-@Composable
-private fun BusyLine(busy: Boolean) {
-    Box(Modifier.fillMaxWidth().height(2.dp)) {
-        if (busy) {
-            LinearProgressIndicator(
-                Modifier.fillMaxWidth().height(2.dp),
-                color = MaterialTheme.colorScheme.primary,
-                trackColor = Color.Transparent,
-            )
-        }
-    }
-}
-
-// ---- notice ----
-
-/** The controller ends a notice with an ellipsis while the work is still running. */
-private fun isProgress(notice: String?) = notice?.endsWith("…") == true
+// ---- pinned notice ----
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun NoticeBanner(
+private fun PinnedNoticeBanner(
     state: DoorSnapshot,
-    onPair: () -> Unit,
+    gutter: Dp,
+    maxContentWidth: Dp,
+    maxHeight: Dp,
+    onEnterCode: () -> Unit,
+    onStartHelper: () -> Unit,
+    onStartHelperWithPort: () -> Unit,
     onOpenWirelessDebugging: () -> Unit,
+    onRequestLocalNetwork: () -> Unit,
     onDismiss: () -> Unit,
 ) {
     val error = (state.helperStatus as? HelperStatus.Error)?.message
     val text = error ?: state.statusNotice
     val scheme = MaterialTheme.colorScheme
-    val onColor = if (error != null) scheme.onErrorContainer else scheme.onTertiaryContainer
-    Column(Modifier.animateContentSize(tween(180))) {
+    val isError = error != null || (text != null && looksLikeFailure(text))
+    val inProgress = error == null && DoorStateMachine.isProgressNotice(text)
+    val bgColor = if (isError) scheme.errorContainer else scheme.tertiaryContainer
+    val onColor = if (isError) scheme.onErrorContainer else scheme.onTertiaryContainer
+
+    Column(
+        Modifier
+            .widthIn(max = maxContentWidth)
+            .fillMaxWidth()
+            .animateContentSize(tween(180)),
+    ) {
         if (text != null) {
             Column(
                 Modifier
-                    .padding(bottom = 16.dp)
+                    .padding(start = gutter, end = gutter, top = 8.dp, bottom = 4.dp)
                     .fillMaxWidth()
+                    .heightIn(max = maxHeight)
                     .clip(TileShape)
-                    .background(if (error != null) scheme.errorContainer else scheme.tertiaryContainer)
-                    .padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = if (error == null && isProgress(text)) 12.dp else 4.dp)
+                    .background(bgColor)
+                    .verticalScroll(rememberScrollState())
+                    .padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = if (inProgress) 12.dp else 4.dp)
                     .semantics { liveRegion = LiveRegionMode.Polite },
             ) {
                 Text(text, style = MaterialTheme.typography.bodyMedium, color = onColor)
-                val colors = ButtonDefaults.textButtonColors(contentColor = onColor)
-                val pad = PaddingValues(horizontal = 12.dp)
-                if (error != null || !isProgress(text)) {
-                    FlowRow(Modifier.align(Alignment.End)) {
+                if (!inProgress) {
+                    val colors = ButtonDefaults.textButtonColors(contentColor = onColor)
+                    val pad = PaddingValues(horizontal = 12.dp)
+                    FlowRow(
+                        Modifier.align(Alignment.End),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        if (state.localNetworkPermissionMissing && isError) {
+                            TextButton(onRequestLocalNetwork, Modifier.heightIn(min = 48.dp), colors = colors, contentPadding = pad) {
+                                Text("Allow Local network")
+                            }
+                        }
                         if (error != null) {
+                            TextButton(onStartHelperWithPort, Modifier.heightIn(min = 48.dp), colors = colors, contentPadding = pad) {
+                                Text("Enter port")
+                            }
                             TextButton(onOpenWirelessDebugging, Modifier.heightIn(min = 48.dp), colors = colors, contentPadding = pad) {
-                                Text("Open Wireless debugging")
+                                Text("Wireless debugging")
+                            }
+                            TextButton(onDismiss, Modifier.heightIn(min = 48.dp), colors = colors, contentPadding = pad) {
+                                Text("Dismiss")
                             }
                         } else {
                             if (state.layerJoined && !state.paired) {
-                                TextButton(onPair, Modifier.heightIn(min = 48.dp), colors = colors, contentPadding = pad) { Text("Pair again") }
+                                TextButton(onEnterCode, Modifier.heightIn(min = 48.dp), colors = colors, contentPadding = pad) {
+                                    Text("Enter code & port")
+                                }
+                            } else if (state.paired && state.helperStatus is HelperStatus.Stopped && !isError) {
+                                TextButton(onStartHelper, Modifier.heightIn(min = 48.dp), colors = colors, contentPadding = pad) {
+                                    Text("Start helper")
+                                }
                             }
-                            TextButton(onDismiss, Modifier.heightIn(min = 48.dp), colors = colors, contentPadding = pad) { Text("Dismiss") }
+                            TextButton(onDismiss, Modifier.heightIn(min = 48.dp), colors = colors, contentPadding = pad) {
+                                Text("Dismiss")
+                            }
                         }
                     }
                 }
             }
         }
     }
+}
+
+private fun looksLikeFailure(notice: String): Boolean {
+    val lower = notice.lowercase()
+    return lower.contains("failed") ||
+        lower.contains("could not") ||
+        lower.contains("wrong pairing") ||
+        lower.contains("no pairing dialog") ||
+        lower.contains("permission") ||
+        lower.contains("error")
 }
 
 // ---- hero ----
@@ -462,6 +499,7 @@ private fun HelperCard(
     onPair: () -> Unit,
     onEnterCode: () -> Unit,
     onStartHelper: () -> Unit,
+    onStartHelperWithPort: () -> Unit,
     onStopHelper: () -> Unit,
 ) {
     val h = state.helperStatus
@@ -477,15 +515,23 @@ private fun HelperCard(
                 done = paired,
                 title = if (paired) "Paired" else "Not paired",
                 body = if (paired) "Done once. It lasts across restarts."
-                else "Do this once. In Wireless debugging, tap Pair device with pairing code, then type the code into Layer's notification.",
+                else "Do this once. In Wireless debugging, tap Pair device with pairing code, then reply in Layer's notification or enter code & port here.",
             ) {
                 if (!paired) {
-                    FilledTonalButton(onPair, Modifier.heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 16.dp)) { Text("Pair with Wireless debugging") }
-                    TextButton(onEnterCode, Modifier.heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 12.dp)) { Text("Enter code here") }
+                    FilledTonalButton(onPair, Modifier.heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 16.dp)) {
+                        Text("Pair with Wireless debugging")
+                    }
+                    TextButton(onEnterCode, Modifier.heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 12.dp)) {
+                        Text("Enter code here")
+                    }
                 } else if (h is HelperStatus.Stopped || h is HelperStatus.Error) {
                     // Android can forget a pairing, and a failed attempt can look like one.
-                    TextButton(onPair, Modifier.heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 12.dp)) { Text("Pair again") }
-                    TextButton(onEnterCode, Modifier.heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 12.dp)) { Text("Enter code here") }
+                    TextButton(onPair, Modifier.heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 12.dp)) {
+                        Text("Pair again")
+                    }
+                    TextButton(onEnterCode, Modifier.heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 12.dp)) {
+                        Text("Enter code here")
+                    }
                 }
             }
             Spacer(Modifier.height(12.dp))
@@ -509,9 +555,17 @@ private fun HelperCard(
             ) {
                 when (h) {
                     is HelperStatus.Running ->
-                        TextButton(onStopHelper, Modifier.heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 12.dp)) { Text("Stop helper") }
-                    HelperStatus.Stopped, is HelperStatus.Error ->
-                        FilledTonalButton(onStartHelper, Modifier.heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 16.dp)) { Text("Start helper") }
+                        TextButton(onStopHelper, Modifier.heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 12.dp)) {
+                            Text("Stop helper")
+                        }
+                    HelperStatus.Stopped, is HelperStatus.Error -> {
+                        FilledTonalButton(onStartHelper, Modifier.heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 16.dp)) {
+                            Text("Start helper")
+                        }
+                        TextButton(onStartHelperWithPort, Modifier.heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 12.dp)) {
+                            Text("Enter port")
+                        }
+                    }
                     else -> Unit
                 }
             }
@@ -596,29 +650,160 @@ private fun InfoRow(@DrawableRes icon: Int, text: String) {
     }
 }
 
-@Composable
-private fun SectionTitle(text: String) = Text(
-    text,
-    style = MaterialTheme.typography.labelLarge,
-    color = MaterialTheme.colorScheme.primary,
-    modifier = Modifier.semantics { heading() },
-)
-
 // ---- dialogs (shown by RemoteDoorActivity) ----
 
-/** The fallback for when the notification reply isn't available. */
+/**
+ * Pairing dialog with 6-digit code and optional (or required, when Local network access is off) port.
+ * Adapts to split-screen short heights (< 480 dp) by placing Code and Port side by side.
+ */
 @Composable
-fun PairingCodeDialog(onPair: (String) -> Unit, onOpenWirelessDebugging: () -> Unit, onDismiss: () -> Unit) {
+fun PairingCodeDialog(
+    onPair: (code: String, portOverride: Int?) -> Unit,
+    onOpenWirelessDebugging: () -> Unit,
+    onDismiss: () -> Unit,
+    portRequired: Boolean = false,
+) {
     var code by rememberSaveable { mutableStateOf("") }
-    val valid = code.length == 6
+    var portInput by rememberSaveable { mutableStateOf("") }
+    val focusManager = LocalFocusManager.current
+    val compactHeight = LocalConfiguration.current.screenHeightDp < 480
+
+    val parsedPort = runCatching { HelperBootstrap.parseOptionalPort(portInput) }
+    val portError = portInput.isNotBlank() && parsedPort.isFailure
+    val resolvedPort = parsedPort.getOrNull()
+    val valid = code.length == 6 && !portError && (!portRequired || resolvedPort != null)
+
+    fun submit() {
+        if (valid) onPair(code, resolvedPort)
+    }
+
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("Enter pairing code") },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState())) {
                 Text(
-                    "Android closes the pairing code if you leave Settings. Keep Settings and Layer side by side in split screen, or reply to Layer's notification instead.",
+                    if (compactHeight) {
+                        "Keep Android's pairing dialog open in the other pane."
+                    } else {
+                        "Keep Settings and Layer side by side in split screen so Android keeps the pairing dialog open. Enter the 6-digit code — and optionally the port after the colon to skip auto-discovery."
+                    },
                     style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                if (!compactHeight) {
+                    TextButton(
+                        onOpenWirelessDebugging,
+                        Modifier.heightIn(min = 48.dp),
+                        contentPadding = PaddingValues(horizontal = 0.dp),
+                    ) { Text("Open Wireless debugging") }
+                } else {
+                    Spacer(Modifier.height(10.dp))
+                }
+
+                val codeField: @Composable (Modifier) -> Unit = { mod ->
+                    OutlinedTextField(
+                        value = code,
+                        onValueChange = { v -> code = v.filter { it in '0'..'9' }.take(6) },
+                        label = { Text("6-digit code") },
+                        singleLine = true,
+                        textStyle = MaterialTheme.typography.titleLarge.copy(fontFamily = FontFamily.Monospace),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = ImeAction.Next),
+                        keyboardActions = KeyboardActions(onNext = { focusManager.moveFocus(FocusDirection.Next) }),
+                        modifier = mod,
+                    )
+                }
+
+                val portField: @Composable (Modifier) -> Unit = { mod ->
+                    OutlinedTextField(
+                        value = portInput,
+                        onValueChange = { v ->
+                            val clean = if (v.contains(':')) v.substringAfterLast(':') else v
+                            portInput = clean.filter { it in '0'..'9' }.take(5)
+                        },
+                        label = {
+                            Text(
+                                text = when {
+                                    compactHeight || portRequired -> "Port"
+                                    else -> "Port (optional)"
+                                },
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                        },
+                        placeholder = { Text("e.g. 36949") },
+                        supportingText = if (!compactHeight) {
+                            {
+                                Text(
+                                    when {
+                                        portError -> "Enter a port between 1 and 65535."
+                                        portRequired -> "Required while Local network access is off. Shown after : in the pairing dialog."
+                                        else -> "Shown after : in IP address & Port. Leave blank to auto-detect."
+                                    },
+                                )
+                            }
+                        } else null,
+                        isError = portError,
+                        singleLine = true,
+                        textStyle = MaterialTheme.typography.titleLarge.copy(fontFamily = FontFamily.Monospace),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = ImeAction.Done),
+                        keyboardActions = KeyboardActions(onDone = { submit() }),
+                        modifier = mod,
+                    )
+                }
+
+                if (compactHeight) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        codeField(Modifier.weight(3f))
+                        portField(Modifier.weight(2f))
+                    }
+                    if (portError) {
+                        Spacer(Modifier.height(4.dp))
+                        Text("Enter a port between 1 and 65535.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                    } else {
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            if (portRequired) "Port is the number after : in the pairing dialog."
+                            else "Port is after : in IP address & Port (optional).",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                } else {
+                    codeField(Modifier.fillMaxWidth())
+                    Spacer(Modifier.height(10.dp))
+                    portField(Modifier.fillMaxWidth())
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(::submit, Modifier.heightIn(min = 48.dp), enabled = valid) { Text("Pair") }
+        },
+        dismissButton = { TextButton(onDismiss, Modifier.heightIn(min = 48.dp)) { Text("Cancel") } },
+    )
+}
+
+/** Manual port entry for starting the helper when mDNS discovery is unavailable or Local network access is off. */
+@Composable
+fun HelperPortDialog(
+    onStart: (port: Int) -> Unit,
+    onOpenWirelessDebugging: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var portInput by rememberSaveable { mutableStateOf("") }
+    val parsed = runCatching { HelperBootstrap.parseOptionalPort(portInput) }
+    val port = parsed.getOrNull()
+    val error = portInput.isNotBlank() && parsed.isFailure
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Start helper with port") },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                Text(
+                    "Enter the port shown under IP address & Port on the main Wireless debugging screen (not the pairing dialog).",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 TextButton(
                     onOpenWirelessDebugging,
@@ -626,19 +811,29 @@ fun PairingCodeDialog(onPair: (String) -> Unit, onOpenWirelessDebugging: () -> U
                     contentPadding = PaddingValues(horizontal = 0.dp),
                 ) { Text("Open Wireless debugging") }
                 OutlinedTextField(
-                    value = code,
-                    onValueChange = { v -> code = v.filter { it in '0'..'9' }.take(6) },
-                    label = { Text("6-digit code") },
+                    value = portInput,
+                    onValueChange = { v ->
+                        val clean = if (v.contains(':')) v.substringAfterLast(':') else v
+                        portInput = clean.filter { it in '0'..'9' }.take(5)
+                    },
+                    label = { Text("Wireless debugging port") },
+                    placeholder = { Text("e.g. 41235") },
+                    isError = error,
+                    supportingText = if (error) {
+                        { Text("Enter a port between 1 and 65535.") }
+                    } else null,
                     singleLine = true,
-                    textStyle = MaterialTheme.typography.headlineSmall.copy(fontFamily = FontFamily.Monospace),
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword, imeAction = ImeAction.Done),
-                    keyboardActions = KeyboardActions(onDone = { if (valid) onPair(code) }),
+                    textStyle = MaterialTheme.typography.titleLarge.copy(fontFamily = FontFamily.Monospace),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = ImeAction.Done),
+                    keyboardActions = KeyboardActions(onDone = { if (port != null) onStart(port) }),
                     modifier = Modifier.fillMaxWidth(),
                 )
             }
         },
         confirmButton = {
-            TextButton({ onPair(code) }, Modifier.heightIn(min = 48.dp), enabled = valid) { Text("Pair") }
+            TextButton({ if (port != null) onStart(port) }, Modifier.heightIn(min = 48.dp), enabled = port != null) {
+                Text("Start helper")
+            }
         },
         dismissButton = { TextButton(onDismiss, Modifier.heightIn(min = 48.dp)) { Text("Cancel") } },
     )

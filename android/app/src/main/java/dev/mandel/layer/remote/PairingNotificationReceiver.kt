@@ -9,46 +9,88 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.graphics.drawable.Icon
+import android.util.Log
 import dev.mandel.layer.R
 
 /**
  * Pairing needs the 6-digit code from a Settings dialog that closes if you
  * leave it, so the code is typed into a notification reply: open the dialog,
- * pull down the shade, type the code. This receives the reply, pairs, and
- * turns the notification into the result.
+ * pull down the shade, type the code (optionally followed by space/colon and
+ * port). This receives the reply, pairs, and turns the notification into the
+ * result — always replacing the notification immediately so Android's inline
+ * reply spinner never hangs.
  */
 class PairingNotificationReceiver : BroadcastReceiver() {
     override fun onReceive(ctx: Context, intent: Intent) {
         val app = ctx.applicationContext
-        val code = RemoteInput.getResultsFromIntent(intent)?.getCharSequence(KEY_CODE)?.toString()?.trim().orEmpty()
-        if (!CODE.matches(code)) {
-            showPrompt(app, "That wasn't a 6-digit code. Type the one shown in the Wireless debugging dialog.")
+        val raw = RemoteInput.getResultsFromIntent(intent)?.getCharSequence(KEY_CODE)?.toString().orEmpty()
+        val parsed = parseReply(raw)
+        if (parsed == null) {
+            runCatching {
+                showPrompt(app, "Enter the 6-digit code (or \"code port\", e.g. 794712 36949).")
+            }
             return
         }
-        RemoteDoorController.init(app)
-        // Replacing the notification also ends the reply field's sending spinner.
-        show(app, "Pairing…", "Talking to Wireless debugging.")
+        val (code, portOverride) = parsed
+        // Replacing the notification right away ends Android's inline-reply spinner even if anything below fails.
+        runCatching {
+            show(
+                app,
+                "Pairing…",
+                if (portOverride != null) "Connecting on port $portOverride." else "Talking to Wireless debugging.",
+            )
+        }
         val pending = goAsync()
-        RemoteDoorController.pairWithCode(app, code) { r ->
-            try {
-                r.onSuccess {
-                    show(app, "Paired", "Leave Wireless debugging on and tap here to start the helper.")
-                }.onFailure { e ->
-                    showPrompt(app, "${e.message ?: "Pairing failed."} Get a new code and try again.", title = "Pairing failed")
+        try {
+            RemoteDoorController.init(app)
+            RemoteDoorController.pairWithCode(app, code, portOverride) { r ->
+                try {
+                    r.onSuccess {
+                        show(app, "Paired", "Leave Wireless debugging on and tap here to start the helper.")
+                    }.onFailure { e ->
+                        showPrompt(
+                            app,
+                            "${DoorStateMachine.pairingFailureNotice(e.message)} Get a new code and try again.",
+                            title = "Pairing failed",
+                        )
+                    }
+                } catch (t: Throwable) {
+                    Log.w(TAG, "Failed updating pairing result notification", t)
+                    runCatching {
+                        showPrompt(app, "Pairing failed. Get a new code and try again.", title = "Pairing failed")
+                    }
+                } finally {
+                    pending.finish()
                 }
-            } finally {
-                pending.finish()
             }
+        } catch (t: Throwable) {
+            Log.w(TAG, "Unexpected error starting pairing from notification", t)
+            runCatching {
+                showPrompt(app, "${DoorStateMachine.pairingFailureNotice(t.message)} Try again.", title = "Pairing failed")
+            }
+            pending.finish()
         }
     }
 
     companion object {
+        private const val TAG = "LayerPairNotify"
         private const val CHANNEL = "remote_door_pairing"
         private const val KEY_CODE = "code"
         private const val ID = 42
-        private val CODE = Regex("[0-9]{6}")
+        private val REPLY = Regex("""^\s*(\d{6})(?:[\s:]+(\d{1,5}))?\s*$""")
         private const val HOW =
-            "In Wireless debugging, tap Pair device with pairing code. Keep that dialog open, pull down the shade and enter the code here."
+            "In Wireless debugging, tap Pair device with pairing code. Keep that dialog open, pull down the shade and enter the code here (optional: add port after a space)."
+
+        /** Parses `"794712"`, `"794712 36949"`, or `"794712:36949"`. Null if invalid. */
+        fun parseReply(raw: String): Pair<String, Int?>? {
+            val m = REPLY.matchEntire(raw) ?: return null
+            val code = m.groupValues[1]
+            val portStr = m.groupValues[2]
+            if (portStr.isEmpty()) return code to null
+            val port = portStr.toIntOrNull() ?: return null
+            if (port !in 1..65535) return null
+            return code to port
+        }
 
         /** Ask for the code. False if notifications are off, so nothing would be seen. */
         fun showPrompt(ctx: Context, text: String = HOW, title: String = "Pair Layer with Wireless debugging"): Boolean {
@@ -63,7 +105,7 @@ class PairingNotificationReceiver : BroadcastReceiver() {
             )
             val action = Notification.Action.Builder(
                 Icon.createWithResource(ctx, R.drawable.pl_door_wireless), "Enter pairing code", reply,
-            ).addRemoteInput(RemoteInput.Builder(KEY_CODE).setLabel("6-digit code").build()).build()
+            ).addRemoteInput(RemoteInput.Builder(KEY_CODE).setLabel("6-digit code (or code port)").build()).build()
             nm.notify(ID, builder(ctx, title, text).addAction(action).build())
             return true
         }

@@ -1,7 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- Compose screens draw their own header. -->
+    <!-- Compose screens draw their own TopAppBar and edge-to-edge chrome. -->
     <style name="LayerNoBar" parent="@android:style/Theme.DeviceDefault.DayNight">
         <item name="android:windowActionBar">false</item>
         <item name="android:windowNoTitle">true</item>
+        <item name="android:windowBackground">@color/pl_window_bg</item>
     </style>
 </resources>

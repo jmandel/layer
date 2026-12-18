@@ -4,6 +4,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.service.quicksettings.TileService
 import dev.mandel.layer.Layer
+import dev.mandel.layer.remote.adb.Mdns
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -18,7 +19,9 @@ object RemoteDoorController {
     private const val PREFS = "remote_door"
     private const val KEY_DURATION = "selected_duration"
 
-    private val io = Executors.newSingleThreadExecutor { r -> Thread(r, "remote-door-io") }
+    // Dedicated executors so a slow status ping never blocks an explicit pair/start/stop action.
+    private val statusIo = Executors.newSingleThreadExecutor { r -> Thread(r, "remote-door-status") }
+    private val actionIo = Executors.newSingleThreadExecutor { r -> Thread(r, "remote-door-action") }
     private val _state = MutableStateFlow(DoorSnapshot())
     val state: StateFlow<DoorSnapshot> = _state.asStateFlow()
 
@@ -59,17 +62,19 @@ object RemoteDoorController {
         requestTileSync(app)
     }
 
-    /** [onComplete] runs on the io thread once the helper has answered (or not). */
+    /** [onComplete] runs on the status thread once the helper has answered (or not). */
     fun refreshHelperStatus(ctx: Context, onComplete: () -> Unit = {}) {
         val app = ctx.applicationContext
-        io.execute {
+        statusIo.execute {
             val paired = HelperBootstrap.isPaired(app)
             val joined = Layer.hasDevice && Layer.joined
+            val localNetMissing = Mdns.needsLocalNetworkPermission(app)
             val pong = HelperBootstrap.ping(app)
             _state.update { cur ->
                 val nextHelper = when {
                     pong != null -> HelperStatus.Running(pong.first, pong.second)
                     cur.helperStatus is HelperStatus.Starting -> cur.helperStatus
+                    cur.helperStatus is HelperStatus.Error -> cur.helperStatus
                     !paired -> HelperStatus.NotPaired
                     else -> HelperStatus.Stopped
                 }
@@ -77,6 +82,7 @@ object RemoteDoorController {
                     paired = paired || pong != null,
                     layerJoined = joined,
                     helperStatus = nextHelper,
+                    localNetworkPermissionMissing = localNetMissing,
                 )
             }
             requestTileSync(app)
@@ -85,14 +91,34 @@ object RemoteDoorController {
     }
 
     fun clearNotice() {
-        _state.update { it.copy(statusNotice = null) }
+        _state.update { cur ->
+            val nextHelper = if (cur.helperStatus is HelperStatus.Error) {
+                if (cur.paired) HelperStatus.Stopped else HelperStatus.NotPaired
+            } else {
+                cur.helperStatus
+            }
+            cur.copy(statusNotice = null, helperStatus = nextHelper)
+        }
     }
 
-    fun pairWithCode(ctx: Context, code: String, onComplete: (Result<String>) -> Unit = {}) {
+    fun setNotice(notice: String?) {
+        _state.update { it.copy(statusNotice = notice) }
+    }
+
+    fun updateLocalNetworkPermission(missing: Boolean) {
+        _state.update { it.copy(localNetworkPermissionMissing = missing) }
+    }
+
+    fun pairWithCode(
+        ctx: Context,
+        code: String,
+        portOverride: Int? = null,
+        onComplete: (Result<String>) -> Unit = {},
+    ) {
         val app = ctx.applicationContext
-        _state.update { it.copy(statusNotice = "Pairing with Wireless debugging…") }
-        io.execute {
-            val r = runCatching { HelperBootstrap.pair(app, code) }
+        _state.update { it.copy(statusNotice = DoorStateMachine.pairingProgressNotice(portOverride)) }
+        actionIo.execute {
+            val r = runCatching { HelperBootstrap.pair(app, code, portOverride) }
             r.onSuccess {
                 _state.update {
                     it.copy(
@@ -102,18 +128,23 @@ object RemoteDoorController {
                     )
                 }
             }.onFailure { err ->
-                _state.update { it.copy(statusNotice = err.message ?: "Pairing failed") }
+                _state.update { it.copy(statusNotice = DoorStateMachine.pairingFailureNotice(err.message)) }
             }
             requestTileSync(app)
             onComplete(r)
         }
     }
 
-    fun startHelper(ctx: Context, onComplete: (Result<Int>) -> Unit = {}) {
+    fun startHelper(ctx: Context, portOverride: Int? = null, onComplete: (Result<Int>) -> Unit = {}) {
         val app = ctx.applicationContext
-        _state.update { it.copy(helperStatus = HelperStatus.Starting, statusNotice = "Starting local helper via Wireless debugging…") }
-        io.execute {
-            val r = runCatching { HelperBootstrap.startHelper(app) }
+        val progress = if (portOverride != null) {
+            "Starting local helper on port $portOverride…"
+        } else {
+            "Starting local helper via Wireless debugging…"
+        }
+        _state.update { it.copy(helperStatus = HelperStatus.Starting, statusNotice = progress) }
+        actionIo.execute {
+            val r = runCatching { HelperBootstrap.startHelper(app, portOverride) }
             r.onSuccess { port ->
                 _state.update {
                     it.copy(
@@ -140,7 +171,7 @@ object RemoteDoorController {
     fun stopHelper(ctx: Context) {
         val app = ctx.applicationContext
         disableDoor(app)
-        io.execute {
+        actionIo.execute {
             HelperBootstrap.stopHelper(app)
             val paired = HelperBootstrap.isPaired(app)
             _state.update {
