@@ -41,21 +41,43 @@ rm -f "$HOME/.local/bin/layer" "$HOME/.local/bin/layer-helpers"
 
 sudo install -D -o root -g root -m 0644 "$here/deploy/layer.sysusers" /etc/sysusers.d/layer.conf
 sudo systemd-sysusers /etc/sysusers.d/layer.conf
+sudo usermod -aG layer "$USER" 2>/dev/null || true
 
+owner_uid=$(id -u)
 if ! sudo test -d /var/lib/layer/store; then
   [ -d "$lh/store" ] || { echo "no $lh/store to move"; exit 1; }
   sudo install -d -o layer -g layer -m 0700 /var/lib/layer
   sudo cp -a "$lh/store" /var/lib/layer/store
-  # The relay's config: the pinned device and its own device (may prune).
-  python3 - "$lh/config.json" > "$tmp/relay.json" <<'EOF'
+  # The relay's config: the pinned device, its own device (may prune), and
+  # the local owner UID permitted on /run/layer/agent-door.sock (SO_PEERCRED).
+  python3 - "$lh/config.json" "$owner_uid" > "$tmp/relay.json" <<'EOF'
 import json, sys
 c = json.load(open(sys.argv[1]))
-print(json.dumps({"pinned": c["pinned"], "self": c.get("self") or c["pinned"]}, indent=2))
+uid = int(sys.argv[2])
+print(json.dumps({
+    "pinned": c["pinned"],
+    "self": c.get("self") or c["pinned"],
+    "agent_door_uids": [uid],
+}, indent=2))
 EOF
   sudo install -o layer -g layer -m 0600 "$tmp/relay.json" /var/lib/layer/config.json
   sudo chown -R layer:layer /var/lib/layer
   mv "$lh/store" "$lh/store.pre-relay"
   echo "copied $lh/store to /var/lib/layer/store (old copy kept as $lh/store.pre-relay)"
+else
+  # Ensure existing relay config authorizes this owner's UID on /run/layer/agent-door.sock.
+  sudo python3 - /var/lib/layer/config.json "$owner_uid" <<'EOF'
+import json, sys
+p, uid = sys.argv[1], int(sys.argv[2])
+c = json.load(open(p))
+uids = list(c.get("agent_door_uids") or [])
+if uid not in uids:
+    uids.append(uid)
+    c["agent_door_uids"] = uids
+    open(p, "w").write(json.dumps(c, indent=2) + "\n")
+EOF
+  sudo chown layer:layer /var/lib/layer/config.json
+  sudo chmod 0600 /var/lib/layer/config.json
 fi
 
 sudo install -o root -g root -m 0644 "$here/deploy/layer-serve.service" /etc/systemd/system/layer-serve.service

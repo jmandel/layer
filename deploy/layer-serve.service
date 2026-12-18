@@ -7,7 +7,7 @@ Wants=network-online.target
 User=layer
 Group=layer
 Environment=LAYER_HOME=/var/lib/layer
-ExecStart=/usr/local/bin/layer serve --listen :7321 --received /run/layer/received
+ExecStart=/usr/local/bin/layer serve --listen :7321 --received /run/layer/received --agent-door-sock /run/layer/agent-door.sock
 Restart=on-failure
 RestartSec=10
 

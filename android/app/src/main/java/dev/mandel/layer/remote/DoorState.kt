@@ -1,0 +1,148 @@
+package dev.mandel.layer.remote
+
+/**
+ * Pure, immutable state model and transitions for the Layer Remote Agent Door.
+ * Strictly decoupled from Android framework / Compose so all expiry, backoff,
+ * and formatting logic is tested directly on the JVM.
+ */
+enum class DoorDuration(val id: String, val label: String, val durationMs: Long?) {
+    MIN_30("30m", "30m", 30L * 60_000L),
+    HOUR_1("1h", "1h", 60L * 60_000L),
+    HOUR_4("4h", "4h", 4L * 60L * 60_000L),
+    MANUAL("manual", "Manual", null);
+
+    companion object {
+        fun fromId(id: String?): DoorDuration = entries.firstOrNull { it.id == id } ?: HOUR_1
+    }
+}
+
+sealed interface HelperStatus {
+    data object Checking : HelperStatus
+    data object NotPaired : HelperStatus
+    data object Stopped : HelperStatus
+    data object Starting : HelperStatus
+    data class Running(val port: Int, val version: Int) : HelperStatus
+    data class Error(val message: String) : HelperStatus
+}
+
+sealed interface TunnelStatus {
+    data object Off : TunnelStatus
+    data class Connecting(val peerLabel: String, val attempt: Int) : TunnelStatus
+    data class Connected(val peerLabel: String, val connectedAtMs: Long) : TunnelStatus
+    data class Reconnecting(val peerLabel: String, val attempt: Int, val nextRetryMs: Long, val lastError: String) : TunnelStatus
+}
+
+data class CommandActivity(
+    val summary: String,
+    val atMs: Long,
+)
+
+data class DoorSnapshot(
+    val doorOpen: Boolean = false,
+    val duration: DoorDuration = DoorDuration.HOUR_1,
+    val expiresAtMs: Long = 0L, // 0 = Manual (until stopped)
+    val paired: Boolean = false,
+    val helperStatus: HelperStatus = HelperStatus.Checking,
+    val tunnelStatus: TunnelStatus = TunnelStatus.Off,
+    val activeCommands: Int = 0,
+    val lastCommand: CommandActivity? = null,
+    val statusNotice: String? = null,
+    val layerJoined: Boolean = true,
+) {
+    val helperReady: Boolean get() = helperStatus is HelperStatus.Running
+
+    /** True if the user can immediately flip the door ON right now. */
+    val canEnableDoor: Boolean get() = layerJoined && helperReady
+
+    fun remainingMs(nowMs: Long): Long? {
+        if (!doorOpen || expiresAtMs <= 0L) return null
+        return (expiresAtMs - nowMs).coerceAtLeast(0L)
+    }
+
+    fun isExpired(nowMs: Long): Boolean {
+        if (!doorOpen || expiresAtMs <= 0L) return false
+        return nowMs >= expiresAtMs
+    }
+}
+
+object DoorStateMachine {
+    private val BACKOFF_SCHEDULE_MS = longArrayOf(
+        1_000L,
+        2_000L,
+        4_000L,
+        8_000L,
+        15_000L,
+        30_000L,
+    )
+
+    /** Computes expiry epoch ms for a newly opened door (0 = manual / until stopped). */
+    fun computeExpiryMs(nowMs: Long, duration: DoorDuration): Long {
+        val ms = duration.durationMs ?: return 0L
+        return nowMs + ms
+    }
+
+    /** Exponential reconnect delay (1s -> 2s -> 4s -> 8s -> 15s -> 30s cap). */
+    fun reconnectBackoffMs(attempt: Int): Long {
+        val idx = (attempt - 1).coerceIn(0, BACKOFF_SCHEDULE_MS.lastIndex)
+        return BACKOFF_SCHEDULE_MS[idx]
+    }
+
+    /** Formats remaining countdown concisely for notification, QS tile, and UI (`45m left`, `1h 12m left`, `<1m left`). */
+    fun formatRemaining(remainingMs: Long?): String {
+        if (remainingMs == null) return "Until stopped"
+        if (remainingMs <= 0L) return "Expired"
+        val totalSeconds = (remainingMs + 999L) / 1000L
+        if (totalSeconds < 60L) return "${totalSeconds}s left"
+        val totalMinutes = (remainingMs + 59_999L) / 60_000L
+        val hours = totalMinutes / 60L
+        val mins = totalMinutes % 60L
+        return when {
+            hours > 0L && mins > 0L -> "${hours}h ${mins}m left"
+            hours > 0L -> "${hours}h left"
+            else -> "${mins}m left"
+        }
+    }
+
+    /** Formats a live MM:SS or H:MM:SS tabular countdown for the active door card. */
+    fun formatTimerDigits(remainingMs: Long?): String {
+        if (remainingMs == null) return "Manual"
+        val totalSeconds = (remainingMs.coerceAtLeast(0L) + 999L) / 1000L
+        val hours = totalSeconds / 3600L
+        val mins = (totalSeconds % 3600L) / 60L
+        val secs = totalSeconds % 60L
+        return if (hours > 0L) {
+            String.format("%d:%02d:%02d", hours, mins, secs)
+        } else {
+            String.format("%02d:%02d", mins, secs)
+        }
+    }
+
+    /** Formats a human-readable activity label from an incoming REQ_OPEN payload. */
+    fun summarizeRequest(op: String, command: String?, argv: List<String>?, path: String?, size: Long): String {
+        return when (op) {
+            "exec" -> {
+                val raw = when {
+                    !argv.isNullOrEmpty() -> argv.joinToString(" ")
+                    !command.isNullOrBlank() -> command.trim()
+                    else -> "shell"
+                }
+                val clipped = if (raw.length > 48) raw.take(47) + "…" else raw
+                if (raw.startsWith("screencap")) "Screenshot captured" else "Shell: $clipped"
+            }
+            "install" -> {
+                val mb = size / (1024.0 * 1024.0)
+                if (size > 0) String.format("Install APK (%.1f MB)", mb) else "Install APK"
+            }
+            "push" -> "Push ${shortPath(path)}"
+            "pull" -> "Pull ${shortPath(path)}"
+            "ping" -> "Ping helper"
+            else -> op
+        }
+    }
+
+    private fun shortPath(path: String?): String {
+        if (path.isNullOrBlank()) return "file"
+        val slash = path.lastIndexOf('/')
+        return if (slash >= 0 && slash < path.lastIndex) path.substring(slash + 1) else path
+    }
+}

@@ -1,0 +1,82 @@
+package dev.mandel.layer.remote
+
+/**
+ * Short texts that say the same thing about the door on every surface (screen,
+ * notification, Quick Settings tile, Layer's home). Pure, so tested on the JVM.
+ */
+object DoorLabels {
+    const val TITLE = "Remote agent access"
+    private const val HOME_PEER = "woodear"
+    private val IPV4 = Regex("""\d{1,3}(\.\d{1,3}){3}""")
+
+    /**
+     * The tunnel labels a peer with its URL host. People know the machine by its
+     * short name; a bare address is woodear, as everywhere else in Layer.
+     */
+    fun peerName(host: String): String = when {
+        host.isBlank() || host.contains(':') || IPV4.matches(host) -> HOME_PEER
+        else -> host.substringBefore('.')
+    }
+
+    fun ago(nowMs: Long, atMs: Long): String {
+        val s = ((nowMs - atMs) / 1000L).coerceAtLeast(0L)
+        return when {
+            s < 60L -> "${s}s ago"
+            s < 3_600L -> "${s / 60L}m ago"
+            s < 48L * 3_600L -> "${s / 3_600L}h ago"
+            else -> "${s / 86_400L}d ago"
+        }
+    }
+
+    /** One line about the connection while the door is on. */
+    fun connection(t: TunnelStatus): String = when (t) {
+        TunnelStatus.Off -> "Connecting…"
+        is TunnelStatus.Connecting ->
+            if (t.attempt > 1) "Reconnecting to ${peerName(t.peerLabel)}…" else "Connecting to ${peerName(t.peerLabel)}…"
+        is TunnelStatus.Connected -> "Connected to ${peerName(t.peerLabel)}"
+        is TunnelStatus.Reconnecting -> "Reconnecting to ${peerName(t.peerLabel)}…"
+    }
+
+    fun isReconnecting(t: TunnelStatus): Boolean =
+        t is TunnelStatus.Reconnecting || (t is TunnelStatus.Connecting && t.attempt > 1)
+
+    /** Layer's home button: "Remote agent access · ON (45m left)". */
+    fun homeEntry(s: DoorSnapshot, nowMs: Long): String = "$TITLE · " + when {
+        s.doorOpen && s.expiresAtMs <= 0L -> "ON (until stopped)"
+        s.doorOpen -> "ON (${DoorStateMachine.formatRemaining(s.remainingMs(nowMs))})"
+        else -> offState(s)
+    }
+
+    fun tileSubtitle(s: DoorSnapshot, nowMs: Long): String = when {
+        s.doorOpen && isReconnecting(s.tunnelStatus) -> "Reconnecting"
+        s.doorOpen -> DoorStateMachine.formatRemaining(s.remainingMs(nowMs))
+        else -> offState(s)
+    }
+
+    /** While the helper check runs (a few ms), "Off" is already true and "Setup needed" is a guess. */
+    private fun offState(s: DoorSnapshot): String = when {
+        !s.layerJoined -> "Setup needed"
+        s.helperReady || s.helperStatus is HelperStatus.Checking -> "Off"
+        s.helperStatus is HelperStatus.Starting -> "Starting helper"
+        else -> "Setup needed"
+    }
+
+    fun notificationTitle(s: DoorSnapshot, nowMs: Long): String = when {
+        isReconnecting(s.tunnelStatus) -> "$TITLE · Reconnecting…"
+        else -> "$TITLE ON · ${DoorStateMachine.formatRemaining(s.remainingMs(nowMs))}"
+    }
+
+    fun notificationText(s: DoorSnapshot, nowMs: Long): String {
+        val t = s.tunnelStatus
+        val last = s.lastCommand
+        return when {
+            // The title gave up its countdown to say this, so the text carries it.
+            isReconnecting(t) -> DoorStateMachine.formatRemaining(s.remainingMs(nowMs))
+            !s.helperReady -> "The helper on this phone has stopped. Tap to start it."
+            s.activeCommands > 0 && last != null -> last.summary
+            t is TunnelStatus.Connected && last != null && last.atMs >= t.connectedAtMs ->
+                "${connection(t)} · ${last.summary}"
+            else -> connection(t)
+        }
+    }
+}
