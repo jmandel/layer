@@ -97,9 +97,8 @@ data class DeckMetrics(
 ) {
     private val pillChrome get() = if (tight) 34f else 40f
 
-    /** "Undo skip" fits beside its icon; otherwise the pill just says "Undo". */
-    fun undoSkipFits(fontScale: Float) = flank >= EDGE + 40f + 68f * fontScale
-    fun undoIconFits(fontScale: Float) = flank >= EDGE + 40f + 34f * fontScale
+    /** "↺ Ad" fits: 40 dp of padding and icon, ~18 dp of text. Huge text on half a Fold drops the icon, never the word. */
+    fun adIconFits(fontScale: Float) = flank >= EDGE + 40f + 18f * fontScale
 
     /** The sleep countdown goes under its moon when the pill can't sit beside it (and beside dismiss, when paused). */
     fun sleepStacked(left: String, canDismiss: Boolean, fontScale: Float): Boolean {

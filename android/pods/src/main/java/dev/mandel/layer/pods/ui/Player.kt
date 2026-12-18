@@ -50,9 +50,9 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Forward30
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Replay
 import androidx.compose.material.icons.rounded.Replay10
 import androidx.compose.material.icons.rounded.Speed
-import androidx.compose.material.icons.automirrored.rounded.Undo
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -173,8 +173,9 @@ private fun TextStyle.opticallyCentred(): TextStyle = copy(
  * The 48 dp art and 52 dp play pill sit 2 dp inside their rows, so the eye sees
  * 10 dp above the art, 6 dp between the rows and 8 dp below play.
  *
- * The flanks change with the moment: speed becomes Undo for the ~15 s after an
- * ad skip, and sleep gives way to dismiss once paused with no timer running
+ * The flanks change with the moment: for the ~15 s after an ad skip, speed
+ * becomes "↺ Ad" (tap to hear it) while the status line says "Skipped ad" in
+ * matching tertiary; sleep gives way to dismiss once paused with no timer running
  * (there's nothing left to put to sleep). Playback loading is the top hairline
  * plus the status line, and nothing else. The dock in Root.kt owns the
  * navigation bar inset.
@@ -194,7 +195,7 @@ fun MiniPlayer(a: Actions, p: PlaybackStateUi) {
     // ⏸ the moment Play is tapped (so Pause works mid-connect), ▶ the moment Pause is.
     val playing = p.isPlaying || p.isLoading
     val canDismiss = !p.isPlaying && !p.isLoading && !p.isBuffering
-    val undo = p.recentAdSkipActive
+    val skippedAd = p.recentAdSkipActive
     val sleeping = p.sleepTimerRemainingMs != null
     val sleepLeft = Fmt.sleepCountdown(p.sleepTimerRemainingMs)
     val subtitle = Fmt.deckSubtitle(p, chapter)
@@ -208,14 +209,12 @@ fun MiniPlayer(a: Actions, p: PlaybackStateUi) {
             Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
                 BoxWithConstraints(Modifier.widthIn(max = DockMaxWidth).fillMaxWidth()) {
                     val m = DeckMetrics.of(maxWidth.value)
-                    val undoLabel = if (m.undoSkipFits(fontScale)) "Undo skip" else "Undo"
-                    val undoIcon = m.undoIconFits(fontScale)
                     Column(Modifier.fillMaxWidth().padding(top = 8.dp, bottom = 6.dp)) {
-                        DeckInfo(a, ep, show, p.feed?.imageUrl, subtitle, remaining, loading)
+                        DeckInfo(a, ep, show, p.feed?.imageUrl, subtitle, remaining, loading, skippedAd)
                         Spacer(Modifier.height(2.dp))
                         Row(Modifier.fillMaxWidth().height(ControlsHeight), verticalAlignment = Alignment.CenterVertically) {
                             Box(Modifier.weight(1f).fillMaxHeight(), contentAlignment = Alignment.CenterStart) {
-                                SpeedOrUndo(a, p.speed, undo, undoLabel, undoIcon)
+                                SpeedOrAd(a, p.speed, skippedAd, m.adIconFits(fontScale))
                             }
                             DeckTransport(a, playing, m)
                             Row(
@@ -243,7 +242,7 @@ fun MiniPlayer(a: Actions, p: PlaybackStateUi) {
  */
 @Composable
 private fun DeckInfo(
-    a: Actions, ep: Episode, show: String, showArt: String?, subtitle: String, remaining: String, loading: Boolean,
+    a: Actions, ep: Episode, show: String, showArt: String?, subtitle: String, remaining: String, loading: Boolean, skippedAd: Boolean,
 ) = Row(
     Modifier.fillMaxWidth().padding(horizontal = 4.dp).clip(RoundedCornerShape(12.dp))
         .clickable(role = Role.Button, onClickLabel = "Open player") { a.vm.overlay = Overlay.Player }
@@ -259,7 +258,11 @@ private fun DeckInfo(
         )
         Text(
             subtitle, style = MaterialTheme.typography.bodySmall.opticallyCentred(),
-            color = if (loading) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+            color = when {
+                loading -> MaterialTheme.colorScheme.primary
+                skippedAd -> MaterialTheme.colorScheme.tertiary // pairs with the "↺ Ad" pill below
+                else -> MaterialTheme.colorScheme.onSurfaceVariant
+            },
             maxLines = 1, overflow = TextOverflow.Ellipsis,
             modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
         )
@@ -283,23 +286,23 @@ private fun DeckTransport(a: Actions, playing: Boolean, m: DeckMetrics) = Row(
     DeckIconButton(Icons.Rounded.Forward30, "Forward 30 seconds", 30.dp, MaterialTheme.colorScheme.onSurface) { a.tick(); a.c.skipForward(30_000L) }
 }
 
-/** The speed pill, which turns into Undo while an automatic ad skip can still be taken back. */
+/** The speed pill, which turns into "↺ Ad" while an ad that was just skipped can still be played. */
 @Composable
-private fun SpeedOrUndo(a: Actions, speed: Float, undo: Boolean, undoLabel: String, undoIcon: Boolean) {
+private fun SpeedOrAd(a: Actions, speed: Float, skippedAd: Boolean, adIcon: Boolean) {
     var open by remember { mutableStateOf(false) }
     Box(Modifier.fillMaxHeight(), contentAlignment = Alignment.CenterStart) {
         AnimatedContent(
-            targetState = undo,
+            targetState = skippedAd,
             modifier = Modifier.fillMaxHeight(),
             transitionSpec = {
                 (fadeIn(tween(160)) + scaleIn(tween(160), initialScale = 0.92f)) togetherWith fadeOut(tween(90)) using SizeTransform(clip = false)
             },
             contentAlignment = Alignment.CenterStart,
-            label = "speed or undo",
-        ) { canUndo ->
-            if (canUndo) DeckPill(
-                undoLabel, "Undo ad skip", MaterialTheme.colorScheme.tertiaryContainer, MaterialTheme.colorScheme.onTertiaryContainer,
-                align = Alignment.CenterStart, start = DeckEdge, icon = if (undoIcon) Icons.AutoMirrored.Rounded.Undo else null,
+            label = "speed or ad",
+        ) { offerAd ->
+            if (offerAd) DeckPill(
+                "Ad", "Play skipped ad", MaterialTheme.colorScheme.tertiaryContainer, MaterialTheme.colorScheme.onTertiaryContainer,
+                align = Alignment.CenterStart, start = DeckEdge, icon = if (adIcon) Icons.Rounded.Replay else null,
             ) { a.tick(); a.c.undoLastAdSkip() }
             else DeckPill(
                 Fmt.speed(speed), "Playback speed, ${Fmt.speed(speed)}",
@@ -624,9 +627,9 @@ private fun Scrubber(a: Actions, p: PlaybackStateUi) {
             Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
                 AssistChip(
                     onClick = { a.tick(); a.c.undoLastAdSkip() },
-                    // The engine's label names its detector ("reservoir-free runs"); people just need to know an ad went by.
-                    label = { Text("Ad skipped · Undo") },
-                    leadingIcon = { Icon(Icons.AutoMirrored.Rounded.Undo, null, Modifier.size(18.dp)) },
+                    // The engine's label names its detector ("reservoir-free runs"); people just need to know what a tap plays.
+                    label = { Text("Play skipped ad") },
+                    leadingIcon = { Icon(Icons.Rounded.Replay, null, Modifier.size(18.dp)) },
                 )
             }
         }

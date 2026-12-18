@@ -299,7 +299,7 @@ class FormatTest {
         assertEquals(false, Fmt.loading(buffering.copy(isPlaying = false)))
         // Playing: show and time left.
         assertEquals("Up First · 40 min left", Fmt.miniSubtitle(PlaybackStateUi(episode = e, isPlaying = true), 20 * min, hour))
-        assertEquals("Ad skipped", Fmt.miniSubtitle(PlaybackStateUi(episode = e, isPlaying = true, canUndoAdSkip = true), 20 * min, hour))
+        assertEquals("Skipped ad", Fmt.miniSubtitle(PlaybackStateUi(episode = e, isPlaying = true, canUndoAdSkip = true), 20 * min, hour))
     }
 
     // ---- player deck ----
@@ -348,6 +348,19 @@ class FormatTest {
         assertEquals("Connecting…", Fmt.deckSubtitle(chaptered.copy(isLoading = true)))
         assertEquals("Buffering…", Fmt.deckSubtitle(chaptered.copy(isBuffering = true)))
         assertEquals("", Fmt.deckSubtitle(PlaybackStateUi()))
+    }
+
+    @Test fun deckSubtitleSaysAnAdWasJustSkipped() {
+        val skipped = PlaybackStateUi(episode = e, feed = feed, isPlaying = true, adCutCount = 2, canUndoAdSkip = true)
+        assertEquals("Skipped ad", Fmt.deckSubtitle(skipped))
+        // It beats the chapter while the ad can still be played, then the chapter comes back.
+        assertEquals("Skipped ad", Fmt.deckSubtitle(skipped, "Interview"))
+        assertEquals("Interview", Fmt.deckSubtitle(skipped.copy(canUndoAdSkip = false), "Interview"))
+        // The engine's own label never shows.
+        assertEquals("Skipped ad", Fmt.deckSubtitle(skipped.copy(lastSkippedAdLabel = "reservoir-free runs")))
+        // Loading still wins.
+        assertEquals("Connecting…", Fmt.deckSubtitle(skipped.copy(isLoading = true)))
+        assertEquals("Buffering…", Fmt.deckSubtitle(skipped.copy(isBuffering = true)))
     }
 
     @Test fun chapterTitleAtMatchesTheModel() {

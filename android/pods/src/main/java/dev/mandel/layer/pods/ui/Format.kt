@@ -333,7 +333,7 @@ object Fmt {
         val show = p.feed?.title?.takeIf { it.isNotBlank() } ?: ep.showTitle
         return when {
             loading(p) -> p.statusText?.takeIf { it.isNotBlank() } ?: if (p.isLoading) "Connecting…" else "Buffering…"
-            p.canUndoAdSkip -> "Ad skipped"
+            p.recentAdSkipActive -> "Skipped ad"
             durationMs > 0 -> listOf(show, words(durationMs - positionMs) + " left").filter { it.isNotBlank() }.joinToString(" · ")
             else -> show
         }
@@ -361,12 +361,14 @@ object Fmt {
 
     /**
      * Player deck second line, most useful fact first: live status while loading ("Connecting…"),
-     * the chapter that's playing, then the show and (quietly) how many ads were cut.
+     * "Skipped ad" for the ~15 s it can still be played, the chapter that's playing, then the
+     * show and (quietly) how many ads were cut.
      * Time left has its own slot ([deckRemaining]).
      */
     fun deckSubtitle(p: PlaybackStateUi, activeChapterTitle: String? = p.currentChapterTitle): String {
         val ep = p.episode ?: return ""
         if (loading(p)) return p.statusText?.takeIf { it.isNotBlank() } ?: if (p.isLoading) "Connecting…" else "Buffering…"
+        if (p.recentAdSkipActive) return "Skipped ad"
         if (!activeChapterTitle.isNullOrBlank()) return activeChapterTitle.trim()
         val show = p.feed?.title?.takeIf { it.isNotBlank() } ?: ep.showTitle
         return listOf(show, if (p.adCutCount > 0) adsShort(p.adCutCount) else "").filter { it.isNotBlank() }.joinToString(" · ")

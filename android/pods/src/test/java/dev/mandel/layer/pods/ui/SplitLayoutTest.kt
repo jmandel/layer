@@ -341,8 +341,15 @@ class SplitLayoutTest {
         }
         assertEquals(56f, half.playWidth, 0f)
         assertEquals(90.125f, half.flank, 0.01f)
-        assertTrue(half.undoIconFits(1f))
-        assertFalse(half.undoSkipFits(1f))
+    }
+
+    @Test fun adPillKeepsItsIconUntilTextIsHuge() {
+        // The same "↺ Ad" on every width, so nothing is reworded when the Fold opens.
+        for (w in listOf(331.5f, 336.25f, 360f, 411f, 673.5f)) {
+            for (scale in listOf(1f, 1.15f, 1.3f, 1.5f)) assertTrue("$w @ $scale", DeckMetrics.of(w).adIconFits(scale))
+        }
+        assertFalse(half.adIconFits(2f))
+        assertTrue(DeckMetrics.of(411f).adIconFits(2f))
     }
 
     @Test fun tilesOnHalfAFoldMatchTheCoverScreen() {
