@@ -142,11 +142,9 @@ public final class EpisodeStreamStore {
             other.cancel();
         }
         streams.values().removeIf(other -> !other.usable());
-        dir.mkdirs();
         EpisodeStream s = new EpisodeStream(this, dir, key, url, name, sources, feedSeconds, metered, log, listener);
         streams.put(key, s);
         s.start();
-        evict(key);
         return s;
     }
 
@@ -171,7 +169,7 @@ public final class EpisodeStreamStore {
         }
     }
 
-    private void evict(String current) {
+    private synchronized void evict(String current) {
         File[] all = dir.listFiles();
         if (all == null) {
             return;
@@ -182,7 +180,8 @@ public final class EpisodeStreamStore {
             String n = x.getName();
             if (n.endsWith(".bin") || n.endsWith(".mp3")) {
                 bins.add(x);
-            } else if (n.endsWith(".part") && !n.startsWith(current + ".")) {
+            } else if ((n.endsWith(".part") || n.endsWith(".tmp"))
+                    && !n.startsWith(current + ".") && !streams.containsKey(stripExt(n))) {
                 x.delete();
             } else if (n.endsWith(".feed")) {
                 feeds.add(x);
@@ -192,7 +191,7 @@ public final class EpisodeStreamStore {
         for (int k = keep; k < bins.size(); k++) {
             File x = bins.get(k);
             String base = stripExt(x.getName());
-            if (!base.equals(current)) {
+            if (!base.equals(current) && !streams.containsKey(base)) {
                 x.delete();
                 new File(dir, base + ".adcut.json").delete();
                 streams.remove(base);
@@ -241,7 +240,9 @@ public final class EpisodeStreamStore {
         final File sidecarFile;
 
         private final EpisodeStreamStore store;
+        private final File dir;
         private final SourceFactory sources;
+        private final double initialFeedSeconds;
         private final InsertedAudio.Rules rules = new InsertedAudio.Rules();
         private final Log log;
         private final Listener listener;
@@ -268,6 +269,10 @@ public final class EpisodeStreamStore {
         private boolean rangeOverlapVerified;
 
         private StreamingMp3Analyzer analyzer;
+        private EditMap cachedEditMap;
+        private long cachedDurationUs;
+        private boolean indexBuilding;
+        private boolean indexReady;
         private boolean notMp3;
         private String notMp3Reason;
         private boolean headersReceived;
@@ -276,10 +281,12 @@ public final class EpisodeStreamStore {
         EpisodeStream(EpisodeStreamStore store, File dir, String key, String url, String name,
                       SourceFactory sources, double feedSeconds, boolean metered, Log log, Listener listener) {
             this.store = store;
+            this.dir = dir;
             this.key = key;
             this.url = url;
             this.name = name;
             this.sources = sources;
+            this.initialFeedSeconds = feedSeconds;
             this.metered = metered;
             this.log = log;
             this.listener = listener;
@@ -287,7 +294,6 @@ public final class EpisodeStreamStore {
             this.feedFile = new File(dir, key + ".feed");
             this.sidecarFile = new File(dir, key + ".adcut.json");
             this.resolvedUrl = url;
-            this.rules.expectedSeconds = persistFeedSeconds(feedSeconds);
         }
 
         private double persistFeedSeconds(double now) {
@@ -356,6 +362,9 @@ public final class EpisodeStreamStore {
 
         public EditMap editMap() {
             synchronized (lock) {
+                if (cachedEditMap != null) {
+                    return cachedEditMap;
+                }
                 return analyzer != null ? analyzer.editMap() : EditMap.EMPTY;
             }
         }
@@ -366,20 +375,67 @@ public final class EpisodeStreamStore {
             }
         }
 
+        /**
+         * Returns the live {@link Mp3FrameIndex}. When a warm-cached file is rebuilding its frame
+         * index lazily in the background and {@code timeUs} lies beyond the prefix parsed so far,
+         * waits up to {@code timeoutMs} until the index covers {@code timeUs} or finishes building.
+         */
+        public Mp3FrameIndex awaitFrameIndexForTimeUs(long timeUs, long timeoutMs) {
+            long deadline = System.currentTimeMillis() + Math.max(0, timeoutMs);
+            synchronized (lock) {
+                while (indexBuilding && !cancelled && failure == null && !notMp3) {
+                    Mp3FrameIndex idx = analyzer != null ? analyzer.frameIndex() : null;
+                    if (idx != null && (timeUs <= 0 ? idx.audioFrameCount() > 0 : idx.durationUs() >= timeUs)) {
+                        return idx;
+                    }
+                    long rem = deadline - System.currentTimeMillis();
+                    if (rem <= 0) {
+                        break;
+                    }
+                    try {
+                        lock.wait(Math.min(rem, 50));
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        break;
+                    }
+                }
+                return analyzer != null ? analyzer.frameIndex() : null;
+            }
+        }
+
+        public boolean isIndexBuilding() {
+            synchronized (lock) {
+                return indexBuilding;
+            }
+        }
+
+        public boolean isIndexReady() {
+            synchronized (lock) {
+                return indexReady || (analyzer != null && analyzer.isFinished());
+            }
+        }
+
         public long estimatedTotalDurationUs() {
             synchronized (lock) {
-                return analyzer != null ? analyzer.estimatedTotalDurationUs() : 0;
+                if (analyzer != null) {
+                    long est = analyzer.estimatedTotalDurationUs();
+                    if (est > 0) {
+                        return est;
+                    }
+                }
+                return cachedDurationUs;
             }
         }
 
         /**
          * True only once the episode's full duration is final (non-MP3 passthrough, terminal
-         * failure, or full-file MP3 analysis complete). Prevents {@code saveCurrentPosition()} from
-         * overwriting {@code FeedMedia.duration} with a stitched length before mid/post-rolls are found.
+         * failure, warm-cached sidecar, or full-file MP3 analysis complete). Prevents
+         * {@code saveCurrentPosition()} from overwriting {@code FeedMedia.duration} with a stitched
+         * length before mid/post-rolls are found.
          */
         public boolean isDurationSettled() {
             synchronized (lock) {
-                if (notMp3 || failure != null) {
+                if (notMp3 || failure != null || cachedEditMap != null) {
                     return true;
                 }
                 return analyzer != null && analyzer.isFinished();
@@ -388,10 +444,24 @@ public final class EpisodeStreamStore {
 
         public void bypassSpan(EditMap.Span span) {
             StreamingMp3Analyzer a;
+            EditMap updated = null;
+            boolean usingCached;
             synchronized (lock) {
+                usingCached = cachedEditMap != null;
+                if (usingCached) {
+                    EditMap next = cachedEditMap.withBypassed(span);
+                    if (!next.equals(cachedEditMap)) {
+                        cachedEditMap = next;
+                        updated = next;
+                    }
+                }
                 a = analyzer;
             }
-            if (a != null) {
+            if (usingCached) {
+                if (updated != null) {
+                    notifyEditMap(updated, true);
+                }
+            } else if (a != null) {
                 a.bypassSpan(span);
             }
         }
@@ -420,13 +490,13 @@ public final class EpisodeStreamStore {
             long deadline = System.currentTimeMillis() + maxProbeMs;
             synchronized (lock) {
                 try {
-                    // Stage 1: wait for MP3 confirmation or non-MP3/failure
-                    while (!notMp3 && failure == null && !cancelled && !complete
+                    // Stage 1: wait for MP3 confirmation, warm-cache sidecar, or non-MP3/failure
+                    while (!notMp3 && failure == null && !cancelled && !complete && cachedEditMap == null
                             && (analyzer == null || !analyzer.isMp3Confirmed())) {
                         waitUntil(System.currentTimeMillis() + 100);
                     }
                     if (notMp3 || failure != null || cancelled
-                            || analyzer == null || !analyzer.isMp3Confirmed()) {
+                            || (cachedEditMap == null && (analyzer == null || !analyzer.isMp3Confirmed()))) {
                         String why = notMp3Reason != null ? notMp3Reason
                                 : failure != null ? "fetch failed: " + failure.getMessage()
                                 : cancelled ? "cancelled" : "no MP3 frames";
@@ -477,7 +547,7 @@ public final class EpisodeStreamStore {
         /** Opens an {@link InputStream} from byte 0 (for ChapterUtils, avoiding duplicate GETs). */
         public InputStream openChapterStream() {
             synchronized (lock) {
-                if (cancelled || failure != null) {
+                if (cancelled || failure != null || notMp3) {
                     return null;
                 }
             }
@@ -513,9 +583,12 @@ public final class EpisodeStreamStore {
         private void runSequential() {
             long t0 = System.currentTimeMillis();
             try {
+                dir.mkdirs();
+                store.evict(key);
+                rules.expectedSeconds = persistFeedSeconds(initialFeedSeconds);
                 if (binFile.exists() && sidecarFile.exists() && binFile.length() > 0) {
                     // Reuse complete cached episode on disk
-                    reuseCachedFile();
+                    reuseCachedFile(t0);
                     return;
                 }
                 binFile.delete();
@@ -528,14 +601,18 @@ public final class EpisodeStreamStore {
                 }
                 InsertedAudio.Plan finalPlan = analyzer.finish();
                 EditMap finalMap = analyzer.editMap();
+                long finalSize;
+                long finalDurUs = analyzer.estimatedTotalDurationUs();
                 synchronized (lock) {
                     complete = true;
+                    indexReady = true;
                     if (totalLength < 0) {
                         totalLength = sequentialWritten;
                     }
+                    finalSize = totalLength;
                     lock.notifyAll();
                 }
-                persistSidecar(finalMap);
+                persistSidecar(finalMap, finalSize, finalDurUs);
                 log.log(String.format(Locale.US, "stream: %s: %s (%.1f MB in %.1f s)",
                         name, finalPlan, sequentialWritten / 1e6, (System.currentTimeMillis() - t0) / 1000.0));
                 notifyEditMap(finalMap, true);
@@ -558,16 +635,40 @@ public final class EpisodeStreamStore {
             }
         }
 
-        private void reuseCachedFile() throws IOException {
+        private void reuseCachedFile(long t0) throws IOException {
             long size = binFile.length();
+            int totalBlocks = (int) ((size + BLOCK_SIZE - 1) / BLOCK_SIZE);
+            Sidecar sidecar = loadSidecar(size);
+            if (sidecar != null) {
+                // Fast-path (<5 ms): serve cached EditMap immediately, rebuild Mp3FrameIndex lazily.
+                StreamingMp3Analyzer a = new StreamingMp3Analyzer(rules, size, true, false, null);
+                synchronized (lock) {
+                    analyzer = a;
+                    cachedEditMap = sidecar.map;
+                    cachedDurationUs = sidecar.durationUs;
+                    totalLength = size;
+                    sequentialWritten = size;
+                    completeBlocks.set(0, totalBlocks);
+                    complete = true;
+                    headersReceived = true;
+                    rangeMode = RangeMode.RANGE_ENABLED;
+                    indexBuilding = true;
+                    indexReady = false;
+                    lock.notifyAll();
+                }
+                log.log(String.format(Locale.US, "stream: %s: warm-cache hit (%d spans, %.1f MB in %d ms)",
+                        name, sidecar.map.activeSpans.size(), size / 1e6, System.currentTimeMillis() - t0));
+                notifyEditMap(sidecar.map, true);
+                rebuildCachedIndexInBackground(a);
+                return;
+            }
+            // Fallback for legacy/mismatched sidecar: full synchronous parse + upgrade sidecar.
             StreamingMp3Analyzer a = new StreamingMp3Analyzer(rules, size, true, false, null);
             byte[] buf = new byte[BLOCK_SIZE];
             try (RandomAccessFile in = new RandomAccessFile(binFile, "r")) {
-                long pos = 0;
                 int n;
                 while ((n = in.read(buf)) >= 0) {
                     a.append(buf, 0, n);
-                    pos += n;
                 }
             }
             if (a.unsupported() != null) {
@@ -579,18 +680,59 @@ public final class EpisodeStreamStore {
                 return;
             }
             a.finish();
-            int totalBlocks = (int) ((size + BLOCK_SIZE - 1) / BLOCK_SIZE);
+            persistSidecar(a.editMap(), size, a.estimatedTotalDurationUs());
             synchronized (lock) {
                 analyzer = a;
                 totalLength = size;
                 sequentialWritten = size;
                 completeBlocks.set(0, totalBlocks);
                 complete = true;
+                indexReady = true;
                 headersReceived = true;
                 rangeMode = RangeMode.RANGE_ENABLED;
                 lock.notifyAll();
             }
             notifyEditMap(a.editMap(), true);
+        }
+
+        private void rebuildCachedIndexInBackground(StreamingMp3Analyzer a) {
+            byte[] buf = new byte[BLOCK_SIZE];
+            int chunks = 0;
+            try (RandomAccessFile in = new RandomAccessFile(binFile, "r")) {
+                int n;
+                while ((n = in.read(buf)) >= 0) {
+                    synchronized (lock) {
+                        if (cancelled) {
+                            return;
+                        }
+                    }
+                    a.append(buf, 0, n);
+                    if (a.unsupported() != null) {
+                        return;
+                    }
+                    chunks++;
+                    if (chunks == 1 || (chunks & 3) == 0) {
+                        synchronized (lock) {
+                            lock.notifyAll();
+                        }
+                    }
+                }
+                a.finishIndexOnly();
+                long durUs = a.estimatedTotalDurationUs();
+                synchronized (lock) {
+                    if (durUs > 0) {
+                        cachedDurationUs = durUs;
+                    }
+                }
+            } catch (IOException | RuntimeException e) {
+                log.log("stream: " + name + ": background index rebuild failed: " + e);
+            } finally {
+                synchronized (lock) {
+                    indexBuilding = false;
+                    indexReady = true;
+                    lock.notifyAll();
+                }
+            }
         }
 
         private void fetchSequential() throws IOException {
@@ -976,12 +1118,73 @@ public final class EpisodeStreamStore {
             }
         }
 
-        private void persistSidecar(EditMap map) {
+        private static final class Sidecar {
+            final long binBytes;
+            final long durationUs;
+            final EditMap map;
+
+            Sidecar(long binBytes, long durationUs, EditMap map) {
+                this.binBytes = binBytes;
+                this.durationUs = durationUs;
+                this.map = map;
+            }
+        }
+
+        private Sidecar loadSidecar(long expectedBinBytes) {
             try {
-                if (map != null) {
-                    Files.write(sidecarFile.toPath(), map.toJson().getBytes(StandardCharsets.UTF_8));
+                String json = new String(Files.readAllBytes(sidecarFile.toPath()), StandardCharsets.UTF_8).trim();
+                if (!json.startsWith("{\"binBytes\":") || !json.endsWith("}")) {
+                    return null;
+                }
+                int comma1 = json.indexOf(',', 12);
+                if (comma1 < 0) {
+                    return null;
+                }
+                long binBytes = Long.parseLong(json.substring(12, comma1).trim());
+                if (binBytes != expectedBinBytes) {
+                    return null;
+                }
+                int durKey = json.indexOf("\"durationUs\":", comma1);
+                if (durKey < 0) {
+                    return null;
+                }
+                int durValStart = durKey + 13;
+                int comma2 = json.indexOf(',', durValStart);
+                if (comma2 < 0) {
+                    return null;
+                }
+                long durationUs = Long.parseLong(json.substring(durValStart, comma2).trim());
+                int mapKey = json.indexOf("\"map\":", comma2);
+                if (mapKey < 0) {
+                    return null;
+                }
+                String mapJson = json.substring(mapKey + 6, json.length() - 1).trim();
+                EditMap map = EditMap.fromJson(mapJson);
+                if (!map.isFinal) {
+                    return null;
+                }
+                return new Sidecar(binBytes, Math.max(0, durationUs), map);
+            } catch (Exception e) {
+                return null;
+            }
+        }
+
+        private void persistSidecar(EditMap map, long binBytes, long durationUs) {
+            if (map == null) {
+                return;
+            }
+            String json = "{\"binBytes\":" + binBytes
+                    + ",\"durationUs\":" + Math.max(0, durationUs)
+                    + ",\"map\":" + map.toJson() + "}";
+            File tmp = new File(sidecarFile.getParentFile(), sidecarFile.getName() + ".tmp");
+            try {
+                Files.write(tmp.toPath(), json.getBytes(StandardCharsets.UTF_8));
+                if (!tmp.renameTo(sidecarFile)) {
+                    Files.write(sidecarFile.toPath(), json.getBytes(StandardCharsets.UTF_8));
+                    tmp.delete();
                 }
             } catch (IOException e) {
+                tmp.delete();
                 log.log("stream: " + name + ": sidecar write: " + e);
             }
         }
@@ -1031,6 +1234,9 @@ public final class EpisodeStreamStore {
                 lock.notifyAll();
                 try {
                     while (true) {
+                        if (notMp3) {
+                            throw new Unavailable("not an MP3 stream: " + notMp3Reason, null);
+                        }
                         if (totalLength >= 0 && pos >= totalLength) {
                             return -1;
                         }

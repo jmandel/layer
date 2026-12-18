@@ -13,9 +13,10 @@ import androidx.media3.common.audio.AudioProcessor;
 import androidx.media3.common.util.UnstableApi;
 import androidx.media3.database.StandaloneDatabaseProvider;
 import androidx.media3.datasource.DataSource;
+import androidx.media3.datasource.DataSpec;
 import androidx.media3.datasource.DefaultDataSource;
 import androidx.media3.datasource.HttpDataSource;
-import androidx.media3.datasource.ResolvingDataSource;
+import androidx.media3.datasource.TransferListener;
 import androidx.media3.datasource.cache.CacheDataSource;
 import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor;
 import androidx.media3.datasource.cache.SimpleCache;
@@ -36,12 +37,12 @@ import androidx.media3.extractor.ExtractorsFactory;
 import androidx.media3.extractor.mp3.Mp3Extractor;
 import de.danoeh.antennapod.net.common.AntennapodHttpClient;
 import de.danoeh.antennapod.net.common.NetworkUtils;
-import de.danoeh.antennapod.net.common.RedirectChecker;
 import de.danoeh.antennapod.playback.base.MediaItemAdapter;
 import de.danoeh.antennapod.playback.service.R;
 import de.danoeh.antennapod.storage.preferences.UserPreferences;
 
 import java.io.File;
+import java.io.IOException;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -51,8 +52,8 @@ import java.util.concurrent.TimeUnit;
 @OptIn(markerClass = UnstableApi.class)
 public class ExoPlayerUtils {
     private static volatile SimpleCache simpleCache;
-    /** TTL for HEAD redirect resolution on passthrough (non-adcut) streams to avoid stale signed tokens. */
-    private static final long REDIRECT_CACHE_TTL_MS = TimeUnit.MINUTES.toMillis(5);
+    /** TTL for GET-learned redirect resolution on passthrough streams to avoid stale signed tokens. */
+    static final long REDIRECT_CACHE_TTL_MS = TimeUnit.MINUTES.toMillis(5);
 
     @OptIn(markerClass = UnstableApi.class)
     public static ExoPlayer buildPlayer(Context context) {
@@ -129,13 +130,97 @@ public class ExoPlayerUtils {
         }
     }
 
-    private static final class CachedRedirect {
+    static final class CachedRedirect {
         final String url;
         final long expiresAtMs;
 
         CachedRedirect(String url, long expiresAtMs) {
             this.url = url;
             this.expiresAtMs = expiresAtMs;
+        }
+    }
+
+    /**
+     * Wraps a {@link DataSource} so HTTP redirects are followed directly on {@code GET} (no serial
+     * {@code HEAD} probe via {@code RedirectChecker}) while caching the final redirect URI from the
+     * {@code GET} response for {@value #REDIRECT_CACHE_TTL_MS} ms for subsequent Range seeks.
+     */
+    static final class RedirectCachingDataSource implements DataSource {
+        private final DataSource delegate;
+        private final ConcurrentHashMap<String, CachedRedirect> redirectCache;
+
+        RedirectCachingDataSource(DataSource delegate,
+                                  ConcurrentHashMap<String, CachedRedirect> redirectCache) {
+            this.delegate = delegate;
+            this.redirectCache = redirectCache;
+        }
+
+        @Override
+        public void addTransferListener(@NonNull TransferListener transferListener) {
+            delegate.addTransferListener(transferListener);
+        }
+
+        @Override
+        public long open(@NonNull DataSpec dataSpec) throws IOException {
+            String originalUrl = dataSpec.uri.toString();
+            DataSpec spec = dataSpec;
+            boolean usedCache = false;
+            if (originalUrl.startsWith("http")) {
+                CachedRedirect cached = redirectCache.get(originalUrl);
+                if (cached != null && cached.expiresAtMs > System.currentTimeMillis()) {
+                    spec = dataSpec.withUri(Uri.parse(cached.url));
+                    usedCache = true;
+                }
+            }
+            long length;
+            try {
+                length = delegate.open(spec);
+            } catch (IOException e) {
+                if (usedCache) {
+                    redirectCache.remove(originalUrl);
+                    try {
+                        delegate.close();
+                    } catch (IOException ignore) {
+                        // ignore close failure before fallback retry
+                    }
+                    length = delegate.open(dataSpec);
+                } else {
+                    throw e;
+                }
+            }
+            if (originalUrl.startsWith("http")) {
+                Uri finalUri = delegate.getUri();
+                if (finalUri != null) {
+                    String finalUrl = finalUri.toString();
+                    if (finalUrl.startsWith("http") && !finalUrl.equals(originalUrl)) {
+                        redirectCache.put(originalUrl,
+                                new CachedRedirect(finalUrl, System.currentTimeMillis() + REDIRECT_CACHE_TTL_MS));
+                    }
+                }
+            }
+            return length;
+        }
+
+        @Override
+        public int read(@NonNull byte[] buffer, int offset, int length) throws IOException {
+            return delegate.read(buffer, offset, length);
+        }
+
+        @Nullable
+        @Override
+        public Uri getUri() {
+            return delegate.getUri();
+        }
+
+        @NonNull
+        @Override
+        public Map<String, List<String>> getResponseHeaders() {
+            return delegate.getResponseHeaders();
+        }
+
+        @Override
+        public void close() throws IOException {
+            delegate.close();
         }
     }
 
@@ -215,7 +300,8 @@ public class ExoPlayerUtils {
                 if (out[i] instanceof Mp3Extractor) {
                     out[i] = new IndexedMp3Extractor(
                             () -> InsertedAudioStream.frameIndexFor(url),
-                            () -> InsertedAudioStream.estimatedDurationUsFor(url));
+                            () -> InsertedAudioStream.estimatedDurationUsFor(url),
+                            timeUs -> InsertedAudioStream.frameIndexForSeek(url, timeUs));
                 }
             }
             return out;
@@ -234,29 +320,12 @@ public class ExoPlayerUtils {
                         Collections.singletonMap("Authorization", authHeader));
             }
             DataSource.Factory dataSourceFactory = new DefaultDataSource.Factory(context, httpDataSourceFactory);
-            DataSource.Factory resolvingFactory = new ResolvingDataSource.Factory(dataSourceFactory, dataSpec -> {
-                String originalUrl = dataSpec.uri.toString();
-                if (!originalUrl.startsWith("http")) {
-                    return dataSpec;
-                }
-                long now = System.currentTimeMillis();
-                CachedRedirect cached = redirectCache.get(originalUrl);
-                String resolvedUrl;
-                if (cached != null && cached.expiresAtMs > now) {
-                    resolvedUrl = cached.url;
-                } else {
-                    resolvedUrl = RedirectChecker.getFinalUrl(originalUrl);
-                    redirectCache.put(originalUrl, new CachedRedirect(resolvedUrl, now + REDIRECT_CACHE_TTL_MS));
-                }
-                if (resolvedUrl.equals(originalUrl)) {
-                    return dataSpec;
-                }
-                return dataSpec.withUri(Uri.parse(resolvedUrl));
-            });
+            DataSource.Factory redirectCachingFactory = () ->
+                    new RedirectCachingDataSource(dataSourceFactory.createDataSource(), redirectCache);
             if (uri.startsWith("http")) {
                 DataSource.Factory cachedFactory = new CacheDataSource.Factory()
                         .setCache(simpleCache)
-                        .setUpstreamDataSourceFactory(resolvingFactory);
+                        .setUpstreamDataSourceFactory(redirectCachingFactory);
                 if (useInsertedAudio) {
                     // InsertedAudioStream issues its own single canonical GET directly over OkHttp
                     // (no separate HEAD redirect probe); passthrough handles non-MP3 formats.
@@ -264,7 +333,7 @@ public class ExoPlayerUtils {
                 }
                 return cachedFactory;
             }
-            return resolvingFactory;
+            return redirectCachingFactory;
         }
 
         @NonNull

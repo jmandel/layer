@@ -844,14 +844,49 @@ public class Media3PlaybackService extends MediaLibraryService {
         } catch (NumberFormatException e) {
             return;
         }
-        if (player.isCurrentMediaItemSeekable() && player.getDuration() > 0
-                && (adSkipController == null || adSkipController.isDurationSettled())) {
+        if (player.isCurrentMediaItemSeekable() && shouldUpdateDuration(
+                currentPlayable.localFileAvailable(),
+                currentPlayable.getDuration(),
+                UserPreferences.isRemoveInsertedAudio(),
+                adSkipController != null && adSkipController.isBoundToUrl(currentPlayable.getStreamUrl()),
+                adSkipController == null || adSkipController.isDurationSettled(),
+                adSkipController != null && !adSkipController.getEditMap().activeSpans.isEmpty(),
+                adSkipController != null && !adSkipController.getEditMap().bypassedSpans.isEmpty(),
+                player.getDuration())) {
             currentPlayable.setDuration((int) player.getDuration());
         }
         long position = player.getCurrentPosition();
         long timestamp = System.currentTimeMillis();
         checkpointPlayedDuration((int) position);
         PlayableUtils.saveCurrentPosition(currentPlayable, (int) position, timestamp);
+    }
+
+    /**
+     * Guards {@link FeedMedia#setDuration(int)} so playing a streamed episode with ad-skip OFF,
+     * on passthrough, before full-file analysis settles, with bypassed spans, or with a refused
+     * cut never clobbers the original feed duration with a DAI-stitched length.
+     */
+    static boolean shouldUpdateDuration(boolean localFileAvailable,
+                                        int existingDurationMs,
+                                        boolean removeInsertedAudioEnabled,
+                                        boolean boundToAdSkip,
+                                        boolean durationSettled,
+                                        boolean hasActiveCuts,
+                                        boolean hasBypassedSpans,
+                                        long playerDurationMs) {
+        if (playerDurationMs <= 0) {
+            return false;
+        }
+        if (localFileAvailable) {
+            return true;
+        }
+        if (!removeInsertedAudioEnabled || !boundToAdSkip || !durationSettled || hasBypassedSpans) {
+            return false;
+        }
+        if (existingDurationMs > 0 && !hasActiveCuts && playerDurationMs > existingDurationMs + 30_000L) {
+            return false;
+        }
+        return true;
     }
 
     private void checkpointPlayedDuration(int position) {

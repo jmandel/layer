@@ -120,6 +120,11 @@ public final class AdSkipController {
         return durationSettled;
     }
 
+    /** True when this controller is actively bound to a canonical stream for {@code mediaUrl}. */
+    public boolean isBoundToUrl(@Nullable String mediaUrl) {
+        return mediaUrl != null && mediaUrl.equals(activeMediaUrl);
+    }
+
     /**
      * Records a virtual resume position requested via {@code setMediaItem(item, startPositionMs)}
      * before the stream's {@link EditMap} was known. If a leading pre-roll is discovered during

@@ -40,6 +40,12 @@ public final class StreamingMp3Analyzer {
     private static final int CHAIN_LOOKAHEAD = 3 * 1441 + 4;
     private static final double EVAL_STEP_PREROLL_SECONDS = 1.5;
     private static final double EVAL_STEP_STEADY_SECONDS = 5.0;
+    /** Minimum opening-sting length (seconds) before a reservoir-free run to release Stage 2 early. */
+    static final double MIN_OPENING_STING_SECONDS = 2.0;
+    /** Maximum timestamp (seconds) where an opening sting may end and hand off to a pre-roll. */
+    static final double MAX_OPENING_STING_SECONDS = 15.0;
+    /** Provisional Rule 3 dominant-segment length during streaming (full 300 s enforced on finish()). */
+    static final double PROVISIONAL_PROGRAMME_PIECE_SECONDS = 120.0;
 
     private enum Stage { ID3, SYNC_FIRST, FRAMES, DONE }
 
@@ -67,6 +73,8 @@ public final class StreamingMp3Analyzer {
 
     private double estimatedTotalSeconds;
     private double lastEvalSeconds;
+    private double firstResetSeconds = -1;
+    private boolean leadingSegmentConfirmedProgramme;
     private boolean finished;
 
     private EditMap editMap = EditMap.EMPTY;
@@ -212,6 +220,25 @@ public final class StreamingMp3Analyzer {
             notifyListener(changedMap, finalPlan);
         }
         return finalPlan;
+    }
+
+    /**
+     * Flushes any trailing buffered frames into {@link #frameIndex()} without running full-file
+     * {@link InsertedAudio#analyze}. Used when rebuilding the frame index lazily from a cached
+     * file whose final {@link EditMap} was already loaded from its sidecar.
+     */
+    public synchronized void finishIndexOnly() {
+        if (finished) {
+            return;
+        }
+        finished = true;
+        if (stage != Stage.DONE) {
+            process(true);
+        }
+        stage = Stage.DONE;
+        buf = new byte[0];
+        bufLen = 0;
+        preRollProbe = PreRollProbe.RESOLVED;
     }
 
     public synchronized Mp3Stream toMp3Stream() {
@@ -381,6 +408,15 @@ public final class StreamingMp3Analyzer {
                 }
                 boolean hasFill = Mp3Stream.hasFiller(bb, pos + 4, pos + len);
                 index.append((int) absPos, len, h, mdb, dataBytes, hasFill, isInfo);
+                if (!isInfo && mdb == 0 && firstResetSeconds < 0) {
+                    int idx = index.count() - 1;
+                    if (idx > index.firstAudioIndex()) {
+                        double sec = index.startSecondsAt(idx);
+                        if (sec >= rules.minResetSegmentSeconds) {
+                            firstResetSeconds = sec;
+                        }
+                    }
+                }
                 pos += len;
                 audioEnd = (int) (bufBase + pos);
             } else {
@@ -490,16 +526,76 @@ public final class StreamingMp3Analyzer {
         boolean longerThanFeed = rules.expectedSeconds > 0
                 && estimatedTotalSeconds > rules.expectedSeconds + 15.0;
         if (reservoirFreeLead || longerThanFeed) {
+            // If frames 0..38 are reservoir-active and a reservoir-free (mdb == 0) run starts
+            // after >= 2 s (e.g. Omny/iHeart's 4.36 s opening sting), release Stage 2 immediately
+            // so the sting plays right away while the background fetcher resolves the pre-roll.
+            if (!reservoirFreeLead && hasReservoirFreeRunAfterOpeningSting(first, n)) {
+                preRollProbe = PreRollProbe.LIKELY_CLEAN;
+                return;
+            }
+            // If we have parsed past maxSpanSeconds (300 s) with zero mdb == 0 resets after frame 0,
+            // or Rule 3 already confirmed segment 0 matches the dominant programme segment (e.g.
+            // post-roll-only Megaphone episodes), no pre-roll exists — resolve immediately!
+            if (!reservoirFreeLead && (leadingSegmentConfirmedProgramme
+                    || (index.durationSeconds() > rules.maxSpanSeconds
+                        && (firstResetSeconds < 0 || firstResetSeconds > rules.maxSpanSeconds)))) {
+                preRollProbe = PreRollProbe.RESOLVED;
+                return;
+            }
             preRollProbe = PreRollProbe.LIKELY_PREROLL;
-            // Rule 3 needs pre-roll (up to maxSpanSeconds) + programmePieceSeconds before it can
-            // confirm a leading cut; don't mark RESOLVED prematurely while fast bytes are arriving.
-            double noPreRollCeiling = rules.maxSpanSeconds + rules.programmePieceSeconds + 30.0;
+            // Rule 3 needs pre-roll (up to maxSpanSeconds) + provisional programmePieceSeconds before
+            // confirming a leading cut; don't mark RESOLVED prematurely while fast bytes are arriving.
+            double provisionalPiece = Math.min(rules.programmePieceSeconds, PROVISIONAL_PROGRAMME_PIECE_SECONDS);
+            double noPreRollCeiling = rules.maxSpanSeconds + provisionalPiece + 30.0;
             if (index.durationSeconds() > noPreRollCeiling) {
                 preRollProbe = PreRollProbe.RESOLVED;
             }
         } else {
             preRollProbe = PreRollProbe.LIKELY_CLEAN;
         }
+    }
+
+    /**
+     * True when a reservoir-free ({@code mdb == 0}) run of at least {@link InsertedAudio.Rules#minReservoirFreeRunSeconds}
+     * starts between {@value #MIN_OPENING_STING_SECONDS} s and {@value #MAX_OPENING_STING_SECONDS} s
+     * (after a reservoir-active opening sting). Bounded O(1) scan of the first ~17 s of frames.
+     */
+    private boolean hasReservoirFreeRunAfterOpeningSting(int first, int n) {
+        if (index.durationSeconds() < MIN_OPENING_STING_SECONDS + rules.minReservoirFreeRunSeconds) {
+            return false;
+        }
+        int i = first;
+        while (i < n) {
+            double startSec = index.startSecondsAt(i);
+            if (startSec > MAX_OPENING_STING_SECONDS) {
+                break;
+            }
+            if (index.mainDataBeginAt(i) != 0) {
+                i++;
+                continue;
+            }
+            int a = i;
+            int flags = flagsAt(a);
+            int zeros = 0;
+            int b = a;
+            int k = a;
+            while (k < n && flagsAt(k) == flags) {
+                if (index.mainDataBeginAt(k) == 0) {
+                    zeros++;
+                    b = k + 1;
+                } else if (k - b >= 2) {
+                    break;
+                }
+                if (startSec >= MIN_OPENING_STING_SECONDS
+                        && index.startSecondsAt(b) - startSec >= rules.minReservoirFreeRunSeconds
+                        && zeros >= 0.90 * (b - a)) {
+                    return true;
+                }
+                k++;
+            }
+            i = Math.max(b, a + 1);
+        }
+        return false;
     }
 
     // --- Incremental rules (1: reservoir-free, 2: header fingerprint, 3: reset-bounded pre-roll) ---
@@ -730,23 +826,40 @@ public final class StreamingMp3Analyzer {
                 dominant = k;
             }
         }
-        if (segLen(bounds, dominant) < rules.programmePieceSeconds) {
+        double dominantLen = segLen(bounds, dominant);
+        double provisionalPiece = Math.min(rules.programmePieceSeconds, PROVISIONAL_PROGRAMME_PIECE_SECONDS);
+        if (dominantLen < provisionalPiece) {
             return null;
         }
+        // Below full programmePieceSeconds (300 s), LAME filler % has high short-window variance
+        // (e.g. speech vs music intro), whereas mean bit-reservoir (mdb) converges quickly.
+        // Avoid false provisional cuts on matching-mdb programme intros during the 120–300 s window;
+        // once dominantLen >= 300 s (and on finish()), the exact filler + mdb rule applies.
+        boolean fullProgrammeWindow = dominantLen >= rules.programmePieceSeconds;
         int firstP = -1;
         for (int k = 0; k < segments; k++) {
-            boolean prog = segLen(bounds, k) >= rules.programmePieceSeconds
-                    || ((fill[dominant] < rules.minProgrammeFiller
-                            || Math.abs(fill[k] - fill[dominant])
-                                <= Math.max(rules.fillerTolerance, 0.25 * fill[dominant]))
-                        && Math.abs(reservoir[k] - reservoir[dominant])
-                            <= rules.reservoirTolerance * reservoir[dominant]);
+            boolean mdbMatch = Math.abs(reservoir[k] - reservoir[dominant])
+                    <= rules.reservoirTolerance * reservoir[dominant];
+            boolean fillMatch = !fullProgrammeWindow
+                    || fill[dominant] < rules.minProgrammeFiller
+                    || Math.abs(fill[k] - fill[dominant])
+                        <= Math.max(rules.fillerTolerance, 0.25 * fill[dominant]);
+            boolean prog = segLen(bounds, k) >= rules.programmePieceSeconds || (fillMatch && mdbMatch);
             if (prog) {
                 firstP = k;
                 break;
             }
         }
         if (firstP <= 0) {
+            // Segment 0 starts at 0:00 and matches the dominant programme segment on mdb, flags,
+            // and loose filler tolerance: confirm no pre-roll so Stage 2 releases immediately.
+            if (firstP == 0 && dominant > 0
+                    && flagsAt(bounds.get(0)) == flagsAt(bounds.get(dominant))
+                    && (fill[dominant] < rules.minProgrammeFiller
+                        || Math.abs(fill[0] - fill[dominant])
+                            <= Math.max(10.0, 0.50 * fill[dominant]))) {
+                leadingSegmentConfirmedProgramme = true;
+            }
             return null;
         }
         while (firstP > 0 && segLen(bounds, firstP - 1) < rules.minSpanSeconds) {

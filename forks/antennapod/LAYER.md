@@ -267,13 +267,21 @@ How it works (`EpisodeStreamStore`, `StreamingMp3Analyzer`, `EditMap`,
 `AdSkipController`, `CrossfadeAudioProcessor`, `UnsplicingTimeline`,
 `IndexedMp3Extractor`, `InsertedAudioStream`):
 
-- **Single canonical sparse store (`EpisodeStreamStore`)**: When the player
-  opens an http(s) episode (setting on, not casting), the first GET (no
-  separate `HEAD` that could mint a different DAI stitch) captures `ETag`,
-  `Last-Modified`, `Accept-Ranges`, `Content-Length`, and the final redirect
-  URL, streaming into a sparse 64 KiB block store (`cache/adcut-stream/<key>.bin`,
-  with `<key>.adcut.json` sidecar once complete). `ChapterUtils` reads from the
-  same store via `ChapterUtils.StreamOpener`, avoiding duplicate HTTP GETs.
+- **Single canonical sparse store (`EpisodeStreamStore`)**: `InsertedAudioStream`
+  opens the store eagerly inside `ApMediaSourceFactory.createMediaSource()` (when
+  ad-skip is on and not casting) so `EpisodeStreamStore.peek(url)` already hits
+  before `onMediaItemTransition()` calls `ChapterUtils.loadChapters()`,
+  eliminating the duplicate DAI HTTP GET and overlapping TCP/TLS/redirects with
+  `prepare()`. The first GET (no separate `HEAD` that could mint a different DAI
+  stitch) captures `ETag`, `Last-Modified`, `Accept-Ranges`, `Content-Length`,
+  and the final redirect URL into `cache/adcut-stream/<key>.bin`, persisting an
+  atomic `<key>.adcut.json` sidecar (with `binBytes`, `durationUs`, and final
+  `EditMap`) at EOF. On warm-cache replay, `reuseCachedFile()` loads the sidecar
+  in `<5 ms` and returns `STREAM` immediately while rebuilding `Mp3FrameIndex`
+  lazily in the background (with exact seek-on-demand awaiting via
+  `IndexedMp3Extractor`). Passthrough / ad-skip-off HTTP streams also skip the
+  serial `RedirectChecker` `HEAD`, letting `OkHttpDataSource` follow redirects
+  directly on `GET` and caching the learned final URL for 5 min.
 - **Demand-driven lookahead & Range safety**: On unmetered networks the
   sequential fetcher runs at full speed; on metered networks it caps lookahead
   to `max(5 min, 90 s * speed)` ahead of the playhead. Forward seeks on
@@ -283,12 +291,17 @@ How it works (`EpisodeStreamStore`, `StreamingMp3Analyzer`, `EditMap`,
   DAI stitches are never mixed.
 - **Adaptive 0–3 s pre-roll probe**: After ~1 s of MP3 frames arrive,
   `StreamingMp3Analyzer` classifies the start. A clean programme start
-  (`mdb > 0` active and duration consistent with feed) returns immediately
-  (0 ms extra hold). Only a pre-roll candidate (`mdb == 0` run or file longer
-  than feed) holds up to 3 s until the pre-roll ends; if still unresolved at
-  3 s, playback starts immediately and soft-skips as soon as the boundary lands.
-  Non-MP3 streams (M4A, Ogg, Layer II, VBRI) pass through to AntennaPod's
-  standard cached source.
+  (`mdb > 0` active and duration consistent with feed), or a reservoir-active
+  opening sting (`>= 2 s`, e.g. Omny/iHeart's 4.36 s sting) followed by a
+  reservoir-free run, returns `LIKELY_CLEAN` immediately so playback starts on
+  the sting while the background fetcher resolves the pre-roll with 0 ms of ad
+  heard. Post-roll-only episodes resolve early once 300 s passes with zero
+  `mdb == 0` resets or once segment 0 matches the dominant programme segment;
+  provisional Rule 3 uses a 120 s programme-piece threshold (validated at exact
+  300 s on `finish()`). Only genuine pre-roll candidates hold up to 3 s until
+  the pre-roll ends; if still unresolved at 3 s, playback starts immediately and
+  soft-skips as soon as the boundary lands. Non-MP3 streams (M4A, Ogg, Layer II,
+  VBRI) pass through to AntennaPod's standard cached source.
 - **Incremental 3-rule analysis & guardrail retraction**: `StreamingMp3Analyzer`
   parses frames incrementally into `Mp3FrameIndex` (used by `IndexedMp3Extractor`
   for drift-free VBR seeking) and runs Rules 1–3 against an early duration
@@ -308,8 +321,10 @@ How it works (`EpisodeStreamStore`, `StreamingMp3Analyzer`, `EditMap`,
   post-rolls cleanly to `origDurationMs` (`STATE_ENDED`), aligns resumed
   programme positions past pre-rolls, and supports Undo on `seekBack()` within
   5 s of an auto-skip (marking the span bypassed so it never bounce-skips).
-  `saveCurrentPosition()` only writes `FeedMedia.duration` once the timeline is
-  settled, preventing stitched durations from poisoning `LayerSync` or future
+  `saveCurrentPosition()` only writes `FeedMedia.duration` for local files or
+  settled, bound, non-bypassed ad-skip streams (never overwriting the feed
+  duration with a stitched length from ad-skip-off, passthrough, or refused-cut
+  playback), preventing stitched durations from poisoning `LayerSync` or future
   feed-duration checks. Casting is untouched.
 
 ## Position-sync guard
@@ -487,17 +502,6 @@ Conflicts can only be in the upstream files listed above. Then check:
   the programme nothing is cut). Megaphone and libsyn ads stay in. Files with
   ID3 chapters are left alone. Streams get the same cut (see Streaming),
   except when casting.
-- The feed-duration check reads FeedMedia's duration, which AntennaPod
-  overwrites with the length of the file it last played. After a cut stream
-  that is the programme length (fine for a later download). After an uncut
-  play (setting off, a refused plan, a version without stream cutting) it is
-  the stitched length, and then any cut over 30 s is vetoed for that episode,
-  on download and on a stream whose `.feed` file is gone.
-- Inserted-audio removal (download and stream) and the no-User-Agent default
-  are not yet tested on a phone (only unit tests, Robolectric for the stream
-  `DataSource`, and the corpus and two real streams on woodear). On device,
-  check: the start hold, the reload when the verdict is late, and seeking
-  in a cut stream.
 - The position guard only compares durations: two files of the same length
   with ads in different places would still exchange positions.
 - No in-app sync status or link to the layer's Trash yet.

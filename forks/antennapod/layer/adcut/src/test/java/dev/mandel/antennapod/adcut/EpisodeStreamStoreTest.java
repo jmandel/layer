@@ -361,4 +361,188 @@ public class EpisodeStreamStoreTest {
             server.stop(0);
         }
     }
+
+    @Test
+    public void warmCacheSidecarReturnsImmediatelyAndRebuildsIndexLazily() throws Exception {
+        byte[] data = new Builder().id3("TIT2")
+                .run(AD_RES, AdRemoverTest.framesFor(30), 0, 0)
+                .run(PROG, AdRemoverTest.framesFor(240), 129, 129)
+                .build();
+        java.io.File cacheDir = tmp.newFolder();
+        String url = "https://example.com/warm-cache.mp3";
+        CountDownLatch coldSettled = new CountDownLatch(1);
+
+        EpisodeStreamStore coldStore = new EpisodeStreamStore(cacheDir, 3, null, (stream, map, settled) -> {
+            if (settled) {
+                coldSettled.countDown();
+            }
+        });
+        EpisodeStreamStore.SourceFactory memSources = u -> new EpisodeStreamStore.Source() {
+            private int pos;
+
+            @Override
+            public EpisodeStreamStore.OpenResponse open(long position, String ifRange) {
+                pos = (int) position;
+                return new EpisodeStreamStore.OpenResponse(200, data.length, data.length, "\"w1\"", null, true, u);
+            }
+
+            @Override
+            public int read(byte[] b, int off, int len) {
+                if (pos >= data.length) {
+                    return -1;
+                }
+                int n = Math.min(len, data.length - pos);
+                System.arraycopy(data, pos, b, off, n);
+                pos += n;
+                return n;
+            }
+
+            @Override
+            public void close() {
+            }
+        };
+        EpisodeStreamStore.EpisodeStream cold = coldStore.open(url, "warm", memSources, 240, false);
+        assertEquals(EpisodeStreamStore.ProbeOutcome.STREAM, cold.awaitInitialProbe(3_000));
+        assertTrue("cold stream should settle and write sidecar", coldSettled.await(5, TimeUnit.SECONDS));
+        EditMap expectedMap = cold.editMap();
+        assertEquals(1, expectedMap.activeSpans.size());
+        assertTrue(expectedMap.isFinal);
+
+        // Fresh EpisodeStreamStore on same cacheDir with failing network source (must NEVER hit network)
+        AtomicInteger networkCalls = new AtomicInteger();
+        EpisodeStreamStore.SourceFactory failingSources = u -> new EpisodeStreamStore.Source() {
+            @Override
+            public EpisodeStreamStore.OpenResponse open(long position, String ifRange) throws IOException {
+                networkCalls.incrementAndGet();
+                throw new IOException("must not fetch from network on warm cache");
+            }
+
+            @Override
+            public int read(byte[] b, int off, int len) {
+                return -1;
+            }
+
+            @Override
+            public void close() {
+            }
+        };
+        EpisodeStreamStore warmStore = new EpisodeStreamStore(cacheDir, 3, null, null);
+        long t0 = System.currentTimeMillis();
+        EpisodeStreamStore.EpisodeStream warm = warmStore.open(url, "warm", failingSources, 240, false);
+        assertEquals(EpisodeStreamStore.ProbeOutcome.STREAM, warm.awaitInitialProbe(3_000));
+        long probeMs = System.currentTimeMillis() - t0;
+        assertTrue("warm-cache probe should return rapidly, took " + probeMs + " ms", probeMs < 500);
+        assertEquals(0, networkCalls.get());
+        assertEquals(expectedMap, warm.editMap());
+        assertTrue(warm.isDurationSettled());
+        assertTrue(warm.estimatedTotalDurationUs() > 260_000_000L);
+
+        // Concurrent lazy index seeks must cleanly await readiness and return exact byte offsets
+        CountDownLatch startSeek = new CountDownLatch(1);
+        List<Throwable> errors = new CopyOnWriteArrayList<>();
+        Thread[] seekers = new Thread[4];
+        long[] targetsUs = {30_000_000L, 120_000_000L, 200_000_000L, 250_000_000L};
+        for (int i = 0; i < seekers.length; i++) {
+            final long targetUs = targetsUs[i];
+            seekers[i] = new Thread(() -> {
+                try {
+                    startSeek.await(2, TimeUnit.SECONDS);
+                    Mp3FrameIndex idx = warm.awaitFrameIndexForTimeUs(targetUs, 5_000);
+                    assertNotNull(idx);
+                    long off = idx.findByteOffsetForTimeUs(targetUs);
+                    assertTrue("expected valid byte offset for " + targetUs + ", got " + off, off > 0);
+                    long backUs = idx.findTimeUsForByteOffset(off);
+                    assertEquals(targetUs, backUs, 50_000L);
+                } catch (Throwable t) {
+                    errors.add(t);
+                }
+            });
+            seekers[i].start();
+        }
+        startSeek.countDown();
+        for (Thread t : seekers) {
+            t.join(5_000);
+        }
+        assertTrue("concurrent lazy index seeks had errors: " + errors, errors.isEmpty());
+        // Wait for remaining tail (250s -> 270s EOF) to complete background indexing
+        warm.awaitFrameIndexForTimeUs(Long.MAX_VALUE, 5_000);
+        assertTrue("background index should finish cleanly", warm.isIndexReady());
+
+        // Bypass (Undo) works on warm-cached EditMap too
+        warm.bypassSpan(expectedMap.activeSpans.get(0));
+        assertTrue(warm.editMap().isEmpty());
+    }
+
+    @Test
+    public void warmCacheMismatchedOrLegacySidecarFallsBackAndUpgrades() throws Exception {
+        byte[] data = new Builder().id3("TIT2")
+                .run(AD_RES, AdRemoverTest.framesFor(25), 0, 0)
+                .run(PROG, AdRemoverTest.framesFor(180), 129, 129)
+                .build();
+        java.io.File cacheDir = tmp.newFolder();
+        String url = "https://example.com/legacy-sidecar.mp3";
+        String key = EpisodeStreamStore.key(url);
+        java.nio.file.Files.write(new java.io.File(cacheDir, key + ".bin").toPath(), data);
+        // Write a legacy v1 sidecar without binBytes envelope
+        java.nio.file.Files.write(new java.io.File(cacheDir, key + ".adcut.json").toPath(),
+                EditMap.of(Collections.emptyList()).toJson().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+
+        EpisodeStreamStore store = new EpisodeStreamStore(cacheDir, 3, null, null);
+        EpisodeStreamStore.EpisodeStream s = store.open(url, "legacy", u -> {
+            throw new AssertionError("should reuse local .bin via fallback parse");
+        }, 180, false);
+        assertEquals(EpisodeStreamStore.ProbeOutcome.STREAM, s.awaitInitialProbe(3_000));
+        assertEquals(1, s.editMap().activeSpans.size());
+        assertTrue(s.isIndexReady());
+        String upgraded = new String(
+                java.nio.file.Files.readAllBytes(new java.io.File(cacheDir, key + ".adcut.json").toPath()),
+                java.nio.charset.StandardCharsets.UTF_8);
+        assertTrue("sidecar should be upgraded with binBytes", upgraded.contains("\"binBytes\":" + data.length));
+    }
+
+    @Test
+    public void nonMp3StreamDoesNotHangChapterStream() throws Exception {
+        byte[] m4a = new byte[200_000];
+        System.arraycopy("\0\0\0 ftypM4A ".getBytes(java.nio.charset.StandardCharsets.US_ASCII), 0, m4a, 0, 12);
+        EpisodeStreamStore store = new EpisodeStreamStore(tmp.newFolder(), 3, null, null);
+        String url = "https://example.com/non-mp3.m4a";
+        EpisodeStreamStore.EpisodeStream s = store.open(url, "m4a", u -> new EpisodeStreamStore.Source() {
+            private int pos;
+
+            @Override
+            public EpisodeStreamStore.OpenResponse open(long position, String ifRange) {
+                pos = (int) position;
+                return new EpisodeStreamStore.OpenResponse(200, m4a.length, m4a.length, null, null, true, u);
+            }
+
+            @Override
+            public int read(byte[] b, int off, int len) {
+                if (pos >= m4a.length) {
+                    return -1;
+                }
+                int n = Math.min(len, m4a.length - pos);
+                System.arraycopy(m4a, pos, b, off, n);
+                pos += n;
+                return n;
+            }
+
+            @Override
+            public void close() {
+            }
+        }, 0, false);
+        InputStream chap = s.openChapterStream();
+        assertEquals(EpisodeStreamStore.ProbeOutcome.PASS, s.awaitInitialProbe(3_000));
+        if (chap != null) {
+            try {
+                byte[] buf = new byte[64];
+                while (chap.read(buf) >= 0) {
+                    // drain or expect Unavailable IOException (must never hang!)
+                }
+            } catch (IOException expected) {
+                // expected once notMp3 triggers
+            } finally {
+                chap.close();
+            }
+        }
+    }
 }

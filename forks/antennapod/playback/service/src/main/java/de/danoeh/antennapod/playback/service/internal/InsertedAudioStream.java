@@ -113,6 +113,23 @@ public final class InsertedAudioStream {
         return stream != null ? stream.frameIndex() : null;
     }
 
+    /**
+     * Returns the {@link Mp3FrameIndex} for {@code url}, awaiting lazy warm-cache index rebuild
+     * up to {@code timeUs} if needed so seeks stay exact without stalling startup.
+     */
+    @Nullable
+    public static Mp3FrameIndex frameIndexForSeek(@Nullable String url, long timeUs) {
+        EpisodeStreamStore s;
+        synchronized (InsertedAudioStream.class) {
+            s = store;
+        }
+        if (s == null || url == null) {
+            return null;
+        }
+        EpisodeStreamStore.EpisodeStream stream = s.peek(url);
+        return stream != null ? stream.awaitFrameIndexForTimeUs(timeUs, 5_000L) : null;
+    }
+
     /** Returns the estimated total duration (us) for {@code url}, or 0 if unknown. */
     public static long estimatedDurationUsFor(@Nullable String url) {
         EpisodeStreamStore s;
@@ -167,6 +184,12 @@ public final class InsertedAudioStream {
         int feedDurationMs = extras != null ? extras.getInt(MediaItemAdapter.KEY_FEED_DURATION_MS, 0) : 0;
         CharSequence title = mediaItem.mediaMetadata.title;
         String name = title != null ? title.toString() : url;
+        if (url.startsWith("http")) {
+            // Open eagerly inside ApMediaSourceFactory.createMediaSource() so EpisodeStreamStore.peek(url)
+            // hits BEFORE onMediaItemTransition() calls ChapterUtils.loadChapters(), eliminating the
+            // duplicate DAI HTTP GET and overlapping TCP/TLS/redirects with ExoPlayer.prepare().
+            store(app).open(url, name, sourceFactory, feedDurationMs / 1000.0, isMetered(app));
+        }
         return () -> new StreamDataSource(app, mediaId, url, name, feedDurationMs, passthrough, sourceFactory);
     }
 

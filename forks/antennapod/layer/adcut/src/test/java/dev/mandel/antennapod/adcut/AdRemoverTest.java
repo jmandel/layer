@@ -35,6 +35,12 @@ public class AdRemoverTest {
         int copyright = 0;
         boolean vbr;
         int seed;
+        double fillerShare;
+
+        Enc fillerShare(double share) {
+            fillerShare = share;
+            return this;
+        }
 
         Enc version(int v) {
             version = v;
@@ -118,6 +124,12 @@ public class AdRemoverTest {
                 ByteBuffer.wrap(f).putInt(h);
                 for (int k = 4; k < len; k++) {
                     f[k] = (byte) r.nextInt(255);
+                }
+                if (e.fillerShare > 0 && ((i * 1000) / Math.max(1, count)) < (int) Math.round(e.fillerShare * 1000)) {
+                    f[len - 4] = 0x55;
+                    f[len - 3] = 0x55;
+                    f[len - 2] = 0x55;
+                    f[len - 1] = 0x55;
                 }
                 int m = i == 0 ? firstMdb : mdb;
                 if (e.version == 3) {

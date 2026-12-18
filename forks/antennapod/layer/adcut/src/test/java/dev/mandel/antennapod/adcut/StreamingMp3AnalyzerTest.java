@@ -262,7 +262,7 @@ public class StreamingMp3AnalyzerTest {
     }
 
     @Test
-    public void omnyStingBeforePreRollResolvesProbeImmediatelyWhenCutDetected() {
+    public void omnyStingBeforePreRollReleasesEarlyAndResolvesWhenCutDetected() {
         // 4.5s reservoir-using sting + 90s reservoir-free pre-roll + 300s programme (Omny/iHeart pattern)
         Enc sting = new Enc().original(0).seed(5);
         byte[] s0 = new Builder().id3("TIT2").run(sting, AdRemoverTest.framesFor(4.5), 129, 129).build();
@@ -275,12 +275,89 @@ public class StreamingMp3AnalyzerTest {
         StreamingMp3Analyzer a = new StreamingMp3Analyzer(rules, totalLen, true);
         feedInChunks(a, s0, 4096);
         assertEquals(StreamingMp3Analyzer.PreRollProbe.LIKELY_PREROLL, a.preRollProbe());
-        feedInChunks(a, pre, 4096);
+
+        // As soon as >= 1 s of reservoir-free run arrives after the >= 2 s sting, release Stage 2!
+        int preHead = (int) ((long) pre.length * 2 / 90);
+        feedInChunks(a, slice(pre, 0, preHead), 4096);
+        assertEquals("opening sting + mdb=0 run must classify LIKELY_CLEAN immediately",
+                StreamingMp3Analyzer.PreRollProbe.LIKELY_CLEAN, a.preRollProbe());
+
+        feedInChunks(a, slice(pre, preHead, pre.length), 4096);
         feedInChunks(a, slice(prog, 0, prog.length / 8), 4096); // ~37s programme -> ~131s parsed total
         assertEquals(1, a.editMap().activeSpans.size());
         assertEquals(4.5, a.editMap().activeSpans.get(0).startUs / 1e6, 0.5);
         assertEquals("probe must resolve immediately once sting+pre-roll is detected",
                 StreamingMp3Analyzer.PreRollProbe.RESOLVED, a.preRollProbe());
+    }
+
+    @Test
+    public void shortSubTwoSecondStingBeforeReservoirFreeRunDoesNotReleaseEarly() {
+        // Only 1.2s reservoir-active lead before 90s reservoir-free ad: < 2s sting threshold, keep holding!
+        Enc sting = new Enc().original(0).seed(6);
+        byte[] s0 = new Builder().id3("TIT2").run(sting, AdRemoverTest.framesFor(1.2), 129, 129).build();
+        byte[] pre = new Builder().run(AD_RES, AdRemoverTest.framesFor(90), 0, 0).build();
+        byte[] prog = new Builder().run(PROG, AdRemoverTest.framesFor(300), 129, 129).build();
+        long totalLen = (long) s0.length + pre.length + prog.length;
+
+        InsertedAudio.Rules rules = new InsertedAudio.Rules();
+        rules.expectedSeconds = 302;
+        StreamingMp3Analyzer a = new StreamingMp3Analyzer(rules, totalLen, true);
+        feedInChunks(a, s0, 4096);
+        feedInChunks(a, slice(pre, 0, (int) ((long) pre.length * 4 / 90)), 4096);
+        assertEquals(StreamingMp3Analyzer.PreRollProbe.LIKELY_PREROLL, a.preRollProbe());
+    }
+
+    @Test
+    public void postRollOnlyWithZeroResetsResolvesAtMaxSpanSeconds() {
+        // 600s continuous programme (zero mdb=0 resets after frame 0) + 90s post-roll (Megaphone pattern)
+        byte[] prog = new Builder().id3("TIT2").run(PROG, AdRemoverTest.framesFor(600), 0, 129).build();
+        byte[] post = new Builder().run(PROG, AdRemoverTest.framesFor(90), 0, 400).build();
+        long totalLen = (long) prog.length + post.length;
+
+        InsertedAudio.Rules rules = new InsertedAudio.Rules();
+        rules.expectedSeconds = 600;
+        StreamingMp3Analyzer a = new StreamingMp3Analyzer(rules, totalLen, true);
+
+        int at250s = (int) ((long) prog.length * 250 / 600);
+        int at310s = (int) ((long) prog.length * 310 / 600);
+        feedInChunks(a, slice(prog, 0, at250s), 8192);
+        assertEquals(StreamingMp3Analyzer.PreRollProbe.LIKELY_PREROLL, a.preRollProbe());
+
+        // Passing 300s (maxSpanSeconds) with zero resets after frame 0 resolves immediately!
+        feedInChunks(a, slice(prog, at250s, at310s), 8192);
+        assertEquals(StreamingMp3Analyzer.PreRollProbe.RESOLVED, a.preRollProbe());
+        assertTrue(a.editMap().isEmpty());
+    }
+
+    @Test
+    public void postRollOnlyWithMatchingMdbIntroResetDoesNotFalseCutAndResolvesEarly() {
+        // Reproduces Megaphone / The Rest Is History: 75s intro (mdb=405, filler=27%) + 600s main
+        // programme (first 120s has lower filler=18%, mdb=385; later filler=32%) + 90s post-roll.
+        // At 120s provisional window, matching mdb must prevent a false pre-roll cut AND resolve Stage 2!
+        Enc introEnc = new Enc().fillerShare(0.27).seed(21);
+        Enc progEarly = new Enc().fillerShare(0.18).seed(22);
+        Enc progLate = new Enc().fillerShare(0.32).seed(23);
+        Enc postEnc = new Enc().fillerShare(0.02).seed(24);
+        byte[] intro = new Builder().id3("TIT2").run(introEnc, AdRemoverTest.framesFor(75), 0, 405).build();
+        byte[] pEarly = new Builder().run(progEarly, AdRemoverTest.framesFor(140), 0, 385).build();
+        byte[] pLate = new Builder().run(progLate, AdRemoverTest.framesFor(460), 400, 410).build();
+        byte[] post = new Builder().run(postEnc, AdRemoverTest.framesFor(90), 0, 260).build();
+        long totalLen = (long) intro.length + pEarly.length + pLate.length + post.length;
+
+        InsertedAudio.Rules rules = new InsertedAudio.Rules();
+        rules.expectedSeconds = 675;
+        StreamingMp3Analyzer a = new StreamingMp3Analyzer(rules, totalLen, true);
+        feedInChunks(a, intro, 8192);
+        feedInChunks(a, pEarly, 8192); // ~215s parsed total (140s dominant prog > 120s provisional)
+        assertTrue("must NOT falsely cut matching-mdb intro segment", a.editMap().isEmpty());
+        assertEquals("must resolve Stage 2 immediately once segment 0 is confirmed programme",
+                StreamingMp3Analyzer.PreRollProbe.RESOLVED, a.preRollProbe());
+
+        feedInChunks(a, pLate, 8192);
+        feedInChunks(a, post, 8192);
+        InsertedAudio.Plan fin = a.finish();
+        assertEquals("only post-roll should be cut", 1, fin.cut.size());
+        assertTrue(fin.cut.get(0).startSeconds > 600.0);
     }
 
     @Test
@@ -302,9 +379,9 @@ public class StreamingMp3AnalyzerTest {
     }
 
     @Test
-    public void rule3LongPreRollDoesNotMarkProbeResolvedBeforeProgrammeSegmentCompletes() {
-        // 120s pre-roll + 600s programme: Rule 3 needs 120 + 300 = 420s parsed
-        byte[] pre = new Builder().run(PROG, AdRemoverTest.framesFor(120), 0, 400).build();
+    public void rule3LongPreRollDetectsProvisionallyAt120sProgrammePiece() {
+        // 121s pre-roll (like Art of Manliness) + 600s programme: provisional Rule 3 resolves at ~121 + 125s
+        byte[] pre = new Builder().run(PROG, AdRemoverTest.framesFor(121), 0, 400).build();
         byte[] prog = new Builder().run(PROG, AdRemoverTest.framesFor(600), 0, 129).build();
         long totalLen = (long) pre.length + prog.length;
 
@@ -312,16 +389,46 @@ public class StreamingMp3AnalyzerTest {
         rules.expectedSeconds = 600;
         StreamingMp3Analyzer a = new StreamingMp3Analyzer(rules, totalLen, true);
         feedInChunks(a, pre, 8192);
-        // At 360s parsed (120s pre-roll + 240s prog), probe must still be LIKELY_PREROLL
-        int cut1 = (int) ((long) prog.length * 240 / 600);
-        int cut2 = (int) ((long) prog.length * 315 / 600);
+        // At 121s pre-roll + 80s prog (< 120s provisional piece), probe must still be LIKELY_PREROLL
+        int cut1 = (int) ((long) prog.length * 80 / 600);
+        int cut2 = (int) ((long) prog.length * 135 / 600);
         feedInChunks(a, slice(prog, 0, cut1), 8192);
         assertEquals(StreamingMp3Analyzer.PreRollProbe.LIKELY_PREROLL, a.preRollProbe());
-        // After 315s prog (~435s parsed), Rule 3 detects the 120s pre-roll and resolves probe
+        assertTrue(a.editMap().isEmpty());
+        // After 135s prog (~256s parsed, vs 421s previously!), Rule 3 provisionally detects the 121s pre-roll
         feedInChunks(a, slice(prog, cut1, cut2), 8192);
         assertEquals(1, a.editMap().activeSpans.size());
-        assertEquals(120.0, a.editMap().activeSpans.get(0).endUs / 1e6, 1.0);
+        assertTrue(a.editMap().activeSpans.get(0).provisional);
+        assertEquals(121.0, a.editMap().activeSpans.get(0).endUs / 1e6, 1.0);
         assertEquals(StreamingMp3Analyzer.PreRollProbe.RESOLVED, a.preRollProbe());
+        // Full-file finish confirms the cut with exact 300s programmePieceSeconds
+        feedInChunks(a, slice(prog, cut2, prog.length), 8192);
+        InsertedAudio.Plan fin = a.finish();
+        assertEquals(1, fin.cut.size());
+        assertEquals(121.0, fin.cut.get(0).seconds, 1.0);
+        assertFalse(a.editMap().activeSpans.get(0).provisional);
+    }
+
+    @Test
+    public void rule3Provisional120sRetractedOnFinishIfProgrammeUnder300s() {
+        // 45s pre-roll + 200s programme (< 300s exact programmePieceSeconds, > 120s provisional)
+        byte[] pre = new Builder().run(PROG, AdRemoverTest.framesFor(45), 0, 400).build();
+        byte[] prog = new Builder().run(PROG, AdRemoverTest.framesFor(200), 0, 129).build();
+        long totalLen = (long) pre.length + prog.length;
+
+        InsertedAudio.Rules rules = new InsertedAudio.Rules();
+        rules.expectedSeconds = 200;
+        StreamingMp3Analyzer a = new StreamingMp3Analyzer(rules, totalLen, true);
+        feedInChunks(a, pre, 8192);
+        feedInChunks(a, prog, 8192);
+        assertEquals("provisional 120s threshold detects pre-roll during streaming",
+                1, a.editMap().activeSpans.size());
+
+        // On EOF, full-file InsertedAudio.analyze enforces exact 300s programmePieceSeconds and retracts
+        InsertedAudio.Plan fin = a.finish();
+        assertTrue("finish() must enforce exact 300s programmePieceSeconds", fin.cut.isEmpty());
+        assertTrue(a.editMap().isEmpty());
+        assertTrue(a.editMap().isFinal);
     }
 
     private static byte[] slice(byte[] src, int from, int to) {

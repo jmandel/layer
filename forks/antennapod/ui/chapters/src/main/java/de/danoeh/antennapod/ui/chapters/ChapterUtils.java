@@ -254,9 +254,11 @@ public class ChapterUtils {
             if (opener != null) {
                 InputStream cached = opener.open(playable.getStreamUrl());
                 if (cached != null) {
+                    Log.i(TAG, "openStream: fromCache=true");
                     return new CountingInputStream(new BufferedInputStream(cached));
                 }
             }
+            Log.i(TAG, "openStream: fromCache=false");
             Request request = new Request.Builder().url(playable.getStreamUrl()).build();
             Response response = AntennapodHttpClient.getHttpClient().newCall(request).execute();
             if (response.body() == null) {

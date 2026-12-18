@@ -163,4 +163,107 @@ public class InsertedAudioStreamTest {
         assertArrayEquals(usual, read(ds, new DataSpec(Uri.parse(url))));
         assertArrayEquals(usual, read(ds, new DataSpec(Uri.parse(url))));
     }
+
+    @Test
+    public void eagerStoreOpenSharesChapterStreamBeforeDataSourceOpen() throws IOException {
+        byte[] full = frames(120, 1, 0, 129, 11);
+        String url = "https://example.com/eager-open-chapter.mp3";
+        AtomicInteger opens = new AtomicInteger();
+
+        // Calling InsertedAudioStream.factory(...) (as ApMediaSourceFactory.createMediaSource() does)
+        // must eagerly open EpisodeStreamStore BEFORE DataSource.open() is ever invoked.
+        Context context = ApplicationProvider.getApplicationContext();
+        Bundle extras = new Bundle();
+        extras.putInt(MediaItemAdapter.KEY_FEED_DURATION_MS, 120_000);
+        MediaItem item = new MediaItem.Builder().setMediaId("2").setUri(url)
+                .setMediaMetadata(new MediaMetadata.Builder().setTitle("eager").build())
+                .setRequestMetadata(new MediaItem.RequestMetadata.Builder().setExtras(extras).build()).build();
+        DataSource.Factory factory = InsertedAudioStream.factory(
+                context, item, () -> new ByteArrayDataSource(new byte[] {1}), byteSources(full, opens));
+
+        // ChapterUtils calls openChapterStream(url) BEFORE ExoPlayer calls DataSource.open()!
+        try (InputStream chap = InsertedAudioStream.openChapterStream(url)) {
+            assertNotNull("store.peek(url) must hit before DataSource.open()", chap);
+            byte[] head = new byte[32];
+            assertEquals(32, chap.read(head));
+            assertArrayEquals(Arrays.copyOf(full, 32), head);
+        }
+
+        // Subsequent DataSource.open() reuses the SAME canonical stream with zero duplicate GETs!
+        DataSource ds = factory.createDataSource();
+        assertArrayEquals(full, read(ds, new DataSpec(Uri.parse(url))));
+        assertEquals("eager open + chapters + playback must issue exactly 1 HTTP GET", 1, opens.get());
+    }
+
+    @Test
+    public void redirectCachingDataSourceFollowsGetWithoutHeadAndCachesFinalUrl() throws Exception {
+        java.util.concurrent.ConcurrentHashMap<String, ExoPlayerUtils.CachedRedirect> cache =
+                new java.util.concurrent.ConcurrentHashMap<>();
+        String origUrl = "https://orig.example/ep.mp3";
+        String finalUrl = "https://cdn.example/signed/ep.mp3";
+        byte[] payload = {1, 2, 3, 4};
+
+        java.util.List<String> requestedUris = new java.util.ArrayList<>();
+        java.util.concurrent.atomic.AtomicBoolean failFinalOnce = new java.util.concurrent.atomic.AtomicBoolean(false);
+
+        DataSource fakeHttp = new DataSource() {
+            private Uri activeUri;
+            private int pos;
+
+            @Override
+            public void addTransferListener(androidx.media3.datasource.TransferListener transferListener) {
+            }
+
+            @Override
+            public long open(DataSpec dataSpec) throws IOException {
+                String u = dataSpec.uri.toString();
+                requestedUris.add(u);
+                if (finalUrl.equals(u) && failFinalOnce.compareAndSet(true, false)) {
+                    throw new IOException("expired signed URL");
+                }
+                // Simulate OkHttp following 302 on GET: origUrl -> finalUrl
+                activeUri = Uri.parse(finalUrl);
+                pos = 0;
+                return payload.length;
+            }
+
+            @Override
+            public int read(byte[] buffer, int offset, int length) {
+                if (pos >= payload.length) {
+                    return C.RESULT_END_OF_INPUT;
+                }
+                int n = Math.min(length, payload.length - pos);
+                System.arraycopy(payload, pos, buffer, offset, n);
+                pos += n;
+                return n;
+            }
+
+            @Override
+            public Uri getUri() {
+                return activeUri;
+            }
+
+            @Override
+            public void close() {
+            }
+        };
+
+        DataSource ds = new ExoPlayerUtils.RedirectCachingDataSource(fakeHttp, cache);
+        // 1st open: goes directly to origUrl on GET (no HEAD), learns & caches finalUrl
+        assertArrayEquals(payload, read(ds, new DataSpec(Uri.parse(origUrl))));
+        assertEquals(java.util.Collections.singletonList(origUrl), requestedUris);
+        assertNotNull(cache.get(origUrl));
+        assertEquals(finalUrl, cache.get(origUrl).url);
+
+        // 2nd open (e.g. Range seek): uses cached finalUrl directly without redirect hops
+        requestedUris.clear();
+        assertArrayEquals(payload, read(ds, new DataSpec(Uri.parse(origUrl))));
+        assertEquals(java.util.Collections.singletonList(finalUrl), requestedUris);
+
+        // 3rd open when cached URL expires/fails: evicts cache and falls back cleanly to origUrl
+        requestedUris.clear();
+        failFinalOnce.set(true);
+        assertArrayEquals(payload, read(ds, new DataSpec(Uri.parse(origUrl))));
+        assertEquals(Arrays.asList(finalUrl, origUrl), requestedUris);
+    }
 }
