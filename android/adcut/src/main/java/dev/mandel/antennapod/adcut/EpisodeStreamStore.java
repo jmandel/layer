@@ -42,6 +42,7 @@ public final class EpisodeStreamStore {
     public static final int BLOCK_SIZE = 65536;
     public static final int OVERLAP = 65536;
     public static final long DEFAULT_MAX_PROBE_MS = 3_000L;
+    public static final long DEFAULT_MAX_STAGE1_MS = 8_000L;
     static final long RANGE_JUMP_THRESHOLD = 512L * 1024L;
     static final int MAX_RETRIES = 3;
     static final int MAX_FEED_FILES = 2000;
@@ -339,11 +340,22 @@ public final class EpisodeStreamStore {
             }
         }
 
+        private volatile Source activeSource;
+
         public void cancel() {
+            Source srcToClose = null;
             synchronized (lock) {
                 if (!complete && !cancelled) {
                     cancelled = true;
+                    srcToClose = activeSource;
                     lock.notifyAll();
+                }
+            }
+            if (srcToClose != null) {
+                try {
+                    srcToClose.close();
+                } catch (IOException ignore) {
+                    // best-effort abort of stalled/abandoned stream socket
                 }
             }
         }
@@ -479,57 +491,80 @@ public final class EpisodeStreamStore {
         }
 
         /**
-         * Adaptive 0–3 s initial probe:
-         * - Waits for the initial GET headers + first MP3 sync however long the network takes;
-         *   only a fetch failure or non-MP3 data falls back to passthrough.
+         * Adaptive 0–3 s initial probe with a hard Stage-1 deadline ({@link #DEFAULT_MAX_STAGE1_MS}):
+         * - Waits up to {@code maxStage1Ms} for initial GET headers + first MP3 sync; a fetch
+         *   failure, non-MP3 data, or Stage-1 deadline timeout degrades cleanly to passthrough.
          * - Returns immediately (0 ms extra hold) if the stream start is {@code LIKELY_CLEAN}.
          * - Holds up to {@code maxProbeMs} ONLY when a pre-roll candidate is detected, returning
          *   the instant the pre-roll ends (or at {@code maxProbeMs} so playback never stalls).
          */
         public ProbeOutcome awaitInitialProbe(long maxProbeMs) throws InterruptedIOException {
-            long deadline = System.currentTimeMillis() + maxProbeMs;
+            return awaitInitialProbe(maxProbeMs, DEFAULT_MAX_STAGE1_MS);
+        }
+
+        public ProbeOutcome awaitInitialProbe(long maxProbeMs, long maxStage1Ms) throws InterruptedIOException {
+            long now = System.currentTimeMillis();
+            long deadline = now + maxProbeMs;
+            long stage1Deadline = now + Math.max(0L, maxStage1Ms);
+            boolean stage1TimedOut = false;
+            Source srcToClose = null;
             synchronized (lock) {
                 try {
-                    // Stage 1: wait for MP3 confirmation, warm-cache sidecar, or non-MP3/failure
+                    // Stage 1: wait for MP3 confirmation, warm-cache sidecar, or non-MP3/failure (hard deadline)
                     while (!notMp3 && failure == null && !cancelled && !complete && cachedEditMap == null
                             && (analyzer == null || !analyzer.isMp3Confirmed())) {
-                        waitUntil(System.currentTimeMillis() + 100);
+                        if (System.currentTimeMillis() >= stage1Deadline) {
+                            stage1TimedOut = true;
+                            break;
+                        }
+                        waitUntil(stage1Deadline);
                     }
-                    if (notMp3 || failure != null || cancelled
+                    if (stage1TimedOut || notMp3 || failure != null || cancelled
                             || (cachedEditMap == null && (analyzer == null || !analyzer.isMp3Confirmed()))) {
-                        String why = notMp3Reason != null ? notMp3Reason
+                        String why = stage1TimedOut ? "initial probe timed out"
+                                : notMp3Reason != null ? notMp3Reason
                                 : failure != null ? "fetch failed: " + failure.getMessage()
                                 : cancelled ? "cancelled" : "no MP3 frames";
                         log.log("stream: " + name + ": passthrough (" + why + ")");
                         if (!notMp3) {
                             cancelled = true;
+                            srcToClose = activeSource;
                             lock.notifyAll();
                         }
-                        return ProbeOutcome.PASS;
-                    }
-                    // Stage 2: wait for PreRollProbe to classify (~1 s of audio) and, if
-                    // LIKELY_PREROLL, hold up to stage2Deadline until pre-roll resolves.
-                    // Even when Stage 1 (multi-hop DAI redirect or large ID3 cover art) exceeded
-                    // maxProbeMs, allow a brief post-sync window (up to min(maxProbeMs, 1500 ms))
-                    // so fast body bytes can resolve a 0:00 pre-roll before audio starts.
-                    long stage2Deadline = Math.max(deadline,
-                            System.currentTimeMillis() + Math.min(maxProbeMs, 1_500L));
-                    while (!complete && failure == null && !cancelled && !notMp3) {
-                        StreamingMp3Analyzer.PreRollProbe probe = analyzer.preRollProbe();
-                        if (probe == StreamingMp3Analyzer.PreRollProbe.LIKELY_CLEAN
-                                || probe == StreamingMp3Analyzer.PreRollProbe.RESOLVED) {
-                            break;
+                        // Close stalled source outside lock below
+                    } else {
+                        // Stage 2: wait for PreRollProbe to classify (~1 s of audio) and, if
+                        // LIKELY_PREROLL, hold up to stage2Deadline until pre-roll resolves.
+                        // Even when Stage 1 (multi-hop DAI redirect or large ID3 cover art) exceeded
+                        // maxProbeMs, allow a brief post-sync window (up to min(maxProbeMs, 1500 ms))
+                        // so fast body bytes can resolve a 0:00 pre-roll before audio starts.
+                        long stage2Deadline = Math.max(deadline,
+                                System.currentTimeMillis() + Math.min(maxProbeMs, 1_500L));
+                        while (!complete && failure == null && !cancelled && !notMp3) {
+                            StreamingMp3Analyzer.PreRollProbe probe = analyzer.preRollProbe();
+                            if (probe == StreamingMp3Analyzer.PreRollProbe.LIKELY_CLEAN
+                                    || probe == StreamingMp3Analyzer.PreRollProbe.RESOLVED) {
+                                break;
+                            }
+                            if (System.currentTimeMillis() >= stage2Deadline) {
+                                break;
+                            }
+                            waitUntil(stage2Deadline);
                         }
-                        if (System.currentTimeMillis() >= stage2Deadline) {
-                            break;
-                        }
-                        waitUntil(stage2Deadline);
+                        return ProbeOutcome.STREAM;
                     }
                 } catch (InterruptedException e) {
                     throw new InterruptedIOException();
                 }
-                return ProbeOutcome.STREAM;
             }
+            if (srcToClose != null) {
+                try {
+                    srcToClose.close();
+                } catch (IOException ignore) {
+                    // best-effort abort of stalled stream socket
+                }
+            }
+            return ProbeOutcome.PASS;
         }
 
         private void waitUntil(long deadlineMs) throws InterruptedException {
@@ -749,59 +784,67 @@ public final class EpisodeStreamStore {
                         fetchUrl = resolvedUrl;
                     }
                     try (Source src = sources.create(fetchUrl)) {
-                        OpenResponse resp = src.open(from, ifRange);
-                        if (from == 0) {
-                            onFirstOpen(resp);
-                        } else {
-                            verifyResumeResponse(resp, from);
-                            verifyOverlap(src, out, from);
-                        }
-                        int n;
-                        while ((n = src.read(buf, 0, buf.length)) >= 0) {
-                            throttleLookaheadIfMetered();
+                        activeSource = src;
+                        try {
                             checkCancelled();
-                            long writePos;
-                            synchronized (lock) {
-                                writePos = sequentialWritten;
+                            OpenResponse resp = src.open(from, ifRange);
+                            if (from == 0) {
+                                onFirstOpen(resp);
+                            } else {
+                                verifyResumeResponse(resp, from);
+                                verifyOverlap(src, out, from);
                             }
-                            synchronized (out) {
-                                out.seek(writePos);
-                                out.write(buf, 0, n);
-                            }
-                            StreamingMp3Analyzer a;
-                            synchronized (lock) {
-                                long prev = sequentialWritten;
-                                sequentialWritten += n;
-                                markCompletedBlocks(prev, sequentialWritten);
-                                a = analyzer;
-                                lock.notifyAll();
-                            }
-                            if (a != null) {
-                                a.append(buf, 0, n);
-                                if (a.unsupported() != null) {
-                                    synchronized (lock) {
-                                        notMp3 = true;
-                                        notMp3Reason = a.unsupported();
-                                        lock.notifyAll();
-                                    }
-                                    return;
-                                }
+                            int n;
+                            while ((n = src.read(buf, 0, buf.length)) >= 0) {
+                                throttleLookaheadIfMetered();
+                                checkCancelled();
+                                long writePos;
                                 synchronized (lock) {
-                                    // Wake awaitInitialProbe as soon as MP3 or PreRollProbe changes
+                                    writePos = sequentialWritten;
+                                }
+                                synchronized (out) {
+                                    out.seek(writePos);
+                                    out.write(buf, 0, n);
+                                }
+                                StreamingMp3Analyzer a;
+                                synchronized (lock) {
+                                    long prev = sequentialWritten;
+                                    sequentialWritten += n;
+                                    markCompletedBlocks(prev, sequentialWritten);
+                                    a = analyzer;
                                     lock.notifyAll();
                                 }
+                                if (a != null) {
+                                    a.append(buf, 0, n);
+                                    if (a.unsupported() != null) {
+                                        synchronized (lock) {
+                                            notMp3 = true;
+                                            notMp3Reason = a.unsupported();
+                                            lock.notifyAll();
+                                        }
+                                        return;
+                                    }
+                                    synchronized (lock) {
+                                        // Wake awaitInitialProbe as soon as MP3 or PreRollProbe changes
+                                        lock.notifyAll();
+                                    }
+                                }
+                            }
+                            synchronized (lock) {
+                                if (totalLength >= 0 && sequentialWritten != totalLength) {
+                                    throw new IOException("ended at " + sequentialWritten + " of " + totalLength);
+                                }
+                                // Mark final partial block complete
+                                if (sequentialWritten > 0) {
+                                    completeBlocks.set((int) ((sequentialWritten - 1) / BLOCK_SIZE));
+                                }
+                            }
+                            break;
+                        } finally {
+                            if (activeSource == src) {
+                                activeSource = null;
                             }
                         }
-                        synchronized (lock) {
-                            if (totalLength >= 0 && sequentialWritten != totalLength) {
-                                throw new IOException("ended at " + sequentialWritten + " of " + totalLength);
-                            }
-                            // Mark final partial block complete
-                            if (sequentialWritten > 0) {
-                                completeBlocks.set((int) ((sequentialWritten - 1) / BLOCK_SIZE));
-                            }
-                        }
-                        break;
                     } catch (StitchMismatch e) {
                         store.markHostSequentialOnly(url, e.getMessage());
                         synchronized (lock) {

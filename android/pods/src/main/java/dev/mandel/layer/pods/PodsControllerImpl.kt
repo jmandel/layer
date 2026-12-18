@@ -8,6 +8,7 @@ import android.os.Looper
 import androidx.core.content.ContextCompat
 import dev.mandel.layer.client.LayerClient
 import dev.mandel.layer.client.LayerSession
+import dev.mandel.layer.pods.backup.PodsBackup
 import dev.mandel.layer.pods.db.FeedShellInput
 import dev.mandel.layer.pods.db.PodsLocalPrefs
 import dev.mandel.layer.pods.db.PodsRepository
@@ -30,6 +31,11 @@ import dev.mandel.layer.pods.model.FeedPrefs
 import dev.mandel.layer.pods.model.FeedSortMode
 import dev.mandel.layer.pods.model.FeedViewMode
 import dev.mandel.layer.pods.model.HomeState
+import dev.mandel.layer.pods.model.LibraryExportFormat
+import dev.mandel.layer.pods.model.LibraryExportOptions
+import dev.mandel.layer.pods.model.LibraryExportResult
+import dev.mandel.layer.pods.model.LibraryExportStats
+import dev.mandel.layer.pods.model.LibraryImportResult
 import dev.mandel.layer.pods.model.PlayTarget
 import dev.mandel.layer.pods.model.PlaybackStateUi
 import dev.mandel.layer.pods.model.PlayedDownloadsStats
@@ -1532,28 +1538,172 @@ class PodsControllerImpl(
     }
 
     override fun importOpml(xmlContent: String, onResult: (Result<Int>) -> Unit) {
+        importLibrary(xmlContent) { r -> onResult(r.map { it.totalFeedsInFile }) }
+    }
+
+    override fun importFeedsTsv(tsvContent: String, onResult: (Result<Int>) -> Unit) {
+        importLibrary(tsvContent) { r -> onResult(r.map { it.totalFeedsInFile }) }
+    }
+
+    override fun getLibraryExportStats(): LibraryExportStats = repo.getLibraryExportStats()
+
+    override fun exportLibrary(
+        options: LibraryExportOptions,
+        onResult: (Result<LibraryExportResult>) -> Unit,
+    ) {
         scope.launch {
             val res = runCatching {
-                val entries = OpmlParser.parseOpml(xmlContent)
-                repo.upsertFeedShellsBatch(entries.map { FeedShellInput(it.url, it.title) })
-                val ids = entries.map { Keys.feed(it.url) }.distinct()
-                layerSync.schedulePass()
-                if (ids.isNotEmpty()) refreshFeedIds(ids)
-                ids.size
+                val now = System.currentTimeMillis()
+                val allFeeds = repo.getAllFeeds(includeArchived = true, includeDeleted = false)
+                when (options.format) {
+                    LibraryExportFormat.OPML -> {
+                        val activeFeeds = allFeeds.filter { !it.archived && it.url.isNotBlank() }
+                        val xml = PodsBackup.exportOpml(allFeeds, nowMs = now)
+                        LibraryExportResult(
+                            format = LibraryExportFormat.OPML,
+                            feedCount = activeFeeds.size,
+                            episodeCount = 0,
+                            customPrefsCount = 0,
+                            includePlaybackHistory = false,
+                            content = xml,
+                            suggestedFileName = PodsBackup.suggestedFileName(LibraryExportFormat.OPML, nowMs = now),
+                            mimeType = PodsBackup.mimeType(LibraryExportFormat.OPML),
+                        )
+                    }
+                    LibraryExportFormat.PODS_JSON -> {
+                        val defaults = repo.getShowDefaults()
+                        val displayPrefs = localPrefs.episodeDisplayPrefs
+                        val feedPrefs = repo.getAllFeedPrefs()
+                        val touchedByFeed = if (options.includePlaybackHistory) {
+                            repo.getAllTouchedEpisodesByFeed()
+                        } else {
+                            emptyMap()
+                        }
+                        val validFeedIds = allFeeds.asSequence().filter { it.url.isNotBlank() }.map { it.id }.toHashSet()
+                        val exportedPrefsCount = feedPrefs.count { (fid, p) ->
+                            fid in validFeedIds && PodsBackup.hasNonDefaultPrefs(p)
+                        }
+                        val exportedEpCount = touchedByFeed.entries
+                            .filter { it.key in validFeedIds }
+                            .sumOf { it.value.size }
+                        val json = PodsBackup.exportJson(
+                            feeds = allFeeds,
+                            showDefaults = defaults,
+                            episodeDisplayPrefs = displayPrefs,
+                            feedPrefsByFeedId = feedPrefs,
+                            touchedEpisodesByFeedId = touchedByFeed,
+                            includePlaybackHistory = options.includePlaybackHistory,
+                            nowMs = now,
+                        )
+                        LibraryExportResult(
+                            format = LibraryExportFormat.PODS_JSON,
+                            feedCount = validFeedIds.size,
+                            episodeCount = exportedEpCount,
+                            customPrefsCount = exportedPrefsCount,
+                            includePlaybackHistory = options.includePlaybackHistory,
+                            content = json,
+                            suggestedFileName = PodsBackup.suggestedFileName(LibraryExportFormat.PODS_JSON, nowMs = now),
+                            mimeType = PodsBackup.mimeType(LibraryExportFormat.PODS_JSON),
+                        )
+                    }
+                }
             }
             main.post { onResult(res) }
         }
     }
 
-    override fun importFeedsTsv(tsvContent: String, onResult: (Result<Int>) -> Unit) {
+    override fun importLibrary(
+        rawContent: String,
+        onResult: (Result<LibraryImportResult>) -> Unit,
+    ) {
         scope.launch {
             val res = runCatching {
-                val entries = OpmlParser.parseTsv(tsvContent)
-                repo.upsertFeedShellsBatch(entries.map { FeedShellInput(it.url, it.title) })
-                val ids = entries.map { Keys.feed(it.url) }.distinct()
-                layerSync.schedulePass()
-                if (ids.isNotEmpty()) refreshFeedIds(ids)
-                ids.size
+                val parsed = PodsBackup.parseAny(rawContent)
+                val now = System.currentTimeMillis()
+
+                // 1. Feeds (lossless: never removes existing feeds or clobbers active archived state)
+                val newlyAddedIds = if (parsed.feeds.isNotEmpty()) {
+                    repo.upsertImportedFeedShellsBatch(
+                        parsed.feeds.map { FeedShellInput(url = it.url, title = it.title, archived = it.archived) },
+                        now = now,
+                    )
+                } else {
+                    emptyList()
+                }
+
+                // 2. Global ShowDefaults + EpisodeDisplayPrefs
+                var defaultsUpdated = false
+                if (parsed.showDefaults != null) {
+                    val before = repo.getShowDefaults()
+                    val merged = PodsBackup.mergeShowDefaults(before, parsed.showDefaults)
+                    if (merged != before) {
+                        val saved = repo.upsertShowDefaults(merged, now = now)
+                        _showDefaults.value = saved.defaults
+                        localPrefs.playbackSpeed = saved.defaults.playbackSpeed
+                        stateCache.putShowDefaults(saved.defaults)
+                        applyEffectiveSpeedForCurrentPlayback(saved.defaults)
+                        layerSync.pushShowDefaults(before, saved.defaults, saved.timestamps)
+                        defaultsUpdated = true
+                    }
+                }
+                if (parsed.episodeDisplay != null) {
+                    val beforeDisplay = localPrefs.episodeDisplayPrefs
+                    val mergedDisplay = PodsBackup.mergeEpisodeDisplayPrefs(beforeDisplay, parsed.episodeDisplay)
+                    if (mergedDisplay != beforeDisplay) {
+                        setEpisodeDisplayPrefs(mergedDisplay)
+                        defaultsUpdated = true
+                    }
+                }
+
+                // 3. Sparse per-show FeedPrefs (lossless: never wipes local overrides when backup inherits)
+                var feedPrefsUpdated = 0
+                if (parsed.feedPrefsByFeedId.isNotEmpty()) {
+                    val existingMap = repo.getAllFeedPrefs()
+                    for ((feedId, importedPrefs) in parsed.feedPrefsByFeedId) {
+                        val prev = existingMap[feedId] ?: FeedPrefs(feedId = feedId)
+                        val merged = PodsBackup.mergeFeedPrefs(prev, importedPrefs)
+                        if (merged != prev) {
+                            repo.upsertFeedPrefs(merged, now = now)
+                            stateCache.putFeedPrefs(merged)
+                            layerSync.pushFeedPrefs(prev, merged, updatedAt = now)
+                            feedPrefsUpdated++
+                        }
+                    }
+                }
+
+                // 4. Episode playback history (lossless LWW / max-progress merge)
+                val episodesUpdated = if (parsed.episodesByFeedId.isNotEmpty()) {
+                    repo.mergeImportedEpisodesBatch(parsed.episodesByFeedId)
+                } else {
+                    0
+                }
+
+                // 5. Refresh UI summaries, Layer sync (no-op if Layer isn't installed), and background RSS
+                reloadShowDefaultsSummaryFast()
+                layerSync.schedulePass(delayMs = 0L)
+                refreshEngine.scheduleNextWake()
+
+                val unfetched = repo.getUnfetchedFeedIds(now = now).toHashSet()
+                val toRefresh = LinkedHashSet<String>()
+                for (id in newlyAddedIds) {
+                    if (id in unfetched) toRefresh += id
+                }
+                for (f in parsed.feeds) {
+                    val id = Keys.feed(f.url)
+                    if (id in unfetched) toRefresh += id
+                }
+                if (toRefresh.isNotEmpty()) {
+                    refreshFeedIds(toRefresh.toList())
+                }
+
+                LibraryImportResult(
+                    format = parsed.format,
+                    totalFeedsInFile = parsed.feeds.size,
+                    feedsAdded = newlyAddedIds.size,
+                    episodesUpdated = episodesUpdated,
+                    feedPrefsUpdated = feedPrefsUpdated,
+                    defaultsUpdated = defaultsUpdated,
+                )
             }
             main.post { onResult(res) }
         }

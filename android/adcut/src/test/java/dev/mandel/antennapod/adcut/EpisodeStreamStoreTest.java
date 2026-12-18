@@ -545,4 +545,84 @@ public class EpisodeStreamStoreTest {
             }
         }
     }
+
+    @Test
+    public void stage1ProbeDeadlineDegradesToPassAndClosesStalledSource() throws Exception {
+        CountDownLatch closed = new CountDownLatch(1);
+        EpisodeStreamStore store = new EpisodeStreamStore(tmp.newFolder(), 3, null, null);
+        EpisodeStreamStore.EpisodeStream s = store.open("https://example.test/stalled.mp3", "stalled", u -> new EpisodeStreamStore.Source() {
+            private final CountDownLatch block = new CountDownLatch(1);
+
+            @Override
+            public EpisodeStreamStore.OpenResponse open(long position, String ifRange) throws IOException {
+                try {
+                    block.await(10, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                throw new IOException("aborted");
+            }
+
+            @Override
+            public int read(byte[] b, int off, int len) {
+                return -1;
+            }
+
+            @Override
+            public void close() {
+                closed.countDown();
+                block.countDown();
+            }
+        }, 120, false);
+
+        long t0 = System.currentTimeMillis();
+        assertEquals(EpisodeStreamStore.ProbeOutcome.PASS, s.awaitInitialProbe(3_000, 250));
+        long elapsed = System.currentTimeMillis() - t0;
+        assertTrue("Stage 1 must honor hard deadline, took " + elapsed + "ms", elapsed < 1_500);
+        assertTrue("Timed-out probe must close stalled active source immediately", closed.await(2, TimeUnit.SECONDS));
+    }
+
+    @Test
+    public void cancelAbortsActiveDownloadSourceImmediately() throws Exception {
+        byte[] data = new Builder().id3("TIT2").run(PROG, AdRemoverTest.framesFor(60), 0, 129).build();
+        CountDownLatch firstChunkSent = new CountDownLatch(1);
+        CountDownLatch closed = new CountDownLatch(1);
+        EpisodeStreamStore store = new EpisodeStreamStore(tmp.newFolder(), 3, null, null);
+        EpisodeStreamStore.EpisodeStream s = store.open("https://example.test/abandon.mp3", "abandon", u -> new EpisodeStreamStore.Source() {
+            private final CountDownLatch hold = new CountDownLatch(1);
+            private boolean sentFirst;
+
+            @Override
+            public EpisodeStreamStore.OpenResponse open(long position, String ifRange) {
+                return new EpisodeStreamStore.OpenResponse(200, data.length, data.length, null, null, true, u);
+            }
+
+            @Override
+            public int read(byte[] b, int off, int len) throws IOException {
+                if (!sentFirst) {
+                    sentFirst = true;
+                    int n = Math.min(len, Math.min(65536, data.length));
+                    System.arraycopy(data, 0, b, off, n);
+                    firstChunkSent.countDown();
+                    return n;
+                }
+                try {
+                    hold.await(10, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                throw new IOException("cancelled");
+            }
+
+            @Override
+            public void close() {
+                closed.countDown();
+                hold.countDown();
+            }
+        }, 60, false);
+
+        assertTrue(firstChunkSent.await(3, TimeUnit.SECONDS));
+        s.cancel();
+        assertTrue("cancel() must close active stream source immediately", closed.await(2, TimeUnit.SECONDS));
+    }
 }

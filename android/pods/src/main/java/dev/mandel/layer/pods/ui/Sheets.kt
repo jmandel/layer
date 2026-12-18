@@ -1,5 +1,6 @@
 package dev.mandel.layer.pods.ui
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
@@ -23,6 +24,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AddToHomeScreen
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Downloading
@@ -42,12 +44,14 @@ import androidx.compose.material.icons.rounded.Archive
 import androidx.compose.material.icons.rounded.CloudDone
 import androidx.compose.material.icons.rounded.CloudOff
 import androidx.compose.material.icons.rounded.FileOpen
+import androidx.compose.material.icons.rounded.FileUpload
 import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.OfflineBolt
 import androidx.compose.material.icons.rounded.Smartphone
 import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material.icons.rounded.SyncProblem
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
@@ -57,6 +61,8 @@ import androidx.compose.material3.ListItem
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.ModalBottomSheetProperties
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SegmentedButton
@@ -109,6 +115,8 @@ import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
@@ -118,8 +126,9 @@ import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.Replay
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.SwitchDefaults
-import androidx.compose.runtime.key
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
@@ -136,6 +145,9 @@ import dev.mandel.layer.pods.model.DownloadState
 import dev.mandel.layer.pods.model.Episode
 import dev.mandel.layer.pods.model.FeedPrefs
 import dev.mandel.layer.pods.model.LayerSyncMode
+import dev.mandel.layer.pods.model.LibraryExportFormat
+import dev.mandel.layer.pods.model.LibraryExportOptions
+import dev.mandel.layer.pods.model.LibraryExportStats
 import dev.mandel.layer.pods.model.PredictiveCacheStatus
 import dev.mandel.layer.pods.model.UserAgentMode
 import dev.mandel.layer.pods.widget.PodsShortcuts
@@ -146,10 +158,16 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 @Composable
-private fun SheetItem(icon: ImageVector, title: String, detail: String? = null, tint: Color = Color.Unspecified, onClick: () -> Unit) = ListItem(
+private fun SheetItem(
+    icon: ImageVector, title: String, detail: String? = null, tint: Color = Color.Unspecified,
+    /** It opens another page of the same sheet. */
+    chevron: Boolean = false,
+    onClick: () -> Unit,
+) = ListItem(
     headlineContent = { Text(title, color = tint) },
     supportingContent = detail?.let { { Text(it) } },
     leadingContent = { Icon(icon, null, tint = if (tint == Color.Unspecified) MaterialTheme.colorScheme.onSurfaceVariant else tint) },
+    trailingContent = if (chevron) ({ Icon(Icons.Rounded.ChevronRight, null, tint = MaterialTheme.colorScheme.onSurfaceVariant) }) else null,
     colors = ListItemDefaults.colors(containerColor = Color.Transparent),
     modifier = Modifier.clickable(onClick = onClick),
 )
@@ -234,72 +252,95 @@ fun EpisodeSheet(a: Actions, opened: Episode, fromShow: Boolean, predicted: Bool
 }
 
 /**
- * The show page's one settings sheet, split by what a change reaches. "This
- * show": the five settings a show can take from the defaults or set for itself
- * (custom ones carry a rail and a reset), then its own actions. "All shows":
- * the defaults themselves and the episode display ([AllShowsDefaultsContent]).
- * The switcher stays put while the tab scrolls, so the scope is always in sight.
+ * The one sheet every settings page is drawn in, so going deeper or back swaps
+ * its content and never closes and reopens it. Back (gesture, button or ←)
+ * goes up one page; from the first page it closes the sheet. The scrim and
+ * swiping down always close it.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun ShowSettingsSheet(a: Actions, feedId: String) {
-    val state by remember(feedId) { a.c.observeShow(feedId) }
-        .collectAsState(initial = remember(feedId) { a.c.peekShow(feedId) })
-    val defaults by a.c.showDefaults.collectAsState()
-    val summary by a.c.showDefaultsSummary.collectAsState()
-    val s = state
-    var allShows by remember(feedId) { mutableStateOf(false) }
-    // A light scrim, so display changes are visible on the list behind the sheet.
+fun SettingsSheet(a: Actions, page: Overlay.SettingsPage) {
+    val sheet = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val scope = rememberCoroutineScope()
+    // A page underneath keeps its scroll position and what's expanded.
+    val saved = rememberSaveableStateHolder()
+    fun back() {
+        if (a.vm.overlayStack.size > 1) {
+            a.backOverlay()
+            saved.removeState(page.toString()) // opened again, it starts at its top
+        } else {
+            scope.launch { sheet.hide() }.invokeOnCompletion { if (!sheet.isVisible) a.dismiss() }
+        }
+    }
     ModalBottomSheet(
         onDismissRequest = { a.dismiss() },
-        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        sheetState = sheet,
+        // A light scrim, so display changes are visible on the list behind the sheet.
         scrimColor = MaterialTheme.colorScheme.scrim.copy(alpha = 0.16f),
+        // The sheet's own Back closes every page at once and may get the gesture first, so Back is all ours.
+        properties = ModalBottomSheetProperties(shouldDismissOnBackPress = false),
     ) {
-        if (s == null) { Spacer(Modifier.height(120.dp)); return@ModalBottomSheet }
-        var prefs by remember(s.prefs) { mutableStateOf(s.prefs) }
-        val effective = prefs.resolve(defaults)
-        Row(Modifier.padding(horizontal = 24.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-            Artwork(s.feed.imageUrl, s.feed.title, Modifier.size(40.dp))
-            Spacer(Modifier.width(12.dp))
-            Column(Modifier.weight(1f)) {
-                Text(s.feed.title, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Fmt.cadenceLine(s.feed, autoRefresh = effective.autoRefresh).takeIf { it.isNotBlank() }?.let {
-                    Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
-            }
-        }
-        ScopeSwitcher(allShows, prefs.customCount, summary.totalActiveShows) { if (it != allShows) { a.tick(); allShows = it } }
-        // Keyed, so each tab opens at its own top.
-        key(allShows) {
-            Column(Modifier.verticalScroll(rememberScrollState()).navigationBarsPadding().padding(bottom = 12.dp)) {
-                if (allShows) {
-                    AllShowsDefaultsContent(a, s.episodes.firstOrNull { !it.played } ?: s.episodes.firstOrNull(), s.feed.imageUrl, s.feed.title)
-                } else {
-                    ThisShowContent(a, s, prefs, defaults) { p ->
-                        if (p != prefs) { a.tick(); prefs = p; a.c.updateFeedPrefs(p) }
-                    }
+        BackHandler { back() }
+        saved.SaveableStateProvider(page.toString()) {
+            Column(Modifier.fillMaxWidth()) {
+                when (page) {
+                    is Overlay.ShowSettings -> ShowSettingsPage(a, page.feedId)
+                    is Overlay.AppSettings -> AppSettingsPage(a, page.focusSmartCache)
+                    is Overlay.GlobalDefaults -> GlobalDefaultsPage(a, page.fromFeedId, ::back)
+                    Overlay.ExportLibrary -> ExportLibraryPage(a, ::back)
                 }
             }
         }
     }
 }
 
-/** "This show · 2 custom | All shows · 79". The first segment is a little wider while it carries the count. */
+/** ← and the title of a page opened from another one. */
 @Composable
-private fun ScopeSwitcher(allShows: Boolean, customCount: Int, totalShows: Int, onPick: (Boolean) -> Unit) {
-    val colors = SegmentedButtonDefaults.colors(
-        activeContainerColor = MaterialTheme.colorScheme.primaryContainer,
-        activeContentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-        inactiveContainerColor = Color.Transparent,
-    )
-    SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
-        SegmentedButton(
-            selected = !allShows, onClick = { onPick(false) }, shape = SegmentedButtonDefaults.itemShape(0, 2), colors = colors,
-            modifier = Modifier.weight(if (customCount > 0) 1.2f else 1f),
-        ) { Text(if (customCount > 0) "This show · $customCount custom" else "This show", maxLines = 1, overflow = TextOverflow.Ellipsis) }
-        SegmentedButton(
-            selected = allShows, onClick = { onPick(true) }, shape = SegmentedButtonDefaults.itemShape(1, 2), colors = colors,
-        ) { Text(if (totalShows > 0) "All shows · ${Fmt.count(totalShows)}" else "All shows", maxLines = 1, overflow = TextOverflow.Ellipsis) }
+private fun PageHeader(title: String, onBack: () -> Unit) = Row(
+    Modifier.fillMaxWidth().padding(start = 12.dp, end = 24.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically,
+) {
+    IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, "Back") }
+    Spacer(Modifier.width(4.dp))
+    Text(title, style = MaterialTheme.typography.titleLarge)
+}
+
+/** The show, live and already there on the first frame. */
+@Composable
+private fun rememberShow(a: Actions, feedId: String): ShowDetailState? {
+    val state by remember(feedId) { a.c.observeShow(feedId) }
+        .collectAsState(initial = remember(feedId) { a.c.peekShow(feedId) })
+    return state
+}
+
+/**
+ * One show: the five settings it can take from the defaults or set for itself
+ * (custom ones carry a rail and a reset), its own actions, then the way to the
+ * defaults themselves.
+ */
+@Composable
+private fun ShowSettingsPage(a: Actions, feedId: String) {
+    val s = rememberShow(a, feedId)
+    val defaults by a.c.showDefaults.collectAsState()
+    if (s == null) { Spacer(Modifier.height(120.dp)); return }
+    var prefs by remember(s.prefs) { mutableStateOf(s.prefs) }
+    Row(Modifier.padding(start = 24.dp, end = 24.dp, top = 4.dp, bottom = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+        Artwork(s.feed.imageUrl, s.feed.title, Modifier.size(40.dp))
+        Spacer(Modifier.width(12.dp))
+        Column(Modifier.weight(1f)) {
+            Text(s.feed.title, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Fmt.cadenceLine(s.feed, autoRefresh = prefs.resolve(defaults).autoRefresh).takeIf { it.isNotBlank() }?.let {
+                Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
+    }
+    Column(Modifier.verticalScroll(rememberScrollState()).navigationBarsPadding().padding(bottom = 12.dp)) {
+        ThisShowContent(a, s, prefs, defaults) { p ->
+            if (p != prefs) { a.tick(); prefs = p; a.c.updateFeedPrefs(p) }
+        }
+        HorizontalDivider(Modifier.padding(vertical = 8.dp))
+        SheetItem(Icons.Rounded.Layers, "Defaults for all shows", Fmt.showDefaultsSummaryLine(defaults), chevron = true) {
+            a.pushOverlay(Overlay.GlobalDefaults(fromFeedId = feedId))
+        }
     }
 }
 
@@ -309,7 +350,7 @@ private fun ThisShowContent(a: Actions, s: ShowDetailState, prefs: FeedPrefs, de
     val ctx = LocalContext.current
     val feedId = s.feed.id
     val effective = prefs.resolve(defaults)
-    var advanced by remember(feedId) { mutableStateOf(false) }
+    var advanced by rememberSaveable(feedId) { mutableStateOf(false) }
     var confirmImmediateDelete by remember(feedId) { mutableStateOf(false) }
     val playedDownloads by produceState(0, feedId, s.episodes) {
         value = withContext(Dispatchers.IO) { runCatching { a.c.countPlayedDownloads(feedId) }.getOrDefault(0) }
@@ -645,14 +686,14 @@ private fun SpeedPill(speed: Float, custom: Boolean = false) = Surface(
 
 /**
  * The defaults every show follows unless it has its own setting, each with how
- * many shows that is, then the episode display. The one editor for them: a
- * show's "All shows" tab and App Settings both draw this (the caller scrolls).
+ * many shows that is, then the episode display. The one editor for them,
+ * whether opened from a show or from App Settings (the caller scrolls).
  * [sample], [feedArt] and [showTitle] feed the display preview when a show is at hand.
  *
  * Changes that reach far or delete files ask first.
  */
 @Composable
-fun AllShowsDefaultsContent(a: Actions, sample: Episode? = null, feedArt: String? = null, showTitle: String? = null) {
+private fun AllShowsDefaultsContent(a: Actions, sample: Episode? = null, feedArt: String? = null, showTitle: String? = null) {
     val defaults by a.c.showDefaults.collectAsState()
     val reach by a.c.showDefaultsSummary.collectAsState()
     val io = rememberCoroutineScope()
@@ -760,40 +801,86 @@ private fun ConfirmDialog(title: String, body: String, confirm: String, onDismis
     dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
 )
 
-/** [AllShowsDefaultsContent] on its own, from App Settings; the arrow goes back there. */
-@OptIn(ExperimentalMaterial3Api::class)
+/** [AllShowsDefaultsContent] as a page. Opened from a show, that show's next unplayed episode is the display preview. */
 @Composable
-fun GlobalDefaultsSheet(a: Actions) {
-    ModalBottomSheet(
-        onDismissRequest = { a.dismiss() }, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-        scrimColor = MaterialTheme.colorScheme.scrim.copy(alpha = 0.16f), // episode display changes show on the list behind
-    ) {
-        Row(Modifier.fillMaxWidth().padding(start = 12.dp, end = 24.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-            IconButton(onClick = { a.appSettings() }) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, "Back to settings") }
-            Spacer(Modifier.width(4.dp))
-            Text("Defaults for all shows", style = MaterialTheme.typography.titleLarge)
+private fun GlobalDefaultsPage(a: Actions, fromFeedId: String?, onBack: () -> Unit) {
+    val show = if (fromFeedId != null) rememberShow(a, fromFeedId) else null
+    val sample = show?.episodes?.let { eps -> eps.firstOrNull { !it.played } ?: eps.firstOrNull() }
+    PageHeader("Defaults for all shows", onBack)
+    Column(Modifier.verticalScroll(rememberScrollState()).navigationBarsPadding().padding(bottom = 12.dp)) {
+        AllShowsDefaultsContent(a, sample, show?.feed?.imageUrl, show?.feed?.title)
+    }
+}
+
+/** What to export: the feeds list for any podcast app, or everything Pods keeps. Then the system asks where to save it. */
+@Composable
+private fun ExportLibraryPage(a: Actions, onBack: () -> Unit) {
+    var format by rememberSaveable { mutableStateOf(LibraryExportFormat.PODS_JSON) }
+    var history by rememberSaveable { mutableStateOf(true) }
+    val stats by produceState<LibraryExportStats?>(null) {
+        value = withContext(Dispatchers.IO) { runCatching { a.c.getLibraryExportStats() }.getOrNull() }
+    }
+    val opml = format == LibraryExportFormat.OPML
+    PageHeader("Export library", onBack)
+    Column(Modifier.verticalScroll(rememberScrollState()).navigationBarsPadding().padding(bottom = 12.dp)) {
+        Column(Modifier.selectableGroup()) {
+            ExportOption(
+                "Feeds list only (OPML)", "Just your subscriptions, works in any podcast app",
+                stats?.let { Fmt.exportFeedsCount(it) }, selected = opml,
+            ) { format = LibraryExportFormat.OPML }
+            ExportOption(
+                "Full backup (JSON)", if (history) "Feeds, show settings, and listening progress" else "Feeds and show settings",
+                stats?.let { Fmt.exportBackupCount(it, history) }, selected = !opml,
+            ) { format = LibraryExportFormat.PODS_JSON }
         }
-        Column(Modifier.verticalScroll(rememberScrollState()).navigationBarsPadding().padding(bottom = 12.dp)) {
-            AllShowsDefaultsContent(a)
+        AnimatedVisibility(!opml) {
+            // Lined up with the option's text, past its radio button.
+            Box(Modifier.padding(start = 36.dp)) {
+                SwitchRow("Include playback history & positions", "", history, { a.tick(); history = it })
+            }
         }
+        Button(
+            onClick = { a.tick(); a.act.exportLibrary(LibraryExportOptions(format, includePlaybackHistory = history)) },
+            enabled = !a.vm.exporting && !(opml && stats?.activeFeedCount == 0),
+            modifier = Modifier.fillMaxWidth().padding(start = 24.dp, end = 24.dp, top = 16.dp).heightIn(min = 48.dp),
+        ) { Text(if (a.vm.exporting) "Preparing…" else "Export") }
+    }
+}
+
+/** [count] keeps its line while it's being looked up, so nothing moves when it arrives. */
+@Composable
+private fun ExportOption(title: String, detail: String, count: String?, selected: Boolean, onSelect: () -> Unit) = Row(
+    Modifier.fillMaxWidth().selectable(selected = selected, role = Role.RadioButton, onClick = onSelect)
+        .padding(horizontal = 24.dp, vertical = 12.dp),
+    verticalAlignment = Alignment.CenterVertically,
+) {
+    RadioButton(selected = selected, onClick = null)
+    Spacer(Modifier.width(16.dp))
+    Column(Modifier.weight(1f)) {
+        Text(title, style = MaterialTheme.typography.bodyLarge)
+        Text(detail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text(
+            count ?: " ", style = MaterialTheme.typography.bodySmall,
+            color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+        )
     }
 }
 
 /**
- * App Settings sheet (opened from the Home top-row Settings button or For You's Smart Cache pill):
- * Feeds & Library first (Defaults for all shows, Add feed by URL, Import OPML, Archived shows, Downloads while there are any), then Smart Cache
- * (Charging + Wi-Fi), then quiet Layer sync status (action only when access needed or errored).
+ * App Settings (opened from the Home top-row Settings button or For You's Smart Cache pill):
+ * Feeds & Library first (Defaults for all shows, Add feed by URL, Export and Import library, Archived shows,
+ * Downloads while there are any), then Smart Cache (Charging + Wi-Fi), then quiet Layer sync status
+ * (action only when access needed or errored).
  */
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun AppSettingsSheet(a: Actions, focusSmartCache: Boolean = false) {
+private fun AppSettingsPage(a: Actions, focusSmartCache: Boolean) {
     val home by a.c.homeState.collectAsState()
     val predictions by a.c.predictionsState.collectAsState()
     val defaults by a.c.showDefaults.collectAsState()
     val now = rememberMinute()
     val scrollState = rememberScrollState()
     var smartCacheY by remember { mutableIntStateOf(0) }
-    var scrolledToCache by remember(focusSmartCache) { mutableStateOf(false) }
+    var scrolledToCache by rememberSaveable(focusSmartCache) { mutableStateOf(false) }
 
     LaunchedEffect(focusSmartCache, smartCacheY) {
         if (focusSmartCache && !scrolledToCache && smartCacheY > 0) {
@@ -802,63 +889,64 @@ fun AppSettingsSheet(a: Actions, focusSmartCache: Boolean = false) {
         }
     }
 
-    ModalBottomSheet(onDismissRequest = { a.dismiss() }, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
-        Column(Modifier.navigationBarsPadding().padding(bottom = 12.dp).verticalScroll(scrollState)) {
-            Text("Settings", style = MaterialTheme.typography.titleLarge, modifier = Modifier.padding(horizontal = 24.dp, vertical = 4.dp))
+    Column(Modifier.navigationBarsPadding().padding(bottom = 12.dp).verticalScroll(scrollState)) {
+        Text("Settings", style = MaterialTheme.typography.titleLarge, modifier = Modifier.padding(horizontal = 24.dp, vertical = 4.dp))
 
-            // 1. Feeds & Library
+        // 1. Feeds & Library
+        Text(
+            "Feeds & library",
+            style = MaterialTheme.typography.labelLarge,
+            color = MaterialTheme.colorScheme.primary,
+            modifier = Modifier.padding(start = 24.dp, end = 24.dp, top = 8.dp, bottom = 2.dp),
+        )
+        SheetItem(Icons.Rounded.Layers, "Defaults for all shows", Fmt.showDefaultsSummaryLine(defaults), chevron = true) {
+            a.pushOverlay(Overlay.GlobalDefaults())
+        }
+        SheetItem(Icons.Rounded.Link, "Add feed by URL", "Paste an RSS or podcast feed address") {
+            a.vm.overlay = Overlay.AddByUrl
+        }
+        SheetItem(Icons.Rounded.FileUpload, "Export library", "Feeds list or full backup", chevron = true) {
+            a.pushOverlay(Overlay.ExportLibrary)
+        }
+        SheetItem(Icons.Rounded.FileOpen, "Import library", "Feeds, settings, or OPML file") {
+            a.dismiss()
+            a.act.startLibraryImport()
+        }
+        SheetItem(
+            Icons.Rounded.Archive,
+            "Archived shows",
+            if (home.archivedCount > 0) "${Fmt.count(home.archivedCount)} archived" else "None archived",
+        ) {
+            a.dismiss()
+            a.vm.openArchived()
+        }
+        DownloadsItem(a)
+
+        HorizontalDivider(Modifier.padding(vertical = 8.dp))
+
+        // 2. Smart Cache (Charging + Wi-Fi)
+        Column(Modifier.onGloballyPositioned { smartCacheY = it.positionInParent().y.toInt() }) {
+            SmartCacheSection(a, predictions.cacheStatus)
+        }
+
+        HorizontalDivider(Modifier.padding(vertical = 8.dp))
+
+        // 3. Quiet Layer sync status (action ONLY when access isn't granted or sync errored/stale)
+        LayerSyncStatusRow(a, home.sync, now)
+
+        Row(
+            Modifier.fillMaxWidth().padding(start = 24.dp, end = 12.dp, top = 4.dp, bottom = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
             Text(
-                "Feeds & library",
-                style = MaterialTheme.typography.labelLarge,
-                color = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.padding(start = 24.dp, end = 24.dp, top = 8.dp, bottom = 2.dp),
+                "Version ${BuildConfig.VERSION_NAME}",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.weight(1f),
             )
-            SheetItem(Icons.Rounded.Layers, "Defaults for all shows", Fmt.showDefaultsSummaryLine(defaults)) {
-                a.vm.overlay = Overlay.GlobalDefaults
-            }
-            SheetItem(Icons.Rounded.Link, "Add feed by URL", "Paste an RSS or podcast feed address") {
-                a.vm.overlay = Overlay.AddByUrl
-            }
-            SheetItem(Icons.Rounded.FileOpen, "Import OPML", "Import shows from another podcast app") {
-                a.dismiss()
-                a.act.startOpmlImport()
-            }
-            SheetItem(
-                Icons.Rounded.Archive,
-                "Archived shows",
-                if (home.archivedCount > 0) "${Fmt.count(home.archivedCount)} archived" else "None archived",
-            ) {
-                a.dismiss()
-                a.vm.openArchived()
-            }
-            DownloadsItem(a)
-
-            HorizontalDivider(Modifier.padding(vertical = 8.dp))
-
-            // 2. Smart Cache (Charging + Wi-Fi)
-            Column(Modifier.onGloballyPositioned { smartCacheY = it.positionInParent().y.toInt() }) {
-                SmartCacheSection(a, predictions.cacheStatus)
-            }
-
-            HorizontalDivider(Modifier.padding(vertical = 8.dp))
-
-            // 3. Quiet Layer sync status (action ONLY when access isn't granted or sync errored/stale)
-            LayerSyncStatusRow(a, home.sync, now)
-
-            Row(
-                Modifier.fillMaxWidth().padding(start = 24.dp, end = 12.dp, top = 4.dp, bottom = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    "Version ${BuildConfig.VERSION_NAME}",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.weight(1f),
-                )
-                if (home.sync.mode != LayerSyncMode.STANDALONE) {
-                    TextButton(onClick = { a.dismiss(); a.act.openTrash() }) {
-                        Text("Trash")
-                    }
+            if (home.sync.mode != LayerSyncMode.STANDALONE) {
+                TextButton(onClick = { a.dismiss(); a.act.openTrash() }) {
+                    Text("Trash")
                 }
             }
         }

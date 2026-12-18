@@ -88,7 +88,10 @@ class Actions(val act: MainActivity, private val clearFocus: () -> Unit, private
     /** Unfolded, the search field you tapped from stays on screen; drop its keyboard so it doesn't cover what just opened. */
     private fun leaveField() { if (vm.split) clearFocus() }
     fun episodeSheet(ep: Episode, fromShow: Boolean, predicted: Boolean = false) { haptic(); vm.overlay = Overlay.EpisodeActions(ep, fromShow, predicted) }
-    fun appSettings(focusSmartCache: Boolean = false) { vm.overlay = Overlay.AppSettings(focusSmartCache) }
+    fun appSettings(focusSmartCache: Boolean = false) { vm.openOverlay(Overlay.AppSettings(focusSmartCache)) }
+    /** Open a page on top of the current one; [backOverlay] returns here. */
+    fun pushOverlay(o: Overlay) = vm.pushOverlay(o)
+    fun backOverlay() { vm.popOverlay() }
 
     /** Lossless single-episode Mark played / unplayed with snapshot Undo (C5). */
     fun markPlayed(ep: Episode, played: Boolean) {
@@ -130,8 +133,9 @@ class Actions(val act: MainActivity, private val clearFocus: () -> Unit, private
         c.pinDownload(ep.feedId, ep.id)
         snack("Kept · Smart Cache won't remove it")
     }
-    fun showSettings(feedId: String) { vm.overlay = Overlay.ShowSettings(feedId) }
-    fun dismiss() { vm.overlay = null }
+    fun showSettings(feedId: String) { vm.openOverlay(Overlay.ShowSettings(feedId)) }
+    /** Close whatever is over the screen, however many pages deep. */
+    fun dismiss() = vm.dismissOverlays()
     fun snack(text: String, action: String? = null, onAction: (() -> Unit)? = null) { vm.snack = Snack(text, action, onAction) }
     fun tick() = haptic()
 }
@@ -260,9 +264,8 @@ fun PodsRoot(act: MainActivity) {
         Overlay.SpeedPicker -> SpeedOverlay(a)
         Overlay.Downloads -> DownloadsSheet(a)
         is Overlay.EpisodeActions -> EpisodeSheet(a, o.episode, o.fromShow, o.predicted)
-        is Overlay.ShowSettings -> ShowSettingsSheet(a, o.feedId)
-        is Overlay.AppSettings -> AppSettingsSheet(a, o.focusSmartCache)
-        Overlay.GlobalDefaults -> GlobalDefaultsSheet(a)
+        // One branch for every settings page: the sheet stays up while its pages change.
+        is Overlay.SettingsPage -> SettingsSheet(a, o)
         Overlay.AddByUrl -> AddByUrlDialog(a)
         is Overlay.ConfirmDownload -> ConfirmDownloadDialog(a, o)
     }

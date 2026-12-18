@@ -138,6 +138,11 @@ interface PodsController {
     fun importOpml(xmlContent: String, onResult: (Result<Int>) -> Unit = {})
     fun importFeedsTsv(tsvContent: String, onResult: (Result<Int>) -> Unit = {})
 
+    // Library Export & Import (works identically with or without Layer)
+    fun getLibraryExportStats(): LibraryExportStats = LibraryExportStats()
+    fun exportLibrary(options: LibraryExportOptions, onResult: (Result<LibraryExportResult>) -> Unit) {}
+    fun importLibrary(rawContent: String, onResult: (Result<LibraryImportResult>) -> Unit) {}
+
     // Layer Sync & Trash
     fun requestLayerAccess()
     /** Background-thread check: true if Layer already grants `antennapod.` access (no prompt needed). */

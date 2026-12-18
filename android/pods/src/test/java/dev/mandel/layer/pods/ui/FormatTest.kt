@@ -15,6 +15,10 @@ import dev.mandel.layer.pods.model.HomeState
 import dev.mandel.layer.pods.model.LayerSyncMode
 import dev.mandel.layer.pods.model.PlaybackStateUi
 import dev.mandel.layer.pods.model.LayerSyncState
+import dev.mandel.layer.pods.model.LibraryExportFormat
+import dev.mandel.layer.pods.model.LibraryExportResult
+import dev.mandel.layer.pods.model.LibraryExportStats
+import dev.mandel.layer.pods.model.LibraryImportResult
 import dev.mandel.layer.pods.model.PredictedEpisode
 import dev.mandel.layer.pods.model.PredictiveCacheStatus
 import dev.mandel.layer.pods.model.RefreshProgress
@@ -683,6 +687,34 @@ class FormatTest {
         assertEquals("Updates paused · 155 eps", Fmt.cadenceLine(f, autoRefresh = false))
         assertEquals(ShowBody.EMPTY, Fmt.showBody(episodes = 0, refreshing = false, fetchedAt = 0L, error = "Timeout", episodesLoaded = true, autoRefresh = false))
         assertEquals(ShowBody.LIST, Fmt.showBody(episodes = 155, refreshing = false, fetchedAt = 0L, error = "Timeout", episodesLoaded = true, autoRefresh = false))
+    }
+
+    @Test fun exportCountsAndMessages() {
+        val stats = LibraryExportStats(activeFeedCount = 79, touchedEpisodeCount = 412)
+        assertEquals("79 shows", Fmt.exportFeedsCount(stats))
+        assertEquals("79 shows · 412 episodes of history", Fmt.exportBackupCount(stats, includeHistory = true))
+        assertEquals("79 shows", Fmt.exportBackupCount(stats, includeHistory = false))
+        assertEquals("82 shows (3 archived)", Fmt.exportBackupCount(stats.copy(archivedFeedCount = 3), includeHistory = false))
+
+        val backup = LibraryExportResult(
+            format = LibraryExportFormat.PODS_JSON, feedCount = 79, episodeCount = 412, customPrefsCount = 2,
+            includePlaybackHistory = true, content = "{}", suggestedFileName = "b.pods.json", mimeType = "application/json",
+        )
+        assertEquals("Backed up 79 shows · 412 episodes of history", Fmt.exportResultMessage(backup))
+        assertEquals("Backed up 79 shows and settings", Fmt.exportResultMessage(backup.copy(episodeCount = 0, includePlaybackHistory = false)))
+        assertEquals("Exported 1 show", Fmt.exportResultMessage(backup.copy(format = LibraryExportFormat.OPML, feedCount = 1)))
+    }
+
+    @Test fun importMessageSaysWhatChanged() {
+        val none = LibraryImportResult(
+            format = LibraryExportFormat.PODS_JSON, totalFeedsInFile = 79, feedsAdded = 0,
+            episodesUpdated = 0, feedPrefsUpdated = 0, defaultsUpdated = false,
+        )
+        assertEquals("Added 12 shows · Updated 40 episodes and settings", Fmt.importResultMessage(none.copy(feedsAdded = 12, episodesUpdated = 40, feedPrefsUpdated = 2)))
+        assertEquals("Added 1 show", Fmt.importResultMessage(none.copy(feedsAdded = 1)))
+        assertEquals("Updated settings", Fmt.importResultMessage(none.copy(defaultsUpdated = true)))
+        assertEquals("Nothing new in that file", Fmt.importResultMessage(none))
+        assertEquals("No shows in that file", Fmt.importResultMessage(none.copy(totalFeedsInFile = 0)))
     }
 
     @Test fun showDefaultsReachSummaryAndConfirmationsFormatCleanly() {

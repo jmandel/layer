@@ -69,7 +69,10 @@ class PodsApp : Application(), PodsController.Provider {
             .followSslRedirects(true)
             .build()
 
-        adCutEngine = AdCutPlaybackEngine(this, httpClient)
+        adCutEngine = AdCutPlaybackEngine(
+            context = this,
+            httpClient = AdCutPlaybackEngine.newStreamingHttpClient(httpClient),
+        )
 
         downloader = EpisodeDownloader(
             context = this,

@@ -531,8 +531,8 @@ private fun Welcome(a: Actions, home: HomeState, modifier: Modifier = Modifier) 
         Text("Add by URL")
     }
     Spacer(Modifier.height(10.dp))
-    OutlinedButton(onClick = { a.act.startOpmlImport() }, modifier = buttonModifier) {
-        Text("Import OPML")
+    OutlinedButton(onClick = { a.act.startLibraryImport() }, modifier = buttonModifier) {
+        Text("Import library")
     }
     if (home.archivedCount > 0) {
         Spacer(Modifier.height(6.dp))

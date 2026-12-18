@@ -4,6 +4,9 @@ import android.content.ContentValues
 import android.content.Context
 import android.database.Cursor
 import android.database.sqlite.SQLiteDatabase
+import dev.mandel.layer.pods.backup.BackupEpisode
+import dev.mandel.layer.pods.backup.LocalEpisodeState
+import dev.mandel.layer.pods.backup.PodsBackup
 import dev.mandel.layer.pods.download.CachePlanner
 import dev.mandel.layer.pods.model.AutoDeletePolicy
 import dev.mandel.layer.pods.model.Chapter
@@ -13,6 +16,7 @@ import dev.mandel.layer.pods.model.EffectiveFeedPrefs
 import dev.mandel.layer.pods.model.Episode
 import dev.mandel.layer.pods.model.Feed
 import dev.mandel.layer.pods.model.FeedPrefs
+import dev.mandel.layer.pods.model.LibraryExportStats
 import dev.mandel.layer.pods.model.PlayedDownloadsStats
 import dev.mandel.layer.pods.model.PlayedUndoSnapshot
 import dev.mandel.layer.pods.model.PredictedEpisode
@@ -127,6 +131,72 @@ class PodsRepository(private val helper: PodsDbHelper) {
         }
         notifyTables(TABLE_FEEDS)
         return getFeed(id)!!
+    }
+
+    /**
+     * Lossless batch upsert for library import (OPML / `.pods.json`):
+     * - Never deletes existing feeds.
+     * - Preserves `archived` and RSS-populated `title` for feeds that already exist locally and are not deleted.
+     * - Returns IDs of feeds that were newly added or restored from soft-deleted state.
+     */
+    fun upsertImportedFeedShellsBatch(
+        inputs: List<FeedShellInput>,
+        now: Long = System.currentTimeMillis(),
+    ): List<String> {
+        if (inputs.isEmpty()) return emptyList()
+        val newlyAdded = mutableListOf<String>()
+        synchronized(writeLock) {
+            val d = db()
+            d.beginTransactionNonExclusive()
+            try {
+                for (input in inputs) {
+                    val id = Keys.feed(input.url)
+                    var existingTitle: String? = null
+                    var existingUrl: String? = null
+                    var existingDeleted = 0
+                    var exists = false
+                    d.rawQuery("SELECT url, title, deleted FROM feeds WHERE id = ?", arrayOf(id)).use { c ->
+                        if (c.moveToFirst()) {
+                            exists = true
+                            existingUrl = c.getString(0)
+                            existingTitle = c.getString(1)
+                            existingDeleted = c.getInt(2)
+                        }
+                    }
+                    if (!exists) {
+                        val cv = ContentValues().apply {
+                            put("id", id)
+                            put("url", input.url)
+                            put("title", input.title.ifBlank { input.url })
+                            put("archived", if (input.archived) 1 else 0)
+                            put("deleted", 0)
+                            put("added_at", now)
+                            put("next_check_at", now)
+                        }
+                        d.insertWithOnConflict("feeds", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+                        newlyAdded += id
+                    } else {
+                        val cv = ContentValues()
+                        if (existingTitle.isNullOrBlank() || existingTitle == existingUrl) {
+                            cv.put("title", input.title.ifBlank { input.url })
+                        }
+                        if (existingDeleted != 0) {
+                            cv.put("deleted", 0)
+                            cv.put("archived", if (input.archived) 1 else 0)
+                            newlyAdded += id
+                        }
+                        if (cv.size() > 0) {
+                            d.update("feeds", cv, "id = ?", arrayOf(id))
+                        }
+                    }
+                }
+                d.setTransactionSuccessful()
+            } finally {
+                d.endTransaction()
+            }
+        }
+        notifyTables(TABLE_FEEDS)
+        return newlyAdded
     }
 
     /**
@@ -918,6 +988,226 @@ class PodsRepository(private val helper: PodsDbHelper) {
             orderBy = "e.played_at DESC",
             limit = null,
         )
+
+    /** Returns all touched (played or in-progress) episodes grouped by feedId across non-deleted feeds. */
+    fun getAllTouchedEpisodesByFeed(): Map<String, List<Episode>> {
+        val eps = queryEpisodesLocked(
+            where = "f.deleted = 0 AND (e.played = 1 OR e.position_ms > 0 OR e.played_at > 0 OR e.completed_at > 0)",
+            args = emptyArray(),
+            orderBy = "e.feed_id ASC, e.played_at DESC, e.published_at DESC",
+            limit = null,
+        )
+        return eps.groupBy { it.feedId }
+    }
+
+    /** Fast summary counts for the Export Library chooser sheet. */
+    fun getLibraryExportStats(): LibraryExportStats {
+        val db = rdb()
+        var active = 0
+        var archived = 0
+        db.rawQuery(
+            """
+            SELECT
+                SUM(CASE WHEN archived = 0 THEN 1 ELSE 0 END),
+                SUM(CASE WHEN archived != 0 THEN 1 ELSE 0 END)
+            FROM feeds WHERE deleted = 0
+            """.trimIndent(),
+            null,
+        ).use { c ->
+            if (c.moveToFirst()) {
+                active = c.getInt(0)
+                archived = c.getInt(1)
+            }
+        }
+        val customPrefs = db.rawQuery(
+            """
+            SELECT COUNT(*) FROM feed_prefs p
+            INNER JOIN feeds f ON f.id = p.feed_id
+            WHERE f.deleted = 0
+              AND (p.auto_refresh IS NOT NULL OR p.auto_download IS NOT NULL OR p.keep_count IS NOT NULL
+                   OR p.auto_delete_policy IS NOT NULL OR p.remove_ads IS NOT NULL OR p.playback_speed IS NOT NULL
+                   OR (p.user_agent IS NOT NULL AND p.user_agent != 'auto') OR p.pinned_exact_wake != 0)
+            """.trimIndent(),
+            null,
+        ).use { c -> if (c.moveToFirst()) c.getInt(0) else 0 }
+        val touchedEps = db.rawQuery(
+            """
+            SELECT COUNT(*) FROM episodes e
+            INNER JOIN feeds f ON f.id = e.feed_id
+            WHERE f.deleted = 0
+              AND (e.played = 1 OR e.position_ms > 0 OR e.played_at > 0 OR e.completed_at > 0)
+            """.trimIndent(),
+            null,
+        ).use { c -> if (c.moveToFirst()) c.getInt(0) else 0 }
+        return LibraryExportStats(
+            activeFeedCount = active,
+            archivedFeedCount = archived,
+            customPrefsCount = customPrefs,
+            touchedEpisodeCount = touchedEps,
+        )
+    }
+
+    /**
+     * Losslessly merges imported playback history from a `.pods.json` backup into SQLite.
+     * Matches existing episodes by canonical [Keys.episode] ID, explicit ID, `guid`, or `media_url`,
+     * and applies [PodsBackup.mergeEpisodeState] so newer local progress is never regressed.
+     *
+     * @return number of episodes inserted or updated.
+     */
+    fun mergeImportedEpisodesBatch(
+        episodesByFeedId: Map<String, List<BackupEpisode>>,
+    ): Int {
+        if (episodesByFeedId.isEmpty()) return 0
+        var updatedCount = 0
+        synchronized(writeLock) {
+            val d = db()
+            d.beginTransactionNonExclusive()
+            try {
+                for ((feedId, importedList) in episodesByFeedId) {
+                    if (importedList.isEmpty()) continue
+                    val showTitle = d.rawQuery("SELECT title FROM feeds WHERE id = ?", arrayOf(feedId)).use {
+                        if (it.moveToFirst()) it.getString(0) else ""
+                    }
+                    val byId = HashMap<String, LocalEpisodeState>()
+                    val byGuid = HashMap<String, String>()
+                    val byMediaUrl = HashMap<String, String>()
+                    d.rawQuery(
+                        """
+                        SELECT id, guid, media_url, title, published_at, played, played_at, completed_at,
+                               position_ms, duration_ms, programme_duration_ms
+                        FROM episodes WHERE feed_id = ?
+                        """.trimIndent(),
+                        arrayOf(feedId),
+                    ).use { c ->
+                        while (c.moveToNext()) {
+                            val id = c.getString(0)
+                            val guid = c.getString(1)?.takeIf { it.isNotBlank() }
+                            val mediaUrl = c.getString(2).orEmpty()
+                            val dur = c.getLong(10).takeIf { it > 0L } ?: c.getLong(9)
+                            val st = LocalEpisodeState(
+                                id = id,
+                                guid = guid,
+                                mediaUrl = mediaUrl,
+                                title = c.getString(3).orEmpty(),
+                                publishedAt = c.getLong(4),
+                                played = c.getInt(5) != 0,
+                                playedAt = c.getLong(6),
+                                completedAt = c.getLong(7),
+                                positionMs = c.getLong(8),
+                                durationMs = dur,
+                            )
+                            byId[id] = st
+                            if (guid != null) byGuid.putIfAbsent(guid, id)
+                            if (mediaUrl.isNotBlank()) byMediaUrl.putIfAbsent(mediaUrl, id)
+                        }
+                    }
+
+                    var maxPlayedAt = 0L
+                    for (imp in importedList) {
+                        val canonicalId = imp.resolveId() ?: continue
+                        val matchedId = when {
+                            canonicalId in byId -> canonicalId
+                            !imp.id.isNullOrBlank() && imp.id in byId -> imp.id
+                            !imp.guid.isNullOrBlank() && imp.guid in byGuid -> byGuid.getValue(imp.guid)
+                            imp.mediaUrl.isNotBlank() && imp.mediaUrl in byMediaUrl -> byMediaUrl.getValue(imp.mediaUrl)
+                            else -> null
+                        }
+                        val local = matchedId?.let { byId[it] }
+                        val merged = PodsBackup.mergeEpisodeState(local, imp)
+                        if (local != null) {
+                            val cv = ContentValues().apply {
+                                if (merged.changed) {
+                                    put("played", if (merged.played) 1 else 0)
+                                    put("played_at", merged.playedAt)
+                                    put("completed_at", merged.completedAt)
+                                    put("position_ms", merged.positionMs)
+                                    if (merged.durationMs > 0L && local.durationMs <= 0L) {
+                                        put("duration_ms", merged.durationMs)
+                                    }
+                                }
+                                if (local.guid.isNullOrBlank() && !imp.guid.isNullOrBlank()) {
+                                    put("guid", imp.guid)
+                                }
+                                if (local.mediaUrl.isBlank() && imp.mediaUrl.isNotBlank()) {
+                                    put("media_url", imp.mediaUrl)
+                                }
+                                if ((local.title.isBlank() || local.title == "Archived episode") && imp.title.isNotBlank()) {
+                                    put("title", imp.title)
+                                }
+                                if (local.publishedAt == 0L && imp.publishedAt > 0L) {
+                                    put("published_at", imp.publishedAt)
+                                }
+                            }
+                            if (cv.size() > 0) {
+                                d.update("episodes", cv, "feed_id = ? AND id = ?", arrayOf(feedId, local.id))
+                            }
+                            if (merged.changed) {
+                                updatedCount++
+                                byId[local.id] = local.copy(
+                                    played = merged.played,
+                                    playedAt = merged.playedAt,
+                                    completedAt = merged.completedAt,
+                                    positionMs = merged.positionMs,
+                                    durationMs = merged.durationMs,
+                                )
+                            }
+                            if (merged.playedAt > maxPlayedAt) maxPlayedAt = merged.playedAt
+                        } else {
+                            val resolvedTitle = imp.title.ifBlank { "Archived episode" }
+                            val cv = ContentValues().apply {
+                                put("feed_id", feedId)
+                                put("id", canonicalId)
+                                if (!imp.guid.isNullOrBlank()) put("guid", imp.guid)
+                                put("media_url", imp.mediaUrl)
+                                put("title", resolvedTitle)
+                                put("published_at", imp.publishedAt)
+                                put("duration_ms", merged.durationMs)
+                                put("position_ms", merged.positionMs)
+                                put("played", if (merged.played) 1 else 0)
+                                put("played_at", merged.playedAt)
+                                put("completed_at", merged.completedAt)
+                                put("download_origin", DownloadOrigin.NONE.wire)
+                            }
+                            d.insertWithOnConflict("episodes", null, cv, SQLiteDatabase.CONFLICT_IGNORE)
+                            if (imp.title.isNotBlank()) {
+                                upsertFtsLocked(d, feedId, canonicalId, resolvedTitle, "", showTitle)
+                            }
+                            byId[canonicalId] = LocalEpisodeState(
+                                id = canonicalId,
+                                guid = imp.guid,
+                                mediaUrl = imp.mediaUrl,
+                                title = resolvedTitle,
+                                publishedAt = imp.publishedAt,
+                                played = merged.played,
+                                playedAt = merged.playedAt,
+                                completedAt = merged.completedAt,
+                                positionMs = merged.positionMs,
+                                durationMs = merged.durationMs,
+                            )
+                            if (!imp.guid.isNullOrBlank()) byGuid.putIfAbsent(imp.guid, canonicalId)
+                            if (imp.mediaUrl.isNotBlank()) byMediaUrl.putIfAbsent(imp.mediaUrl, canonicalId)
+                            updatedCount++
+                            if (merged.playedAt > maxPlayedAt) maxPlayedAt = merged.playedAt
+                        }
+                    }
+
+                    if (maxPlayedAt > 0L) {
+                        d.execSQL(
+                            "UPDATE feeds SET last_listen_at = MAX(last_listen_at, ?) WHERE id = ?",
+                            arrayOf<Any>(maxPlayedAt, feedId),
+                        )
+                    }
+                }
+                d.setTransactionSuccessful()
+            } finally {
+                d.endTransaction()
+            }
+        }
+        if (updatedCount > 0) {
+            notifyTables(TABLE_EPISODES, TABLE_FEEDS)
+        }
+        return updatedCount
+    }
 
     fun upsertLayerEpisodeState(
         feedId: String,

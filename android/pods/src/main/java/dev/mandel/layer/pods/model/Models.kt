@@ -533,3 +533,42 @@ data class DeleteDownloadsResult(
     val skippedPlayingCount: Int = 0,
     val message: String? = null,
 )
+
+enum class LibraryExportFormat {
+    OPML,
+    PODS_JSON,
+}
+
+data class LibraryExportOptions(
+    val format: LibraryExportFormat,
+    val includePlaybackHistory: Boolean = true,
+)
+
+data class LibraryExportStats(
+    val activeFeedCount: Int = 0,
+    val archivedFeedCount: Int = 0,
+    val customPrefsCount: Int = 0,
+    val touchedEpisodeCount: Int = 0,
+) {
+    val totalFeedCount: Int get() = activeFeedCount + archivedFeedCount
+}
+
+data class LibraryExportResult(
+    val format: LibraryExportFormat,
+    val feedCount: Int,
+    val episodeCount: Int,
+    val customPrefsCount: Int,
+    val includePlaybackHistory: Boolean,
+    val content: String,
+    val suggestedFileName: String,
+    val mimeType: String,
+)
+
+data class LibraryImportResult(
+    val format: LibraryExportFormat,
+    val totalFeedsInFile: Int,
+    val feedsAdded: Int,
+    val episodesUpdated: Int,
+    val feedPrefsUpdated: Int,
+    val defaultsUpdated: Boolean,
+)

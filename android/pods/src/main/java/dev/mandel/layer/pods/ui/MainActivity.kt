@@ -16,6 +16,8 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import dev.mandel.layer.client.LayerSession
 import dev.mandel.layer.pods.BuildConfig
+import dev.mandel.layer.pods.model.LibraryExportFormat
+import dev.mandel.layer.pods.model.LibraryExportOptions
 import dev.mandel.layer.pods.model.PlayTarget
 import dev.mandel.layer.pods.model.PodsController
 import dev.mandel.layer.pods.widget.PodsShortcuts
@@ -35,9 +37,11 @@ class MainActivity : ComponentActivity() {
     private val main = Handler(Looper.getMainLooper())
     private val io = Executors.newSingleThreadExecutor()
 
-    private val pickOpml = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+    private val pickLibrary = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         uri?.let { importFile(it) }
     }
+    private val saveOpml = registerForActivityResult(ActivityResultContracts.CreateDocument("text/x-opml")) { saveExport(it) }
+    private val saveBackup = registerForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { saveExport(it) }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
@@ -104,8 +108,9 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    fun startOpmlImport() = runCatching {
-        pickOpml.launch(arrayOf("text/x-opml", "text/xml", "application/xml", "text/plain", "text/tab-separated-values", "*/*"))
+    /** A Pods backup, OPML or feeds.tsv. Which one is read from the content, since files are rarely labelled right. */
+    fun startLibraryImport() = runCatching {
+        pickLibrary.launch(arrayOf("application/json", "text/x-opml", "text/xml", "application/xml", "text/plain", "text/tab-separated-values", "*/*"))
     }.onFailure { vm.snack = Snack("No file picker available") }
 
     private fun importFile(uri: Uri) = io.execute {
@@ -114,12 +119,45 @@ class MainActivity : ComponentActivity() {
         importText(text)
     }
 
-    private fun importText(text: String) {
-        val done: (Result<Int>) -> Unit = { r ->
-            main.post { vm.snack = Snack(r.fold({ n -> if (n == 1) "Added 1 show" else "Added $n shows" }, { "Import failed: ${it.message}" })) }
+    private fun importText(text: String) = controller.importLibrary(text) { r ->
+        runOnUiThread { vm.snack = Snack(r.fold({ Fmt.importResultMessage(it) }, { "Import failed: ${it.message}" })) }
+    }
+
+    /** Prepares the export, then asks where to save it ([saveExport]). The sheet stays up, so cancelling returns to it. */
+    fun exportLibrary(options: LibraryExportOptions) {
+        if (vm.exporting) return
+        vm.exporting = true
+        controller.exportLibrary(options) { r ->
+            runOnUiThread {
+                vm.exporting = false
+                r.onSuccess { export ->
+                    vm.pendingExport = export
+                    val picker = if (export.format == LibraryExportFormat.OPML) saveOpml else saveBackup
+                    runCatching { picker.launch(export.suggestedFileName) }.onFailure {
+                        vm.pendingExport = null
+                        exportDone("No file picker available")
+                    }
+                }.onFailure { exportDone("Export failed: ${it.message}") }
+            }
         }
-        // OPML is XML; a feeds.tsv (title<TAB>url…) is the other accepted shape.
-        if (text.trimStart().startsWith("<")) controller.importOpml(text, done) else controller.importFeedsTsv(text, done)
+    }
+
+    private fun saveExport(uri: Uri?) {
+        val export = vm.pendingExport
+        vm.pendingExport = null
+        if (uri == null) return
+        // The system closed Pods while the picker was open.
+        if (export == null) { exportDone("Export didn't finish · Try again"); return }
+        io.execute {
+            val r = runCatching { contentResolver.openOutputStream(uri, "wt")!!.use { it.write(export.content.encodeToByteArray()) } }
+            runOnUiThread { exportDone(r.fold({ Fmt.exportResultMessage(export) }, { "Couldn't save that file: ${it.message}" })) }
+        }
+    }
+
+    /** The sheet would cover the snackbar, so it closes first. */
+    private fun exportDone(message: String) {
+        vm.dismissOverlays()
+        vm.snack = Snack(message)
     }
 
     /** Layer: ask for the shared antennapod.* namespace, then take the user to approve it. */
@@ -149,13 +187,13 @@ class MainActivity : ComponentActivity() {
         .onFailure { vm.snack = Snack("Couldn't open Trash") }
 
     /**
-     * Debug builds: a feeds file pushed to `files/import-feeds.{tsv,opml}`
-     * (adb push + run-as cp) is imported once, for emulator testing without Layer.
+     * Debug builds: a file pushed to `files/import-feeds.{tsv,opml}` or
+     * `files/import-backup.pods.json` (adb push + run-as cp) is imported once, for emulator testing without Layer.
      */
     private fun debugImport() {
         if (!BuildConfig.DEBUG) return
         io.execute {
-            for (name in listOf("import-feeds.tsv", "import-feeds.opml")) {
+            for (name in listOf("import-feeds.tsv", "import-feeds.opml", "import-backup.pods.json")) {
                 val f = File(filesDir, name)
                 if (!f.exists()) continue
                 val text = runCatching { f.readText() }.getOrNull() ?: continue

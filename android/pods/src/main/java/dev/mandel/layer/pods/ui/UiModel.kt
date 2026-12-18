@@ -9,6 +9,7 @@ import androidx.compose.runtime.setValue
 import androidx.lifecycle.ViewModel
 import dev.mandel.layer.pods.model.Episode
 import dev.mandel.layer.pods.model.FeedSortMode
+import dev.mandel.layer.pods.model.LibraryExportResult
 import dev.mandel.layer.pods.model.SearchFilter
 import kotlinx.coroutines.flow.MutableStateFlow
 
@@ -24,8 +25,11 @@ sealed interface Screen {
     data object Archived : Screen
 }
 
-/** What sheet or dialog is over the screen (one at a time). */
+/** What sheet or dialog is over the screen (one at a time; settings pages stack, see [UiModel.overlayStack]). */
 sealed interface Overlay {
+    /** Pages drawn inside the one shared settings sheet, so moving between them never closes and reopens it. */
+    sealed interface SettingsPage : Overlay
+
     data object Player : Overlay
     /** The sleep picker straight from the player deck, over any screen. */
     data object SleepTimer : Overlay
@@ -35,10 +39,12 @@ sealed interface Overlay {
     data object Downloads : Overlay
     /** [predicted]: opened from For You, so the sheet offers "Not now" (teaches the predictor). */
     data class EpisodeActions(val episode: Episode, val fromShow: Boolean, val predicted: Boolean = false) : Overlay
-    data class ShowSettings(val feedId: String) : Overlay
-    data class AppSettings(val focusSmartCache: Boolean = false) : Overlay
-    /** Defaults for all shows, from App Settings (the same content as a show's "All shows" tab). */
-    data object GlobalDefaults : Overlay
+    data class ShowSettings(val feedId: String) : SettingsPage
+    data class AppSettings(val focusSmartCache: Boolean = false) : SettingsPage
+    /** Defaults for all shows. [fromFeedId]: the show whose settings opened it (its episode is the preview); null from App Settings. */
+    data class GlobalDefaults(val fromFeedId: String? = null) : SettingsPage
+    /** Feeds list or full backup, from App Settings. */
+    data object ExportLibrary : SettingsPage
     data object AddByUrl : Overlay
     data class ConfirmDownload(val feedId: String, val episodes: List<Pair<String, String>>, val all: Boolean) : Overlay
 }
@@ -65,7 +71,32 @@ class UiModel : ViewModel() {
     private var heldShow: HeldShow? = null
     private var heldEpisode: Screen.EpisodeDetail? = null
 
-    var overlay by mutableStateOf<Overlay?>(null)
+    /** What's over the screen, bottom to top; only the top one is drawn. Back steps down one. */
+    val overlayStack = mutableStateListOf<Overlay>()
+
+    /** The overlay on screen. Setting it replaces the whole stack; null closes everything. */
+    var overlay: Overlay?
+        get() = overlayStack.lastOrNull()
+        set(value) { if (value == null) dismissOverlays() else openOverlay(value) }
+
+    /** Open [o] by itself, over nothing but the screen. */
+    fun openOverlay(o: Overlay) {
+        if (overlayStack.toList() != listOf(o)) { overlayStack.clear(); overlayStack.add(o) }
+    }
+
+    /** Open [o] over the current overlay, which Back returns to. A double tap doesn't stack the same page twice. */
+    fun pushOverlay(o: Overlay) { if (overlay != o) overlayStack.add(o) }
+
+    /** Back to the overlay below, or to the screen. False when nothing was open. */
+    fun popOverlay(): Boolean = overlayStack.removeLastOrNull() != null
+
+    fun dismissOverlays() { overlayStack.clear() }
+
+    /** An export is being prepared, so its button waits. */
+    var exporting by mutableStateOf(false)
+    /** The finished export while the system picker asks where to save it; kept here so folding meanwhile doesn't lose it. */
+    var pendingExport: LibraryExportResult? = null
+
     var snack by mutableStateOf<Snack?>(null)
 
     /** Feeds (the default home) or For You (predicted episodes). */

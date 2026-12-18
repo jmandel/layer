@@ -43,6 +43,7 @@ import java.io.FileInputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.InterruptedIOException
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -622,6 +623,18 @@ class AdCutPlaybackEngine(
         private const val TAG = "PodsAdCut"
         private const val KEEP_STREAM_FILES = 3
         private const val SEEK_STATUS_DELAY_MS = 150L
+        const val STREAM_CONNECT_TIMEOUT_SECONDS = 6L
+        const val STREAM_READ_TIMEOUT_SECONDS = 10L
+
+        /**
+         * Derives a tight-timeout streaming [OkHttpClient] from the shared pool so stalled cellular
+         * or CDN probes degrade promptly instead of holding ExoPlayer open for 15–30 s.
+         */
+        fun newStreamingHttpClient(base: OkHttpClient): OkHttpClient = base.newBuilder()
+            .connectTimeout(STREAM_CONNECT_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            .readTimeout(STREAM_READ_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            .cache(null)
+            .build()
 
         /**
          * Preserves full episode + feed fallback metadata (including show cover artwork when an

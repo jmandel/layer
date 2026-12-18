@@ -14,6 +14,10 @@ import dev.mandel.layer.pods.model.FeedSortMode
 import dev.mandel.layer.pods.model.HomeState
 import dev.mandel.layer.pods.model.LayerSyncMode
 import dev.mandel.layer.pods.model.LayerSyncState
+import dev.mandel.layer.pods.model.LibraryExportFormat
+import dev.mandel.layer.pods.model.LibraryExportResult
+import dev.mandel.layer.pods.model.LibraryExportStats
+import dev.mandel.layer.pods.model.LibraryImportResult
 import dev.mandel.layer.pods.model.PlaybackStateUi
 import dev.mandel.layer.pods.model.PredictedEpisode
 import dev.mandel.layer.pods.model.PredictiveCacheStatus
@@ -856,6 +860,40 @@ object Fmt {
     fun globalImmediateDeleteConfirmBody(count: Int, totalBytes: Long): String =
         (if (count == 1) "1 played download" else "${Fmt.count(count)} played downloads") +
             (if (totalBytes > 0L) " (${bytes(totalBytes)})" else "") + " across shows using defaults."
+
+    // ---- export & import ----
+
+    private fun episodes(n: Int): String = if (n == 1) "1 episode" else "${count(n)} episodes"
+
+    /** The feeds list holds active shows only: "79 shows". */
+    fun exportFeedsCount(s: LibraryExportStats): String = shows(s.activeFeedCount)
+
+    /** A backup holds archived shows too: "79 shows · 412 episodes of history", "82 shows (3 archived)". */
+    fun exportBackupCount(s: LibraryExportStats, includeHistory: Boolean): String = listOfNotNull(
+        shows(s.totalFeedCount) + if (s.archivedFeedCount > 0) " (${count(s.archivedFeedCount)} archived)" else "",
+        if (includeHistory) "${episodes(s.touchedEpisodeCount)} of history" else null,
+    ).joinToString(" · ")
+
+    /** "Exported 79 shows", "Backed up 79 shows · 412 episodes of history", "Backed up 79 shows and settings". */
+    fun exportResultMessage(r: LibraryExportResult): String = when {
+        r.format == LibraryExportFormat.OPML -> "Exported ${shows(r.feedCount)}"
+        r.includePlaybackHistory && r.episodeCount > 0 -> "Backed up ${shows(r.feedCount)} · ${episodes(r.episodeCount)} of history"
+        else -> "Backed up ${shows(r.feedCount)} and settings"
+    }
+
+    /** What the file changed: "Added 12 shows · Updated 40 episodes and settings", or that it changed nothing. */
+    fun importResultMessage(r: LibraryImportResult): String {
+        val updated = listOfNotNull(
+            if (r.episodesUpdated > 0) episodes(r.episodesUpdated) else null,
+            if (r.defaultsUpdated || r.feedPrefsUpdated > 0) "settings" else null,
+        ).joinToString(" and ")
+        return listOfNotNull(
+            if (r.feedsAdded > 0) "Added ${shows(r.feedsAdded)}" else null,
+            if (updated.isNotEmpty()) "Updated $updated" else null,
+        ).joinToString(" · ").ifEmpty {
+            if (r.totalFeedsInFile > 0) "Nothing new in that file" else "No shows in that file"
+        }
+    }
 
     /**
      * Quiet sync status for App Settings: derives strictly from [LayerSyncState.mode] so standalone

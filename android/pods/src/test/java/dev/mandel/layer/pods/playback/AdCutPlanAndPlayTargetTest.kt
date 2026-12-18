@@ -91,4 +91,21 @@ class AdCutPlanAndPlayTargetTest {
         assertTrue(PlayTarget.ACTION_PLAY != PlayTarget.ACTION_TOGGLE_PLAY)
         assertTrue(PlayTarget.ACTION_PAUSE != PlayTarget.ACTION_TOGGLE_PLAY)
     }
+
+    @Test
+    fun streamingHttpClientUsesTightTimeoutsAndTrackSwitchCancelsPreviousStream() {
+        val base = okhttp3.OkHttpClient.Builder()
+            .connectTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
+            .readTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
+            .build()
+        val streaming = AdCutPlaybackEngine.newStreamingHttpClient(base)
+        assertEquals(6_000, streaming.connectTimeoutMillis)
+        assertEquals(10_000, streaming.readTimeoutMillis)
+
+        assertTrue(PodsPlaybackService.shouldCancelPreviousStream("https://cdn.example/a.mp3", "https://cdn.example/b.mp3"))
+        assertTrue(PodsPlaybackService.shouldCancelPreviousStream("https://cdn.example/a.mp3", ""))
+        assertFalse(PodsPlaybackService.shouldCancelPreviousStream("https://cdn.example/a.mp3", "https://cdn.example/a.mp3"))
+        assertFalse(PodsPlaybackService.shouldCancelPreviousStream(null, "https://cdn.example/b.mp3"))
+        assertFalse(PodsPlaybackService.shouldCancelPreviousStream("", "https://cdn.example/b.mp3"))
+    }
 }

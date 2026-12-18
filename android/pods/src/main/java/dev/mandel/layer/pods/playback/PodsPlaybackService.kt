@@ -501,10 +501,17 @@ class PodsPlaybackService : MediaLibraryService() {
             if (!coordinator.isRequestActive(seq)) return@runOnMainImmediate
             activePlaySeq = seq
             loadStage = PlaybackLoadStage.CONNECTING
-            if (::exoPlayer.isInitialized && !episodeReachedReady && exoPlayer.playbackState != Player.STATE_IDLE) {
-                exoPlayer.playWhenReady = false
-                exoPlayer.stop()
-                app.adCutEngine.cancelActiveProbe(currentEpisode?.mediaUrl)
+            if (::exoPlayer.isInitialized && exoPlayer.playbackState != Player.STATE_IDLE) {
+                if (!episodeReachedReady) {
+                    exoPlayer.playWhenReady = false
+                    exoPlayer.stop()
+                    app.adCutEngine.cancelActiveProbe(currentEpisode?.mediaUrl)
+                } else if (target is PlayTarget.SpecificEpisode &&
+                    currentEpisode != null &&
+                    (currentEpisode?.feedId != target.feedId || currentEpisode?.id != target.episodeId)
+                ) {
+                    app.adCutEngine.cancelActiveProbe(currentEpisode?.mediaUrl)
+                }
             }
         }
         ioExec.execute {
@@ -784,6 +791,11 @@ class PodsPlaybackService : MediaLibraryService() {
                 if (autoPlay) coordinator.pauseImmediately()
                 return
             }
+        }
+
+        val previousMediaUrl = currentEpisode?.mediaUrl
+        if (shouldCancelPreviousStream(previousMediaUrl, ep.mediaUrl)) {
+            app.adCutEngine.cancelActiveProbe(previousMediaUrl)
         }
 
         if (autoPlay) {
@@ -1786,5 +1798,9 @@ class PodsPlaybackService : MediaLibraryService() {
                 )
                 .build()
         }
+
+        /** True whenever switching playback to a different media URL so any previous stream stops downloading immediately. */
+        internal fun shouldCancelPreviousStream(previousMediaUrl: String?, nextMediaUrl: String?): Boolean =
+            !previousMediaUrl.isNullOrBlank() && previousMediaUrl != nextMediaUrl
     }
 }
