@@ -15,6 +15,7 @@ import androidx.media3.common.ForwardingPlayer;
 import androidx.media3.common.MediaItem;
 import androidx.media3.common.PlaybackException;
 import androidx.media3.common.Player;
+import androidx.media3.common.Timeline;
 import androidx.media3.common.util.UnstableApi;
 import androidx.media3.common.util.Util;
 import androidx.media3.exoplayer.ExoPlayer;
@@ -48,6 +49,8 @@ import de.danoeh.antennapod.playback.base.MediaItemAdapter;
 import de.danoeh.antennapod.playback.base.PlayerStatus;
 import de.danoeh.antennapod.playback.base.RewindAfterPauseUtils;
 import de.danoeh.antennapod.playback.cast.CastPlayerWrapper;
+import de.danoeh.antennapod.playback.service.internal.AdSkipController;
+import de.danoeh.antennapod.playback.service.internal.CrossfadeAudioProcessor;
 import de.danoeh.antennapod.playback.service.internal.ExoPlayerUtils;
 import de.danoeh.antennapod.playback.service.internal.InsertedAudioStream;
 import de.danoeh.antennapod.playback.service.internal.MediaLibrarySessionCallback;
@@ -77,15 +80,22 @@ import org.greenrobot.eventbus.EventBus;
 import org.greenrobot.eventbus.Subscribe;
 import org.greenrobot.eventbus.ThreadMode;
 
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
+import java.util.ArrayList;
 import java.util.Calendar;
 import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
 public class Media3PlaybackService extends MediaLibraryService {
     private static final String TAG = "M3PlaybackService";
     private static final long POSITION_SAVE_INTERVAL_MS = 5000;
     private ExoPlayer exoPlayer;
+    private CrossfadeAudioProcessor crossfadeAudioProcessor;
+    private AdSkipController adSkipController;
     private Player player;
     private MediaLibrarySession mediaSession;
     private FeedMedia currentPlayable;
@@ -114,17 +124,155 @@ public class Media3PlaybackService extends MediaLibraryService {
         notificationProvider.setSmallIcon(R.drawable.ic_notification);
         setMediaNotificationProvider(notificationProvider);
 
-        exoPlayer = ExoPlayerUtils.buildPlayer(this);
+        crossfadeAudioProcessor = new CrossfadeAudioProcessor();
+        exoPlayer = ExoPlayerUtils.buildPlayer(this, crossfadeAudioProcessor);
+        adSkipController = new AdSkipController(exoPlayer, crossfadeAudioProcessor);
         exoPlayer.addListener(new Player.Listener() {
             @Override
             public void onAudioSessionIdChanged(int audioSessionId) {
                 initLoudnessEnhancer(audioSessionId);
             }
+
+            @Override
+            public void onPlaybackStateChanged(int playbackState) {
+                adSkipController.onPlayerPositionOrStateChanged();
+            }
+
+            @Override
+            public void onPositionDiscontinuity(@NonNull Player.PositionInfo oldPosition,
+                                                @NonNull Player.PositionInfo newPosition, int reason) {
+                adSkipController.onPlayerPositionOrStateChanged();
+            }
+
+            @Override
+            public void onMediaItemTransition(@Nullable MediaItem mediaItem, int reason) {
+                adSkipController.onPlayerPositionOrStateChanged();
+            }
         });
         initLoudnessEnhancer(exoPlayer.getAudioSessionId());
-        InsertedAudioStream.attach(exoPlayer);
+        InsertedAudioStream.attach(adSkipController);
+        ChapterUtils.setStreamOpener(InsertedAudioStream::openChapterStream);
         Player maybeCastPlayer = CastPlayerWrapper.wrap(exoPlayer, this);
+        final Map<Player.Listener, Player.Listener> wrappedListeners = new IdentityHashMap<>();
         player = new ForwardingPlayer(maybeCastPlayer) {
+            private boolean projectLocal() {
+                return adSkipController != null
+                        && getDeviceInfo().playbackType != DeviceInfo.PLAYBACK_TYPE_REMOTE;
+            }
+
+            @Override
+            public void addListener(@NonNull Player.Listener listener) {
+                if (wrappedListeners.containsKey(listener)) {
+                    return;
+                }
+                Player self = this;
+                Player.Listener proxy = (Player.Listener) Proxy.newProxyInstance(
+                        Player.Listener.class.getClassLoader(),
+                        new Class<?>[] {Player.Listener.class},
+                        (p, method, args) -> {
+                            String name = method.getName();
+                            if (method.getDeclaringClass() == Object.class) {
+                                if ("equals".equals(name)) {
+                                    return p == (args != null && args.length == 1 ? args[0] : null);
+                                }
+                                if ("hashCode".equals(name)) {
+                                    return System.identityHashCode(p);
+                                }
+                                if ("toString".equals(name)) {
+                                    return "ProjectingListener(" + listener + ")";
+                                }
+                            }
+                            if ("onPositionDiscontinuity".equals(name) && args != null && args.length == 3
+                                    && args[0] instanceof Player.PositionInfo
+                                    && args[1] instanceof Player.PositionInfo && projectLocal()) {
+                                args = new Object[] {
+                                        adSkipController.projectPositionInfo((Player.PositionInfo) args[0]),
+                                        adSkipController.projectPositionInfo((Player.PositionInfo) args[1]),
+                                        args[2]
+                                };
+                            } else if ("onTimelineChanged".equals(name) && args != null && args.length == 2
+                                    && args[0] instanceof Timeline && projectLocal()) {
+                                args = new Object[] {
+                                        adSkipController.projectTimeline((Timeline) args[0]),
+                                        args[1]
+                                };
+                            } else if ("onEvents".equals(name) && args != null && args.length == 2) {
+                                args = new Object[] {self, args[1]};
+                            }
+                            try {
+                                return method.invoke(listener, args);
+                            } catch (InvocationTargetException e) {
+                                throw e.getTargetException();
+                            }
+                        });
+                wrappedListeners.put(listener, proxy);
+                super.addListener(proxy);
+            }
+
+            @Override
+            public void removeListener(@NonNull Player.Listener listener) {
+                Player.Listener proxy = wrappedListeners.remove(listener);
+                super.removeListener(proxy != null ? proxy : listener);
+            }
+
+            @Override
+            public void setMediaItem(@NonNull MediaItem mediaItem, long startPositionMs) {
+                if (projectLocal() && mediaItem.localConfiguration != null) {
+                    adSkipController.setPendingResumePositionMs(
+                            mediaItem.localConfiguration.uri.toString(), startPositionMs);
+                }
+                super.setMediaItem(mediaItem, startPositionMs);
+            }
+
+            @Override
+            public void setMediaItems(@NonNull List<MediaItem> mediaItems, int startIndex, long startPositionMs) {
+                if (projectLocal() && startIndex >= 0 && startIndex < mediaItems.size()) {
+                    MediaItem item = mediaItems.get(startIndex);
+                    if (item.localConfiguration != null) {
+                        adSkipController.setPendingResumePositionMs(
+                                item.localConfiguration.uri.toString(), startPositionMs);
+                    }
+                }
+                super.setMediaItems(mediaItems, startIndex, startPositionMs);
+            }
+
+            @Override
+            public long getDuration() {
+                long raw = super.getDuration();
+                return projectLocal() ? adSkipController.projectDurationMs(raw) : raw;
+            }
+
+            @Override
+            public long getCurrentPosition() {
+                long raw = super.getCurrentPosition();
+                return projectLocal() ? adSkipController.projectPositionMs(raw) : raw;
+            }
+
+            @Override
+            public long getContentPosition() {
+                long raw = super.getContentPosition();
+                return projectLocal() ? adSkipController.projectPositionMs(raw) : raw;
+            }
+
+            @Override
+            public long getBufferedPosition() {
+                long raw = super.getBufferedPosition();
+                return projectLocal() ? adSkipController.projectPositionMs(raw) : raw;
+            }
+
+            @Override
+            public long getContentBufferedPosition() {
+                long raw = super.getContentBufferedPosition();
+                return projectLocal() ? adSkipController.projectPositionMs(raw) : raw;
+            }
+
+            @NonNull
+            @Override
+            public Timeline getCurrentTimeline() {
+                Timeline raw = super.getCurrentTimeline();
+                return projectLocal() ? adSkipController.projectTimeline(raw) : raw;
+            }
+
             @Override
             @NonNull
             public Player.Commands getAvailableCommands() {
@@ -171,12 +319,22 @@ public class Media3PlaybackService extends MediaLibraryService {
             @Override
             public void setPlaybackSpeed(float speed) {
                 super.setPlaybackSpeed(speed);
+                MediaItem cur = getCurrentMediaItem();
+                if (cur != null && cur.localConfiguration != null) {
+                    InsertedAudioStream.setPlaybackSpeed(Media3PlaybackService.this,
+                            cur.localConfiguration.uri.toString(), speed);
+                }
                 PlaybackPreferences.setCurrentlyPlayingTemporaryPlaybackSpeed(speed);
                 EventBus.getDefault().post(new SpeedChangedEvent(speed));
             }
 
             @Override
             public void seekBack() {
+                if (projectLocal() && adSkipController.undoLastSkip()) {
+                    EventBus.getDefault().post(new PlaybackPositionEvent(
+                            (int) getCurrentPosition(), (int) getDuration()));
+                    return;
+                }
                 seekTo(Math.max(0, getCurrentPosition() - UserPreferences.getRewindSecs() * 1000L));
             }
 
@@ -250,11 +408,39 @@ public class Media3PlaybackService extends MediaLibraryService {
 
             @Override
             public void seekTo(long positionMs) {
-                super.seekTo(positionMs);
+                if (projectLocal()) {
+                    adSkipController.clearPendingResume();
+                }
+                long origTarget = projectLocal() ? adSkipController.unprojectSeekMs(positionMs) : positionMs;
+                super.seekTo(origTarget);
                 EventBus.getDefault().post(
-                        new PlaybackPositionEvent((int) positionMs, (int) player.getDuration()));
+                        new PlaybackPositionEvent((int) positionMs, (int) getDuration()));
+            }
+
+            @Override
+            public void seekTo(int mediaItemIndex, long positionMs) {
+                if (projectLocal()) {
+                    adSkipController.clearPendingResume();
+                }
+                long origTarget = projectLocal() && mediaItemIndex == getCurrentMediaItemIndex()
+                        ? adSkipController.unprojectSeekMs(positionMs) : positionMs;
+                super.seekTo(mediaItemIndex, origTarget);
             }
         };
+        adSkipController.setEditMapChangeListener(editMap -> {
+            if (player == null || isCasting()) {
+                return;
+            }
+            Timeline projected = player.getCurrentTimeline();
+            for (Player.Listener listener : new ArrayList<>(wrappedListeners.keySet())) {
+                listener.onTimelineChanged(projected, Player.TIMELINE_CHANGE_REASON_SOURCE_UPDATE);
+            }
+            long duration = player.getDuration();
+            if (duration > 0) {
+                EventBus.getDefault().post(
+                        new PlaybackPositionEvent((int) player.getCurrentPosition(), (int) duration));
+            }
+        });
         player.addListener(playerListener);
         mediaSession = new MediaLibraryService.MediaLibrarySession.Builder(this, player, sessionCallback)
                 .setSessionActivity(new MainActivityStarter(this).withOpenPlayer().getPendingIntent())
@@ -492,7 +678,11 @@ public class Media3PlaybackService extends MediaLibraryService {
             loudnessEnhancer.release();
             loudnessEnhancer = null;
         }
+        ChapterUtils.setStreamOpener(null);
         InsertedAudioStream.attach(null);
+        if (adSkipController != null) {
+            adSkipController.clear();
+        }
         if (player != null) {
             player.removeListener(playerListener);
             player.release();
@@ -654,7 +844,8 @@ public class Media3PlaybackService extends MediaLibraryService {
         } catch (NumberFormatException e) {
             return;
         }
-        if (player.isCurrentMediaItemSeekable() && player.getDuration() > 0) {
+        if (player.isCurrentMediaItemSeekable() && player.getDuration() > 0
+                && (adSkipController == null || adSkipController.isDurationSettled())) {
             currentPlayable.setDuration((int) player.getDuration());
         }
         long position = player.getCurrentPosition();

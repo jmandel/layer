@@ -45,6 +45,18 @@ public class ChapterUtils {
 
     private static final String TAG = "ChapterUtils";
 
+    /** Optional hook allowing the streaming cache to supply bytes without a duplicate HTTP GET. */
+    public interface StreamOpener {
+        @androidx.annotation.Nullable
+        InputStream open(String url) throws IOException;
+    }
+
+    private static volatile StreamOpener streamOpener;
+
+    public static void setStreamOpener(@androidx.annotation.Nullable StreamOpener opener) {
+        streamOpener = opener;
+    }
+
     private ChapterUtils() {
     }
 
@@ -238,6 +250,13 @@ public class ChapterUtils {
             Uri uri = Uri.parse(playable.getStreamUrl());
             return new CountingInputStream(new BufferedInputStream(context.getContentResolver().openInputStream(uri)));
         } else {
+            StreamOpener opener = streamOpener;
+            if (opener != null) {
+                InputStream cached = opener.open(playable.getStreamUrl());
+                if (cached != null) {
+                    return new CountingInputStream(new BufferedInputStream(cached));
+                }
+            }
             Request request = new Request.Builder().url(playable.getStreamUrl()).build();
             Response response = AntennapodHttpClient.getHttpClient().newCall(request).execute();
             if (response.body() == null) {

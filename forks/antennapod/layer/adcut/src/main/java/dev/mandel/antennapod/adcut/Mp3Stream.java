@@ -44,9 +44,9 @@ public final class Mp3Stream {
     /** Bytes skipped between frames while resyncing. */
     public final long junkBytes;
 
-    private Mp3Stream(String unsupported, int audioStart, int audioEnd, int count, int[] offset, int[] length,
-                      int[] header, int[] mainDataBegin, int[] mainDataBytes, boolean[] filler, int infoFrame,
-                      long junkBytes) {
+    Mp3Stream(String unsupported, int audioStart, int audioEnd, int count, int[] offset, int[] length,
+              int[] header, int[] mainDataBegin, int[] mainDataBytes, boolean[] filler, int infoFrame,
+              long junkBytes) {
         this.unsupported = unsupported;
         this.audioStart = audioStart;
         this.audioEnd = audioEnd;
@@ -324,7 +324,7 @@ public final class Mp3Stream {
                 junk);
     }
 
-    private static boolean hasFiller(ByteBuffer b, int from, int to) {
+    static boolean hasFiller(ByteBuffer b, int from, int to) {
         for (int p = from; p + 4 <= to; p++) {
             int v = b.getInt(p);
             if (v == 0x55555555 || v == 0x4C414D45) { // "UUUU", "LAME"
@@ -367,7 +367,7 @@ public final class Mp3Stream {
         return v;
     }
 
-    private static boolean chainOfAny(ByteBuffer b, int pos) {
+    static boolean chainOfAny(ByteBuffer b, int pos) {
         int h = headerAt(b, pos);
         if (bitrateIndex(h) == 0) {
             return true; // free format: length unknown; a sync with this header is enough to refuse

@@ -2,6 +2,7 @@ package de.danoeh.antennapod.playback.service.internal;
 
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNotNull;
 
 import android.content.Context;
 import android.net.Uri;
@@ -16,10 +17,13 @@ import androidx.test.core.app.ApplicationProvider;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.util.Arrays;
 import java.util.Random;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import de.danoeh.antennapod.playback.base.MediaItemAdapter;
+import dev.mandel.antennapod.adcut.EpisodeStreamStore;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.robolectric.RobolectricTestRunner;
@@ -57,15 +61,48 @@ public class InsertedAudioStreamTest {
         return out.toByteArray();
     }
 
-    private static DataSource source(String url, byte[] network, byte[] passthrough, int feedMs) {
+    private static EpisodeStreamStore.SourceFactory byteSources(byte[] data, AtomicInteger opens) {
+        return url -> new EpisodeStreamStore.Source() {
+            private int pos;
+
+            @Override
+            public EpisodeStreamStore.OpenResponse open(long position, String ifRange) {
+                if (opens != null) {
+                    opens.incrementAndGet();
+                }
+                pos = (int) position;
+                int code = position > 0 ? 206 : 200;
+                return new EpisodeStreamStore.OpenResponse(
+                        code, data.length - position, data.length, "\"e1\"", null, true, url);
+            }
+
+            @Override
+            public int read(byte[] b, int off, int len) {
+                if (pos >= data.length) {
+                    return -1;
+                }
+                int n = Math.min(len, data.length - pos);
+                System.arraycopy(data, pos, b, off, n);
+                pos += n;
+                return n;
+            }
+
+            @Override
+            public void close() {
+            }
+        };
+    }
+
+    private static DataSource source(String url, byte[] network, byte[] passthrough, int feedMs,
+                                     AtomicInteger opens) {
         Context context = ApplicationProvider.getApplicationContext();
         Bundle extras = new Bundle();
         extras.putInt(MediaItemAdapter.KEY_FEED_DURATION_MS, feedMs);
-        MediaItem item = new MediaItem.Builder().setUri(url)
+        MediaItem item = new MediaItem.Builder().setMediaId("1").setUri(url)
                 .setMediaMetadata(new MediaMetadata.Builder().setTitle("test").build())
                 .setRequestMetadata(new MediaItem.RequestMetadata.Builder().setExtras(extras).build()).build();
         return InsertedAudioStream.factory(context, item, () -> new ByteArrayDataSource(passthrough),
-                () -> new ByteArrayDataSource(network)).createDataSource();
+                byteSources(network, opens)).createDataSource();
     }
 
     private static byte[] read(DataSource ds, DataSpec spec) throws IOException {
@@ -84,32 +121,36 @@ public class InsertedAudioStreamTest {
     }
 
     @Test
-    public void streamedMp3IsServedCutAndSeekable() throws IOException {
-        byte[] a = frames(600, 1, 0, 129, 1);
+    public void streamedMp3ServesCanonicalBytesSeekableAndSharesChapterStream() throws IOException {
+        byte[] a = frames(300, 1, 0, 129, 1);
         byte[] ad = frames(30, 0, 0, 300, 2);
-        byte[] b = frames(600, 1, 129, 129, 3);
-        String url = "https://example.com/cut.mp3";
-        DataSource ds = source(url, concat(a, ad, b), new byte[] {1}, 1_200_000);
-        byte[] programme = concat(a, b);
-        assertArrayEquals(programme, read(ds, new DataSpec(Uri.parse(url))));
-        Random r = new Random(4);
-        for (int k = 0; k < 20; k++) {
-            int pos = r.nextInt(programme.length);
-            int len = 1 + r.nextInt(50_000);
-            int end = Math.min(programme.length, pos + len);
-            DataSpec seek = new DataSpec.Builder().setUri(url).setPosition(pos).setLength(end - pos).build();
-            assertArrayEquals(Arrays.copyOfRange(programme, pos, end), read(ds, seek));
-        }
-    }
+        byte[] b = frames(300, 1, 129, 129, 3);
+        byte[] full = concat(a, ad, b);
+        String url = "https://example.com/stream-canonical.mp3";
+        AtomicInteger opens = new AtomicInteger();
 
-    @Test
-    public void mp3WithNothingToCutIsServedAsFetched() throws IOException {
-        byte[] f = frames(300, 1, 0, 129, 5);
-        String url = "https://example.com/clean.mp3";
-        DataSource ds = source(url, f, new byte[] {1}, 300_000);
-        assertArrayEquals(f, read(ds, new DataSpec(Uri.parse(url))));
-        DataSpec seek = new DataSpec.Builder().setUri(url).setPosition(12345).build();
-        assertArrayEquals(Arrays.copyOfRange(f, 12345, f.length), read(ds, seek));
+        DataSource ds = source(url, full, new byte[] {1}, 600_000, opens);
+        assertArrayEquals(full, read(ds, new DataSpec(Uri.parse(url))));
+
+        // Random seeks read exact canonical bytes (unsplicing happens in Media3 timeline, not byte mutation)
+        Random r = new Random(4);
+        for (int k = 0; k < 10; k++) {
+            int pos = r.nextInt(full.length);
+            int len = 1 + r.nextInt(50_000);
+            int end = Math.min(full.length, pos + len);
+            DataSpec seek = new DataSpec.Builder().setUri(url).setPosition(pos).setLength(end - pos).build();
+            assertArrayEquals(Arrays.copyOfRange(full, pos, end), read(ds, seek));
+        }
+
+        // Frame index and shared chapter stream are both available without a second HTTP open
+        assertNotNull(InsertedAudioStream.frameIndexFor(url));
+        try (InputStream chap = InsertedAudioStream.openChapterStream(url)) {
+            assertNotNull(chap);
+            byte[] head = new byte[16];
+            assertEquals(16, chap.read(head));
+            assertArrayEquals(Arrays.copyOf(full, 16), head);
+        }
+        assertEquals(1, opens.get());
     }
 
     @Test
@@ -118,7 +159,7 @@ public class InsertedAudioStreamTest {
         System.arraycopy("\0\0\0 ftypM4A ".getBytes(), 0, m4a, 0, 12);
         byte[] usual = {7, 7, 7};
         String url = "https://example.com/e.m4a";
-        DataSource ds = source(url, m4a, usual, 0);
+        DataSource ds = source(url, m4a, usual, 0, null);
         assertArrayEquals(usual, read(ds, new DataSpec(Uri.parse(url))));
         assertArrayEquals(usual, read(ds, new DataSpec(Uri.parse(url))));
     }

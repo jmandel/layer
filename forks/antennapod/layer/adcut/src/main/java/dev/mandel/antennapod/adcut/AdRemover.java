@@ -46,17 +46,40 @@ public final class AdRemover {
     }
 
     static InsertedAudio.Plan analyze(ByteBuffer b, InsertedAudio.Rules rules) {
-        return analyze(b, null, rules);
+        return analyze(b, rules, false);
+    }
+
+    /**
+     * Analyses {@code b} via {@link StreamingMp3Analyzer} so download and streaming paths execute
+     * the exact same parser and rules. Set {@code allowTimeDependentId3} to {@code true} for
+     * non-destructive {@link EditMap} playback (where ID3 {@code CHAP}/{@code CTOC} timestamps are
+     * preserved on the virtual timeline).
+     */
+    public static InsertedAudio.Plan analyze(ByteBuffer b, InsertedAudio.Rules rules,
+                                             boolean allowTimeDependentId3) {
+        StreamingMp3Analyzer analyzer = new StreamingMp3Analyzer(rules, b.limit(), allowTimeDependentId3, false, null);
+        ByteBuffer dup = b.duplicate();
+        dup.position(0);
+        byte[] chunk = new byte[65536];
+        while (dup.hasRemaining()) {
+            int n = Math.min(chunk.length, dup.remaining());
+            dup.get(chunk, 0, n);
+            analyzer.append(chunk, 0, n);
+        }
+        return analyzer.finish();
     }
 
     /** As {@link #analyze(ByteBuffer, InsertedAudio.Rules)}, with the frames already parsed (or null). */
     static InsertedAudio.Plan analyze(ByteBuffer b, Mp3Stream s, InsertedAudio.Rules rules) {
+        if (s == null) {
+            return analyze(b, rules, false);
+        }
         String tagProblem = Id3.timeDependentFrame(b);
         if (tagProblem != null) {
             return new InsertedAudio.Plan(Collections.emptyList(),
                     "ID3 tag has " + tagProblem + " (times would shift)", 0, Collections.emptyList());
         }
-        return InsertedAudio.analyze(s != null ? s : Mp3Stream.parse(b), rules);
+        return InsertedAudio.analyze(s, rules);
     }
 
     public static Result process(File file, InsertedAudio.Rules rules) throws IOException {

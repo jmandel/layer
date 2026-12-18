@@ -54,9 +54,9 @@ New, fork-only:
 | `layer/sync/` | The sync bridge (Kotlin, package `dev.mandel.antennapod.layer`): `LayerSync` (passes, triggers, applying changes), `Merge.kt` (three-way merge, sort keys; pure, unit-tested), `Store.kt` (record ids, per-collection base files), `LayerSyncQueue` (hook, below), `Screens` (on-screen sync). |
 | `layer/fork.gradle` | Application id, app name, provider authority, minSdk 29 (the client library's), debug signing for release (re-signed by the plugin anyway), and the `:layer:sync` dependency. |
 | `net/common/.../UserAgentChoiceInterceptor.java` | The user-agent setting and its fallback (application interceptor + `Apply` network interceptor); test `UserAgentChoiceInterceptorTest` |
-| `layer/adcut/` | Inserted-audio removal, plain Java (no Android): `Mp3Stream` (frame parser), `InsertedAudio` (the heuristic), `XingTag`, `Id3`, `CutLayout` (the cut file as pieces), `AdRemover` (atomic rewrite), `StreamFile` / `StreamCache` (streamed episodes), `Main` (command line for measuring); `AdRemoverTest`, `StreamFileTest` |
+| `layer/adcut/` | Inserted-audio removal, plain Java (no Android): `Mp3Stream` (frame parser), `Mp3FrameIndex` (compact frame index for incremental parsing & exact VBR seeking), `InsertedAudio` (the 3-rule heuristic), `StreamingMp3Analyzer` (incremental chunked parser/detector with early duration estimation, provisional spans & guardrail retraction), `EditMap` (immutable bidirectional `origUs ↔ virtualUs` timeline + Undo bypasses + JSON sidecar), `XingTag`, `Id3`, `CutLayout` (used by offline `AdRemover.write`), `AdRemover` (atomic rewrite delegating analysis to `StreamingMp3Analyzer`), `EpisodeStreamStore` (single-fetch sparse 64 KiB block store with `If-Range`/overlap verification & adaptive 0–3 s pre-roll probe), `StreamFile`/`StreamCache` (legacy CLI harness), `Main`; unit tests `AdRemoverTest`, `EditMapTest`, `StreamingMp3AnalyzerTest`, `EpisodeStreamStoreTest`, `StreamFileTest` |
 | `net/download/service/.../episode/InsertedAudioStep.java` | Runs `AdRemover` on a finished download and words the download-log line |
-| `playback/service/.../internal/InsertedAudioStream.java` | The media3 `DataSource` that serves streamed MP3s from `StreamFile`, and the reload when an analysis lands after playback started; test `InsertedAudioStreamTest` |
+| `playback/service/.../internal/InsertedAudioStream.java`, `AdSkipController.java`, `CrossfadeAudioProcessor.java`, `UnsplicingTimeline.java`, `IndexedMp3Extractor.java` | Zero-reload Media3 virtual-timeline streaming unsplicer: `EpisodeStreamStore` `DataSource`, playback-thread `PlayerMessage` ad skipping + 15 ms cosine de-click `BaseAudioProcessor`, `ForwardingTimeline` virtual duration projection, Undo/rewind bypass, and exact `Mp3FrameIndex` `SeekMap`; tests `InsertedAudioStreamTest`, `CrossfadeAudioProcessorTest`, `AdSkipControllerAndTimelineTest` |
 | `LAYER.md` | This file. |
 
 Upstream files touched (each a line or a few):
@@ -72,8 +72,9 @@ Upstream files touched (each a line or a few):
 | `ui/i18n/res/values/strings.xml` | English strings for both settings and the download-log lines (no translations) |
 | `net/download/service/build.gradle`, `.../MediaDownloadedHandler.java` | depends on `:layer:adcut`; runs `InsertedAudioStep` with the feed's duration before size and duration are read, puts its line into the download result |
 | `app/.../DownloadLogDetailsDialog.java` | shows a successful download's detail line (what was cut) |
-| `playback/service/.../ExoPlayerUtils.java`, `playback/service/build.gradle`, `gradle/libs.versions.toml` | streaming goes through `OkHttpDataSource` on AntennaPod's OkHttp client (without its HTTP cache), so it gets the user-agent setting, proxy and fallback; adds `media3-datasource-okhttp`; with inserted-audio removal on, http media go through `InsertedAudioStream` (depends on `:layer:adcut`) |
-| `playback/service/.../Media3PlaybackService.java` | `InsertedAudioStream.attach(exoPlayer)` in `onCreate`, `attach(null)` in `onDestroy` (+ import) |
+| `ui/chapters/.../ChapterUtils.java` | optional `StreamOpener` hook so chapter loading reuses `EpisodeStreamStore` without a duplicate HTTP GET |
+| `playback/service/.../ExoPlayerUtils.java`, `playback/service/build.gradle`, `gradle/libs.versions.toml` | streaming goes through `OkHttpDataSource` on AntennaPod's OkHttp client (without its HTTP cache); adds `media3-datasource-okhttp`; wires `CrossfadeAudioProcessor` into `DefaultRenderersFactory.buildAudioSink`, tightens `DefaultLoadControl` to 5 min, uses 5-min TTL on passthrough redirect resolution, and routes HTTP streams with inserted-audio removal through `InsertedAudioStream` + `IndexedMp3Extractor` |
+| `playback/service/.../Media3PlaybackService.java` | attaches `AdSkipController` + `CrossfadeAudioProcessor` + `ChapterUtils.setStreamOpener`, projects `ForwardingPlayer` timeline/position/seek/discontinuity/Undo through `EditMap`, and guards `saveCurrentPosition` until duration is settled |
 | `playback/base/.../MediaItemAdapter.java` | progress extras on browse items (next section); `KEY_FEED_DURATION_MS` request extra on streamed items |
 
 ## User agent
@@ -259,80 +260,57 @@ single odd frames, so nothing is cut there.
 
 ## Streaming
 
-A streamed MP3 gets the same cut as a download, from the same code, and the
-player only ever plays bytes that were analysed.
+Streamed MP3s are unspliced incrementally on the Media3 playback timeline with
+no full-file startup stall and no mid-playback `setMediaItem`/`prepare` reload.
 
-How it works (`StreamFile`, `StreamCache`, `InsertedAudioStream`):
+How it works (`EpisodeStreamStore`, `StreamingMp3Analyzer`, `EditMap`,
+`AdSkipController`, `CrossfadeAudioProcessor`, `UnsplicingTimeline`,
+`IndexedMp3Extractor`, `InsertedAudioStream`):
 
-- When the player opens an http(s) episode (setting on, not casting), the
-  whole file is fetched once, at full speed, into
-  `cache/adcut-stream/<sha256(url)[0:16]>.part`, renamed `.mp3` when
-  complete. The player reads that file through a media3 `DataSource`; it
-  never reads the network itself for an MP3 handled here, so its range
-  requests (seeks) only move where it reads in the file, and a read past
-  what has arrived waits for it. Every byte played is a byte the analysis
-  sees, and the analysis is one sequential pass that seeks can't disturb.
-- After the first ID3 tag plus 68 KiB the start is checked like
-  `Mp3Stream.parse` would; anything it doesn't take (M4A, Ogg, Layer II,
-  VBRI, an ID3 tag over 32 MiB) is cancelled and played the usual way
-  (AntennaPod's cached OkHttp source), and the URL is remembered as such.
-- When the file is complete it is analysed exactly like a download
-  (`AdRemover.analyze`: CHAP/CTOC/SYLT/ETCO refuse, the 25 % and span
-  limits, the feed-duration check). The feed duration is FeedMedia's duration
-  when the item is built (`KEY_FEED_DURATION_MS`), kept per URL in a `.feed`
-  file the first time it is non-zero, so the length the player later stores
-  doesn't feed back into the check. The total is the file's exact sample
-  count (VBR and CBR alike), not a Content-Length estimate.
-- If spans are cut, the player is served the cut file: `CutLayout` maps it
-  onto the fetched file (ID3 tag with TLEN rewritten, Xing/Info frame
-  rewritten, kept frame ranges, trailing tags), the very pieces
-  `AdRemover.write` writes for a download. ExoPlayer sees an ordinary
-  shorter MP3: duration, seeking (Xing TOC or constant bitrate) and
-  positions are in programme time.
-- Start: the player's first `open` waits up to 10 s for the verdict
-  (buffering). If it lands, playback starts on the cut file, so a pre-roll
-  is never heard. If not, playback starts on the file as fetched, and when
-  the verdict lands with cuts the player is reloaded on the cut file at
-  `Plan.programmeSeconds(position)` (inside a span: the programme after
-  it); `InsertedAudio` logs `reloading cut at …`. Measured on woodear (one
-  location, AntennaPod's agent): Cautionary Tales (Omny, 50 MB) complete and
-  analysed in 8.2 s, Cooking Issues (Acast, 62 MB) in 4.5 s; analysis
-  ~0.2 s of that.
-- A fetch that drops is resumed (3 tries) with a range request starting
-  64 KiB before the end of what was fetched (a first request that fails is
-  not retried: the episode is played the usual way); those bytes must come back
-  unchanged and the total length the same, else the fetch fails (a host
-  that stitched a different file for the new request). A failed fetch gives
-  no verdict: the player keeps the file as fetched and reads the network
-  from where it ends.
-- One fetch at a time: starting another episode cancels an unfinished
-  fetch (its `.part` is deleted). The three most recently used complete
-  files are kept, so pausing, resuming or coming back to an episode needs no
-  new fetch and gets the same bytes and verdict.
-
-Measured on the two real streams above, with a separate "download" fetch of
-the same URL right after: both fetches returned identical bytes, the stream
-path cut the same spans as the download path (Cautionary Tales: 4 spans,
-426.1 s, reservoir rule; Cooking Issues: pre-roll 121.8 s + post-roll
-81.6 s, reset rule with the feed's 3677 s), and the bytes served to the
-player equal the download cutter's output file byte for byte.
-
-Positions and sync: a streamed episode that is cut plays, saves and syncs
-positions in programme time and stores the programme duration, the same
-timeline as a cut download on the other phone, so the `dur` guard passes
-and positions line up. When the two copies were stitched differently and
-only one could be cut (an Acast mid-roll is never cut; different ad
-lengths), the durations differ and the guard keeps each phone's own
-position, as for two downloads. During an uncut start (verdict later than
-10 s) positions are those of the stitched file until the reload maps them;
-starting from a saved programme position in the stitched file can replay
-up to the pre-roll's length.
-
-Costs and limits: the whole episode is fetched even if only a minute is
-played (AntennaPod's mobile-streaming confirmation still applies), and a
-seek far ahead in the first seconds waits for the fetch to get there. The
-cache holds up to three episodes (~50-150 MB) beside AntennaPod's own 100 MB
-streaming cache. Casting is untouched.
+- **Single canonical sparse store (`EpisodeStreamStore`)**: When the player
+  opens an http(s) episode (setting on, not casting), the first GET (no
+  separate `HEAD` that could mint a different DAI stitch) captures `ETag`,
+  `Last-Modified`, `Accept-Ranges`, `Content-Length`, and the final redirect
+  URL, streaming into a sparse 64 KiB block store (`cache/adcut-stream/<key>.bin`,
+  with `<key>.adcut.json` sidecar once complete). `ChapterUtils` reads from the
+  same store via `ChapterUtils.StreamOpener`, avoiding duplicate HTTP GETs.
+- **Demand-driven lookahead & Range safety**: On unmetered networks the
+  sequential fetcher runs at full speed; on metered networks it caps lookahead
+  to `max(5 min, 90 s * speed)` ahead of the playhead. Forward seeks on
+  Range-capable hosts jump immediately via HTTP `Range` + `If-Range` and 64 KiB
+  overlap byte verification; any `200` fallback, `ETag`/length change, or
+  overlap mismatch degrades that host to `SEQUENTIAL_ONLY` so bytes from two
+  DAI stitches are never mixed.
+- **Adaptive 0–3 s pre-roll probe**: After ~1 s of MP3 frames arrive,
+  `StreamingMp3Analyzer` classifies the start. A clean programme start
+  (`mdb > 0` active and duration consistent with feed) returns immediately
+  (0 ms extra hold). Only a pre-roll candidate (`mdb == 0` run or file longer
+  than feed) holds up to 3 s until the pre-roll ends; if still unresolved at
+  3 s, playback starts immediately and soft-skips as soon as the boundary lands.
+  Non-MP3 streams (M4A, Ogg, Layer II, VBRI) pass through to AntennaPod's
+  standard cached source.
+- **Incremental 3-rule analysis & guardrail retraction**: `StreamingMp3Analyzer`
+  parses frames incrementally into `Mp3FrameIndex` (used by `IndexedMp3Extractor`
+  for drift-free VBR seeking) and runs Rules 1–3 against an early duration
+  estimate (Xing/Info frame count or `Content-Length / bitrate`), emitting
+  provisional `EditMap` updates before EOF and cleanly retracting them if a
+  later guardrail (25 % cap or `expectedSeconds - 30 s`) trips. Non-destructive
+  streaming allows ID3 `CHAP`/`CTOC` files (programme chapters stay aligned on
+  the virtual timeline). At EOF, `finish()` runs the exact full-file
+  `InsertedAudio.analyze` verdict (100 % parity with downloads).
+- **Zero-reload Media3 virtual timeline**: `ExoPlayer` stays on one canonical
+  `ProgressiveMediaSource`. `Media3PlaybackService`'s `ForwardingPlayer`
+  projects `getDuration`, `getCurrentPosition`, `getBufferedPosition`,
+  `getCurrentTimeline` (`UnsplicingTimeline`), `seekTo`, and
+  `onPositionDiscontinuity` through `EditMap`. `AdSkipController` schedules a
+  single playback-thread `PlayerMessage` at each upcoming ad boundary (with a
+  15 ms raised-cosine fade-out/fade-in in `CrossfadeAudioProcessor`), jumps
+  post-rolls cleanly to `origDurationMs` (`STATE_ENDED`), aligns resumed
+  programme positions past pre-rolls, and supports Undo on `seekBack()` within
+  5 s of an auto-skip (marking the span bypassed so it never bounce-skips).
+  `saveCurrentPosition()` only writes `FeedMedia.duration` once the timeline is
+  settled, preventing stitched durations from poisoning `LayerSync` or future
+  feed-duration checks. Casting is untouched.
 
 ## Position-sync guard
 

@@ -30,6 +30,24 @@ final class XingTag {
         return p + 4 <= frame + length && b.getInt(p) == 0x56425249; // "VBRI"
     }
 
+    /** Returns the audio frame count declared in a Xing/Info tag, or -1 if absent. */
+    static int frameCount(ByteBuffer b, int frame, int header, int length) {
+        int p = frame + tagOffset(header);
+        if (p + 12 > frame + length) {
+            return -1;
+        }
+        int magic = b.getInt(p);
+        if (magic != 0x58696E67 && magic != 0x496E666F) {
+            return -1;
+        }
+        int flags = b.getInt(p + 4);
+        if ((flags & 1) == 0) {
+            return -1;
+        }
+        int frames = b.getInt(p + 8);
+        return frames > 0 ? frames : -1;
+    }
+
     /**
      * Rewrites the tag in a copy of the Info frame.
      *
