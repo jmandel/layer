@@ -81,11 +81,11 @@ public abstract class SignApkTask extends DefaultTask {
         File keystore = new File(dir, KEYSTORE);
         File password = new File(dir, PASSWORD);
         File lineageFile = new File(dir, LINEAGE);
-        for (File f : List.of(keystore, password, lineageFile)) {
+        for (File f : List.of(keystore, password)) {
             if (!f.isFile()) {
                 throw new GradleException("Layer signing key missing: " + f + " not found.\n"
-                        + "Layer apps are signed with the layer key and its lineage, never with the debug key.\n"
-                        + "Restore " + dir + " (layer-signing.p12, password, lineage.bin) as described in\n"
+                        + "Layer apps are signed with the layer key, never with the debug key.\n"
+                        + "Restore " + dir + " (layer-signing.p12, password[, lineage.bin]) as described in\n"
                         + "docs/signing.md, or point LAYER_SIGNING_DIR at a directory that has them.");
             }
         }
@@ -100,13 +100,18 @@ public abstract class SignApkTask extends DefaultTask {
         if (key == null || cert == null) {
             throw new GradleException("No key '" + ALIAS + "' in " + keystore);
         }
-        SigningCertificateLineage lineage = SigningCertificateLineage.readFromFile(lineageFile);
-        List<X509Certificate> chain = lineage.getCertificatesInLineage();
-        if (!chain.get(chain.size() - 1).equals(cert)) {
-            throw new GradleException(lineageFile + " does not end with the certificate in " + keystore
-                    + "; the lineage and the key belong together (docs/signing.md).");
+        SigningCertificateLineage lineage = null;
+        if (lineageFile.isFile()) {
+            lineage = SigningCertificateLineage.readFromFile(lineageFile);
+            List<X509Certificate> chain = lineage.getCertificatesInLineage();
+            if (!chain.get(chain.size() - 1).equals(cert)) {
+                throw new GradleException(lineageFile + " does not end with the certificate in " + keystore
+                        + "; the lineage and the key belong together (docs/signing.md).");
+            }
         }
         ApkSigner.SignerConfig signer = new ApkSigner.SignerConfig.Builder(ALIAS, key, List.of(cert)).build();
+        SigningCertificateLineage resolvedLineage = lineage;
+        int minSdk = getMinSdk().get();
 
         getTransformationRequest().get().submit(this, artifact -> {
             File src = new File(artifact.getOutputFile());
@@ -116,25 +121,33 @@ public abstract class SignApkTask extends DefaultTask {
             File dst = outDir.resolve(outName).toFile();
             File tmp = outDir.resolve(outName + ".signing").toFile();
             try {
-                new ApkSigner.Builder(List.of(signer))
+                ApkSigner.Builder builder = new ApkSigner.Builder(List.of(signer))
                         .setInputApk(src)
                         .setOutputApk(tmp)
-                        .setSigningCertificateLineage(lineage)
-                        .setMinSdkVersionForRotation(ROTATION_MIN_SDK)
+                        .setMinSdkVersion(minSdk)
                         .setV1SigningEnabled(false)
-                        .setV2SigningEnabled(false)
                         .setV3SigningEnabled(true)
                         .setOtherSignersSignaturesPreserved(false)
                         .setAlignmentPreserved(true)
-                        .setDebuggableApkPermitted(true)
-                        .build()
-                        .sign();
+                        .setDebuggableApkPermitted(true);
+                if (resolvedLineage != null) {
+                    builder.setSigningCertificateLineage(resolvedLineage)
+                            .setMinSdkVersionForRotation(ROTATION_MIN_SDK)
+                            .setV2SigningEnabled(false);
+                } else {
+                    builder.setV2SigningEnabled(true);
+                }
+                builder.build().sign();
                 Files.move(tmp.toPath(), dst.toPath());
             } catch (Exception e) {
                 tmp.delete();
                 throw new GradleException("Signing " + src + " failed: " + e, e);
             }
-            getLogger().lifecycle("Signed {} with the layer key + lineage", dst);
+            if (resolvedLineage != null) {
+                getLogger().lifecycle("Signed {} with the layer key + lineage", dst);
+            } else {
+                getLogger().lifecycle("Signed {} with the layer key (standalone, no lineage)", dst);
+            }
             return dst;
         });
     }

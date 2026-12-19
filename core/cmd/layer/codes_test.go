@@ -43,6 +43,9 @@ func TestCodesCLI(t *testing.T) {
 	if err := cmdCodes(l, []string{"request"}, desk.passEnv); err == nil || !strings.Contains(err.Error(), "set up Codes on a phone") {
 		t.Fatalf("request without a vault: %v", err)
 	}
+	if _, err := desk.ident.Member(); err == nil {
+		t.Fatal("failed request created a desktop identity before a vault existed")
+	}
 	if err := cmdCodes(l, []string{"init"}, desk.passEnv); err == nil {
 		t.Fatal("codes init made a vault on the desktop")
 	}

@@ -201,6 +201,9 @@ func TestPassSymmetricApprovals(t *testing.T) {
 	if err := cmdPass(l, []string{"request"}, desk.passEnv); err == nil {
 		t.Fatal("request without a vault")
 	}
+	if _, err := desk.ident.Member(); err == nil {
+		t.Fatal("failed request created a desktop identity before a vault existed")
+	}
 
 	// A phone creates the vault.
 	phoneID, _ := pass.NewIdentity()

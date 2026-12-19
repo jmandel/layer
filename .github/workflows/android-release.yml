@@ -74,20 +74,28 @@ jobs:
           LAYER_SIGNING_PASSWORD: ${{ secrets.LAYER_SIGNING_PASSWORD }}
           LAYER_SIGNING_LINEAGE_B64: ${{ secrets.LAYER_SIGNING_LINEAGE_B64 }}
         run: |
-          if [ -n "$LAYER_SIGNING_KEYSTORE_B64" ] && [ -n "$LAYER_SIGNING_PASSWORD" ] && [ -n "$LAYER_SIGNING_LINEAGE_B64" ]; then
+          if [ -n "$LAYER_SIGNING_KEYSTORE_B64" ] && [ -n "$LAYER_SIGNING_PASSWORD" ]; then
             SIGN_DIR="$RUNNER_TEMP/layer-signing"
             mkdir -p "$SIGN_DIR"
             chmod 700 "$SIGN_DIR"
             printf '%s' "$LAYER_SIGNING_KEYSTORE_B64" | base64 -d > "$SIGN_DIR/layer-signing.p12"
-            printf '%s' "$LAYER_SIGNING_LINEAGE_B64" | base64 -d > "$SIGN_DIR/lineage.bin"
             printf '%s' "$LAYER_SIGNING_PASSWORD" > "$SIGN_DIR/password"
-            chmod 600 "$SIGN_DIR/layer-signing.p12" "$SIGN_DIR/lineage.bin" "$SIGN_DIR/password"
+            chmod 600 "$SIGN_DIR/layer-signing.p12" "$SIGN_DIR/password"
+            if [ -n "$LAYER_SIGNING_LINEAGE_B64" ]; then
+              printf '%s' "$LAYER_SIGNING_LINEAGE_B64" | base64 -d > "$SIGN_DIR/lineage.bin"
+              chmod 600 "$SIGN_DIR/lineage.bin"
+              echo "has_lineage=true" >> "$GITHUB_OUTPUT"
+              echo "Layer v3 signing key + rotation lineage configured from GitHub Secrets."
+            else
+              echo "has_lineage=false" >> "$GITHUB_OUTPUT"
+              echo "Layer standalone signing key configured from GitHub Secrets (no lineage)."
+            fi
             echo "LAYER_SIGNING_DIR=$SIGN_DIR" >> "$GITHUB_ENV"
             echo "signed=true" >> "$GITHUB_OUTPUT"
             echo "extra_gradle_args=" >> "$GITHUB_OUTPUT"
-            echo "Layer v3 signing keys configured from GitHub Secrets."
           else
             echo "signed=false" >> "$GITHUB_OUTPUT"
+            echo "has_lineage=false" >> "$GITHUB_OUTPUT"
             echo "extra_gradle_args=-Player.unsigned=true" >> "$GITHUB_OUTPUT"
             echo "Layer signing secrets not present; running unsigned CI verification build."
           fi
@@ -113,12 +121,13 @@ jobs:
             :totp:assembleRelease \
             :pass:assembleRelease
 
-      - name: Collect release APKs, SHA-256 checksums, and size summary
+      - name: Collect release APKs, verify signatures, and write summary
         id: collect
         run: |
           OUT="$RUNNER_TEMP/release-apks"
           mkdir -p "$OUT"
           SIGNED="${{ steps.signing.outputs.signed }}"
+          HAS_LINEAGE="${{ steps.signing.outputs.has_lineage }}"
           for mod in pods app totp pass; do
             apk="$(ls android/$mod/build/outputs/apk/release/${mod}-release*.apk | head -n 1)"
             cp "$apk" "$OUT/"
@@ -126,11 +135,41 @@ jobs:
           (cd "$OUT" && sha256sum *.apk > SHA256SUMS.txt)
           echo "out_dir=$OUT" >> "$GITHUB_OUTPUT"
 
+          CERT_SHA256=""
+          CERT_DN=""
+          if [ "$SIGNED" = "true" ]; then
+            APKSIGNER="$(ls -d "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)"
+            for f in "$OUT"/*.apk; do
+              echo "=== apksigner verify: $(basename "$f") ==="
+              VERIFY_OUT="$("$APKSIGNER" verify --print-certs -v "$f")"
+              echo "$VERIFY_OUT"
+              SHA="$(printf '%s\n' "$VERIFY_OUT" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p' | head -n 1)"
+              DN="$(printf '%s\n' "$VERIFY_OUT" | sed -n 's/^Signer #1 certificate DN: //p' | head -n 1)"
+              if [ -z "$SHA" ]; then
+                echo "::error::Failed to extract signer SHA-256 from $(basename "$f")"
+                exit 1
+              fi
+              if [ -z "$CERT_SHA256" ]; then
+                CERT_SHA256="$SHA"
+                CERT_DN="$DN"
+              elif [ "$CERT_SHA256" != "$SHA" ]; then
+                echo "::error::Signer mismatch on $(basename "$f"): $SHA != $CERT_SHA256"
+                exit 1
+              fi
+            done
+          fi
+
           {
             echo '## Android Release APK Size Summary (`arm64-v8a`, R8-minified)'
             echo ""
             if [ "$SIGNED" = "true" ]; then
-              echo "**Signing:** Layer v3 key + lineage (signed)"
+              if [ "$HAS_LINEAGE" = "true" ]; then
+                echo "**Signing:** Layer v3 key + rotation lineage (signed)"
+              else
+                echo "**Signing:** GitHub Releases standalone key (signed)"
+              fi
+              echo "**Signer DN:** \`$CERT_DN\`"
+              echo "**Signer cert SHA-256:** \`$CERT_SHA256\`"
             else
               echo '**Signing:** Unsigned CI verification build (`-Player.unsigned=true`)'
             fi
@@ -162,10 +201,18 @@ jobs:
         run: |
           TAG="${GITHUB_REF_NAME}"
           OUT="${{ steps.collect.outputs.out_dir }}"
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "$OUT"/*.apk "$OUT/SHA256SUMS.txt" --clobber
+          PUB="$RUNNER_TEMP/release-publish"
+          mkdir -p "$PUB"
+          if [[ "$TAG" == pods-v* ]]; then
+            cp "$OUT/pods-release.apk" "$PUB/"
           else
-            gh release create "$TAG" "$OUT"/*.apk "$OUT/SHA256SUMS.txt" \
+            cp "$OUT"/*.apk "$PUB/"
+          fi
+          (cd "$PUB" && sha256sum *.apk > SHA256SUMS.txt)
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$PUB"/*.apk "$PUB/SHA256SUMS.txt" --clobber
+          else
+            gh release create "$TAG" "$PUB"/*.apk "$PUB/SHA256SUMS.txt" \
               --title "$TAG" \
               --generate-notes
           fi

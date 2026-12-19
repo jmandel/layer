@@ -11,13 +11,15 @@ import org.gradle.api.tasks.TaskProvider;
 
 /**
  * Re-signs every APK variant of an Android application with the layer signing
- * key plus its rotation lineage (old debug key -> layer key). AGP has no
- * lineage support, so this transforms AGP's final APK artifact: assemble*,
+ * key plus its optional rotation lineage (old debug key -> layer key). AGP has
+ * no lineage support, so this transforms AGP's final APK artifact: assemble*,
  * install* and anything else that consumes the APK get the re-signed file.
  *
  * The key lives outside the repo, in $LAYER_SIGNING_DIR or
- * ~/.config/layer-signing. If it is missing, the build fails; it never falls
- * back to the debug key. See docs/signing.md.
+ * ~/.config/layer-signing. If layer-signing.p12 or password is missing, the
+ * build fails; it never falls back to the debug key. lineage.bin is optional:
+ * when present, APKs are signed v3-only with rotation; when absent (fresh
+ * standalone key), APKs are signed v2+v3 directly. See docs/signing.md.
  */
 public class LayerSigningPlugin implements Plugin<Project> {
     @Override

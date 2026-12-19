@@ -7,7 +7,7 @@
 set -eu
 [ $# -eq 2 ] || { echo "usage: $0 in.apk out.apk" >&2; exit 2; }
 dir="${LAYER_SIGNING_DIR:-$HOME/.config/layer-signing}"
-for f in layer-signing.p12 password lineage.bin; do
+for f in layer-signing.p12 password; do
     if [ ! -f "$dir/$f" ]; then
         echo "Layer signing key missing: $dir/$f not found. See docs/signing.md (restore)." >&2
         exit 1
@@ -15,10 +15,18 @@ for f in layer-signing.p12 password lineage.bin; do
 done
 sdk="${ANDROID_HOME:-$HOME/Android/Sdk}"
 apksigner="$(ls -d "$sdk"/build-tools/*/apksigner | sort -V | tail -1)"
-"$apksigner" sign \
-    --ks "$dir/layer-signing.p12" --ks-pass "file:$dir/password" --ks-key-alias layer \
-    --lineage "$dir/lineage.bin" --rotation-min-sdk-version 28 \
-    --v1-signing-enabled false --v2-signing-enabled false --v3-signing-enabled true \
-    --alignment-preserved true \
-    --out "$2" "$1"
+if [ -f "$dir/lineage.bin" ]; then
+    "$apksigner" sign \
+        --ks "$dir/layer-signing.p12" --ks-pass "file:$dir/password" --ks-key-alias layer \
+        --lineage "$dir/lineage.bin" --rotation-min-sdk-version 28 \
+        --v1-signing-enabled false --v2-signing-enabled false --v3-signing-enabled true \
+        --alignment-preserved true \
+        --out "$2" "$1"
+else
+    "$apksigner" sign \
+        --ks "$dir/layer-signing.p12" --ks-pass "file:$dir/password" --ks-key-alias layer \
+        --v1-signing-enabled false --v2-signing-enabled true --v3-signing-enabled true \
+        --alignment-preserved true \
+        --out "$2" "$1"
+fi
 rm -f "$2.idsig"

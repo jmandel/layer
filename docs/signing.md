@@ -23,6 +23,15 @@ between apps on either key.
 
 `LAYER_SIGNING_DIR` overrides the directory.
 
+### GitHub Releases key (separate from woodear)
+
+GitHub Actions builds signed release APKs using a **separate, dedicated standalone EC P-256 key** stored strictly in GitHub Actions Secrets (`LAYER_SIGNING_KEYSTORE_B64` + `LAYER_SIGNING_PASSWORD`, with no `lineage.bin` — `lineage.bin` is optional in `dev.mandel.layer-signing` and `tools/sign-apk`):
+
+- Certificate DN: `CN=Layer apps (GitHub Releases), O=mandel.dev`
+- Certificate SHA-256: `8a0870415e56eaa455e730a6b9b0dcf64224e098a08151a9b83a6f53f8558ced`
+
+Woodear-built APKs and GitHub-built release APKs intentionally use distinct signing keys so `woodear`'s local signing key never leaves the workstation.
+
 **Threat model, plainly:** the password sits in a file next to the keystore,
 so it is obfuscation, not protection. Anyone who can read
 `~/.config/layer-signing` (your user, root, a process or agent running as you,
