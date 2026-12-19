@@ -364,6 +364,42 @@ broken or unfinished.
 - [ ] Test Layer absent, installed but not connected, connected, and
       uninstalled after connecting.
 
+## 12. Never block local state, IPC, or biometric unlock on network I/O
+
+Local reads, local writes, and biometric prompts must stay instant even while
+background sync is stalled over a slow 5G/Tailscale/DERP relay or completely
+offline.
+
+*Lessons:*
+- `core/mobile.Node.SyncPeers` held `Node.mu` across `DialPeer` + `SyncWith`
+  HTTP round-trips, freezing every `LayerProvider` `get`/`ids`/`set` across
+  Codes, Pass, Pods, and Layer for 4–15 seconds whenever any app triggered
+  `watch(syncNow=true)` or a background sync.
+- Codes waited for `LayerProvider` IPC (`vault.load()`) before launching
+  `BiometricPrompt`, turning a stalled background sync into a 4+ second blank
+  "Unlock" screen.
+
+- [ ] **Never hold state or IPC locks across network I/O**: separate the
+      network-sync mutex (`syncMu`) from the in-memory state lock (`RWMutex`),
+      capturing immutable snapshots under a sub-millisecond lock before any
+      dial/HTTP call. Local reads and writes must stay `< 5 ms` mid-sync and
+      offline, verified with a `go test -race` slow-peer latency test.
+- [ ] **Never block biometric prompts or initial UI paint on IPC or sync**:
+      a local Android Keystore identity triggers `BiometricPrompt` immediately
+      on window focus; vault metadata, logos, trash, and `describe()` hydrate
+      in parallel off the main thread.
+- [ ] **Pre-ship latency & OS-contract checklist**:
+      1. Cold-start to first meaningful paint (or `BiometricPrompt`) `< 300 ms`
+         both online and with peer sync stalled/offline.
+      2. Concurrent local reads/writes complete `< 50 ms` while network sync is
+         in flight (no shared mutex across network I/O).
+      3. Zero main-thread IPC, disk I/O, or JSON/HTML parsing (`StrictMode` /
+         unit tests).
+      4. `FLAG_SECURE`, clipboard sensitivity, and biometric lifecycle (`onStop`
+         cancel, screen-off lock, Android 14+ identity sharing) verified.
+      5. Folded (`~360 dp`) and unfolded (`~673 dp`) layouts inspected in light
+         and dark themes, with zero crashes in `logcat` after real-device install.
+
 ---
 
 ## Red flags reviewers can grep for
@@ -394,3 +430,5 @@ broken or unfinished.
 | `sync.granted` or `sync.available` read directly in UI code | a surface that disagrees about whether Layer is there (§11) |
 | Showing `"No show notes"` / empty text from `text.isEmpty()` without checking `loaded` & `isRefreshing` | lying to the user while local DB or RSS refresh is still hydrating (§2) |
 | Inserting a feed/source shell row before fetching & parsing succeeds | reporting "OK" for a broken 0-episode iconless ghost item (§6) |
+| Holding a Go/JVM state `Mutex` across `DialPeer` / HTTP / network I/O | 4–15 s IPC freeze across every Layer app during background sync (§12) |
+| Gating `BiometricPrompt` launch on `LayerProvider` IPC or `vault.load()` | multi-second blank unlock screen whenever Layer is busy or cold (§12) |

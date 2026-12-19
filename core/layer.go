@@ -92,6 +92,28 @@ func Open(dev *Device, store Store, pinnedID string) (*Layer, error) {
 
 func (l *Layer) State() *State   { return l.state }
 func (l *Layer) Device() *Device { return l.dev }
+func (l *Layer) Store() Store    { return l.store }
+
+// CoveredSnapshot returns a concurrency-safe predicate equivalent to
+// isCovered at the moment of the call, copying the covered/dropped maps so
+// network replication can run without holding the Layer lock.
+func (l *Layer) CoveredSnapshot() func(string) bool {
+	covered := make(map[string]int, len(l.covered))
+	for k, v := range l.covered {
+		covered[k] = v
+	}
+	dropped := make(map[string]bool, len(l.dropped))
+	for k, v := range l.dropped {
+		dropped[k] = v
+	}
+	return func(p string) bool {
+		if m := segmentRe.FindStringSubmatch(p); m != nil {
+			seq, _ := strconv.Atoi(m[2])
+			return seq <= covered[m[1]]
+		}
+		return dropped[p]
+	}
+}
 
 // Pending is the number of local changes not yet written as a segment.
 func (l *Layer) Pending() int    { return len(l.pending) }

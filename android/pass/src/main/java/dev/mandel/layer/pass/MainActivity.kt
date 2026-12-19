@@ -99,13 +99,13 @@ class MainActivity : FragmentActivity(), PassHost {
         ContextCompat.registerReceiver(this, screenOff, IntentFilter(Intent.ACTION_SCREEN_OFF), ContextCompat.RECEIVER_NOT_EXPORTED)
         session = LayerSession(this, listOf(Colls.ENTRY, Colls.WRAP, Colls.MEMBER), onStatus = { syncStatus = it }) { refresh() }
         lifecycle.addObserver(session)
-        io.execute {
+        Thread({
             runCatching {
                 client.describe(Colls.ENTRY, "Pass L", listOf("path"), listOf("url"))
                 client.describe(Colls.WRAP, "Pass L", listOf("name"), listOf("kind"))
                 client.describe(Colls.MEMBER, "Pass L", listOf("name"), listOf("kind"))
             }
-        }
+        }, "pass-describe").start()
         setContent { PassApp(this) }
         tick()
     }

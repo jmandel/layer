@@ -69,8 +69,12 @@ func SignRequest(secret []byte, method, target, when string, body []byte) (strin
 func VaultFingerprint(recipient string) string { return vault.Fingerprint(recipient) }
 
 // Node is an open layer: one device's local copy plus sync.
+// mu guards in-memory Layer state (held only for fast local operations);
+// syncMu serializes network peer syncs so slow network I/O never blocks
+// local reads or writes.
 type Node struct {
-	mu     sync.Mutex
+	mu     sync.RWMutex
+	syncMu sync.Mutex
 	l      *core.Layer
 	srv    *http.Server
 	ln     net.Listener
@@ -125,8 +129,8 @@ func (n *Node) Set(coll, id, fieldsJSON string) error {
 
 // Get returns a record as a JSON object, or "" if it doesn't exist.
 func (n *Node) Get(coll, id string) string {
-	n.mu.Lock()
-	defer n.mu.Unlock()
+	n.mu.RLock()
+	defer n.mu.RUnlock()
 	rec := n.l.State().Get(coll, id)
 	if rec == nil {
 		return ""
@@ -137,8 +141,8 @@ func (n *Node) Get(coll, id string) string {
 
 // IDs returns the live record IDs of a collection as a JSON array.
 func (n *Node) IDs(coll string) string {
-	n.mu.Lock()
-	defer n.mu.Unlock()
+	n.mu.RLock()
+	defer n.mu.RUnlock()
 	ids := n.l.State().IDs(coll)
 	if ids == nil {
 		ids = []string{}
@@ -165,8 +169,8 @@ func (n *Node) Changed() string {
 // a JSON array [{id, at:{w,c,d}, fields}], newest first: an app restores one
 // by setting its fields again.
 func (n *Node) Deleted(coll string) string {
-	n.mu.Lock()
-	defer n.mu.Unlock()
+	n.mu.RLock()
+	defer n.mu.RUnlock()
 	d := n.l.State().Deleted(coll)
 	if d == nil {
 		d = []core.Removed{}
@@ -177,8 +181,8 @@ func (n *Node) Deleted(coll string) string {
 
 // Collections returns every collection name as a JSON array.
 func (n *Node) Collections() string {
-	n.mu.Lock()
-	defer n.mu.Unlock()
+	n.mu.RLock()
+	defer n.mu.RUnlock()
 	c := n.l.State().Collections()
 	if c == nil {
 		c = []string{}
@@ -229,20 +233,57 @@ func (n *Node) Flush() error {
 }
 
 // SyncPeers syncs with the first reachable of the given URLs and returns a
-// JSON report {peer, sent, received, ms}.
+// JSON report {peer, sent, received, ms}. Network I/O runs under syncMu only,
+// never holding mu across HTTP round-trips so local reads/writes stay instant.
 func (n *Node) SyncPeers(urlsCSV string) (string, error) {
-	n.mu.Lock()
-	defer n.mu.Unlock()
+	n.syncMu.Lock()
+	defer n.syncMu.Unlock()
+
 	start := time.Now()
-	peer, err := core.DialPeer(n.l.Device(), split(urlsCSV)...)
+
+	n.mu.Lock()
+	if err := n.l.Flush(); err != nil {
+		n.mu.Unlock()
+		return "", err
+	}
+	dev := n.l.Device()
+	store := n.l.Store()
+	coveredFn := n.l.CoveredSnapshot()
+	n.mu.Unlock()
+
+	peer, err := core.DialPeer(dev, split(urlsCSV)...)
 	if err != nil {
 		return "", err
 	}
-	rep, err := n.l.SyncWith(peer)
+	got, err := core.FetchCheckpoints(store, peer, coveredFn)
 	if err != nil {
 		return "", err
 	}
-	n.lastOK[peer.Base] = time.Now().UnixMilli()
+
+	n.mu.Lock()
+	if err := n.l.Sync(); err != nil {
+		n.mu.Unlock()
+		return "", err
+	}
+	coveredFn = n.l.CoveredSnapshot()
+	n.mu.Unlock()
+
+	rep, err := core.ReplicateSkipping(store, peer, coveredFn)
+	rep.Received += got
+	if err != nil {
+		return "", err
+	}
+
+	n.mu.Lock()
+	err = n.l.Sync()
+	if err == nil {
+		n.lastOK[peer.Base] = time.Now().UnixMilli()
+	}
+	n.mu.Unlock()
+	if err != nil {
+		return "", err
+	}
+
 	b, _ := json.Marshal(map[string]any{
 		"peer": peer.Base, "sent": rep.Sent, "received": rep.Received,
 		"ms": time.Since(start).Milliseconds(),
@@ -252,8 +293,8 @@ func (n *Node) SyncPeers(urlsCSV string) (string, error) {
 
 // Status is a JSON summary for the app's screen.
 func (n *Node) Status() string {
-	n.mu.Lock()
-	defer n.mu.Unlock()
+	n.mu.RLock()
+	defer n.mu.RUnlock()
 	r := n.l.Roster()
 	type dev struct {
 		ID   string `json:"id"`
@@ -321,9 +362,9 @@ func (n *Node) ServeLoopback() (int, error) {
 // SignRequest signs an HTTP request using this open node's Ed25519 + ML-DSA-65
 // keys and returns the base64 X-Layer-Sig value.
 func (n *Node) SignRequest(method, target, when string, body []byte) (string, error) {
-	n.mu.Lock()
+	n.mu.RLock()
 	dev := n.l.Device()
-	n.mu.Unlock()
+	n.mu.RUnlock()
 	sig, err := dev.SignHTTP(method, target, when, body)
 	if err != nil {
 		return "", err

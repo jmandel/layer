@@ -140,7 +140,7 @@ class RemoteDoorTunnel(
         val port = if (uri.port > 0) uri.port else if (scheme == "https") 443 else 80
 
         val sock = Socket()
-        sock.connect(InetSocketAddress(host, port), 5_000)
+        sock.connect(InetSocketAddress(host, port), 15_000)
         sock.tcpNoDelay = true
         sock.keepAlive = true
         val conn: Socket = if (scheme == "https") {
@@ -151,7 +151,7 @@ class RemoteDoorTunnel(
         activeSocket = conn
 
         try {
-            conn.soTimeout = 10_000
+            conn.soTimeout = 15_000
             val nonceBytes = ByteArray(12)
             rng.nextBytes(nonceBytes)
             val nonce = nonceBytes.joinToString("") { "%02x".format(it.toInt() and 0xff) }
