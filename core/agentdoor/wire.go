@@ -132,6 +132,7 @@ type DeviceInfo struct {
 type LocalControlReq struct {
 	Action string          `json:"action"` // "status" or "open"
 	Device string          `json:"device,omitempty"`
+	Probe  bool            `json:"probe,omitempty"` // for "status": send on-demand PING probe to verify live phone + helper
 	Req    *ReqOpenPayload `json:"req,omitempty"`
 }
 

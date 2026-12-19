@@ -47,18 +47,19 @@ class DoorLabelsTest {
 
     @Test
     fun notificationCopyMatchesState() {
-        assertEquals("Remote agent access ON · 45m left", DoorLabels.notificationTitle(on, now))
-        assertEquals("Connected to woodear", DoorLabels.notificationText(on, now))
+        assertEquals("Remote agent access ON", DoorLabels.notificationTitle(on))
+        assertEquals("Remote agent access ON · Until stopped", DoorLabels.notificationTitle(on.copy(expiresAtMs = 0L)))
+        assertEquals("Connected to woodear", DoorLabels.notificationText(on))
         assertEquals(
             "Connected to woodear",
-            DoorLabels.notificationText(on.copy(lastCommand = CommandActivity("Shell: id", now - 90_000L)), now),
+            DoorLabels.notificationText(on.copy(lastCommand = CommandActivity("Shell: id", now - 90_000L))),
         )
         assertEquals(
             "Connected to woodear · Shell: id",
-            DoorLabels.notificationText(on.copy(lastCommand = CommandActivity("Shell: id", now)), now),
+            DoorLabels.notificationText(on.copy(lastCommand = CommandActivity("Shell: id", now))),
         )
-        assertEquals("Remote agent access · Reconnecting…", DoorLabels.notificationTitle(lost, now))
-        assertEquals("45m left", DoorLabels.notificationText(lost, now))
+        assertEquals("Remote agent access · Reconnecting…", DoorLabels.notificationTitle(lost))
+        assertEquals("Reconnecting to woodear…", DoorLabels.notificationText(lost))
         assertEquals("Remote agent access turned off", DoorLabels.AUTO_CLOSED_TITLE)
     }
 }

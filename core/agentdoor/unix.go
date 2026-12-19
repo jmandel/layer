@@ -102,7 +102,13 @@ func (h *Hub) handleLocalConn(ctx context.Context, conn net.Conn, allow map[int]
 
 	switch req.Action {
 	case "status":
-		writeLocalResp(conn, LocalControlResp{OK: true, Devices: h.Devices()})
+		var devs []DeviceInfo
+		if req.Probe {
+			devs = h.DevicesProbed(ctx)
+		} else {
+			devs = h.Devices()
+		}
+		writeLocalResp(conn, LocalControlResp{OK: true, Devices: devs})
 		return
 	case "open":
 		if req.Req == nil || req.Req.Op == "" {

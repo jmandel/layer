@@ -47,4 +47,14 @@ class BaseStore(private val dir: File) {
             tmp.delete()
         }
     }
+
+    /** Updates a single record inside [coll]'s base file without loading or touching any other collection. */
+    fun patchSingle(coll: String, id: String, fields: Fields) {
+        val prev = load(coll) ?: return
+        val existing = prev[id]
+        val merged = existing.orEmpty() + fields
+        if (merged == existing) return
+        val next = prev.toMutableMap().apply { put(id, merged) }
+        save(coll, next, prev)
+    }
 }

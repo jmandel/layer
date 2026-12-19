@@ -17,8 +17,18 @@ type Client struct {
 	SockPath string
 }
 
-// Status lists all currently connected phones.
+// Status lists all currently connected phones without sending an on-demand ping probe.
 func (c *Client) Status() ([]DeviceInfo, error) {
+	return c.status(false)
+}
+
+// StatusProbed lists all live connected phones, sending a quick on-demand PING probe
+// to each connected phone so `layer phone status` catches silent drops or helper death immediately.
+func (c *Client) StatusProbed() ([]DeviceInfo, error) {
+	return c.status(true)
+}
+
+func (c *Client) status(probe bool) ([]DeviceInfo, error) {
 	conn, err := net.DialTimeout("unix", c.SockPath, 3*time.Second)
 	if err != nil {
 		return nil, fmt.Errorf("agent door socket %s (is layer-serve running?): %w", c.SockPath, err)
@@ -26,7 +36,7 @@ func (c *Client) Status() ([]DeviceInfo, error) {
 	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
 
-	b, _ := json.Marshal(LocalControlReq{Action: "status"})
+	b, _ := json.Marshal(LocalControlReq{Action: "status", Probe: probe})
 	if _, err := conn.Write(append(b, '\n')); err != nil {
 		return nil, err
 	}

@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.core.content.pm.ShortcutInfoCompat
 import androidx.core.content.pm.ShortcutManagerCompat
 import androidx.core.graphics.drawable.IconCompat
+import androidx.work.Constraints
 import androidx.work.CoroutineWorker
 import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.PeriodicWorkRequestBuilder
@@ -25,8 +26,13 @@ object PodsShortcuts {
     private const val WORK = "pods-shortcuts"
 
     fun schedule(ctx: Context) {
-        val req = PeriodicWorkRequestBuilder<ShortcutWorker>(1, TimeUnit.HOURS, 15, TimeUnit.MINUTES).build()
-        runCatching { WorkManager.getInstance(ctx).enqueueUniquePeriodicWork(WORK, ExistingPeriodicWorkPolicy.KEEP, req) }
+        val constraints = Constraints.Builder()
+            .setRequiresBatteryNotLow(true)
+            .build()
+        val req = PeriodicWorkRequestBuilder<ShortcutWorker>(4, TimeUnit.HOURS, 30, TimeUnit.MINUTES)
+            .setConstraints(constraints)
+            .build()
+        runCatching { WorkManager.getInstance(ctx).enqueueUniquePeriodicWork(WORK, ExistingPeriodicWorkPolicy.UPDATE, req) }
     }
 
     /** Off the main thread (loads art). */

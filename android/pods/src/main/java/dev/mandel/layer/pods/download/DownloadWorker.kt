@@ -345,7 +345,11 @@ class EpisodeDownloader(
     }
 
     fun cancelAllDownloads(knownTargets: List<Pair<String, String>>, cancelWatermark: Long) {
-        runCatching { WorkManager.getInstance(context).cancelUniqueWork(WORK_NAME) }
+        runCatching {
+            val wm = WorkManager.getInstance(context)
+            wm.cancelUniqueWork(WORK_NAME)
+            wm.cancelUniqueWork(WORK_NAME_AUTO)
+        }
         val dbRows = repo.getEpisodesByDownloadStates(
             states = listOf(DownloadState.DOWNLOADING, DownloadState.QUEUED),
         ).map { it.feedId to it.id }
@@ -394,7 +398,7 @@ class EpisodeDownloader(
         }
     }
 
-    fun enqueue(episodes: List<Pair<String, String>>) {
+    fun enqueue(episodes: List<Pair<String, String>>, requireUnmetered: Boolean = false) {
         if (episodes.isEmpty()) return
         var queuedAny = false
         for ((feedId, epId) in episodes) {
@@ -403,7 +407,7 @@ class EpisodeDownloader(
             if (ep.mediaUrl.isBlank()) continue
             if (ep.downloadState == DownloadState.DOWNLOADED && ep.localPath != null && File(ep.localPath).exists()) {
                 // Promote AUTO_CACHE -> MANUAL if the user explicitly requested Download!
-                if (ep.downloadOrigin != DownloadOrigin.MANUAL) {
+                if (!requireUnmetered && ep.downloadOrigin != DownloadOrigin.MANUAL) {
                     repo.pinDownload(feedId, epId)
                     emitPatch(
                         feedId = feedId,
@@ -439,11 +443,17 @@ class EpisodeDownloader(
             queuedAny = true
         }
         if (queuedAny) {
+            val networkType = requiredNetworkTypeForDownload(requireUnmetered)
+            val workName = if (requireUnmetered) WORK_NAME_AUTO else WORK_NAME
+            val constraints = Constraints.Builder()
+                .setRequiredNetworkType(networkType)
+                .apply { if (requireUnmetered) setRequiresBatteryNotLow(true) }
+                .build()
             val req = OneTimeWorkRequestBuilder<DownloadWorker>()
-                .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
+                .setConstraints(constraints)
                 .build()
             WorkManager.getInstance(context)
-                .enqueueUniqueWork(WORK_NAME, ExistingWorkPolicy.APPEND_OR_REPLACE, req)
+                .enqueueUniqueWork(workName, ExistingWorkPolicy.APPEND_OR_REPLACE, req)
         }
     }
 
@@ -685,6 +695,10 @@ class EpisodeDownloader(
     companion object {
         private const val TAG = "EpisodeDownloader"
         private const val WORK_NAME = "pods_episode_downloads"
+        private const val WORK_NAME_AUTO = "pods_episode_downloads_auto"
+
+        internal fun requiredNetworkTypeForDownload(requireUnmetered: Boolean): NetworkType =
+            if (requireUnmetered) NetworkType.UNMETERED else NetworkType.CONNECTED
     }
 }
 

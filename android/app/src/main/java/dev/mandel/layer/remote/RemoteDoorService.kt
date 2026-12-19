@@ -20,13 +20,11 @@ import android.os.Looper
 import android.util.Log
 import dev.mandel.layer.Layer
 import dev.mandel.layer.R
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import kotlin.concurrent.thread
 
 private const val TAG = "RemoteDoorService"
@@ -46,13 +44,19 @@ class RemoteDoorService : Service() {
         @Volatile var closed = false
     }
 
+    private data class ShownNotification(
+        val title: String,
+        val text: String,
+        val expiresAtMs: Long,
+    )
+
     private val main = Handler(Looper.getMainLooper())
     private val scope = MainScope()
     private var session: Session? = null
     private var lastStartId = 0
-    private var ticker: Job? = null
+    private var expiryJob: Job? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
-    private var shown: Pair<String, String>? = null
+    private var shown: ShownNotification? = null
 
     /** Wakes the phone at the deadline; the ticker alone would pause with the CPU. */
     private val expiryAlarm = AlarmManager.OnAlarmListener { checkTime() }
@@ -97,7 +101,7 @@ class RemoteDoorService : Service() {
         }
         live = this // only now: stopping before startForeground would crash the app
         if (session == null) openSession()
-        restartTicker()
+        scheduleExpiry()
         return START_NOT_STICKY
     }
 
@@ -205,35 +209,22 @@ class RemoteDoorService : Service() {
 
     // ---- time limit ----
 
-    private fun restartTicker() {
+    private fun scheduleExpiry() {
         val alarms = getSystemService(AlarmManager::class.java)
         alarms.cancel(expiryAlarm)
-        val exp = RemoteDoorController.state.value.expiresAtMs
-        if (exp > 0L) alarms.setExact(AlarmManager.RTC_WAKEUP, exp, "remote-door-expiry", expiryAlarm, main)
+        expiryJob?.cancel()
+        expiryJob = null
 
-        ticker?.cancel()
-        ticker = scope.launch {
-            var lastHelperCheckMs = System.currentTimeMillis()
-            while (checkTime()) {
-                showNotification()
-                val left = RemoteDoorController.state.value.remainingMs(System.currentTimeMillis())
-                val step = if (left != null && left < 120_000L) 5_000L else HELPER_WATCHDOG_INTERVAL_MS
-                delay(if (left != null) step.coerceAtMost(left.coerceAtLeast(1L)) else step)
-                if (session == null) break
-                val now = System.currentTimeMillis()
-                if (now - lastHelperCheckMs >= HELPER_WATCHDOG_INTERVAL_MS - 1_000L) {
-                    lastHelperCheckMs = now
-                    val alive = withContext(Dispatchers.IO) {
-                        HelperBootstrap.pingConfirmed(applicationContext) != null
-                    }
-                    if (!alive && session != null) {
-                        RemoteDoorController.onHelperStopped(this@RemoteDoorService)
-                        shutdown()
-                        break
-                    }
-                }
+        val exp = RemoteDoorController.state.value.expiresAtMs
+        if (exp > 0L) {
+            alarms.setExact(AlarmManager.RTC_WAKEUP, exp, "remote-door-expiry", expiryAlarm, main)
+            expiryJob = scope.launch {
+                val left = (exp - System.currentTimeMillis()).coerceAtLeast(1L)
+                delay(left)
+                checkTime()
             }
         }
+        if (session != null) showNotification()
     }
 
     /** False once the door is closed, closing it if its time is up. */
@@ -261,12 +252,14 @@ class RemoteDoorService : Service() {
         getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, buildNotification(next))
     }
 
-    private fun content(s: DoorSnapshot): Pair<String, String> {
-        val now = System.currentTimeMillis()
-        return DoorLabels.notificationTitle(s, now) to DoorLabels.notificationText(s, now)
-    }
+    private fun content(s: DoorSnapshot): ShownNotification =
+        ShownNotification(
+            title = DoorLabels.notificationTitle(s),
+            text = DoorLabels.notificationText(s),
+            expiresAtMs = s.expiresAtMs,
+        )
 
-    private fun buildNotification(content: Pair<String, String>): Notification {
+    private fun buildNotification(spec: ShownNotification): Notification {
         getSystemService(NotificationManager::class.java).createNotificationChannel(
             NotificationChannel(CHANNEL, DoorLabels.TITLE, NotificationManager.IMPORTANCE_LOW),
         )
@@ -278,14 +271,24 @@ class RemoteDoorService : Service() {
             this, 0, RemoteDoorActivity.intent(this),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
+        val timed = spec.expiresAtMs > 0L
         return Notification.Builder(this, CHANNEL)
             .setSmallIcon(R.drawable.ic_qs_remote_door)
-            .setContentTitle(content.first)
-            .setContentText(content.second)
+            .setContentTitle(spec.title)
+            .setContentText(spec.text)
             .setContentIntent(open)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
-            .setShowWhen(false)
+            .setShowWhen(timed)
+            .apply {
+                if (timed) {
+                    setWhen(spec.expiresAtMs)
+                    setUsesChronometer(true)
+                    setChronometerCountDown(true)
+                } else {
+                    setUsesChronometer(false)
+                }
+            }
             .setCategory(Notification.CATEGORY_SERVICE)
             .addAction(Notification.Action.Builder(Icon.createWithResource(this, R.drawable.pl_door_stop), "Stop", stop).build())
             .apply { if (Build.VERSION.SDK_INT >= 31) setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE) }
@@ -302,8 +305,8 @@ class RemoteDoorService : Service() {
 
     private fun release() {
         if (live === this) live = null
-        ticker?.cancel()
-        ticker = null
+        expiryJob?.cancel()
+        expiryJob = null
         getSystemService(AlarmManager::class.java).cancel(expiryAlarm)
         networkCallback?.let { cb ->
             runCatching { getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(cb) }
@@ -324,7 +327,6 @@ class RemoteDoorService : Service() {
         private const val CHANNEL = "remote_door"
         private const val NOTIFICATION_ID = 41
         private const val AUTO_CLOSED_NOTIFICATION_ID = 42
-        private const val HELPER_WATCHDOG_INTERVAL_MS = 20_000L
         private const val TIME_UP = "Time's up. Remote access turned off."
 
         /** The running instance (same process), so stopping never has to start a service. */
@@ -392,7 +394,7 @@ class RemoteDoorService : Service() {
 
         fun updateDuration(ctx: Context, duration: DoorDuration) = onMain {
             if (it.session != null) {
-                it.restartTicker()
+                it.scheduleExpiry()
                 it.session?.tunnel?.notifyStatusChanged()
             }
         }

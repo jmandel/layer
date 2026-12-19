@@ -94,26 +94,32 @@ class LayerProvider : ContentProvider() {
                     acl.record(who, coll, "read", all.length().toLong(), false)
                 }
                 "set" -> {
-                    val (coll, id) = split(arg)
+                    val (cleanArg, querySyncHint) = SyncFlushPolicy.stripSyncQuery(arg)
+                    val (coll, id) = split(cleanArg)
                     val json = extras?.getString("json") ?: error("json required")
+                    val syncHint = extras?.getString(SyncFlushPolicy.EXTRA_SYNC) ?: querySyncHint
                     acl.checkWrite(who, coll, id, json)
                     node.set(coll, id, json)
                     node.flush()
                     recordIfLocalVaultMember(coll, id, json)
                     acl.record(who, coll, "write", 1, false)
-                    Layer.onChange()
+                    Layer.onChange(SyncFlushPolicy.forWrite(coll, syncHint))
                     context!!.contentResolver.notifyChange(Layer.uriFor(coll), null)
                 }
                 "delete" -> {
-                    val (coll, id) = split(arg)
+                    val (cleanArg, querySyncHint) = SyncFlushPolicy.stripSyncQuery(arg)
+                    val (coll, id) = split(cleanArg)
+                    val syncHint = extras?.getString(SyncFlushPolicy.EXTRA_SYNC) ?: querySyncHint
                     acl.checkWrite(who, coll, id, "")
                     node.delete(coll, id)
                     node.flush()
                     acl.record(who, coll, "delete", 1, false)
-                    Layer.onChange()
+                    Layer.onChange(SyncFlushPolicy.forWrite(coll, syncHint))
                     context!!.contentResolver.notifyChange(Layer.uriFor(coll), null)
                 }
                 "batch" -> {
+                    val (_, querySyncHint) = SyncFlushPolicy.stripSyncQuery(arg)
+                    val syncHint = extras?.getString(SyncFlushPolicy.EXTRA_SYNC) ?: querySyncHint
                     val writes = org.json.JSONArray(extras?.getString("json") ?: error("json required"))
                     // Check every write before applying any: all or nothing.
                     for (i in 0 until writes.length()) {
@@ -138,7 +144,7 @@ class LayerProvider : ContentProvider() {
                     }
                     node.flush()
                     for ((c, n) in colls) acl.record(who, c, "write", n, false)
-                    Layer.onChange()
+                    Layer.onChange(SyncFlushPolicy.forBatch(colls.keys, syncHint))
                     for (c in colls.keys) context!!.contentResolver.notifyChange(Layer.uriFor(c), null)
                 }
                 "sync" -> {

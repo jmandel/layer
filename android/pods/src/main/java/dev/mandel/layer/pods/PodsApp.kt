@@ -108,7 +108,7 @@ class PodsApp : Application(), PodsController.Provider {
             context = this,
             repo = repo,
             http = httpClient,
-            onAutoDownloadCandidates = { candidates -> downloader.enqueue(candidates) },
+            onAutoDownloadCandidates = { candidates -> downloader.enqueue(candidates, requireUnmetered = true) },
         )
 
         layerSync = PodsLayerSync(

@@ -113,7 +113,24 @@ class PodsPlaybackService : MediaLibraryService() {
     private var lastSkippedCut: AdCutSegment? = null
     private var lastSkippedAtMs: Long = 0L
     private var sleepEndAtMs: Long? = null
-    private var lastSavedAtMs: Long = 0L
+    private val persistenceTracker = PlaybackPersistenceTracker()
+
+    private val idleStopRunnable = Runnable {
+        if (::exoPlayer.isInitialized && !exoPlayer.isPlaying && !coordinator.isDesiredPlaying() && sleepEndAtMs == null) {
+            persistCurrentPosition(force = true)
+            runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+            stopSelf()
+        }
+    }
+
+    private fun scheduleIdleStop() {
+        main.removeCallbacks(idleStopRunnable)
+        main.postDelayed(idleStopRunnable, PlaybackPersistenceTracker.IDLE_STOP_DELAY_MS)
+    }
+
+    private fun cancelIdleStop() {
+        main.removeCallbacks(idleStopRunnable)
+    }
 
     // Pending MediaSession external selection (separates prepare-only vs play requests safely)
     private var pendingExternalMediaId: String? = null
@@ -180,7 +197,7 @@ class PodsPlaybackService : MediaLibraryService() {
         exoPlayer = ExoPlayer.Builder(this, renderersFactory)
             .setAudioAttributes(audioAttrs, /* handleAudioFocus= */ true)
             .setHandleAudioBecomingNoisy(true)
-            .setWakeMode(C.WAKE_MODE_NETWORK)
+            .setWakeMode(C.WAKE_MODE_LOCAL)
             .build()
         exoPlayer.playbackParameters = PlaybackParameters(app.localPrefs.playbackSpeed)
         app.controllerImpl.consumePendingSleepTimer()?.let { pendingMinutes ->
@@ -401,6 +418,16 @@ class PodsPlaybackService : MediaLibraryService() {
         }
     }
 
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        val isPlaying = ::exoPlayer.isInitialized && exoPlayer.isPlaying
+        persistCurrentPosition(force = true, pushToLayer = !isPlaying)
+        if (!isPlaying && !coordinator.isDesiredPlaying()) {
+            runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+            stopSelf()
+        }
+        super.onTaskRemoved(rootIntent)
+    }
+
     override fun onDestroy() {
         persistCurrentPosition(force = true)
         main.removeCallbacksAndMessages(null)
@@ -468,12 +495,14 @@ class PodsPlaybackService : MediaLibraryService() {
             }
         }
         persistCurrentPosition(force = true)
+        scheduleIdleStop()
         publishUiState()
     }
 
     /** Synchronously resumes a ready episode on the main thread (or restarts if stopped). */
     fun resumeImmediately(seq: Long, seekPositionMs: Long? = null) = runOnMainImmediate {
         if (!coordinator.isRequestActive(seq)) return@runOnMainImmediate
+        cancelIdleStop()
         activePlaySeq = seq
         if (!::exoPlayer.isInitialized) return@runOnMainImmediate
         val ep = currentEpisode
@@ -625,7 +654,8 @@ class PodsPlaybackService : MediaLibraryService() {
         undoBypassCut = null
         forwardingPlayer.seekTo(positionMs.coerceAtLeast(0L))
         publishUiState()
-        persistCurrentPosition(force = true)
+        val isPlaying = ::exoPlayer.isInitialized && exoPlayer.isPlaying
+        persistCurrentPosition(force = true, pushToLayer = !isPlaying)
     }
 
     fun skipForward(deltaMs: Long = 30_000L) = runOnMainImmediate {
@@ -781,6 +811,7 @@ class PodsPlaybackService : MediaLibraryService() {
     ) {
         if (autoPlay && !coordinator.isRequestActive(seq)) return
         persistCurrentPosition(force = true)
+        if (autoPlay) cancelIdleStop()
 
         val localFile = ep.localPath?.let(::File)?.takeIf { it.exists() && it.length() > 0L }
         val uri = when {
@@ -792,6 +823,8 @@ class PodsPlaybackService : MediaLibraryService() {
                 return
             }
         }
+        exoPlayer.setWakeMode(PlaybackPersistenceTracker.wakeModeForSource(localFile != null))
+        persistenceTracker.onEpisodeStarted(System.currentTimeMillis())
 
         val previousMediaUrl = currentEpisode?.mediaUrl
         if (shouldCancelPreviousStream(previousMediaUrl, ep.mediaUrl)) {
@@ -974,6 +1007,7 @@ class PodsPlaybackService : MediaLibraryService() {
     private val playerListener = object : Player.Listener {
         override fun onIsPlayingChanged(isPlaying: Boolean) {
             if (isPlaying) {
+                cancelIdleStop()
                 if (exoPlayer.playbackState == Player.STATE_READY && !forwardingPlayer.probingPreRoll) {
                     episodeReachedReady = true
                     loadStage = PlaybackLoadStage.IDLE
@@ -981,6 +1015,7 @@ class PodsPlaybackService : MediaLibraryService() {
                 scheduleTick()
             } else {
                 persistCurrentPosition(force = true)
+                scheduleIdleStop()
             }
             publishUiState()
         }
@@ -1054,8 +1089,10 @@ class PodsPlaybackService : MediaLibraryService() {
         loadStage = PlaybackLoadStage.IDLE
         playingMediaIdSnapshot = null
         playingLocalPathSnapshot = null
-        currentEpisode = ep.copy(positionMs = 0L, programmeDurationMs = dur, played = true)
         val now = System.currentTimeMillis()
+        val completedEp = ep.copy(positionMs = 0L, programmeDurationMs = dur, played = true, playedAt = now)
+        currentEpisode = completedEp
+        val decision = persistenceTracker.evaluate(completedEp, nowMs = now, force = true)
         ioExec.execute {
             app.repo.updateEpisodeProgress(
                 feedId = ep.feedId,
@@ -1066,7 +1103,9 @@ class PodsPlaybackService : MediaLibraryService() {
                 now = now,
             )
             app.controllerImpl.onEpisodePlayedAsync(ep.feedId, ep.id, completed = true)
-            app.layerSync.schedulePass(delayMs = 500L)
+            if (decision.pushLayer) {
+                app.layerSync.pushEpisodeProgress(completedEp)
+            }
             app.repo.sweepAutoDeleteDownloads(
                 excludeMediaIds = app.controllerImpl.protectedAutoDeleteMediaIds(),
                 globalImmediateSinceMs = app.localPrefs.globalImmediateDeleteSinceMs,
@@ -1074,6 +1113,7 @@ class PodsPlaybackService : MediaLibraryService() {
             notifyBrowseTreeChanged(feedId = ep.feedId, includeDownloads = true)
         }
 
+        scheduleIdleStop()
         updateMediaButtonPreferencesIfChanged()
         publishUiState()
     }
@@ -1112,37 +1152,41 @@ class PodsPlaybackService : MediaLibraryService() {
             updateMediaButtonPreferencesIfChanged()
         }
 
-        // Persist programme-time progress every 5 s while playing
-        if (exoPlayer.isPlaying && now - lastSavedAtMs >= SAVE_INTERVAL_MS) {
-            persistCurrentPosition(force = false)
+        // Persist programme-time progress to local SQLite every 20 s while playing (zero Layer IPC during playback)
+        if (exoPlayer.isPlaying) {
+            persistCurrentPosition(force = false, pushToLayer = false)
         }
 
         publishUiState()
     }
 
-    private fun persistCurrentPosition(force: Boolean) {
+    private fun persistCurrentPosition(force: Boolean, pushToLayer: Boolean = force) {
         val ep = currentEpisode ?: return
         if (!::forwardingPlayer.isInitialized) return
         val now = System.currentTimeMillis()
-        if (!force && now - lastSavedAtMs < SAVE_INTERVAL_MS) return
-        lastSavedAtMs = now
         val pos = forwardingPlayer.currentPosition.coerceAtLeast(0L)
         val dur = forwardingPlayer.duration.takeIf { it != C.TIME_UNSET && it > 0L } ?: ep.effectiveDurationMs
-        if (pos > 0L || dur > 0L) {
-            val crossedIntoInProgress = ep.positionMs <= 10_000L && pos > 10_000L
-            currentEpisode = ep.copy(positionMs = pos, programmeDurationMs = dur)
-            ioExec.execute {
-                app.repo.updateEpisodeProgress(
-                    feedId = ep.feedId,
-                    episodeId = ep.id,
-                    positionMs = pos,
-                    programmeDurationMs = dur,
-                    now = now,
-                )
-                app.layerSync.schedulePass(delayMs = 2_000L)
-                if (force || crossedIntoInProgress) {
-                    notifyBrowseTreeChanged(feedId = ep.feedId)
-                }
+        if (pos <= 0L && dur <= 0L) return
+
+        val updatedEp = ep.copy(positionMs = pos, programmeDurationMs = dur, playedAt = now)
+        val decision = persistenceTracker.evaluate(updatedEp, nowMs = now, force = force, pushToLayer = pushToLayer)
+        if (!decision.saveLocal) return
+
+        val crossedIntoInProgress = ep.positionMs <= 10_000L && pos > 10_000L
+        currentEpisode = updatedEp
+        ioExec.execute {
+            app.repo.updateEpisodeProgress(
+                feedId = ep.feedId,
+                episodeId = ep.id,
+                positionMs = pos,
+                programmeDurationMs = dur,
+                now = now,
+            )
+            if (decision.pushLayer) {
+                app.layerSync.pushEpisodeProgress(updatedEp)
+            }
+            if (force || crossedIntoInProgress) {
+                notifyBrowseTreeChanged(feedId = ep.feedId)
             }
         }
     }
@@ -1634,7 +1678,6 @@ class PodsPlaybackService : MediaLibraryService() {
     companion object {
         private const val TAG = "PodsPlaybackService"
         private const val TICK_MS = 500L
-        private const val SAVE_INTERVAL_MS = 5_000L
         private const val UNDO_WINDOW_MS = 15_000L
         private const val BROWSE_NOTIFY_DEBOUNCE_MS = 400L
         const val EXTRA_STARTED_FOREGROUND = "started_foreground"

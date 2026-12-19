@@ -72,17 +72,23 @@ object DoorLabels {
         else -> "Helper stopped"
     }
 
-    fun notificationTitle(s: DoorSnapshot, nowMs: Long): String = when {
+    /**
+     * Static notification title (never embeds a ticking minute/second string).
+     * For timed doors (`expiresAtMs > 0`), [RemoteDoorService] sets Android's native
+     * chronometer countdown (`setUsesChronometer(true)` + `setChronometerCountDown(true)`
+     * + `setWhen(expiresAtMs)`) so SystemUI ticks live with zero app wakeups or re-posts.
+     */
+    fun notificationTitle(s: DoorSnapshot): String = when {
         isReconnecting(s.tunnelStatus) -> "$TITLE · Reconnecting…"
-        else -> "$TITLE ON · ${DoorStateMachine.formatRemaining(s.remainingMs(nowMs))}"
+        s.expiresAtMs <= 0L -> "$TITLE ON · Until stopped"
+        else -> "$TITLE ON"
     }
 
-    fun notificationText(s: DoorSnapshot, nowMs: Long): String {
+    fun notificationText(s: DoorSnapshot): String {
         val t = s.tunnelStatus
         val last = s.lastCommand
         return when {
-            // The title gave up its countdown to say this, so the text carries it.
-            isReconnecting(t) -> DoorStateMachine.formatRemaining(s.remainingMs(nowMs))
+            isReconnecting(t) -> connection(t)
             s.activeCommands > 0 && last != null -> last.summary
             t is TunnelStatus.Connected && last != null && last.atMs >= t.connectedAtMs ->
                 "${connection(t)} · ${last.summary}"

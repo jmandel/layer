@@ -38,6 +38,7 @@ class RemoteDoorTunnel(
     private val onTunnelStatus: (TunnelStatus) -> Unit,
     private val onActivity: (summary: String, activeCount: Int) -> Unit,
     private val onHelperDead: () -> Unit = {},
+    private val idleReadTimeoutMs: Int = IDLE_READ_TIMEOUT_MS,
 ) {
     private val stopped = AtomicBoolean(false)
     private val wakeLock = Any()
@@ -112,7 +113,9 @@ class RemoteDoorTunnel(
     }
 
     private fun waitOrWake(delayMs: Long) {
-        val deadline = System.currentTimeMillis() + delayMs
+        val now = System.currentTimeMillis()
+        val exp = expiresAtMs()
+        val deadline = if (exp > 0L) minOf(now + delayMs, exp) else now + delayMs
         synchronized(wakeLock) {
             while (!stopped.get() && isDoorStillOpen()) {
                 if (networkBump) {
@@ -122,7 +125,7 @@ class RemoteDoorTunnel(
                 val rem = deadline - System.currentTimeMillis()
                 if (rem <= 0L) return
                 try {
-                    (wakeLock as Object).wait(rem.coerceAtMost(500L))
+                    (wakeLock as Object).wait(rem)
                 } catch (_: InterruptedException) {
                     return
                 }
@@ -177,7 +180,7 @@ class RemoteDoorTunnel(
                 throw IOException("Server rejected tunnel: $statusLine")
             }
 
-            conn.soTimeout = 60_000 // Server pings every 25s; 60s catches silent drops fast.
+            conn.soTimeout = idleReadTimeoutMs // 0 = block quietly in kernel read() with zero app wakeups (OS TCP keepAlive fallback).
             val writeLock = Any()
             val sendFrame: (DoorFrame) -> Unit = { f ->
                 synchronized(writeLock) {
@@ -229,27 +232,6 @@ class RemoteDoorTunnel(
             val activeStreams = ConcurrentHashMap<Int, LocalBridge>()
             val din = DataInputStream(bin)
 
-            // Client-side heartbeat every 25s in case NAT drops silently; also verifies local helper liveness.
-            val sessionDone = AtomicBoolean(false)
-            workerPool.execute {
-                while (!sessionDone.get() && !stopped.get() && isDoorStillOpen()) {
-                    try {
-                        Thread.sleep(25_000L)
-                        if (sessionDone.get() || stopped.get()) break
-                        if (!checkHelperAlive()) {
-                            onHelperDead()
-                            runCatching { conn.close() }
-                            break
-                        }
-                        sendFrame(DoorFrame(DoorFrame.TYPE_PING, 0))
-                        sendStatusIfChanged(true)
-                    } catch (_: Exception) {
-                        runCatching { conn.close() }
-                        break
-                    }
-                }
-            }
-
             try {
                 while (!stopped.get() && isDoorStillOpen()) {
                     val exp = expiresAtMs()
@@ -257,7 +239,17 @@ class RemoteDoorTunnel(
 
                     val f = DoorFrame.read(din)
                     when (f.type) {
-                        DoorFrame.TYPE_PING -> sendFrame(DoorFrame(DoorFrame.TYPE_PONG, 0, f.payload))
+                        DoorFrame.TYPE_PING -> {
+                            // Verify local uid 2000 helper liveness BEFORE replying PONG so on-demand
+                            // `layer phone status` probes catch a dead helper immediately!
+                            if (!checkHelperAlive()) {
+                                onHelperDead()
+                                runCatching { conn.close() }
+                                break
+                            }
+                            sendFrame(DoorFrame(DoorFrame.TYPE_PONG, 0, f.payload))
+                            sendStatusIfChanged(true)
+                        }
                         DoorFrame.TYPE_PONG -> Unit
                         DoorFrame.TYPE_REQ_OPEN -> handleReqOpen(f, activeStreams, sendFrame)
                         DoorFrame.TYPE_STDIN -> activeStreams[f.streamId]?.sendToHelper(f)
@@ -266,7 +258,6 @@ class RemoteDoorTunnel(
                     }
                 }
             } finally {
-                sessionDone.set(true)
                 activeStatusSender = null
                 for (b in activeStreams.values) b.cancel()
                 activeStreams.clear()
@@ -381,6 +372,8 @@ class RemoteDoorTunnel(
     }
 
     companion object {
+        const val IDLE_READ_TIMEOUT_MS = 0
+
         private fun readHttpUpgradeResponse(input: InputStream): String {
             val buf = ByteArrayOutputStream()
             var prev3 = 0

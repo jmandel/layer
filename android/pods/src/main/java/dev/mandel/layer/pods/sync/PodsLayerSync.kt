@@ -24,6 +24,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import org.json.JSONObject
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -38,7 +39,7 @@ internal interface LayerSyncTransport {
     fun status(): LayerClient.SyncStatus
     fun describe(coll: String, app: String, title: List<String>, subtitle: List<String>)
     fun list(coll: String): JSONObject
-    fun set(coll: String, id: String, fields: JSONObject)
+    fun set(coll: String, id: String, fields: JSONObject, lazy: Boolean = false)
     fun batch(writes: List<LayerClient.Write>)
     fun deleted(coll: String): List<LayerClient.Removed>
     fun requestAccess(prefix: String, write: Boolean, reason: String)
@@ -49,12 +50,24 @@ internal class AndroidLayerSyncTransport(context: Context) : LayerSyncTransport 
     private val client = LayerClient(app)
     private val main = Handler(Looper.getMainLooper())
     private var observer: ContentObserver? = null
+    private val callbacks = ConcurrentHashMap<String, () -> Unit>()
+    @Volatile private var fallbackCallback: (() -> Unit)? = null
 
     override fun isProviderInstalled(): Boolean = LayerClient.isAvailable(app)
 
     override fun registerObserver(coll: String, onChange: () -> Unit) {
+        callbacks[coll] = onChange
+        if (fallbackCallback == null) fallbackCallback = onChange
         val obs = observer ?: object : ContentObserver(main) {
-            override fun onChange(selfChange: Boolean) = onChange()
+            override fun onChange(selfChange: Boolean) {
+                fallbackCallback?.invoke()
+            }
+
+            override fun onChange(selfChange: Boolean, uri: android.net.Uri?) {
+                val changedColl = uri?.lastPathSegment
+                val cb = if (changedColl != null) callbacks[changedColl] else null
+                (cb ?: fallbackCallback)?.invoke()
+            }
         }.also { observer = it }
         runCatching {
             app.contentResolver.registerContentObserver(LayerClient.uri(coll), false, obs)
@@ -64,6 +77,8 @@ internal class AndroidLayerSyncTransport(context: Context) : LayerSyncTransport 
     override fun unregisterAllObservers() {
         val obs = observer ?: return
         observer = null
+        callbacks.clear()
+        fallbackCallback = null
         runCatching { app.contentResolver.unregisterContentObserver(obs) }
     }
 
@@ -75,8 +90,8 @@ internal class AndroidLayerSyncTransport(context: Context) : LayerSyncTransport 
 
     override fun list(coll: String): JSONObject = client.list(coll)
 
-    override fun set(coll: String, id: String, fields: JSONObject) {
-        client.set(coll, id, fields)
+    override fun set(coll: String, id: String, fields: JSONObject, lazy: Boolean) {
+        client.set(coll, id, fields, lazy = lazy)
     }
 
     override fun batch(writes: List<LayerClient.Write>) {
@@ -215,6 +230,7 @@ class PodsLayerSync internal constructor(
     private var feedsSynced = false
     private val observedEpColls = HashSet<String>()
     private val autoRefreshTriggeredIds = HashSet<String>()
+    private val selfEchoSuppressUntilMs = ConcurrentHashMap<String, Long>()
 
     /**
      * Off-main startup: checks whether `dev.mandel.layer` is installed BEFORE registering any
@@ -291,12 +307,21 @@ class PodsLayerSync internal constructor(
         }
     }
 
+    private fun onObservedCollectionChanged(coll: String) {
+        val suppressUntil = selfEchoSuppressUntilMs[coll] ?: 0L
+        if (nowMs() < suppressUntil) return
+        schedulePass(delayMs = 300L)
+    }
+
+    private fun markSelfWrite(coll: String) {
+        selfEchoSuppressUntilMs[coll] = nowMs() + SELF_ECHO_SUPPRESS_MS
+    }
+
     private fun ensureObserversRegisteredLocked() {
         if (!observing) {
             observing = true
-            val onChange = { schedulePass(delayMs = 300L) }
             for (coll in listOf(Keys.COLL_FEED, Keys.COLL_USAGE, Keys.COLL_FEEDPREF, Keys.COLL_DEFAULTS)) {
-                runCatching { transport.registerObserver(coll, onChange) }
+                runCatching { transport.registerObserver(coll) { onObservedCollectionChanged(coll) } }
             }
         }
         runCatching {
@@ -305,12 +330,11 @@ class PodsLayerSync internal constructor(
     }
 
     private fun observeFeedEpisodeCollectionsLocked(feedIds: List<String>) {
-        val onChange = { schedulePass(delayMs = 300L) }
         synchronized(observedEpColls) {
             for (fid in feedIds) {
                 val coll = Keys.epColl(fid)
                 if (observedEpColls.add(coll)) {
-                    runCatching { transport.registerObserver(coll, onChange) }
+                    runCatching { transport.registerObserver(coll) { onObservedCollectionChanged(coll) } }
                 }
             }
         }
@@ -398,6 +422,33 @@ class PodsLayerSync internal constructor(
         }
     }
 
+    /**
+     * Targeted O(1) fast path for playback progress updates: writes ONLY the single changed
+     * episode's record via `transport.set(...)` (1 Binder IPC, zero feed scanning) and patches
+     * that feed's local 3-way merge base. Full [runPassLocked] remains for startup, manual
+     * refresh, and feed subscription changes.
+     */
+    fun pushEpisodeProgress(episode: Episode) {
+        if (providerConfirmedAbsent) return
+        val fields = episodeToLayerFields(episode)
+        if (fields.isEmpty()) return
+        val coll = Keys.epColl(episode.feedId)
+        execute {
+            if (!safeIsProviderInstalled()) {
+                handleProviderAbsentLocked()
+                return@execute
+            }
+            if (!_state.value.granted && !localStore.layerGranted) return@execute
+            markSelfWrite(coll)
+            val ok = runCatching {
+                transport.set(coll, episode.id, LayerJson.obj(fields))
+            }.isSuccess
+            if (ok) {
+                runCatching { base.patchSingle(coll, episode.id, fields) }
+            }
+        }
+    }
+
     fun pushUsageRecord(record: UsageRecord) {
         if (providerConfirmedAbsent) return
         execute {
@@ -405,8 +456,9 @@ class PodsLayerSync internal constructor(
                 handleProviderAbsentLocked()
                 return@execute
             }
+            markSelfWrite(Keys.COLL_USAGE)
             runCatching {
-                transport.set(Keys.COLL_USAGE, record.recordId, record.toJson())
+                transport.set(Keys.COLL_USAGE, record.recordId, record.toJson(), lazy = true)
             }
         }
     }
@@ -423,6 +475,7 @@ class PodsLayerSync internal constructor(
                 handleProviderAbsentLocked()
                 return@execute
             }
+            markSelfWrite(Keys.COLL_DEFAULTS)
             runCatching {
                 transport.set(Keys.COLL_DEFAULTS, Keys.ID_GLOBAL_DEFAULTS, diff)
             }
@@ -441,6 +494,7 @@ class PodsLayerSync internal constructor(
                 handleProviderAbsentLocked()
                 return@execute
             }
+            markSelfWrite(Keys.COLL_FEEDPREF)
             val ok = runCatching {
                 transport.set(Keys.COLL_FEEDPREF, next.feedId, diff)
             }.isSuccess
@@ -649,16 +703,7 @@ class PodsLayerSync internal constructor(
         for (epId in allIds) {
             val localEp = localTouched[epId] ?: localStore.getEpisode(feedId, epId)
             val remote = remoteRecs[epId]
-            val localFields: Fields = if (localEp != null && (localEp.played || localEp.positionMs > 0L || localEp.playedAt > 0L)) {
-                buildMap {
-                    if (localEp.positionMs > 0L) put("pos", localEp.positionMs)
-                    if (localEp.played) put("played", true)
-                    if (localEp.playedAt > 0L) put("playedAt", localEp.playedAt)
-                    if (localEp.effectiveDurationMs > 0L) put("dur", localEp.effectiveDurationMs)
-                    if (localEp.title.isNotBlank()) put("t", localEp.title)
-                    if (localEp.publishedAt > 0L) put("pub", localEp.publishedAt)
-                }
-            } else emptyMap()
+            val localFields: Fields = localEp?.let(::episodeToLayerFields) ?: emptyMap()
 
             if (localFields.isEmpty() && remote == null) continue
 
@@ -806,6 +851,19 @@ class PodsLayerSync internal constructor(
 
     companion object {
         private const val TAG = "PodsLayerSync"
+        internal const val SELF_ECHO_SUPPRESS_MS = 1_500L
+
+        internal fun episodeToLayerFields(ep: Episode): Fields =
+            if (ep.played || ep.positionMs > 0L || ep.playedAt > 0L) {
+                buildMap {
+                    if (ep.positionMs > 0L) put("pos", ep.positionMs)
+                    if (ep.played) put("played", true)
+                    if (ep.playedAt > 0L) put("playedAt", ep.playedAt)
+                    if (ep.effectiveDurationMs > 0L) put("dur", ep.effectiveDurationMs)
+                    if (ep.title.isNotBlank()) put("t", ep.title)
+                    if (ep.publishedAt > 0L) put("pub", ep.publishedAt)
+                }
+            } else emptyMap()
 
         private fun defaultDeviceTagProvider(context: Context): () -> String {
             val app = context.applicationContext

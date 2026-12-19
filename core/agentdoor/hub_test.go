@@ -529,3 +529,44 @@ func TestDisconnectAndKeepaliveCleanup(t *testing.T) {
 	// Should drop after PingInterval + PongTimeout (~160ms).
 	waitConnected(t, client, 0)
 }
+
+func TestDefaultKeepaliveIntervals(t *testing.T) {
+	if agentdoor.DefaultPingInterval != 0 {
+		t.Fatalf("DefaultPingInterval = %v, want 0 (disabled idle pings)", agentdoor.DefaultPingInterval)
+	}
+	if agentdoor.DefaultStatusProbeTimeout != 1500*time.Millisecond {
+		t.Fatalf("DefaultStatusProbeTimeout = %v, want 1.5s", agentdoor.DefaultStatusProbeTimeout)
+	}
+}
+
+func TestStatusProbeDetectsLiveAndSilentDeadPeers(t *testing.T) {
+	tr := newTestRelay(t)
+	tr.hub.PingInterval = 10 * time.Minute
+	tr.hub.PongTimeout = 2 * time.Minute
+	tr.hub.StatusProbeTimeout = 150 * time.Millisecond
+	client := &agentdoor.Client{SockPath: tr.sockPath}
+
+	// 1. Live phone answers PING -> StatusProbed reports it immediately.
+	connectFakePhone(t, tr.hs.URL, tr.phone, true, 0, func(agentdoor.ReqOpenPayload, uint32, <-chan []byte, <-chan struct{}, func(agentdoor.Frame)) {})
+	waitConnected(t, client, 1)
+
+	// 2. Silent dead phone sends Hello but never answers PING -> StatusProbed drops it within 150ms.
+	deadConn, _, code, _ := dialTunnelRaw(t, tr.hs.URL, tr.fold, time.Now().UnixMilli(), randNonce(), false)
+	if code != http.StatusSwitchingProtocols {
+		t.Fatalf("expected 101, got %d", code)
+	}
+	defer deadConn.Close()
+	hello, _ := json.Marshal(agentdoor.HelloPayload{Version: 1, HelperReady: true})
+	if err := agentdoor.WriteFrame(deadConn, agentdoor.Frame{Type: agentdoor.FrameHello, Payload: hello}); err != nil {
+		t.Fatal(err)
+	}
+	waitConnected(t, client, 2)
+
+	devs, err := client.StatusProbed()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(devs) != 1 || devs[0].DeviceID != tr.phone.ID() {
+		t.Fatalf("StatusProbed = %+v, want only live phone %s", devs, tr.phone.ID())
+	}
+}

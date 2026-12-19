@@ -28,9 +28,19 @@ class LayerClient(ctx: Context) {
     /** Every live record of a collection: {id: {field: value}}. */
     fun list(coll: String): JSONObject = JSONObject(call("list", coll).getString("json") ?: "{}")
 
-    /** Write fields of a record (others are left as they are). Synced shortly after. */
-    fun set(coll: String, id: String, fields: JSONObject) {
-        call("set", "$coll/$id", Bundle().apply { putString("json", fields.toString()) })
+    /**
+     * Write fields of a record (others are left as they are).
+     * When [lazy] is true, writes locally immediately without triggering an immediate radio sync.
+     */
+    fun set(coll: String, id: String, fields: JSONObject, lazy: Boolean = false) {
+        call(
+            "set",
+            "$coll/$id",
+            Bundle().apply {
+                putString("json", fields.toString())
+                if (lazy) putString("sync", "lazy")
+            },
+        )
     }
 
     fun delete(coll: String, id: String) {
@@ -44,7 +54,7 @@ class LayerClient(ctx: Context) {
      * Many writes as one change: one segment and one push per [BATCH_MAX] writes
      * instead of one per record. For bulk work (a first import, a whole queue).
      */
-    fun batch(writes: List<Write>) {
+    fun batch(writes: List<Write>, lazy: Boolean = false) {
         for (chunk in writes.chunked(BATCH_MAX)) {
             val a = JSONArray()
             for (w in chunk) {
@@ -53,11 +63,18 @@ class LayerClient(ctx: Context) {
                 a.put(o)
             }
             try {
-                call("batch", null, Bundle().apply { putString("json", a.toString()) })
+                call(
+                    "batch",
+                    null,
+                    Bundle().apply {
+                        putString("json", a.toString())
+                        if (lazy) putString("sync", "lazy")
+                    },
+                )
             } catch (e: LayerError) {
                 // A layer app from before batch existed: one call per write.
                 if (e.message?.contains("unknown method") != true) throw e
-                for (w in chunk) if (w.fields == null) delete(w.coll, w.id) else set(w.coll, w.id, w.fields)
+                for (w in chunk) if (w.fields == null) delete(w.coll, w.id) else set(w.coll, w.id, w.fields, lazy = lazy)
             }
         }
     }
@@ -78,7 +95,7 @@ class LayerClient(ctx: Context) {
     fun describe(coll: String, app: String, title: List<String>, subtitle: List<String>) {
         val want = JSONObject().put("app", app).put("title", JSONArray(title)).put("subtitle", JSONArray(subtitle))
         val have = call("get", "_meta.coll/$coll").getString("json")?.let(::JSONObject)
-        if (have?.toString() != want.toString()) set("_meta.coll", coll, want)
+        if (have?.toString() != want.toString()) set("_meta.coll", coll, want, lazy = true)
     }
 
     data class Removed(val id: String, val deletedAt: Long, val fields: JSONObject)

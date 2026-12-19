@@ -80,7 +80,7 @@ func cmdPhoneStatus(client *agentdoor.Client, args []string, out io.Writer) erro
 	if fs.Parse(args) != nil {
 		return exitCode(2)
 	}
-	devs, err := client.Status()
+	devs, err := client.StatusProbed()
 	if err != nil {
 		return err
 	}

@@ -35,7 +35,11 @@ class PodsLayerSyncOptionalTest {
     ) : LayerSyncTransport {
         var statusCalls = 0
         var ipcCalls = 0
+        var listCalls = 0
+        var setCalls = 0
+        val setLazyFlags = mutableListOf<Pair<String, Boolean>>()
         val registeredObservers = mutableListOf<String>()
+        val observerCallbacks = mutableMapOf<String, () -> Unit>()
         var unregisterCount = 0
         val collections = mutableMapOf<String, MutableMap<String, JSONObject>>()
         var nextError: Throwable? = null
@@ -49,11 +53,13 @@ class PodsLayerSyncOptionalTest {
 
         override fun registerObserver(coll: String, onChange: () -> Unit) {
             registeredObservers += coll
+            observerCallbacks[coll] = onChange
         }
 
         override fun unregisterAllObservers() {
             unregisterCount++
             registeredObservers.clear()
+            observerCallbacks.clear()
         }
 
         override fun status(): LayerClient.SyncStatus {
@@ -70,6 +76,7 @@ class PodsLayerSyncOptionalTest {
 
         override fun list(coll: String): JSONObject {
             ipcCalls++
+            listCalls++
             checkErr()
             if (coll.startsWith("antennapod.") && !antennaPodGranted) {
                 throw LayerError("access denied for $coll")
@@ -81,8 +88,10 @@ class PodsLayerSyncOptionalTest {
             return out
         }
 
-        override fun set(coll: String, id: String, fields: JSONObject) {
+        override fun set(coll: String, id: String, fields: JSONObject, lazy: Boolean) {
             ipcCalls++
+            setCalls++
+            setLazyFlags += coll to lazy
             checkErr()
             val map = collections.getOrPut(coll) { linkedMapOf() }
             val existing = map[id] ?: JSONObject()
@@ -402,5 +411,71 @@ class PodsLayerSyncOptionalTest {
         assertNull(sync.state.value.error)
         assertFalse(sync.state.value.stale)
         assertNotNull(store.feeds[feedId])
+    }
+
+    @Test
+    fun pushEpisodeProgressWritesSingleEpisodeWithOneIpcCallAndSuppressesSelfEcho() {
+        val transport = FakeTransport(installed = true, antennaPodGranted = true)
+        val store = FakeLocalStore(layerGranted = true)
+        val feedIds = (1..20).map { idx ->
+            val url = "https://example.com/feed-$idx.xml"
+            val id = Keys.feed(url)
+            store.feeds[id] = Feed(id = id, url = url, title = "Show $idx", lastRefreshAt = 900_000L)
+            id
+        }
+        val targetFeedId = feedIds.first()
+        val ep = Episode(
+            id = "ep-target",
+            feedId = targetFeedId,
+            mediaUrl = "https://example.com/ep-target.mp3",
+            title = "Target Episode",
+            durationMs = 1_800_000L,
+            positionMs = 420_000L,
+            playedAt = 1_000_500L,
+        )
+        store.episodes[targetFeedId to ep.id] = ep
+
+        var clock = 1_000_500L
+        val sync = PodsLayerSync(
+            transport = transport,
+            localStore = store,
+            baseDir = File(tmp.root, "layer-fast-${System.nanoTime()}"),
+            deviceTagProvider = { "dev12345" },
+            currentlyPlayingMediaId = { null },
+            onNewSubscriptionsFromLayer = {},
+            execute = { it() },
+            postDelayed = { _, r -> r() },
+            nowMs = { clock },
+        )
+        sync.start(initialPassDelayMs = 0L)
+
+        // Reset counters after initial full sync pass
+        val ipcBefore = transport.ipcCalls
+        val listBefore = transport.listCalls
+        val setBefore = transport.setCalls
+
+        // Push updated progress for ONLY the single episode
+        val updated = ep.copy(positionMs = 600_000L, playedAt = clock + 1_000L)
+        sync.pushEpisodeProgress(updated)
+
+        // Exactly 1 transport.set() Binder call (URGENT / lazy=false) and ZERO transport.list() feed scans!
+        assertEquals(1, transport.setCalls - setBefore)
+        assertEquals(0, transport.listCalls - listBefore)
+        assertEquals(1, transport.ipcCalls - ipcBefore)
+        assertEquals(Keys.epColl(targetFeedId) to false, transport.setLazyFlags.last())
+        assertEquals(600_000L, transport.collections[Keys.epColl(targetFeedId)]?.get(ep.id)?.getLong("pos"))
+
+        // Usage histogram push uses lazy=true (lands locally without waking radio immediately)
+        sync.pushUsageRecord(UsageRecord(feedId = targetFeedId, deviceTag = "dev12345", last = clock, at = clock, hist = DoubleArray(14)))
+        assertEquals(Keys.COLL_USAGE to true, transport.setLazyFlags.last())
+
+        // Immediate ContentObserver self-echo on the same collection is suppressed (0 full sync scans)
+        transport.observerCallbacks[Keys.epColl(targetFeedId)]?.invoke()
+        assertEquals(0, transport.listCalls - listBefore)
+
+        // Later external change (after self-echo window expires) still triggers a full pass
+        clock += PodsLayerSync.SELF_ECHO_SUPPRESS_MS + 100L
+        transport.observerCallbacks[Keys.epColl(targetFeedId)]?.invoke()
+        assertTrue("external observer event should trigger sync pass", transport.listCalls > listBefore)
     }
 }

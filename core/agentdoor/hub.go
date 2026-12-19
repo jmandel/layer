@@ -25,10 +25,11 @@ type Hub struct {
 	sessions map[string]*PhoneSession // verified device ID -> active session
 
 	// Tuning knobs (zero means defaults; tests may shorten them).
-	HelloTimeout time.Duration
-	PingInterval time.Duration
-	PongTimeout  time.Duration
-	Logf         func(format string, args ...any)
+	HelloTimeout       time.Duration
+	PingInterval       time.Duration
+	PongTimeout        time.Duration
+	StatusProbeTimeout time.Duration
+	Logf               func(format string, args ...any)
 }
 
 // NewHub creates an empty agent-door hub.
@@ -38,25 +39,44 @@ func NewHub() *Hub {
 	}
 }
 
+// Default keepalive intervals for the reverse tunnel over Tailscale WireGuard.
+// DefaultPingInterval == 0 disables periodic idle pings completely (0 pings/hr);
+// `layer phone status` uses an on-demand 1.5s PING probe (DevicesProbed) to verify
+// live phone + helper health without burning background radio wakeups.
+// Tests or callers may set Hub.PingInterval > 0 to enable periodic server pings.
+const (
+	DefaultHelloTimeout       = 10 * time.Second
+	DefaultPingInterval       = 0 * time.Second
+	DefaultPongTimeout        = 15 * time.Second
+	DefaultStatusProbeTimeout = 1500 * time.Millisecond
+)
+
 func (h *Hub) helloTimeout() time.Duration {
 	if h.HelloTimeout > 0 {
 		return h.HelloTimeout
 	}
-	return 10 * time.Second
+	return DefaultHelloTimeout
 }
 
 func (h *Hub) pingInterval() time.Duration {
 	if h.PingInterval > 0 {
 		return h.PingInterval
 	}
-	return 25 * time.Second
+	return DefaultPingInterval
 }
 
 func (h *Hub) pongTimeout() time.Duration {
 	if h.PongTimeout > 0 {
 		return h.PongTimeout
 	}
-	return 15 * time.Second
+	return DefaultPongTimeout
+}
+
+func (h *Hub) statusProbeTimeout() time.Duration {
+	if h.StatusProbeTimeout > 0 {
+		return h.StatusProbeTimeout
+	}
+	return DefaultStatusProbeTimeout
 }
 
 func (h *Hub) logf(format string, args ...any) {
@@ -118,8 +138,9 @@ func (h *Hub) HandleAgentTunnel(w http.ResponseWriter, r *http.Request, card cor
 		helperReady: hello.HelperReady,
 		expiresAtMs: hello.ExpiresAtMs,
 		streams:     map[uint32]*Stream{},
-		done:        make(chan struct{}),
-		pongCh:      make(chan struct{}, 1),
+		done:         make(chan struct{}),
+		pongCh:       make(chan struct{}, 1),
+		probeWaiters: map[string]chan struct{}{},
 	}
 
 	h.register(sess)
@@ -130,7 +151,9 @@ func (h *Hub) HandleAgentTunnel(w http.ResponseWriter, r *http.Request, card cor
 		h.logf("agent-door disconnected: %s (%s)", card.Name, card.ID)
 	}()
 
-	go sess.keepaliveLoop(h.pingInterval(), h.pongTimeout())
+	if interval := h.pingInterval(); interval > 0 {
+		go sess.keepaliveLoop(interval, h.pongTimeout())
+	}
 	sess.readLoop()
 }
 
@@ -178,6 +201,48 @@ func (h *Hub) Devices() []DeviceInfo {
 	out := make([]DeviceInfo, 0, len(list))
 	for _, s := range list {
 		out = append(out, s.Info())
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].DeviceName != out[j].DeviceName {
+			return out[i].DeviceName < out[j].DeviceName
+		}
+		return out[i].DeviceID < out[j].DeviceID
+	})
+	return out
+}
+
+// DevicesProbed sends an on-demand PING probe to every connected phone in parallel
+// (bounded by StatusProbeTimeout, default 1.5s) so `layer phone status` is always
+// live-accurate without burning background idle pings. Unresponsive sessions are closed.
+func (h *Hub) DevicesProbed(ctx context.Context) []DeviceInfo {
+	h.mu.RLock()
+	list := make([]*PhoneSession, 0, len(h.sessions))
+	for _, s := range h.sessions {
+		list = append(list, s)
+	}
+	h.mu.RUnlock()
+
+	if len(list) == 0 {
+		return nil
+	}
+
+	timeout := h.statusProbeTimeout()
+	alive := make([]bool, len(list))
+	var wg sync.WaitGroup
+	for i, s := range list {
+		wg.Add(1)
+		go func(idx int, sess *PhoneSession) {
+			defer wg.Done()
+			alive[idx] = sess.Probe(ctx, timeout)
+		}(i, s)
+	}
+	wg.Wait()
+
+	out := make([]DeviceInfo, 0, len(list))
+	for i, s := range list {
+		if alive[i] {
+			out = append(out, s.Info())
+		}
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].DeviceName != out[j].DeviceName {
@@ -256,6 +321,48 @@ type PhoneSession struct {
 	nextID atomic.Uint32
 	done   chan struct{}
 	pongCh chan struct{}
+
+	probeSeq     atomic.Uint64
+	probeMu      sync.Mutex
+	probeWaiters map[string]chan struct{}
+}
+
+// Probe sends a single on-demand FramePing and waits up to timeout for a matching FramePong.
+// If the phone does not answer in time (dead TCP, asleep without reply, or dead helper causing
+// immediate tunnel close), the session is closed and Probe returns false.
+func (s *PhoneSession) Probe(ctx context.Context, timeout time.Duration) bool {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	token := fmt.Sprintf("p%d", s.probeSeq.Add(1))
+	ch := make(chan struct{}, 1)
+	s.probeMu.Lock()
+	s.probeWaiters[token] = ch
+	s.probeMu.Unlock()
+	defer func() {
+		s.probeMu.Lock()
+		delete(s.probeWaiters, token)
+		s.probeMu.Unlock()
+	}()
+
+	if err := s.writeFrame(Frame{Type: FramePing, StreamID: 0, Payload: []byte(token)}); err != nil {
+		s.close("status probe write failed: " + err.Error())
+		return false
+	}
+
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-ch:
+		return true
+	case <-s.done:
+		return false
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		s.close("status probe timeout")
+		return false
+	}
 }
 
 func (s *PhoneSession) DeviceID() string   { return s.card.ID }
@@ -332,7 +439,17 @@ func (s *PhoneSession) readLoop() {
 		case FramePing:
 			_ = s.writeFrame(Frame{Type: FramePong, StreamID: 0, Payload: f.Payload})
 		case FramePong:
-			// Already signaled pongCh above.
+			// Already signaled pongCh above; wake any on-demand status probe matching this payload.
+			if len(f.Payload) > 0 {
+				s.probeMu.Lock()
+				if ch := s.probeWaiters[string(f.Payload)]; ch != nil {
+					select {
+					case ch <- struct{}{}:
+					default:
+					}
+				}
+				s.probeMu.Unlock()
+			}
 		case FrameStatus:
 			var st StatusPayload
 			if json.Unmarshal(f.Payload, &st) == nil {

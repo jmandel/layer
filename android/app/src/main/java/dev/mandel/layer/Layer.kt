@@ -199,24 +199,52 @@ object Layer {
     private const val PUSH_AFTER_MS = 3_000L
 
     /**
-     * After a local change: push to woodear 3 s later from this process (it's
-     * running: an app just called it), batching a burst of writes. A WorkManager
-     * job a minute out is the fallback if that push fails (offline) or the
-     * process dies; JobScheduler throttles quick repeated jobs, so it can't be
-     * the main path.
+     * After a local change:
+     * - [FlushUrgency.URGENT] (default): push to woodear 3 s later from this process (batching
+     *   a burst of writes), with a 60 s WorkManager fallback if offline or the process dies.
+     * - [FlushUrgency.LAZY]: data is already flushed locally for instant cross-app visibility;
+     *   do NOT wake the radio immediately — piggyback on the next URGENT sync, unmetered Wi-Fi
+     *   sync, or periodic sweep.
      */
     @Synchronized
-    fun onChange() {
-        pushTask?.cancel(false)
-        pushTask = watcher.schedule({
-            if (syncNow().isSuccess) WorkManager.getInstance(ctx).cancelUniqueWork("push")
-        }, PUSH_AFTER_MS, TimeUnit.MILLISECONDS)
-        val req = OneTimeWorkRequestBuilder<SyncWorker>()
-            .setInitialDelay(60, TimeUnit.SECONDS)
-            .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
-            .build()
-        WorkManager.getInstance(ctx).enqueueUniqueWork("push", ExistingWorkPolicy.REPLACE, req)
+    fun onChange(urgency: FlushUrgency = FlushUrgency.URGENT) {
+        flushCoordinator.onChange(urgency)
     }
+
+    private val flushCoordinator = ChangeFlushCoordinator(
+        scheduleUrgentPush = {
+            pushTask?.cancel(false)
+            pushTask = watcher.schedule({
+                if (syncNow().isSuccess) {
+                    val wm = WorkManager.getInstance(ctx)
+                    wm.cancelUniqueWork("push")
+                    wm.cancelUniqueWork("push_lazy")
+                }
+            }, PUSH_AFTER_MS, TimeUnit.MILLISECONDS)
+        },
+        enqueueUrgentFallback = {
+            val req = OneTimeWorkRequestBuilder<SyncWorker>()
+                .setInitialDelay(60, TimeUnit.SECONDS)
+                .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
+                .build()
+            WorkManager.getInstance(ctx).enqueueUniqueWork("push", ExistingWorkPolicy.REPLACE, req)
+        },
+        enqueueLazyFlush = {
+            val req = OneTimeWorkRequestBuilder<SyncWorker>()
+                .setInitialDelay(15, TimeUnit.MINUTES)
+                .setConstraints(
+                    Constraints.Builder()
+                        .setRequiredNetworkType(NetworkType.UNMETERED)
+                        .setRequiresBatteryNotLow(true)
+                        .build(),
+                )
+                .build()
+            WorkManager.getInstance(ctx).enqueueUniqueWork("push_lazy", ExistingWorkPolicy.KEEP, req)
+        },
+        cancelLazyFlush = {
+            WorkManager.getInstance(ctx).cancelUniqueWork("push_lazy")
+        },
+    )
 
     private var pushTask: ScheduledFuture<*>? = null
 

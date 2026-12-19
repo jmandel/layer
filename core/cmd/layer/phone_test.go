@@ -107,6 +107,8 @@ func TestPhoneCLIEndToEnd(t *testing.T) {
 				return
 			}
 			switch f.Type {
+			case agentdoor.FramePing:
+				agentdoor.WriteFrame(conn, agentdoor.Frame{Type: agentdoor.FramePong, StreamID: 0, Payload: f.Payload})
 			case agentdoor.FrameReqOpen:
 				var r agentdoor.ReqOpenPayload
 				json.Unmarshal(f.Payload, &r)
