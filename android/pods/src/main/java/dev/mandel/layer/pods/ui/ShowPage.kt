@@ -143,18 +143,20 @@ fun ShowScreen(a: Actions, feedId: String, bottom: PaddingValues, showBack: Bool
         if (searchOpen) runCatching { searchFocusRequester.requestFocus() }
     }
 
+    val error = if (!autoRefresh) null else s?.let { it.lastFetchError ?: it.feed.lastError }
+    val errorUi = Fmt.showError(error)
+    val body = s?.let { Fmt.showBody(it.episodes.size, it.isRefreshing, it.feed.lastRefreshAt, error, it.episodesLoaded, autoRefresh) }
+
     // Unfetched or empty show: automatically trigger an unconditional refresh (deduplicated & cooldown-guarded).
+    // Also clears & silently retries ephemeral transient offline errors once connectivity returns.
     LaunchedEffect(feedId) {
         if (s?.effectivePrefs?.autoRefresh != false) a.c.ensureFeedLoaded(feedId)
     }
-    LaunchedEffect(feedId, s?.episodesLoaded, s?.episodes?.isEmpty(), s?.effectivePrefs?.autoRefresh) {
-        if (s != null && s.effectivePrefs.autoRefresh && s.episodesLoaded && s.episodes.isEmpty() && !s.isRefreshing) {
+    LaunchedEffect(feedId, s?.episodesLoaded, s?.episodes?.isEmpty(), s?.effectivePrefs?.autoRefresh, error == null) {
+        if (s != null && s.effectivePrefs.autoRefresh && s.episodesLoaded && s.episodes.isEmpty() && !s.isRefreshing && error == null) {
             a.c.ensureFeedLoaded(feedId)
         }
     }
-
-    val error = if (!autoRefresh) null else s?.let { it.lastFetchError ?: it.feed.lastError }
-    val body = s?.let { Fmt.showBody(it.episodes.size, it.isRefreshing, it.feed.lastRefreshAt, error, it.episodesLoaded, autoRefresh) }
 
     // Classic 120 ms anti-flash delay for local WAL hydration (~3 ms) so cold-tapping an uncached
     // show paints the full list on the next frame with zero spinner flash and zero partial-list flash.
@@ -220,11 +222,15 @@ fun ShowScreen(a: Actions, feedId: String, bottom: PaddingValues, showBack: Bool
             PaneState("Loading show…", "", Modifier.fillMaxWidth().weight(1f), spinner = true)
             return@Column
         }
-        val bannerError = if (!s.effectivePrefs.autoRefresh) null else s.lastFetchError?.takeIf { s.episodes.isNotEmpty() && !s.isRefreshing }
-        var lastBanner by remember(feedId) { mutableStateOf("") }
+        val bannerError = if (!s.effectivePrefs.autoRefresh || s.episodes.isEmpty() || s.isRefreshing) {
+            null
+        } else {
+            Fmt.showError(s.lastFetchError)
+        }
+        var lastBanner by remember(feedId) { mutableStateOf<ShowErrorUi?>(null) }
         if (bannerError != null) lastBanner = bannerError
         AnimatedVisibility(bannerError != null, enter = expandVertically() + fadeIn(), exit = shrinkVertically() + fadeOut()) {
-            ErrorBanner(Fmt.fetchError(lastBanner), onRetry = refresh, onPause = pauseUpdates)
+            lastBanner?.let { ErrorBanner(it, onRetry = refresh, onPause = pauseUpdates) }
         }
         val selecting = vm.selecting && vm.selectionFeed == feedId
         val listState = rememberLazyListState()
@@ -266,12 +272,12 @@ fun ShowScreen(a: Actions, feedId: String, bottom: PaddingValues, showBack: Bool
                     body == ShowBody.ERROR -> item(key = "state", contentType = "state") {
                         PaneState(
                             title = "Couldn't load episodes",
-                            subtitle = Fmt.fetchError(error.orEmpty()),
+                            subtitle = errorUi?.message ?: Fmt.fetchError(error.orEmpty()),
                             modifier = Modifier.fillMaxWidth().fillParentMaxHeight(0.65f),
                             action = "Retry",
                             primary = true,
                             onAction = refresh,
-                            secondaryAction = "Pause updates",
+                            secondaryAction = if (errorUi?.canPause == true) "Pause updates" else null,
                             onSecondary = pauseUpdates,
                         )
                     }
@@ -355,37 +361,68 @@ private fun ShowSearchBar(
     }
 }
 
-/** A refresh failed but older episodes are still here: say so quietly, one tap to retry or pause updates. */
+/**
+ * A refresh failed but older episodes are still here: say so quietly.
+ * Transient connectivity errors get a single compact row with only "Retry";
+ * persistent feed/server errors offer both "Pause updates" and "Retry".
+ */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun ErrorBanner(message: String, onRetry: () -> Unit, onPause: () -> Unit) =
+private fun ErrorBanner(error: ShowErrorUi, onRetry: () -> Unit, onPause: () -> Unit) =
     Surface(color = MaterialTheme.colorScheme.surfaceContainerHigh) {
-        Column(Modifier.fillMaxWidth().padding(top = 10.dp)) {
+        if (!error.canPause) {
             Row(
-                Modifier.padding(horizontal = 16.dp).semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Polite },
+                Modifier
+                    .fillMaxWidth()
+                    .padding(start = 16.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Icon(Icons.Rounded.ErrorOutline, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
-                Spacer(Modifier.width(10.dp))
-                Text(
-                    "Couldn't refresh · $message",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
-                )
-            }
-            FlowRow(
-                Modifier.fillMaxWidth().padding(horizontal = 8.dp),
-                horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.End),
-            ) {
-                TextButton(
-                    onClick = onPause,
-                    modifier = Modifier.heightIn(min = 48.dp),
-                    colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.onSurfaceVariant),
-                ) { Text("Pause updates") }
+                Row(
+                    Modifier
+                        .weight(1f)
+                        .semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Polite },
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(Icons.Rounded.ErrorOutline, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Spacer(Modifier.width(10.dp))
+                    Text(
+                        error.bannerText,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+                Spacer(Modifier.width(4.dp))
                 TextButton(onClick = onRetry, modifier = Modifier.heightIn(min = 48.dp)) { Text("Retry") }
+            }
+        } else {
+            Column(Modifier.fillMaxWidth().padding(top = 10.dp)) {
+                Row(
+                    Modifier.padding(horizontal = 16.dp).semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Polite },
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(Icons.Rounded.ErrorOutline, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Spacer(Modifier.width(10.dp))
+                    Text(
+                        error.bannerText,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+                FlowRow(
+                    Modifier.fillMaxWidth().padding(horizontal = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.End),
+                ) {
+                    TextButton(
+                        onClick = onPause,
+                        modifier = Modifier.heightIn(min = 48.dp),
+                        colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.onSurfaceVariant),
+                    ) { Text("Pause updates") }
+                    TextButton(onClick = onRetry, modifier = Modifier.heightIn(min = 48.dp)) { Text("Retry") }
+                }
             }
         }
     }

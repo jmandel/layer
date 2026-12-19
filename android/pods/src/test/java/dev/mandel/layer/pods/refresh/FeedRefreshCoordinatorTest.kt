@@ -3,6 +3,8 @@ package dev.mandel.layer.pods.refresh
 import dev.mandel.layer.pods.model.EffectiveFeedPrefs
 import dev.mandel.layer.pods.model.Feed
 import dev.mandel.layer.pods.model.FeedPrefs
+import dev.mandel.layer.pods.model.RefreshErrorClassifier
+import dev.mandel.layer.pods.model.RefreshErrorKind
 import dev.mandel.layer.pods.model.ShowDefaults
 import dev.mandel.layer.pods.model.UserAgentMode
 import dev.mandel.layer.pods.rss.RssParser
@@ -21,14 +23,24 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.xmlpull.v1.XmlPullParserException
+import java.io.EOFException
+import java.io.IOException
+import java.net.ConnectException
+import java.net.NoRouteToHostException
+import java.net.SocketException
+import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import java.net.UnknownServiceException
+import java.security.cert.CertificateException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import javax.net.ssl.SSLException
 import javax.net.ssl.SSLHandshakeException
+import javax.net.ssl.SSLPeerUnverifiedException
 
 class FeedRefreshCoordinatorTest {
 
@@ -41,6 +53,7 @@ class FeedRefreshCoordinatorTest {
         }
         val prefsById = ConcurrentHashMap<String, FeedPrefs>()
         @Volatile var defaults: ShowDefaults = ShowDefaults.DEFAULT
+        @Volatile var networkAvailable: Boolean = true
         val playable = ConcurrentHashMap<String, Boolean>()
         val fetchCounts = ConcurrentHashMap<String, AtomicInteger>()
         val unconditionalFlags = ConcurrentHashMap<String, MutableList<Boolean>>()
@@ -58,10 +71,17 @@ class FeedRefreshCoordinatorTest {
                 .add(forceUnconditional)
             val res = onFetch(feed)
             if (res.error == null) {
-                feeds[feed.id] = feed.copy(lastRefreshAt = System.currentTimeMillis(), lastError = null)
+                feeds[feed.id] = feed.copy(
+                    lastRefreshAt = System.currentTimeMillis(),
+                    lastError = null,
+                    consecutiveMisses = 0,
+                )
                 if (res.newEpisodeIds.isNotEmpty()) playable[feed.id] = true
-            } else {
-                feeds[feed.id] = feed.copy(lastError = res.error)
+            } else if (!res.isTransientError && getFeedPrefs(feed.id).autoRefresh) {
+                feeds[feed.id] = feed.copy(
+                    lastError = res.error,
+                    consecutiveMisses = feed.consecutiveMisses + 1,
+                )
             }
             return res
         }
@@ -70,6 +90,7 @@ class FeedRefreshCoordinatorTest {
         override fun firstFeedError(): String? = feeds.values
             .firstOrNull { getFeedPrefs(it.id).autoRefresh && !it.lastError.isNullOrBlank() }
             ?.lastError
+        override fun isNetworkAvailable(): Boolean = networkAvailable
     }
 
     @Test
@@ -346,10 +367,10 @@ class FeedRefreshCoordinatorTest {
 
     @Test
     fun autoRefreshFalseSkipsBulkAndEnsureFeedLoadedClearsErrorsAndAllowsManualRefresh() = runBlocking {
-        val paused = Feed(id = "rr", url = "https://rr/rss", title = "Reading Rainbow", lastRefreshAt = 0L, lastError = "Connection refused")
+        val paused = Feed(id = "rr", url = "https://rr/rss", title = "Reading Rainbow", lastRefreshAt = 0L, lastError = "HTTP 410")
         val active = Feed(id = "ok", url = "https://ok/rss", title = "Active Show", lastRefreshAt = 1000L)
         val backend = FakeBackend(listOf(paused, active)) { feed ->
-            if (feed.id == "rr") SingleFeedRefreshResult(error = "Connection refused")
+            if (feed.id == "rr") SingleFeedRefreshResult(error = "HTTP 410")
             else SingleFeedRefreshResult(newEpisodeIds = listOf("ok-ep1"))
         }
         backend.playable["ok"] = true
@@ -357,16 +378,16 @@ class FeedRefreshCoordinatorTest {
 
         // First: while autoRefresh=true and one other feed succeeds, error stays scoped to feedStates (NOT global Home progress!)
         coord.refreshFeeds(null)
-        assertEquals("Connection refused", coord.feedStates.value["rr"]?.lastFetchError)
+        assertEquals("HTTP 410", coord.feedStates.value["rr"]?.lastFetchError)
         assertNull(coord.progress.value.lastError)
         assertFalse(coord.progress.value.allFailed)
         assertEquals(1, coord.progress.value.succeededCount)
         assertEquals(1, coord.progress.value.failedCount)
 
-        // When EVERY targeted feed fails (e.g. phone offline), allFailed = true and lastError is populated
+        // When EVERY targeted feed fails, allFailed = true and lastError is populated
         coord.refreshFeeds(listOf("rr"))
         assertTrue(coord.progress.value.allFailed)
-        assertEquals("Connection refused", coord.progress.value.lastError)
+        assertEquals("HTTP 410", coord.progress.value.lastError)
 
         // Pause auto-refresh & clear error
         backend.prefsById["rr"] = FeedPrefs(feedId = "rr", autoRefresh = false)
@@ -385,7 +406,7 @@ class FeedRefreshCoordinatorTest {
 
         // Explicit manual pull-to-refresh still runs on demand, returning error to UI without polluting persistent banner
         val manual = coord.refreshSingleFeed("rr", forceUnconditional = true)
-        assertEquals("Connection refused", manual.error)
+        assertEquals("HTTP 410", manual.error)
         assertEquals(fetchesBefore + 1, backend.fetchCounts["rr"]?.get())
         assertNull(coord.feedStates.value["rr"]?.lastFetchError)
     }
@@ -497,5 +518,218 @@ class FeedRefreshCoordinatorTest {
             offlineThrown = t
         }
         assertTrue(offlineThrown is UnknownHostException)
+    }
+
+    @Test
+    fun refreshErrorClassifierDistinguishesTransientConnectivityFromPersistentFeedErrors() {
+        // Transient connectivity Throwables
+        val transientThrowables: List<Throwable> = listOf(
+            UnknownHostException("Unable to resolve host \"feeds.npr.org\": No address associated with hostname"),
+            UnknownHostException(),
+            SocketTimeoutException("failed to connect to feeds.npr.org after 15000ms"),
+            ConnectException("Failed to connect to feeds.npr.org/1.2.3.4:443"),
+            NoRouteToHostException("No route to host"),
+            SocketException("Network is unreachable"),
+            SocketException("Software caused connection abort"),
+            SocketException("Connection reset"),
+            EOFException("unexpected end of stream"),
+            SSLException("Read timed out"),
+            SSLHandshakeException("Connection reset by peer"),
+            SSLHandshakeException("Handshake aborted").apply { initCause(SocketException("Software caused connection abort")) },
+        )
+        for (t in transientThrowables) {
+            assertEquals("Expected TRANSIENT for $t", RefreshErrorKind.TRANSIENT_CONNECTIVITY, RefreshErrorClassifier.classify(t))
+            assertTrue("Expected isTransient for $t", RefreshErrorClassifier.isTransientConnectivityError(t))
+        }
+
+        // Persistent feed/server Throwables
+        val persistentThrowables: List<Throwable> = listOf(
+            UnknownServiceException("CLEARTEXT communication to www.kuow.org not permitted by network security policy"),
+            XmlPullParserException("expected: END_TAG {null}item (position:END_TAG </channel>@12:10)"),
+            SSLHandshakeException("Chain validation failed"),
+            SSLPeerUnverifiedException("Hostname feeds.example.com not verified"),
+            CertificateException("Trust anchor for certification path not found"),
+            IOException("Some unrecognized feed failure"),
+        )
+        for (t in persistentThrowables) {
+            assertEquals("Expected PERSISTENT for $t", RefreshErrorKind.PERSISTENT_FEED_ERROR, RefreshErrorClassifier.classify(t))
+            assertFalse("Expected !isTransient for $t", RefreshErrorClassifier.isTransientConnectivityError(t))
+        }
+
+        // Offline catch-site fallback: generic IOException while offline is transient, explicit feed error stays persistent
+        assertEquals(
+            RefreshErrorKind.TRANSIENT_CONNECTIVITY,
+            RefreshEngine.classifyCaughtError(IOException("Stream failed"), networkAvailable = false),
+        )
+        assertEquals(
+            RefreshErrorKind.PERSISTENT_FEED_ERROR,
+            RefreshEngine.classifyCaughtError(XmlPullParserException("bad xml"), networkAvailable = false),
+        )
+        assertEquals(
+            RefreshErrorKind.PERSISTENT_FEED_ERROR,
+            RefreshEngine.classifyCaughtError(
+                UnknownServiceException("CLEARTEXT communication not permitted"),
+                networkAvailable = false,
+            ),
+        )
+
+        // String classifier: transient vs persistent (including HTTP 504 Gateway Timeout staying persistent!)
+        val transientStrings = listOf(
+            "java.net.UnknownHostException: Unable to resolve host \"feeds.npr.org\"",
+            "Unable to resolve host \"feeds.npr.org\": No address associated with hostname",
+            "Network is unreachable",
+            "No route to host",
+            "java.net.SocketTimeoutException: timeout",
+            "Read timed out",
+            "java.net.ConnectException: Failed to connect to example.com/1.2.3.4:443",
+            "Connection reset",
+            "Software caused connection abort",
+            "No connection, or the server is unavailable",
+            "The server took too long to respond",
+            "The connection to the server failed",
+            "No internet connection",
+        )
+        for (s in transientStrings) {
+            assertEquals("Expected TRANSIENT for '$s'", RefreshErrorKind.TRANSIENT_CONNECTIVITY, RefreshErrorClassifier.classify(s))
+        }
+
+        val persistentStrings = listOf(
+            "HTTP 404",
+            "HTTP 410",
+            "HTTP 403",
+            "HTTP 401",
+            "HTTP 429",
+            "HTTP 500",
+            "HTTP 503",
+            "HTTP 504 Gateway Timeout",
+            "Attr.value missing f. crossorigin (position:START_TAG <link rel='preconnect' href='https://www.kuow.org'>@1:240)",
+            "This link opens a web page, not a podcast feed",
+            "CLEARTEXT communication to www.kuow.org not permitted by network security policy",
+            "org.xmlpull.v1.XmlPullParserException: expected: END_TAG {null}item (position:END_TAG </channel>@12:10)",
+            "javax.net.ssl.SSLHandshakeException: Chain validation failed",
+            "Empty response",
+            "Unrecognized custom error",
+        )
+        for (s in persistentStrings) {
+            assertEquals("Expected PERSISTENT for '$s'", RefreshErrorKind.PERSISTENT_FEED_ERROR, RefreshErrorClassifier.classify(s))
+        }
+    }
+
+    @Test
+    fun bulkRefreshWhileOfflineSkipsCleanlyWithoutPollutingFeedsOrBackoff() = runBlocking {
+        val feeds = (1..5).map { i ->
+            Feed(id = "f$i", url = "https://show$i.example/rss", title = "Show $i", lastRefreshAt = 10_000L)
+        }
+        val backend = FakeBackend(feeds) {
+            SingleFeedRefreshResult(error = "Unable to resolve host")
+        }
+        backend.networkAvailable = false
+        val coord = FeedRefreshCoordinator(backend, onAutoDownloadCandidates = {})
+
+        val added = coord.refreshFeeds(null)
+        assertEquals(0, added)
+        // Zero fetches attempted, zero sweeps, next wake still scheduled
+        for (f in feeds) {
+            assertNull(backend.fetchCounts[f.id])
+            assertNull(backend.feeds[f.id]?.lastError)
+            assertEquals(0, backend.feeds[f.id]?.consecutiveMisses)
+            assertNull(coord.feedStates.value[f.id]?.lastFetchError)
+        }
+        assertEquals(0, backend.sweepCount.get())
+        assertEquals(1, backend.wakeCount.get())
+        // Progress reports allFailed with bumped runSeq (so manual Home pull can snackbar) without active hairline
+        assertFalse(coord.progress.value.active)
+        assertTrue(coord.progress.value.allFailed)
+        assertTrue(coord.progress.value.runSeq > 0L)
+    }
+
+    @Test
+    fun bulkRefreshTransientErrorsNeverStampFeedStatesOrOverwritePersistentErrors() = runBlocking {
+        val healthy = Feed(id = "ok", url = "https://ok/rss", title = "Healthy Show", lastRefreshAt = 10_000L)
+        val dead = Feed(
+            id = "kuow",
+            url = "https://kuow/rss",
+            title = "KUOW Show",
+            lastRefreshAt = 0L,
+            consecutiveMisses = 2,
+            lastError = "This link opens a web page, not a podcast feed",
+        )
+        val backend = FakeBackend(listOf(healthy, dead)) {
+            SingleFeedRefreshResult(
+                error = "Unable to resolve host \"example.com\": No address associated with hostname",
+                errorKind = RefreshErrorKind.TRANSIENT_CONNECTIVITY,
+            )
+        }
+        val coord = FeedRefreshCoordinator(backend, onAutoDownloadCandidates = {})
+
+        coord.refreshFeeds(null)
+
+        // Healthy feed stays 100% clean in both persisted state and in-memory feedStates
+        assertNull(backend.feeds["ok"]?.lastError)
+        assertEquals(0, backend.feeds["ok"]?.consecutiveMisses)
+        assertNull(coord.feedStates.value["ok"]?.lastFetchError)
+        // Existing persistent feed error on KUOW is preserved intact (never overwritten with offline error!)
+        assertEquals("This link opens a web page, not a podcast feed", backend.feeds["kuow"]?.lastError)
+        assertEquals(2, backend.feeds["kuow"]?.consecutiveMisses)
+        assertNull(coord.feedStates.value["kuow"]?.lastFetchError)
+        assertTrue(coord.progress.value.allFailed)
+    }
+
+    @Test
+    fun singleFeedTransientErrorStaysEphemeralAndAutoRecoversWhilePersistentErrorPersists() = runBlocking {
+        var mode = "offline"
+        val healthy = Feed(id = "f1", url = "https://a/rss", title = "Show A", lastRefreshAt = 10_000L)
+        val broken = Feed(id = "f2", url = "https://b/rss", title = "Broken Show", lastRefreshAt = 10_000L)
+        val backend = FakeBackend(listOf(healthy, broken)) { feed ->
+            if (feed.id == "f2") {
+                SingleFeedRefreshResult(error = "HTTP 404", errorKind = RefreshErrorKind.PERSISTENT_FEED_ERROR)
+            } else if (mode == "offline") {
+                SingleFeedRefreshResult(
+                    error = "Network is unreachable",
+                    errorKind = RefreshErrorKind.TRANSIENT_CONNECTIVITY,
+                )
+            } else {
+                SingleFeedRefreshResult(newEpisodeIds = listOf("ep-new"))
+            }
+        }
+        backend.playable["f1"] = true
+        backend.playable["f2"] = true
+        val coord = FeedRefreshCoordinator(backend, onAutoDownloadCandidates = {})
+
+        // 1. Manual single-feed refresh while offline: ephemeral in feedStates, NOT persisted to SQLite/feeds
+        backend.networkAvailable = false
+        val offlineRes = coord.refreshSingleFeed("f1", forceUnconditional = true)
+        assertTrue(offlineRes.isTransientError)
+        assertEquals("Network is unreachable", coord.feedStates.value["f1"]?.lastFetchError)
+        assertNull(backend.feeds["f1"]?.lastError)
+        assertEquals(0, backend.feeds["f1"]?.consecutiveMisses)
+
+        // 2. Genuine persistent error (HTTP 404) DOES persist to feeds.lastError & consecutiveMisses
+        val notFoundRes = coord.refreshSingleFeed("f2", forceUnconditional = true)
+        assertFalse(notFoundRes.isTransientError)
+        assertEquals("HTTP 404", coord.feedStates.value["f2"]?.lastFetchError)
+        assertEquals("HTTP 404", backend.feeds["f2"]?.lastError)
+        assertEquals(1, backend.feeds["f2"]?.consecutiveMisses)
+
+        // 3. Re-opening Show A while STILL offline does not spam network
+        assertFalse(coord.ensureFeedLoaded("f1"))
+        assertEquals(1, backend.fetchCounts["f1"]?.get())
+
+        // 4. Network returns -> reopening Show A silently clears transient error and succeeds!
+        backend.networkAvailable = true
+        mode = "online"
+        assertTrue(coord.ensureFeedLoaded("f1"))
+        assertEquals(2, backend.fetchCounts["f1"]?.get())
+        assertNull(coord.feedStates.value["f1"]?.lastFetchError)
+
+        // 5. Network recovery clearTransientErrors() wipes transient errors while preserving HTTP 404!
+        mode = "offline"
+        backend.networkAvailable = false
+        coord.refreshSingleFeed("f1", forceUnconditional = true)
+        assertEquals("Network is unreachable", coord.feedStates.value["f1"]?.lastFetchError)
+        coord.clearTransientErrors()
+        assertNull(coord.feedStates.value["f1"]?.lastFetchError)
+        assertEquals("HTTP 404", coord.feedStates.value["f2"]?.lastFetchError)
+        assertEquals("HTTP 404", backend.feeds["f2"]?.lastError)
     }
 }

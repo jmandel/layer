@@ -597,4 +597,85 @@ class DbMigrationTest {
             db.delete()
         }
     }
+
+    @Test
+    fun startupTransientErrorCleanupWipesOfflineErrorsAndPreservesRealDeadFeedErrors() {
+        val db = File.createTempFile("pods-transient-clean-", ".db")
+        try {
+            val now = 1_760_000_000_000L
+            val setup = buildString {
+                for (stmt in PodsDbSchema.V7_CREATE_STATEMENTS) {
+                    append(stmt).append(";\n")
+                }
+                append(
+                    """
+                    INSERT INTO feeds(id, url, title, last_refresh_at, consecutive_misses, next_check_at, last_error)
+                    VALUES ('npr_dns', 'https://feeds.npr.org/510318/podcast.xml', 'Up First', $now, 4, ${now + 86400000}, 'Unable to resolve host "feeds.npr.org": No address associated with hostname');
+
+                    INSERT INTO feeds(id, url, title, last_refresh_at, consecutive_misses, next_check_at, last_error)
+                    VALUES ('daily_net', 'https://feeds.simplecast.com/54nAGcIl', 'The Daily', $now, 2, ${now + 3600000}, 'Network is unreachable');
+
+                    INSERT INTO feeds(id, url, title, last_refresh_at, consecutive_misses, next_check_at, last_error)
+                    VALUES ('hardfork_to', 'https://feeds.simplecast.com/l2i9YnTd', 'Hard Fork', $now, 1, ${now + 900000}, 'java.net.SocketTimeoutException: failed to connect after 15000ms');
+
+                    INSERT INTO feeds(id, url, title, last_refresh_at, consecutive_misses, next_check_at, last_error)
+                    VALUES ('abort_handoff', 'https://example.com/handoff', 'Handoff Show', $now, 3, ${now + 7200000}, 'Software caused connection abort');
+
+                    INSERT INTO feeds(id, url, title, last_refresh_at, consecutive_misses, next_check_at, last_error)
+                    VALUES ('kuow_html', 'https://www.kuow.org/atc', 'All Things Considered', 0, 5, ${now + 86400000}, 'Attr.value missing f. crossorigin (position:START_TAG <link rel=''preconnect'' href=''https://www.kuow.org''>@1:240)');
+
+                    INSERT INTO feeds(id, url, title, last_refresh_at, consecutive_misses, next_check_at, last_error)
+                    VALUES ('kuow_http', 'http://www.kuow.org/me', 'Morning Edition', 0, 5, ${now + 86400000}, 'CLEARTEXT communication to www.kuow.org not permitted by network security policy');
+
+                    INSERT INTO feeds(id, url, title, last_refresh_at, consecutive_misses, next_check_at, last_error)
+                    VALUES ('dead_404', 'https://example.com/gone', 'Gone Show', 0, 4, ${now + 86400000}, 'HTTP 404');
+
+                    INSERT INTO feeds(id, url, title, last_refresh_at, consecutive_misses, next_check_at, last_error)
+                    VALUES ('bad_tls', 'https://expired.example.com/rss', 'Bad TLS', 0, 2, ${now + 3600000}, 'javax.net.ssl.SSLHandshakeException: Chain validation failed');
+                    """.trimIndent(),
+                )
+            }
+            runSqlite(db, setup)
+
+            // Execute the exact filter + update logic used by PodsRepository.clearTransientFeedErrors()
+            val errorRows = runSqlite(
+                db,
+                "SELECT id, last_error FROM feeds WHERE last_error IS NOT NULL AND last_error != '' ORDER BY id;",
+            ).lines().filter { it.isNotBlank() }.associate { line ->
+                val sep = line.indexOf('|')
+                line.substring(0, sep) to line.substring(sep + 1)
+            }
+            val toClear = PodsRepository.filterTransientErrorFeedIds(errorRows)
+            assertEquals(listOf("abort_handoff", "daily_net", "hardfork_to", "npr_dns"), toClear.sorted())
+
+            val clearSql = toClear.joinToString("\n") { id ->
+                "UPDATE feeds SET last_error = NULL, consecutive_misses = 0, next_check_at = 0 WHERE id = '$id';"
+            }
+            runSqlite(db, clearSql)
+
+            // Verify transient rows are healed (NULL error, 0 misses, 0 next_check_at)
+            val remainingErrors = runSqlite(
+                db,
+                "SELECT id, consecutive_misses, last_error FROM feeds WHERE last_error IS NOT NULL ORDER BY id;",
+            ).lines().filter { it.isNotBlank() }
+            assertEquals(4, remainingErrors.size)
+            assertEquals(listOf("bad_tls", "dead_404", "kuow_html", "kuow_http"), remainingErrors.map { it.substringBefore('|') })
+
+            val healed = runSqlite(
+                db,
+                "SELECT id, COALESCE(last_error, 'CLEAN'), consecutive_misses, next_check_at FROM feeds WHERE id IN ('npr_dns', 'daily_net', 'hardfork_to', 'abort_handoff') ORDER BY id;",
+            ).lines().filter { it.isNotBlank() }
+            assertEquals(
+                listOf(
+                    "abort_handoff|CLEAN|0|0",
+                    "daily_net|CLEAN|0|0",
+                    "hardfork_to|CLEAN|0|0",
+                    "npr_dns|CLEAN|0|0",
+                ),
+                healed,
+            )
+        } finally {
+            db.delete()
+        }
+    }
 }

@@ -132,13 +132,15 @@ fun HomeScreen(a: Actions, bottom: PaddingValues, detail: Screen? = null) {
 
     Column(Modifier.fillMaxSize()) {
         var userTriggeredRefresh by remember { mutableStateOf(false) }
-        var wasRefreshing by remember { mutableStateOf(home.refresh.active) }
-        LaunchedEffect(home.refresh.active, home.refresh.failedCount, home.refresh.succeededCount) {
-            if (wasRefreshing && !home.refresh.active && userTriggeredRefresh) {
-                userTriggeredRefresh = false
-                Fmt.homeRefreshFailedMessage(home.refresh)?.let { a.snack(it) }
+        var lastHandledRunSeq by remember { mutableStateOf(home.refresh.runSeq) }
+        LaunchedEffect(home.refresh.active, home.refresh.runSeq) {
+            if (!home.refresh.active && home.refresh.runSeq != lastHandledRunSeq) {
+                lastHandledRunSeq = home.refresh.runSeq
+                if (userTriggeredRefresh) {
+                    userTriggeredRefresh = false
+                    Fmt.homeRefreshFailedMessage(home.refresh)?.let { a.snack(it) }
+                }
             }
-            wasRefreshing = home.refresh.active
         }
         val refreshHome: () -> Unit = {
             a.tick()

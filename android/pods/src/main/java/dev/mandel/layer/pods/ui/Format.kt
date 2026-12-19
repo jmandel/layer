@@ -22,6 +22,8 @@ import dev.mandel.layer.pods.model.PlaybackStateUi
 import dev.mandel.layer.pods.model.PodcastSearchResult
 import dev.mandel.layer.pods.model.PredictedEpisode
 import dev.mandel.layer.pods.model.PredictiveCacheStatus
+import dev.mandel.layer.pods.model.RefreshErrorClassifier
+import dev.mandel.layer.pods.model.RefreshErrorKind
 import dev.mandel.layer.pods.model.ShowDefaults
 import java.text.NumberFormat
 import java.time.Instant
@@ -43,6 +45,17 @@ data class RecentLine(val lead: String, val rest: String) {
 
 /** The home status line: [busy] lines are transient active progress; non-busy is whole-app offline only. */
 data class HomeStatus(val text: String, val busy: Boolean = false)
+
+/**
+ * Show page error model: plain-English [message] plus whether "Pause updates" should be offered.
+ * Transient connectivity errors (offline, DNS, timeout, dropped socket) offer only "Retry".
+ */
+data class ShowErrorUi(
+    val message: String,
+    val canPause: Boolean,
+) {
+    val bannerText: String get() = "Couldn't refresh · $message"
+}
 
 /** Quiet Layer sync status row in App Settings: [action] is non-null ONLY when user action is needed. */
 data class LayerSyncStatusUi(
@@ -821,12 +834,24 @@ object Fmt {
             "unable to resolve host" in low ||
             "no address associated with hostname" in low ||
             "no route to host" in low ||
-            "network is unreachable" in low
+            "network is unreachable" in low ||
+            "no internet" in low ||
+            "device offline" in low
         ) {
             return "No connection, or the server is unavailable"
         }
         if ("sockettimeoutexception" in low || "timed out" in low || "timeout" in low) {
             return "The server took too long to respond"
+        }
+        if (
+            "connectexception" in low ||
+            "connection refused" in low ||
+            "connection reset" in low ||
+            "connection abort" in low ||
+            "failed to connect" in low ||
+            "unexpected end of stream" in low
+        ) {
+            return "The connection to the server failed"
         }
         if (
             "sslhandshakeexception" in low ||
@@ -837,21 +862,27 @@ object Fmt {
         ) {
             return "A secure connection to the server failed"
         }
-        if (
-            "connectexception" in low ||
-            "connection refused" in low ||
-            "connection reset" in low ||
-            "failed to connect" in low ||
-            "unexpected end of stream" in low
-        ) {
-            return "The connection to the server failed"
-        }
         if (cleaned.equals("Empty response", ignoreCase = true)) {
             return "The feed came back empty"
         }
 
         val msg = cleaned.ifBlank { "Unknown error" }
         return if (msg.length > 80) msg.take(79).trimEnd() + "…" else msg
+    }
+
+    /**
+     * Pure ShowPage error model combining [fetchError] copy with [RefreshErrorClassifier]:
+     * transient connectivity errors offer only "Retry" (`canPause = false`), while genuine
+     * persistent feed/server errors (404/410, HTML/XML parse, cleartext, TLS, 5xx) also offer
+     * "Pause updates" (`canPause = true`).
+     */
+    fun showError(raw: String?): ShowErrorUi? {
+        val trimmed = raw?.trim().orEmpty()
+        if (trimmed.isEmpty()) return null
+        return ShowErrorUi(
+            message = fetchError(trimmed),
+            canPause = RefreshErrorClassifier.classify(trimmed) == RefreshErrorKind.PERSISTENT_FEED_ERROR,
+        )
     }
 
     /**

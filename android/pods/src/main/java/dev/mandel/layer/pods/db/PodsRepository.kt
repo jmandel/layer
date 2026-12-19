@@ -21,6 +21,7 @@ import dev.mandel.layer.pods.model.PlayedDownloadsStats
 import dev.mandel.layer.pods.model.PlayedUndoSnapshot
 import dev.mandel.layer.pods.model.PredictedEpisode
 import dev.mandel.layer.pods.model.RecentEpisode
+import dev.mandel.layer.pods.model.RefreshErrorClassifier
 import dev.mandel.layer.pods.model.SearchFilter
 import dev.mandel.layer.pods.model.SearchResults
 import dev.mandel.layer.pods.model.ShowDefaults
@@ -458,13 +459,19 @@ class PodsRepository(private val helper: PodsDbHelper) {
         return newEpIds
     }
 
-    /** Record HTTP 304 Not Modified or error without rewriting episodes; advances backoff ladder. */
+    /**
+     * Record HTTP 304 Not Modified or persistent feed error without rewriting episodes; advances backoff ladder.
+     * Transient device/network connectivity errors are never persisted into SQLite `feeds.last_error`.
+     */
     fun recordFeedRefreshMiss(
         feedId: String,
         error: String?,
         now: Long = System.currentTimeMillis(),
         zone: ZoneId = ZoneId.systemDefault(),
     ) {
+        if (error != null && RefreshErrorClassifier.isTransientConnectivityError(error)) {
+            return
+        }
         synchronized(writeLock) {
             val d = db()
             val cur = queryScheduleInputLocked(d, feedId) ?: return
@@ -488,6 +495,48 @@ class PodsRepository(private val helper: PodsDbHelper) {
             d.update("feeds", cv, "id = ?", arrayOf(feedId))
         }
         notifyTables(TABLE_FEEDS)
+    }
+
+    /**
+     * Startup hygiene: clears any previously stored transient connectivity `last_error` strings
+     * (e.g. `UnknownHostException`, `network is unreachable`, timeouts) from `feeds` and resets
+     * their error-induced backoff while preserving genuine persistent feed errors (HTTP 404/410,
+     * HTML/XML parse errors, cleartext policy, TLS cert mismatch).
+     */
+    fun clearTransientFeedErrors(): Int {
+        val clearedCount = synchronized(writeLock) {
+            val d = db()
+            val rows = LinkedHashMap<String, String>()
+            d.rawQuery(
+                "SELECT id, last_error FROM feeds WHERE last_error IS NOT NULL AND last_error != ''",
+                null,
+            ).use { c ->
+                while (c.moveToNext()) {
+                    rows[c.getString(0)] = c.getString(1)
+                }
+            }
+            val transientIds = filterTransientErrorFeedIds(rows)
+            if (transientIds.isEmpty()) return 0
+            d.beginTransactionNonExclusive()
+            try {
+                val cv = ContentValues().apply {
+                    putNull("last_error")
+                    put("consecutive_misses", 0)
+                    put("next_check_at", 0L)
+                }
+                for (id in transientIds) {
+                    d.update("feeds", cv, "id = ?", arrayOf(id))
+                }
+                d.setTransactionSuccessful()
+            } finally {
+                d.endTransaction()
+            }
+            transientIds.size
+        }
+        if (clearedCount > 0) {
+            notifyTables(TABLE_FEEDS)
+        }
+        return clearedCount
     }
 
     fun setFeedArchived(feedId: String, archived: Boolean) {
@@ -2528,6 +2577,11 @@ class PodsRepository(private val helper: PodsDbHelper) {
             }
             return ja.toString()
         }
+
+        internal fun filterTransientErrorFeedIds(errorsByFeedId: Map<String, String>): List<String> =
+            errorsByFeedId.entries
+                .filter { (_, err) -> RefreshErrorClassifier.isTransientConnectivityError(err) }
+                .map { (id, _) -> id }
 
         internal fun jsonToChapters(raw: String): List<Chapter> = runCatching {
             val ja = JSONArray(raw)

@@ -49,6 +49,7 @@ import dev.mandel.layer.pods.model.PredictedEpisode
 import dev.mandel.layer.pods.model.PredictionsState
 import dev.mandel.layer.pods.model.RecentEpisode
 import dev.mandel.layer.pods.model.RecentState
+import dev.mandel.layer.pods.model.RefreshErrorClassifier
 import dev.mandel.layer.pods.model.SearchFilter
 import dev.mandel.layer.pods.model.SearchResults
 import dev.mandel.layer.pods.model.ShowDefaults
@@ -243,6 +244,7 @@ class PodsControllerImpl(
         // Phase 1 (immediate): indexed feeds query only -> paints Home in <30 ms.
         // Phase 2 (deferred): Layer sync, ML predictions, cache stats, and WorkManager schedules.
         scope.launch {
+            runCatching { repo.clearTransientFeedErrors() }
             bootstrapShowDefaultsFromDb()
             val activeFeeds = reloadHomeFeedsFast()
             reloadRecentFast(preloadedFeeds = activeFeeds)
@@ -1569,14 +1571,19 @@ class PodsControllerImpl(
     override fun ensureFeedLoaded(feedId: String) {
         val peeked = peekShow(feedId)
         if (peeked != null && !peeked.effectivePrefs.autoRefresh) return
-        if (peeked != null && (!peeked.feed.lastError.isNullOrBlank() || peeked.feed.consecutiveMisses > 0) && peeked.episodes.isEmpty()) {
+        val persistentFeedError = peeked?.feed?.lastError
+            ?.takeUnless { RefreshErrorClassifier.isTransientConnectivityError(it) }
+        if (peeked != null && (!persistentFeedError.isNullOrBlank() || peeked.feed.consecutiveMisses > 0) && peeked.episodes.isEmpty()) {
             return
         }
+        val hasEphemeralTransient = RefreshErrorClassifier.isTransientConnectivityError(peeked?.lastFetchError)
         val shouldMarkPending = peeked != null &&
-            peeked.episodes.isEmpty() &&
-            !peeked.isRefreshing &&
-            ((peeked.feed.lastRefreshAt <= 0L && peeked.feed.consecutiveMisses == 0) ||
-                (peeked.episodesLoaded && refreshEngine.canAutoRefreshEmpty(feedId)))
+            !peeked.isRefreshing && (
+                (hasEphemeralTransient && refreshEngine.isNetworkAvailable()) ||
+                    (peeked.episodes.isEmpty() &&
+                        ((peeked.feed.lastRefreshAt <= 0L && peeked.feed.consecutiveMisses == 0) ||
+                            (peeked.episodesLoaded && refreshEngine.canAutoRefreshEmpty(feedId))))
+                )
         if (shouldMarkPending) {
             refreshEngine.markRefreshingPending(feedId)
             stateCache.markRefreshing(feedId)

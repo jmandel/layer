@@ -5,6 +5,9 @@ import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.os.Build
 import android.util.Log
 import androidx.work.Constraints
@@ -23,6 +26,8 @@ import dev.mandel.layer.pods.db.PodsRepository
 import dev.mandel.layer.pods.model.EffectiveFeedPrefs
 import dev.mandel.layer.pods.model.Feed
 import dev.mandel.layer.pods.model.FeedFetchState
+import dev.mandel.layer.pods.model.RefreshErrorClassifier
+import dev.mandel.layer.pods.model.RefreshErrorKind
 import dev.mandel.layer.pods.model.RefreshProgress
 import dev.mandel.layer.pods.model.UserAgentMode
 import dev.mandel.layer.pods.rss.RssParser
@@ -75,14 +80,54 @@ class RefreshEngine(
                     .firstOrNull { (prefsById[it.id]?.autoRefresh ?: defaults.autoRefresh) && !it.lastError.isNullOrBlank() }
                     ?.lastError
             }
+            override fun isNetworkAvailable(): Boolean = this@RefreshEngine.isNetworkAvailable()
         },
         onAutoDownloadCandidates = onAutoDownloadCandidates,
         onArtworkUrlsDiscovered = onArtworkUrlsDiscovered,
         concurrency = CONCURRENCY,
     )
 
+    init {
+        registerNetworkRecoveryCallback()
+    }
+
     val progress: StateFlow<RefreshProgress> get() = coordinator.progress
     val feedStates: StateFlow<Map<String, FeedFetchState>> get() = coordinator.feedStates
+
+    /** True when the device has an active network with validated internet reachability. */
+    fun isNetworkAvailable(): Boolean {
+        val cm = context.getSystemService(ConnectivityManager::class.java) ?: return true
+        return runCatching {
+            val net = cm.activeNetwork ?: return false
+            val caps = cm.getNetworkCapabilities(net) ?: return false
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+        }.getOrDefault(true)
+    }
+
+    private fun registerNetworkRecoveryCallback() {
+        runCatching {
+            val cm = context.getSystemService(ConnectivityManager::class.java) ?: return
+            cm.registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    val caps = runCatching { cm.getNetworkCapabilities(network) }.getOrNull() ?: return
+                    if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                        caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                    ) {
+                        coordinator.clearTransientErrors()
+                    }
+                }
+
+                override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+                    if (networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                        networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                    ) {
+                        coordinator.clearTransientErrors()
+                    }
+                }
+            })
+        }
+    }
 
     var onArtworkUrlsDiscovered: ((feedImageUrls: List<String>, episodeImageUrls: List<String>) -> Unit)?
         get() = coordinator.onArtworkUrlsDiscovered
@@ -114,6 +159,9 @@ class RefreshEngine(
     /** Clears stored fetch error for [feedId] (and recomputes bulk lastError if requested). */
     fun clearFeedError(feedId: String, refreshBulkError: Boolean = true) =
         coordinator.clearFeedError(feedId, refreshBulkError = refreshBulkError)
+
+    /** Clears ephemeral session-only transient connectivity errors while preserving persistent feed errors. */
+    fun clearTransientErrors() = coordinator.clearTransientErrors()
 
     /** Refresh only feeds due now (within 20-min coalescing window). */
     suspend fun refreshDue(): Int {
@@ -155,13 +203,19 @@ class RefreshEngine(
                     in 200..299 -> {
                         val body = resp.body ?: run {
                             if (prefs.autoRefresh) repo.recordFeedRefreshMiss(feed.id, error = "Empty response")
-                            return SingleFeedRefreshResult(error = "Empty response")
+                            return SingleFeedRefreshResult(
+                                error = "Empty response",
+                                errorKind = RefreshErrorKind.PERSISTENT_FEED_ERROR,
+                            )
                         }
                         val source = body.source()
                         val htmlError = inspectResponseForHtml(resp.header("Content-Type"), source)
                         if (htmlError != null) {
                             if (prefs.autoRefresh) repo.recordFeedRefreshMiss(feed.id, error = htmlError)
-                            return SingleFeedRefreshResult(error = htmlError)
+                            return SingleFeedRefreshResult(
+                                error = htmlError,
+                                errorKind = RefreshErrorKind.PERSISTENT_FEED_ERROR,
+                            )
                         }
                         val parsed = source.inputStream().use { RssParser.parse(it) }
                         val newEps = repo.applyParsedFeed(
@@ -188,15 +242,22 @@ class RefreshEngine(
                     else -> {
                         val msg = "HTTP ${resp.code}"
                         if (prefs.autoRefresh) repo.recordFeedRefreshMiss(feed.id, error = msg)
-                        SingleFeedRefreshResult(error = msg)
+                        SingleFeedRefreshResult(
+                            error = msg,
+                            errorKind = RefreshErrorKind.PERSISTENT_FEED_ERROR,
+                        )
                     }
                 }
             }
         } catch (t: Throwable) {
-            val msg = t.message?.takeIf { it.isNotBlank() } ?: "Network error"
-            Log.w(TAG, "refresh failed for ${feed.title}: $msg")
-            if (prefs.autoRefresh) repo.recordFeedRefreshMiss(feed.id, error = msg)
-            SingleFeedRefreshResult(error = msg)
+            val msg = t.message?.takeIf { it.isNotBlank() } ?: t.javaClass.simpleName.ifBlank { "Network error" }
+            val kind = classifyCaughtError(t, networkAvailable = isNetworkAvailable())
+            Log.w(TAG, "refresh failed (${kind.name}) for ${feed.title}: $msg")
+            // Never stamp transient device/connectivity errors into SQLite feeds.last_error or consecutive_misses!
+            if (kind == RefreshErrorKind.PERSISTENT_FEED_ERROR && prefs.autoRefresh) {
+                repo.recordFeedRefreshMiss(feed.id, error = msg)
+            }
+            SingleFeedRefreshResult(error = msg, errorKind = kind)
         }
     }
 
@@ -367,12 +428,25 @@ class RefreshEngine(
                 try {
                     executor(httpsReq)
                 } catch (httpsErr: Throwable) {
-                    if (httpsErr is UnknownHostException || httpsErr is SocketTimeoutException) {
+                    if (RefreshErrorClassifier.isTransientConnectivityError(httpsErr)) {
                         throw httpsErr
                     }
                     throw t
                 }
             }
+        }
+
+        /**
+         * Classifies an exception caught during [refreshOne], treating non-feed IO failures while
+         * the device has no validated network as [RefreshErrorKind.TRANSIENT_CONNECTIVITY].
+         */
+        internal fun classifyCaughtError(t: Throwable, networkAvailable: Boolean): RefreshErrorKind {
+            val classified = RefreshErrorClassifier.classify(t)
+            if (classified == RefreshErrorKind.TRANSIENT_CONNECTIVITY) return classified
+            if (!networkAvailable && !RefreshErrorClassifier.isExplicitFeedError(t)) {
+                return RefreshErrorKind.TRANSIENT_CONNECTIVITY
+            }
+            return RefreshErrorKind.PERSISTENT_FEED_ERROR
         }
 
         /**

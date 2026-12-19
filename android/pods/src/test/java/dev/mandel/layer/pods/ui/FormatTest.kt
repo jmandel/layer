@@ -832,4 +832,60 @@ class FormatTest {
         assertEquals(listOf("e1", "e5"), started.map { it.episode.id })
         assertEquals(listOf("e3", "e2"), done.map { it.episode.id })
     }
+
+    @Test fun showErrorOmitsPauseUpdatesOnTransientConnectivityAndKeepsItOnPersistentErrors() {
+        assertEquals(null, Fmt.showError(null))
+        assertEquals(null, Fmt.showError("   "))
+
+        // Transient connectivity errors: Retry only (canPause = false)
+        val offline = Fmt.showError("java.net.UnknownHostException: Unable to resolve host \"feeds.npr.org\": No address associated with hostname")!!
+        assertEquals("No connection, or the server is unavailable", offline.message)
+        assertEquals("Couldn't refresh · No connection, or the server is unavailable", offline.bannerText)
+        assertEquals(false, offline.canPause)
+
+        val unreachable = Fmt.showError("Network is unreachable")!!
+        assertEquals("No connection, or the server is unavailable", unreachable.message)
+        assertEquals(false, unreachable.canPause)
+
+        val timeout = Fmt.showError("java.net.SocketTimeoutException: failed to connect after 15000ms")!!
+        assertEquals("The server took too long to respond", timeout.message)
+        assertEquals(false, timeout.canPause)
+
+        val abort = Fmt.showError("java.net.SocketException: Software caused connection abort")!!
+        assertEquals("The connection to the server failed", abort.message)
+        assertEquals(false, abort.canPause)
+
+        val resetDuringSsl = Fmt.showError("javax.net.ssl.SSLHandshakeException: Connection reset by peer")!!
+        assertEquals("The connection to the server failed", resetDuringSsl.message)
+        assertEquals(false, resetDuringSsl.canPause)
+
+        // Genuine persistent feed/server errors: offer Pause updates + Retry (canPause = true)
+        val notFound = Fmt.showError("HTTP 404")!!
+        assertEquals("No feed found at this address (404)", notFound.message)
+        assertEquals(true, notFound.canPause)
+
+        val gone = Fmt.showError("HTTP 410")!!
+        assertEquals("Feed is no longer available (410)", gone.message)
+        assertEquals(true, gone.canPause)
+
+        val gatewayTimeout = Fmt.showError("HTTP 504 Gateway Timeout")!!
+        assertEquals("The server is having problems (504)", gatewayTimeout.message)
+        assertEquals(true, gatewayTimeout.canPause)
+
+        val kuowHtml = Fmt.showError("Attr.value missing f. crossorigin (position:START_TAG <link rel='preconnect' href='https://www.kuow.org'>@1:240)")!!
+        assertEquals("This link opens a web page, not a podcast feed", kuowHtml.message)
+        assertEquals(true, kuowHtml.canPause)
+
+        val kuowCleartext = Fmt.showError("java.net.UnknownServiceException: CLEARTEXT communication to www.kuow.org not permitted by network security policy")!!
+        assertEquals("This feed uses an insecure http:// address", kuowCleartext.message)
+        assertEquals(true, kuowCleartext.canPause)
+
+        val xmlErr = Fmt.showError("org.xmlpull.v1.XmlPullParserException: expected: END_TAG {null}item (position:END_TAG </channel>@12:10)")!!
+        assertEquals("This podcast feed has an error and can't be read", xmlErr.message)
+        assertEquals(true, xmlErr.canPause)
+
+        val tlsCert = Fmt.showError("javax.net.ssl.SSLHandshakeException: Chain validation failed")!!
+        assertEquals("A secure connection to the server failed", tlsCert.message)
+        assertEquals(true, tlsCert.canPause)
+    }
 }
