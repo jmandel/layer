@@ -3,6 +3,8 @@ package dev.mandel.layer.remote
 import android.annotation.SuppressLint
 import android.app.PendingIntent
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
 import kotlinx.coroutines.CoroutineScope
@@ -19,6 +21,7 @@ import kotlinx.coroutines.launch
  * the process died.
  */
 class RemoteDoorTileService : TileService() {
+    private val main = Handler(Looper.getMainLooper())
     private val scope: CoroutineScope = MainScope()
     private var listening: Job? = null
 
@@ -63,7 +66,14 @@ class RemoteDoorTileService : TileService() {
         val s = RemoteDoorController.state.value
         when {
             s.doorOpen -> Unit // turned on elsewhere while unlocking
-            s.canEnableDoor -> RemoteDoorController.enableDoor(this, s.duration)
+            !s.layerJoined -> openScreen()
+            s.helperReady || s.helperStatus is HelperStatus.Checking -> {
+                RemoteDoorController.enableDoor(this, s.duration) { opened ->
+                    if (!opened) {
+                        main.post { runCatching { openScreen() } }
+                    }
+                }
+            }
             else -> openScreen()
         }
     }

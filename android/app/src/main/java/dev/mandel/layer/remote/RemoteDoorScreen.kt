@@ -140,7 +140,6 @@ fun RemoteDoorScreen(
                     maxContentWidth = maxContentWidth,
                     maxHeight = bannerMaxHeight,
                     onEnterCode = onEnterCode,
-                    onStartHelper = onStartHelper,
                     onStartHelperWithPort = onStartHelperWithPort,
                     onOpenWirelessDebugging = onOpenWirelessDebugging,
                     onRequestLocalNetwork = onRequestLocalNetwork,
@@ -154,7 +153,7 @@ fun RemoteDoorScreen(
                         HeroCard(state, nowMs, onTurnOn, onTurnOff, onSelectDuration, onPair, onStartHelper, onOpenLayer)
                     }
                     val details: @Composable () -> Unit = {
-                        HelperCard(state, onPair, onEnterCode, onStartHelper, onStartHelperWithPort, onStopHelper)
+                        HelperCard(state, onPair, onEnterCode, onStartHelperWithPort, onStopHelper)
                         Spacer(Modifier.height(24.dp))
                         ActivitySection(state, nowMs)
                         Spacer(Modifier.height(24.dp))
@@ -193,19 +192,19 @@ private fun PinnedNoticeBanner(
     maxContentWidth: Dp,
     maxHeight: Dp,
     onEnterCode: () -> Unit,
-    onStartHelper: () -> Unit,
     onStartHelperWithPort: () -> Unit,
     onOpenWirelessDebugging: () -> Unit,
     onRequestLocalNetwork: () -> Unit,
     onDismiss: () -> Unit,
 ) {
     val error = (state.helperStatus as? HelperStatus.Error)?.message
-    val text = error ?: state.statusNotice
+    val autoClosedNotice = if (state.autoClosed) DoorLabels.AUTO_CLOSED_BANNER else null
+    val text = error ?: state.statusNotice ?: autoClosedNotice
     val scheme = MaterialTheme.colorScheme
-    val isError = error != null || (text != null && looksLikeFailure(text))
+    val isError = error != null || (state.statusNotice != null && looksLikeFailure(state.statusNotice))
     val inProgress = error == null && DoorStateMachine.isProgressNotice(text)
-    val bgColor = if (isError) scheme.errorContainer else scheme.tertiaryContainer
-    val onColor = if (isError) scheme.onErrorContainer else scheme.onTertiaryContainer
+    val bgColor = if (isError) scheme.errorContainer else scheme.secondaryContainer
+    val onColor = if (isError) scheme.onErrorContainer else scheme.onSecondaryContainer
 
     Column(
         Modifier
@@ -222,7 +221,7 @@ private fun PinnedNoticeBanner(
                     .clip(TileShape)
                     .background(bgColor)
                     .verticalScroll(rememberScrollState())
-                    .padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = if (inProgress) 12.dp else 4.dp)
+                    .padding(start = 16.dp, end = 12.dp, top = 12.dp, bottom = if (inProgress) 12.dp else 4.dp)
                     .semantics { liveRegion = LiveRegionMode.Polite },
             ) {
                 Text(text, style = MaterialTheme.typography.bodyMedium, color = onColor)
@@ -252,10 +251,6 @@ private fun PinnedNoticeBanner(
                             if (state.layerJoined && !state.paired) {
                                 TextButton(onEnterCode, Modifier.heightIn(min = 48.dp), colors = colors, contentPadding = pad) {
                                     Text("Enter code & port")
-                                }
-                            } else if (state.paired && state.helperStatus is HelperStatus.Stopped && !isError) {
-                                TextButton(onStartHelper, Modifier.heightIn(min = 48.dp), colors = colors, contentPadding = pad) {
-                                    Text("Start helper")
                                 }
                             }
                             TextButton(onDismiss, Modifier.heightIn(min = 48.dp), colors = colors, contentPadding = pad) {
@@ -301,7 +296,7 @@ private fun HeroCard(
         modifier = Modifier.fillMaxWidth(),
     ) {
         Column(Modifier.padding(16.dp)) {
-            if (on) OnStatus(state, nowMs) else OffStatus(state)
+            if (on) OnStatus(state, nowMs) else OffStatus(state, nowMs)
 
             val canChooseTime = state.layerJoined && (on || state.helperReady || state.helperStatus is HelperStatus.Checking)
             if (canChooseTime) {
@@ -327,7 +322,15 @@ private fun HeroCard(
 }
 
 @Composable
-private fun HeroHeader(@DrawableRes icon: Int, disc: Color, onDisc: Color, title: String, subtitle: String, subtitleColor: Color) {
+private fun HeroHeader(
+    @DrawableRes icon: Int,
+    disc: Color,
+    onDisc: Color,
+    title: String,
+    subtitle: String,
+    subtitleColor: Color,
+    liveSubtitle: Boolean = true,
+) {
     Row(verticalAlignment = Alignment.CenterVertically) {
         Box(Modifier.size(48.dp).background(disc, CircleShape), contentAlignment = Alignment.Center) {
             Icon(painterResource(icon), contentDescription = null, tint = onDisc, modifier = Modifier.size(24.dp))
@@ -337,16 +340,16 @@ private fun HeroHeader(@DrawableRes icon: Int, disc: Color, onDisc: Color, title
             Text(title, style = MaterialTheme.typography.titleLarge, modifier = Modifier.semantics { heading() })
             Text(
                 subtitle,
-                style = MaterialTheme.typography.bodyMedium,
+                style = MaterialTheme.typography.bodyMedium.copy(fontFeatureSettings = "tnum"),
                 color = subtitleColor,
-                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                modifier = if (liveSubtitle) Modifier.semantics { liveRegion = LiveRegionMode.Polite } else Modifier,
             )
         }
     }
 }
 
 @Composable
-private fun OffStatus(state: DoorSnapshot) {
+private fun OffStatus(state: DoorSnapshot, nowMs: Long) {
     val scheme = MaterialTheme.colorScheme
     val (subtitle, body) = when {
         !state.layerJoined -> "Layer isn't set up" to
@@ -360,13 +363,26 @@ private fun OffStatus(state: DoorSnapshot) {
                 "This takes a few seconds. Leave Wireless debugging on until it finishes."
             HelperStatus.NotPaired -> "One-time setup needed" to
                 "Agents run commands through a small helper on this phone. Pair it once using Android's Wireless debugging."
-            HelperStatus.Stopped -> "Helper needs a start" to
-                "Restarting the phone stops the helper. Turn on Wireless debugging, then start it. After that Wireless debugging can go back off."
+            HelperStatus.Stopped -> if (state.autoClosed) {
+                DoorLabels.turnedOffAgo(nowMs, state.lastClosedAtMs) to
+                    "Connect to Wi-Fi and turn on Wireless debugging to start the helper again."
+            } else {
+                "The helper isn't running" to
+                    "To start it, connect to Wi-Fi and turn on Wireless debugging. You can turn that off again afterwards."
+            }
             is HelperStatus.Error -> "The helper didn't start" to
                 "Check that the phone is on Wi-Fi and Wireless debugging is on, then try again."
         }
     }
-    HeroHeader(R.drawable.pl_door_shield, scheme.surfaceContainerHighest, scheme.onSurfaceVariant, "Access is off", subtitle, scheme.onSurfaceVariant)
+    HeroHeader(
+        icon = R.drawable.pl_door_shield,
+        disc = scheme.surfaceContainerHighest,
+        onDisc = scheme.onSurfaceVariant,
+        title = "Access is off",
+        subtitle = subtitle,
+        subtitleColor = scheme.onSurfaceVariant,
+        liveSubtitle = !state.autoClosed,
+    )
     Spacer(Modifier.height(12.dp))
     Text(body, style = MaterialTheme.typography.bodyMedium, color = scheme.onSurfaceVariant)
 }
@@ -397,19 +413,17 @@ private fun OnStatus(state: DoorSnapshot, nowMs: Long) {
         }
     }
     Spacer(Modifier.height(8.dp))
-    val helperDown = !state.helperReady && state.helperStatus !is HelperStatus.Checking
     Row(verticalAlignment = Alignment.CenterVertically) {
         Icon(painterResource(R.drawable.pl_door_terminal), contentDescription = null, modifier = Modifier.size(20.dp))
         Spacer(Modifier.width(8.dp))
         Text(
             when {
-                helperDown -> "The helper has stopped, so commands can't run. Start it below."
                 state.activeCommands == 1 -> "1 command running"
                 state.activeCommands > 1 -> "${state.activeCommands} commands running"
                 else -> "No commands running"
             },
             style = MaterialTheme.typography.bodyMedium.copy(fontFeatureSettings = "tnum"),
-            fontWeight = if (helperDown || state.activeCommands > 0) FontWeight.SemiBold else FontWeight.Normal,
+            fontWeight = if (state.activeCommands > 0) FontWeight.SemiBold else FontWeight.Normal,
         )
     }
 }
@@ -498,7 +512,6 @@ private fun HelperCard(
     state: DoorSnapshot,
     onPair: () -> Unit,
     onEnterCode: () -> Unit,
-    onStartHelper: () -> Unit,
     onStartHelperWithPort: () -> Unit,
     onStopHelper: () -> Unit,
 ) {
@@ -547,10 +560,14 @@ private fun HelperCard(
                 },
                 body = when (h) {
                     is HelperStatus.Running ->
-                        "Works on 5G and any Wi-Fi until restart. Wireless debugging can stay off if USB debugging stays on in Developer options (turning both off stops Android's shell daemon and ends the helper)."
+                        "Keep USB debugging on in Developer options so the helper stays alive off Wi-Fi. Wireless debugging can be off."
                     HelperStatus.NotPaired -> "Pair first. Then it's one tap after each restart."
-                    else ->
-                        "One tap after each restart with Wireless debugging on for a moment. Keep USB debugging on in Developer options if you turn Wireless debugging back off."
+                    HelperStatus.Starting, HelperStatus.Checking -> null
+                    HelperStatus.Stopped, is HelperStatus.Error -> if (state.autoClosed) {
+                        "Use Start helper above, or enter the Wireless debugging port here."
+                    } else {
+                        "Keep USB debugging on in Developer options so the helper stays alive off Wi-Fi."
+                    }
                 },
             ) {
                 when (h) {
@@ -559,9 +576,6 @@ private fun HelperCard(
                             Text("Stop helper")
                         }
                     HelperStatus.Stopped, is HelperStatus.Error -> {
-                        FilledTonalButton(onStartHelper, Modifier.heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 16.dp)) {
-                            Text("Start helper")
-                        }
                         TextButton(onStartHelperWithPort, Modifier.heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 12.dp)) {
                             Text("Enter port")
                         }
@@ -580,7 +594,7 @@ private fun SetupStep(
     @DrawableRes icon: Int,
     done: Boolean,
     title: String,
-    body: String,
+    body: String?,
     actions: @Composable () -> Unit,
 ) {
     val scheme = MaterialTheme.colorScheme
@@ -594,7 +608,9 @@ private fun SetupStep(
         Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f)) {
             Text(title, style = MaterialTheme.typography.bodyLarge.copy(fontFeatureSettings = "tnum"))
-            Text(body, style = MaterialTheme.typography.bodyMedium, color = scheme.onSurfaceVariant)
+            if (body != null) {
+                Text(body, style = MaterialTheme.typography.bodyMedium, color = scheme.onSurfaceVariant)
+            }
             FlowRow(
                 Modifier.padding(top = 4.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),

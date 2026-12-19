@@ -32,6 +32,13 @@ sealed interface TunnelStatus {
     data class Reconnecting(val peerLabel: String, val attempt: Int, val nextRetryMs: Long, val lastError: String) : TunnelStatus
 }
 
+enum class DoorClosedReason {
+    USER,
+    EXPIRED,
+    HELPER_STOPPED,
+    ERROR,
+}
+
 data class CommandActivity(
     val summary: String,
     val atMs: Long,
@@ -49,11 +56,19 @@ data class DoorSnapshot(
     val statusNotice: String? = null,
     val layerJoined: Boolean = true,
     val localNetworkPermissionMissing: Boolean = false,
+    val lastClosedReason: DoorClosedReason? = null,
+    val lastClosedAtMs: Long = 0L,
 ) {
     val helperReady: Boolean get() = helperStatus is HelperStatus.Running
 
     /** True if the user can immediately flip the door ON right now. */
     val canEnableDoor: Boolean get() = layerJoined && helperReady
+
+    /** True when the door was automatically closed because the uid 2000 helper died. */
+    val autoClosed: Boolean
+        get() = !doorOpen &&
+            helperStatus is HelperStatus.Stopped &&
+            lastClosedReason == DoorClosedReason.HELPER_STOPPED
 
     fun remainingMs(nowMs: Long): Long? {
         if (!doorOpen || expiresAtMs <= 0L) return null
@@ -67,6 +82,8 @@ data class DoorSnapshot(
 }
 
 object DoorStateMachine {
+    const val HELPER_REQUIRED_NOTICE = "The helper on this phone stopped. Start it first, then turn access on."
+
     private val BACKOFF_SCHEDULE_MS = longArrayOf(
         1_000L,
         2_000L,
@@ -75,6 +92,96 @@ object DoorStateMachine {
         15_000L,
         30_000L,
     )
+
+    /**
+     * Strict ON invariant: opens the door only when Layer is joined and the uid 2000 helper
+     * is currently [HelperStatus.Running]. Otherwise returns [s] unchanged.
+     */
+    fun open(s: DoorSnapshot, nowMs: Long, duration: DoorDuration): DoorSnapshot {
+        if (!s.canEnableDoor) return s
+        return s.copy(
+            doorOpen = true,
+            duration = duration,
+            expiresAtMs = computeExpiryMs(nowMs, duration),
+            tunnelStatus = TunnelStatus.Connecting("woodear", 1),
+            statusNotice = null,
+            lastClosedReason = null,
+            lastClosedAtMs = 0L,
+        )
+    }
+
+    /**
+     * Transitions an open door to OFF, recording [reason] and [nowMs].
+     * First reason wins: calling [close] on an already-closed snapshot preserves its prior reason.
+     */
+    fun close(s: DoorSnapshot, nowMs: Long, reason: DoorClosedReason, notice: String? = null): DoorSnapshot {
+        if (!s.doorOpen) return s
+        return s.copy(
+            doorOpen = false,
+            expiresAtMs = 0L,
+            tunnelStatus = TunnelStatus.Off,
+            activeCommands = 0,
+            statusNotice = notice ?: s.statusNotice,
+            lastClosedReason = reason,
+            lastClosedAtMs = nowMs,
+        )
+    }
+
+    /**
+     * Single transition for helper status updates so an open door without a running helper
+     * cannot be represented.
+     * - Moving to [HelperStatus.Running] marks paired=true and clears any prior HELPER_STOPPED notice.
+     * - Moving to any non-Running status while [DoorSnapshot.doorOpen] immediately auto-closes
+     *   the door with [DoorClosedReason.HELPER_STOPPED].
+     */
+    fun withHelper(s: DoorSnapshot, next: HelperStatus, nowMs: Long): DoorSnapshot {
+        val updated = s.copy(
+            paired = s.paired || next is HelperStatus.Running,
+            helperStatus = next,
+        )
+        return when {
+            next is HelperStatus.Running -> if (updated.lastClosedReason == DoorClosedReason.HELPER_STOPPED) {
+                updated.copy(lastClosedReason = null, lastClosedAtMs = 0L)
+            } else {
+                updated
+            }
+            s.doorOpen -> close(updated, nowMs, DoorClosedReason.HELPER_STOPPED).copy(statusNotice = null)
+            else -> updated
+        }
+    }
+
+    /**
+     * Records a refused turn-on attempt after a live ping confirmed the helper is not running
+     * (or Layer isn't joined). Never opens the door.
+     */
+    fun refuseOpen(s: DoorSnapshot, paired: Boolean, layerJoined: Boolean): DoorSnapshot {
+        val nextHelper = if (paired) HelperStatus.Stopped else HelperStatus.NotPaired
+        return s.copy(
+            doorOpen = false,
+            expiresAtMs = 0L,
+            paired = paired,
+            layerJoined = layerJoined,
+            helperStatus = nextHelper,
+            tunnelStatus = TunnelStatus.Off,
+            activeCommands = 0,
+            statusNotice = if (layerJoined) HELPER_REQUIRED_NOTICE else null,
+        )
+    }
+
+    /** Dismisses any visible notice, auto-closed callout, or helper start error. */
+    fun dismissNotice(s: DoorSnapshot): DoorSnapshot {
+        val nextHelper = if (s.helperStatus is HelperStatus.Error) {
+            if (s.paired) HelperStatus.Stopped else HelperStatus.NotPaired
+        } else {
+            s.helperStatus
+        }
+        return s.copy(
+            statusNotice = null,
+            helperStatus = nextHelper,
+            lastClosedReason = null,
+            lastClosedAtMs = 0L,
+        )
+    }
 
     /** Computes expiry epoch ms for a newly opened door (0 = manual / until stopped). */
     fun computeExpiryMs(nowMs: Long, duration: DoorDuration): Long {

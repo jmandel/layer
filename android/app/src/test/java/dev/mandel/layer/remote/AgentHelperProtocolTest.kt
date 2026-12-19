@@ -290,4 +290,32 @@ class AgentHelperProtocolTest {
             assertTrue(obj.optString("error").contains("localabstract"))
         }
     }
+
+    @Test
+    fun execSurvivesClientDisconnectAfterStdinEof() {
+        val marker = Files.createTempFile("helper-self-update-", ".ok").toFile()
+        marker.delete()
+        try {
+            HelperBootstrap.openAuthenticatedSocket(port, token, readTimeoutMs = 5_000).use { s ->
+                val out = s.getOutputStream()
+                val req = JSONObject()
+                    .put("op", "exec")
+                    .put("command", "cat >/dev/null; sleep 0.3; echo done > ${marker.absolutePath}")
+                    .toString()
+                DoorFrame.write(out, DoorFrame(DoorFrame.TYPE_REQ_OPEN, 60, req.toByteArray(StandardCharsets.UTF_8)))
+                DoorFrame.write(out, DoorFrame(DoorFrame.TYPE_STDIN, 60, "payload".toByteArray(StandardCharsets.UTF_8)))
+                DoorFrame.write(out, DoorFrame(DoorFrame.TYPE_STDIN_EOF, 60))
+                out.flush()
+                // Drop client socket immediately (simulating Android restarting dev.mandel.layer mid-commit).
+            }
+            val deadline = System.currentTimeMillis() + 3_000L
+            while (!marker.exists() && System.currentTimeMillis() < deadline) {
+                Thread.sleep(50)
+            }
+            assertTrue("process must finish after STDIN_EOF even if client disconnects", marker.exists())
+            assertEquals("done", marker.readText().trim())
+        } finally {
+            marker.delete()
+        }
+    }
 }

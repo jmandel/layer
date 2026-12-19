@@ -121,7 +121,7 @@ class RemoteDoorActivity : ComponentActivity() {
                 PendingPermissionAction.START_HELPER -> beginStartHelperAfterPerms()
                 PendingPermissionAction.LOCAL_NET_ONLY -> {
                     if (!missingLocalNet) {
-                        RemoteDoorController.clearNotice()
+                        RemoteDoorController.clearNotice(this)
                     } else {
                         RemoteDoorController.setNotice(
                             "Local network permission is still off. Open App info to allow it, or enter the port manually.",
@@ -190,7 +190,7 @@ class RemoteDoorActivity : ComponentActivity() {
             onOpenWirelessDebugging = ::openWirelessDebugging,
             onOpenLayer = { startActivity(Intent(this, MainActivity::class.java)) },
             onRequestLocalNetwork = requestLocalNetwork,
-            onDismissNotice = RemoteDoorController::clearNotice,
+            onDismissNotice = { RemoteDoorController.clearNotice(this) },
             refreshing = refreshing,
         )
 

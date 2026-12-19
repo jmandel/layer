@@ -314,15 +314,20 @@ public final class AgentHelperMain {
                             written += f.payload.length;
                         }
                         procIn.flush();
+                        if (maxStdinBytes >= 0 && written >= maxStdinBytes) {
+                            break;
+                        }
                     } else if (f.type == FRAME_STDIN_EOF) {
                         break;
                     } else if (f.type == FRAME_CANCEL) {
-                        proc.destroyForcibly();
+                        if (maxStdinBytes < 0 || written < maxStdinBytes) {
+                            proc.destroyForcibly();
+                        }
                         break;
                     }
                 }
             } catch (IOException e) {
-                if (!procDone.get()) {
+                if (!procDone.get() && (maxStdinBytes < 0 || written < maxStdinBytes)) {
                     proc.destroyForcibly();
                 }
             }
@@ -558,10 +563,17 @@ public final class AgentHelperMain {
 
     private static void pumpStream(InputStream in, byte frameType, int streamId, OutputStream out, Object writeLock) {
         byte[] buf = new byte[CHUNK_SIZE];
+        boolean sendFailed = false;
         try (InputStream src = in) {
             for (int n; (n = src.read(buf)) > 0; ) {
-                byte[] slice = (n == buf.length) ? buf : java.util.Arrays.copyOf(buf, n);
-                sendFrame(out, writeLock, frameType, streamId, slice);
+                if (!sendFailed) {
+                    try {
+                        byte[] slice = (n == buf.length) ? buf : java.util.Arrays.copyOf(buf, n);
+                        sendFrame(out, writeLock, frameType, streamId, slice);
+                    } catch (IOException ignored) {
+                        sendFailed = true;
+                    }
+                }
             }
         } catch (IOException ignored) {}
     }

@@ -20,11 +20,13 @@ import android.os.Looper
 import android.util.Log
 import dev.mandel.layer.Layer
 import dev.mandel.layer.R
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlin.concurrent.thread
 
 private const val TAG = "RemoteDoorService"
@@ -77,11 +79,19 @@ class RemoteDoorService : Service() {
         }
         // Always go to the foreground first: Android requires it even if the door was closed meanwhile.
         if (!enterForeground()) {
-            RemoteDoorController.onServiceStopped(this, "Android didn't allow remote access to start. Open Layer and try again.")
+            RemoteDoorController.onServiceStopped(
+                this,
+                "Android didn't allow remote access to start. Open Layer and try again.",
+                DoorClosedReason.ERROR,
+            )
             shutdown()
             return START_NOT_STICKY
         }
-        if (!RemoteDoorController.state.value.doorOpen) {
+        val cur = RemoteDoorController.state.value
+        if (!cur.doorOpen || !cur.helperReady) {
+            if (cur.doorOpen) {
+                RemoteDoorController.onHelperStopped(this)
+            }
             shutdown()
             return START_NOT_STICKY
         }
@@ -93,7 +103,9 @@ class RemoteDoorService : Service() {
 
     override fun onDestroy() {
         // Stopped by Android rather than by us: the door must not look open.
-        if (session != null) RemoteDoorController.onServiceStopped(this, "Android stopped remote access.")
+        if (session != null) {
+            RemoteDoorController.onServiceStopped(this, "Android stopped remote access.", DoorClosedReason.ERROR)
+        }
         release()
         scope.cancel()
         super.onDestroy()
@@ -107,15 +119,28 @@ class RemoteDoorService : Service() {
         registerNetworkCallback()
         val app = applicationContext
         thread(name = "remote-door-tunnel") {
+            // Strict ON invariant: verify the uid 2000 helper answers before dialing any outbound tunnel.
+            if (HelperBootstrap.pingConfirmed(app) == null) {
+                main.post {
+                    if (session !== s) return@post
+                    RemoteDoorController.onHelperStopped(this)
+                    shutdown()
+                }
+                return@thread
+            }
             val failure = runCatching { runTunnel(app, s) }.exceptionOrNull()
             main.post {
                 if (session !== s) return@post
                 if (failure != null) Log.w(TAG, "tunnel ended", failure)
-                val expired = RemoteDoorController.state.value.isExpired(System.currentTimeMillis())
-                RemoteDoorController.onServiceStopped(
-                    this,
-                    if (expired) TIME_UP else "Remote access stopped: ${failure?.message ?: "the connection ended"}",
-                )
+                val st = RemoteDoorController.state.value
+                if (st.doorOpen) {
+                    val expired = st.isExpired(System.currentTimeMillis())
+                    RemoteDoorController.onServiceStopped(
+                        this,
+                        if (expired) TIME_UP else "Remote access stopped: ${failure?.message ?: "the connection ended"}",
+                        if (expired) DoorClosedReason.EXPIRED else DoorClosedReason.ERROR,
+                    )
+                }
                 shutdown()
             }
         }
@@ -132,21 +157,16 @@ class RemoteDoorService : Service() {
             helperEndpoint = {
                 HelperBootstrap.savedPort(app).takeIf { it > 0 }?.let { it to HelperBootstrap.token(app) }
             },
-            checkHelperAlive = { HelperBootstrap.ping(app) != null },
+            checkHelperAlive = { HelperBootstrap.pingConfirmed(app) != null },
             expiresAtMs = { RemoteDoorController.state.value.expiresAtMs },
             // Checked again for every request, so nothing runs after the deadline even if the alarm is late.
             isDoorStillOpen = {
                 val st = RemoteDoorController.state.value
-                !s.closed && st.doorOpen && !st.isExpired(System.currentTimeMillis())
+                !s.closed && st.doorOpen && st.helperReady && !st.isExpired(System.currentTimeMillis())
             },
             onTunnelStatus = { if (!s.closed) RemoteDoorController.onServiceTunnelStatus(app, it) },
             onActivity = { summary, active -> if (!s.closed) RemoteDoorController.onServiceActivity(summary, active) },
-            onHelperStatusChanged = { ready ->
-                if (!s.closed) {
-                    if (!ready) RemoteDoorController.onServiceHelperUnreachable(app)
-                    RemoteDoorController.refreshHelperStatus(app) // one failed connect may be a blip
-                }
-            },
+            onHelperDead = { if (!s.closed) RemoteDoorController.onHelperStopped(app) },
         )
         s.tunnel = tunnel
         if (s.closed) tunnel.stop()
@@ -193,11 +213,25 @@ class RemoteDoorService : Service() {
 
         ticker?.cancel()
         ticker = scope.launch {
+            var lastHelperCheckMs = System.currentTimeMillis()
             while (checkTime()) {
                 showNotification()
                 val left = RemoteDoorController.state.value.remainingMs(System.currentTimeMillis())
-                val step = if (left != null && left < 120_000L) 5_000L else 15_000L
+                val step = if (left != null && left < 120_000L) 5_000L else HELPER_WATCHDOG_INTERVAL_MS
                 delay(if (left != null) step.coerceAtMost(left.coerceAtLeast(1L)) else step)
+                if (session == null) break
+                val now = System.currentTimeMillis()
+                if (now - lastHelperCheckMs >= HELPER_WATCHDOG_INTERVAL_MS - 1_000L) {
+                    lastHelperCheckMs = now
+                    val alive = withContext(Dispatchers.IO) {
+                        HelperBootstrap.pingConfirmed(applicationContext) != null
+                    }
+                    if (!alive && session != null) {
+                        RemoteDoorController.onHelperStopped(this@RemoteDoorService)
+                        shutdown()
+                        break
+                    }
+                }
             }
         }
     }
@@ -206,7 +240,7 @@ class RemoteDoorService : Service() {
     private fun checkTime(): Boolean {
         if (session == null) return false
         if (!RemoteDoorController.state.value.isExpired(System.currentTimeMillis())) return true
-        RemoteDoorController.onServiceStopped(this, TIME_UP)
+        RemoteDoorController.onServiceStopped(this, TIME_UP, DoorClosedReason.EXPIRED)
         shutdown()
         return false
     }
@@ -289,6 +323,8 @@ class RemoteDoorService : Service() {
         private const val EXTRA_DURATION = "duration"
         private const val CHANNEL = "remote_door"
         private const val NOTIFICATION_ID = 41
+        private const val AUTO_CLOSED_NOTIFICATION_ID = 42
+        private const val HELPER_WATCHDOG_INTERVAL_MS = 20_000L
         private const val TIME_UP = "Time's up. Remote access turned off."
 
         /** The running instance (same process), so stopping never has to start a service. */
@@ -299,7 +335,51 @@ class RemoteDoorService : Service() {
             val i = Intent(ctx, RemoteDoorService::class.java).setAction(ACTION_START).putExtra(EXTRA_DURATION, duration.id)
             runCatching { ctx.startForegroundService(i) }.onFailure {
                 Log.w(TAG, "start refused", it)
-                RemoteDoorController.onServiceStopped(ctx, "Android didn't allow remote access to start. Open Layer and try again.")
+                RemoteDoorController.onServiceStopped(
+                    ctx,
+                    "Android didn't allow remote access to start. Open Layer and try again.",
+                    DoorClosedReason.ERROR,
+                )
+            }
+        }
+
+        /**
+         * Posts a calm, non-ongoing, dismissible notification explaining that remote access
+         * automatically turned off because the local uid 2000 helper stopped.
+         */
+        fun postAutoClosedNotification(ctx: Context, closedAtMs: Long) {
+            val app = ctx.applicationContext
+            runCatching {
+                val nm = app.getSystemService(NotificationManager::class.java)
+                nm.createNotificationChannel(
+                    NotificationChannel(CHANNEL, DoorLabels.TITLE, NotificationManager.IMPORTANCE_LOW),
+                )
+                val open = PendingIntent.getActivity(
+                    app,
+                    1,
+                    RemoteDoorActivity.intent(app),
+                    PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+                )
+                val n = Notification.Builder(app, CHANNEL)
+                    .setSmallIcon(R.drawable.ic_qs_remote_door)
+                    .setContentTitle(DoorLabels.AUTO_CLOSED_TITLE)
+                    .setContentText(DoorLabels.AUTO_CLOSED_TEXT)
+                    .setStyle(Notification.BigTextStyle().bigText(DoorLabels.AUTO_CLOSED_TEXT))
+                    .setContentIntent(open)
+                    .setAutoCancel(true)
+                    .setOngoing(false)
+                    .setShowWhen(true)
+                    .setWhen(closedAtMs)
+                    .setCategory(Notification.CATEGORY_STATUS)
+                    .build()
+                nm.notify(AUTO_CLOSED_NOTIFICATION_ID, n)
+            }.onFailure { Log.w(TAG, "auto-closed notification skipped", it) }
+        }
+
+        fun cancelAutoClosedNotification(ctx: Context) {
+            runCatching {
+                ctx.applicationContext.getSystemService(NotificationManager::class.java)
+                    .cancel(AUTO_CLOSED_NOTIFICATION_ID)
             }
         }
 

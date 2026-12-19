@@ -8,6 +8,7 @@ import dev.mandel.layer.remote.adb.Mdns
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.getAndUpdate
 import kotlinx.coroutines.flow.update
 import java.util.concurrent.Executors
 
@@ -69,37 +70,55 @@ object RemoteDoorController {
             val paired = HelperBootstrap.isPaired(app)
             val joined = Layer.hasDevice && Layer.joined
             val localNetMissing = Mdns.needsLocalNetworkPermission(app)
-            val pong = HelperBootstrap.ping(app)
-            _state.update { cur ->
-                val nextHelper = when {
-                    pong != null -> HelperStatus.Running(pong.first, pong.second)
-                    cur.helperStatus is HelperStatus.Starting -> cur.helperStatus
-                    cur.helperStatus is HelperStatus.Error -> cur.helperStatus
-                    !paired -> HelperStatus.NotPaired
-                    else -> HelperStatus.Stopped
+            val wasOpen = _state.value.doorOpen
+            val pong = if (wasOpen) HelperBootstrap.pingConfirmed(app) else HelperBootstrap.ping(app)
+            val now = System.currentTimeMillis()
+            if (pong != null) {
+                _state.update { cur ->
+                    DoorStateMachine.withHelper(
+                        cur.copy(
+                            paired = true,
+                            layerJoined = joined,
+                            localNetworkPermissionMissing = localNetMissing,
+                        ),
+                        HelperStatus.Running(pong.first, pong.second),
+                        now,
+                    )
                 }
-                cur.copy(
-                    paired = paired || pong != null,
-                    layerJoined = joined,
-                    helperStatus = nextHelper,
-                    localNetworkPermissionMissing = localNetMissing,
-                )
+                RemoteDoorService.cancelAutoClosedNotification(app)
+                RemoteDoorService.notifyStatusChanged(helperReadyOverride = true)
+            } else {
+                val before = _state.getAndUpdate { cur ->
+                    val nextHelper = when {
+                        cur.doorOpen -> if (paired) HelperStatus.Stopped else HelperStatus.NotPaired
+                        cur.helperStatus is HelperStatus.Starting -> cur.helperStatus
+                        cur.helperStatus is HelperStatus.Error -> cur.helperStatus
+                        !paired -> HelperStatus.NotPaired
+                        else -> HelperStatus.Stopped
+                    }
+                    DoorStateMachine.withHelper(
+                        cur.copy(
+                            paired = paired,
+                            layerJoined = joined,
+                            localNetworkPermissionMissing = localNetMissing,
+                        ),
+                        nextHelper,
+                        now,
+                    )
+                }
+                if (before.doorOpen) {
+                    RemoteDoorService.postAutoClosedNotification(app, now)
+                    RemoteDoorService.stop(app)
+                }
             }
-            RemoteDoorService.notifyStatusChanged(helperReadyOverride = pong != null)
             requestTileSync(app)
             onComplete()
         }
     }
 
-    fun clearNotice() {
-        _state.update { cur ->
-            val nextHelper = if (cur.helperStatus is HelperStatus.Error) {
-                if (cur.paired) HelperStatus.Stopped else HelperStatus.NotPaired
-            } else {
-                cur.helperStatus
-            }
-            cur.copy(statusNotice = null, helperStatus = nextHelper)
-        }
+    fun clearNotice(ctx: Context? = null) {
+        _state.update { DoorStateMachine.dismissNotice(it) }
+        ctx?.let { RemoteDoorService.cancelAutoClosedNotification(it) }
     }
 
     fun setNotice(notice: String?) {
@@ -147,21 +166,24 @@ object RemoteDoorController {
         actionIo.execute {
             val r = runCatching { HelperBootstrap.startHelper(app, portOverride) }
             r.onSuccess { port ->
+                val now = System.currentTimeMillis()
                 _state.update {
-                    it.copy(
-                        paired = true,
-                        helperStatus = HelperStatus.Running(port, HelperBootstrap.HELPER_VERSION),
-                        statusNotice = "Helper running. You can turn Wireless debugging off as long as USB debugging stays on.",
+                    DoorStateMachine.withHelper(
+                        it.copy(paired = true, statusNotice = null),
+                        HelperStatus.Running(port, HelperBootstrap.HELPER_VERSION),
+                        now,
                     )
                 }
+                RemoteDoorService.cancelAutoClosedNotification(app)
                 RemoteDoorService.notifyStatusChanged(helperReadyOverride = true)
             }.onFailure { err ->
                 val paired = HelperBootstrap.isPaired(app)
+                val now = System.currentTimeMillis()
                 _state.update {
-                    it.copy(
-                        paired = paired,
-                        helperStatus = HelperStatus.Error(err.message ?: "Could not start helper"),
-                        statusNotice = null,
+                    DoorStateMachine.withHelper(
+                        it.copy(paired = paired, statusNotice = null),
+                        HelperStatus.Error(err.message ?: "Could not start helper"),
+                        now,
                     )
                 }
             }
@@ -176,44 +198,84 @@ object RemoteDoorController {
         actionIo.execute {
             HelperBootstrap.stopHelper(app)
             val paired = HelperBootstrap.isPaired(app)
+            val now = System.currentTimeMillis()
             _state.update {
-                it.copy(
-                    helperStatus = if (paired) HelperStatus.Stopped else HelperStatus.NotPaired,
-                    statusNotice = "Local helper stopped.",
+                DoorStateMachine.withHelper(
+                    it.copy(paired = paired, statusNotice = null),
+                    if (paired) HelperStatus.Stopped else HelperStatus.NotPaired,
+                    now,
                 )
             }
             requestTileSync(app)
         }
     }
 
-    fun enableDoor(ctx: Context, duration: DoorDuration = _state.value.duration) {
+    /**
+     * Strict ON invariant: verifies the uid 2000 helper answers a live local ping off the main
+     * thread before opening the door or starting [RemoteDoorService]. Invokes [onResult] on the
+     * action thread with `true` if access opened, or `false` if refused.
+     */
+    fun enableDoor(
+        ctx: Context,
+        duration: DoorDuration = _state.value.duration,
+        onResult: (Boolean) -> Unit = {},
+    ) {
         val app = ctx.applicationContext
         app.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString(KEY_DURATION, duration.id).apply()
-        val now = System.currentTimeMillis()
-        val exp = DoorStateMachine.computeExpiryMs(now, duration)
-        _state.update {
-            it.copy(
-                doorOpen = true,
+        val snap = _state.value
+        if (snap.doorOpen) {
+            onResult(true)
+            return
+        }
+        if (!snap.layerJoined) {
+            onResult(false)
+            return
+        }
+        _state.update { cur ->
+            if (cur.doorOpen) cur
+            else cur.copy(
                 duration = duration,
-                expiresAtMs = exp,
-                tunnelStatus = TunnelStatus.Connecting("woodear", 1),
+                helperStatus = HelperStatus.Checking,
                 statusNotice = null,
             )
         }
-        RemoteDoorService.start(app, duration)
-        requestTileSync(app)
+        actionIo.execute {
+            val joined = Layer.hasDevice && Layer.joined
+            val paired = HelperBootstrap.isPaired(app)
+            val pong = if (joined) HelperBootstrap.ping(app) else null
+            if (pong != null && joined) {
+                val now = System.currentTimeMillis()
+                var opened = false
+                _state.update { cur ->
+                    val ready = DoorStateMachine.withHelper(
+                        cur.copy(paired = true, layerJoined = true),
+                        HelperStatus.Running(pong.first, pong.second),
+                        now,
+                    )
+                    val next = DoorStateMachine.open(ready, now, duration)
+                    opened = next.doorOpen
+                    next
+                }
+                if (opened) {
+                    RemoteDoorService.cancelAutoClosedNotification(app)
+                    RemoteDoorService.start(app, duration)
+                }
+                requestTileSync(app)
+                onResult(opened)
+            } else {
+                _state.update { cur ->
+                    DoorStateMachine.refuseOpen(cur, paired = paired, layerJoined = joined)
+                }
+                requestTileSync(app)
+                onResult(false)
+            }
+        }
     }
 
     fun disableDoor(ctx: Context) {
         val app = ctx.applicationContext
-        _state.update {
-            it.copy(
-                doorOpen = false,
-                expiresAtMs = 0L,
-                tunnelStatus = TunnelStatus.Off,
-                activeCommands = 0,
-            )
-        }
+        val now = System.currentTimeMillis()
+        _state.update { cur -> DoorStateMachine.close(cur, now, DoorClosedReason.USER) }
         RemoteDoorService.stop(app)
         requestTileSync(app)
     }
@@ -237,23 +299,44 @@ object RemoteDoorController {
         }
     }
 
-    internal fun onServiceHelperUnreachable(ctx: Context) {
-        val paired = HelperBootstrap.isPaired(ctx)
-        _state.update {
-            it.copy(helperStatus = if (paired) HelperStatus.Stopped else HelperStatus.NotPaired)
+    /**
+     * Atomically transitions to Stopped and closes an open door when the uid 2000 helper is
+     * confirmed dead. Posts the one-shot auto-closed notification and stops [RemoteDoorService]
+     * at most once per open-to-closed transition.
+     */
+    internal fun onHelperStopped(ctx: Context): Boolean {
+        val app = ctx.applicationContext
+        val paired = HelperBootstrap.isPaired(app)
+        val now = System.currentTimeMillis()
+        val nextHelper = if (paired) HelperStatus.Stopped else HelperStatus.NotPaired
+        val before = _state.getAndUpdate { cur ->
+            DoorStateMachine.withHelper(cur.copy(paired = paired), nextHelper, now)
         }
-        requestTileSync(ctx)
+        val autoClosed = before.doorOpen
+        if (autoClosed) {
+            RemoteDoorService.postAutoClosedNotification(app, now)
+            RemoteDoorService.stop(app)
+        }
+        requestTileSync(app)
+        return autoClosed
     }
 
-    internal fun onServiceStopped(ctx: Context, notice: String? = null) {
-        _state.update {
-            it.copy(
-                doorOpen = false,
-                expiresAtMs = 0L,
-                tunnelStatus = TunnelStatus.Off,
-                activeCommands = 0,
-                statusNotice = notice ?: it.statusNotice,
-            )
+    internal fun onServiceStopped(
+        ctx: Context,
+        notice: String? = null,
+        reason: DoorClosedReason = DoorClosedReason.ERROR,
+    ) {
+        val now = System.currentTimeMillis()
+        _state.update { cur ->
+            if (cur.doorOpen) {
+                DoorStateMachine.close(cur, now, reason, notice)
+            } else {
+                cur.copy(
+                    tunnelStatus = TunnelStatus.Off,
+                    activeCommands = 0,
+                    statusNotice = notice ?: cur.statusNotice,
+                )
+            }
         }
         requestTileSync(ctx)
     }

@@ -148,6 +148,24 @@ object HelperBootstrap {
         return pingAt(port, token(ctx))
     }
 
+    /**
+     * Two-attempt local liveness check used while the door is open so a single momentary
+     * GC or scheduler blip does not false-close access, while a dead helper fails in ~300 ms.
+     */
+    fun pingConfirmed(ctx: Context, retryDelayMs: Long = 300L): Pair<Int, Int>? {
+        ping(ctx)?.let { return it }
+        if (savedPort(ctx) <= 0) return null
+        if (retryDelayMs > 0L) {
+            try {
+                Thread.sleep(retryDelayMs)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return null
+            }
+        }
+        return ping(ctx)
+    }
+
     fun pingAt(port: Int, token: String): Pair<Int, Int>? {
         val deadline = System.currentTimeMillis() + 2_000L
         return try {

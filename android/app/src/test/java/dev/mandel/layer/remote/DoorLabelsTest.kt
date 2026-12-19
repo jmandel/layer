@@ -25,6 +25,10 @@ class DoorLabelsTest {
         assertEquals("2m ago", DoorLabels.ago(now, now - 125_000))
         assertEquals("2h ago", DoorLabels.ago(now, now - 2 * 3_600_000L))
         assertEquals("3d ago", DoorLabels.ago(now, now - 72 * 3_600_000L))
+
+        assertEquals("Turned off", DoorLabels.turnedOffAgo(now, 0L))
+        assertEquals("Turned off just now", DoorLabels.turnedOffAgo(now, now - 12_000L))
+        assertEquals("Turned off 2m ago", DoorLabels.turnedOffAgo(now, now - 125_000L))
     }
 
     @Test
@@ -32,10 +36,13 @@ class DoorLabelsTest {
         assertEquals("Remote agent access · ON (45m left)", DoorLabels.homeEntry(on, now))
         assertEquals("Remote agent access · ON (until stopped)", DoorLabels.homeEntry(on.copy(expiresAtMs = 0L), now))
         assertEquals("Remote agent access · Off", DoorLabels.homeEntry(off, now))
-        assertEquals("Remote agent access · Setup needed", DoorLabels.homeEntry(off.copy(helperStatus = HelperStatus.Stopped), now))
+        assertEquals("Remote agent access · Helper stopped", DoorLabels.homeEntry(off.copy(helperStatus = HelperStatus.Stopped), now))
+        assertEquals("Remote agent access · Setup needed", DoorLabels.homeEntry(off.copy(paired = false, helperStatus = HelperStatus.NotPaired), now))
+        assertEquals("Remote agent access · Setup needed", DoorLabels.homeEntry(off.copy(layerJoined = false), now))
         assertEquals("45m left", DoorLabels.tileSubtitle(on, now))
         assertEquals("Until stopped", DoorLabels.tileSubtitle(on.copy(expiresAtMs = 0L), now))
         assertEquals("Reconnecting", DoorLabels.tileSubtitle(lost, now))
+        assertEquals("Helper stopped", DoorLabels.tileSubtitle(off.copy(helperStatus = HelperStatus.Stopped), now))
     }
 
     @Test
@@ -52,5 +59,6 @@ class DoorLabelsTest {
         )
         assertEquals("Remote agent access · Reconnecting…", DoorLabels.notificationTitle(lost, now))
         assertEquals("45m left", DoorLabels.notificationText(lost, now))
+        assertEquals("Remote agent access turned off", DoorLabels.AUTO_CLOSED_TITLE)
     }
 }

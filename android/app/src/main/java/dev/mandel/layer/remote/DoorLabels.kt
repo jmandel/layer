@@ -6,6 +6,11 @@ package dev.mandel.layer.remote
  */
 object DoorLabels {
     const val TITLE = "Remote agent access"
+    const val AUTO_CLOSED_TITLE = "Remote agent access turned off"
+    const val AUTO_CLOSED_TEXT =
+        "The helper on this phone stopped. Start it again in Layer when you're on Wi-Fi."
+    const val AUTO_CLOSED_BANNER =
+        "Access turned off — helper stopped. Keep USB debugging on in Developer options so the helper stays alive off Wi-Fi."
     private const val HOME_PEER = "woodear"
     private val IPV4 = Regex("""\d{1,3}(\.\d{1,3}){3}""")
 
@@ -26,6 +31,12 @@ object DoorLabels {
             s < 48L * 3_600L -> "${s / 3_600L}h ago"
             else -> "${s / 86_400L}d ago"
         }
+    }
+
+    fun turnedOffAgo(nowMs: Long, atMs: Long): String {
+        if (atMs <= 0L) return "Turned off"
+        val s = ((nowMs - atMs) / 1000L).coerceAtLeast(0L)
+        return if (s < 60L) "Turned off just now" else "Turned off ${ago(nowMs, atMs)}"
     }
 
     /** One line about the connection while the door is on. */
@@ -53,12 +64,12 @@ object DoorLabels {
         else -> offState(s)
     }
 
-    /** While the helper check runs (a few ms), "Off" is already true and "Setup needed" is a guess. */
+    /** While the helper check runs (a few ms), "Off" is already true and "Helper stopped" is a guess. */
     private fun offState(s: DoorSnapshot): String = when {
-        !s.layerJoined -> "Setup needed"
+        !s.layerJoined || s.helperStatus is HelperStatus.NotPaired -> "Setup needed"
         s.helperReady || s.helperStatus is HelperStatus.Checking -> "Off"
         s.helperStatus is HelperStatus.Starting -> "Starting helper"
-        else -> "Setup needed"
+        else -> "Helper stopped"
     }
 
     fun notificationTitle(s: DoorSnapshot, nowMs: Long): String = when {
@@ -72,7 +83,6 @@ object DoorLabels {
         return when {
             // The title gave up its countdown to say this, so the text carries it.
             isReconnecting(t) -> DoorStateMachine.formatRemaining(s.remainingMs(nowMs))
-            !s.helperReady -> "The helper on this phone has stopped. Tap to start it."
             s.activeCommands > 0 && last != null -> last.summary
             t is TunnelStatus.Connected && last != null && last.atMs >= t.connectedAtMs ->
                 "${connection(t)} · ${last.summary}"

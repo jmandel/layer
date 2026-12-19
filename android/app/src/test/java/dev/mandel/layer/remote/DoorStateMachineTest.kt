@@ -115,4 +115,112 @@ class DoorStateMachineTest {
             DoorStateMachine.pairingFailureNotice("Wrong pairing code"),
         )
     }
+
+    @Test
+    fun openRefusesWithoutLiveHelperOrLayerJoin() {
+        val now = 1_700_000_000_000L
+        val nonRunning = listOf(
+            HelperStatus.Checking,
+            HelperStatus.NotPaired,
+            HelperStatus.Stopped,
+            HelperStatus.Starting,
+            HelperStatus.Error("wireless debugging off"),
+        )
+        for (status in nonRunning) {
+            val base = DoorSnapshot(paired = true, layerJoined = true, helperStatus = status)
+            val after = DoorStateMachine.open(base, now, DoorDuration.HOUR_1)
+            assertFalse("must refuse ON for $status", after.doorOpen)
+            assertEquals(TunnelStatus.Off, after.tunnelStatus)
+            assertEquals(0L, after.expiresAtMs)
+        }
+
+        val notJoined = DoorSnapshot(
+            paired = true,
+            layerJoined = false,
+            helperStatus = HelperStatus.Running(41823, 2),
+        )
+        assertFalse(DoorStateMachine.open(notJoined, now, DoorDuration.HOUR_1).doorOpen)
+
+        val refused = DoorStateMachine.refuseOpen(
+            DoorSnapshot(paired = true, helperStatus = HelperStatus.Checking),
+            paired = true,
+            layerJoined = true,
+        )
+        assertFalse(refused.doorOpen)
+        assertEquals(HelperStatus.Stopped, refused.helperStatus)
+        assertEquals(DoorStateMachine.HELPER_REQUIRED_NOTICE, refused.statusNotice)
+    }
+
+    @Test
+    fun openSucceedsWithRunningHelperAndAutoClosesWhenHelperDies() {
+        val t0 = 1_700_000_000_000L
+        val ready = DoorSnapshot(
+            paired = true,
+            layerJoined = true,
+            helperStatus = HelperStatus.Running(41823, 2),
+        )
+        val opened = DoorStateMachine.open(ready, t0, DoorDuration.HOUR_1).copy(
+            tunnelStatus = TunnelStatus.Connected("woodear", t0 + 1_000L),
+            activeCommands = 2,
+        )
+        assertTrue(opened.doorOpen)
+        assertEquals(t0 + 60 * 60_000L, opened.expiresAtMs)
+        assertNull(opened.lastClosedReason)
+
+        val t1 = t0 + 120_000L
+        val nonRunning = listOf(
+            HelperStatus.Stopped,
+            HelperStatus.NotPaired,
+            HelperStatus.Checking,
+            HelperStatus.Starting,
+            HelperStatus.Error("boom"),
+        )
+        for (status in nonRunning) {
+            val closed = DoorStateMachine.withHelper(opened, status, t1)
+            assertFalse("open door must auto-close when helper becomes $status", closed.doorOpen)
+            assertEquals(0L, closed.expiresAtMs)
+            assertEquals(TunnelStatus.Off, closed.tunnelStatus)
+            assertEquals(0, closed.activeCommands)
+            assertEquals(DoorClosedReason.HELPER_STOPPED, closed.lastClosedReason)
+            assertEquals(t1, closed.lastClosedAtMs)
+            assertEquals(status == HelperStatus.Stopped, closed.autoClosed)
+        }
+    }
+
+    @Test
+    fun autoClosedNoticeClearsOnHelperRestartOrDismissAndFirstCloseReasonWins() {
+        val t0 = 1_700_000_000_000L
+        val opened = DoorStateMachine.open(
+            DoorSnapshot(paired = true, helperStatus = HelperStatus.Running(41823, 2)),
+            t0,
+            DoorDuration.HOUR_1,
+        )
+        val autoClosed = DoorStateMachine.withHelper(opened, HelperStatus.Stopped, t0 + 60_000L)
+        assertTrue(autoClosed.autoClosed)
+
+        // First reason wins: a later close(ERROR) must not overwrite HELPER_STOPPED.
+        val afterSecondClose = DoorStateMachine.close(autoClosed, t0 + 90_000L, DoorClosedReason.ERROR, "later")
+        assertEquals(DoorClosedReason.HELPER_STOPPED, afterSecondClose.lastClosedReason)
+        assertEquals(t0 + 60_000L, afterSecondClose.lastClosedAtMs)
+
+        // Restarting the helper clears the auto-closed notice automatically.
+        val restarted = DoorStateMachine.withHelper(autoClosed, HelperStatus.Running(42000, 2), t0 + 120_000L)
+        assertFalse(restarted.autoClosed)
+        assertNull(restarted.lastClosedReason)
+        assertEquals(0L, restarted.lastClosedAtMs)
+        assertTrue(restarted.canEnableDoor)
+
+        // User dismissing clears the auto-closed notice while keeping helper Stopped.
+        val dismissed = DoorStateMachine.dismissNotice(autoClosed)
+        assertFalse(dismissed.autoClosed)
+        assertNull(dismissed.lastClosedReason)
+        assertEquals(0L, dismissed.lastClosedAtMs)
+        assertEquals(HelperStatus.Stopped, dismissed.helperStatus)
+
+        // Manual stop followed by stopping helper records USER, never autoClosed.
+        val manualOff = DoorStateMachine.close(opened, t0 + 30_000L, DoorClosedReason.USER)
+        val afterManualHelperStop = DoorStateMachine.withHelper(manualOff, HelperStatus.Stopped, t0 + 31_000L)
+        assertEquals(DoorClosedReason.USER, afterManualHelperStop.lastClosedReason)
+        assertFalse(afterManualHelperStop.autoClosed)
+    }
 }

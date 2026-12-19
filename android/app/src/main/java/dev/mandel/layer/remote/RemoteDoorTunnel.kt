@@ -37,7 +37,7 @@ class RemoteDoorTunnel(
     private val isDoorStillOpen: () -> Boolean,
     private val onTunnelStatus: (TunnelStatus) -> Unit,
     private val onActivity: (summary: String, activeCount: Int) -> Unit,
-    private val onHelperStatusChanged: (Boolean) -> Unit = {},
+    private val onHelperDead: () -> Unit = {},
 ) {
     private val stopped = AtomicBoolean(false)
     private val wakeLock = Any()
@@ -74,6 +74,10 @@ class RemoteDoorTunnel(
         while (!stopped.get() && isDoorStillOpen()) {
             val exp = expiresAtMs()
             if (exp > 0L && System.currentTimeMillis() >= exp) break
+            if (!checkHelperAlive()) {
+                onHelperDead()
+                break
+            }
 
             attempt++
             var lastErr = "No reachable peer"
@@ -182,37 +186,42 @@ class RemoteDoorTunnel(
             }
 
             val initialHelperReady = checkHelperAlive()
+            if (!initialHelperReady) {
+                onHelperDead()
+                return
+            }
             val initialExpiresAt = expiresAtMs()
             val helloJson = JSONObject()
                 .put("version", DoorFrame.PROTOCOL_VERSION)
-                .put("helper_ready", initialHelperReady)
+                .put("helper_ready", true)
                 .put("expires_at_ms", initialExpiresAt)
                 .toString()
             sendFrame(DoorFrame(DoorFrame.TYPE_HELLO, 0, helloJson.toByteArray(StandardCharsets.UTF_8)))
-            onHelperStatusChanged(initialHelperReady)
             onTunnelStatus(TunnelStatus.Connected(label, System.currentTimeMillis()))
 
             val statusLock = Any()
-            var lastReportedReady = initialHelperReady
             var lastReportedExpiresAt = initialExpiresAt
             val sendStatusIfChanged: (Boolean?) -> Unit = { readyOverride ->
                 val ready = readyOverride ?: checkHelperAlive()
-                val exp = expiresAtMs()
-                val changed: Boolean
-                synchronized(statusLock) {
-                    changed = (ready != lastReportedReady) || (exp != lastReportedExpiresAt)
-                    if (changed) {
-                        lastReportedReady = ready
-                        lastReportedExpiresAt = exp
+                if (!ready) {
+                    onHelperDead()
+                    runCatching { conn.close() }
+                } else {
+                    val exp = expiresAtMs()
+                    val changed: Boolean
+                    synchronized(statusLock) {
+                        changed = exp != lastReportedExpiresAt
+                        if (changed) {
+                            lastReportedExpiresAt = exp
+                        }
                     }
-                }
-                if (changed) {
-                    val statusJson = JSONObject()
-                        .put("helper_ready", ready)
-                        .put("expires_at_ms", exp)
-                        .toString()
-                    sendFrame(DoorFrame(DoorFrame.TYPE_STATUS, 0, statusJson.toByteArray(StandardCharsets.UTF_8)))
-                    onHelperStatusChanged(ready)
+                    if (changed) {
+                        val statusJson = JSONObject()
+                            .put("helper_ready", true)
+                            .put("expires_at_ms", exp)
+                            .toString()
+                        sendFrame(DoorFrame(DoorFrame.TYPE_STATUS, 0, statusJson.toByteArray(StandardCharsets.UTF_8)))
+                    }
                 }
             }
             activeStatusSender = sendStatusIfChanged
@@ -220,15 +229,20 @@ class RemoteDoorTunnel(
             val activeStreams = ConcurrentHashMap<Int, LocalBridge>()
             val din = DataInputStream(bin)
 
-            // Client-side heartbeat every 25s in case NAT drops silently; also re-pings local helper liveness.
+            // Client-side heartbeat every 25s in case NAT drops silently; also verifies local helper liveness.
             val sessionDone = AtomicBoolean(false)
             workerPool.execute {
                 while (!sessionDone.get() && !stopped.get() && isDoorStillOpen()) {
                     try {
                         Thread.sleep(25_000L)
                         if (sessionDone.get() || stopped.get()) break
+                        if (!checkHelperAlive()) {
+                            onHelperDead()
+                            runCatching { conn.close() }
+                            break
+                        }
                         sendFrame(DoorFrame(DoorFrame.TYPE_PING, 0))
-                        sendStatusIfChanged(null)
+                        sendStatusIfChanged(true)
                     } catch (_: Exception) {
                         runCatching { conn.close() }
                         break
@@ -245,7 +259,7 @@ class RemoteDoorTunnel(
                     when (f.type) {
                         DoorFrame.TYPE_PING -> sendFrame(DoorFrame(DoorFrame.TYPE_PONG, 0, f.payload))
                         DoorFrame.TYPE_PONG -> Unit
-                        DoorFrame.TYPE_REQ_OPEN -> handleReqOpen(f, activeStreams, sendFrame, sendStatusIfChanged)
+                        DoorFrame.TYPE_REQ_OPEN -> handleReqOpen(f, activeStreams, sendFrame)
                         DoorFrame.TYPE_STDIN -> activeStreams[f.streamId]?.sendToHelper(f)
                         DoorFrame.TYPE_STDIN_EOF -> activeStreams[f.streamId]?.sendToHelper(f)
                         DoorFrame.TYPE_CANCEL -> activeStreams.remove(f.streamId)?.cancel()
@@ -268,7 +282,6 @@ class RemoteDoorTunnel(
         openFrame: DoorFrame,
         activeStreams: ConcurrentHashMap<Int, LocalBridge>,
         sendTunnelFrame: (DoorFrame) -> Unit,
-        sendStatusIfChanged: (Boolean?) -> Unit,
     ) {
         val streamId = openFrame.streamId
         val sendCloseErr: (String) -> Unit = { msg ->
@@ -282,9 +295,9 @@ class RemoteDoorTunnel(
         }
         val ep = helperEndpoint()
         if (ep == null) {
-            runCatching { sendStatusIfChanged(false) }
-            onHelperStatusChanged(false)
-            sendCloseErr("uid 2000 helper is not running (open Layer to start helper)")
+            sendCloseErr("uid 2000 helper stopped; closing remote access")
+            onHelperDead()
+            stop()
             return
         }
 
@@ -292,9 +305,13 @@ class RemoteDoorTunnel(
         val helperSock = try {
             HelperBootstrap.openAuthenticatedSocket(ep.first, ep.second, connectTimeoutMs = 1_500, readTimeoutMs = 0)
         } catch (e: IOException) {
-            runCatching { sendStatusIfChanged(false) }
-            onHelperStatusChanged(false)
             sendCloseErr("local helper unreachable: ${e.message}")
+            workerPool.execute {
+                if (!stopped.get() && !checkHelperAlive()) {
+                    onHelperDead()
+                    stop()
+                }
+            }
             return
         }
 
