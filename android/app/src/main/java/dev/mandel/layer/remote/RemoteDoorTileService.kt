@@ -11,8 +11,6 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 
 /**
@@ -30,12 +28,8 @@ class RemoteDoorTileService : TileService() {
         RemoteDoorController.init(this)
         listening?.cancel()
         listening = scope.launch {
-            RemoteDoorController.state.collectLatest { s ->
-                while (true) {
-                    draw(s)
-                    if (!s.doorOpen) break
-                    delay(5_000)
-                }
+            RemoteDoorController.state.collect { s ->
+                draw(s)
             }
         }
     }

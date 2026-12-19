@@ -14,6 +14,7 @@ class LayerApp : Application() {
         if (!Layer.hasDevice) Layer.createDevice(Build.MODEL)
         runCatching { java.io.File(filesDir, "card.txt").writeText(Layer.card()) }
             .onFailure { Log.w("Layer", "writing card", it) }
+        Nightly.cancelLegacyAlarm(this)
         if (Layer.joined) {
             Layer.schedulePeriodic()
             Nightly.schedule(this)

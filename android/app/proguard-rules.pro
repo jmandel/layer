@@ -9,6 +9,9 @@
 -keep class dev.mandel.layer.SyncWorker {
     public <init>(android.content.Context, androidx.work.WorkerParameters);
 }
+-keep class dev.mandel.layer.NightlyBtWorker {
+    public <init>(android.content.Context, androidx.work.WorkerParameters);
+}
 
 # Manifest components (explicit safeguard alongside AAPT2 generated rules).
 -keep class dev.mandel.layer.LayerApp { *; }

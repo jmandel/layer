@@ -5,9 +5,6 @@
 -keep class dev.mandel.layer.pods.refresh.RefreshWorker {
     public <init>(android.content.Context, androidx.work.WorkerParameters);
 }
--keep class dev.mandel.layer.pods.widget.ShortcutWorker {
-    public <init>(android.content.Context, androidx.work.WorkerParameters);
-}
 -keep class dev.mandel.layer.pods.download.DownloadWorker {
     public <init>(android.content.Context, androidx.work.WorkerParameters);
 }

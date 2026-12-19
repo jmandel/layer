@@ -11,6 +11,7 @@ import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.ExistingWorkPolicy
 import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.PeriodicWorkRequest
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import dev.mandel.layer.core.mobile.Mobile
@@ -248,16 +249,30 @@ object Layer {
 
     private var pushTask: ScheduledFuture<*>? = null
 
-    /** Hourly safety-net sweep, only online and with battery not low. */
-    fun schedulePeriodic() {
-        val req = PeriodicWorkRequestBuilder<SyncWorker>(60, TimeUnit.MINUTES)
+    internal const val SWEEP_WORK_NAME = "sweep"
+    internal val SWEEP_WORK_POLICY = ExistingPeriodicWorkPolicy.UPDATE
+
+    internal fun buildPeriodicSweepRequest(): PeriodicWorkRequest =
+        PeriodicWorkRequestBuilder<SyncWorker>(24, TimeUnit.HOURS)
             .setConstraints(
                 Constraints.Builder()
-                    .setRequiredNetworkType(NetworkType.CONNECTED)
+                    .setRequiredNetworkType(NetworkType.UNMETERED)
+                    .setRequiresCharging(true)
                     .setRequiresBatteryNotLow(true)
-                    .build()
-            ).build()
-        WorkManager.getInstance(ctx).enqueueUniquePeriodicWork("sweep", ExistingPeriodicWorkPolicy.KEEP, req)
+                    .build(),
+            )
+            .build()
+
+    internal fun schedulePeriodic(
+        enqueue: (String, ExistingPeriodicWorkPolicy, PeriodicWorkRequest) -> Unit,
+    ) {
+        enqueue(SWEEP_WORK_NAME, SWEEP_WORK_POLICY, buildPeriodicSweepRequest())
+    }
+
+    /** Daily safety-net sweep while charging on unmetered Wi-Fi with battery not low. */
+    fun schedulePeriodic() {
+        val wm = WorkManager.getInstance(ctx)
+        schedulePeriodic { name, policy, req -> wm.enqueueUniquePeriodicWork(name, policy, req) }
     }
 
     fun lastSync(): Pair<Long, String> = prefs.getLong("lastSyncAt", 0) to (prefs.getString("lastSync", "") ?: "")

@@ -92,12 +92,19 @@ object PodsWidgets {
         // Now strip: redraw immediately (zero 250 ms debounce) whenever playing/loading/episode flips (H9).
         // Skip the initial cold-start empty emission so widget Binder IPC never competes with Frame 0.
         scope.launch(Dispatchers.IO) {
+            var wasPlaying = false
             c.playbackState.map { StripKey(it.episode?.mediaId, it.isPlaying, it.isLoading, it.isBuffering) }
                 .distinctUntilChanged()
                 .drop(1)
-                .collect { updateStrips(app) }
+                .collect { key ->
+                    updateStrips(app)
+                    if (wasPlaying && !key.isPlaying) {
+                        runCatching { PodsShortcuts.refresh(app) }
+                    }
+                    wasPlaying = key.isPlaying
+                }
         }
-        // Show tiles: art, unplayed dots, which show "Suggested"/"Resume" resolves to.
+        // Show tiles & dynamic shortcuts: art, unplayed dots, which show "Suggested"/"Resume" resolves to.
         scope.launch(Dispatchers.IO) {
             combine(
                 c.homeState.map { h -> h.feeds.map { Triple(it.id, it.unplayedCount, it.imageUrl) } },
@@ -106,13 +113,16 @@ object PodsWidgets {
                 .distinctUntilChanged()
                 .drop(1)
                 .debounce(1_000)
-                .collect { updateTiles(app) }
+                .collect {
+                    updateTiles(app)
+                    runCatching { PodsShortcuts.refresh(app) }
+                }
         }
         installArtPrefetch(app, c)
         scope.launch(Dispatchers.IO) {
-            delay(1_500) // keep WorkManager & Binder completely off the cold-start critical path
-            runCatching { PodsShortcuts.schedule(app) }
-            delay(3_500) // after the first load; then hourly from the worker
+            // Cancel any legacy periodic ShortcutWorker left behind by older installs (off-main).
+            runCatching { PodsShortcuts.cancelLegacyPeriodicWork(app) }
+            delay(3_500) // once on cold open, after the first load; event-driven thereafter
             runCatching { PodsShortcuts.refresh(app) }
             runCatching { updateAll(app) }
         }

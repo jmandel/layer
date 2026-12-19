@@ -15,8 +15,10 @@ import androidx.work.CoroutineWorker
 import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.ExistingWorkPolicy
 import androidx.work.NetworkType
+import androidx.work.OneTimeWorkRequest
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.OutOfQuotaPolicy
+import androidx.work.PeriodicWorkRequest
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
@@ -31,6 +33,8 @@ import dev.mandel.layer.pods.model.RefreshErrorKind
 import dev.mandel.layer.pods.model.RefreshProgress
 import dev.mandel.layer.pods.model.UserAgentMode
 import dev.mandel.layer.pods.rss.RssParser
+import dev.mandel.layer.pods.widget.PodsShortcuts
+import dev.mandel.layer.pods.widget.PodsWidgets
 import kotlinx.coroutines.flow.StateFlow
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -262,43 +266,24 @@ class RefreshEngine(
     }
 
     /**
-     * Schedules:
-     * 1. Single unique `OneTimeWork(REPLACE)` waking at `min(nextCheckAt)`.
-     * 2. Daily full sweep (`requiresCharging + UNMETERED`).
-     * 3. Optional exact alarm for pinned daily shows (`pinnedExactWake == true`).
+     * Schedules Doze-friendly WorkManager jobs only (zero AlarmManager exact alarms):
+     * 1. Cancels any legacy exact alarm left behind by older installs.
+     * 2. Single unique `OneTimeWork(REPLACE)` waking at `min(nextCheckAt)` with
+     *    `CONNECTED` + `batteryNotLow` so Android batches it into Doze maintenance windows.
+     * 3. Daily full sweep (`CHARGING + UNMETERED + batteryNotLow`, `UPDATE`).
      */
     fun scheduleNextWake() {
         val wm = WorkManager.getInstance(context)
         val now = System.currentTimeMillis()
         val inputs = repo.getFeedScheduleInputs()
-
-        val nextWake = RefreshPlanner.nextWakeAt(inputs, now)
-        if (nextWake != null) {
-            val delayMs = (nextWake - now).coerceAtLeast(60_000L)
-            val req = OneTimeWorkRequestBuilder<RefreshWorker>()
-                .setInitialDelay(delayMs, TimeUnit.MILLISECONDS)
-                .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
-                .setInputData(workDataOf(RefreshWorker.KEY_MODE to RefreshWorker.MODE_DUE))
-                .build()
-            wm.enqueueUniqueWork(WORK_NEXT_WAKE, ExistingWorkPolicy.REPLACE, req)
-        } else {
-            wm.cancelUniqueWork(WORK_NEXT_WAKE)
-        }
-
-        // Daily full sweep while charging & unmetered
-        val dailySweep = PeriodicWorkRequestBuilder<RefreshWorker>(24, TimeUnit.HOURS)
-            .setConstraints(
-                Constraints.Builder()
-                    .setRequiresCharging(true)
-                    .setRequiredNetworkType(NetworkType.UNMETERED)
-                    .build(),
-            )
-            .setInputData(workDataOf(RefreshWorker.KEY_MODE to RefreshWorker.MODE_ALL))
-            .build()
-        wm.enqueueUniquePeriodicWork(WORK_DAILY_SWEEP, ExistingPeriodicWorkPolicy.KEEP, dailySweep)
-
-        // Optional exact alarm for pinned daily shows (e.g. Up First)
-        schedulePinnedExactAlarm(inputs, now)
+        applyWakeSchedule(
+            inputs = inputs,
+            now = now,
+            cancelLegacyExactAlarm = { cancelLegacyExactAlarm(context) },
+            enqueueNextWake = { name, policy, req -> wm.enqueueUniqueWork(name, policy, req) },
+            cancelNextWake = { name -> wm.cancelUniqueWork(name) },
+            enqueueDailySweep = { name, policy, req -> wm.enqueueUniquePeriodicWork(name, policy, req) },
+        )
     }
 
     fun enqueueExpeditedManualRefresh(feedId: String? = null) {
@@ -316,32 +301,73 @@ class RefreshEngine(
         wm.enqueueUniqueWork(WORK_MANUAL, ExistingWorkPolicy.REPLACE, req)
     }
 
-    private fun schedulePinnedExactAlarm(inputs: List<RefreshPlanner.FeedScheduleInput>, now: Long) {
-        val am = context.getSystemService(AlarmManager::class.java) ?: return
-        val pi = PendingIntent.getBroadcast(
-            context,
-            EXACT_WAKE_REQ_CODE,
-            Intent(context, ExactWakeReceiver::class.java),
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-        )
-        val wakeAt = RefreshPlanner.nextPinnedExactWakeAt(inputs, now)
-        if (wakeAt == null) {
-            am.cancel(pi)
-            return
-        }
-        if (Build.VERSION.SDK_INT >= 31 && !am.canScheduleExactAlarms()) {
-            return
-        }
-        runCatching { am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, wakeAt, pi) }
-    }
-
     companion object {
         private const val TAG = "RefreshEngine"
         private const val CONCURRENCY = 6
-        private const val WORK_NEXT_WAKE = "pods_refresh_next_wake"
-        private const val WORK_DAILY_SWEEP = "pods_refresh_daily_sweep"
+        internal const val WORK_NEXT_WAKE = "pods_refresh_next_wake"
+        internal const val WORK_DAILY_SWEEP = "pods_refresh_daily_sweep"
+        internal val NEXT_WAKE_POLICY = ExistingWorkPolicy.REPLACE
+        internal val DAILY_SWEEP_POLICY = ExistingPeriodicWorkPolicy.UPDATE
         private const val WORK_MANUAL = "pods_refresh_manual"
         private const val EXACT_WAKE_REQ_CODE = 4201
+
+        /** Cancels any legacy AlarmManager exact alarm left behind by older installs. */
+        fun cancelLegacyExactAlarm(ctx: Context) {
+            val am = ctx.getSystemService(AlarmManager::class.java) ?: return
+            val pi = PendingIntent.getBroadcast(
+                ctx,
+                EXACT_WAKE_REQ_CODE,
+                Intent(ctx, ExactWakeReceiver::class.java),
+                PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE,
+            ) ?: return
+            am.cancel(pi)
+            pi.cancel()
+        }
+
+        internal fun buildNextWakeRequest(delayMs: Long): OneTimeWorkRequest =
+            OneTimeWorkRequestBuilder<RefreshWorker>()
+                .setInitialDelay(delayMs.coerceAtLeast(60_000L), TimeUnit.MILLISECONDS)
+                .setConstraints(
+                    Constraints.Builder()
+                        .setRequiredNetworkType(NetworkType.CONNECTED)
+                        .setRequiresBatteryNotLow(true)
+                        .build(),
+                )
+                .setInputData(workDataOf(RefreshWorker.KEY_MODE to RefreshWorker.MODE_DUE))
+                .build()
+
+        internal fun buildDailySweepRequest(): PeriodicWorkRequest =
+            PeriodicWorkRequestBuilder<RefreshWorker>(24, TimeUnit.HOURS)
+                .setConstraints(
+                    Constraints.Builder()
+                        .setRequiresCharging(true)
+                        .setRequiredNetworkType(NetworkType.UNMETERED)
+                        .setRequiresBatteryNotLow(true)
+                        .build(),
+                )
+                .setInputData(workDataOf(RefreshWorker.KEY_MODE to RefreshWorker.MODE_ALL))
+                .build()
+
+        internal fun applyWakeSchedule(
+            inputs: List<RefreshPlanner.FeedScheduleInput>,
+            now: Long,
+            cancelLegacyExactAlarm: () -> Unit,
+            enqueueNextWake: (String, ExistingWorkPolicy, OneTimeWorkRequest) -> Unit,
+            cancelNextWake: (String) -> Unit,
+            enqueueDailySweep: (String, ExistingPeriodicWorkPolicy, PeriodicWorkRequest) -> Unit,
+        ) {
+            cancelLegacyExactAlarm()
+
+            val nextWake = RefreshPlanner.nextWakeAt(inputs, now)
+            if (nextWake != null) {
+                val delayMs = (nextWake - now).coerceAtLeast(60_000L)
+                enqueueNextWake(WORK_NEXT_WAKE, NEXT_WAKE_POLICY, buildNextWakeRequest(delayMs))
+            } else {
+                cancelNextWake(WORK_NEXT_WAKE)
+            }
+
+            enqueueDailySweep(WORK_DAILY_SWEEP, DAILY_SWEEP_POLICY, buildDailySweepRequest())
+        }
 
         const val UA_ANTENNAPOD = "AntennaPod/3.13.0"
         const val UA_CHROME =
@@ -487,6 +513,9 @@ class RefreshWorker(
                 MODE_ALL -> app.refreshEngine.refreshFeeds(null)
                 else -> app.refreshEngine.refreshDue()
             }
+            // Event-driven shortcut & tile refresh after feed refreshes (no periodic ShortcutWorker).
+            runCatching { PodsShortcuts.refresh(applicationContext) }
+            runCatching { PodsWidgets.updateTiles(applicationContext) }
             Result.success()
         } catch (t: Throwable) {
             Log.w("RefreshWorker", "worker failed", t)
@@ -505,8 +534,14 @@ class RefreshWorker(
 
 class ExactWakeReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
+        RefreshEngine.cancelLegacyExactAlarm(context)
         val req = OneTimeWorkRequestBuilder<RefreshWorker>()
-            .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
+            .setConstraints(
+                Constraints.Builder()
+                    .setRequiredNetworkType(NetworkType.CONNECTED)
+                    .setRequiresBatteryNotLow(true)
+                    .build(),
+            )
             .setInputData(workDataOf(RefreshWorker.KEY_MODE to RefreshWorker.MODE_DUE))
             .build()
         WorkManager.getInstance(context).enqueueUniqueWork("pods_exact_wake", ExistingWorkPolicy.REPLACE, req)
