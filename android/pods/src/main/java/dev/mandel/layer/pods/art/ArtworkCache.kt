@@ -264,6 +264,7 @@ class ArtworkCache private constructor(context: Context) {
     }
 
     private fun download(url: String, size: Int, callRef: AtomicReference<Call?>): Bitmap? {
+        dir.mkdirs()
         val tmp = File.createTempFile("art", ".src", dir)
         val call = http.newCall(Request.Builder().url(url).build())
         callRef.set(call)
@@ -313,6 +314,7 @@ class ArtworkCache private constructor(context: Context) {
 
     private fun prefetchOne(url: String, sizes: List<Int>) {
         if (sizes.isEmpty()) return
+        dir.mkdirs()
         val tmp = File.createTempFile("pre", ".src", dir)
         try {
             val ok = runCatching {

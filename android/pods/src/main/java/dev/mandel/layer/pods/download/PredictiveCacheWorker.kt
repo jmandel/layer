@@ -160,7 +160,7 @@ class PredictiveCacheManager(
             refreshStatus(isRunning = true, currentTitle = "Ranking episodes…", lastError = null)
 
             val budgetBytes = prefs.predictiveCacheBudgetBytes
-            val predictions = repo.computePredictions(maxResults = 40)
+            val predictions = repo.computePredictions(maxResults = 120, dayAheadTimeSlot = true)
             val existingAuto = repo.getAutoCachedEntries()
             val usage = repo.getCacheUsageSummary()
 

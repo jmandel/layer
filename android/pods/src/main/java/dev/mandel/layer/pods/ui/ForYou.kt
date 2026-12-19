@@ -56,12 +56,32 @@ fun ForYouPane(
     PodsPullToRefresh(refreshing = refreshing, onRefresh = onRefresh) {
         LazyColumn(state = a.vm.forYouList, contentPadding = bottom, modifier = Modifier.fillMaxSize()) {
             if (p.predictions.isEmpty()) item(key = "empty", contentType = "empty") {
-                PaneState(
-                    title = if (refreshing) "Updating suggestions…" else "Nothing to suggest yet",
-                    subtitle = "Pods learns on this phone from what you play and when. Episodes you've already started are in Recent.",
-                    modifier = Modifier.fillMaxWidth().fillParentMaxHeight(0.65f),
-                    spinner = refreshing,
-                )
+                val cs = p.cacheStatus
+                when {
+                    cs.isRunning -> PaneState(
+                        title = "Filling Smart Cache…",
+                        subtitle = cs.currentTitle?.takeIf { it.isNotBlank() }
+                            ?: "Downloading your top picks for offline playback.",
+                        modifier = Modifier.fillMaxWidth().fillParentMaxHeight(0.65f),
+                        spinner = true,
+                    )
+                    !cs.enabled -> PaneState(
+                        title = "Smart Cache is off",
+                        subtitle = "Turn on Smart Cache to download top picks automatically on Wi-Fi while charging.",
+                        modifier = Modifier.fillMaxWidth().fillParentMaxHeight(0.65f),
+                        action = "Smart Cache settings",
+                        primary = true,
+                        onAction = { a.tick(); a.appSettings(focusSmartCache = true) },
+                    )
+                    else -> PaneState(
+                        title = "No cached picks yet",
+                        subtitle = "Top predictions download automatically on Wi-Fi while charging.",
+                        modifier = Modifier.fillMaxWidth().fillParentMaxHeight(0.65f),
+                        action = "Fill Smart Cache",
+                        primary = true,
+                        onAction = { a.tick(); a.c.runPredictiveCacheNow() },
+                    )
+                }
             }
             items(p.predictions, key = { "p-" + it.episode.mediaId }, contentType = { "prediction" }) { pe ->
                 val ep = pe.episode
@@ -73,7 +93,7 @@ fun ForYouPane(
             }
             if (p.predictions.isNotEmpty()) item(key = "hint", contentType = "hint") {
                 Text(
-                    "Episodes you haven't started, ranked on this phone from what you play and when. Long-press for Keep or Not now.",
+                    "Cached episodes ranked on this phone from what you play and when. Long-press for Keep or Not now.",
                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
                 )

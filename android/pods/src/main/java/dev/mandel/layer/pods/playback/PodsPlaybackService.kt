@@ -1023,9 +1023,11 @@ class PodsPlaybackService : MediaLibraryService() {
         is PlayTarget.Search -> resolveVoiceSearchEpisode(target.query)
         PlayTarget.Resume -> currentEpisode
             ?: app.repo.getInProgressEpisodes(limit = 1).firstOrNull()
+            ?: app.repo.computeUnstartedPredictions(maxResults = 1).firstOrNull()?.episode
             ?: app.repo.computePredictions(maxResults = 1).firstOrNull()?.episode
             ?: app.repo.getRecentEpisodes(limit = 1).firstOrNull()
-        PlayTarget.Suggested -> app.repo.computePredictions(maxResults = 1).firstOrNull()?.episode
+        PlayTarget.Suggested -> app.repo.computeUnstartedPredictions(maxResults = 1).firstOrNull()?.episode
+            ?: app.repo.computePredictions(maxResults = 1).firstOrNull()?.episode
             ?: app.repo.getRecentEpisodes(limit = 1).firstOrNull()
     }
 
@@ -1382,7 +1384,7 @@ class PodsPlaybackService : MediaLibraryService() {
 
     private val browseDataSource = object : AndroidAutoLibrary.BrowseDataSource {
         override fun getPredictions(maxResults: Int): List<PredictedEpisode> =
-            app.repo.computePredictions(maxResults = maxResults)
+            app.repo.computeUnstartedPredictions(maxResults = maxResults)
 
         override fun getAllActiveFeeds(): List<Feed> =
             app.repo.getAllFeeds(includeArchived = false)

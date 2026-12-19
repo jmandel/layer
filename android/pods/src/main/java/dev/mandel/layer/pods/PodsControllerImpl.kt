@@ -336,6 +336,7 @@ class PodsControllerImpl(
                 }
                 stateCache.patchDownload(patch)
                 patchRecentDownload(patch)
+                patchPredictionsDownload(patch)
                 downloadTracker.onPatch(patch, ::resolveDownloadQueueMetaIo)
             }
         }
@@ -453,8 +454,30 @@ class PodsControllerImpl(
         }
     }
 
+    private fun patchPredictionsDownload(patch: EpisodeDownloadPatch) {
+        val mediaId = Keys.queueId(patch.feedId, patch.episodeId)
+        _predictionsState.update { cur ->
+            val idx = cur.predictions.indexOfFirst { it.episode.mediaId == mediaId }
+            if (idx < 0) return@update cur
+            if (patch.state == DownloadState.NONE || patch.state == DownloadState.FAILED) {
+                cur.copy(predictions = cur.predictions.filterNot { it.episode.mediaId == mediaId })
+            } else {
+                val updated = cur.predictions.toMutableList()
+                val item = updated[idx]
+                val patchedEp = stateCache.getEpisode(patch.feedId, patch.episodeId) ?: item.episode.copy(
+                    downloadState = patch.state,
+                    downloadProgress = patch.progress,
+                    localPath = patch.localPath ?: item.episode.localPath,
+                    downloadOrigin = patch.origin ?: item.episode.downloadOrigin,
+                )
+                updated[idx] = item.copy(episode = patchedEp, downloadOrigin = patchedEp.downloadOrigin)
+                cur.copy(predictions = updated)
+            }
+        }
+    }
+
     private fun reloadPredictions(preloadedFeeds: List<Feed>? = null) {
-        val predictions = repo.computeUnstartedPredictions(maxResults = 40, preloadedFeeds = preloadedFeeds)
+        val predictions = repo.computeUnstartedPredictions(maxResults = 80, preloadedFeeds = preloadedFeeds)
         stateCache.putEpisodes(predictions.map { it.episode })
         _predictionsState.update { cur ->
             cur.copy(

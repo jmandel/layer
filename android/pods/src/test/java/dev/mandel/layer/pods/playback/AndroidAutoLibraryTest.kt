@@ -175,6 +175,20 @@ class AndroidAutoLibraryTest {
         val forYou = AndroidAutoLibrary.resolveChildren(AndroidAutoLibrary.NODE_FOR_YOU, 0, 50, source)
         assertEquals(listOf(epUpFirstNew.mediaId), forYou.map { (it as AndroidAutoLibrary.BrowseChild.EpisodeEntry).episode.mediaId })
 
+        // Verify For You strictly enforces For You === Cached even if source returns uncached entries
+        val uncachedSource = FakeBrowseSource(
+            feeds = listOf(feedUpFirst),
+            predictions = listOf(
+                PredictedEpisode(epUpFirstNew, feedUpFirst, 0.90f, "Usually weekday mornings"),
+                PredictedEpisode(epUpFirstInProgress, feedUpFirst, 0.85f, "Uncached pick"),
+            ),
+        )
+        val filteredForYou = AndroidAutoLibrary.resolveChildren(AndroidAutoLibrary.NODE_FOR_YOU, 0, 50, uncachedSource)
+        assertEquals(
+            listOf(epUpFirstNew.mediaId),
+            filteredForYou.map { (it as AndroidAutoLibrary.BrowseChild.EpisodeEntry).episode.mediaId },
+        )
+
         val inProg = AndroidAutoLibrary.resolveChildren(AndroidAutoLibrary.NODE_IN_PROGRESS, 0, 50, source)
         assertEquals(listOf(epUpFirstInProgress.mediaId), inProg.map { (it as AndroidAutoLibrary.BrowseChild.EpisodeEntry).episode.mediaId })
 

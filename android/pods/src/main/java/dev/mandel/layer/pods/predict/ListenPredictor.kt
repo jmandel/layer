@@ -150,6 +150,8 @@ object ListenPredictor {
         zone: ZoneId = ZoneId.systemDefault(),
         maxResults: Int = 40,
         unstartedOnly: Boolean = false,
+        dayAheadTimeSlot: Boolean = false,
+        cachedOrActiveOnly: Boolean = false,
     ): List<PredictedEpisode> {
         if (feeds.isEmpty() || maxResults <= 0) return emptyList()
 
@@ -170,16 +172,23 @@ object ListenPredictor {
 
             val orderInfo = detectOrderPattern(episodes, feed.medianGapHours)
             val usages = usageByFeed[feed.id].orEmpty()
-            val timeSlot = computeTimeSlotAffinity(usages, episodes, now, zone)
+            val timeSlot = if (dayAheadTimeSlot) {
+                computeDayAheadTimeSlotAffinity(usages, episodes, now, zone)
+            } else {
+                computeTimeSlotAffinity(usages, episodes, now, zone)
+            }
             val showAff = computeShowAffinity(feed, episodes, usages, now)
 
             // Collect unique candidates for this feed:
             // - Unified mode: all in-progress + top 3 unplayed in detected show order
-            // - Unstarted-only mode (For You): strictly !played && positionMs == 0L, top 3 in detected show order
+            // - Unstarted-only mode (For You): strictly !played && positionMs == 0L
+            // - When cachedOrActiveOnly is true, every cached/downloading/queued candidate is eligible
+            //   (never capped at 3 per show) so all cached episodes are ranked by live score.
             val candidateMap = LinkedHashMap<String, Episode>()
             if (!unstartedOnly) {
                 for (ep in episodes) {
                     if (ep.played || ep.mediaUrl.isBlank() || ep.mediaId in dismissedMediaIds) continue
+                    if (cachedOrActiveOnly && !isCachedOrActiveCandidate(ep)) continue
                     if (isInProgressCandidate(ep)) {
                         candidateMap[ep.mediaId] = ep
                     }
@@ -189,10 +198,11 @@ object ListenPredictor {
             for (ep in orderInfo.orderedUnplayed) {
                 if (ep.played || ep.mediaUrl.isBlank() || ep.mediaId in dismissedMediaIds) continue
                 if (unstartedOnly && !isUnstartedCandidate(ep)) continue
+                if (cachedOrActiveOnly && !isCachedOrActiveCandidate(ep)) continue
                 if (ep.mediaId !in candidateMap) {
                     candidateMap[ep.mediaId] = ep
                     addedOrdered++
-                    if (addedOrdered >= 3) break
+                    if (!cachedOrActiveOnly && addedOrdered >= 3) break
                 }
             }
 
@@ -202,6 +212,7 @@ object ListenPredictor {
             for (ep in orderInfo.orderedUnplayed) {
                 if (!ep.played && ep.mediaUrl.isNotBlank() && ep.mediaId !in dismissedMediaIds) {
                     if (unstartedOnly && !isUnstartedCandidate(ep)) continue
+                    if (cachedOrActiveOnly && !isCachedOrActiveCandidate(ep)) continue
                     orderRankById[ep.mediaId] = rankIdx++
                 }
             }
@@ -268,6 +279,7 @@ object ListenPredictor {
         now: Long = System.currentTimeMillis(),
         zone: ZoneId = ZoneId.systemDefault(),
         maxResults: Int = 40,
+        cachedOrActiveOnly: Boolean = false,
     ): List<PredictedEpisode> = predict(
         feeds = feeds,
         episodesByFeed = episodesByFeed,
@@ -278,11 +290,16 @@ object ListenPredictor {
         zone = zone,
         maxResults = maxResults,
         unstartedOnly = true,
+        dayAheadTimeSlot = false,
+        cachedOrActiveOnly = cachedOrActiveOnly,
     )
 
     /** True iff [ep] is strictly unstarted (never played, zero progress, playable URL). */
     fun isUnstartedCandidate(ep: Episode): Boolean =
         !ep.played && ep.positionMs == 0L && ep.mediaUrl.isNotBlank()
+
+    /** True iff [ep] is ready offline or actively downloading/queued. */
+    fun isCachedOrActiveCandidate(ep: Episode): Boolean = ep.isCachedOrActive
 
     /**
      * Extracts the [FeatureVector] for a single episode at [now], used for online weight updates
@@ -393,6 +410,39 @@ object ListenPredictor {
         now: Long,
         zone: ZoneId = ZoneId.systemDefault(),
     ): Double {
+        val h = buildTimeSlotHistogram(usages, episodes, now, zone) ?: return 0.0
+        val hw = Suggest.hourOfWeek(now, zone)
+        return evaluateTimeSlotAt(h, hw)
+    }
+
+    /**
+     * Day-ahead peak time-slot affinity across the next 24 hours (`offset in 0 until 24`).
+     * Builds the decayed 168-bucket histogram once and evaluates the maximum smoothed affinity
+     * over `[hw, hw + 23]`, so overnight Smart Cache runs while charging pre-cache morning,
+     * afternoon, and evening picks rather than only 2 AM picks.
+     */
+    fun computeDayAheadTimeSlotAffinity(
+        usages: List<UsageRecord>,
+        episodes: List<Episode>,
+        now: Long,
+        zone: ZoneId = ZoneId.systemDefault(),
+    ): Double {
+        val h = buildTimeSlotHistogram(usages, episodes, now, zone) ?: return 0.0
+        val baseHw = Suggest.hourOfWeek(now, zone)
+        var best = 0.0
+        for (offset in 0 until 24) {
+            val v = evaluateTimeSlotAt(h, (baseHw + offset) % Suggest.BUCKETS)
+            if (v > best) best = v
+        }
+        return best
+    }
+
+    private fun buildTimeSlotHistogram(
+        usages: List<UsageRecord>,
+        episodes: List<Episode>,
+        now: Long,
+        zone: ZoneId,
+    ): DoubleArray? {
         val usageHist = DoubleArray(Suggest.BUCKETS)
         for (u in usages) {
             val d = Suggest.decayed(u, now)
@@ -413,9 +463,11 @@ object ListenPredictor {
         // Take elementwise max so Layer-imported history works on Day 1 without double-counting local plays
         val h = DoubleArray(Suggest.BUCKETS) { i -> max(usageHist[i], epHist[i]) }
         val totalMass = h.sum()
-        if (totalMass <= 0.001) return 0.0
+        return if (totalMass <= 0.001) null else h
+    }
 
-        val hw = Suggest.hourOfWeek(now, zone)
+    private fun evaluateTimeSlotAt(h: DoubleArray, rawHw: Int): Double {
+        val hw = ((rawHw % Suggest.BUCKETS) + Suggest.BUCKETS) % Suggest.BUCKETS
         val day = hw / 24
         val hod = hw % 24
         val isWeekend = day >= 5

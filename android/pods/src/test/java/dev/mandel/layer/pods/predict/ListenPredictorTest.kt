@@ -2,6 +2,8 @@ package dev.mandel.layer.pods.predict
 
 import dev.mandel.layer.pods.db.Suggest
 import dev.mandel.layer.pods.db.UsageRecord
+import dev.mandel.layer.pods.model.DownloadOrigin
+import dev.mandel.layer.pods.model.DownloadState
 import dev.mandel.layer.pods.model.Episode
 import dev.mandel.layer.pods.model.Feed
 import org.junit.Assert.assertEquals
@@ -344,5 +346,223 @@ class ListenPredictorTest {
         assertTrue("Unified Smart Cache ranking must include unstarted d2", unified.any { it.episode.id == "d2" })
         // In-progress episodes outrank unstarted episodes by default weights
         assertTrue("Top unified pick should be in-progress", unified.first().episode.isInProgress)
+    }
+
+    @Test
+    fun dayAheadTimeSlotAffinityCapturesMorningAndEveningPeaksDuringOvernightRun() {
+        val mon = ZonedDateTime.of(2026, 12, 14, 0, 0, 0, 0, zone)
+        // Morning show played Mon–Thu at 7:00 AM
+        val morningHistory = (0L..3L).map { d ->
+            val ts = mon.plusDays(d).withHour(7).toInstant().toEpochMilli()
+            Episode(
+                id = "mh$d", feedId = "morn", mediaUrl = "https://morn/h$d.mp3", title = "MH $d",
+                publishedAt = ts - hourMs, played = true, playedAt = ts,
+            )
+        }
+        // Evening show played Mon–Thu at 6:00 PM
+        val eveningHistory = (0L..3L).map { d ->
+            val ts = mon.plusDays(d).withHour(18).toInstant().toEpochMilli()
+            Episode(
+                id = "eh$d", feedId = "eve", mediaUrl = "https://eve/h$d.mp3", title = "EH $d",
+                publishedAt = ts - hourMs, played = true, playedAt = ts,
+            )
+        }
+
+        // Overnight Smart Cache runs next Monday 2:00 AM while charging (direct Mon 7am & 6pm peaks ahead!)
+        val nextMon2am = mon.plusWeeks(1).withHour(2).toInstant().toEpochMilli()
+
+        val morningLive2am = ListenPredictor.computeTimeSlotAffinity(emptyList(), morningHistory, nextMon2am, zone)
+        val eveningLive2am = ListenPredictor.computeTimeSlotAffinity(emptyList(), eveningHistory, nextMon2am, zone)
+        val morningDayAhead = ListenPredictor.computeDayAheadTimeSlotAffinity(emptyList(), morningHistory, nextMon2am, zone)
+        val eveningDayAhead = ListenPredictor.computeDayAheadTimeSlotAffinity(emptyList(), eveningHistory, nextMon2am, zone)
+
+        assertTrue("Live 2am morning affinity ($morningLive2am) should be low", morningLive2am < 0.10)
+        assertTrue("Live 2am evening affinity ($eveningLive2am) should be low", eveningLive2am < 0.10)
+        assertTrue("Day-ahead 2am morning affinity ($morningDayAhead) should capture 7am peak", morningDayAhead > 0.50)
+        assertTrue("Day-ahead 2am evening affinity ($eveningDayAhead) should capture 6pm peak", eveningDayAhead > 0.50)
+
+        // Compare predict(..., dayAheadTimeSlot = true) vs false at 2 AM
+        val fMorn = Feed(id = "morn", url = "https://morn", title = "Morning News", medianGapHours = 24.0)
+        val fEve = Feed(id = "eve", url = "https://eve", title = "Evening Walk", medianGapHours = 24.0)
+        val mornUnplayed = Episode(
+            id = "m_new", feedId = "morn", mediaUrl = "https://morn/new.mp3", title = "Monday Morning",
+            publishedAt = nextMon2am - hourMs, durationMs = 1_200_000L,
+        )
+        val eveUnplayed = Episode(
+            id = "e_new", feedId = "eve", mediaUrl = "https://eve/new.mp3", title = "Monday Evening",
+            publishedAt = nextMon2am - hourMs, durationMs = 1_200_000L,
+        )
+
+        val livePreds = ListenPredictor.predict(
+            feeds = listOf(fMorn, fEve),
+            episodesByFeed = mapOf("morn" to (morningHistory + mornUnplayed), "eve" to (eveningHistory + eveUnplayed)),
+            usageByFeed = emptyMap(),
+            now = nextMon2am,
+            zone = zone,
+            dayAheadTimeSlot = false,
+        ).associateBy { it.episode.id }
+        val dayAheadPreds = ListenPredictor.predict(
+            feeds = listOf(fMorn, fEve),
+            episodesByFeed = mapOf("morn" to (morningHistory + mornUnplayed), "eve" to (eveningHistory + eveUnplayed)),
+            usageByFeed = emptyMap(),
+            now = nextMon2am,
+            zone = zone,
+            dayAheadTimeSlot = true,
+        ).associateBy { it.episode.id }
+
+        assertTrue(
+            "Day-ahead score for morning show should exceed 2am live score",
+            dayAheadPreds.getValue("m_new").score > livePreds.getValue("m_new").score + 0.05f,
+        )
+        assertTrue(
+            "Day-ahead score for evening show should exceed 2am live score",
+            dayAheadPreds.getValue("e_new").score > livePreds.getValue("e_new").score + 0.05f,
+        )
+    }
+
+    @Test
+    fun forYouCachedOrActiveOnlyStrictlyExcludesUncachedAndRanksAllCachedByLiveTimeSlot() {
+        val mon = ZonedDateTime.of(2026, 12, 14, 0, 0, 0, 0, zone)
+        val fMorn = Feed(id = "morn", url = "https://morn", title = "Morning Show", medianGapHours = 24.0)
+        val fEve = Feed(id = "eve", url = "https://eve", title = "Evening Show", medianGapHours = 24.0)
+        val fManual = Feed(id = "man", url = "https://man", title = "Manual Show", medianGapHours = 168.0)
+
+        val morningHistory = (0L..3L).map { d ->
+            val ts = mon.plusDays(d).withHour(7).toInstant().toEpochMilli()
+            Episode(
+                id = "mh$d", feedId = "morn", mediaUrl = "https://morn/h$d.mp3", title = "MH $d",
+                publishedAt = ts - hourMs, played = true, playedAt = ts,
+            )
+        }
+        val eveningHistory = (0L..3L).map { d ->
+            val ts = mon.plusDays(d).withHour(18).toInstant().toEpochMilli()
+            Episode(
+                id = "eh$d", feedId = "eve", mediaUrl = "https://eve/h$d.mp3", title = "EH $d",
+                publishedAt = ts - hourMs, played = true, playedAt = ts,
+            )
+        }
+
+        val fri7am = mon.plusDays(4).withHour(7).toInstant().toEpochMilli()
+        val fri6pm = mon.plusDays(4).withHour(18).toInstant().toEpochMilli()
+
+        val mornCached = Episode(
+            id = "m_cached", feedId = "morn", mediaUrl = "https://morn/c.mp3", title = "Morning Cached",
+            publishedAt = fri7am - 2 * hourMs, downloadState = DownloadState.DOWNLOADED,
+            downloadOrigin = DownloadOrigin.AUTO_CACHE, localPath = "/cache/m.mp3",
+        )
+        val mornUncached = Episode(
+            id = "m_uncached", feedId = "morn", mediaUrl = "https://morn/u.mp3", title = "Morning Uncached",
+            publishedAt = fri7am - hourMs, downloadState = DownloadState.NONE,
+        )
+        val mornFailed = Episode(
+            id = "m_failed", feedId = "morn", mediaUrl = "https://morn/f.mp3", title = "Morning Failed",
+            publishedAt = fri7am - hourMs, downloadState = DownloadState.FAILED,
+        )
+        val eveCached = Episode(
+            id = "e_cached", feedId = "eve", mediaUrl = "https://eve/c.mp3", title = "Evening Cached",
+            publishedAt = fri7am - 3 * hourMs, downloadState = DownloadState.DOWNLOADED,
+            downloadOrigin = DownloadOrigin.AUTO_CACHE, localPath = "/cache/e.mp3",
+        )
+        val eveDownloading = Episode(
+            id = "e_dl", feedId = "eve", mediaUrl = "https://eve/dl.mp3", title = "Evening Downloading",
+            publishedAt = fri7am - 2 * hourMs, downloadState = DownloadState.DOWNLOADING,
+        )
+        val eveInProgressCached = Episode(
+            id = "e_inprog", feedId = "eve", mediaUrl = "https://eve/ip.mp3", title = "Evening In Progress",
+            publishedAt = fri7am - 4 * hourMs, positionMs = 300_000L, durationMs = 1_800_000L,
+            downloadState = DownloadState.DOWNLOADED, localPath = "/cache/ip.mp3",
+        )
+        // 4 manually downloaded episodes + 1 queued from one show (tests no 3-per-show cap when cachedOrActiveOnly=true)
+        val manualEps = (1..4).map { i ->
+            Episode(
+                id = "man_$i", feedId = "man", mediaUrl = "https://man/$i.mp3", title = "Manual $i",
+                publishedAt = fri7am - (10 + i) * hourMs, downloadState = DownloadState.DOWNLOADED,
+                downloadOrigin = DownloadOrigin.MANUAL, localPath = "/cache/man_$i.mp3",
+            )
+        } + Episode(
+            id = "man_q", feedId = "man", mediaUrl = "https://man/q.mp3", title = "Manual Queued",
+            publishedAt = fri7am - 15 * hourMs, downloadState = DownloadState.QUEUED,
+        )
+
+        val byFeed = mapOf(
+            "morn" to (morningHistory + mornUncached + mornFailed + mornCached),
+            "eve" to (eveningHistory + eveCached + eveDownloading + eveInProgressCached),
+            "man" to manualEps,
+        )
+
+        // At 7:00 AM: Morning cached pick floats to #1!
+        val at7am = ListenPredictor.predictUnstarted(
+            feeds = listOf(fMorn, fEve, fManual),
+            episodesByFeed = byFeed,
+            usageByFeed = emptyMap(),
+            now = fri7am,
+            zone = zone,
+            maxResults = 40,
+            cachedOrActiveOnly = true,
+        )
+        assertTrue("All For You picks must be cached/downloading/queued", at7am.all { it.episode.isCachedOrActive })
+        assertTrue("All For You picks must be strictly unstarted", at7am.all { !it.episode.played && it.episode.positionMs == 0L })
+        assertFalse("Uncached episode must never appear", at7am.any { it.episode.id == "m_uncached" })
+        assertFalse("Failed episode must never appear", at7am.any { it.episode.id == "m_failed" })
+        assertFalse("In-progress episode must never appear", at7am.any { it.episode.id == "e_inprog" })
+        assertEquals("All 8 cached/active unstarted episodes must be eligible", 8, at7am.size)
+        assertEquals("Morning cached pick should rank #1 at 7 AM", "m_cached", at7am.first().episode.id)
+
+        // At 6:00 PM: Evening cached pick floats to #1!
+        val at6pm = ListenPredictor.predictUnstarted(
+            feeds = listOf(fMorn, fEve, fManual),
+            episodesByFeed = byFeed,
+            usageByFeed = emptyMap(),
+            now = fri6pm,
+            zone = zone,
+            maxResults = 40,
+            cachedOrActiveOnly = true,
+        )
+        assertEquals("Evening cached pick should rank #1 at 6 PM", "e_cached", at6pm.first().episode.id)
+    }
+
+    @Test
+    fun smartCacheDayAheadPoolDoesNotCrowdOutUnstartedPicksBehindInProgress() {
+        val now = ZonedDateTime.of(2026, 12, 18, 2, 0, 0, 0, zone).toInstant().toEpochMilli()
+        val feeds = mutableListOf<Feed>()
+        val byFeed = mutableMapOf<String, List<Episode>>()
+
+        // 50 shows with in-progress episodes
+        for (i in 1..50) {
+            val fid = "ip_$i"
+            feeds += Feed(id = fid, url = "https://$fid", title = "InProg $i", medianGapHours = 168.0)
+            byFeed[fid] = listOf(
+                Episode(
+                    id = "ep_ip_$i", feedId = fid, mediaUrl = "https://$fid/1.mp3", title = "InProg Ep $i",
+                    publishedAt = now - 2 * dayMs, durationMs = 3_600_000L, positionMs = 1_200_000L, playedAt = now - hourMs,
+                ),
+            )
+        }
+        // 10 unstarted fresh shows
+        for (i in 1..10) {
+            val fid = "un_$i"
+            feeds += Feed(id = fid, url = "https://$fid", title = "Unstarted $i", medianGapHours = 24.0)
+            byFeed[fid] = listOf(
+                Episode(
+                    id = "ep_un_$i", feedId = fid, mediaUrl = "https://$fid/1.mp3", title = "Unstarted Ep $i",
+                    publishedAt = now - hourMs, durationMs = 1_800_000L,
+                ),
+            )
+        }
+
+        // Old limit of 40 would crowd out ALL unstarted picks behind the 50 in-progress episodes!
+        val old40 = ListenPredictor.predict(
+            feeds = feeds, episodesByFeed = byFeed, usageByFeed = emptyMap(),
+            now = now, zone = zone, maxResults = 40, dayAheadTimeSlot = true,
+        )
+        assertEquals("With maxResults=40, 50 in-progress episodes crowd out all unstarted", 0, old40.count { !it.episode.isInProgress })
+
+        // New Smart Cache candidate pool of 120 keeps all 50 in-progress AND all 10 unstarted picks!
+        val smart120 = ListenPredictor.predict(
+            feeds = feeds, episodesByFeed = byFeed, usageByFeed = emptyMap(),
+            now = now, zone = zone, maxResults = 120, dayAheadTimeSlot = true,
+        )
+        assertEquals(60, smart120.size)
+        assertEquals(10, smart120.count { !it.episode.isInProgress })
     }
 }

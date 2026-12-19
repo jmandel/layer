@@ -267,6 +267,12 @@ data class Episode(
     val isInProgress: Boolean
         get() = !played && positionMs > 10_000L && (effectiveDurationMs <= 0L || positionMs < effectiveDurationMs - 30_000L)
 
+    val isReadyOffline: Boolean
+        get() = downloadState == DownloadState.DOWNLOADED
+
+    val isCachedOrActive: Boolean
+        get() = isReadyOffline || downloadState == DownloadState.DOWNLOADING || downloadState == DownloadState.QUEUED
+
     val isAutoCached: Boolean
         get() = downloadState == DownloadState.DOWNLOADED && downloadOrigin == DownloadOrigin.AUTO_CACHE
 

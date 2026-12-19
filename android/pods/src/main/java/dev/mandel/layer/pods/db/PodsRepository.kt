@@ -2431,9 +2431,12 @@ class PodsRepository(private val helper: PodsDbHelper) {
         now: Long = System.currentTimeMillis(),
         zone: ZoneId = ZoneId.systemDefault(),
         preloadedFeeds: List<Feed>? = null,
+        dayAheadTimeSlot: Boolean = false,
     ): List<PredictedEpisode> = computePredictionsInternal(
         maxResults = maxResults,
         unstartedOnly = false,
+        cachedOrActiveOnly = false,
+        dayAheadTimeSlot = dayAheadTimeSlot,
         now = now,
         zone = zone,
         preloadedFeeds = preloadedFeeds,
@@ -2441,15 +2444,21 @@ class PodsRepository(private val helper: PodsDbHelper) {
 
     /**
      * Strictly unstarted next-listen predictions (`!played && positionMs == 0L`) for the `For You` UI tab.
+     * When [cachedOrActiveOnly] is `true` (default), enforces the `For You === Cached` invariant by
+     * filtering candidates to cached/downloading/queued episodes BEFORE applying [maxResults] and
+     * BEFORE hydrating summaries, while ranking all cached unstarted picks by live current-time score.
      */
     fun computeUnstartedPredictions(
         maxResults: Int = 40,
         now: Long = System.currentTimeMillis(),
         zone: ZoneId = ZoneId.systemDefault(),
         preloadedFeeds: List<Feed>? = null,
+        cachedOrActiveOnly: Boolean = true,
     ): List<PredictedEpisode> = computePredictionsInternal(
         maxResults = maxResults,
         unstartedOnly = true,
+        cachedOrActiveOnly = cachedOrActiveOnly,
+        dayAheadTimeSlot = false,
         now = now,
         zone = zone,
         preloadedFeeds = preloadedFeeds,
@@ -2458,6 +2467,8 @@ class PodsRepository(private val helper: PodsDbHelper) {
     private fun computePredictionsInternal(
         maxResults: Int,
         unstartedOnly: Boolean,
+        cachedOrActiveOnly: Boolean,
+        dayAheadTimeSlot: Boolean,
         now: Long,
         zone: ZoneId,
         preloadedFeeds: List<Feed>?,
@@ -2478,6 +2489,8 @@ class PodsRepository(private val helper: PodsDbHelper) {
             zone = zone,
             maxResults = maxResults,
             unstartedOnly = unstartedOnly,
+            dayAheadTimeSlot = dayAheadTimeSlot,
+            cachedOrActiveOnly = cachedOrActiveOnly,
         )
         return hydratePredictionSummaries(ranked)
     }

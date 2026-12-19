@@ -217,6 +217,7 @@ object AndroidAutoLibrary {
         return when {
             parentId == ROOT_ID -> TOP_LEVEL_TABS.drop(offset).take(safeSize).map { BrowseChild.Tab(it) }
             parentId == NODE_FOR_YOU -> source.getPredictions(maxResults = 30)
+                .filter { it.episode.isCachedOrActive }
                 .drop(offset)
                 .take(safeSize)
                 .map { BrowseChild.EpisodeEntry(it.episode, it.feed) }
