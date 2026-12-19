@@ -1,7 +1,6 @@
 package dev.mandel.layer.pods.ui
 
 import androidx.annotation.DrawableRes
-import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
@@ -29,7 +28,6 @@ import androidx.compose.material3.ListItem
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.ModalBottomSheetProperties
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.material3.SegmentedButton
@@ -81,9 +79,9 @@ import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.SwitchDefaults
+import androidx.compose.runtime.key
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
@@ -115,7 +113,7 @@ import kotlinx.coroutines.withContext
 @Composable
 private fun SheetItem(
     @DrawableRes icon: Int, title: String, detail: String? = null, tint: Color = Color.Unspecified,
-    /** It opens another page of the same sheet. */
+    /** It opens another page over this one. */
     chevron: Boolean = false,
     onClick: () -> Unit,
 ) = ListItem(
@@ -206,44 +204,43 @@ fun EpisodeSheet(a: Actions, opened: Episode, fromShow: Boolean, predicted: Bool
     }
 }
 
+/** Every open settings page, each a sheet over the one that opened it. Bottom first: the last window shown is on top. */
+@Composable
+fun SettingsSheets(a: Actions) {
+    a.vm.overlayStack.filterIsInstance<Overlay.SettingsPage>().forEachIndexed { depth, page ->
+        key(page) { SettingsSheet(a, page, child = depth > 0) }
+    }
+}
+
 /**
- * The one sheet every settings page is drawn in, so going deeper or back swaps
- * its content and never closes and reopens it. Back (gesture, button or ←)
- * goes up one page; from the first page it closes the sheet. The scrim and
- * swiping down always close it.
+ * One settings page. Swiping down, Back, ← and tapping outside all slide away
+ * this sheet alone. The page below stays composed, so it keeps its scroll
+ * position and what's expanded.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun SettingsSheet(a: Actions, page: Overlay.SettingsPage) {
+private fun SettingsSheet(a: Actions, page: Overlay.SettingsPage, child: Boolean) {
     val sheet = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val scope = rememberCoroutineScope()
-    // A page underneath keeps its scroll position and what's expanded.
-    val saved = rememberSaveableStateHolder()
+    // If a finger catches the sheet on its way down it is still visible, and the drag decides.
     fun back() {
-        if (a.vm.overlayStack.size > 1) {
-            a.backOverlay()
-            saved.removeState(page.toString()) // opened again, it starts at its top
-        } else {
-            scope.launch { sheet.hide() }.invokeOnCompletion { if (!sheet.isVisible) a.dismiss() }
-        }
+        scope.launch { sheet.hide() }.invokeOnCompletion { if (!sheet.isVisible) a.closeOverlay(page) }
     }
+    val colors = MaterialTheme.colorScheme
     ModalBottomSheet(
-        onDismissRequest = { a.dismiss() },
+        onDismissRequest = { a.closeOverlay(page) },
         sheetState = sheet,
-        // A light scrim, so display changes are visible on the list behind the sheet.
-        scrimColor = MaterialTheme.colorScheme.scrim.copy(alpha = 0.16f),
-        // The sheet's own Back closes every page at once and may get the gesture first, so Back is all ours.
-        properties = ModalBottomSheetProperties(shouldDismissOnBackPress = false),
+        // One tone up, so a short page reads as a layer over a taller one.
+        containerColor = if (child) colors.surfaceContainer else colors.surfaceContainerLow,
+        // Light scrims, so display changes are visible on the list behind; a child only sets its parent back a little.
+        scrimColor = colors.scrim.copy(alpha = if (child) 0.08f else 0.16f),
     ) {
-        BackHandler { back() }
-        saved.SaveableStateProvider(page.toString()) {
-            Column(Modifier.fillMaxWidth()) {
-                when (page) {
-                    is Overlay.ShowSettings -> ShowSettingsPage(a, page.feedId)
-                    is Overlay.AppSettings -> AppSettingsPage(a, page.focusSmartCache)
-                    is Overlay.GlobalDefaults -> GlobalDefaultsPage(a, page.fromFeedId, ::back)
-                    Overlay.ExportLibrary -> ExportLibraryPage(a, ::back)
-                }
+        Column(Modifier.fillMaxWidth()) {
+            when (page) {
+                is Overlay.ShowSettings -> ShowSettingsPage(a, page.feedId)
+                is Overlay.AppSettings -> AppSettingsPage(a, page.focusSmartCache)
+                is Overlay.GlobalDefaults -> GlobalDefaultsPage(a, page.fromFeedId, ::back)
+                Overlay.ExportLibrary -> ExportLibraryPage(a, ::back)
             }
         }
     }

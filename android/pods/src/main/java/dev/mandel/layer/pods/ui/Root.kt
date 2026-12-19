@@ -96,9 +96,10 @@ class Actions(val act: MainActivity, private val clearFocus: () -> Unit, private
     fun episodeSheet(ep: Episode, fromShow: Boolean, predicted: Boolean = false) { haptic(); vm.overlay = Overlay.EpisodeActions(ep, fromShow, predicted) }
     fun appSettings(focusSmartCache: Boolean = false) { vm.openOverlay(Overlay.AppSettings(focusSmartCache)) }
     fun addShow(query: String = "") { haptic(); vm.openOverlay(Overlay.AddShow(query)) }
-    /** Open a page on top of the current one; [backOverlay] returns here. */
+    /** Open a page on top of the current one; closing it returns here. */
     fun pushOverlay(o: Overlay) = vm.pushOverlay(o)
-    fun backOverlay() { vm.popOverlay() }
+    /** This one overlay went away; whatever it was opened from stays. */
+    fun closeOverlay(o: Overlay) = vm.closeOverlay(o)
 
     /** Lossless single-episode Mark played / unplayed with snapshot Undo (C5). */
     fun markPlayed(ep: Episode, played: Boolean) {
@@ -279,8 +280,8 @@ fun PodsRoot(act: MainActivity) {
         Overlay.SpeedPicker -> SpeedOverlay(a)
         Overlay.Downloads -> DownloadsSheet(a)
         is Overlay.EpisodeActions -> EpisodeSheet(a, o.episode, o.fromShow, o.predicted)
-        // One branch for every settings page: the sheet stays up while its pages change.
-        is Overlay.SettingsPage -> SettingsSheet(a, o)
+        // One branch for every settings page: the sheets below stay up while the top one changes.
+        is Overlay.SettingsPage -> SettingsSheets(a)
         is Overlay.AddShow -> AddShowSheet(a, o)
         is Overlay.ConfirmDownload -> ConfirmDownloadDialog(a, o)
     }

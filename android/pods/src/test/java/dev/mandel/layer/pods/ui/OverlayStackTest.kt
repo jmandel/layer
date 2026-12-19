@@ -1,35 +1,55 @@
 package dev.mandel.layer.pods.ui
 
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class OverlayStackTest {
-    @Test fun defaultsGoBackToTheShowThenTheFeed() {
+    @Test fun closingDefaultsLeavesTheShowThenTheFeed() {
         val vm = UiModel()
         vm.openOverlay(Overlay.ShowSettings("a"))
         vm.pushOverlay(Overlay.GlobalDefaults("a"))
-        assertEquals(Overlay.GlobalDefaults("a"), vm.overlay)
-        assertTrue(vm.popOverlay())
-        assertEquals(Overlay.ShowSettings("a"), vm.overlay)
-        assertTrue(vm.popOverlay())
+        vm.closeOverlay(Overlay.GlobalDefaults("a"))
+        assertEquals(listOf<Overlay>(Overlay.ShowSettings("a")), vm.overlayStack.toList())
+        vm.closeOverlay(Overlay.ShowSettings("a"))
         assertNull(vm.overlay)
-        assertFalse(vm.popOverlay())
     }
 
-    @Test fun pagesFromAppSettingsGoBackToAppSettings() {
+    @Test fun closingAPageFromAppSettingsLeavesAppSettings() {
         for (page in listOf(Overlay.GlobalDefaults(), Overlay.ExportLibrary)) {
             val vm = UiModel()
             vm.openOverlay(Overlay.AppSettings())
             vm.pushOverlay(page)
-            assertEquals(page, vm.overlay)
-            vm.popOverlay()
-            assertEquals(Overlay.AppSettings(), vm.overlay)
-            vm.popOverlay()
-            assertNull(vm.overlay)
+            vm.closeOverlay(page)
+            assertEquals(listOf<Overlay>(Overlay.AppSettings()), vm.overlayStack.toList())
         }
+    }
+
+    @Test fun closingTheSamePageTwiceLeavesItsParent() {
+        val vm = UiModel()
+        vm.openOverlay(Overlay.AppSettings())
+        vm.pushOverlay(Overlay.ExportLibrary)
+        repeat(2) { vm.closeOverlay(Overlay.ExportLibrary) } // ← and a swipe both finishing
+        assertEquals(Overlay.AppSettings(), vm.overlay)
+    }
+
+    @Test fun aLateCloseLeavesWhatReplacedItAlone() {
+        val vm = UiModel()
+        vm.openOverlay(Overlay.AppSettings())
+        vm.pushOverlay(Overlay.ExportLibrary)
+        vm.overlay = Overlay.Downloads
+        vm.closeOverlay(Overlay.ExportLibrary)
+        vm.closeOverlay(Overlay.AppSettings())
+        assertEquals(listOf<Overlay>(Overlay.Downloads), vm.overlayStack.toList())
+    }
+
+    @Test fun closingAParentTakesItsChildToo() {
+        val vm = UiModel()
+        vm.openOverlay(Overlay.AppSettings())
+        vm.pushOverlay(Overlay.ExportLibrary)
+        vm.closeOverlay(Overlay.AppSettings())
+        assertTrue(vm.overlayStack.isEmpty())
     }
 
     @Test fun dismissClosesEveryPage() {

@@ -30,7 +30,7 @@ sealed interface Screen {
 
 /** What sheet or dialog is over the screen (one at a time; settings pages stack, see [UiModel.overlayStack]). */
 sealed interface Overlay {
-    /** Pages drawn inside the one shared settings sheet, so moving between them never closes and reopens it. */
+    /** Pages that stack: each is its own sheet, over the one that opened it. */
     sealed interface SettingsPage : Overlay
 
     data object Player : Overlay
@@ -76,7 +76,7 @@ class UiModel : ViewModel() {
     private var heldEpisode: Screen.EpisodeDetail? = null
     private var heldRecentEpisode: Screen.EpisodeDetail? = null
 
-    /** What's over the screen, bottom to top; only the top one is drawn. Back steps down one. */
+    /** What's over the screen, bottom to top. Settings pages are all drawn, each over the last; anything else is alone. */
     val overlayStack = mutableStateListOf<Overlay>()
 
     /** The overlay on screen. Setting it replaces the whole stack; null closes everything. */
@@ -90,14 +90,17 @@ class UiModel : ViewModel() {
         settleAddShow()
     }
 
-    /** Open [o] over the current overlay, which Back returns to. A double tap doesn't stack the same page twice. */
+    /** Open [o] over the current overlay, which closing it returns to. A double tap doesn't stack the same page twice. */
     fun pushOverlay(o: Overlay) { if (overlay != o) overlayStack.add(o) }
 
-    /** Back to the overlay below, or to the screen. False when nothing was open. */
-    fun popOverlay(): Boolean {
-        val had = overlayStack.removeLastOrNull() != null
+    /**
+     * [o] went away, with anything opened from it; what's below stays. Does nothing
+     * when [o] is already gone, so a sheet that finishes closing late never takes another with it.
+     */
+    fun closeOverlay(o: Overlay) {
+        val i = overlayStack.lastIndexOf(o)
+        if (i >= 0) overlayStack.removeRange(i, overlayStack.size)
         settleAddShow()
-        return had
     }
 
     fun dismissOverlays() { overlayStack.clear(); settleAddShow() }
