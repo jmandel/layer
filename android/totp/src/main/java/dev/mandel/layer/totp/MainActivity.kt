@@ -48,7 +48,8 @@ import java.util.concurrent.Executors
  * names, without codes (plus any account not sealed yet).
  */
 class MainActivity : FragmentActivity(), CodesHost {
-    private val io = Executors.newSingleThreadExecutor()
+    private val io = Executors.newSingleThreadExecutor { r -> Thread(r, "codes-io") }
+    private val auxIo = Executors.newSingleThreadExecutor { r -> Thread(r, "codes-aux") }
     private val main = Handler(Looper.getMainLooper())
     private lateinit var vault: Vault
     override lateinit var access: VaultController
@@ -127,9 +128,8 @@ class MainActivity : FragmentActivity(), CodesHost {
         if (savedInstanceState == null) access.allowFrom(intent)
         ContextCompat.registerReceiver(this, screenOff, IntentFilter(Intent.ACTION_SCREEN_OFF), ContextCompat.RECEIVER_NOT_EXPORTED)
         intent?.dataString?.let { if (it.startsWith("otpauth")) handleText(it, "link") }
-        session = LayerSession(this, listOf(Vault.ACCOUNTS, Vault.USAGE, Vault.LOGOS, CodesSpec.wraps, CodesSpec.members), onStatus = { syncStatus = it }) { refresh() }
+        session = LayerSession(this, listOf(Vault.ACCOUNTS, Vault.USAGE, Vault.LOGOS, CodesSpec.wraps, CodesSpec.members), onStatus = { syncStatus = it }) { refresh(refreshLogos = true) }
         lifecycle.addObserver(session)
-        io.execute { runCatching { vault.describe() } }
         setContent { CodesApp(this) }
     }
 
@@ -149,8 +149,10 @@ class MainActivity : FragmentActivity(), CodesHost {
         locked = !unlockedNow()
         declined = false
         unlockError = null
-        // The startup prompt opens once the vault's state is loaded and the window has focus.
+        // The startup prompt opens as soon as the window has focus (and immediately
+        // when this phone already has a local identity, without waiting for Layer IPC).
         if (locked) promptOnLoad = true
+        maybeAutoUnlock()
         refresh()
     }
 
@@ -180,17 +182,21 @@ class MainActivity : FragmentActivity(), CodesHost {
     }
 
     /**
-     * Trigger automatic biometric unlock once BOTH vault access metadata is loaded
-     * AND the activity window has focus (preventing Android 14–17 from dropping
-     * pre-focus prompts during cold start or fold/unfold transitions).
+     * Trigger automatic biometric unlock as soon as the activity window has focus
+     * (preventing Android 14–17 from dropping pre-focus prompts during cold start
+     * or fold/unfold transitions). When this phone already has a local identity,
+     * launch immediately without waiting for Layer IPC; only wait for vault access
+     * metadata on a brand-new phone with no identity yet.
      */
     private fun maybeAutoUnlock() {
-        val a = access.access ?: return
+        val hasIdentity = access.identity.exists
+        val a = access.access
         if (CodesLockPolicy.shouldAutoUnlock(
                 locked = locked,
                 promptOnLoad = promptOnLoad,
                 declined = declined,
-                hasAccess = true,
+                hasIdentity = hasIdentity,
+                hasAccess = a != null,
                 hasWindowFocus = hasWindowFocus(),
                 promptShowing = access.prompt.isShowing,
                 loadError = loadError,
@@ -201,7 +207,7 @@ class MainActivity : FragmentActivity(), CodesHost {
             launchUnlockPrompt()
             return
         }
-        val member = access.identity.exists && a.mine != null
+        val member = hasIdentity && a?.mine != null
         // Allowed into the vault while the waiting screen was up: one prompt opens the codes.
         if (!locked && member && CodesSession.key() == null && !declined && hasWindowFocus() && !access.prompt.isShowing) {
             launchUnlockPrompt()
@@ -211,13 +217,14 @@ class MainActivity : FragmentActivity(), CodesHost {
     /**
      * Explicit user tap on the lock screen's Unlock button (or a hidden code).
      * Clears declined/error state immediately so the UI shows "Unlocking…", then
-     * launches the biometric prompt (or reloads first if access hasn't loaded yet).
+     * launches the biometric prompt immediately when a local identity exists
+     * (or reloads first on a brand-new phone whose access hasn't loaded yet).
      */
     override fun unlock() {
         declined = false
         unlockError = null
         loadError = null
-        if (access.access == null) {
+        if (!access.identity.exists && access.access == null) {
             promptOnLoad = true
             refresh()
             return
@@ -261,33 +268,68 @@ class MainActivity : FragmentActivity(), CodesHost {
     }
 
     /** Reload from the local layer copy: on resume, and whenever Codes' collections change. */
-    override fun refresh() {
+    override fun refresh() = refresh(refreshLogos = false)
+
+    private fun refresh(refreshLogos: Boolean) {
+        if (refreshLogos) auxRefreshLogos = true
         if (refreshing) { again = true; return }
         refreshing = true
         io.execute {
             do {
                 again = false
                 runCatching { vault.load(access.identity.memberId, CodesSession.key()) }
-                    .onSuccess { s -> main.post { loaded(s) } }
+                    .onSuccess { s ->
+                        main.post { loaded(s) }
+                        scheduleAux(refreshLogos = !logosLoaded || auxRefreshLogos)
+                    }
                     .onFailure { e -> main.post { loadError = e.message ?: "Couldn't reach Layer" } }
-                runCatching { vault.deleted() }.onSuccess { d -> main.post { deleted = d } }
             } while (again)
             refreshing = false
         }
     }
 
+    private fun scheduleAux(refreshLogos: Boolean) {
+        if (refreshLogos) auxRefreshLogos = true
+        if (auxRunning) { auxAgain = true; return }
+        auxRunning = true
+        auxIo.execute {
+            do {
+                auxAgain = false
+                if (!described) {
+                    if (runCatching { vault.describe() }.isSuccess) described = true
+                }
+                val wantLogos = auxRefreshLogos || !logosLoaded
+                auxRefreshLogos = false
+                if (wantLogos) {
+                    runCatching { vault.loadLogos() }.onSuccess { logos ->
+                        logosLoaded = true
+                        main.post { snapshot = snapshot?.copy(logos = logos) }
+                    }
+                }
+                runCatching { vault.deleted() }.onSuccess { d -> main.post { deleted = d } }
+            } while (auxAgain)
+            auxRunning = false
+        }
+    }
+
     @Volatile private var refreshing = false
     @Volatile private var again = false
+    @Volatile private var described = false
+    @Volatile private var logosLoaded = false
+    @Volatile private var auxRefreshLogos = false
+    @Volatile private var auxRunning = false
+    @Volatile private var auxAgain = false
 
     private fun loaded(s: Vault.Snapshot) {
-        snapshot = s
+        val merged = if (s.logos.isEmpty() && !snapshot?.logos.isNullOrEmpty()) s.copy(logos = snapshot!!.logos) else s
+        snapshot = merged
         loadError = null
-        s.access?.let { access.afterLoad(it) }
+        merged.access?.let { access.afterLoad(it) }
         locked = !unlockedNow()
-        if (s.access == null) return
+        if (merged.access == null) return
         maybeAutoUnlock()
         val key = CodesSession.key() ?: return
-        if (!sealFailed && (!sweptThisUnlock || s.unsealed > 0)) {
+        if (!sealFailed && (!sweptThisUnlock || merged.unsealed > 0)) {
             sweptThisUnlock = true
             sweep(key)
         }
@@ -402,7 +444,7 @@ class MainActivity : FragmentActivity(), CodesHost {
     private fun write(f: () -> Unit) = io.execute {
         runCatching(f).onFailure { e -> main.post { message = e.message } }
         runCatching { vault.load(access.identity.memberId, CodesSession.key()) }.onSuccess { s -> main.post { loaded(s) } }
-        runCatching { vault.deleted() }.onSuccess { d -> main.post { deleted = d } }
+        scheduleAux(refreshLogos = false)
     }
 
     // ---- adding accounts ----

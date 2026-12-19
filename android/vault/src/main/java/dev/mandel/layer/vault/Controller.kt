@@ -209,11 +209,27 @@ class VaultController(
     ) {
         session.key()?.let { return then(it) }
         prompt.unlock(use = { id ->
-            val o = opener.open(id, others != null) ?: return@unlock then(null)
-            state.unlocked = true
-            if (state.asking == null || state.wanted != null) access?.let { state.asking = nextAsking(it) }
-            if (others != null && o.others.isNotEmpty()) others(o.others)
-            then(o.key)
+            completeIdentityOpen(
+                id = id,
+                currentAccess = access,
+                opener = opener,
+                wantOthers = others != null,
+                loadAccess = ::load,
+                background = background,
+                post = post,
+                onLoadedAccess = { a -> if (state.access == null) state.access = a },
+                onOpened = { o ->
+                    if (o == null) {
+                        then(null)
+                    } else {
+                        state.unlocked = true
+                        if (state.asking == null || state.wanted != null) access?.let { state.asking = nextAsking(it) }
+                        if (others != null && o.others.isNotEmpty()) others(o.others)
+                        then(o.key)
+                    }
+                },
+                onFail = onFail,
+            )
         }, onFail = onFail, onCancel = onCancel)
     }
 
@@ -268,4 +284,58 @@ internal fun classifyWanted(id: String, me: String, access: Access, unlocked: Bo
     val m = access.pending.firstOrNull { it.id == id } ?: return WantedDecision.ALREADY_ANSWERED
     if (access.mine == null) return WantedDecision.NOT_IN_VAULT
     return if (unlocked) WantedDecision.READY else WantedDecision.PROMPT_UNLOCK
+}
+
+/**
+ * Completes an identity unlock after BiometricPrompt succeeds.
+ * - If [currentAccess] is already loaded, unwraps synchronously on the spot (zero IPC).
+ * - If [currentAccess] is null (prompt succeeded before initial load finished), copies [id],
+ *   zeroes the original immediately, loads access on [background], unwraps, zeroes the copy
+ *   in `finally` (even on exceptions), and delivers the result via [post].
+ */
+internal fun completeIdentityOpen(
+    id: ByteArray,
+    currentAccess: Access?,
+    opener: Opener,
+    wantOthers: Boolean,
+    loadAccess: () -> Access,
+    background: (() -> Unit) -> Unit,
+    post: (() -> Unit) -> Unit,
+    onLoadedAccess: (Access) -> Unit,
+    onOpened: (Opener.Opened?) -> Unit,
+    onFail: (String) -> Unit,
+) {
+    if (currentAccess != null) {
+        onOpened(opener.open(id, currentAccess, wantOthers))
+        return
+    }
+    val idCopy = id.copyOf()
+    id.fill(0)
+    try {
+        background {
+            var opened: Opener.Opened? = null
+            var loaded: Access? = null
+            var err: Throwable? = null
+            try {
+                val a = loadAccess()
+                loaded = a
+                opened = opener.open(idCopy, a, wantOthers)
+            } catch (t: Throwable) {
+                err = t
+            } finally {
+                idCopy.fill(0)
+            }
+            post {
+                if (err != null) {
+                    onFail(err.message ?: err.toString())
+                } else {
+                    loaded?.let(onLoadedAccess)
+                    onOpened(opened)
+                }
+            }
+        }
+    } catch (t: Throwable) {
+        idCopy.fill(0)
+        throw t
+    }
 }

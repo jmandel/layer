@@ -7,26 +7,28 @@ import org.junit.Test
 class CodesLockPolicyTest {
 
     @Test
-    fun autoUnlockRequiresBothAccessAndWindowFocus() {
+    fun autoUnlockFiresImmediatelyWhenLocalIdentityExistsWithoutWaitingForAccess() {
         // Before window focus: never fire biometric prompt (prevents Android 14-17 silent drop).
         assertFalse(
             CodesLockPolicy.shouldAutoUnlock(
                 locked = true,
                 promptOnLoad = true,
                 declined = false,
-                hasAccess = true,
+                hasIdentity = true,
+                hasAccess = false,
                 hasWindowFocus = false,
                 promptShowing = false,
                 loadError = null,
                 unlockError = null,
             ),
         )
-        // Before access metadata loads: wait for loaded().
-        assertFalse(
+        // With a local identity AND window focus: auto-unlock fires IMMEDIATELY even before Layer IPC loads access!
+        assertTrue(
             CodesLockPolicy.shouldAutoUnlock(
                 locked = true,
                 promptOnLoad = true,
                 declined = false,
+                hasIdentity = true,
                 hasAccess = false,
                 hasWindowFocus = true,
                 promptShowing = false,
@@ -34,12 +36,31 @@ class CodesLockPolicyTest {
                 unlockError = null,
             ),
         )
-        // Once BOTH access AND window focus are ready: auto-unlock fires!
+    }
+
+    @Test
+    fun autoUnlockWithoutLocalIdentityWaitsForAccessAndWindowFocus() {
+        // Brand-new phone (no local identity) before access metadata loads: wait for loaded().
+        assertFalse(
+            CodesLockPolicy.shouldAutoUnlock(
+                locked = true,
+                promptOnLoad = true,
+                declined = false,
+                hasIdentity = false,
+                hasAccess = false,
+                hasWindowFocus = true,
+                promptShowing = false,
+                loadError = null,
+                unlockError = null,
+            ),
+        )
+        // Brand-new phone once access AND window focus are ready: auto-unlock fires!
         assertTrue(
             CodesLockPolicy.shouldAutoUnlock(
                 locked = true,
                 promptOnLoad = true,
                 declined = false,
+                hasIdentity = false,
                 hasAccess = true,
                 hasWindowFocus = true,
                 promptShowing = false,
@@ -54,28 +75,28 @@ class CodesLockPolicyTest {
         assertFalse(
             CodesLockPolicy.shouldAutoUnlock(
                 locked = true, promptOnLoad = true, declined = true,
-                hasAccess = true, hasWindowFocus = true, promptShowing = false,
+                hasIdentity = true, hasAccess = true, hasWindowFocus = true, promptShowing = false,
                 loadError = null, unlockError = null,
             ),
         )
         assertFalse(
             CodesLockPolicy.shouldAutoUnlock(
                 locked = true, promptOnLoad = true, declined = false,
-                hasAccess = true, hasWindowFocus = true, promptShowing = true,
+                hasIdentity = true, hasAccess = true, hasWindowFocus = true, promptShowing = true,
                 loadError = null, unlockError = null,
             ),
         )
         assertFalse(
             CodesLockPolicy.shouldAutoUnlock(
                 locked = true, promptOnLoad = true, declined = false,
-                hasAccess = true, hasWindowFocus = true, promptShowing = false,
+                hasIdentity = true, hasAccess = true, hasWindowFocus = true, promptShowing = false,
                 loadError = "Layer unavailable", unlockError = null,
             ),
         )
         assertFalse(
             CodesLockPolicy.shouldAutoUnlock(
                 locked = true, promptOnLoad = true, declined = false,
-                hasAccess = true, hasWindowFocus = true, promptShowing = false,
+                hasIdentity = true, hasAccess = true, hasWindowFocus = true, promptShowing = false,
                 loadError = null, unlockError = "Too many attempts",
             ),
         )

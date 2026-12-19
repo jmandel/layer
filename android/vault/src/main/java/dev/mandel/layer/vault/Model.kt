@@ -130,10 +130,13 @@ class Opener(private val membership: Membership, private val session: KeySession
     class Opened(val key: ByteArray, val others: Map<String, ByteArray>)
 
     /** [others]: also unwrap keys of other vaults this phone holds (callers zero them). */
-    fun open(identity: ByteArray, others: Boolean): Opened? {
-        val a = access() ?: return null
-        val key = membership.unlockIfAllowed(identity, a) ?: return null
-        val extra = if (others) membership.unlockOthers(identity, a) else emptyMap()
+    fun open(identity: ByteArray, others: Boolean): Opened? =
+        access()?.let { open(identity, it, others) }
+
+    /** Unwrap against an explicit [access] snapshot (e.g. loaded off the main thread after prompt success). */
+    fun open(identity: ByteArray, access: Access, others: Boolean): Opened? {
+        val key = membership.unlockIfAllowed(identity, access) ?: return null
+        val extra = if (others) membership.unlockOthers(identity, access) else emptyMap()
         session.open(key)
         return Opened(key, extra)
     }

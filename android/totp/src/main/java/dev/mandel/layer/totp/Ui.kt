@@ -129,12 +129,13 @@ internal object CodesLockPolicy {
         locked: Boolean,
         promptOnLoad: Boolean,
         declined: Boolean,
+        hasIdentity: Boolean,
         hasAccess: Boolean,
         hasWindowFocus: Boolean,
         promptShowing: Boolean,
         loadError: String?,
         unlockError: String?,
-    ): Boolean = locked && promptOnLoad && !declined && hasAccess && hasWindowFocus &&
+    ): Boolean = locked && promptOnLoad && !declined && (hasIdentity || hasAccess) && hasWindowFocus &&
         !promptShowing && loadError == null && unlockError == null
 
     fun shouldShowUnlockButton(

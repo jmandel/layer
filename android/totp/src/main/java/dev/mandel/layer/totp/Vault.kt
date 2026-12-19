@@ -39,8 +39,15 @@ class Vault(ctx: Context) {
         val unsealed: Int = 0,
     )
 
-    /** Everything, with secrets opened when [key] (the Codes vault key) is given. */
-    fun load(me: String, key: ByteArray?): Snapshot {
+    /** In-memory cache of issuer → base64 image so refreshes don't re-transfer base64 logos over Binder. */
+    @Volatile private var cachedLogos: Map<String, String> = emptyMap()
+
+    /**
+     * Load membership, accounts, and usage with secrets opened when [key] (the Codes vault key) is given.
+     * Reuses [cachedLogos] by default so base64 logos never stall startup or unlock; call [loadLogos]
+     * asynchronously to populate/refresh the logo cache.
+     */
+    fun load(me: String, key: ByteArray?, includeLogos: Boolean = false): Snapshot {
         val access = members.load(me)
         val vid = key?.let { GoCrypto.vaultId(it) }
         val accts = layer.list(ACCOUNTS)
@@ -54,10 +61,6 @@ class Vault(ctx: Context) {
             val t = Names.tidy(a).also { t -> if (t !== a) runCatching { rename(a, t.issuer, t.label) } }
             open(t, key, vid)
         }.sortedWith(byName).toList()
-        val logoJson = layer.list(LOGOS)
-        val logos = logoJson.keys().asSequence().mapNotNull { k ->
-            logoJson.optJSONObject(k)?.optString("image")?.takeIf { it.isNotBlank() }?.let { k to it }
-        }.toMap()
         val use = layer.list(USAGE)
         val usage = mutableMapOf<String, MutableList<Usage>>()
         val mine = mutableMapOf<String, Usage>()
@@ -67,7 +70,18 @@ class Vault(ctx: Context) {
             usage.getOrPut(acct) { mutableListOf() } += u
             if (k.substringAfterLast('~') == deviceTag) mine[acct] = u
         }
+        val logos = if (includeLogos) loadLogos() else cachedLogos
         return Snapshot(accounts, usage, mine, logos, access, unsealed)
+    }
+
+    /** Fetch issuer logos from the layer and update the in-memory cache. */
+    fun loadLogos(): Map<String, String> {
+        val logoJson = layer.list(LOGOS)
+        val logos = logoJson.keys().asSequence().mapNotNull { k ->
+            logoJson.optJSONObject(k)?.optString("image")?.takeIf { it.isNotBlank() }?.let { k to it }
+        }.toMap()
+        cachedLogos = logos
+        return logos
     }
 
     /** [a] with its secret opened (a plaintext one is kept as it is); "" if it can't be. */

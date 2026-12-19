@@ -69,6 +69,12 @@ class LayerSession(
     private var bound = false
     private var observersRegistered = false
 
+    private val startWatch = Runnable {
+        io.execute {
+            if (onScreen && available) runCatching { client.watch(LEASE_MS, syncNow = true) }
+        }
+    }
+
     override fun onResume(owner: LifecycleOwner) {
         onScreen = true
         lastRenew = System.currentTimeMillis()
@@ -97,12 +103,16 @@ class LayerSession(
             runCatching { client.status() }.onSuccess { st ->
                 main.post { if (onScreen) onStatus(st) }
             }
-            runCatching { client.watch(LEASE_MS, syncNow = true) }
+            // Give the activity's initial local reads a brief head start before triggering
+            // a network sync (which holds the Go Node lock in LayerProvider).
+            main.removeCallbacks(startWatch)
+            main.postDelayed(startWatch, WATCH_DELAY_MS)
         }
     }
 
     override fun onPause(owner: LifecycleOwner) {
         onScreen = false
+        main.removeCallbacks(startWatch)
         io.execute {
             val wasAvail = available
             detachLocked()
@@ -136,5 +146,6 @@ class LayerSession(
     companion object {
         const val LEASE_MS = 120_000L
         private const val RENEW_EVERY_MS = 30_000L
+        private const val WATCH_DELAY_MS = 400L
     }
 }
