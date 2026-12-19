@@ -127,6 +127,11 @@ class MainActivity : FragmentActivity(), PassHost {
         refresh()
     }
 
+    override fun onStop() {
+        super.onStop()
+        access.prompt.cancelIfShowing()
+    }
+
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
         session.active()
         return super.dispatchTouchEvent(ev)

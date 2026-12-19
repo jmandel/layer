@@ -35,6 +35,7 @@ import androidx.media3.session.LibraryResult
 import androidx.media3.session.MediaConstants
 import androidx.media3.session.MediaLibraryService
 import androidx.media3.session.MediaSession
+import androidx.media3.session.MediaStyleNotificationHelper
 import androidx.media3.session.SessionCommand
 import androidx.media3.session.SessionResult
 import com.google.common.collect.ImmutableList
@@ -73,7 +74,9 @@ import kotlinx.coroutines.launch
 import java.io.File
 import java.io.InterruptedIOException
 import java.util.concurrent.Callable
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 
 /**
  * First-class Media3 `MediaLibraryService` implementing:
@@ -93,6 +96,9 @@ class PodsPlaybackService : MediaLibraryService() {
     private lateinit var forwardingPlayer: PodsForwardingPlayer
     private var adSkipController: AdSkipController? = null
     private var mediaLibrarySession: MediaLibrarySession? = null
+    private var sessionActivityIntent: PendingIntent? = null
+    private var inForeground: Boolean = false
+    @Volatile private var destroyed: Boolean = false
 
     private val main = Handler(Looper.getMainLooper())
     private val ioExec = Executors.newSingleThreadExecutor { r -> Thread(r, "pods-playback-io") }
@@ -130,7 +136,7 @@ class PodsPlaybackService : MediaLibraryService() {
     private val idleStopRunnable = Runnable {
         if (::exoPlayer.isInitialized && !exoPlayer.isPlaying && !coordinator.isDesiredPlaying() && sleepEndAtMs == null) {
             persistCurrentPosition(force = true)
-            runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+            exitForeground()
             stopSelf()
         }
     }
@@ -229,6 +235,7 @@ class PodsPlaybackService : MediaLibraryService() {
             }
             setEditMapChangeListener { editMap ->
                 main.post {
+                    if (destroyed) return@post
                     val ep = currentEpisode ?: return@post
                     val rawDur = exoPlayer.duration.takeIf { it != C.TIME_UNSET && it > 0L } ?: ep.durationMs
                     applyAdCutPlan(ep, AdCutPlaybackEngine.editMapToPlan(editMap, rawDur))
@@ -288,6 +295,7 @@ class PodsPlaybackService : MediaLibraryService() {
             Intent().setClassName(this, "dev.mandel.layer.pods.ui.MainActivity"),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
+        sessionActivityIntent = sessionActivity
 
         val initialButtons = buildMediaButtonPreferences()
         mediaLibrarySession = MediaLibrarySession.Builder(this, forwardingPlayer, libraryCallback)
@@ -338,6 +346,7 @@ class PodsPlaybackService : MediaLibraryService() {
                     alreadyReady = episodeReachedReady && exoPlayer.playbackState == Player.STATE_READY,
                 )
                 activePlaySeq = seq
+                ensureForegroundForPlayback()
                 exoPlayer.playWhenReady = true
                 exoPlayer.play()
                 recordListenUsageAsync(ep)
@@ -359,6 +368,7 @@ class PodsPlaybackService : MediaLibraryService() {
         if (!coordinator.isDesiredPlaying()) {
             activePlaySeq = coordinator.onExternalPlay()
         }
+        ensureForegroundForPlayback()
         return false
     }
 
@@ -368,7 +378,7 @@ class PodsPlaybackService : MediaLibraryService() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val startedFg = intent?.getBooleanExtra(EXTRA_STARTED_FOREGROUND, false) == true
         if (startedFg) {
-            enterForegroundImmediately()
+            ensureForegroundForPlayback(force = true)
         }
         when (intent?.action) {
             PlayTarget.ACTION_PLAY_TARGET -> {
@@ -378,7 +388,7 @@ class PodsPlaybackService : MediaLibraryService() {
                 if (seqExtra > 0L && !coordinator.isRequestActive(seqExtra)) {
                     // User tapped Pause before this service intent even arrived: never start audio!
                     if (startedFg) {
-                        stopForeground(STOP_FOREGROUND_REMOVE)
+                        exitForeground()
                     }
                     if (!::exoPlayer.isInitialized || !exoPlayer.isPlaying) {
                         stopSelf(startId)
@@ -386,22 +396,28 @@ class PodsPlaybackService : MediaLibraryService() {
                     return START_NOT_STICKY
                 }
                 if (target != null) {
+                    ensureForegroundForPlayback()
                     val effectiveSeq = if (seqExtra > 0L) seqExtra else coordinator.beginPlayRequest(null, null, startPositionOverrideMs = startPos)
                     playTarget(target, effectiveSeq, startPos)
                 }
             }
             PlayTarget.ACTION_PLAY -> {
-                app.controllerImpl.resumeOrPlay(preferForegroundService = startedFg)
+                ensureForegroundForPlayback()
+                app.controllerImpl.resumeOrPlay(preferForegroundService = true)
             }
             PlayTarget.ACTION_PAUSE -> {
                 if (startedFg) {
-                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    exitForeground()
                 }
                 pauseImmediately()
             }
             PlayTarget.ACTION_TOGGLE_PLAY -> {
-                if (startedFg && coordinator.shouldToggleToPause()) {
-                    stopForeground(STOP_FOREGROUND_REMOVE)
+                if (coordinator.shouldToggleToPause()) {
+                    if (startedFg) {
+                        exitForeground()
+                    }
+                } else {
+                    ensureForegroundForPlayback()
                 }
                 app.controllerImpl.togglePlayPause()
             }
@@ -411,38 +427,63 @@ class PodsPlaybackService : MediaLibraryService() {
         return super.onStartCommand(intent, flags, startId)
     }
 
-    private fun enterForegroundImmediately() {
+    private fun ensureForegroundForPlayback(force: Boolean = false) {
+        if (destroyed) return
+        if (!force && inForeground) return
         val nm = getSystemService(NotificationManager::class.java)
         if (nm != null && nm.getNotificationChannel(BOOTSTRAP_CHANNEL_ID) == null) {
             nm.createNotificationChannel(
                 NotificationChannel(BOOTSTRAP_CHANNEL_ID, "Playback", NotificationManager.IMPORTANCE_LOW),
             )
         }
-        val notif = NotificationCompat.Builder(this, BOOTSTRAP_CHANNEL_ID)
+        val title = currentEpisode?.title?.takeIf { it.isNotBlank() } ?: "Pods"
+        val subtitle = currentFeed?.title?.takeIf { it.isNotBlank() }
+            ?: currentEpisode?.showTitle?.takeIf { it.isNotBlank() }
+            ?: "Playing"
+        val builder = NotificationCompat.Builder(this, BOOTSTRAP_CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_pods_notification)
-            .setContentTitle("Pods")
-            .setContentText("Starting playback…")
+            .setContentTitle(title)
+            .setContentText(subtitle)
             .setSilent(true)
             .setOngoing(true)
-            .build()
-        if (Build.VERSION.SDK_INT >= 29) {
-            startForeground(BOOTSTRAP_NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
-        } else {
-            startForeground(BOOTSTRAP_NOTIF_ID, notif)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+        sessionActivityIntent?.let { builder.setContentIntent(it) }
+        mediaLibrarySession?.let { session ->
+            builder.setStyle(MediaStyleNotificationHelper.MediaStyle(session))
+        }
+        val notif = builder.build()
+        try {
+            if (Build.VERSION.SDK_INT >= 29) {
+                startForeground(BOOTSTRAP_NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
+            } else {
+                startForeground(BOOTSTRAP_NOTIF_ID, notif)
+            }
+            inForeground = true
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to enter mediaPlayback foreground", e)
         }
     }
+
+    private fun exitForeground() {
+        inForeground = false
+        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+    }
+
+    private fun runOnIo(task: () -> Unit): Boolean = executeIfActive(ioExec, task)
 
     override fun onTaskRemoved(rootIntent: Intent?) {
         val isPlaying = ::exoPlayer.isInitialized && exoPlayer.isPlaying
         persistCurrentPosition(force = true, pushToLayer = !isPlaying)
         if (!isPlaying && !coordinator.isDesiredPlaying()) {
-            runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+            exitForeground()
             stopSelf()
         }
         super.onTaskRemoved(rootIntent)
     }
 
     override fun onDestroy() {
+        destroyed = true
+        inForeground = false
         persistCurrentPosition(force = true)
         main.removeCallbacksAndMessages(null)
         playingMediaIdSnapshot = null
@@ -512,6 +553,7 @@ class PodsPlaybackService : MediaLibraryService() {
                 app.adCutEngine.cancelActiveProbe(currentEpisode?.mediaUrl)
             }
         }
+        inForeground = false
         persistCurrentPosition(force = true)
         scheduleIdleStop()
         publishUiState()
@@ -530,6 +572,7 @@ class PodsPlaybackService : MediaLibraryService() {
                 undoBypassCut = null
                 forwardingPlayer.seekTo(seekPositionMs)
             }
+            ensureForegroundForPlayback()
             exoPlayer.playWhenReady = true
             exoPlayer.play()
             publishUiState()
@@ -616,9 +659,9 @@ class PodsPlaybackService : MediaLibraryService() {
         startPositionOverrideMs: Long?,
         autoPlay: Boolean,
     ) {
-        ioExec.execute {
-            if (autoPlay && !coordinator.isRequestActive(seq)) return@execute
-            val ep = app.repo.getEpisodeByMediaId(mediaId) ?: return@execute
+        runOnIo {
+            if (autoPlay && !coordinator.isRequestActive(seq)) return@runOnIo
+            val ep = app.repo.getEpisodeByMediaId(mediaId) ?: return@runOnIo
             prepareResolvedEpisodeAsync(
                 ep = ep,
                 seq = seq,
@@ -715,6 +758,7 @@ class PodsPlaybackService : MediaLibraryService() {
         if (ctrl != null && ctrl.undoLastSkip()) {
             lastSkippedCut = null
             activePlaySeq = coordinator.onExternalPlay()
+            ensureForegroundForPlayback()
             exoPlayer.playWhenReady = true
             exoPlayer.play()
             updateMediaButtonPreferencesIfChanged()
@@ -726,6 +770,7 @@ class PodsPlaybackService : MediaLibraryService() {
         lastSkippedCut = null
         forwardingPlayer.seekToRaw(cut.startMs)
         activePlaySeq = coordinator.onExternalPlay()
+        ensureForegroundForPlayback()
         exoPlayer.playWhenReady = true
         exoPlayer.play()
         updateMediaButtonPreferencesIfChanged()
@@ -828,7 +873,7 @@ class PodsPlaybackService : MediaLibraryService() {
         }
         app.adCutEngine.cancelActiveProbe(null)
         updateMediaButtonPreferencesIfChanged()
-        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+        exitForeground()
         runCatching {
             sendBroadcast(Intent(PlayTarget.ACTION_WIDGETS_CHANGED).setPackage(packageName))
         }
@@ -941,6 +986,7 @@ class PodsPlaybackService : MediaLibraryService() {
                 },
                 onPlanUpdated = { plan ->
                     main.post {
+                        if (destroyed) return@post
                         if (currentEpisode?.mediaId != ep.mediaId) return@post
                         applyAdCutPlan(ep, plan)
                     }
@@ -968,6 +1014,7 @@ class PodsPlaybackService : MediaLibraryService() {
         }
 
         if (autoPlay) {
+            ensureForegroundForPlayback()
             // Set playWhenReady = true BEFORE prepare() so synchronous STATE_BUFFERING callbacks
             // during cold-start prepare() already see playWhenReady == true and never cancel startup.
             exoPlayer.playWhenReady = true
@@ -987,7 +1034,7 @@ class PodsPlaybackService : MediaLibraryService() {
     }
 
     private fun recordListenUsageAsync(ep: Episode) {
-        ioExec.execute {
+        runOnIo {
             val usageRec = app.repo.recordListenUsage(ep.feedId, app.layerSync.deviceTag)
             app.layerSync.pushUsageRecord(usageRec)
             app.controllerImpl.onEpisodePlayedAsync(ep.feedId, ep.id, completed = false)
@@ -995,13 +1042,13 @@ class PodsPlaybackService : MediaLibraryService() {
     }
 
     private fun applyAdCutPlan(ep: Episode, plan: AdCutPlan) {
-        if (currentEpisode?.mediaId != ep.mediaId) return
+        if (destroyed || currentEpisode?.mediaId != ep.mediaId) return
         currentPlan = plan
         forwardingPlayer.adCutPlan = plan
         if (plan.programmeDurationMs > 0L) {
             forwardingPlayer.fallbackDurationMs = plan.programmeDurationMs
         }
-        ioExec.execute {
+        runOnIo {
             app.repo.updateAdCutInfo(
                 feedId = ep.feedId,
                 episodeId = ep.id,
@@ -1054,12 +1101,14 @@ class PodsPlaybackService : MediaLibraryService() {
         override fun onIsPlayingChanged(isPlaying: Boolean) {
             if (isPlaying) {
                 cancelIdleStop()
+                ensureForegroundForPlayback()
                 if (exoPlayer.playbackState == Player.STATE_READY && !forwardingPlayer.probingPreRoll) {
                     episodeReachedReady = true
                     loadStage = PlaybackLoadStage.IDLE
                 }
                 scheduleTick()
             } else {
+                inForeground = false
                 persistCurrentPosition(force = true)
                 scheduleIdleStop()
             }
@@ -1092,7 +1141,7 @@ class PodsPlaybackService : MediaLibraryService() {
                 val pos = forwardingPlayer.currentPosition.coerceAtLeast(0L)
                 if (ep != null && settled && dur != C.TIME_UNSET && dur > 0L && ep.programmeDurationMs != dur) {
                     currentEpisode = ep.copy(programmeDurationMs = dur)
-                    ioExec.execute {
+                    runOnIo {
                         app.repo.updateEpisodeProgress(
                             feedId = ep.feedId,
                             episodeId = ep.id,
@@ -1139,7 +1188,7 @@ class PodsPlaybackService : MediaLibraryService() {
         val completedEp = ep.copy(positionMs = 0L, programmeDurationMs = dur, played = true, playedAt = now)
         currentEpisode = completedEp
         val decision = persistenceTracker.evaluate(completedEp, nowMs = now, force = true)
-        ioExec.execute {
+        runOnIo {
             app.repo.updateEpisodeProgress(
                 feedId = ep.feedId,
                 episodeId = ep.id,
@@ -1220,7 +1269,7 @@ class PodsPlaybackService : MediaLibraryService() {
 
         val crossedIntoInProgress = ep.positionMs <= 10_000L && pos > 10_000L
         currentEpisode = updatedEp
-        ioExec.execute {
+        runOnIo {
             app.repo.updateEpisodeProgress(
                 feedId = ep.feedId,
                 episodeId = ep.id,
@@ -1891,5 +1940,16 @@ class PodsPlaybackService : MediaLibraryService() {
         /** True whenever switching playback to a different media URL so any previous stream stops downloading immediately. */
         internal fun shouldCancelPreviousStream(previousMediaUrl: String?, nextMediaUrl: String?): Boolean =
             !previousMediaUrl.isNullOrBlank() && previousMediaUrl != nextMediaUrl
+
+        /** Executes [task] on [executor] only while it is active; returns false safely after shutdown. */
+        internal fun executeIfActive(executor: ExecutorService, task: () -> Unit): Boolean {
+            if (executor.isShutdown || executor.isTerminated) return false
+            return try {
+                executor.execute(task)
+                true
+            } catch (_: RejectedExecutionException) {
+                false
+            }
+        }
     }
 }

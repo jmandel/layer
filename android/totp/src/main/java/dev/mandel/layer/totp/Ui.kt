@@ -52,6 +52,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
@@ -121,12 +122,37 @@ import dev.mandel.layer.vault.Wrap
 import java.time.ZoneId
 
 /**
+ * Pure lock-screen presentation & auto-unlock decision policy for Codes.
+ */
+internal object CodesLockPolicy {
+    fun shouldAutoUnlock(
+        locked: Boolean,
+        promptOnLoad: Boolean,
+        declined: Boolean,
+        hasAccess: Boolean,
+        hasWindowFocus: Boolean,
+        promptShowing: Boolean,
+        loadError: String?,
+        unlockError: String?,
+    ): Boolean = locked && promptOnLoad && !declined && hasAccess && hasWindowFocus &&
+        !promptShowing && loadError == null && unlockError == null
+
+    fun shouldShowUnlockButton(
+        declined: Boolean,
+        loadError: String?,
+        unlockError: String?,
+    ): Boolean = declined || loadError != null || unlockError != null
+}
+
+/**
  * What the screens show and do. [MainActivity] is the real one; debug builds
  * have a preview with sample accounts and no vault (CodesPreviewActivity).
  */
 interface CodesHost {
     val access: VaultController
     val locked: Boolean
+    val declined: Boolean get() = false
+    val unlockError: String? get() = null
     val snapshot: Vault.Snapshot?
     val loadError: String?
     val syncStatus: LayerClient.SyncStatus?
@@ -162,7 +188,16 @@ private val ColumnMax = 560.dp
 fun CodesApp(act: CodesHost, dark: Boolean = isSystemInDarkTheme()) {
     LayerTheme(dark) {
         Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
-            if (act.locked) LockScreen { act.unlock() } else Codes(act)
+            if (act.locked) {
+                LockScreen(
+                    declined = act.declined,
+                    loadError = act.loadError,
+                    unlockError = act.unlockError,
+                    onUnlock = { act.unlock() },
+                )
+            } else {
+                Codes(act)
+            }
         }
     }
 }
@@ -177,7 +212,14 @@ private fun HeroIcon(@DrawableRes icon: Int) = Box(
 }
 
 @Composable
-private fun LockScreen(onUnlock: () -> Unit) {
+private fun LockScreen(
+    declined: Boolean,
+    loadError: String?,
+    unlockError: String?,
+    onUnlock: () -> Unit,
+) {
+    val error = loadError ?: unlockError
+    val showUnlockButton = CodesLockPolicy.shouldShowUnlockButton(declined, loadError, unlockError)
     Column(
         Modifier.fillMaxSize().safeDrawingPadding().verticalScroll(rememberScrollState()).padding(32.dp),
         verticalArrangement = Arrangement.Center,
@@ -185,9 +227,41 @@ private fun LockScreen(onUnlock: () -> Unit) {
     ) {
         HeroIcon(LayerIcons.Lock)
         Spacer(Modifier.height(24.dp))
-        Text("Codes is locked", style = MaterialTheme.typography.headlineSmall, textAlign = TextAlign.Center, modifier = Modifier.semantics { heading() })
-        Spacer(Modifier.height(24.dp))
-        Button(onClick = onUnlock, shape = PillShape, modifier = Modifier.widthIn(min = 160.dp).heightIn(min = TouchMin)) { Text("Unlock") }
+        if (!showUnlockButton) {
+            Text(
+                "Unlocking…",
+                style = MaterialTheme.typography.headlineSmall,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.semantics { heading() },
+            )
+            Spacer(Modifier.height(20.dp))
+            CircularProgressIndicator(
+                modifier = Modifier.size(24.dp),
+                strokeWidth = 2.5.dp,
+            )
+        } else {
+            Text(
+                "Codes is locked",
+                style = MaterialTheme.typography.headlineSmall,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.semantics { heading() },
+            )
+            if (error != null) {
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    error,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.error,
+                    textAlign = TextAlign.Center,
+                )
+            }
+            Spacer(Modifier.height(24.dp))
+            Button(
+                onClick = onUnlock,
+                shape = PillShape,
+                modifier = Modifier.widthIn(min = 160.dp).heightIn(min = TouchMin),
+            ) { Text("Unlock") }
+        }
     }
 }
 

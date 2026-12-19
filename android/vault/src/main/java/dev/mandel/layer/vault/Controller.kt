@@ -201,7 +201,12 @@ class VaultController(
      * prompt is up gets the vault from that same prompt. [then] gets the
      * key, or null when this phone still has no wrap. Codes' startup unlock.
      */
-    fun open(others: ((Map<String, ByteArray>) -> Unit)? = null, onCancel: () -> Unit = {}, then: (ByteArray?) -> Unit) {
+    fun open(
+        others: ((Map<String, ByteArray>) -> Unit)? = null,
+        onCancel: () -> Unit = {},
+        onFail: (String) -> Unit = message,
+        then: (ByteArray?) -> Unit,
+    ) {
         session.key()?.let { return then(it) }
         prompt.unlock(use = { id ->
             val o = opener.open(id, others != null) ?: return@unlock then(null)
@@ -209,7 +214,7 @@ class VaultController(
             if (state.asking == null || state.wanted != null) access?.let { state.asking = nextAsking(it) }
             if (others != null && o.others.isNotEmpty()) others(o.others)
             then(o.key)
-        }, onFail = message, onCancel = onCancel)
+        }, onFail = onFail, onCancel = onCancel)
     }
 
     fun unlock() = withKey { }

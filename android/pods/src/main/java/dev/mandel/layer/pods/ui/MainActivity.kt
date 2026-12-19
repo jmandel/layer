@@ -1,9 +1,12 @@
 package dev.mandel.layer.pods.ui
 
+import android.Manifest
 import android.app.SearchManager
 import android.content.ActivityNotFoundException
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -14,6 +17,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.core.content.ContextCompat
 import dev.mandel.layer.client.LayerSession
 import dev.mandel.layer.pods.BuildConfig
 import dev.mandel.layer.pods.model.LibraryExportFormat
@@ -42,15 +46,31 @@ class MainActivity : ComponentActivity() {
     }
     private val saveOpml = registerForActivityResult(ActivityResultContracts.CreateDocument("text/x-opml")) { saveExport(it) }
     private val saveBackup = registerForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { saveExport(it) }
+    private val requestNotificationPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         controller = PodsController.from(this)
         session = runCatching { controller.attachSession(this) }.getOrNull()?.also { lifecycle.addObserver(it) }
-        if (savedInstanceState == null) handle(intent)
+        if (savedInstanceState == null) {
+            handle(intent)
+            requestNotificationsOnceIfNeeded()
+        }
         debugImport()
         setContent { PodsTheme { PodsRoot(this) } }
+    }
+
+    /** Ask once on Android 13+ so lock-screen & shade media controls appear cleanly. */
+    private fun requestNotificationsOnceIfNeeded() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED) {
+            return
+        }
+        val prefs = getSharedPreferences("pods_ui_prefs", MODE_PRIVATE)
+        if (prefs.getBoolean("notif_permission_requested", false)) return
+        prefs.edit().putBoolean("notif_permission_requested", true).apply()
+        runCatching { requestNotificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS) }
     }
 
     override fun onResume() {

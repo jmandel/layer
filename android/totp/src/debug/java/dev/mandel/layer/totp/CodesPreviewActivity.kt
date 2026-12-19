@@ -34,6 +34,8 @@ import java.time.ZoneId
 class CodesPreviewActivity : FragmentActivity(), CodesHost {
     override lateinit var access: VaultController
     override var locked by mutableStateOf(false)
+    override var declined by mutableStateOf(false)
+    override var unlockError by mutableStateOf<String?>(null)
     override var snapshot by mutableStateOf<Vault.Snapshot?>(null)
     override val loadError: String? = null
     override val syncStatus: LayerClient.SyncStatus? = null
@@ -70,7 +72,8 @@ class CodesPreviewActivity : FragmentActivity(), CodesHost {
             .associate { it.id to Suggest.record(null, now, ZoneId.systemDefault()) }
         snapshot = Vault.Snapshot(accounts, used.mapValues { listOf(it.value) }, used, access = vaultAccess)
         if (accounts.isNotEmpty()) deleted = listOf(sample("old", "Example Forum", "casey", 9) to now - 86_400_000L)
-        locked = state == "locked"
+        locked = state == "locked" || state == "unlocking"
+        declined = state == "locked"
         if (state == "devices") screen = MainActivity.Screen.Devices
         setContent { CodesApp(this, dark) }
     }

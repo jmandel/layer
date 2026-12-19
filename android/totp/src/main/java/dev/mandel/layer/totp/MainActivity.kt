@@ -65,6 +65,8 @@ class MainActivity : FragmentActivity(), CodesHost {
 
     // UI state, read by Compose.
     override var locked by mutableStateOf(!unlockedNow())
+    override var declined by mutableStateOf(false)
+    override var unlockError by mutableStateOf<String?>(null)
     override var snapshot by mutableStateOf<Vault.Snapshot?>(null)
     override var loadError by mutableStateOf<String?>(null)
     override var syncStatus by mutableStateOf<LayerClient.SyncStatus?>(null)
@@ -83,7 +85,6 @@ class MainActivity : FragmentActivity(), CodesHost {
     /** Keys of other vaults this phone holds (two phones made one apart), until the next sweep re-seals under the current one. */
     private var otherKeys: Map<String, ByteArray> = emptyMap()
     private var promptOnLoad = false
-    private var declined = false // the prompt was cancelled; don't re-open it until the next resume
     private var sweptThisUnlock = false
     private var sealFailed = false // a run failed: don't retry (and write again) until the next unlock
 
@@ -120,7 +121,7 @@ class MainActivity : FragmentActivity(), CodesHost {
                 otherKeys = emptyMap()
                 snapshot = snapshot?.let { s -> s.copy(accounts = s.accounts.map { if (it.sealed.isNotEmpty()) it.copy(secret = "") else it }) }
             },
-            requestUnlock = { unlock() },
+            requestUnlock = { maybeAutoUnlock() },
         )
         // From the layer app's "Waiting for you": that member's Allow dialog once unlocked.
         if (savedInstanceState == null) access.allowFrom(intent)
@@ -147,9 +148,15 @@ class MainActivity : FragmentActivity(), CodesHost {
         super.onResume()
         locked = !unlockedNow()
         declined = false
-        // The startup prompt opens once the vault's state is loaded (it decides which prompt).
+        unlockError = null
+        // The startup prompt opens once the vault's state is loaded and the window has focus.
         if (locked) promptOnLoad = true
         refresh()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) maybeAutoUnlock()
     }
 
     /** Layer syncs while Codes is on screen (see LayerSession); touches keep that going. */
@@ -162,6 +169,7 @@ class MainActivity : FragmentActivity(), CodesHost {
 
     override fun onStop() {
         super.onStop()
+        access.prompt.cancelIfShowing()
         CodesSession.stoppedAt = System.currentTimeMillis()
     }
 
@@ -172,25 +180,82 @@ class MainActivity : FragmentActivity(), CodesHost {
     }
 
     /**
-     * The lock screen's button, and the startup prompt. A phone with an
-     * identity always gets the identity prompt, in the vault or still
-     * waiting: an approval can land while it's up (the sync that brings the
+     * Trigger automatic biometric unlock once BOTH vault access metadata is loaded
+     * AND the activity window has focus (preventing Android 14–17 from dropping
+     * pre-focus prompts during cold start or fold/unfold transitions).
+     */
+    private fun maybeAutoUnlock() {
+        val a = access.access ?: return
+        if (CodesLockPolicy.shouldAutoUnlock(
+                locked = locked,
+                promptOnLoad = promptOnLoad,
+                declined = declined,
+                hasAccess = true,
+                hasWindowFocus = hasWindowFocus(),
+                promptShowing = access.prompt.isShowing,
+                loadError = loadError,
+                unlockError = unlockError,
+            )
+        ) {
+            promptOnLoad = false
+            launchUnlockPrompt()
+            return
+        }
+        val member = access.identity.exists && a.mine != null
+        // Allowed into the vault while the waiting screen was up: one prompt opens the codes.
+        if (!locked && member && CodesSession.key() == null && !declined && hasWindowFocus() && !access.prompt.isShowing) {
+            launchUnlockPrompt()
+        }
+    }
+
+    /**
+     * Explicit user tap on the lock screen's Unlock button (or a hidden code).
+     * Clears declined/error state immediately so the UI shows "Unlocking…", then
+     * launches the biometric prompt (or reloads first if access hasn't loaded yet).
+     */
+    override fun unlock() {
+        declined = false
+        unlockError = null
+        loadError = null
+        if (access.access == null) {
+            promptOnLoad = true
+            refresh()
+            return
+        }
+        promptOnLoad = false
+        launchUnlockPrompt()
+    }
+
+    /**
+     * A phone with an identity always gets the identity prompt, in the vault or
+     * still waiting: an approval can land while it's up (the sync that brings the
      * wrap runs once Codes is back on screen, often after this prompt has
      * opened), and what it opens is decided when it succeeds
      * (VaultController.open). Only a phone not set up gets the plain prompt.
      */
-    override fun unlock() {
-        if (access.access == null) { promptOnLoad = true; refresh(); return }
+    private fun launchUnlockPrompt() {
         if (access.identity.exists) {
-            access.open(others = { keys -> otherKeys = keys }, onCancel = { declined = true }) { key ->
+            access.open(
+                others = { keys -> otherKeys = keys },
+                onCancel = { declined = true },
+                onFail = { m -> unlockError = m; message = m },
+            ) { key ->
                 // No key: still waiting for access, so this was the plain unlock.
                 CodesSession.legacy = key == null
+                unlockError = null
+                declined = false
                 locked = false
                 refresh()
             }
         } else access.prompt.plain(
-            onOk = { CodesSession.legacy = true; locked = false; refresh() },
-            onFail = { m -> message = m },
+            onOk = {
+                CodesSession.legacy = true
+                unlockError = null
+                declined = false
+                locked = false
+                refresh()
+            },
+            onFail = { m -> unlockError = m; message = m },
             onCancel = { declined = true },
         )
     }
@@ -204,7 +269,7 @@ class MainActivity : FragmentActivity(), CodesHost {
                 again = false
                 runCatching { vault.load(access.identity.memberId, CodesSession.key()) }
                     .onSuccess { s -> main.post { loaded(s) } }
-                    .onFailure { e -> main.post { loadError = e.message } }
+                    .onFailure { e -> main.post { loadError = e.message ?: "Couldn't reach Layer" } }
                 runCatching { vault.deleted() }.onSuccess { d -> main.post { deleted = d } }
             } while (again)
             refreshing = false
@@ -219,13 +284,8 @@ class MainActivity : FragmentActivity(), CodesHost {
         loadError = null
         s.access?.let { access.afterLoad(it) }
         locked = !unlockedNow()
-        val a = s.access ?: return
-        val member = access.identity.exists && a.mine != null
-        when {
-            locked && promptOnLoad && !declined -> { promptOnLoad = false; unlock() }
-            // Allowed into the vault while the waiting screen was up: one prompt opens the codes.
-            !locked && member && CodesSession.key() == null && !declined -> unlock()
-        }
+        if (s.access == null) return
+        maybeAutoUnlock()
         val key = CodesSession.key() ?: return
         if (!sealFailed && (!sweptThisUnlock || s.unsealed > 0)) {
             sweptThisUnlock = true

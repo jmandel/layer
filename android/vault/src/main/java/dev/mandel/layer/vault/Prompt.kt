@@ -10,13 +10,69 @@ import androidx.fragment.app.FragmentActivity
 import javax.crypto.Cipher
 
 /**
+ * Pure state gate for [Prompt]: guarantees `isShowing` is always reset on
+ * authenticate() exceptions, completion, or activity-stop cancellation.
+ */
+internal class PromptGate(
+    private val onShowingChanged: ((Boolean) -> Unit)? = null,
+) {
+    var isShowing: Boolean = false
+        private set
+
+    fun begin(launch: () -> Unit, onLaunchFailure: (Throwable) -> Unit): Boolean {
+        if (isShowing) return false
+        setShowing(true)
+        return try {
+            launch()
+            true
+        } catch (t: Throwable) {
+            setShowing(false)
+            onLaunchFailure(t)
+            false
+        }
+    }
+
+    fun finish() {
+        setShowing(false)
+    }
+
+    fun cancel(cancelActive: () -> Unit): Boolean {
+        if (!isShowing) return false
+        setShowing(false)
+        runCatching { cancelActive() }
+        return true
+    }
+
+    private fun setShowing(value: Boolean) {
+        if (isShowing == value) return
+        isShowing = value
+        onShowingChanged?.invoke(value)
+    }
+}
+
+/**
  * The two prompts an app with a vault shows: setting up this phone (encrypt
  * a new identity) and unlocking (decrypt the identity, unwrap the vault key).
  * Both go through BiometricPrompt with a CryptoObject, so the Keystore key
  * works only for that one authenticated operation.
  */
 class Prompt(private val act: FragmentActivity, private val identity: Identity, private val texts: VaultTexts) {
-    private var showing = false
+    var onShowingChanged: ((Boolean) -> Unit)? = null
+    private val gate = PromptGate { onShowingChanged?.invoke(it) }
+    private var activePrompt: BiometricPrompt? = null
+
+    val isShowing: Boolean get() = gate.isShowing
+
+    /**
+     * Cancel any in-flight BiometricPrompt and reset [isShowing]. Call from
+     * `Activity.onStop()` (NOT `onPause()`, since the biometric system sheet
+     * pauses the host activity while it is displayed).
+     */
+    fun cancelIfShowing() {
+        val p = activePrompt
+        activePrompt = null
+        gate.cancel { p?.cancelAuthentication() }
+    }
 
     /**
      * One guard for every prompt this activity shows: a second BiometricPrompt
@@ -24,8 +80,7 @@ class Prompt(private val act: FragmentActivity, private val identity: Identity, 
      * so the first's result would reach the wrong handler.
      */
     private fun show(title: String, subtitle: String, cipher: Cipher?, onOk: (Cipher?) -> Unit, onFail: (String) -> Unit, onCancel: () -> Unit) {
-        if (showing) return
-        showing = true
+        if (gate.isShowing) return
         val info = BiometricPrompt.PromptInfo.Builder()
             .setTitle(title).setSubtitle(subtitle.ifEmpty { null })
             .setAllowedAuthenticators((if (cipher != null) BIOMETRIC_STRONG else BIOMETRIC_WEAK) or DEVICE_CREDENTIAL)
@@ -33,19 +88,30 @@ class Prompt(private val act: FragmentActivity, private val identity: Identity, 
             .build()
         val p = BiometricPrompt(act, ContextCompat.getMainExecutor(act), object : BiometricPrompt.AuthenticationCallback() {
             override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
-                showing = false
+                activePrompt = null
+                gate.finish()
                 val c = result.cryptoObject?.cipher
                 if (cipher != null && c == null) return onFail("No cipher from the prompt")
                 runCatching { onOk(c) }.onFailure { onFail(it.message ?: it.toString()) }
             }
 
             override fun onAuthenticationError(code: Int, msg: CharSequence) {
-                showing = false
+                activePrompt = null
+                gate.finish()
                 if (code != BiometricPrompt.ERROR_USER_CANCELED && code != BiometricPrompt.ERROR_NEGATIVE_BUTTON && code != BiometricPrompt.ERROR_CANCELED) onFail(msg.toString())
                 else onCancel()
             }
         })
-        if (cipher != null) p.authenticate(info, BiometricPrompt.CryptoObject(cipher)) else p.authenticate(info)
+        gate.begin(
+            launch = {
+                activePrompt = p
+                if (cipher != null) p.authenticate(info, BiometricPrompt.CryptoObject(cipher)) else p.authenticate(info)
+            },
+            onLaunchFailure = { e ->
+                activePrompt = null
+                onFail(e.message ?: e.toString())
+            },
+        )
     }
 
     /**
@@ -66,7 +132,7 @@ class Prompt(private val act: FragmentActivity, private val identity: Identity, 
      * unwraps what it needs; the identity is zeroed afterwards.
      */
     fun unlock(use: (ByteArray) -> Unit, onFail: (String) -> Unit, onCancel: () -> Unit = {}) {
-        if (showing) return // don't start a Keystore operation for a prompt that won't show
+        if (gate.isShowing) return // don't start a Keystore operation for a prompt that won't show
         val c = try {
             identity.decryptCipher()
         } catch (e: KeyPermanentlyInvalidatedException) {

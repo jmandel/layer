@@ -898,13 +898,13 @@ class PodsControllerImpl(
     // -------------------------------------------------------------------------
 
     override fun play(target: PlayTarget) {
-        play(target, startPositionOverrideMs = null, preferForegroundService = false)
+        play(target, startPositionOverrideMs = null, preferForegroundService = defaultPreferForegroundForPlayback())
     }
 
     internal fun play(
         target: PlayTarget,
         startPositionOverrideMs: Long? = null,
-        preferForegroundService: Boolean = false,
+        preferForegroundService: Boolean = defaultPreferForegroundForPlayback(),
     ) {
         val (optEp, optFeed) = resolveOptimisticTarget(target)
         val optChapters = optEp?.let { stateCache.getChapters(it.feedId, it.id) }?.takeIf { it.isNotEmpty() }
@@ -937,7 +937,7 @@ class PodsControllerImpl(
     }
 
     /** Explicit Play/Resume (H9): starts or resumes playback; never pauses if already playing. */
-    internal fun resumeOrPlay(preferForegroundService: Boolean = false) {
+    internal fun resumeOrPlay(preferForegroundService: Boolean = defaultPreferForegroundForPlayback()) {
         if (playbackCoordinator.shouldToggleToPause()) return
         val cur = playbackState.value
         val curEp = cur.episode
@@ -982,7 +982,7 @@ class PodsControllerImpl(
         play(
             target = PlayTarget.SpecificEpisode(feedId, episodeId),
             startPositionOverrideMs = clampedPos,
-            preferForegroundService = false,
+            preferForegroundService = defaultPreferForegroundForPlayback(),
         )
     }
 
@@ -1005,7 +1005,7 @@ class PodsControllerImpl(
             pause()
             return
         }
-        resumeOrPlay(preferForegroundService = false)
+        resumeOrPlay(preferForegroundService = defaultPreferForegroundForPlayback())
     }
 
     private fun resolveOptimisticTarget(target: PlayTarget): Pair<Episode?, Feed?> = when (target) {
@@ -1073,7 +1073,7 @@ class PodsControllerImpl(
         }
     }
 
-    private fun startPlaybackService(intent: Intent, preferForegroundService: Boolean = false) {
+    private fun startPlaybackService(intent: Intent, preferForegroundService: Boolean = defaultPreferForegroundForPlayback()) {
         if (preferForegroundService) {
             intent.putExtra(PodsPlaybackService.EXTRA_STARTED_FOREGROUND, true)
             ContextCompat.startForegroundService(context, intent)
@@ -2069,5 +2069,8 @@ class PodsControllerImpl(
                 canAutoRefresh = canAutoRefresh,
             )
         }
+
+        /** Always promote PodsPlaybackService to foreground on play/resume so screen-off audio is never muted or stopped. */
+        internal fun defaultPreferForegroundForPlayback(): Boolean = true
     }
 }
