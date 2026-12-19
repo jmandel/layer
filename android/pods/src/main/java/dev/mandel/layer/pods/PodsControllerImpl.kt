@@ -56,8 +56,10 @@ import dev.mandel.layer.pods.model.ShowDefaults
 import dev.mandel.layer.pods.model.ShowDefaultsSummary
 import dev.mandel.layer.pods.model.ShowDetailState
 import dev.mandel.layer.pods.model.SleepTimerPresets
+import dev.mandel.layer.pods.playback.PlaybackLoadStage
 import dev.mandel.layer.pods.playback.PlaybackSessionCoordinator
 import dev.mandel.layer.pods.playback.PodsPlaybackService
+import dev.mandel.layer.pods.playback.ShortcutPlayResolver
 import dev.mandel.layer.pods.refresh.RefreshEngine
 import dev.mandel.layer.pods.rss.AddShowBackend
 import dev.mandel.layer.pods.rss.AddShowService
@@ -876,14 +878,32 @@ class PodsControllerImpl(
     ) {
         val (optEp, optFeed) = resolveOptimisticTarget(target)
         val optChapters = optEp?.let { stateCache.getChapters(it.feedId, it.id) }?.takeIf { it.isNotEmpty() }
+        val initialStage = if (shouldOptimisticallyCheckFeed(target, optFeed)) {
+            PlaybackLoadStage.CHECKING_FEED
+        } else {
+            PlaybackLoadStage.CONNECTING
+        }
         val seq = playbackCoordinator.beginPlayRequest(
             episode = optEp,
             feed = optFeed,
             chapters = optChapters,
             startPositionOverrideMs = startPositionOverrideMs,
             alreadyReady = false,
+            initialStage = initialStage,
         )
         dispatchPlayToService(target, seq, startPositionOverrideMs, preferForegroundService)
+    }
+
+    private fun shouldOptimisticallyCheckFeed(target: PlayTarget, optFeed: Feed?): Boolean {
+        val feedId = ShortcutPlayResolver.feedIdForRefreshCheck(target) ?: return false
+        val feed = optFeed ?: return false
+        val prefs = (stateCache.getFeedPrefs(feedId) ?: FeedPrefs(feedId)).resolve(_showDefaults.value)
+        return ShortcutPlayResolver.shouldCheckFeed(
+            feed = feed,
+            prefs = prefs,
+            isOnline = refreshEngine.isNetworkAvailable(),
+            nowMs = System.currentTimeMillis(),
+        )
     }
 
     /** Explicit Play/Resume (H9): starts or resumes playback; never pauses if already playing. */

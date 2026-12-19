@@ -63,6 +63,7 @@ import dev.mandel.layer.pods.model.ShowDefaults
 import dev.mandel.layer.pods.refresh.RefreshEngine
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
@@ -100,6 +101,17 @@ class PodsPlaybackService : MediaLibraryService() {
     )
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val coordinator: PlaybackSessionCoordinator get() = app.controllerImpl.playbackCoordinator
+    @Volatile private var activeResolveJob: Job? = null
+
+    private val shortcutPlayBackend = object : ShortcutPlayResolver.Backend {
+        override fun getFeed(feedId: String): Feed? = app.repo.getFeed(feedId)
+        override fun getEffectiveFeedPrefs(feedId: String): EffectiveFeedPrefs = app.repo.getEffectiveFeedPrefs(feedId)
+        override fun isNetworkAvailable(): Boolean = app.refreshEngine.isNetworkAvailable()
+        override suspend fun refreshFeedConditional(feedId: String) {
+            app.refreshEngine.refreshSingleFeed(feedId, forceUnconditional = false)
+        }
+        override fun resolveLocalEpisode(target: PlayTarget): Episode? = resolveTargetEpisode(target)
+    }
 
     @Volatile private var currentEpisode: Episode? = null
     @Volatile private var currentFeed: Feed? = null
@@ -250,6 +262,8 @@ class PodsPlaybackService : MediaLibraryService() {
                 handleExternalPlayRequest()
             },
             onExternalPause = {
+                activeResolveJob?.cancel()
+                activeResolveJob = null
                 pendingExternalMediaId = null
                 pendingExternalStartPosMs = null
                 pendingExternalWantsPlay = false
@@ -442,6 +456,8 @@ class PodsPlaybackService : MediaLibraryService() {
         mediaLibrarySession = null
         exoPlayer.removeListener(playerListener)
         exoPlayer.release()
+        activeResolveJob?.cancel()
+        activeResolveJob = null
         serviceScope.cancel()
         ioExec.shutdown()
         libraryExec.shutdown()
@@ -477,6 +493,8 @@ class PodsPlaybackService : MediaLibraryService() {
      * cancels any in-flight connect/ad-cut probe if the episode hasn't reached STATE_READY yet.
      */
     fun pauseImmediately(seq: Long = coordinator.pauseImmediately()) = runOnMainImmediate {
+        activeResolveJob?.cancel()
+        activeResolveJob = null
         activePlaySeq = seq
         pendingExternalMediaId = null
         pendingExternalStartPosMs = null
@@ -529,7 +547,11 @@ class PodsPlaybackService : MediaLibraryService() {
         runOnMainImmediate {
             if (!coordinator.isRequestActive(seq)) return@runOnMainImmediate
             activePlaySeq = seq
-            loadStage = PlaybackLoadStage.CONNECTING
+            loadStage = if (coordinator.state.value.statusText == PlaybackLoadStage.CHECKING_FEED.statusText) {
+                PlaybackLoadStage.CHECKING_FEED
+            } else {
+                PlaybackLoadStage.CONNECTING
+            }
             if (::exoPlayer.isInitialized && exoPlayer.playbackState != Player.STATE_IDLE) {
                 if (!episodeReachedReady) {
                     exoPlayer.playWhenReady = false
@@ -543,9 +565,23 @@ class PodsPlaybackService : MediaLibraryService() {
                 }
             }
         }
-        ioExec.execute {
-            if (!coordinator.isRequestActive(seq)) return@execute
-            val ep = resolveTargetEpisode(target)
+        activeResolveJob?.cancel()
+        activeResolveJob = serviceScope.launch(Dispatchers.IO) {
+            if (!coordinator.isRequestActive(seq)) return@launch
+            val ep = ShortcutPlayResolver.resolve(
+                target = target,
+                backend = shortcutPlayBackend,
+                isRequestActive = { coordinator.isRequestActive(seq) },
+                onCheckingFeed = { feed ->
+                    coordinator.onCheckingFeed(seq, feed)
+                    main.post {
+                        if (activePlaySeq == seq && coordinator.isRequestActive(seq)) {
+                            loadStage = PlaybackLoadStage.CHECKING_FEED
+                        }
+                    }
+                },
+            )
+            if (!coordinator.isRequestActive(seq)) return@launch
             if (ep == null) {
                 Log.w(TAG, "No playable episode resolved for target $target")
                 main.post {
@@ -553,7 +589,13 @@ class PodsPlaybackService : MediaLibraryService() {
                         coordinator.pauseImmediately()
                     }
                 }
-                return@execute
+                return@launch
+            }
+            coordinator.onLoadStage(seq, PlaybackLoadStage.CONNECTING)
+            main.post {
+                if (activePlaySeq == seq && coordinator.isRequestActive(seq)) {
+                    loadStage = PlaybackLoadStage.CONNECTING
+                }
             }
             prepareResolvedEpisodeAsync(ep, seq, startPositionOverrideMs)
         }
@@ -758,6 +800,8 @@ class PodsPlaybackService : MediaLibraryService() {
 
     /** Dismisses the current playback session & clears mini-player state (P9). */
     fun clearSession(seq: Long = coordinator.clearSession()) = runOnMainImmediate {
+        activeResolveJob?.cancel()
+        activeResolveJob = null
         activePlaySeq = seq
         pendingExternalMediaId = null
         pendingExternalStartPosMs = null

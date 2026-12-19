@@ -395,8 +395,9 @@ object Fmt {
      * Time left has its own slot ([deckRemaining]).
      */
     fun deckSubtitle(p: PlaybackStateUi, activeChapterTitle: String? = p.currentChapterTitle): String {
-        val ep = p.episode ?: return ""
+        if (p.episode == null && p.feed == null) return ""
         if (loading(p)) return p.statusText?.takeIf { it.isNotBlank() } ?: if (p.isLoading) "Connecting…" else "Buffering…"
+        val ep = p.episode ?: return ""
         if (p.recentAdSkipActive) return "Skipped ad"
         if (!activeChapterTitle.isNullOrBlank()) return activeChapterTitle.trim()
         val show = p.feed?.title?.takeIf { it.isNotBlank() } ?: ep.showTitle

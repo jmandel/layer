@@ -156,7 +156,7 @@ fun PodsRoot(act: MainActivity) {
     val a = remember(act) { Actions(act, clearFocus = { focusManager.clearFocus() }) { view.performHapticFeedback(HapticFeedbackConstants.CONFIRM) } }
     // Root only cares whether something is loaded (and errors), not every position tick.
     val pb = c.playbackState.collectAsState()
-    val hasEpisode by remember { derivedStateOf { pb.value.episode != null } }
+    val hasEpisode by remember { derivedStateOf { pb.value.episode != null || (pb.value.isLoading && pb.value.feed != null) } }
     val playbackError by remember { derivedStateOf { pb.value.error } }
     val downloads = c.downloadsState.collectAsState()
     val hasDownloads by remember { derivedStateOf { downloads.value.hasActivity } }

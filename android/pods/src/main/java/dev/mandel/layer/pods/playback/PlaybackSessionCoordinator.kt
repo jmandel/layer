@@ -17,6 +17,7 @@ import java.util.concurrent.atomic.AtomicLong
  */
 enum class PlaybackLoadStage(val statusText: String?) {
     IDLE(null),
+    CHECKING_FEED("Checking for new episode…"),
     CONNECTING("Connecting…"),
     FETCHING_STREAM("Fetching stream…"),
     SCANNING_ADS("Scanning for ads…"),
@@ -83,12 +84,13 @@ class PlaybackSessionCoordinator {
         chapters: List<Chapter>? = null,
         startPositionOverrideMs: Long? = null,
         alreadyReady: Boolean = false,
+        initialStage: PlaybackLoadStage = PlaybackLoadStage.CONNECTING,
     ): Long = synchronized(lock) {
         val seq = requestSeq.incrementAndGet()
         activeSeq = seq
         playerAdoptedPlaySeq = if (alreadyReady) seq else 0L
         desiredPlaying = true
-        val stage = if (alreadyReady) PlaybackLoadStage.IDLE else PlaybackLoadStage.CONNECTING
+        val stage = if (alreadyReady) PlaybackLoadStage.IDLE else initialStage
         currentStage = stage
 
         _state.update { cur ->
@@ -119,16 +121,46 @@ class PlaybackSessionCoordinator {
                     error = null,
                 )
             } else {
+                val showChanged = feed != null && cur.feed?.id != feed.id && cur.episode?.feedId != feed.id
                 cur.copy(
+                    episode = if (showChanged) null else cur.episode,
+                    feed = feed ?: cur.feed,
                     isPlaying = true,
                     isBuffering = !alreadyReady,
                     isLoading = !alreadyReady,
                     statusText = stage.statusText,
+                    positionMs = if (showChanged) 0L else cur.positionMs,
+                    durationMs = if (showChanged) 0L else cur.durationMs,
+                    chapters = if (showChanged) emptyList() else cur.chapters,
                     error = null,
                 )
             }
         }
         seq
+    }
+
+    /**
+     * Publishes `"Checking for new episode…"` for [feed] while a bounded shortcut/widget refresh
+     * is in flight, keeping the show's artwork and title visible immediately in the Player Deck.
+     */
+    fun onCheckingFeed(seq: Long, feed: Feed) = synchronized(lock) {
+        if (!isRequestActive(seq)) return
+        currentStage = PlaybackLoadStage.CHECKING_FEED
+        _state.update { cur ->
+            val showChanged = cur.feed?.id != feed.id && cur.episode?.feedId != feed.id
+            cur.copy(
+                episode = if (showChanged) null else cur.episode,
+                feed = feed,
+                isPlaying = true,
+                isBuffering = true,
+                isLoading = true,
+                statusText = PlaybackLoadStage.CHECKING_FEED.statusText,
+                positionMs = if (showChanged) 0L else cur.positionMs,
+                durationMs = if (showChanged) 0L else cur.durationMs,
+                chapters = if (showChanged) emptyList() else cur.chapters,
+                error = null,
+            )
+        }
     }
 
     /**

@@ -173,7 +173,9 @@ private fun TextStyle.opticallyCentred(): TextStyle = copy(
  */
 @Composable
 fun MiniPlayer(a: Actions, p: PlaybackStateUi) {
-    val ep = p.episode ?: return
+    val ep = p.episode
+    val feed = p.feed
+    if (ep == null && (!p.isLoading || feed == null)) return
     // The live position is read only where it's drawn (hairline), or derived into words that change
     // once a minute or once a chapter, so the deck never recomposes per frame.
     val pos = rememberLivePosition(p)
@@ -190,7 +192,9 @@ fun MiniPlayer(a: Actions, p: PlaybackStateUi) {
     val sleeping = p.sleepTimerRemainingMs != null
     val sleepLeft = Fmt.sleepCountdown(p.sleepTimerRemainingMs)
     val subtitle = Fmt.deckSubtitle(p, chapter)
-    val show = p.feed?.title ?: ep.showTitle
+    val show = feed?.title ?: ep?.showTitle.orEmpty()
+    val title = ep?.title?.takeIf { it.isNotBlank() } ?: show
+    val artUrl = ep?.imageUrl?.takeIf { it.isNotBlank() } ?: feed?.imageUrl.orEmpty()
     val fontScale = LocalDensity.current.fontScale
 
     Surface(color = MaterialTheme.colorScheme.surfaceContainer) {
@@ -201,7 +205,7 @@ fun MiniPlayer(a: Actions, p: PlaybackStateUi) {
                 BoxWithConstraints(Modifier.widthIn(max = DockMaxWidth).fillMaxWidth()) {
                     val m = DeckMetrics.of(maxWidth.value)
                     Column(Modifier.fillMaxWidth().padding(top = 8.dp, bottom = 6.dp)) {
-                        DeckInfo(a, ep, show, p.feed?.imageUrl, subtitle, remaining, loading, skippedAd)
+                        DeckInfo(a, title, artUrl, show, feed?.imageUrl, subtitle, remaining, loading, skippedAd, canOpenPlayer = ep != null)
                         Spacer(Modifier.height(2.dp))
                         Row(Modifier.fillMaxWidth().height(ControlsHeight), verticalAlignment = Alignment.CenterVertically) {
                             Box(Modifier.weight(1f).fillMaxHeight(), contentAlignment = Alignment.CenterStart) {
@@ -233,18 +237,27 @@ fun MiniPlayer(a: Actions, p: PlaybackStateUi) {
  */
 @Composable
 private fun DeckInfo(
-    a: Actions, ep: Episode, show: String, showArt: String?, subtitle: String, remaining: String, loading: Boolean, skippedAd: Boolean,
+    a: Actions,
+    title: String,
+    artUrl: String,
+    show: String,
+    showArt: String?,
+    subtitle: String,
+    remaining: String,
+    loading: Boolean,
+    skippedAd: Boolean,
+    canOpenPlayer: Boolean,
 ) = Row(
     Modifier.fillMaxWidth().padding(horizontal = 4.dp).clip(RoundedCornerShape(12.dp))
-        .clickable(role = Role.Button, onClickLabel = "Open player") { a.vm.overlay = Overlay.Player }
+        .clickable(enabled = canOpenPlayer, role = Role.Button, onClickLabel = "Open player") { a.vm.overlay = Overlay.Player }
         .heightIn(min = 52.dp).padding(horizontal = DeckEdge - 4.dp, vertical = 2.dp),
     verticalAlignment = Alignment.CenterVertically,
 ) {
-    Artwork(ep.imageUrl, show, Modifier.size(48.dp), shape = RoundedCornerShape(10.dp), fallbackUrl = showArt)
+    Artwork(artUrl, show, Modifier.size(48.dp), shape = RoundedCornerShape(10.dp), fallbackUrl = showArt)
     Spacer(Modifier.width(12.dp))
     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
         Text(
-            ep.title, style = MaterialTheme.typography.titleSmall.copy(fontSize = 15.sp, lineHeight = 20.sp).opticallyCentred(),
+            title, style = MaterialTheme.typography.titleSmall.copy(fontSize = 15.sp, lineHeight = 20.sp).opticallyCentred(),
             fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis,
         )
         Text(
