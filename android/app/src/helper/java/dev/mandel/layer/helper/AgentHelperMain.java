@@ -293,10 +293,13 @@ public final class AgentHelperMain {
 
         Thread stdoutPump = new Thread(() -> pumpStream(proc.getInputStream(), FRAME_STDOUT, streamId, out, writeLock), "helper-out");
         Thread stderrPump = new Thread(() -> pumpStream(proc.getErrorStream(), FRAME_STDERR, streamId, out, writeLock), "helper-err");
+        stdoutPump.setDaemon(true);
+        stderrPump.setDaemon(true);
         stdoutPump.start();
         stderrPump.start();
 
         AtomicBoolean procDone = new AtomicBoolean(false);
+        AtomicBoolean cancelled = new AtomicBoolean(false);
         Thread stdinPump = new Thread(() -> {
             long written = 0;
             try (OutputStream procIn = proc.getOutputStream()) {
@@ -321,6 +324,7 @@ public final class AgentHelperMain {
                         break;
                     } else if (f.type == FRAME_CANCEL) {
                         if (maxStdinBytes < 0 || written < maxStdinBytes) {
+                            cancelled.set(true);
                             proc.destroyForcibly();
                         }
                         break;
@@ -328,6 +332,7 @@ public final class AgentHelperMain {
                 }
             } catch (IOException e) {
                 if (!procDone.get() && (maxStdinBytes < 0 || written < maxStdinBytes)) {
+                    cancelled.set(true);
                     proc.destroyForcibly();
                 }
             }
@@ -339,12 +344,23 @@ public final class AgentHelperMain {
         try {
             exitCode = proc.waitFor();
         } catch (InterruptedException e) {
+            cancelled.set(true);
             proc.destroyForcibly();
             exitCode = 130;
         }
         procDone.set(true);
-        try { stdoutPump.join(5000); } catch (InterruptedException ignored) {}
-        try { stderrPump.join(5000); } catch (InterruptedException ignored) {}
+        if (cancelled.get()) {
+            // Descendants (e.g. under dash or mksh) may still hold stdout/stderr FDs open after
+            // destroying the shell process; close our pipe ends and bound the join so cancel
+            // returns FRAME_CLOSE promptly instead of blocking for 5s+5s.
+            try { proc.getInputStream().close(); } catch (IOException ignored) {}
+            try { proc.getErrorStream().close(); } catch (IOException ignored) {}
+            stdoutPump.interrupt();
+            stderrPump.interrupt();
+        }
+        long joinMs = cancelled.get() ? 200 : 5000;
+        try { stdoutPump.join(joinMs); } catch (InterruptedException ignored) {}
+        try { stderrPump.join(joinMs); } catch (InterruptedException ignored) {}
         sendClose(out, writeLock, streamId, exitCode, "");
     }
 
