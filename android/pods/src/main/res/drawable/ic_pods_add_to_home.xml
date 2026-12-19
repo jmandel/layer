@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Add to home screen (24x24 2dp rounded, docs/VISUAL_LANGUAGE.md §7). -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:fillColor="@android:color/transparent"
+        android:strokeColor="#FF000000"
+        android:strokeWidth="2"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M8 5 V4 Q8 3 9 3 H18 Q19 3 19 4 V20 Q19 21 18 21 H9 Q8 21 8 20 V19 M4 16 L13 7 M8 7 H13 V12" />
+</vector>

@@ -17,10 +17,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.OfflineBolt
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -135,8 +132,8 @@ fun CachePill(p: PredictionsState, modifier: Modifier = Modifier, short: Boolean
             verticalAlignment = Alignment.CenterVertically,
         ) {
             if (s.isRunning) CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)
-            else Icon(
-                Icons.Rounded.OfflineBolt, null, Modifier.size(18.dp),
+            else PodsIcon(
+                PodsIcons.OfflineBolt, null, Modifier.size(18.dp),
                 tint = if (s.enabled) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant,
             )
             Spacer(Modifier.width(6.dp))

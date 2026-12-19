@@ -44,21 +44,11 @@ import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.ArrowBack
-import androidx.compose.material.icons.automirrored.rounded.Sort
-import androidx.compose.material.icons.automirrored.rounded.ViewList
-import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.Check
-import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.GridView
-import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
-import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -176,8 +166,8 @@ fun HomeScreen(a: Actions, bottom: PaddingValues, detail: Screen? = null) {
                 onClick = { a.tick(); a.appSettings() },
                 modifier = Modifier.size(48.dp),
             ) {
-                Icon(
-                    Icons.Rounded.Settings,
+                PodsIcon(
+                    PodsIcons.Settings,
                     contentDescription = "Settings and feeds",
                     tint = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -299,8 +289,8 @@ private fun RowScope.TabControls(a: Actions, home: HomeState, p: PredictionsStat
                     { if (it != home.viewMode) { a.tick(); a.c.setFeedViewMode(it) } },
                     label = { it.label }, compact = true,
                 ) { m, sel ->
-                    Icon(
-                        if (m == FeedViewMode.TILES) Icons.Rounded.GridView else Icons.AutoMirrored.Rounded.ViewList,
+                    PodsIcon(
+                        if (m == FeedViewMode.TILES) PodsIcons.GridView else PodsIcons.ViewList,
                         null, Modifier.size(20.dp),
                         tint = if (sel) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -319,7 +309,7 @@ private fun AddShowButton(onClick: () -> Unit) = Box(
     contentAlignment = Alignment.Center,
 ) {
     Box(Modifier.size(42.dp).background(MaterialTheme.colorScheme.surfaceContainerHigh, CircleShape), contentAlignment = Alignment.Center) {
-        Icon(Icons.Rounded.Add, "Add show", Modifier.size(20.dp), tint = MaterialTheme.colorScheme.primary)
+        PodsIcon(PodsIcons.Add, "Add show", Modifier.size(20.dp), tint = MaterialTheme.colorScheme.primary)
     }
 }
 
@@ -387,7 +377,7 @@ private fun SortChip(mode: FeedSortMode, modifier: Modifier = Modifier, onSort: 
                     .padding(start = 12.dp, end = 14.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Icon(Icons.AutoMirrored.Rounded.Sort, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                PodsIcon(PodsIcons.Sort, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
                 Spacer(Modifier.width(6.dp))
                 Text(
                     mode.label, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurface,
@@ -398,7 +388,7 @@ private fun SortChip(mode: FeedSortMode, modifier: Modifier = Modifier, onSort: 
         DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
             for (m in FeedSortMode.entries) DropdownMenuItem(
                 text = { Text(Fmt.sortName(m)) },
-                leadingIcon = { if (m == mode) Icon(Icons.Rounded.Check, null) else Spacer(Modifier.size(24.dp)) },
+                leadingIcon = { if (m == mode) PodsIcon(PodsIcons.Check, null) else Spacer(Modifier.size(24.dp)) },
                 onClick = { open = false; if (m != mode) onSort(m) },
             )
         }
@@ -607,7 +597,7 @@ private fun AccessCard(a: Actions, modifier: Modifier) = OutlinedCard(modifier.f
             },
             modifier = Modifier.size(48.dp),
         ) {
-            Icon(Icons.Rounded.Close, "Dismiss", tint = MaterialTheme.colorScheme.onSurfaceVariant)
+            PodsIcon(PodsIcons.Close, "Dismiss", tint = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
 }
@@ -642,7 +632,7 @@ private fun SearchList(a: Actions, r: SearchResults, home: HomeState, now: Long,
                 TwoLineRow(
                     title = "Add a show", subtitle = "Find \"${r.query.trim()}\"",
                     onClick = { a.addShow(a.vm.query.trim()) },
-                    leading = { IconTile(Icons.Rounded.Add, it) },
+                    leading = { IconTile(PodsIcons.Add, it) },
                 )
             }
         }
@@ -674,7 +664,7 @@ fun ArchivedScreen(a: Actions, bottom: PaddingValues, detail: Screen? = null) {
     val now = rememberMinute()
     Column(Modifier.fillMaxSize()) {
         Row(Modifier.statusBarsPadding().padding(horizontal = 4.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-            IconButton(onClick = { a.vm.back() }) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, "Back") }
+            IconButton(onClick = { a.vm.back() }) { PodsIcon(PodsIcons.ArrowBack, "Back") }
             Text("Archived", style = MaterialTheme.typography.titleLarge)
         }
         if (archived.isEmpty()) {

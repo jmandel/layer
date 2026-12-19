@@ -1,5 +1,6 @@
 package dev.mandel.layer.pods.ui
 
+import androidx.annotation.DrawableRes
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
@@ -22,21 +23,9 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.ArrowBack
-import androidx.compose.material.icons.rounded.CheckCircle
-import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.Delete
-import androidx.compose.material.icons.rounded.Download
-import androidx.compose.material.icons.rounded.Pause
-import androidx.compose.material.icons.rounded.PlayArrow
-import androidx.compose.material.icons.rounded.PushPin
-import androidx.compose.material.icons.rounded.RadioButtonUnchecked
-import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -54,7 +43,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -137,7 +125,7 @@ private fun TopBar(a: Actions, feedId: String, episodeId: String, s: EpisodeDeta
         Modifier.fillMaxWidth().padding(start = if (showBack) 4.dp else 10.dp, end = 12.dp, top = 4.dp, bottom = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        if (showBack) IconButton(onClick = { a.vm.back() }) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, "Back") }
+        if (showBack) IconButton(onClick = { a.vm.back() }) { PodsIcon(PodsIcons.ArrowBack, "Back") }
         val title = s?.feed?.title?.takeIf { it.isNotBlank() } ?: s?.episode?.showTitle.orEmpty()
         Row(
             Modifier.weight(1f).heightIn(min = 48.dp).clip(RoundedCornerShape(12.dp))
@@ -266,7 +254,7 @@ private fun ActionRow(a: Actions, ep: Episode, current: Boolean, playing: Boolea
             onClick = onPlayPause, modifier = Modifier.weight(1f).heightIn(min = 56.dp),
             contentPadding = if (tight) PaddingValues(start = 10.dp, end = 14.dp) else PaddingValues(start = 16.dp, end = 20.dp),
         ) {
-            Icon(if (playing) Icons.Rounded.Pause else Icons.Rounded.PlayArrow, null, Modifier.size(26.dp))
+            PodsIcon(if (playing) PodsIcons.Pause else PodsIcons.PlayArrow, null, Modifier.size(26.dp))
             Spacer(Modifier.width(if (tight) 6.dp else 8.dp))
             val label = Fmt.playLabel(ep, current, playing)
             val extra = when {
@@ -279,8 +267,8 @@ private fun ActionRow(a: Actions, ep: Episode, current: Boolean, playing: Boolea
         }
         Spacer(Modifier.width(8.dp))
         DownloadAction(a, ep, pair, tile)
-        if (ep.played) ActionTile(Icons.Rounded.RadioButtonUnchecked, "Unplayed", tile) { a.markPlayed(ep, false) }
-        else ActionTile(Icons.Rounded.CheckCircle, "Played", tile) { a.markPlayed(ep, true) }
+        if (ep.played) ActionTile(PodsIcons.RadioButtonUnchecked, "Unplayed", tile) { a.markPlayed(ep, false) }
+        else ActionTile(PodsIcons.CheckCircle, "Played", tile) { a.markPlayed(ep, true) }
     }
 }
 
@@ -290,20 +278,20 @@ private fun DownloadAction(a: Actions, ep: Episode, pair: List<Pair<String, Stri
     when {
         ep.downloadState == DownloadState.DOWNLOADING || ep.downloadState == DownloadState.QUEUED ->
             ActionTile(
-                Icons.Rounded.Close, if (ep.downloadState == DownloadState.QUEUED) "Queued" else Fmt.percent(ep.downloadProgress), tile, "Cancel download",
+                PodsIcons.Close, if (ep.downloadState == DownloadState.QUEUED) "Queued" else Fmt.percent(ep.downloadProgress), tile, "Cancel download",
                 ring = { DownloadRing(ep.downloadState, ep.downloadProgress, Modifier.size(36.dp)) },
             ) { a.cancelDownload(ep) }
         ep.isAutoCached -> {
-            ActionTile(Icons.Rounded.PushPin, "Keep", tile, "Keep download, Smart Cache won't remove it") { a.pin(ep) }
-            ActionTile(Icons.Rounded.Delete, "Remove", tile, "Remove from cache") { a.deleteDownload(ep) }
+            ActionTile(PodsIcons.PushPin, "Keep", tile, "Keep download, Smart Cache won't remove it") { a.pin(ep) }
+            ActionTile(PodsIcons.Delete, "Remove", tile, "Remove from cache") { a.deleteDownload(ep) }
         }
         ep.downloadState == DownloadState.DOWNLOADED ->
-            ActionTile(Icons.Rounded.Delete, "Delete", tile, "Delete download") { a.deleteDownload(ep) }
+            ActionTile(PodsIcons.Delete, "Delete", tile, "Delete download") { a.deleteDownload(ep) }
         ep.downloadState == DownloadState.FAILED ->
-            ActionTile(Icons.Rounded.Refresh, "Retry", tile, "Retry download", tint = MaterialTheme.colorScheme.error) {
+            ActionTile(PodsIcons.Refresh, "Retry", tile, "Retry download", tint = MaterialTheme.colorScheme.error) {
                 a.tick(); a.c.retryDownload(ep.feedId, ep.id)
             }
-        else -> ActionTile(Icons.Rounded.Download, if (ep.fileSizeBytes > 0) Fmt.bytes(ep.fileSizeBytes) else "Download", tile, "Download") {
+        else -> ActionTile(PodsIcons.Download, if (ep.fileSizeBytes > 0) Fmt.bytes(ep.fileSizeBytes) else "Download", tile, "Download") {
             a.tick(); a.c.enqueueDownloads(pair); a.snack("Downloading…")
         }
     }
@@ -312,7 +300,7 @@ private fun DownloadAction(a: Actions, ep: Episode, pair: List<Pair<String, Stri
 /** An icon in a tonal disc over a short label: at least [width] wide, comfortably over 48 dp tall. */
 @Composable
 private fun ActionTile(
-    icon: ImageVector, label: String, width: Dp, description: String = label,
+    @DrawableRes icon: Int, label: String, width: Dp, description: String = label,
     tint: Color = MaterialTheme.colorScheme.onSecondaryContainer,
     /** Drawn round the icon, inside the disc (download progress). */
     ring: (@Composable () -> Unit)? = null,
@@ -327,7 +315,7 @@ private fun ActionTile(
     ) {
         Box(Modifier.size(40.dp).clip(CircleShape).background(MaterialTheme.colorScheme.secondaryContainer), contentAlignment = Alignment.Center) {
             ring?.invoke()
-            Icon(icon, null, Modifier.size(22.dp), tint = tint)
+            PodsIcon(icon, null, Modifier.size(22.dp), tint = tint)
         }
         Spacer(Modifier.height(2.dp))
         Text(label, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)

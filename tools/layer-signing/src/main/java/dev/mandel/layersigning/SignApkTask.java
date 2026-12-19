@@ -110,8 +110,11 @@ public abstract class SignApkTask extends DefaultTask {
 
         getTransformationRequest().get().submit(this, artifact -> {
             File src = new File(artifact.getOutputFile());
-            File dst = outDir.resolve(src.getName()).toFile();
-            File tmp = outDir.resolve(src.getName() + ".signing").toFile();
+            String outName = src.getName().endsWith("-unsigned.apk")
+                    ? src.getName().substring(0, src.getName().length() - "-unsigned.apk".length()) + ".apk"
+                    : src.getName();
+            File dst = outDir.resolve(outName).toFile();
+            File tmp = outDir.resolve(outName + ".signing").toFile();
             try {
                 new ApkSigner.Builder(List.of(signer))
                         .setInputApk(src)

@@ -27,9 +27,6 @@ android {
     testOptions { unitTests.isReturnDefaultValues = true }
 
     sourceSets {
-        getByName("main") {
-            assets.srcDir(layout.buildDirectory.dir("generated/agentHelperAssets"))
-        }
         getByName("test") {
             java.srcDir("src/helper/java")
         }
@@ -41,7 +38,7 @@ val buildAgentHelperJar = tasks.register("buildAgentHelperJar") {
     val classesDir = layout.buildDirectory.dir("intermediates/agentHelperClasses")
     val outAssetsDir = layout.buildDirectory.dir("generated/agentHelperAssets")
     inputs.file(srcFile)
-    outputs.file(outAssetsDir.map { it.file("layer-agent-helper.jar") })
+    outputs.dir(outAssetsDir)
     doLast {
         val clsDir = classesDir.get().asFile
         val outDir = outAssetsDir.get().asFile
@@ -68,12 +65,7 @@ val buildAgentHelperJar = tasks.register("buildAgentHelperJar") {
     }
 }
 
-tasks.matching { it.name.startsWith("merge") && it.name.endsWith("Assets") }.configureEach {
-    dependsOn(buildAgentHelperJar)
-}
-tasks.matching { it.name.startsWith("generate") && it.name.endsWith("Assets") }.configureEach {
-    dependsOn(buildAgentHelperJar)
-}
+android.sourceSets.getByName("main").assets.srcDir(buildAgentHelperJar)
 
 kotlin {
     compilerOptions {
@@ -93,7 +85,6 @@ dependencies {
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.foundation:foundation")
     implementation("androidx.compose.material3:material3")
-    implementation("androidx.compose.material:material-icons-core")
     implementation("androidx.activity:activity-compose:1.9.2")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.6")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")

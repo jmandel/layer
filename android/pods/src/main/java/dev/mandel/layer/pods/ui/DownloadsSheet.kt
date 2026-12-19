@@ -20,17 +20,10 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.ChevronRight
-import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.Downloading
-import androidx.compose.material.icons.rounded.ErrorOutline
-import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
@@ -91,7 +84,7 @@ fun DownloadStatusStrip(a: Actions, modifier: Modifier = Modifier) {
             Modifier.widthIn(max = DockMaxWidth).fillMaxWidth().heightIn(min = 46.dp).padding(start = 16.dp, end = 9.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Icon(if (busy) Icons.Rounded.Downloading else Icons.Rounded.ErrorOutline, null, Modifier.size(18.dp), tint = tone)
+            PodsIcon(if (busy) PodsIcons.Downloading else PodsIcons.ErrorOutline, null, Modifier.size(18.dp), tint = tone)
             Spacer(Modifier.width(10.dp))
             // Two texts, so a long show name gives way and the percent never does.
             Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
@@ -103,7 +96,7 @@ fun DownloadStatusStrip(a: Actions, modifier: Modifier = Modifier) {
                 if (percent.isNotEmpty()) Text(" · $percent", style = style, color = words, maxLines = 1)
             }
             Spacer(Modifier.width(8.dp))
-            Icon(Icons.Rounded.ChevronRight, null, Modifier.size(20.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+            PodsIcon(PodsIcons.ChevronRight, null, Modifier.size(20.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
 }
@@ -211,7 +204,7 @@ private fun ActiveRow(a: Actions, item: DownloadQueueItem, modifier: Modifier) =
     },
 ) {
     IconButton(onClick = { a.tick(); a.c.cancelDownload(item.feedId, item.episodeId) }, modifier = Modifier.size(48.dp)) {
-        Icon(Icons.Rounded.Close, "Cancel download", tint = MaterialTheme.colorScheme.onSurfaceVariant)
+        PodsIcon(PodsIcons.Close, "Cancel download", tint = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
 
@@ -227,7 +220,7 @@ private fun QueuedRow(a: Actions, item: DownloadQueueItem, modifier: Modifier) =
     },
 ) {
     IconButton(onClick = { a.tick(); a.c.cancelDownload(item.feedId, item.episodeId) }, modifier = Modifier.size(48.dp)) {
-        Icon(Icons.Rounded.Close, "Remove from queue", tint = MaterialTheme.colorScheme.onSurfaceVariant)
+        PodsIcon(PodsIcons.Close, "Remove from queue", tint = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
 
@@ -243,10 +236,10 @@ private fun FailedRow(a: Actions, item: DownloadQueueItem, modifier: Modifier) =
     },
 ) {
     IconButton(onClick = { a.tick(); a.c.retryDownload(item.feedId, item.episodeId) }, modifier = Modifier.size(48.dp)) {
-        Icon(Icons.Rounded.Refresh, "Retry download", tint = MaterialTheme.colorScheme.primary)
+        PodsIcon(PodsIcons.Refresh, "Retry download", tint = MaterialTheme.colorScheme.primary)
     }
     IconButton(onClick = { a.tick(); a.c.dismissFailedDownload(item.feedId, item.episodeId) }, modifier = Modifier.size(48.dp)) {
-        Icon(Icons.Rounded.Close, "Dismiss failed download", tint = MaterialTheme.colorScheme.onSurfaceVariant)
+        PodsIcon(PodsIcons.Close, "Dismiss failed download", tint = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
 

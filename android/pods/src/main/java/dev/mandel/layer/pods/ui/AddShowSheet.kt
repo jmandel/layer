@@ -1,5 +1,6 @@
 package dev.mandel.layer.pods.ui
 
+import androidx.annotation.DrawableRes
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
@@ -28,18 +29,8 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.Archive
-import androidx.compose.material.icons.rounded.Check
-import androidx.compose.material.icons.rounded.Clear
-import androidx.compose.material.icons.rounded.ErrorOutline
-import androidx.compose.material.icons.rounded.Info
-import androidx.compose.material.icons.rounded.Link
-import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
@@ -62,7 +53,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.disabled
@@ -305,9 +295,9 @@ private fun AddShowField(m: AddShowModel, onGo: () -> Unit) {
         onValueChange = { m.edit(it) },
         modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp).focusRequester(focus),
         placeholder = { Text("Show name or address", maxLines = 1) },
-        leadingIcon = { Icon(if (m.input is AddShowInput.Url) Icons.Rounded.Link else Icons.Rounded.Search, null) },
+        leadingIcon = { PodsIcon(if (m.input is AddShowInput.Url) PodsIcons.Link else PodsIcons.Search, null) },
         trailingIcon = if (m.text.isEmpty()) null else ({
-            IconButton(onClick = { m.edit(""); focus.requestFocus() }) { Icon(Icons.Rounded.Clear, "Clear") }
+            IconButton(onClick = { m.edit(""); focus.requestFocus() }) { PodsIcon(PodsIcons.Clear, "Clear") }
         }),
         singleLine = true,
         shape = RoundedCornerShape(28.dp),
@@ -345,7 +335,7 @@ private fun NoticeBanner(message: String?) {
             shape = TileShape, modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 8.dp),
         ) {
             Row(Modifier.padding(horizontal = 16.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.Rounded.Info, null, Modifier.size(20.dp))
+                PodsIcon(PodsIcons.Info, null, Modifier.size(20.dp))
                 Spacer(Modifier.width(12.dp))
                 Text(
                     text, style = MaterialTheme.typography.bodyMedium,
@@ -370,7 +360,7 @@ private fun FailureBanner(failure: AddShowResult.Failure?, onSearch: (String) ->
         ) {
             Column(Modifier.padding(top = 12.dp, bottom = if (query == null) 12.dp else 0.dp)) {
                 Row(Modifier.padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Rounded.ErrorOutline, null, Modifier.size(20.dp))
+                    PodsIcon(PodsIcons.ErrorOutline, null, Modifier.size(20.dp))
                     Spacer(Modifier.width(12.dp))
                     Text(
                         f.message, style = MaterialTheme.typography.bodyMedium,
@@ -446,7 +436,7 @@ private fun AddressCard(address: String, enabled: Boolean = true, onClick: () ->
     modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
 ) {
     Row(Modifier.heightIn(min = 72.dp).padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
-        IconTile(Icons.Rounded.Link, Modifier.size(48.dp))
+        IconTile(PodsIcons.Link, Modifier.size(48.dp))
         Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f)) {
             Text("Check & add", style = MaterialTheme.typography.bodyLarge)
@@ -462,15 +452,15 @@ private fun AddressCard(address: String, enabled: Boolean = true, onClick: () ->
 
 /** Stands in for art on rows that aren't a show. */
 @Composable
-internal fun IconTile(icon: ImageVector, modifier: Modifier) = Box(
+internal fun IconTile(@DrawableRes icon: Int, modifier: Modifier) = Box(
     modifier.background(MaterialTheme.colorScheme.secondaryContainer, ArtShape), contentAlignment = Alignment.Center,
-) { Icon(icon, null, tint = MaterialTheme.colorScheme.onSecondaryContainer) }
+) { PodsIcon(icon, null, tint = MaterialTheme.colorScheme.onSecondaryContainer) }
 
 /** Only a glyph: the whole row or card is the target. */
 @Composable
 private fun AddGlyph() = Box(
     Modifier.size(40.dp).background(MaterialTheme.colorScheme.surfaceContainerHighest, CircleShape), contentAlignment = Alignment.Center,
-) { Icon(Icons.Rounded.Add, null, Modifier.size(20.dp), tint = MaterialTheme.colorScheme.primary) }
+) { PodsIcon(PodsIcons.Add, null, Modifier.size(20.dp), tint = MaterialTheme.colorScheme.primary) }
 
 @Composable
 private fun LibraryBadge(archived: Boolean) = Row(
@@ -478,7 +468,7 @@ private fun LibraryBadge(archived: Boolean) = Row(
     verticalAlignment = Alignment.CenterVertically,
 ) {
     val tint = MaterialTheme.colorScheme.onSecondaryContainer
-    Icon(if (archived) Icons.Rounded.Archive else Icons.Rounded.Check, null, Modifier.size(16.dp), tint = tint)
+    PodsIcon(if (archived) PodsIcons.Archive else PodsIcons.Check, null, Modifier.size(16.dp), tint = tint)
     Spacer(Modifier.width(4.dp))
     Text(if (archived) "Archived" else "Added", style = MaterialTheme.typography.labelMedium, color = tint, maxLines = 1)
 }

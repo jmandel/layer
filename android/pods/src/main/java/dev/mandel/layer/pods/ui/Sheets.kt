@@ -1,5 +1,6 @@
 package dev.mandel.layer.pods.ui
 
+import androidx.annotation.DrawableRes
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
@@ -18,41 +19,11 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.AddToHomeScreen
-import androidx.compose.material.icons.rounded.CheckCircle
-import androidx.compose.material.icons.rounded.ChevronRight
-import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.Delete
-import androidx.compose.material.icons.rounded.Downloading
-import androidx.compose.material.icons.rounded.ErrorOutline
-import androidx.compose.material.icons.rounded.DoNotDisturbOn
-import androidx.compose.material.icons.rounded.PushPin
-import androidx.compose.material.icons.rounded.Download
-import androidx.compose.material.icons.rounded.Pause
-import androidx.compose.material.icons.rounded.PlayArrow
-import androidx.compose.material.icons.rounded.Podcasts
-import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material.icons.rounded.Remove
-import androidx.compose.material.icons.rounded.RadioButtonUnchecked
-import androidx.compose.material.icons.rounded.SelectAll
-import androidx.compose.material.icons.rounded.Unarchive
-import androidx.compose.material.icons.rounded.Archive
-import androidx.compose.material.icons.rounded.CloudDone
-import androidx.compose.material.icons.rounded.CloudOff
-import androidx.compose.material.icons.rounded.FileOpen
-import androidx.compose.material.icons.rounded.FileUpload
-import androidx.compose.material.icons.rounded.OfflineBolt
-import androidx.compose.material.icons.rounded.Smartphone
-import androidx.compose.material.icons.rounded.Sync
-import androidx.compose.material.icons.rounded.SyncProblem
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.ListItemDefaults
@@ -82,7 +53,6 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInParent
 import androidx.compose.ui.platform.LocalContext
@@ -94,7 +64,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Surface
@@ -111,12 +80,6 @@ import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.material.icons.automirrored.rounded.ArrowBack
-import androidx.compose.material.icons.rounded.ExpandLess
-import androidx.compose.material.icons.rounded.ExpandMore
-import androidx.compose.material.icons.rounded.Layers
-import androidx.compose.material.icons.rounded.Replay
-import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -151,15 +114,15 @@ import kotlinx.coroutines.withContext
 
 @Composable
 private fun SheetItem(
-    icon: ImageVector, title: String, detail: String? = null, tint: Color = Color.Unspecified,
+    @DrawableRes icon: Int, title: String, detail: String? = null, tint: Color = Color.Unspecified,
     /** It opens another page of the same sheet. */
     chevron: Boolean = false,
     onClick: () -> Unit,
 ) = ListItem(
     headlineContent = { Text(title, color = tint) },
     supportingContent = detail?.let { { Text(it) } },
-    leadingContent = { Icon(icon, null, tint = if (tint == Color.Unspecified) MaterialTheme.colorScheme.onSurfaceVariant else tint) },
-    trailingContent = if (chevron) ({ Icon(Icons.Rounded.ChevronRight, null, tint = MaterialTheme.colorScheme.onSurfaceVariant) }) else null,
+    leadingContent = { PodsIcon(icon, null, tint = if (tint == Color.Unspecified) MaterialTheme.colorScheme.onSurfaceVariant else tint) },
+    trailingContent = if (chevron) ({ PodsIcon(PodsIcons.ChevronRight, null, tint = MaterialTheme.colorScheme.onSurfaceVariant) }) else null,
     colors = ListItemDefaults.colors(containerColor = Color.Transparent),
     modifier = Modifier.clickable(onClick = onClick),
 )
@@ -208,35 +171,35 @@ fun EpisodeSheet(a: Actions, opened: Episode, fromShow: Boolean, predicted: Bool
             }
             HorizontalDivider(Modifier.padding(vertical = 4.dp))
             when {
-                current && (playback.isPlaying || playback.isLoading) -> SheetItem(Icons.Rounded.Pause, "Pause") { done { a.togglePlayPause() } }
-                ep.isInProgress -> SheetItem(Icons.Rounded.PlayArrow, "Resume", Fmt.left(ep)) { done { a.play(ep) } }
-                else -> SheetItem(Icons.Rounded.PlayArrow, "Play", Fmt.words(ep.effectiveDurationMs).ifEmpty { null }) { done { a.play(ep) } }
+                current && (playback.isPlaying || playback.isLoading) -> SheetItem(PodsIcons.Pause, "Pause") { done { a.togglePlayPause() } }
+                ep.isInProgress -> SheetItem(PodsIcons.PlayArrow, "Resume", Fmt.left(ep)) { done { a.play(ep) } }
+                else -> SheetItem(PodsIcons.PlayArrow, "Play", Fmt.words(ep.effectiveDurationMs).ifEmpty { null }) { done { a.play(ep) } }
             }
-            if (ep.isAutoCached) SheetItem(Icons.Rounded.PushPin, "Keep download", "Smart Cache saved this; keep it so it's never removed") {
+            if (ep.isAutoCached) SheetItem(PodsIcons.PushPin, "Keep download", "Smart Cache saved this; keep it so it's never removed") {
                 done { a.pin(ep) }
             }
             when (ep.downloadState) {
-                DownloadState.DOWNLOADED -> SheetItem(Icons.Rounded.Delete, if (ep.isAutoCached) "Remove from cache" else "Delete download", if (ep.fileSizeBytes > 0) Fmt.bytes(ep.fileSizeBytes) else null) {
+                DownloadState.DOWNLOADED -> SheetItem(PodsIcons.Delete, if (ep.isAutoCached) "Remove from cache" else "Delete download", if (ep.fileSizeBytes > 0) Fmt.bytes(ep.fileSizeBytes) else null) {
                     done { a.deleteDownload(ep) }
                 }
-                DownloadState.DOWNLOADING, DownloadState.QUEUED -> SheetItem(Icons.Rounded.Close, "Cancel download") { done { a.cancelDownload(ep) } }
-                DownloadState.FAILED -> SheetItem(Icons.Rounded.Refresh, "Retry download", if (ep.fileSizeBytes > 0) Fmt.bytes(ep.fileSizeBytes) else null) {
+                DownloadState.DOWNLOADING, DownloadState.QUEUED -> SheetItem(PodsIcons.Close, "Cancel download") { done { a.cancelDownload(ep) } }
+                DownloadState.FAILED -> SheetItem(PodsIcons.Refresh, "Retry download", if (ep.fileSizeBytes > 0) Fmt.bytes(ep.fileSizeBytes) else null) {
                     done { a.tick(); a.c.retryDownload(ep.feedId, ep.id) }
                 }
-                else -> SheetItem(Icons.Rounded.Download, "Download", if (ep.fileSizeBytes > 0) Fmt.bytes(ep.fileSizeBytes) else null) {
+                else -> SheetItem(PodsIcons.Download, "Download", if (ep.fileSizeBytes > 0) Fmt.bytes(ep.fileSizeBytes) else null) {
                     done { a.c.enqueueDownloads(pair); a.snack("Downloading…") }
                 }
             }
-            if (ep.played) SheetItem(Icons.Rounded.RadioButtonUnchecked, "Mark unplayed") { done { a.markPlayed(ep, false) } }
-            else SheetItem(Icons.Rounded.CheckCircle, "Mark played") {
+            if (ep.played) SheetItem(PodsIcons.RadioButtonUnchecked, "Mark unplayed") { done { a.markPlayed(ep, false) } }
+            else SheetItem(PodsIcons.CheckCircle, "Mark played") {
                 done { a.markPlayed(ep, true) }
             }
-            if (predicted) SheetItem(Icons.Rounded.DoNotDisturbOn, "Not now", "Hide it from For You; Pods learns from this") {
+            if (predicted) SheetItem(PodsIcons.DoNotDisturbOn, "Not now", "Hide it from For You; Pods learns from this") {
                 done { a.c.dismissPrediction(ep.feedId, ep.id); a.snack("Hidden from For You") }
             }
-            if (fromShow) SheetItem(Icons.Rounded.SelectAll, "Select") { done { a.vm.toggleSelect(ep.feedId, ep.id) } }
-            else SheetItem(Icons.Rounded.Podcasts, "Go to ${feed?.title ?: "show"}") { done { a.openShow(ep.feedId) } }
-            if (feed != null) SheetItem(Icons.Rounded.AddToHomeScreen, "Pin ${feed.title} to home screen", "One tap plays the latest episode") {
+            if (fromShow) SheetItem(PodsIcons.SelectAll, "Select") { done { a.vm.toggleSelect(ep.feedId, ep.id) } }
+            else SheetItem(PodsIcons.Podcasts, "Go to ${feed?.title ?: "show"}") { done { a.openShow(ep.feedId) } }
+            if (feed != null) SheetItem(PodsIcons.AddToHomeScreen, "Pin ${feed.title} to home screen", "One tap plays the latest episode") {
                 done { if (!PodsShortcuts.requestPin(ctx, feed)) a.snack("This launcher can't pin shortcuts") }
             }
         }
@@ -291,7 +254,7 @@ fun SettingsSheet(a: Actions, page: Overlay.SettingsPage) {
 private fun PageHeader(title: String, onBack: () -> Unit) = Row(
     Modifier.fillMaxWidth().padding(start = 12.dp, end = 24.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically,
 ) {
-    IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, "Back") }
+    IconButton(onClick = onBack) { PodsIcon(PodsIcons.ArrowBack, "Back") }
     Spacer(Modifier.width(4.dp))
     Text(title, style = MaterialTheme.typography.titleLarge)
 }
@@ -330,7 +293,7 @@ private fun ShowSettingsPage(a: Actions, feedId: String) {
             if (p != prefs) { a.tick(); prefs = p; a.c.updateFeedPrefs(p) }
         }
         HorizontalDivider(Modifier.padding(vertical = 8.dp))
-        SheetItem(Icons.Rounded.Layers, "Defaults for all shows", Fmt.showDefaultsSummaryLine(defaults), chevron = true) {
+        SheetItem(PodsIcons.Layers, "Defaults for all shows", Fmt.showDefaultsSummaryLine(defaults), chevron = true) {
             a.pushOverlay(Overlay.GlobalDefaults(fromFeedId = feedId))
         }
     }
@@ -438,8 +401,8 @@ private fun ThisShowContent(a: Actions, s: ShowDetailState, prefs: FeedPrefs, de
         supportingContent = if (advanced) null else ({
             Text("Fetch as ${prefs.userAgent.label} · Check right at release ${if (prefs.pinnedExactWake) "on" else "off"}")
         }),
-        leadingContent = { Icon(Icons.Rounded.Tune, null, tint = MaterialTheme.colorScheme.onSurfaceVariant) },
-        trailingContent = { Icon(if (advanced) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore, null, tint = MaterialTheme.colorScheme.onSurfaceVariant) },
+        leadingContent = { PodsIcon(PodsIcons.Tune, null, tint = MaterialTheme.colorScheme.onSurfaceVariant) },
+        trailingContent = { PodsIcon(if (advanced) PodsIcons.ExpandLess else PodsIcons.ExpandMore, null, tint = MaterialTheme.colorScheme.onSurfaceVariant) },
         colors = ListItemDefaults.colors(containerColor = Color.Transparent),
         modifier = Modifier.clickable(role = Role.Button, onClickLabel = if (advanced) "Collapse" else "Expand") { advanced = !advanced },
     )
@@ -467,18 +430,18 @@ private fun ThisShowContent(a: Actions, s: ShowDetailState, prefs: FeedPrefs, de
             )
         }
     }
-    SheetItem(Icons.Rounded.AddToHomeScreen, "Pin to home screen", "One tap plays the latest episode") {
+    SheetItem(PodsIcons.AddToHomeScreen, "Pin to home screen", "One tap plays the latest episode") {
         if (!PodsShortcuts.requestPin(ctx, s.feed)) a.snack("This launcher can't pin shortcuts")
         a.dismiss()
     }
-    if (s.feed.archived) SheetItem(Icons.Rounded.Unarchive, "Unarchive") { a.c.setFeedArchived(feedId, false); a.dismiss() }
-    else SheetItem(Icons.Rounded.Archive, "Archive", "Hide this show and stop checking for new episodes") {
+    if (s.feed.archived) SheetItem(PodsIcons.Unarchive, "Unarchive") { a.c.setFeedArchived(feedId, false); a.dismiss() }
+    else SheetItem(PodsIcons.Archive, "Archive", "Hide this show and stop checking for new episodes") {
         a.c.setFeedArchived(feedId, true)
         a.dismiss()
         a.vm.onFeedRemoved(feedId)
         a.snack("Archived ${s.feed.title}", "Undo") { a.c.setFeedArchived(feedId, false) }
     }
-    SheetItem(Icons.Rounded.Delete, "Unsubscribe", tint = MaterialTheme.colorScheme.error) {
+    SheetItem(PodsIcons.Delete, "Unsubscribe", tint = MaterialTheme.colorScheme.error) {
         a.c.unsubscribeFeed(feedId)
         a.dismiss()
         a.vm.onFeedRemoved(feedId)
@@ -544,7 +507,7 @@ private fun EpisodeDisplaySection(a: Actions, sample: Episode?, feedArt: String?
             )
             for ((label, on, toggle) in chips) FilterChip(
                 selected = on, onClick = { set(toggle(!on)) }, label = { Text(label) },
-                leadingIcon = if (on) ({ Icon(Icons.Rounded.Check, null, Modifier.size(FilterChipDefaults.IconSize)) }) else null,
+                leadingIcon = if (on) ({ PodsIcon(PodsIcons.Check, null, Modifier.size(FilterChipDefaults.IconSize)) }) else null,
             )
         }
     }
@@ -603,7 +566,7 @@ private fun SwitchRow(
     val scheme = MaterialTheme.colorScheme
     Switch(
         checked = checked, onCheckedChange = null,
-        thumbContent = if (checked) ({ Icon(Icons.Rounded.Check, null, Modifier.size(SwitchDefaults.IconSize)) }) else null,
+        thumbContent = if (checked) ({ PodsIcon(PodsIcons.Check, null, Modifier.size(SwitchDefaults.IconSize)) }) else null,
         colors = if (scope != Scope.INHERITED) SwitchDefaults.colors() else SwitchDefaults.colors(
             checkedThumbColor = scheme.onSurfaceVariant, checkedTrackColor = scheme.surfaceContainerHighest,
             checkedBorderColor = scheme.outline, checkedIconColor = scheme.surfaceContainerHighest,
@@ -614,18 +577,18 @@ private fun SwitchRow(
 
 /** A 40 dp tonal circle in a 48 dp target. */
 @Composable
-private fun CircleButton(icon: ImageVector, description: String, tint: Color, enabled: Boolean = true, onClick: () -> Unit) = Box(
+private fun CircleButton(@DrawableRes icon: Int, description: String, tint: Color, enabled: Boolean = true, onClick: () -> Unit) = Box(
     Modifier.size(48.dp).clip(CircleShape).clickable(enabled = enabled, role = Role.Button, onClick = onClick).alpha(if (enabled) 1f else 0.38f),
     contentAlignment = Alignment.Center,
 ) {
     Box(Modifier.size(40.dp).background(MaterialTheme.colorScheme.surfaceContainerHighest, CircleShape), contentAlignment = Alignment.Center) {
-        Icon(icon, description, Modifier.size(20.dp), tint = tint)
+        PodsIcon(icon, description, Modifier.size(20.dp), tint = tint)
     }
 }
 
 @Composable
 private fun ResetButton(setting: String, onReset: () -> Unit) =
-    CircleButton(Icons.Rounded.Replay, "Reset ${setting.lowercase()} to default", MaterialTheme.colorScheme.primary, onClick = onReset)
+    CircleButton(PodsIcons.Replay, "Reset ${setting.lowercase()} to default", MaterialTheme.colorScheme.primary, onClick = onReset)
 
 /** "− 3 + episodes", how many downloads to keep (1 to 50). */
 @Composable
@@ -633,12 +596,12 @@ private fun KeepStepper(keep: Int, onChange: (Int) -> Unit) = Row(
     // The 48 dp targets overhang their circles by 4 dp, so 20 lines the first circle up with the text above.
     Modifier.padding(start = 20.dp, end = 24.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically,
 ) {
-    CircleButton(Icons.Rounded.Remove, "Keep fewer", MaterialTheme.colorScheme.onSurface, enabled = keep > 1) { onChange(keep - 1) }
+    CircleButton(PodsIcons.Remove, "Keep fewer", MaterialTheme.colorScheme.onSurface, enabled = keep > 1) { onChange(keep - 1) }
     Text(
         "$keep", style = MaterialTheme.typography.titleMedium.copy(fontFeatureSettings = "tnum"), fontWeight = FontWeight.SemiBold,
         textAlign = TextAlign.Center, modifier = Modifier.widthIn(min = 32.dp),
     )
-    CircleButton(Icons.Rounded.Add, "Keep more", MaterialTheme.colorScheme.onSurface, enabled = keep < 50) { onChange(keep + 1) }
+    CircleButton(PodsIcons.Add, "Keep more", MaterialTheme.colorScheme.onSurface, enabled = keep < 50) { onChange(keep + 1) }
     Spacer(Modifier.width(8.dp))
     Text(if (keep == 1) "episode" else "episodes", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
 }
@@ -720,7 +683,7 @@ private fun AllShowsDefaultsContent(a: Actions, sample: Episode? = null, feedArt
             modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 8.dp),
         ) {
             Row(Modifier.padding(horizontal = 14.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.Rounded.Layers, null, tint = MaterialTheme.colorScheme.tertiary)
+                PodsIcon(PodsIcons.Layers, null, tint = MaterialTheme.colorScheme.tertiary)
                 Spacer(Modifier.width(12.dp))
                 Text("Applies to shows using defaults. Shows with custom settings keep theirs.", style = MaterialTheme.typography.bodyMedium)
             }
@@ -891,19 +854,19 @@ private fun AppSettingsPage(a: Actions, focusSmartCache: Boolean) {
             color = MaterialTheme.colorScheme.primary,
             modifier = Modifier.padding(start = 24.dp, end = 24.dp, top = 8.dp, bottom = 2.dp),
         )
-        SheetItem(Icons.Rounded.Layers, "Defaults for all shows", Fmt.showDefaultsSummaryLine(defaults), chevron = true) {
+        SheetItem(PodsIcons.Layers, "Defaults for all shows", Fmt.showDefaultsSummaryLine(defaults), chevron = true) {
             a.pushOverlay(Overlay.GlobalDefaults())
         }
-        SheetItem(Icons.Rounded.Add, "Add show", "Search by name, or paste an address") { a.addShow() }
-        SheetItem(Icons.Rounded.FileUpload, "Export library", "Feeds list or full backup", chevron = true) {
+        SheetItem(PodsIcons.Add, "Add show", "Search by name, or paste an address") { a.addShow() }
+        SheetItem(PodsIcons.FileUpload, "Export library", "Feeds list or full backup", chevron = true) {
             a.pushOverlay(Overlay.ExportLibrary)
         }
-        SheetItem(Icons.Rounded.FileOpen, "Import library", "Feeds, settings, or OPML file") {
+        SheetItem(PodsIcons.FileOpen, "Import library", "Feeds, settings, or OPML file") {
             a.dismiss()
             a.act.startLibraryImport()
         }
         SheetItem(
-            Icons.Rounded.Archive,
+            PodsIcons.Archive,
             "Archived shows",
             if (home.archivedCount > 0) "${Fmt.count(home.archivedCount)} archived" else "None archived",
         ) {
@@ -949,7 +912,7 @@ private fun DownloadsItem(a: Actions) {
     val s by a.c.downloadsState.collectAsState()
     if (!s.hasActivity) return
     val onlyFailed = s.activeAndQueuedCount == 0
-    SheetItem(if (onlyFailed) Icons.Rounded.ErrorOutline else Icons.Rounded.Downloading, "Downloads", Fmt.downloadStripText(s)) {
+    SheetItem(if (onlyFailed) PodsIcons.ErrorOutline else PodsIcons.Downloading, "Downloads", Fmt.downloadStripText(s)) {
         a.vm.overlay = Overlay.Downloads
     }
 }
@@ -958,12 +921,12 @@ private fun DownloadsItem(a: Actions) {
 private fun LayerSyncStatusRow(a: Actions, sync: dev.mandel.layer.pods.model.LayerSyncState, now: Long) {
     val st = Fmt.layerSyncStatus(sync, now)
     val icon = when (sync.mode) {
-        LayerSyncMode.STANDALONE -> Icons.Rounded.Smartphone
-        LayerSyncMode.OFFERED -> Icons.Rounded.Sync
+        LayerSyncMode.STANDALONE -> PodsIcons.Smartphone
+        LayerSyncMode.OFFERED -> PodsIcons.Sync
         LayerSyncMode.CONNECTED -> when {
-            st.isError -> Icons.Rounded.SyncProblem
-            sync.stale -> Icons.Rounded.CloudOff
-            else -> Icons.Rounded.CloudDone
+            st.isError -> PodsIcons.SyncProblem
+            sync.stale -> PodsIcons.CloudOff
+            else -> PodsIcons.CloudDone
         }
     }
     val tint = when {
@@ -975,7 +938,7 @@ private fun LayerSyncStatusRow(a: Actions, sync: dev.mandel.layer.pods.model.Lay
         Modifier.fillMaxWidth().padding(start = 24.dp, end = 12.dp, top = 8.dp, bottom = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Icon(icon, null, tint = tint)
+        PodsIcon(icon, null, tint = tint)
         Spacer(Modifier.width(16.dp))
         Column(Modifier.weight(1f)) {
             Text(st.title, style = MaterialTheme.typography.bodyLarge)
@@ -1025,7 +988,7 @@ private fun SmartCacheSection(a: Actions, s: PredictiveCacheStatus) {
             Modifier.fillMaxWidth().clickable { a.c.setPredictiveCacheEnabled(!s.enabled) },
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Icon(Icons.Rounded.OfflineBolt, null, tint = if (s.enabled) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant)
+            PodsIcon(PodsIcons.OfflineBolt, null, tint = if (s.enabled) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant)
             Spacer(Modifier.width(16.dp))
             Column(Modifier.weight(1f)) {
                 Text("Smart Cache", style = MaterialTheme.typography.bodyLarge)

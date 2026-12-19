@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Podcasts / show (24x24 2dp rounded, docs/VISUAL_LANGUAGE.md §7). -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:fillColor="#FF000000"
+        android:pathData="M13.6 11 A1.6 1.6 0 1 1 10.4 11 A1.6 1.6 0 1 1 13.6 11 Z" />
+    <path
+        android:fillColor="@android:color/transparent"
+        android:strokeColor="#FF000000"
+        android:strokeWidth="2"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M8.2 14.2 A5 5 0 1 1 15.8 14.2 M5.3 17 A9 9 0 1 1 18.7 17 M12 14.5 V20 M9.5 20 H14.5" />
+</vector>

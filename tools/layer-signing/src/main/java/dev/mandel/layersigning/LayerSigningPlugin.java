@@ -36,6 +36,17 @@ public class LayerSigningPlugin implements Plugin<Project> {
     }
 
     private static void configure(Project project) {
+        boolean unsigned = "true".equalsIgnoreCase(
+                project.getProviders().gradleProperty("layer.unsigned").getOrElse("false").trim());
+        if (unsigned) {
+            project.getLogger().lifecycle(
+                    "==================================================================\n"
+                    + "UNSIGNED CI BUILD (-Player.unsigned=true) for " + project.getPath() + "\n"
+                    + "Skipping Layer v3 signing; resulting APKs are NOT signed.\n"
+                    + "==================================================================");
+            return;
+        }
+
         Provider<String> keyDir = project.getProviders().environmentVariable("LAYER_SIGNING_DIR")
                 .orElse(project.getProviders().systemProperty("user.home").map(h -> h + "/.config/layer-signing"));
 

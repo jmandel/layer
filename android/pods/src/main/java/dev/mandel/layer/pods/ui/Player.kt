@@ -1,5 +1,6 @@
 package dev.mandel.layer.pods.ui
 
+import androidx.annotation.DrawableRes
 import android.os.SystemClock
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.SizeTransform
@@ -45,23 +46,10 @@ import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.Backspace
-import androidx.compose.material.icons.automirrored.rounded.QueueMusic
-import androidx.compose.material.icons.rounded.Bedtime
-import androidx.compose.material.icons.rounded.Check
-import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.Forward30
-import androidx.compose.material.icons.rounded.Pause
-import androidx.compose.material.icons.rounded.PlayArrow
-import androidx.compose.material.icons.rounded.Replay
-import androidx.compose.material.icons.rounded.Replay10
-import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
@@ -89,7 +77,6 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
@@ -285,9 +272,9 @@ private fun DeckInfo(
 private fun DeckTransport(a: Actions, playing: Boolean, m: DeckMetrics) = Row(
     Modifier.fillMaxHeight(), horizontalArrangement = Arrangement.spacedBy(m.gap.dp), verticalAlignment = Alignment.CenterVertically,
 ) {
-    DeckIconButton(Icons.Rounded.Replay10, "Back 10 seconds", 30.dp, MaterialTheme.colorScheme.onSurface) { a.tick(); a.c.skipBackward(10_000L) }
+    DeckIconButton(PodsIcons.Replay10, "Back 10 seconds", 30.dp, MaterialTheme.colorScheme.onSurface) { a.tick(); a.c.skipBackward(10_000L) }
     PlayPauseButton(a, playing, m.playWidth.dp)
-    DeckIconButton(Icons.Rounded.Forward30, "Forward 30 seconds", 30.dp, MaterialTheme.colorScheme.onSurface) { a.tick(); a.c.skipForward(30_000L) }
+    DeckIconButton(PodsIcons.Forward30, "Forward 30 seconds", 30.dp, MaterialTheme.colorScheme.onSurface) { a.tick(); a.c.skipForward(30_000L) }
 }
 
 /** The speed pill, which turns into "↺ Ad" while an ad that was just skipped can still be played. */
@@ -304,7 +291,7 @@ private fun SpeedOrAd(a: Actions, speed: Float, skippedAd: Boolean, adIcon: Bool
     ) { offerAd ->
         if (offerAd) DeckPill(
             "Ad", "Play skipped ad", MaterialTheme.colorScheme.tertiaryContainer, MaterialTheme.colorScheme.onTertiaryContainer,
-            align = Alignment.CenterStart, start = DeckEdge, icon = if (adIcon) Icons.Rounded.Replay else null,
+            align = Alignment.CenterStart, start = DeckEdge, icon = if (adIcon) PodsIcons.Replay else null,
         ) { a.tick(); a.c.undoLastAdSkip() }
         else DeckPill(
             Fmt.speed(speed), "Playback speed, ${Fmt.speed(speed)}",
@@ -328,14 +315,14 @@ private fun SleepButton(a: Actions, left: String, stacked: Boolean, tight: Boole
     val align = if (end > 0.dp) Alignment.CenterEnd else Alignment.Center
     when {
         left.isEmpty() -> DeckIconButton(
-            Icons.Rounded.Bedtime, description, 24.dp, MaterialTheme.colorScheme.onSurfaceVariant, modifier, onClick = open,
+            PodsIcons.Bedtime, description, 24.dp, MaterialTheme.colorScheme.onSurfaceVariant, modifier, onClick = open,
         )
         stacked -> DeckTarget(description, align, modifier, end = end, onClick = open) { touch ->
             Column(
                 Modifier.clip(RoundedCornerShape(8.dp)).indication(touch, LocalIndication.current),
                 horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(1.dp),
             ) {
-                Icon(Icons.Rounded.Bedtime, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.primary)
+                PodsIcon(PodsIcons.BedtimeActive, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.primary)
                 Text(
                     left, style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum").opticallyCentred(),
                     color = MaterialTheme.colorScheme.primary, maxLines = 1, softWrap = false,
@@ -344,7 +331,7 @@ private fun SleepButton(a: Actions, left: String, stacked: Boolean, tight: Boole
         }
         else -> DeckPill(
             left, description, MaterialTheme.colorScheme.secondaryContainer, MaterialTheme.colorScheme.onSecondaryContainer,
-            align = align, modifier = modifier, end = end, icon = Icons.Rounded.Bedtime, tight = tight, onClick = open,
+            align = align, modifier = modifier, end = end, icon = PodsIcons.BedtimeActive, tight = tight, onClick = open,
         )
     }
 }
@@ -352,7 +339,7 @@ private fun SleepButton(a: Actions, left: String, stacked: Boolean, tight: Boole
 /** The × has more air in its 24 dp box than the moon does; 1 dp right puts both on the same edge. */
 @Composable
 private fun DismissButton(a: Actions, width: Dp) = DeckIconButton(
-    Icons.Rounded.Close, "Dismiss player", 24.dp, MaterialTheme.colorScheme.onSurfaceVariant, Modifier.offset(x = 1.dp), width,
+    PodsIcons.Close, "Dismiss player", 24.dp, MaterialTheme.colorScheme.onSurfaceVariant, Modifier.offset(x = 1.dp), width,
 ) { a.tick(); a.c.dismissMiniPlayer() }
 
 /**
@@ -362,7 +349,7 @@ private fun DismissButton(a: Actions, width: Dp) = DeckIconButton(
  */
 @Composable
 private fun DeckIconButton(
-    icon: ImageVector, description: String, size: Dp, tint: Color, modifier: Modifier = Modifier, width: Dp = DeckTouch, onClick: () -> Unit,
+    @DrawableRes icon: Int, description: String, size: Dp, tint: Color, modifier: Modifier = Modifier, width: Dp = DeckTouch, onClick: () -> Unit,
 ) {
     val touch = remember { MutableInteractionSource() }
     Box(
@@ -371,7 +358,7 @@ private fun DeckIconButton(
         contentAlignment = Alignment.Center,
     ) {
         Box(Modifier.size(width).clip(CircleShape).indication(touch, LocalIndication.current), contentAlignment = Alignment.Center) {
-            Icon(icon, description, Modifier.size(size), tint = tint)
+            PodsIcon(icon, description, Modifier.size(size), tint = tint)
         }
     }
 }
@@ -400,7 +387,7 @@ private fun DeckTarget(
 @Composable
 private fun DeckPill(
     text: String, description: String, container: Color, content: Color, align: Alignment,
-    modifier: Modifier = Modifier, start: Dp = 0.dp, end: Dp = 0.dp, icon: ImageVector? = null, tight: Boolean = false, onClick: () -> Unit,
+    modifier: Modifier = Modifier, start: Dp = 0.dp, end: Dp = 0.dp, @DrawableRes icon: Int? = null, tight: Boolean = false, onClick: () -> Unit,
 ) = DeckTarget(description, align, modifier, start, end, onClick) { touch ->
     Row(
         Modifier.height(36.dp).widthIn(min = 48.dp).clip(CircleShape).background(container)
@@ -408,7 +395,7 @@ private fun DeckPill(
         horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically,
     ) {
         if (icon != null) {
-            Icon(icon, null, Modifier.size(if (tight) 15.dp else 16.dp), tint = content)
+            PodsIcon(icon, null, Modifier.size(if (tight) 15.dp else 16.dp), tint = content)
             Spacer(Modifier.width(if (tight) 3.dp else 4.dp))
         }
         Text(
@@ -449,8 +436,8 @@ private fun PlayPauseButton(a: Actions, playing: Boolean, width: Dp) {
                 .indication(touch, LocalIndication.current),
             contentAlignment = Alignment.Center,
         ) {
-            Icon(
-                if (playing) Icons.Rounded.Pause else Icons.Rounded.PlayArrow, if (playing) "Pause" else "Play",
+            PodsIcon(
+                if (playing) PodsIcons.Pause else PodsIcons.PlayArrow, if (playing) "Pause" else "Play",
                 Modifier.size(30.dp), tint = MaterialTheme.colorScheme.onPrimary,
             )
         }
@@ -634,7 +621,7 @@ private fun Scrubber(a: Actions, p: PlaybackStateUi) {
                     onClick = { a.tick(); a.c.undoLastAdSkip() },
                     // The engine's label names its detector ("reservoir-free runs"); people just need to know what a tap plays.
                     label = { Text("Play skipped ad") },
-                    leadingIcon = { Icon(Icons.Rounded.Replay, null, Modifier.size(18.dp)) },
+                    leadingIcon = { PodsIcon(PodsIcons.Replay, null, Modifier.size(18.dp)) },
                 )
             }
         }
@@ -648,16 +635,16 @@ private fun currentChapter(chapters: List<Chapter>, pos: Long): Chapter? =
 private fun Transport(a: Actions, p: PlaybackStateUi) {
     Row(Modifier.fillMaxWidth().padding(vertical = 4.dp), horizontalArrangement = Arrangement.SpaceEvenly, verticalAlignment = Alignment.CenterVertically) {
         IconButton(onClick = { a.tick(); a.c.skipBackward() }, modifier = Modifier.size(64.dp)) {
-            Icon(Icons.Rounded.Replay10, "Back 10 seconds", Modifier.size(36.dp))
+            PodsIcon(PodsIcons.Replay10, "Back 10 seconds", Modifier.size(36.dp))
         }
         val playing = p.isPlaying || p.isLoading
         Box(Modifier.size(92.dp), contentAlignment = Alignment.Center) {
             FilledIconButton(onClick = { a.togglePlayPause() }, modifier = Modifier.size(80.dp)) {
-                Icon(if (playing) Icons.Rounded.Pause else Icons.Rounded.PlayArrow, if (playing) "Pause" else "Play", Modifier.size(44.dp))
+                PodsIcon(if (playing) PodsIcons.Pause else PodsIcons.PlayArrow, if (playing) "Pause" else "Play", Modifier.size(44.dp))
             }
         }
         IconButton(onClick = { a.tick(); a.c.skipForward() }, modifier = Modifier.size(64.dp)) {
-            Icon(Icons.Rounded.Forward30, "Forward 30 seconds", Modifier.size(36.dp))
+            PodsIcon(PodsIcons.Forward30, "Forward 30 seconds", Modifier.size(36.dp))
         }
     }
 }
@@ -718,7 +705,7 @@ internal fun SpeedSheet(a: Actions, p: PlaybackStateUi, onDismiss: () -> Unit) {
             Modifier.fillMaxWidth().navigationBarsPadding().verticalScroll(rememberScrollState()).padding(bottom = 12.dp),
         ) {
             Row(Modifier.fillMaxWidth().padding(horizontal = 24.dp), verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.Rounded.Speed, null, tint = MaterialTheme.colorScheme.primary)
+                PodsIcon(PodsIcons.Speed, null, tint = MaterialTheme.colorScheme.primary)
                 Spacer(Modifier.width(12.dp))
                 Text(
                     "Playback speed · ${Fmt.speed(p.speed)}", style = MaterialTheme.typography.titleMedium.copy(fontFeatureSettings = "tnum"),
@@ -782,18 +769,18 @@ private fun Chips(
         AssistChip(
             onClick = { a.tick(); onOpenSpeed() },
             label = { Text(Fmt.speed(p.speed)) },
-            leadingIcon = { Icon(Icons.Rounded.Speed, "Playback speed", Modifier.size(18.dp)) },
+            leadingIcon = { PodsIcon(PodsIcons.Speed, "Playback speed", Modifier.size(18.dp)) },
         )
         val sleepLabel = p.sleepTimerRemainingMs?.let(Fmt::clock) ?: "Sleep"
         AssistChip(
             onClick = { a.tick(); onOpenSleep() },
             label = { Text(sleepLabel) },
-            leadingIcon = { Icon(Icons.Rounded.Bedtime, null, Modifier.size(18.dp)) },
+            leadingIcon = { PodsIcon(if (p.sleepTimerRemainingMs != null) PodsIcons.BedtimeActive else PodsIcons.Bedtime, null, Modifier.size(18.dp)) },
         )
         if (p.chapters.isNotEmpty()) AssistChip(
             onClick = onChapters,
             label = { Text(if (chaptersOpen) "Hide chapters" else "${p.chapters.size} chapters") },
-            leadingIcon = { Icon(Icons.AutoMirrored.Rounded.QueueMusic, null, Modifier.size(18.dp)) },
+            leadingIcon = { PodsIcon(PodsIcons.QueueMusic, null, Modifier.size(18.dp)) },
         )
     }
 }
@@ -914,7 +901,7 @@ internal fun SleepTimerSheet(a: Actions, p: PlaybackStateUi, onDismiss: () -> Un
                 ) {
                     KeypadIconKey(
                         modifier = Modifier.weight(1f),
-                        icon = Icons.AutoMirrored.Rounded.Backspace,
+                        icon = PodsIcons.Backspace,
                         description = "Backspace",
                         enabled = digits.isNotEmpty(),
                         highlighted = false,
@@ -927,7 +914,7 @@ internal fun SleepTimerSheet(a: Actions, p: PlaybackStateUi, onDismiss: () -> Un
                     )
                     KeypadIconKey(
                         modifier = Modifier.weight(1f),
-                        icon = Icons.Rounded.Check,
+                        icon = PodsIcons.Check,
                         description = "Start sleep timer",
                         enabled = parsed != null,
                         highlighted = true,
@@ -985,8 +972,8 @@ private fun SleepPresetChip(
                         .semantics { contentDescription = "Remove $label preset" },
                     contentAlignment = Alignment.Center,
                 ) {
-                    Icon(
-                        Icons.Rounded.Close,
+                    PodsIcon(
+                        PodsIcons.Close,
                         contentDescription = null,
                         modifier = Modifier.size(16.dp),
                         tint = MaterialTheme.colorScheme.onSecondaryContainer,
@@ -1024,7 +1011,7 @@ private fun KeypadKey(
 
 @Composable
 private fun KeypadIconKey(
-    icon: ImageVector,
+    @DrawableRes icon: Int,
     description: String,
     enabled: Boolean,
     highlighted: Boolean,
@@ -1050,7 +1037,7 @@ private fun KeypadIconKey(
             .semantics { contentDescription = description },
     ) {
         Box(contentAlignment = Alignment.Center) {
-            Icon(icon, contentDescription = null, tint = fg, modifier = Modifier.size(24.dp))
+            PodsIcon(icon, contentDescription = null, tint = fg, modifier = Modifier.size(24.dp))
         }
     }
 }

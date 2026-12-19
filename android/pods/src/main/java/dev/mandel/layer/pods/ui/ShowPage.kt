@@ -1,5 +1,6 @@
 package dev.mandel.layer.pods.ui
 
+import androidx.annotation.DrawableRes
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.expandVertically
@@ -29,20 +30,8 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.ArrowBack
-import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.DoneAll
-import androidx.compose.material.icons.rounded.Download
-import androidx.compose.material.icons.rounded.Downloading
-import androidx.compose.material.icons.rounded.ErrorOutline
-import androidx.compose.material.icons.rounded.RemoveDone
-import androidx.compose.material.icons.rounded.Tune
-import androidx.compose.material.icons.rounded.Clear
-import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -65,7 +54,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
@@ -331,10 +319,10 @@ private fun ShowSearchBar(
                     overflow = TextOverflow.Ellipsis,
                 )
             },
-            leadingIcon = { Icon(Icons.Rounded.Search, null) },
+            leadingIcon = { PodsIcon(PodsIcons.Search, null) },
             trailingIcon = {
                 IconButton(onClick = onClearOrClose) {
-                    Icon(Icons.Rounded.Clear, if (query.isNotEmpty()) "Clear search" else "Close search")
+                    PodsIcon(PodsIcons.Clear, if (query.isNotEmpty()) "Clear search" else "Close search")
                 }
             },
             singleLine = true,
@@ -383,7 +371,7 @@ private fun ErrorBanner(error: ShowErrorUi, onRetry: () -> Unit, onPause: () -> 
                         .semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Polite },
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Icon(Icons.Rounded.ErrorOutline, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                    PodsIcon(PodsIcons.ErrorOutline, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
                     Spacer(Modifier.width(10.dp))
                     Text(
                         error.bannerText,
@@ -401,7 +389,7 @@ private fun ErrorBanner(error: ShowErrorUi, onRetry: () -> Unit, onPause: () -> 
                     Modifier.padding(horizontal = 16.dp).semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Polite },
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Icon(Icons.Rounded.ErrorOutline, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                    PodsIcon(PodsIcons.ErrorOutline, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
                     Spacer(Modifier.width(10.dp))
                     Text(
                         error.bannerText,
@@ -450,7 +438,7 @@ private fun ShowHeader(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         if (showBack) IconButton(onClick = { if (searchOpen && !selecting) onToggleSearch() else vm.back() }) {
-            Icon(Icons.AutoMirrored.Rounded.ArrowBack, "Back")
+            PodsIcon(PodsIcons.ArrowBack, "Back")
         }
         if (s != null) Artwork(s.feed.imageUrl, s.feed.title, Modifier.size(art))
         Spacer(Modifier.width(if (showBack && half) 10.dp else 12.dp))
@@ -478,13 +466,13 @@ private fun ShowHeader(
             TextButton(enabled = s.episodesLoaded, onClick = { vm.selectAll(feedId, s.episodes.map { it.id }) }) { Text("All") }
         } else {
             IconButton(onClick = onToggleSearch) {
-                Icon(
-                    imageVector = Icons.Rounded.Search,
+                PodsIcon(
+                    icon = PodsIcons.Search,
                     contentDescription = if (searchOpen) "Close episode search" else "Search episodes",
                     tint = if (searchOpen) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
                 )
             }
-            IconButton(onClick = { a.showSettings(feedId) }) { Icon(Icons.Rounded.Tune, "Show and episode display settings") }
+            IconButton(onClick = { a.showSettings(feedId) }) { PodsIcon(PodsIcons.Tune, "Show and episode display settings") }
         }
     }
 }
@@ -503,18 +491,18 @@ fun SelectionBar(a: Actions, feedId: String) {
             Modifier.fillMaxWidth().height(64.dp).padding(horizontal = 4.dp),
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceEvenly,
         ) {
-            BarAction(Icons.Rounded.Close, "Cancel") { vm.clearSelection() }
-            BarAction(Icons.Rounded.Download, "Download") {
+            BarAction(PodsIcons.Close, "Cancel") { vm.clearSelection() }
+            BarAction(PodsIcons.Download, "Download") {
                 val todo = chosen.filter { it.downloadState != DownloadState.DOWNLOADED }.map { it.feedId to it.id }
                 if (todo.size > 5) vm.overlay = Overlay.ConfirmDownload(feedId, todo, all = false)
                 else if (todo.isNotEmpty()) { a.c.enqueueDownloads(todo); a.snack(if (todo.size == 1) "Downloading 1 episode" else "Downloading ${todo.size} episodes") }
                 vm.clearSelection()
             }
-            BarAction(if (allPlayed) Icons.Rounded.RemoveDone else Icons.Rounded.DoneAll, if (allPlayed) "Unplayed" else "Played") {
+            BarAction(if (allPlayed) PodsIcons.RemoveDone else PodsIcons.DoneAll, if (allPlayed) "Unplayed" else "Played") {
                 a.markPlayedBatch(pairs, !allPlayed)
                 vm.clearSelection()
             }
-            BarAction(Icons.Rounded.Downloading, "All", enabled = state?.episodesLoaded == true) {
+            BarAction(PodsIcons.Downloading, "All", enabled = state?.episodesLoaded == true) {
                 val todo = eps.filter { it.downloadState != DownloadState.DOWNLOADED }.map { it.feedId to it.id }
                 vm.overlay = Overlay.ConfirmDownload(feedId, todo, all = true)
             }
@@ -523,7 +511,7 @@ fun SelectionBar(a: Actions, feedId: String) {
 }
 
 @Composable
-private fun BarAction(icon: ImageVector, label: String, enabled: Boolean = true, onClick: () -> Unit) {
+private fun BarAction(@DrawableRes icon: Int, label: String, enabled: Boolean = true, onClick: () -> Unit) {
     TextButton(
         onClick = onClick,
         enabled = enabled,
@@ -531,7 +519,7 @@ private fun BarAction(icon: ImageVector, label: String, enabled: Boolean = true,
         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
     ) {
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
-            Icon(icon, null, Modifier.size(22.dp))
+            PodsIcon(icon, null, Modifier.size(22.dp))
             Text(label, style = MaterialTheme.typography.labelSmall, maxLines = 1)
         }
     }

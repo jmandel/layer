@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- List view (24x24 2dp rounded, docs/VISUAL_LANGUAGE.md §7). -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:autoMirrored="true"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:fillColor="@android:color/transparent"
+        android:strokeColor="#FF000000"
+        android:strokeWidth="2"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M9 6 H20 M9 12 H20 M9 18 H20" />
+    <path
+        android:fillColor="#FF000000"
+        android:pathData="M5.8 6 A1.3 1.3 0 1 1 3.2 6 A1.3 1.3 0 1 1 5.8 6 Z M5.8 12 A1.3 1.3 0 1 1 3.2 12 A1.3 1.3 0 1 1 5.8 12 Z M5.8 18 A1.3 1.3 0 1 1 3.2 18 A1.3 1.3 0 1 1 5.8 18 Z" />
+</vector>

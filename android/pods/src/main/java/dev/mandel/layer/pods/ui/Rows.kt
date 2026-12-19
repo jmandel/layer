@@ -1,5 +1,6 @@
 package dev.mandel.layer.pods.ui
 
+import androidx.annotation.DrawableRes
 import android.util.LruCache
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -12,18 +13,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Check
-import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.ErrorOutline
-import androidx.compose.material.icons.rounded.OfflineBolt
-import androidx.compose.material.icons.rounded.OfflinePin
-import androidx.compose.material.icons.rounded.Pause
-import androidx.compose.material.icons.rounded.PlayArrow
-import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -42,7 +32,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -124,7 +113,7 @@ fun PlayRing(fraction: Float, playing: Boolean, size: Dp = 36.dp, loading: Boole
             drawArc(track, 0f, 360f, false, Offset(inset, inset), arcSize, style = Stroke(w))
             if (fraction > 0f) drawArc(fill, -90f, 360f * fraction.coerceIn(0f, 1f), false, Offset(inset, inset), arcSize, style = Stroke(w, cap = StrokeCap.Round))
         }
-        Icon(if (playing || loading) Icons.Rounded.Pause else Icons.Rounded.PlayArrow, null, Modifier.size(size * 0.55f), tint = fill)
+        PodsIcon(if (playing || loading) PodsIcons.Pause else PodsIcons.PlayArrow, null, Modifier.size(size * 0.55f), tint = fill)
     }
 }
 
@@ -181,19 +170,19 @@ fun EpisodeDownloadControl(ep: Episode, interactive: Boolean, onCancel: () -> Un
             val queued = ep.downloadState == DownloadState.QUEUED
             if (interactive) DownloadTarget("Cancel download", onCancel) {
                 DownloadRing(ep.downloadState, ep.downloadProgress, Modifier.size(28.dp))
-                Icon(Icons.Rounded.Close, null, Modifier.size(16.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
-            } else if (queued) DownloadBadge(Icons.Rounded.Schedule, "Queued", MaterialTheme.colorScheme.onSurfaceVariant)
+                PodsIcon(PodsIcons.Close, null, Modifier.size(16.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+            } else if (queued) DownloadBadge(PodsIcons.Schedule, "Queued", MaterialTheme.colorScheme.onSurfaceVariant)
             else Box(Modifier.padding(end = 4.dp).size(28.dp), contentAlignment = Alignment.Center) {
                 DownloadRing(ep.downloadState, ep.downloadProgress, Modifier.size(18.dp))
             }
         }
         DownloadState.FAILED ->
             if (interactive) DownloadTarget("Retry download", onRetry) {
-                Icon(Icons.Rounded.Refresh, null, Modifier.size(22.dp), tint = MaterialTheme.colorScheme.error)
-            } else DownloadBadge(Icons.Rounded.ErrorOutline, "Download failed", MaterialTheme.colorScheme.error)
+                PodsIcon(PodsIcons.Refresh, null, Modifier.size(22.dp), tint = MaterialTheme.colorScheme.error)
+            } else DownloadBadge(PodsIcons.ErrorOutline, "Download failed", MaterialTheme.colorScheme.error)
         DownloadState.DOWNLOADED ->
-            if (ep.isAutoCached) DownloadBadge(Icons.Rounded.OfflineBolt, "Auto-cached by Smart Cache", MaterialTheme.colorScheme.tertiary)
-            else DownloadBadge(Icons.Rounded.OfflinePin, "Downloaded", MaterialTheme.colorScheme.primary)
+            if (ep.isAutoCached) DownloadBadge(PodsIcons.OfflineBolt, "Auto-cached by Smart Cache", MaterialTheme.colorScheme.tertiary)
+            else DownloadBadge(PodsIcons.OfflinePin, "Downloaded", MaterialTheme.colorScheme.primary)
         DownloadState.NONE -> {}
     }
 }
@@ -207,9 +196,9 @@ private fun DownloadTarget(description: String, onClick: () -> Unit, glyph: @Com
 ) { glyph() }
 
 @Composable
-private fun DownloadBadge(icon: ImageVector, description: String, tint: Color) = Box(
+private fun DownloadBadge(@DrawableRes icon: Int, description: String, tint: Color) = Box(
     Modifier.padding(end = 4.dp).size(28.dp), contentAlignment = Alignment.Center,
-) { Icon(icon, description, Modifier.size(20.dp), tint = tint) }
+) { PodsIcon(icon, description, Modifier.size(20.dp), tint = tint) }
 
 /**
  * Live progress ring strictly for the ONE currently-playing row (P6) so non-playing
@@ -351,7 +340,7 @@ private fun SelectableArt(
             Modifier.fillMaxSize().background(MaterialTheme.colorScheme.primary.copy(alpha = 0.78f), ArtShape),
             contentAlignment = Alignment.Center,
         ) {
-            Icon(Icons.Rounded.Check, "Selected", tint = MaterialTheme.colorScheme.onPrimary)
+            PodsIcon(PodsIcons.Check, "Selected", tint = MaterialTheme.colorScheme.onPrimary)
         } else if (selecting) Box(
             Modifier.padding(4.dp).size(16.dp).align(Alignment.TopStart)
                 .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.6f), CircleShape)

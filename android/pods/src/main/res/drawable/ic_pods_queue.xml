@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Up next queue (24x24 2dp rounded, docs/VISUAL_LANGUAGE.md §7). -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:autoMirrored="true"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:fillColor="@android:color/transparent"
+        android:strokeColor="#FF000000"
+        android:strokeWidth="2"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M3 6 H17 M3 11 H17 M3 16 H11" />
+    <path
+        android:fillColor="#FF000000"
+        android:pathData="M15 14.3 Q15 13.5 15.7 13.9 L20.5 16.7 Q21.2 17.1 20.5 17.5 L15.7 20.3 Q15 20.7 15 19.9 Z" />
+</vector>

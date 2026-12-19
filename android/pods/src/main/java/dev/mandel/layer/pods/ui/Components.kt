@@ -38,15 +38,10 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Clear
-import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
-import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
@@ -211,9 +206,9 @@ fun PillSearch(
         onValueChange = onChange,
         modifier = modifier.onFocusChanged { onFocus(it.isFocused) },
         placeholder = { Text(if (count > 0) "Search ${Fmt.count(count)} shows" else "Search", maxLines = 1) },
-        leadingIcon = { Icon(Icons.Rounded.Search, null) },
+        leadingIcon = { PodsIcon(PodsIcons.Search, null) },
         trailingIcon = {
-            if (query.isNotEmpty()) IconButton(onClick = { onChange("") }) { Icon(Icons.Rounded.Clear, "Clear search") }
+            if (query.isNotEmpty()) IconButton(onClick = { onChange("") }) { PodsIcon(PodsIcons.Clear, "Clear search") }
             else IconButton(onClick = onRefresh) {
                 RefreshIcon(refreshing, if (refreshing) "Refreshing" else "Refresh shows")
             }
@@ -367,8 +362,8 @@ fun RefreshIcon(spinning: Boolean, description: String = if (spinning) "Refreshi
         val t = rememberInfiniteTransition(label = "spin")
         t.animateFloat(0f, 360f, infiniteRepeatable(tween(900, easing = LinearEasing)), label = "a")
     } else null
-    Icon(
-        Icons.Rounded.Refresh, description, Modifier.graphicsLayer { rotationZ = angleState?.value ?: 0f },
+    PodsIcon(
+        PodsIcons.Refresh, description, Modifier.graphicsLayer { rotationZ = angleState?.value ?: 0f },
         tint = LocalContentColor.current,
     )
 }
