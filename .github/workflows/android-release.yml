@@ -143,8 +143,8 @@ jobs:
               echo "=== apksigner verify: $(basename "$f") ==="
               VERIFY_OUT="$("$APKSIGNER" verify --print-certs -v "$f")"
               echo "$VERIFY_OUT"
-              SHA="$(printf '%s\n' "$VERIFY_OUT" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p' | head -n 1)"
-              DN="$(printf '%s\n' "$VERIFY_OUT" | sed -n 's/^Signer #1 certificate DN: //p' | head -n 1)"
+              SHA="$(printf '%s\n' "$VERIFY_OUT" | sed -n 's/^.*certificate SHA-256 digest: //p' | head -n 1)"
+              DN="$(printf '%s\n' "$VERIFY_OUT" | sed -n 's/^.*certificate DN: //p' | head -n 1)"
               if [ -z "$SHA" ]; then
                 echo "::error::Failed to extract signer SHA-256 from $(basename "$f")"
                 exit 1
