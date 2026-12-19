@@ -684,19 +684,14 @@ object Fmt {
         }
     }
 
-    /** For You header pill: "14 cached · 1.8 / 5 GB", "Caching…", or "Smart Cache off". */
-    fun cachePill(s: PredictiveCacheStatus): String = when {
-        !s.enabled -> "Smart Cache off"
-        s.isRunning -> "Caching… · " + cacheUsage(s.usedBytes, s.budgetBytes)
-        s.cachedCount == 0 -> "Nothing cached yet · " + budget(s.budgetBytes)
-        else -> "${count(s.cachedCount)} cached · " + cacheUsage(s.usedBytes, s.budgetBytes)
-    }
-
-    /** [cachePill] for a narrow controls row: "1.8 / 5 GB", "Caching…", "Cache off". */
-    fun cachePillShort(s: PredictiveCacheStatus): String = when {
-        !s.enabled -> "Cache off"
-        s.isRunning -> "Caching…"
-        else -> cacheUsage(s.usedBytes, s.budgetBytes)
+    /** The storage total excludes pins and includes started episodes, so it cannot count picks. */
+    fun cachePill(s: PredictiveCacheStatus, picks: Int): String {
+        val label = if (picks == 1) "1 pick" else "${count(picks)} picks"
+        return when {
+            !s.enabled -> "$label · Smart Cache off"
+            s.isRunning -> "$label · Caching…"
+            else -> "$label · " + cacheUsage(s.usedBytes, s.budgetBytes)
+        }
     }
 
     /** Under the storage bar: "14 episodes · 1.8 / 5 GB". */

@@ -21,13 +21,10 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.collectAsState
-import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
@@ -39,7 +36,7 @@ import dev.mandel.layer.pods.model.PredictionsState
 
 /**
  * For You: what the on-device predictor thinks you'll play next, best first.
- * Tap opens the episode, ▶ plays at once; the bolt/pin says it's ready
+ * Tap opens the episode, Play starts it at once. The bolt/pin says it's ready
  * offline; long-press has "Keep download" and "Not now" (which teaches the predictor).
  */
 @Composable
@@ -67,7 +64,7 @@ fun ForYouPane(
                     )
                     !cs.enabled -> PaneState(
                         title = "Smart Cache is off",
-                        subtitle = "Turn on Smart Cache to download top picks automatically on Wi-Fi while charging.",
+                        subtitle = "Turn it on to download picks on unmetered Wi-Fi while charging.",
                         modifier = Modifier.fillMaxWidth().fillParentMaxHeight(0.65f),
                         action = "Smart Cache settings",
                         primary = true,
@@ -75,7 +72,7 @@ fun ForYouPane(
                     )
                     else -> PaneState(
                         title = "No cached picks yet",
-                        subtitle = "Top predictions download automatically on Wi-Fi while charging.",
+                        subtitle = cs.lastError ?: "Fill now on unmetered Wi-Fi, or let Pods fill automatically while charging.",
                         modifier = Modifier.fillMaxWidth().fillParentMaxHeight(0.65f),
                         action = "Fill Smart Cache",
                         primary = true,
@@ -93,7 +90,7 @@ fun ForYouPane(
             }
             if (p.predictions.isNotEmpty()) item(key = "hint", contentType = "hint") {
                 Text(
-                    "Cached episodes ranked on this phone from what you play and when. Long-press for Keep or Not now.",
+                    "Picks include queued and downloading episodes. A bolt or pin means ready offline.",
                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
                 )
@@ -133,17 +130,15 @@ private fun PredictionRow(
     }
 }
 
-/** "14 cached · 1.8 / 5 GB" in the controls row ([short]: "1.8 / 5 GB"); one tap opens Smart Cache settings. 48 dp touch target. */
+/** Count the actual list, including pins and active downloads. Storage belongs to Smart Cache. */
 @Composable
-fun CachePill(p: PredictionsState, modifier: Modifier = Modifier, short: Boolean = false, onClick: () -> Unit) {
+fun CachePill(p: PredictionsState, modifier: Modifier = Modifier, onClick: () -> Unit) {
     val s = p.cacheStatus
-    val text = if (short) Fmt.cachePillShort(s) else Fmt.cachePill(s)
-    val spoken = Fmt.cachePill(s)
+    val text = Fmt.cachePill(s, p.predictions.size)
     Box(
         modifier.heightIn(min = 48.dp).widthIn(min = 48.dp)
             .clip(CircleShape)
-            .clickable(onClickLabel = "Smart Cache settings", onClick = onClick)
-            .semantics { contentDescription = "Smart Cache, $spoken" },
+            .clickable(role = Role.Button, onClickLabel = "Smart Cache settings", onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
         Row(
@@ -151,7 +146,7 @@ fun CachePill(p: PredictionsState, modifier: Modifier = Modifier, short: Boolean
                 .padding(start = 10.dp, end = 14.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            if (s.isRunning) CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)
+            if (s.isRunning && p.predictions.isNotEmpty()) CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)
             else PodsIcon(
                 PodsIcons.OfflineBolt, null, Modifier.size(18.dp),
                 tint = if (s.enabled) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant,

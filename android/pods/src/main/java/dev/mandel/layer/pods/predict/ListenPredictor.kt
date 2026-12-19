@@ -418,7 +418,7 @@ object ListenPredictor {
     /**
      * Day-ahead peak time-slot affinity across the next 24 hours (`offset in 0 until 24`).
      * Builds the decayed 168-bucket histogram once and evaluates the maximum smoothed affinity
-     * over `[hw, hw + 23]`, so overnight Smart Cache runs while charging pre-cache morning,
+     * over 24 hourly samples, so overnight Smart Cache runs while charging pre-cache morning,
      * afternoon, and evening picks rather than only 2 AM picks.
      */
     fun computeDayAheadTimeSlotAffinity(
@@ -428,10 +428,10 @@ object ListenPredictor {
         zone: ZoneId = ZoneId.systemDefault(),
     ): Double {
         val h = buildTimeSlotHistogram(usages, episodes, now, zone) ?: return 0.0
-        val baseHw = Suggest.hourOfWeek(now, zone)
         var best = 0.0
         for (offset in 0 until 24) {
-            val v = evaluateTimeSlotAt(h, (baseHw + offset) % Suggest.BUCKETS)
+            // Map elapsed hours individually so skipped/repeated local hours follow DST.
+            val v = evaluateTimeSlotAt(h, Suggest.hourOfWeek(now + offset * 3_600_000L, zone))
             if (v > best) best = v
         }
         return best

@@ -153,16 +153,12 @@ class FormatTest {
 
     @Test fun cachePill() {
         val s = PredictiveCacheStatus(usedBytes = (1.8 * gib).toLong(), cachedCount = 14)
-        assertEquals("14 cached · 1.8 / 5 GB", Fmt.cachePill(s))
-        assertEquals("Smart Cache off", Fmt.cachePill(s.copy(enabled = false)))
-        assertEquals("Caching… · 1.8 / 5 GB", Fmt.cachePill(s.copy(isRunning = true)))
-        assertEquals("Nothing cached yet · 5 GB", Fmt.cachePill(PredictiveCacheStatus()))
+        assertEquals("3 picks · 1.8 / 5 GB", Fmt.cachePill(s, 3))
+        assertEquals("1 pick · Smart Cache off", Fmt.cachePill(s.copy(enabled = false), 1))
+        assertEquals("2 picks · Caching…", Fmt.cachePill(s.copy(isRunning = true), 2))
+        assertEquals("0 picks · 0 / 5 GB", Fmt.cachePill(PredictiveCacheStatus(), 0))
+        assertEquals("1 pick · 0 / 5 GB", Fmt.cachePill(PredictiveCacheStatus(manualCount = 1), 1))
         assertEquals("14 episodes · 1.8 / 5 GB", Fmt.cacheCaption(s))
-        // Half an unfolded Fold has room for the one number.
-        assertEquals("1.8 / 5 GB", Fmt.cachePillShort(s))
-        assertEquals("Cache off", Fmt.cachePillShort(s.copy(enabled = false)))
-        assertEquals("Caching…", Fmt.cachePillShort(s.copy(isRunning = true)))
-        assertEquals("0 / 5 GB", Fmt.cachePillShort(PredictiveCacheStatus()))
     }
 
     @Test fun manualCaptionSaysPinnedAreSafe() {

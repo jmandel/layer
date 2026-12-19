@@ -2310,13 +2310,13 @@ class PodsRepository(private val helper: PodsDbHelper) {
      * unplayed episodes after the latest played episode via `idx_episodes_feed_playable_unplayed_pub`.
      * Avoids scanning 30,000+ untouched back-catalog rows and allocating tens of MB of garbage.
      */
-    private fun getCompactEpisodesByActiveFeedsLocked(activeFeeds: List<Feed>): Map<String, List<Episode>> {
+    private fun getCompactEpisodesByActiveFeedsLocked(activeFeeds: List<Feed>, cachedOrActiveOnly: Boolean): Map<String, List<Episode>> {
         val byFeed = HashMap<String, LinkedHashMap<String, Episode>>(activeFeeds.size * 2)
         val latestPlayedPubByFeed = HashMap<String, Long>()
         val db = rdb()
 
         // 1. All touched episodes across active feeds (history for order pattern, time-slot & show affinity + in-progress)
-        val touchedSql = """
+        val activeEpisodesSql = """
             SELECT
                 e.id, e.feed_id, e.guid, e.media_url, e.title, COALESCE(f.title, ''),
                 '', CASE WHEN e.image_url != '' THEN e.image_url ELSE COALESCE(f.image_url, '') END,
@@ -2328,8 +2328,8 @@ class PodsRepository(private val helper: PodsDbHelper) {
             FROM episodes e
             INNER JOIN feeds f ON f.id = e.feed_id
             WHERE f.deleted = 0 AND f.archived = 0
-              AND (e.played = 1 OR e.position_ms > 0 OR e.played_at > 0)
         """.trimIndent()
+        val touchedSql = "$activeEpisodesSql AND (e.played = 1 OR e.position_ms > 0 OR e.played_at > 0)"
         db.rawQuery(touchedSql, null).use { c ->
             while (c.moveToNext()) {
                 val ep = cursorToEpisode(c)
@@ -2337,6 +2337,20 @@ class PodsRepository(private val helper: PodsDbHelper) {
                 if (ep.played && ep.publishedAt > 0L) {
                     val prev = latestPlayedPubByFeed[ep.feedId] ?: 0L
                     if (ep.publishedAt > prev) latestPlayedPubByFeed[ep.feedId] = ep.publishedAt
+                }
+            }
+        }
+
+        // Older pins and active transfers may fall outside both unplayed windows.
+        // Query separately so SQLite can use idx_episodes_download and the partial history index.
+        if (cachedOrActiveOnly) {
+            val states = listOf(DownloadState.QUEUED, DownloadState.DOWNLOADING, DownloadState.DOWNLOADED)
+            val downloadsSql = "$activeEpisodesSql AND e.played = 0 AND e.position_ms = 0 " +
+                "AND e.download_state IN (${states.joinToString { it.code.toString() }})"
+            db.rawQuery(downloadsSql, null).use { c ->
+                while (c.moveToNext()) {
+                    val ep = cursorToEpisode(c)
+                    byFeed.getOrPut(ep.feedId) { LinkedHashMap() }[ep.id] = ep
                 }
             }
         }
@@ -2475,7 +2489,7 @@ class PodsRepository(private val helper: PodsDbHelper) {
     ): List<PredictedEpisode> {
         val feeds = preloadedFeeds ?: getAllFeeds(includeArchived = false)
         if (feeds.isEmpty()) return emptyList()
-        val episodesByFeed = getCompactEpisodesByActiveFeedsLocked(feeds)
+        val episodesByFeed = getCompactEpisodesByActiveFeedsLocked(feeds, cachedOrActiveOnly)
         val usageByFeed = getAllUsageByFeed()
         val dismissed = getDismissedMediaIds()
         val weights = loadPredictorWeights()

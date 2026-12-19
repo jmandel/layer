@@ -145,8 +145,6 @@ fun HomeScreen(a: Actions, bottom: PaddingValues, detail: Screen? = null) {
             }
         }
         val status = Fmt.homeStatus(home, now)
-        val activeTab = if (home.feeds.isEmpty()) HomeTab.FEEDS else vm.tab
-        val forYouEmptyRefreshing = !vm.searching && activeTab == HomeTab.FOR_YOU && predictions.predictions.isEmpty() && (home.refresh.active || predictions.isRefreshing)
         // One Indicator Per Fact: the 2 dp hairline owns refresh progress (no duplicate spinning ⟳ icon).
         Row(
             Modifier
@@ -173,7 +171,7 @@ fun HomeScreen(a: Actions, bottom: PaddingValues, detail: Screen? = null) {
                 )
             }
         }
-        ActivityHairline(home, suppressRefresh = forYouEmptyRefreshing)
+        ActivityHairline(home)
         HomeStatusLine(status)
         if (vm.searchFocused || vm.searching) FilterChips(vm)
         else if (home.feeds.isNotEmpty()) ControlsRow(a, home, predictions)
@@ -216,9 +214,9 @@ fun HomeScreen(a: Actions, bottom: PaddingValues, detail: Screen? = null) {
 
 /** Feed refresh only; download progress belongs to the strip at the bottom (One Indicator Per Fact). */
 @Composable
-private fun ActivityHairline(home: HomeState, suppressRefresh: Boolean = false) {
+private fun ActivityHairline(home: HomeState) {
     val r = home.refresh
-    if (r.active && !suppressRefresh) Hairline(true, if (r.total > 0) r.fraction else null)
+    if (r.active) Hairline(true, if (r.total > 0) r.fraction else null)
     else Hairline(false, null)
 }
 
@@ -298,7 +296,7 @@ private fun RowScope.TabControls(a: Actions, home: HomeState, p: PredictionsStat
             }
         }
         HomeTab.RECENT -> {}
-        HomeTab.FOR_YOU -> CachePill(p) { a.appSettings(focusSmartCache = true) }
+        HomeTab.FOR_YOU -> CachePill(p) { a.tick(); a.appSettings(focusSmartCache = true) }
     }
 }
 

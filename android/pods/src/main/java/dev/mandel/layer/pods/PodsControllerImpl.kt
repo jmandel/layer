@@ -315,7 +315,10 @@ class PodsControllerImpl(
                     prevPlaying = playing
                     if (episodeChanged || pausedAfterPlaying) {
                         delay(150L) // let persistCurrentPosition finish committing
-                        reloadRecentFast(preloadedFeeds = _homeState.value.feeds.takeIf { it.isNotEmpty() })
+                        val feeds = _homeState.value.feeds.takeIf { it.isNotEmpty() }
+                        reloadRecentFast(preloadedFeeds = feeds)
+                        // Progress ticks skip prediction scans. Reconcile started picks on pause/switch.
+                        if (feeds != null) schedulePredictionsRefresh(feeds)
                     }
                 }
         }
@@ -419,6 +422,7 @@ class PodsControllerImpl(
         return rawActiveFeeds
     }
 
+    @Synchronized
     private fun schedulePredictionsRefresh(preloadedFeeds: List<Feed>) {
         predictionsRefreshJob?.cancel()
         predictionsRefreshJob = scope.launch {
@@ -476,13 +480,16 @@ class PodsControllerImpl(
         }
     }
 
-    private fun reloadPredictions(preloadedFeeds: List<Feed>? = null) {
+    private suspend fun reloadPredictions(preloadedFeeds: List<Feed>? = null) {
         val predictions = repo.computeUnstartedPredictions(maxResults = 80, preloadedFeeds = preloadedFeeds)
+        currentCoroutineContext().ensureActive()
         stateCache.putEpisodes(predictions.map { it.episode })
         _predictionsState.update { cur ->
             cur.copy(
-                predictions = predictions,
-                cacheStatus = predictiveCache.status.value,
+                // A cancel patch may have arrived during the SQLite scan.
+                predictions = predictions.filterNot {
+                    !it.episode.isReadyOffline && downloader.cancelRegistry.isCancelled(it.episode.mediaId)
+                },
             )
         }
     }
@@ -843,7 +850,7 @@ class PodsControllerImpl(
 
     override fun runPredictiveCacheNow() {
         scope.launch {
-            predictiveCache.optimize(respectEnabled = false)
+            predictiveCache.optimize()
         }
     }
 

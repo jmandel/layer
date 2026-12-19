@@ -1,6 +1,8 @@
 package dev.mandel.layer.pods.download
 
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.util.Log
 import androidx.work.Constraints
 import androidx.work.CoroutineWorker
@@ -17,6 +19,7 @@ import dev.mandel.layer.pods.model.DownloadState
 import dev.mandel.layer.pods.model.PredictiveCacheStatus
 import dev.mandel.layer.pods.playback.PodsPlaybackService
 import dev.mandel.layer.pods.sync.Keys
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -25,12 +28,17 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
 import java.util.concurrent.TimeUnit
 
+internal fun smartCacheNetworkError(validated: Boolean, unmetered: Boolean): String? = when {
+    !validated -> "Connect to the internet and try again."
+    !unmetered -> "Connect to unmetered Wi-Fi to fill Smart Cache."
+    else -> null
+}
+
 /**
  * Battery-conscious predictive cache manager:
  * - Periodic background optimization runs ONLY on Charging + Unmetered Wi-Fi + Battery-Not-Low
  *   via a single `UNIQUE` [PeriodicWorkRequest] (every 6 hours).
- * - Also supports explicit on-demand optimization (`optimize(respectEnabled = false)`) for user
- *   "Optimize now" actions and testing.
+ * - On-demand runs waive charging constraints but still require unmetered internet.
  * - Strictly honors the [CachePlanner] contract: NEVER evicts or counts `MANUAL` downloads,
  *   evicts displaced `AUTO_CACHE` files (audio + `.adcut.json`) BEFORE downloading new picks,
  *   and runs `:adcut` analysis on every auto-cached episode so offline playback starts ad-free in <5 ms.
@@ -53,10 +61,17 @@ class PredictiveCacheManager(
     )
     val status: StateFlow<PredictiveCacheStatus> = _status.asStateFlow()
 
-    fun refreshStatus(
-        isRunning: Boolean = _status.value.isRunning,
-        currentTitle: String? = _status.value.currentTitle,
-        lastError: String? = _status.value.lastError,
+    @Synchronized
+    fun refreshStatus() {
+        val current = _status.value
+        refreshStatus(current.isRunning, current.currentTitle, current.lastError)
+    }
+
+    @Synchronized
+    private fun refreshStatus(
+        isRunning: Boolean,
+        currentTitle: String?,
+        lastError: String?,
     ) {
         _status.value = buildStatusSnapshot(
             isRunning = isRunning,
@@ -139,6 +154,15 @@ class PredictiveCacheManager(
         }
     }
 
+    private fun networkError(): String? {
+        val manager = context.getSystemService(ConnectivityManager::class.java)
+        val caps = manager?.getNetworkCapabilities(manager.activeNetwork)
+        return smartCacheNetworkError(
+            validated = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true,
+            unmetered = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) == true,
+        )
+    }
+
     /**
      * Runs one full predictive cache optimization pass:
      * 1. Ranks candidate episodes via `ListenPredictor`.
@@ -146,8 +170,8 @@ class PredictiveCacheManager(
      * 3. Evicts displaced/played/unsubscribed `AUTO_CACHE` files BEFORE downloading.
      * 4. Downloads newly selected episodes + analyzes `.adcut.json` sidecars within budget.
      */
-    suspend fun optimize(respectEnabled: Boolean = true): Boolean = withContext(Dispatchers.IO) {
-        if (respectEnabled && !prefs.predictiveCacheEnabled) {
+    suspend fun optimize(): Boolean = withContext(Dispatchers.IO) {
+        if (!prefs.predictiveCacheEnabled) {
             refreshStatus()
             return@withContext false
         }
@@ -157,6 +181,8 @@ class PredictiveCacheManager(
         }
         var lastErr: String? = null
         try {
+            lastErr = networkError()
+            if (lastErr != null) return@withContext false
             refreshStatus(isRunning = true, currentTitle = "Ranking episodes…", lastError = null)
 
             val budgetBytes = prefs.predictiveCacheBudgetBytes
@@ -178,6 +204,8 @@ class PredictiveCacheManager(
             )
 
             // Phase 1: Evict displaced/played/unsubscribed AUTO_CACHE files FIRST so disk stays within budget
+            lastErr = networkError()
+            if (lastErr != null || !prefs.predictiveCacheEnabled) return@withContext false
             for (entry in plan.evict) {
                 evictSingleAutoEntry(entry)
             }
@@ -186,7 +214,7 @@ class PredictiveCacheManager(
             // Phase 2: Download newly selected episodes + run :adcut analysis for .adcut.json sidecar
             var currentAutoBytes = repo.getCacheUsageSummary().autoUsedBytes
             for (pred in plan.download) {
-                if (respectEnabled && !prefs.predictiveCacheEnabled) break
+                if (!prefs.predictiveCacheEnabled) return@withContext false
                 val currentBudget = prefs.predictiveCacheBudgetBytes
                 if (currentAutoBytes >= currentBudget) break
 
@@ -196,23 +224,36 @@ class PredictiveCacheManager(
                     continue
                 }
 
+                val blocked = networkError()
+                if (blocked != null) {
+                    lastErr = blocked
+                    return@withContext false
+                }
                 refreshStatus(isRunning = true, currentTitle = fresh.title, lastError = null)
                 val file = downloader.downloadSingleEpisode(fresh, origin = DownloadOrigin.AUTO_CACHE)
                 if (file != null) {
                     currentAutoBytes = repo.getCacheUsageSummary().autoUsedBytes
                     refreshStatus(isRunning = true, currentTitle = fresh.title, lastError = null)
+                } else if (!downloader.cancelRegistry.isCancelled(fresh.mediaId)) {
+                    lastErr = networkError() ?: "Some episodes couldn’t download. Try again."
                 }
             }
 
+            if (lastErr != null) return@withContext false
             prefs.lastPredictiveCacheRunMs = System.currentTimeMillis()
             true
+        } catch (e: CancellationException) {
+            throw e
         } catch (t: Throwable) {
             Log.w(TAG, "Predictive cache optimization error: ${t.message}", t)
-            lastErr = t.message ?: "Cache optimization failed"
+            lastErr = "Couldn’t fill Smart Cache. Try again."
             false
         } finally {
-            refreshStatus(isRunning = false, currentTitle = null, lastError = lastErr)
-            runMutex.unlock()
+            try {
+                refreshStatus(isRunning = false, currentTitle = null, lastError = lastErr)
+            } finally {
+                runMutex.unlock()
+            }
         }
     }
 
@@ -245,7 +286,7 @@ class PredictiveCacheWorker(
 
     override suspend fun doWork(): Result {
         val app = applicationContext as? PodsApp ?: return Result.failure()
-        app.predictiveCache.optimize(respectEnabled = true)
+        app.predictiveCache.optimize()
         return Result.success()
     }
 }

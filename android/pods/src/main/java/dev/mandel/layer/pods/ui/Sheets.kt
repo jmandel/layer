@@ -1023,10 +1023,10 @@ private fun SmartCacheSection(a: Actions, s: PredictiveCacheStatus) {
             Spacer(Modifier.height(8.dp))
             Row(verticalAlignment = Alignment.CenterVertically) {
                 FilledTonalButton(enabled = s.enabled && !s.isRunning, onClick = {
-                    a.tick(); a.c.runPredictiveCacheNow(); inlineStatus = "Optimizing Smart Cache…"
+                    a.tick(); a.c.runPredictiveCacheNow(); inlineStatus = null
                 }) { Text(if (s.isRunning) "Optimizing…" else "Optimize now") }
                 Spacer(Modifier.width(8.dp))
-                TextButton(enabled = s.cachedCount > 0 || s.usedBytes > 0, onClick = {
+                TextButton(enabled = !s.isRunning && (s.cachedCount > 0 || s.usedBytes > 0), onClick = {
                     a.tick(); a.c.clearPredictiveCache(); inlineStatus = "Cleared Smart Cache · your downloads were kept"
                 }) { Text("Clear cache") }
             }

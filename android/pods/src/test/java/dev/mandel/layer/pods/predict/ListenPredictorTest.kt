@@ -349,6 +349,24 @@ class ListenPredictorTest {
     }
 
     @Test
+    fun dayAheadFollowsElapsedHoursAcrossDstAndWeekBoundary() {
+        for ((month, day, peak) in listOf(Triple(3, 8, 2), Triple(11, 1, 23), Triple(12, 20, 12))) {
+            val now = ZonedDateTime.of(2026, month, day, if (month == 12) 18 else 0, 0, 0, 0, zone).toInstant().toEpochMilli()
+            val hist = DoubleArray(Suggest.BUCKETS)
+            hist[if (month == 12) peak else 6 * 24 + peak] = 1.0
+            val usage = listOf(UsageRecord("show", "phone", now, now, hist))
+            val expected = (0 until 24).maxOf { offset ->
+                val sample = now + offset * hourMs
+                // Keep histogram mass fixed at planning time.
+                ListenPredictor.computeTimeSlotAffinity(listOf(usage.single().copy(at = sample)), emptyList(), sample, zone)
+            }
+            // The peak itself is skipped in spring and outside the window in fall.
+            val actual = ListenPredictor.computeDayAheadTimeSlotAffinity(usage, emptyList(), now, zone)
+            assertEquals(expected, actual, 1e-9)
+        }
+    }
+
+    @Test
     fun dayAheadTimeSlotAffinityCapturesMorningAndEveningPeaksDuringOvernightRun() {
         val mon = ZonedDateTime.of(2026, 12, 14, 0, 0, 0, 0, zone)
         // Morning show played Mon–Thu at 7:00 AM

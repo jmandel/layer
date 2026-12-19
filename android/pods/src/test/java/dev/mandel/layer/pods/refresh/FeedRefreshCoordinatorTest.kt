@@ -38,6 +38,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import javax.net.ssl.SSLException
 import javax.net.ssl.SSLHandshakeException
 import javax.net.ssl.SSLPeerUnverifiedException
@@ -148,32 +149,35 @@ class FeedRefreshCoordinatorTest {
 
     @Test
     fun onDemandSingleFeedBypassesBulkQueueAndPreventsBulkRefetch() = runBlocking {
-        val f1Started = CountDownLatch(1)
-        val releaseF1 = CountDownLatch(1)
+        val firstFeed = AtomicReference<String>()
+        val firstStarted = CountDownLatch(1)
+        val releaseFirst = CountDownLatch(1)
         val f1 = Feed(id = "f1", url = "https://a/rss", title = "Slow Show")
         val f2 = Feed(id = "f2", url = "https://b/rss", title = "Target Show")
         val backend = FakeBackend(listOf(f1, f2)) { feed ->
-            if (feed.id == "f1") {
-                f1Started.countDown()
-                releaseF1.await(5, TimeUnit.SECONDS)
+            if (firstFeed.compareAndSet(null, feed.id)) {
+                firstStarted.countDown()
+                releaseFirst.await(5, TimeUnit.SECONDS)
             }
             SingleFeedRefreshResult(newEpisodeIds = listOf("${feed.id}-ep1"))
         }
-        // Concurrency 1: bulk pass blocks its single slot on f1
+        // Either coroutine can acquire the single bulk permit first.
         val coord = FeedRefreshCoordinator(backend, onAutoDownloadCandidates = {}, concurrency = 1)
 
         val bulkJob = launch(Dispatchers.Default) { coord.refreshFeeds(listOf("f1", "f2")) }
-        assertTrue(f1Started.await(2, TimeUnit.SECONDS))
+        assertTrue(firstStarted.await(2, TimeUnit.SECONDS))
         assertTrue(coord.progress.value.active)
 
-        // User opens f2 while f1 is still blocking the bulk queue -> must complete IMMEDIATELY!
-        val res2 = coord.refreshSingleFeed("f2")
-        assertNull(res2.error)
-        assertEquals(listOf("f2-ep1"), res2.newEpisodeIds)
-        assertEquals(1, backend.fetchCounts["f2"]?.get())
-
-        // Release f1 so bulk pass finishes; f2 should NOT be refetched a second time
-        releaseF1.countDown()
+        val queued = if (firstFeed.get() == "f1") "f2" else "f1"
+        try {
+            val result = coord.refreshSingleFeed(queued)
+            assertNull(result.error)
+            assertEquals(listOf("$queued-ep1"), result.newEpisodeIds)
+            assertEquals(1, backend.fetchCounts[queued]?.get())
+            assertTrue(coord.progress.value.active)
+        } finally {
+            releaseFirst.countDown()
+        }
         bulkJob.join()
 
         assertEquals(1, backend.fetchCounts["f1"]?.get())

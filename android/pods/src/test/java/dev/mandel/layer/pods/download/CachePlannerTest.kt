@@ -15,6 +15,15 @@ class CachePlannerTest {
     private val mb = 1024L * 1024L
     private val gb = 1024L * mb
 
+    @Test
+    fun fillRequiresValidatedUnmeteredInternet() {
+        assertEquals(null, smartCacheNetworkError(validated = true, unmetered = true))
+        assertTrue(smartCacheNetworkError(validated = true, unmetered = false)!!.contains("unmetered"))
+        for (unmetered in listOf(true, false)) {
+            assertTrue(smartCacheNetworkError(validated = false, unmetered = unmetered)!!.contains("internet"))
+        }
+    }
+
     private fun pred(
         id: String,
         score: Float,
