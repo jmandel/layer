@@ -130,4 +130,40 @@ class XDomParserTest {
         assertEquals(1_200_000, prof?.followersCount)
         assertTrue(prof?.isFollowing == true)
     }
+
+    @Test
+    fun `prefers exact GraphQL sortAt timestamp for reposts and parses media aspect ratio`() {
+        val nowMs = 1_797_830_000_000L
+        val payload = """
+        {
+          "v": 3,
+          "path": "/home",
+          "scrollY": 3200,
+          "loggedOut": false,
+          "parseMisses": 0,
+          "posts": [
+            {
+              "id": "2001",
+              "handle": "alice",
+              "name": "Alice",
+              "createdAt": "2026-12-18T10:00:00.000Z",
+              "sortAt": "2026-12-20T16:30:00.000Z",
+              "repostedBy": "Bob",
+              "text": "Long form note tweet",
+              "media": [
+                {"url": "https://pbs.twimg.com/media/xyz.jpg", "alt": "Chart", "aspect": 1.777, "isVideo": false}
+              ],
+              "counts": {"r": 12, "rp": 34, "l": 560}
+            }
+          ]
+        }
+        """.trimIndent()
+
+        val batch = XDomParser.parseBatch(payload, nowMs)
+        val post = batch.posts.single()
+        assertEquals(java.time.Instant.parse("2026-12-20T16:30:00.000Z").toEpochMilli(), post.sortAtMs)
+        assertEquals(java.time.Instant.parse("2026-12-18T10:00:00.000Z").toEpochMilli(), post.createdAtMs)
+        assertEquals(560, post.counts?.likes)
+        assertTrue((post.media.single().aspect ?: 0f) > 1.7f)
+    }
 }

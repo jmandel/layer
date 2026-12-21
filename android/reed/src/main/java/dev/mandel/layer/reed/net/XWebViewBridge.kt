@@ -195,12 +195,13 @@ class XWebViewBridge(
                     view.evaluateJavascript(XDomParser.OBSERVER_JS, null)
                 }
                 if (!isRoute && isXHomeUrl(u) && hasSessionCookie()) {
-                    // Proactively buffer ~25 posts ahead on fresh /home load so scrolling feels instant.
+                    // X's first HomeTimeline GraphQL fetch delivers ~25-35 tweets immediately;
+                    // jump to bottom once right after so Page 2 (~60 total) is ready before you scroll.
                     mainHandler.postDelayed({
                         if (!routeActive && hasSessionCookie()) {
-                            pumpHomeMore(manual = false, targetNew = 18, maxSteps = 5)
+                            pumpHomeMore(manual = false, targetNew = 15, maxSteps = 4)
                         }
-                    }, 900L)
+                    }, 700L)
                 }
             }
 
@@ -325,8 +326,9 @@ class XWebViewBridge(
             stopPump(notify = true)
             return
         }
-        homeWebView.evaluateJavascript(SCROLL_STEP_JS, null)
-        // Space steps 650ms apart so X's IntersectionObserver & network fetch have time to render new cells.
+        // Jump straight to the bottom of X's timeline so X's infinite-scroll sentinel immediately
+        // fires its next HomeTimeline GraphQL page (~25-40 full tweets in one ~300ms fetch).
+        homeWebView.evaluateJavascript(JUMP_BOTTOM_JS, null)
         mainHandler.postDelayed({
             runPumpStep(token, step + 1, maxSteps)
         }, PUMP_STEP_DELAY_MS)
@@ -454,11 +456,13 @@ class XWebViewBridge(
     }
 
     companion object {
-        private const val PUMP_STEP_DELAY_MS = 650L
-        private const val AUTO_PUMP_COOLDOWN_MS = 1800L
-        private const val ROUTE_SCROLL_COOLDOWN_MS = 900L
-        private const val IDLE_PAUSE_DELAY_MS = 2500L
+        private const val PUMP_STEP_DELAY_MS = 500L
+        private const val AUTO_PUMP_COOLDOWN_MS = 1000L
+        private const val ROUTE_SCROLL_COOLDOWN_MS = 700L
+        private const val IDLE_PAUSE_DELAY_MS = 3000L
+        private const val JUMP_BOTTOM_JS =
+            "(function(){try{var el=document.scrollingElement||document.documentElement;var h=Math.max(el.scrollHeight,document.body?document.body.scrollHeight:0);window.scrollTo(0,Math.max(0,h-window.innerHeight));window.scrollBy(0,400);window.dispatchEvent(new Event('scroll'));}catch(e){}})();"
         private const val SCROLL_STEP_JS =
-            "(function(){try{var dy=Math.max(620,Math.round(window.innerHeight*0.92));window.scrollBy(0,dy);if(document.scrollingElement){document.scrollingElement.scrollTop+=0;}window.dispatchEvent(new Event('scroll'));}catch(e){}})();"
+            "(function(){try{var dy=Math.max(620,Math.round(window.innerHeight*0.95));window.scrollBy(0,dy);window.dispatchEvent(new Event('scroll'));}catch(e){}})();"
     }
 }

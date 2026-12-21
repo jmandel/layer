@@ -4,6 +4,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -56,6 +57,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
@@ -99,6 +101,7 @@ import dev.mandel.layer.reed.net.SessionStore
 import dev.mandel.layer.reed.net.XWebViewBridge
 import dev.mandel.layer.reed.sync.LayerSyncMode
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import java.text.BreakIterator
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -154,6 +157,7 @@ fun ReedAppUi(
         var pulledRefresh by remember { mutableStateOf(false) }
 
         // Hoist list states so tab switches and Fold/Unfold preserve exact reading position (§3).
+        val uiScope = rememberCoroutineScope()
         val feedListState = rememberLazyListState()
         val savedListState = rememberLazyListState()
         val threadListState = remember(thread?.focusKey) { LazyListState() }
@@ -291,27 +295,41 @@ fun ReedAppUi(
                             xConnected -> "X connected"
                             else -> null
                         }
-                        LayerTopBar(
-                            title = if (tab == ReedTab.FEED) "Reed" else "Saved",
-                            gutter = paneGutter,
-                            subtitle = subtitle,
-                            trailing = {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    if (tab == ReedTab.FEED) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable(
+                                    interactionSource = remember { MutableInteractionSource() },
+                                    indication = null,
+                                ) {
+                                    uiScope.launch {
+                                        if (tab == ReedTab.FEED) feedListState.scrollToItem(0)
+                                        else savedListState.scrollToItem(0)
+                                    }
+                                },
+                        ) {
+                            LayerTopBar(
+                                title = if (tab == ReedTab.FEED) "Reed" else "Saved",
+                                gutter = paneGutter,
+                                subtitle = subtitle,
+                                trailing = {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        if (tab == ReedTab.FEED) {
+                                            LayerIconButton(
+                                                icon = ReedIcons.Refresh,
+                                                description = "Refresh feed",
+                                                onClick = onRefreshAll,
+                                            )
+                                        }
                                         LayerIconButton(
-                                            icon = ReedIcons.Refresh,
-                                            description = "Refresh feed",
-                                            onClick = onRefreshAll,
+                                            icon = ReedIcons.Account,
+                                            description = "Accounts",
+                                            onClick = { accountsOpen = true },
                                         )
                                     }
-                                    LayerIconButton(
-                                        icon = ReedIcons.Account,
-                                        description = "Accounts",
-                                        onClick = { accountsOpen = true },
-                                    )
-                                }
-                            },
-                        )
+                                },
+                            )
+                        }
 
                         if (tab == ReedTab.FEED) {
                             SegPill(
@@ -410,13 +428,19 @@ fun ReedAppUi(
                         ) {
                             NavigationBarItem(
                                 selected = tab == ReedTab.FEED,
-                                onClick = { tab = ReedTab.FEED },
+                                onClick = {
+                                    if (tab == ReedTab.FEED) uiScope.launch { feedListState.scrollToItem(0) }
+                                    else tab = ReedTab.FEED
+                                },
                                 icon = { ReedIcon(ReedIcons.Feed, contentDescription = null, modifier = Modifier.size(24.dp)) },
                                 label = { Text("Feed") },
                             )
                             NavigationBarItem(
                                 selected = tab == ReedTab.SAVED,
-                                onClick = { tab = ReedTab.SAVED },
+                                onClick = {
+                                    if (tab == ReedTab.SAVED) uiScope.launch { savedListState.scrollToItem(0) }
+                                    else tab = ReedTab.SAVED
+                                },
                                 icon = {
                                     ReedIcon(
                                         if (tab == ReedTab.SAVED) ReedIcons.BookmarkFilled else ReedIcons.Bookmark,
@@ -793,14 +817,14 @@ private fun FeedList(
         }
     }
 
-    // Proactive read-ahead for both Bluesky and X: stay ~20 posts ahead of the user's viewport
-    // so scrolling stays continuous without hitting the bottom button.
-    LaunchedEffect(listState, canLoadMoreBsky, canLoadMoreX, displayedPosts.size) {
+    // Proactive read-ahead for both Bluesky and X: stay ~25 posts ahead of the user's viewport
+    // and re-check whenever a prior fetch settles while still near the bottom.
+    LaunchedEffect(listState, canLoadMoreBsky, canLoadMoreX, loadingMore, displayedPosts.size) {
         snapshotFlow {
             val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
             lastVisible to listState.layoutInfo.totalItemsCount
         }.collect { (lastVisible, total) ->
-            if (total > 0 && lastVisible >= total - 20) {
+            if (total > 0 && lastVisible >= total - 25 && !loadingMore) {
                 if (canLoadMoreBsky) onLoadMoreBluesky()
                 if (canLoadMoreX) onLoadMoreX(false)
             }
