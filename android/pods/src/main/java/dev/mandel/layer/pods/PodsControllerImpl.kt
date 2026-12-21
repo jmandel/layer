@@ -952,7 +952,8 @@ class PodsControllerImpl(
         } else if (curEp != null) {
             play(
                 target = PlayTarget.SpecificEpisode(curEp.feedId, curEp.id),
-                startPositionOverrideMs = cur.positionMs.takeIf { it > 0L },
+                // A finished episode (ended, or stopped in its last 30 s) replays from the top, never from its stale tail.
+                startPositionOverrideMs = if (curEp.played) 0L else cur.positionMs.takeIf { it > 0L },
                 preferForegroundService = preferForegroundService,
             )
         } else {

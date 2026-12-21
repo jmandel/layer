@@ -1,15 +1,16 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Check circle (24x24 2dp rounded, docs/VISUAL_LANGUAGE.md §7). -->
+<!--
+  Check circle, filled (24x24, docs/VISUAL_LANGUAGE.md §7 "filled-active"): the explicit
+  played state on rows and the episode page's Played toggle. A solid r=10 disc (the outer
+  edge of the old 2 dp r=9 outline) with a 2 dp round-capped check knocked out (evenOdd).
+-->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="24dp"
     android:height="24dp"
     android:viewportWidth="24"
     android:viewportHeight="24">
     <path
-        android:fillColor="@android:color/transparent"
-        android:strokeColor="#FF000000"
-        android:strokeWidth="2"
-        android:strokeLineCap="round"
-        android:strokeLineJoin="round"
-        android:pathData="M21 12 A9 9 0 1 1 3 12 A9 9 0 1 1 21 12 Z M8.5 12.5 L11 15 L15.5 9.5" />
+        android:fillColor="#FF000000"
+        android:fillType="evenOdd"
+        android:pathData="M12 2 A10 10 0 1 1 12 22 A10 10 0 1 1 12 2 Z M8.707 11.793 L10.933 14.019 L15.232 8.86 A1 1 0 0 1 16.768 10.14 L11.768 16.14 A1 1 0 0 1 10.293 16.207 L7.293 13.207 A1 1 0 0 1 8.707 11.793 Z" />
 </vector>

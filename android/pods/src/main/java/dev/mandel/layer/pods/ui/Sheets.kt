@@ -170,6 +170,7 @@ fun EpisodeSheet(a: Actions, opened: Episode, fromShow: Boolean, predicted: Bool
             HorizontalDivider(Modifier.padding(vertical = 4.dp))
             when {
                 current && (playback.isPlaying || playback.isLoading) -> SheetItem(PodsIcons.Pause, "Pause") { done { a.togglePlayPause() } }
+                ep.played && !current -> SheetItem(PodsIcons.Replay, "Replay", Fmt.words(ep.effectiveDurationMs).ifEmpty { null }) { done { a.play(ep) } }
                 ep.isInProgress -> SheetItem(PodsIcons.PlayArrow, "Resume", Fmt.left(ep)) { done { a.play(ep) } }
                 else -> SheetItem(PodsIcons.PlayArrow, "Play", Fmt.words(ep.effectiveDurationMs).ifEmpty { null }) { done { a.play(ep) } }
             }
@@ -188,9 +189,9 @@ fun EpisodeSheet(a: Actions, opened: Episode, fromShow: Boolean, predicted: Bool
                     done { a.c.enqueueDownloads(pair); a.snack("Downloading…") }
                 }
             }
-            if (ep.played) SheetItem(PodsIcons.RadioButtonUnchecked, "Mark unplayed") { done { a.markPlayed(ep, false) } }
-            else SheetItem(PodsIcons.CheckCircle, "Mark played") {
-                done { a.markPlayed(ep, true) }
+            // Same glyphs and words as the multi-select bar.
+            SheetItem(if (ep.played) PodsIcons.RemoveDone else PodsIcons.DoneAll, Fmt.markPlayedLabel(ep.played)) {
+                done { a.markPlayed(ep, !ep.played) }
             }
             if (predicted) SheetItem(PodsIcons.DoNotDisturbOn, "Not now", "Hide it from For You; Pods learns from this") {
                 done { a.c.dismissPrediction(ep.feedId, ep.id); a.snack("Hidden from For You") }

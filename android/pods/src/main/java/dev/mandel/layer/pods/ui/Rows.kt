@@ -100,11 +100,21 @@ fun CountBadge(n: Int, modifier: Modifier = Modifier, onArt: Boolean = false) = 
         .padding(horizontal = if (onArt) 6.dp else 7.dp, vertical = if (onArt) 1.dp else 2.dp),
 )
 
-/** Play/pause glyph inside a progress ring: how far in, and what a tap does. Loading progress lives on the MiniPlayer hairline (One Indicator Per Fact). */
+/**
+ * Play/pause glyph inside a progress ring: how far in, and what a tap does. Loading progress lives on the
+ * MiniPlayer hairline (One Indicator Per Fact). [played] (and idle): a filled check instead, the row's one
+ * "played" mark; a tap still replays.
+ */
 @Composable
-fun PlayRing(fraction: Float, playing: Boolean, size: Dp = 36.dp, loading: Boolean = false) {
+fun PlayRing(fraction: Float, playing: Boolean, size: Dp = 36.dp, loading: Boolean = false, played: Boolean = false) {
     val track = MaterialTheme.colorScheme.outlineVariant
     val fill = MaterialTheme.colorScheme.primary
+    if (played && !playing && !loading) {
+        Box(Modifier.size(size), contentAlignment = Alignment.Center) {
+            PodsIcon(PodsIcons.CheckCircle, null, Modifier.size(size * (26f / 36f)), tint = fill)
+        }
+        return
+    }
     Box(Modifier.size(size), contentAlignment = Alignment.Center) {
         Canvas(Modifier.fillMaxSize()) {
             val w = 2.5.dp.toPx()
@@ -123,13 +133,18 @@ fun PlayRing(fraction: Float, playing: Boolean, size: Dp = 36.dp, loading: Boole
  * opens the episode page).
  */
 @Composable
-fun RowPlayButton(fraction: Float, playing: Boolean, loading: Boolean, title: String, onClick: () -> Unit) {
+fun RowPlayButton(fraction: Float, playing: Boolean, loading: Boolean, title: String, played: Boolean = false, onClick: () -> Unit) {
+    val action = when {
+        playing -> "Pause"
+        played && !loading -> "Replay"
+        else -> "Play"
+    }
     Box(
         Modifier.size(48.dp).clip(CircleShape)
-            .clickable(role = Role.Button, onClickLabel = if (playing) "Pause" else "Play", onClick = onClick)
-            .semantics { contentDescription = (if (playing) "Pause " else "Play ") + title },
+            .clickable(role = Role.Button, onClickLabel = action, onClick = onClick)
+            .semantics { contentDescription = "$action $title" },
         contentAlignment = Alignment.Center,
-    ) { PlayRing(fraction, playing, loading = loading) }
+    ) { PlayRing(fraction, playing, loading = loading, played = played) }
 }
 
 /**
@@ -240,10 +255,13 @@ fun EpisodeRow(
     active: Boolean = false,
 ) {
     val snippet = if (display.descriptionLines > 0) rememberSnippet(ep.summary) else ""
+    // The check (and dimming) replaces "Played" in the subtitle, so TalkBack hears it here instead.
+    val playedDone = ep.played && !current
     TwoLineRow(
         title = ep.title, subtitle = subtitle, modifier = modifier,
-        tinted = selected, active = active, dim = ep.played && !current,
-        description = "${ep.title}, $subtitle, ${Fmt.offline(ep)}",
+        tinted = selected, active = active, dim = playedDone,
+        description = listOf(ep.title, if (ep.played) "Played" else "", subtitle, Fmt.offline(ep))
+            .filter { it.isNotBlank() }.joinToString(", "),
         onClick = {
             when {
                 !interactive -> {}
@@ -274,9 +292,11 @@ fun EpisodeRow(
         )
         val isPlaying = current && playing
         when {
-            !interactive -> Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) { PlayRing(ep.progressFraction, playing = isPlaying) }
+            !interactive -> Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
+                PlayRing(ep.progressFraction, playing = isPlaying, played = playedDone)
+            }
             current -> LiveRowPlayButton(a, ep, isPlaying, loading)
-            else -> RowPlayButton(ep.progressFraction, false, false, ep.title) { a.play(ep) }
+            else -> RowPlayButton(ep.progressFraction, false, false, ep.title, played = playedDone) { a.play(ep) }
         }
     }
 }

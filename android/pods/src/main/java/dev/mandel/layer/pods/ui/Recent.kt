@@ -126,6 +126,8 @@ private fun RecentRow(
             onRetry = { a.tick(); a.c.retryDownload(ep.feedId, ep.id) },
         )
         if (current) LiveRowPlayButton(a, ep, playing, loading)
-        else RowPlayButton(if (ep.played) 0f else ep.progressFraction, playing, loading, ep.title) { a.play(ep) }
+        else RowPlayButton(
+            if (ep.played) 0f else ep.progressFraction, playing, loading, ep.title, played = ep.played && !current,
+        ) { a.play(ep) }
     }
 }

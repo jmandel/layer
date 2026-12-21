@@ -107,7 +107,8 @@ class FormatTest {
     @Test fun episodeMeta() {
         assertEquals("3 h · 40 min", Fmt.episodeMeta(ep, now, zone))
         assertEquals("40% · 24 min left", Fmt.episodeMeta(ep.copy(positionMs = 16 * min), now, zone))
-        assertEquals("3 h · 40 min · Played", Fmt.episodeMeta(ep.copy(played = true), now, zone))
+        // Played is the row's check + dimming, never repeated in the subtitle (One Indicator Per Fact).
+        assertEquals("3 h · 40 min", Fmt.episodeMeta(ep.copy(played = true), now, zone))
         assertEquals("Downloading 50% · 3 h · 40 min", Fmt.episodeMeta(ep.copy(downloadState = DownloadState.DOWNLOADING, downloadProgress = 0.5f), now, zone))
         assertEquals("3 h · 38 min · 2 ads removed", Fmt.episodeMeta(ep.copy(programmeDurationMs = 38 * min, adCutCount = 2), now, zone))
     }
@@ -192,7 +193,7 @@ class FormatTest {
         assertEquals("", Fmt.episodeMeta(numbered, now, zone, bare))
         // Progress and download state always show: they say what a tap does.
         assertEquals("40%", Fmt.episodeMeta(numbered.copy(positionMs = 16 * min), now, zone, bare))
-        assertEquals("Downloading 50% · Played", Fmt.episodeMeta(numbered.copy(played = true, downloadState = DownloadState.DOWNLOADING, downloadProgress = 0.5f), now, zone, bare))
+        assertEquals("Downloading 50%", Fmt.episodeMeta(numbered.copy(played = true, downloadState = DownloadState.DOWNLOADING, downloadProgress = 0.5f), now, zone, bare))
         // Size is skipped when unknown, not shown as "unknown size".
         assertEquals("3 h · 40 min", Fmt.episodeMeta(ep, now, zone, all))
     }
@@ -371,6 +372,19 @@ class FormatTest {
         assertEquals("Resume", Fmt.playLabel(e.copy(durationMs = hour, positionMs = 20 * min), current = false, playing = false))
         assertEquals("Resume", Fmt.playLabel(e, current = true, playing = false))
         assertEquals("Pause", Fmt.playLabel(e, current = true, playing = true))
+        // Played and not loaded: a tap starts over.
+        val done = e.copy(durationMs = hour, positionMs = 0, played = true)
+        assertEquals("Replay", Fmt.playLabel(done, current = false, playing = false))
+        // A stale position on a played episode still means Replay, never Resume.
+        assertEquals("Replay", Fmt.playLabel(done.copy(positionMs = 20 * min), current = false, playing = false))
+        // Played but still loaded in the player: the tap acts on the player.
+        assertEquals("Pause", Fmt.playLabel(done, current = true, playing = true))
+        assertEquals("Resume", Fmt.playLabel(done, current = true, playing = false))
+    }
+
+    @Test fun markPlayedLabelNamesTheAction() {
+        assertEquals("Mark played", Fmt.markPlayedLabel(false))
+        assertEquals("Mark unplayed", Fmt.markPlayedLabel(true))
     }
 
     @Test fun miniSubtitleShowsLiveStatusWhileLoading() {

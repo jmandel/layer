@@ -740,7 +740,8 @@ class PodsPlaybackService : MediaLibraryService() {
         forwardingPlayer.seekTo(positionMs.coerceAtLeast(0L))
         publishUiState()
         val isPlaying = ::exoPlayer.isInitialized && exoPlayer.isPlaying
-        persistCurrentPosition(force = true, pushToLayer = !isPlaying)
+        // Scrubbing while paused only moves the playhead; it never finishes the episode.
+        persistCurrentPosition(force = true, pushToLayer = !isPlaying, finishNearEnd = false)
     }
 
     fun skipForward(deltaMs: Long = 30_000L) = runOnMainImmediate {
@@ -1255,15 +1256,65 @@ class PodsPlaybackService : MediaLibraryService() {
         publishUiState()
     }
 
-    private fun persistCurrentPosition(force: Boolean, pushToLayer: Boolean = force) {
+    /**
+     * Same bookkeeping as [onEpisodeEnded] (played, position 0, Layer push, auto-delete sweep), minus
+     * stopping the player: it stays where it was paused, so Resume still finishes the last seconds,
+     * while every list, the episode page and other devices see it played right away.
+     */
+    private fun markNearEndPlayed(ep: Episode, dur: Long, now: Long) {
+        val completedEp = ep.copy(positionMs = 0L, programmeDurationMs = dur, played = true, playedAt = now)
+        currentEpisode = completedEp
+        val decision = persistenceTracker.evaluate(completedEp, nowMs = now, force = true)
+        runOnIo {
+            app.repo.updateEpisodeProgress(
+                feedId = ep.feedId,
+                episodeId = ep.id,
+                positionMs = 0L,
+                programmeDurationMs = dur,
+                played = true,
+                now = now,
+            )
+            app.controllerImpl.onEpisodePlayedAsync(ep.feedId, ep.id, completed = true)
+            if (decision.pushLayer) {
+                app.layerSync.pushEpisodeProgress(completedEp)
+            }
+            app.repo.sweepAutoDeleteDownloads(
+                excludeMediaIds = app.controllerImpl.protectedAutoDeleteMediaIds(),
+                globalImmediateSinceMs = app.localPrefs.globalImmediateDeleteSinceMs,
+            )
+            notifyBrowseTreeChanged(feedId = ep.feedId, includeDownloads = true)
+        }
+        if (!destroyed) {
+            updateMediaButtonPreferencesIfChanged()
+            publishUiState()
+        }
+    }
+
+    /**
+     * [finishNearEnd]: a deliberate stop in the last 30 s marks the episode played (see [Episode.isNearEnd]).
+     * Off for scrubbing while paused, which only moves the playhead.
+     */
+    private fun persistCurrentPosition(force: Boolean, pushToLayer: Boolean = force, finishNearEnd: Boolean = true) {
         val ep = currentEpisode ?: return
-        if (!::forwardingPlayer.isInitialized) return
+        if (!::forwardingPlayer.isInitialized || !::exoPlayer.isInitialized) return
         val now = System.currentTimeMillis()
         val pos = forwardingPlayer.currentPosition.coerceAtLeast(0L)
         val dur = forwardingPlayer.duration.takeIf { it != C.TIME_UNSET && it > 0L } ?: ep.effectiveDurationMs
         if (pos <= 0L && dur <= 0L) return
 
-        val updatedEp = ep.copy(positionMs = pos, programmeDurationMs = dur, playedAt = now)
+        val candidateEp = ep.copy(positionMs = pos, programmeDurationMs = dur, playedAt = now)
+        // Paused/stopped in the last 30 s (credits, outro): finish it rather than strand it between
+        // "in progress" and "played". Only on deliberate stops (force, not ticking), never while it wants to play.
+        if (force && !exoPlayer.playWhenReady) {
+            if (finishNearEnd && candidateEp.isNearEnd) {
+                markNearEndPlayed(ep, dur, now)
+                return
+            }
+            // Already finished and parked in its tail (the onIsPlayingChanged that follows a near-end pause):
+            // keep the stored 0 rather than writing the tail position back over it.
+            if (ep.played && candidateEp.copy(played = false).isNearEnd) return
+        }
+        val updatedEp = candidateEp
         val decision = persistenceTracker.evaluate(updatedEp, nowMs = now, force = force, pushToLayer = pushToLayer)
         if (!decision.saveLocal) return
 

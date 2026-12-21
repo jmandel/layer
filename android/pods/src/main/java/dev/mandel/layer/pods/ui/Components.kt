@@ -266,9 +266,10 @@ fun TwoLineRow(
                 .padding(start = 16.dp, end = 16.dp, top = 6.dp, bottom = if (below != null) 2.dp else 6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            leading(Modifier.size(48.dp))
+            // Played rows recede as a whole (art and text); the trailing check stays at full strength.
+            Box(Modifier.alpha(if (dim) DIM_ALPHA else 1f)) { leading(Modifier.size(48.dp)) }
             Spacer(Modifier.width(12.dp))
-            Column(Modifier.weight(1f).alpha(if (dim) 0.62f else 1f)) {
+            Column(Modifier.weight(1f).alpha(if (dim) DIM_ALPHA else 1f)) {
                 Text(
                     title, style = MaterialTheme.typography.bodyLarge,
                     fontWeight = if (tinted || active) FontWeight.SemiBold else FontWeight.Normal,
@@ -285,9 +286,12 @@ fun TwoLineRow(
             Spacer(Modifier.width(8.dp))
             trailing()
         }
-        if (below != null) Box(Modifier.fillMaxWidth().alpha(if (dim) 0.62f else 1f).padding(start = 16.dp, end = 16.dp, bottom = 8.dp)) { below() }
+        if (below != null) Box(Modifier.fillMaxWidth().alpha(if (dim) DIM_ALPHA else 1f).padding(start = 16.dp, end = 16.dp, bottom = 8.dp)) { below() }
     }
 }
+
+/** How far a [TwoLineRow] recedes when `dim` (played): art, title, subtitle and snippet alike. */
+private const val DIM_ALPHA = 0.55f
 
 /**
  * The home status line: transient active progress or whole-app offline only.

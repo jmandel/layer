@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
@@ -181,7 +182,11 @@ private fun Header(s: EpisodeDetailState, current: Boolean, playing: Boolean, on
         else -> 112.dp
     }
     val artShape = RoundedCornerShape(14.dp)
-    val action = if (playing) "Pause" else "Play"
+    val action = when {
+        playing -> "Pause"
+        ep.played && !current -> "Replay"
+        else -> "Play"
+    }
     Box(Modifier.fillMaxWidth().padding(start = 16.dp, end = 10.dp, top = 4.dp, bottom = 8.dp)) {
         Row(verticalAlignment = Alignment.Top) {
             Artwork(
@@ -254,7 +259,12 @@ private fun ActionRow(a: Actions, ep: Episode, current: Boolean, playing: Boolea
             onClick = onPlayPause, modifier = Modifier.weight(1f).heightIn(min = 56.dp),
             contentPadding = if (tight) PaddingValues(start = 10.dp, end = 14.dp) else PaddingValues(start = 16.dp, end = 20.dp),
         ) {
-            PodsIcon(if (playing) PodsIcons.Pause else PodsIcons.PlayArrow, null, Modifier.size(26.dp))
+            val icon = when {
+                playing -> PodsIcons.Pause
+                ep.played && !current -> PodsIcons.Replay
+                else -> PodsIcons.PlayArrow
+            }
+            PodsIcon(icon, null, Modifier.size(26.dp))
             Spacer(Modifier.width(if (tight) 6.dp else 8.dp))
             val label = Fmt.playLabel(ep, current, playing)
             val extra = when {
@@ -267,8 +277,38 @@ private fun ActionRow(a: Actions, ep: Episode, current: Boolean, playing: Boolea
         }
         Spacer(Modifier.width(8.dp))
         DownloadAction(a, ep, pair, tile)
-        if (ep.played) ActionTile(PodsIcons.RadioButtonUnchecked, "Unplayed", tile) { a.markPlayed(ep, false) }
-        else ActionTile(PodsIcons.CheckCircle, "Played", tile) { a.markPlayed(ep, true) }
+        PlayedToggle(ep.played, tile) { a.markPlayed(ep, it) }
+    }
+}
+
+/**
+ * Played as a state, not an inverted command: an empty ring "Mark played" while unplayed, a filled
+ * check on a primary disc "Played" once done (matching "Played" in the header meta). Tapping flips it.
+ */
+@Composable
+private fun PlayedToggle(played: Boolean, width: Dp, onChange: (Boolean) -> Unit) {
+    val scheme = MaterialTheme.colorScheme
+    Column(
+        Modifier.widthIn(min = maxOf(width, 64.dp)).heightIn(min = 56.dp).clip(RoundedCornerShape(12.dp))
+            .toggleable(value = played, role = Role.Switch, onValueChange = onChange)
+            .semantics { stateDescription = if (played) "Played" else "Not played" }
+            .padding(horizontal = 4.dp, vertical = 4.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Box(
+            Modifier.size(40.dp).clip(CircleShape).background(if (played) scheme.primary else scheme.surfaceContainerHigh),
+            contentAlignment = Alignment.Center,
+        ) {
+            PodsIcon(
+                if (played) PodsIcons.Check else PodsIcons.RadioButtonUnchecked, null, Modifier.size(22.dp),
+                tint = if (played) scheme.onPrimary else scheme.onSurfaceVariant,
+            )
+        }
+        Spacer(Modifier.height(2.dp))
+        Text(
+            if (played) "Played" else "Mark played", style = MaterialTheme.typography.labelSmall, color = scheme.onSurfaceVariant,
+            maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis,
+        )
     }
 }
 

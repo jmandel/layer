@@ -498,7 +498,7 @@ fun SelectionBar(a: Actions, feedId: String) {
                 else if (todo.isNotEmpty()) { a.c.enqueueDownloads(todo); a.snack(if (todo.size == 1) "Downloading 1 episode" else "Downloading ${todo.size} episodes") }
                 vm.clearSelection()
             }
-            BarAction(if (allPlayed) PodsIcons.RemoveDone else PodsIcons.DoneAll, if (allPlayed) "Unplayed" else "Played") {
+            BarAction(if (allPlayed) PodsIcons.RemoveDone else PodsIcons.DoneAll, Fmt.markPlayedLabel(allPlayed)) {
                 a.markPlayedBatch(pairs, !allPlayed)
                 vm.clearSelection()
             }
@@ -515,12 +515,13 @@ private fun BarAction(@DrawableRes icon: Int, label: String, enabled: Boolean = 
     TextButton(
         onClick = onClick,
         enabled = enabled,
-        modifier = Modifier.heightIn(min = 48.dp).widthIn(min = 48.dp),
-        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+        // Capped so "Mark unplayed" never crowds its neighbours off a narrow bar; it ellipsizes instead.
+        modifier = Modifier.heightIn(min = 48.dp).widthIn(min = 48.dp, max = 112.dp),
+        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
     ) {
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
             PodsIcon(icon, null, Modifier.size(22.dp))
-            Text(label, style = MaterialTheme.typography.labelSmall, maxLines = 1)
+            Text(label, style = MaterialTheme.typography.labelSmall, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
         }
     }
 }

@@ -193,7 +193,8 @@ object Fmt {
     private val EPS_SUFFIX = Regex("""\s*·\s*[\d,.\u00a0]+\s*(eps|episodes)\s*$""")
 
     /**
-     * Episode row second line: "Dec 17 · 42 min" / "40% · 25 min left" / "Played · Dec 2", plus download state.
+     * Episode row second line: "Dec 17 · 42 min" / "40% · 25 min left", plus download state.
+     * Played is never spelled out here: the row's filled check and dimming say it (One Indicator Per Fact).
      * [display] (global Episode display prefs) adds "S2 E14" and "48 MB", and can drop the date, duration
      * or ads count; progress and download state always show, since they say what a tap will do.
      */
@@ -213,7 +214,6 @@ object Fmt {
             else -> {
                 if (display.showDate && ep.publishedAt > 0) parts += ago(ep.publishedAt, now, zone)
                 if (display.showDuration) words(ep.effectiveDurationMs).takeIf { it.isNotEmpty() }?.let { parts += it }
-                if (ep.played) parts += "Played"
             }
         }
         if (display.showFileSize && ep.fileSizeBytes > 0) parts += bytes(ep.fileSizeBytes)
@@ -345,10 +345,14 @@ object Fmt {
 
     /** The big button on the episode page: what a tap does right now. */
     fun playLabel(ep: Episode, current: Boolean, playing: Boolean): String = when {
+        ep.played && !current -> "Replay"
         current && playing -> "Pause"
         current || ep.isInProgress -> "Resume"
         else -> "Play"
     }
+
+    /** The played toggle's action in the long-press sheet and the multi-select bar. */
+    fun markPlayedLabel(played: Boolean): String = if (played) "Mark unplayed" else "Mark played"
 
     /** Loading means a tap or seek is in flight: the player deck's hairline sweeps and its subtitle says why. */
     fun loading(p: PlaybackStateUi): Boolean = p.isLoading || (p.isBuffering && (p.isPlaying || !p.statusText.isNullOrBlank()))

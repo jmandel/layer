@@ -267,6 +267,14 @@ data class Episode(
     val isInProgress: Boolean
         get() = !played && positionMs > 10_000L && (effectiveDurationMs <= 0L || positionMs < effectiveDurationMs - 30_000L)
 
+    /**
+     * Stopped in the last 30 s (credits, outro) but never marked played: the dead zone
+     * [isInProgress] excludes. Pausing or stopping here finishes the episode instead of
+     * leaving it neither "in progress" nor "played".
+     */
+    val isNearEnd: Boolean
+        get() = !played && positionMs > 10_000L && effectiveDurationMs > 30_000L && positionMs >= effectiveDurationMs - 30_000L
+
     val isReadyOffline: Boolean
         get() = downloadState == DownloadState.DOWNLOADED
 
