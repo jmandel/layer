@@ -109,7 +109,7 @@ fun PostRow(
                 }
                 Text(
                     text = contextLine,
-                    style = MaterialTheme.typography.labelMedium,
+                    style = MaterialTheme.typography.bodyMedium,
                     color = scheme.onSurfaceVariant,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -147,7 +147,7 @@ fun PostRow(
                     ) {
                         Text(
                             text = post.author.name.ifBlank { post.author.handle },
-                            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                            style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.SemiBold),
                             color = scheme.onSurface,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
@@ -156,7 +156,7 @@ fun PostRow(
                         Spacer(Modifier.width(Space.xs))
                         Text(
                             text = "@${post.author.handle.removePrefix("@")}",
-                            style = MaterialTheme.typography.bodySmall,
+                            style = MaterialTheme.typography.bodyMedium,
                             color = scheme.onSurfaceVariant,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
@@ -167,7 +167,7 @@ fun PostRow(
                     if (timeStr.isNotEmpty()) {
                         Text(
                             text = " · $timeStr",
-                            style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
+                            style = MaterialTheme.typography.bodyMedium.copy(fontFeatureSettings = "tnum"),
                             color = scheme.onSurfaceVariant,
                             maxLines = 1,
                         )
@@ -678,11 +678,11 @@ private fun QuoteCardView(
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier.clickable(role = Role.Button, onClick = onOpenAuthor),
         ) {
-            AuthorAvatar(author = quote.author, images = images, size = 20.dp)
+            AuthorAvatar(author = quote.author, images = images, size = 24.dp)
             Spacer(Modifier.width(Space.sm))
             Text(
                 text = quote.author.name.ifBlank { quote.author.handle },
-                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
                 color = scheme.onSurface,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
@@ -692,7 +692,7 @@ private fun QuoteCardView(
                 Spacer(Modifier.width(Space.xs))
                 Text(
                     text = "@${quote.author.handle.removePrefix("@")}",
-                    style = MaterialTheme.typography.labelSmall,
+                    style = MaterialTheme.typography.bodySmall,
                     color = scheme.onSurfaceVariant,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,

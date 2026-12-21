@@ -47,6 +47,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.VerticalDivider
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -142,6 +143,7 @@ fun ReedAppUi(
         var accountsOpen by rememberSaveable { mutableStateOf(false) }
         var replyTarget by remember { mutableStateOf<Post?>(null) }
         var lightboxMedia by remember { mutableStateOf<MediaItem?>(null) }
+        var pulledRefresh by remember { mutableStateOf(false) }
 
         // Hoist list states so tab switches and Fold/Unfold preserve exact reading position (§3).
         val feedListState = rememberLazyListState()
@@ -183,9 +185,18 @@ fun ReedAppUi(
 
         val isInitialEmptyLoading = tab == ReedTab.FEED && visiblePosts.isEmpty() &&
             (bskyRefreshing || (!xOverlayOpen && xState == XBridgeState.SYNCING))
+        val isSyncActive = bskyRefreshing || (!xOverlayOpen && xState == XBridgeState.SYNCING)
+        LaunchedEffect(isSyncActive, pulledRefresh) {
+            if (!isSyncActive && pulledRefresh) {
+                delay(250L)
+                if (!bskyRefreshing && (xOverlayOpen || xState != XBridgeState.SYNCING)) {
+                    pulledRefresh = false
+                }
+            }
+        }
         // One Indicator Per Fact (§8): omit load-more (button shows its own state), omit X sync
-        // while the X overlay shows its own hairline, and omit while initial centered spinner is shown.
-        val isFeedBusy = !isInitialEmptyLoading && (bskyRefreshing || (!xOverlayOpen && xState == XBridgeState.SYNCING))
+        // while the X overlay shows its own hairline, omit while pull-to-refresh or centered spinner is active.
+        val isFeedBusy = !isInitialEmptyLoading && !pulledRefresh && isSyncActive
 
         BoxWithConstraints(
             modifier = Modifier
@@ -322,42 +333,51 @@ fun ReedAppUi(
 
                         Box(Modifier.weight(1f).fillMaxWidth()) {
                             when (tab) {
-                                ReedTab.FEED -> FeedList(
-                                    listState = feedListState,
-                                    posts = visiblePosts,
-                                    savedKeys = savedKeys,
-                                    caughtUpMs = caughtUpMs,
-                                    loaded = loaded,
-                                    initialLoading = isInitialEmptyLoading,
-                                    hasAnyAccount = bskyConnected || xConnected,
-                                    canLoadMoreBsky = filter != FeedFilter.X && bskySession != null && bskyCursor != null,
-                                    loadingMore = bskyLoadingMore,
-                                    images = images,
-                                    gutter = paneGutter,
-                                    nowMs = nowMs,
-                                    onConnectBluesky = { accountsOpen = true },
-                                    onSignInX = onOpenXSignIn,
-                                    onLoadMore = { controller.loadMoreBluesky() },
-                                    onOpenPost = { p ->
-                                        if (p.network == Network.BLUESKY) {
-                                            if (xOverlayOpen) onHideXOverlay()
-                                            if (profile != null) controller.closeProfile()
-                                            controller.openThread(p)
-                                        } else {
-                                            onOpenInX(p)
-                                        }
+                                ReedTab.FEED -> PullToRefreshBox(
+                                    isRefreshing = pulledRefresh && isSyncActive,
+                                    onRefresh = {
+                                        pulledRefresh = true
+                                        onRefreshAll()
                                     },
-                                    onOpenAuthor = onOpenAuthor,
-                                    onOpenMention = onOpenMention,
-                                    onOpenUrl = onOpenUrl,
-                                    onOpenMedia = { lightboxMedia = it },
-                                    onReply = { replyTarget = it },
-                                    onToggleRepost = { controller.toggleRepost(it) },
-                                    onToggleLike = { controller.toggleLike(it) },
-                                    onToggleSaved = { controller.toggleSaved(it) },
-                                    onShare = onShare,
-                                    onOpenInX = onOpenInX,
-                                )
+                                    modifier = Modifier.fillMaxSize(),
+                                ) {
+                                    FeedList(
+                                        listState = feedListState,
+                                        posts = visiblePosts,
+                                        savedKeys = savedKeys,
+                                        caughtUpMs = caughtUpMs,
+                                        loaded = loaded,
+                                        initialLoading = isInitialEmptyLoading,
+                                        hasAnyAccount = bskyConnected || xConnected,
+                                        canLoadMoreBsky = filter != FeedFilter.X && bskySession != null && bskyCursor != null,
+                                        loadingMore = bskyLoadingMore,
+                                        images = images,
+                                        gutter = paneGutter,
+                                        nowMs = nowMs,
+                                        onConnectBluesky = { accountsOpen = true },
+                                        onSignInX = onOpenXSignIn,
+                                        onLoadMore = { controller.loadMoreBluesky() },
+                                        onOpenPost = { p ->
+                                            if (p.network == Network.BLUESKY) {
+                                                if (xOverlayOpen) onHideXOverlay()
+                                                if (profile != null) controller.closeProfile()
+                                                controller.openThread(p)
+                                            } else {
+                                                onOpenInX(p)
+                                            }
+                                        },
+                                        onOpenAuthor = onOpenAuthor,
+                                        onOpenMention = onOpenMention,
+                                        onOpenUrl = onOpenUrl,
+                                        onOpenMedia = { lightboxMedia = it },
+                                        onReply = { replyTarget = it },
+                                        onToggleRepost = { controller.toggleRepost(it) },
+                                        onToggleLike = { controller.toggleLike(it) },
+                                        onToggleSaved = { controller.toggleSaved(it) },
+                                        onShare = onShare,
+                                        onOpenInX = onOpenInX,
+                                    )
+                                }
 
                                 ReedTab.SAVED -> SavedList(
                                     listState = savedListState,
@@ -727,6 +747,7 @@ private fun FeedList(
         Column(
             modifier = Modifier
                 .fillMaxSize()
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = Space.xxl, vertical = Space.xxl),
             verticalArrangement = Arrangement.Center,
             horizontalAlignment = Alignment.CenterHorizontally,
@@ -834,7 +855,7 @@ private fun CaughtUpDivider(gutter: Dp) {
         HorizontalDivider(Modifier.weight(1f), color = scheme.outlineVariant)
         Text(
             text = "Caught up",
-            style = MaterialTheme.typography.labelMedium,
+            style = MaterialTheme.typography.bodyMedium,
             color = scheme.onSurfaceVariant,
             modifier = Modifier.padding(horizontal = Space.md),
         )
