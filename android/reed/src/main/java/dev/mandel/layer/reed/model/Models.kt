@@ -1,5 +1,6 @@
 package dev.mandel.layer.reed.model
 
+import androidx.compose.runtime.Immutable
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -35,6 +36,7 @@ enum class SpanKind(val wire: String) {
     }
 }
 
+@Immutable
 data class Span(
     val start: Int,
     val end: Int,
@@ -42,6 +44,7 @@ data class Span(
     val target: String,
 )
 
+@Immutable
 data class Author(
     val network: Network,
     val id: String,
@@ -50,6 +53,7 @@ data class Author(
     val avatarUrl: String? = null,
 )
 
+@Immutable
 data class MediaItem(
     val url: String,
     val thumbUrl: String = url,
@@ -58,6 +62,7 @@ data class MediaItem(
     val isVideo: Boolean = false,
 )
 
+@Immutable
 data class QuotePost(
     val postKey: String,
     val author: Author,
@@ -66,6 +71,7 @@ data class QuotePost(
     val media: List<MediaItem> = emptyList(),
 )
 
+@Immutable
 data class LinkCard(
     val url: String,
     val title: String,
@@ -73,12 +79,14 @@ data class LinkCard(
     val thumbUrl: String? = null,
 )
 
+@Immutable
 data class Counts(
     val replies: Int = 0,
     val reposts: Int = 0,
     val likes: Int = 0,
 )
 
+@Immutable
 data class Viewer(
     val cid: String = "",
     val likeUri: String? = null,
@@ -88,6 +96,7 @@ data class Viewer(
     val isReposted: Boolean get() = !repostUri.isNullOrBlank()
 }
 
+@Immutable
 data class Post(
     val postKey: String,
     val network: Network,
@@ -135,6 +144,7 @@ data class ThreadState(
     val error: String? = null,
 )
 
+@Immutable
 data class AuthorProfile(
     val network: Network,
     val id: String,
@@ -145,10 +155,13 @@ data class AuthorProfile(
     val followersCount: Int = 0,
     val followsCount: Int = 0,
     val postsCount: Int = 0,
+    val followersLabel: String? = null,
+    val followingLabel: String? = null,
     val followUri: String? = null,
+    val followingKnown: Boolean = false,
     val followedBy: Boolean = false,
 ) {
-    val isFollowing: Boolean get() = !followUri.isNullOrBlank()
+    val isFollowing: Boolean get() = !followUri.isNullOrBlank() || followingKnown
 }
 
 data class ProfileState(

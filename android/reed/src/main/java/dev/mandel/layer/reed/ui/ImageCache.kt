@@ -50,6 +50,7 @@ class ImageCache(
         } ?: return@withContext null
 
         val bmp = decodeBounded(bytes, maxDim) ?: return@withContext null
+        bmp.prepareToDraw()
         val img = bmp.asImageBitmap()
         mem.put(url, img)
         img
@@ -62,7 +63,7 @@ class ImageCache(
         val h = opts.outHeight
         if (w <= 0 || h <= 0) return null
         var sample = 1
-        while (w / sample > maxDim * 2 || h / sample > maxDim * 2) sample *= 2
+        while (w / sample > maxDim || h / sample > maxDim) sample *= 2
         val decodeOpts = BitmapFactory.Options().apply {
             inSampleSize = sample
             inPreferredConfig = Bitmap.Config.RGB_565

@@ -728,15 +728,22 @@ private fun LinkCardView(
             .border(1.dp, scheme.outlineVariant, TileShape)
             .clickable(onClick = onClick),
     ) {
-        if (thumb != null) {
-            Image(
-                bitmap = thumb,
-                contentDescription = card.title,
-                contentScale = ContentScale.Crop,
+        if (!card.thumbUrl.isNullOrBlank()) {
+            Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .aspectRatio(1.9f),
-            )
+                    .aspectRatio(1.9f)
+                    .background(scheme.surfaceContainerHigh),
+            ) {
+                if (thumb != null) {
+                    Image(
+                        bitmap = thumb,
+                        contentDescription = card.title,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                }
+            }
         }
         Column(Modifier.padding(Space.md)) {
             val host = Format.hostOf(card.url)

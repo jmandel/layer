@@ -74,4 +74,60 @@ class XDomParserTest {
         assertTrue(batch.loggedOut)
         assertTrue(batch.posts.isEmpty())
     }
+
+    @Test
+    fun `anchors deep repost sortAtMs to nearest preceding original post and parses profile`() {
+        val nowMs = 1_797_830_000_000L
+        val payload = """
+        {
+          "v": 2,
+          "path": "/karpathy",
+          "scrollY": 1800,
+          "loggedOut": false,
+          "parseMisses": 0,
+          "profile": {
+            "handle": "karpathy",
+            "name": "Andrej Karpathy",
+            "avatarUrl": "https://pbs.twimg.com/a.jpg",
+            "description": "Eureka Labs",
+            "followers": "1.2M",
+            "following": "340",
+            "isFollowing": true,
+            "followedBy": false
+          },
+          "posts": [
+            {
+              "id": "1001",
+              "handle": "karpathy",
+              "name": "Andrej Karpathy",
+              "createdAt": "2026-12-20T14:00:00.000Z",
+              "text": "Original post"
+            },
+            {
+              "id": "1002",
+              "handle": "other",
+              "name": "Other",
+              "createdAt": "2026-12-19T08:00:00.000Z",
+              "repostedBy": "Andrej Karpathy",
+              "text": "Old post reposted deep in timeline"
+            }
+          ]
+        }
+        """.trimIndent()
+
+        val batch = XDomParser.parseBatch(payload, nowMs)
+        assertEquals(2, batch.posts.size)
+        val orig = batch.posts[0]
+        val repost = batch.posts[1]
+        // Deep repost must NOT jump to nowMs; it stays anchored just below the preceding original post.
+        assertTrue(repost.sortAtMs < orig.sortAtMs)
+        assertTrue(repost.sortAtMs < nowMs)
+
+        val prof = batch.profile
+        assertNotNull(prof)
+        assertEquals("karpathy", prof?.handle)
+        assertEquals("1.2M", prof?.followersLabel)
+        assertEquals(1_200_000, prof?.followersCount)
+        assertTrue(prof?.isFollowing == true)
+    }
 }

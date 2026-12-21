@@ -30,7 +30,8 @@ import java.util.Collections
 
 /**
  * Coordinates Reed's unified timeline across Bluesky (official ATProto API) and
- * X (passive WebView DOM observer), local SQLite WAL cache, and optional Layer sync.
+ * X (dual passive WebView DOM observer: home timeline + route thread/profile),
+ * local SQLite WAL cache, and optional Layer sync.
  */
 class ReedController(
     val repo: ReedRepository,
@@ -43,6 +44,9 @@ class ReedController(
     private var bskyRefreshJob: Job? = null
     private var bskyLoadMoreJob: Job? = null
     private var profileJob: Job? = null
+    @Volatile
+    private var activeXRouteGen = 0
+
     private val inFlightLikes = Collections.synchronizedSet(HashSet<String>())
     private val inFlightReposts = Collections.synchronizedSet(HashSet<String>())
     private val inFlightFollows = Collections.synchronizedSet(HashSet<String>())
@@ -67,6 +71,9 @@ class ReedController(
 
     private val _xOverlayOpen = MutableStateFlow(false)
     val xOverlayOpen: StateFlow<Boolean> = _xOverlayOpen.asStateFlow()
+
+    private val _xOverlayRoute = MutableStateFlow(false)
+    val xOverlayRoute: StateFlow<Boolean> = _xOverlayRoute.asStateFlow()
 
     private val _xOverlayTitle = MutableStateFlow("X")
     val xOverlayTitle: StateFlow<String> = _xOverlayTitle.asStateFlow()
@@ -101,8 +108,9 @@ class ReedController(
         }
     }
 
-    fun showXOverlay(title: String) {
+    fun showXOverlay(title: String, useRoute: Boolean = false) {
         _xOverlayTitle.value = title
+        _xOverlayRoute.value = useRoute
         _xOverlayOpen.value = true
     }
 
@@ -208,7 +216,7 @@ class ReedController(
         }
     }
 
-    fun onXPageLoading(loading: Boolean) {
+    fun onXHomePageLoading(loading: Boolean) {
         if (loading && _xState.value != XBridgeState.SIGNED_OUT) {
             _xState.value = XBridgeState.SYNCING
         } else if (!loading && _xState.value == XBridgeState.SYNCING) {
@@ -216,15 +224,44 @@ class ReedController(
         }
     }
 
-    /** Parses raw DOM observer JSON off the main thread before applying to the repository. */
-    fun onXRawBatch(raw: String) {
-        scope.launch(Dispatchers.Default) {
-            val batch = XDomParser.parseBatch(raw)
-            onXBatch(batch)
+    fun onXRoutePageLoading(loading: Boolean) {
+        if (!loading) {
+            _thread.value?.let { t ->
+                if (t.focus?.network == Network.X && t.loading) {
+                    _thread.value = t.copy(loading = false)
+                }
+            }
+            _profile.value?.let { p ->
+                if (p.profile.network == Network.X && p.loading) {
+                    _profile.value = p.copy(loading = false)
+                }
+            }
         }
     }
 
-    private fun onXBatch(batch: XDomBatch) {
+    /** Parses home timeline DOM batches off the main thread before merging into the repository. */
+    fun onXHomeRawBatch(raw: String) {
+        scope.launch(Dispatchers.Default) {
+            val batch = XDomParser.parseBatch(raw)
+            handleXHomeBatch(batch)
+        }
+    }
+
+    /** Parses route (thread/profile) DOM batches off the main thread — never touches the home DB. */
+    fun onXRouteRawBatch(gen: Int, raw: String) {
+        if (gen != activeXRouteGen) return
+        scope.launch(Dispatchers.Default) {
+            val batch = XDomParser.parseBatch(raw)
+            if (gen != activeXRouteGen) return@launch
+            if (batch.loggedOut) {
+                _xState.value = XBridgeState.SIGNED_OUT
+                return@launch
+            }
+            applyXRouteBatch(batch)
+        }
+    }
+
+    private fun handleXHomeBatch(batch: XDomBatch) {
         if (batch.loggedOut) {
             _xState.value = XBridgeState.SIGNED_OUT
             return
@@ -246,27 +283,94 @@ class ReedController(
         }
     }
 
+    private fun applyXRouteBatch(batch: XDomBatch) {
+        val curProfile = _profile.value
+        if (curProfile != null && curProfile.profile.network == Network.X) {
+            val nextProf = batch.profile?.takeIf {
+                it.handle.equals(curProfile.profile.handle, ignoreCase = true) || curProfile.profile.handle.isBlank()
+            } ?: curProfile.profile
+            val mergedPosts = if (batch.posts.isNotEmpty()) {
+                val map = LinkedHashMap<String, Post>()
+                for (p in curProfile.posts) map[p.postKey] = p
+                for (p in batch.posts) map[p.postKey] = p
+                map.values.sortedByDescending { it.sortAtMs }
+            } else curProfile.posts
+            _profile.value = curProfile.copy(
+                profile = nextProf,
+                posts = mergedPosts,
+                loading = false,
+                loadingMore = false,
+            )
+            return
+        }
+
+        val curThread = _thread.value
+        if (curThread != null && curThread.focus?.network == Network.X && batch.posts.isNotEmpty()) {
+            val focusId = curThread.focus.nativeId
+            val focusIdx = batch.posts.indexOfFirst { it.nativeId == focusId }
+            val existingParents = curThread.parents.associateBy { it.postKey }.toMutableMap()
+            val existingReplies = curThread.replies.associateBy { it.postKey }.toMutableMap()
+            var nextFocus = curThread.focus
+
+            if (focusIdx >= 0) {
+                for (i in 0 until focusIdx) existingParents[batch.posts[i].postKey] = batch.posts[i]
+                nextFocus = batch.posts[focusIdx]
+                for (i in (focusIdx + 1) until batch.posts.size) {
+                    val r = batch.posts[i]
+                    if (r.postKey != curThread.focusKey && !existingParents.containsKey(r.postKey)) {
+                        existingReplies[r.postKey] = r
+                    }
+                }
+            } else {
+                // Subsequent scrolled batch on a status page: treat new articles as additional replies.
+                for (p in batch.posts) {
+                    if (p.postKey != curThread.focusKey && !existingParents.containsKey(p.postKey)) {
+                        existingReplies[p.postKey] = p
+                    }
+                }
+            }
+            _thread.value = curThread.copy(
+                parents = existingParents.values.toList(),
+                focus = nextFocus,
+                replies = existingReplies.values.toList(),
+                loading = false,
+            )
+        }
+    }
+
     fun clearXCache() {
         _xState.value = XBridgeState.SIGNED_OUT
         _xDriftWarning.value = false
         _xOverlayOpen.value = false
+        activeXRouteGen++
+        if (_thread.value?.focus?.network == Network.X) _thread.value = null
+        if (_profile.value?.profile?.network == Network.X) _profile.value = null
         scope.launch {
             hydrated.await()
             repo.clearNetworkPosts(Network.X)
         }
     }
 
-    fun openThread(post: Post) {
+    fun openThread(post: Post, openXRoute: ((String) -> Int)? = null) {
         // Seed Frame 0 immediately from the cached post (UX_MANIFESTO.md §2).
         _thread.value = ThreadState(
             focusKey = post.postKey,
             focus = post,
-            loading = post.network == Network.BLUESKY && _bskySession.value != null,
+            loading = when (post.network) {
+                Network.BLUESKY -> _bskySession.value != null
+                Network.X -> _xState.value != XBridgeState.SIGNED_OUT
+            },
         )
-        refreshOpenThread(post)
+        if (post.network == Network.X) {
+            if (openXRoute != null && post.url.isNotBlank()) {
+                activeXRouteGen = openXRoute(post.url)
+            }
+            return
+        }
+        refreshOpenBlueskyThread(post)
     }
 
-    private fun refreshOpenThread(target: Post) {
+    private fun refreshOpenBlueskyThread(target: Post) {
         if (target.network != Network.BLUESKY || _bskySession.value == null) return
         val focusKey = _thread.value?.focusKey ?: target.postKey
         scope.launch {
@@ -289,35 +393,50 @@ class ReedController(
         }
     }
 
-    fun closeThread() {
+    fun closeThread(onCloseXRoute: (() -> Unit)? = null) {
+        val wasX = _thread.value?.focus?.network == Network.X
         _thread.value = null
+        if (wasX && _profile.value?.profile?.network != Network.X) {
+            activeXRouteGen++
+            onCloseXRoute?.invoke()
+        }
     }
 
-    fun openProfile(author: Author) {
-        val actor = author.id.ifBlank { author.handle }.trim().removePrefix("@")
+    fun openProfile(author: Author, openXRoute: ((String) -> Int)? = null) {
+        val handle = author.handle.trim().removePrefix("@")
+        val actor = author.id.ifBlank { handle }.trim().removePrefix("@")
         if (actor.isBlank()) return
         val key = "${author.network.wire}:$actor"
         val cachedPosts = repo.posts.value.filter {
             it.network == author.network &&
                 (it.author.id.equals(author.id, ignoreCase = true) ||
-                    it.author.handle.equals(author.handle, ignoreCase = true))
+                    it.author.handle.equals(handle, ignoreCase = true))
         }
         val selfDid = _bskySession.value?.did
         val seed = AuthorProfile(
             network = author.network,
-            id = author.id,
-            handle = author.handle.removePrefix("@"),
-            name = author.name.ifBlank { author.handle.removePrefix("@") },
+            id = author.id.ifBlank { handle.lowercase() },
+            handle = handle,
+            name = author.name.ifBlank { handle },
             avatarUrl = author.avatarUrl,
         )
         _profile.value = ProfileState(
             actorKey = key,
             profile = seed,
             posts = cachedPosts,
-            loading = author.network == Network.BLUESKY && _bskySession.value != null,
+            loading = when (author.network) {
+                Network.BLUESKY -> _bskySession.value != null
+                Network.X -> _xState.value != XBridgeState.SIGNED_OUT
+            },
             isSelf = author.network == Network.BLUESKY && !selfDid.isNullOrBlank() && author.id == selfDid,
         )
-        if (author.network != Network.BLUESKY || _bskySession.value == null) return
+        if (author.network == Network.X) {
+            if (openXRoute != null && handle.isNotBlank()) {
+                activeXRouteGen = openXRoute("https://x.com/$handle")
+            }
+            return
+        }
+        if (_bskySession.value == null) return
         profileJob?.cancel()
         profileJob = scope.launch {
             try {
@@ -342,28 +461,43 @@ class ReedController(
         }
     }
 
-    fun openBlueskyActor(actorOrHandle: String) {
-        val clean = actorOrHandle.trim().removePrefix("@")
+    fun openActorMention(network: Network, actorOrHandle: String, openXRoute: ((String) -> Int)? = null) {
+        val clean = actorOrHandle.trim()
+            .removePrefix("https://x.com/")
+            .removePrefix("https://twitter.com/")
+            .substringBefore('/')
+            .substringBefore('?')
+            .removePrefix("@")
         if (clean.isBlank()) return
         openProfile(
             Author(
-                network = Network.BLUESKY,
-                id = if (clean.startsWith("did:")) clean else "",
+                network = network,
+                id = if (clean.startsWith("did:")) clean else clean.lowercase(),
                 handle = if (clean.startsWith("did:")) "" else clean,
                 name = clean,
             ),
+            openXRoute = openXRoute,
         )
     }
 
-    fun closeProfile() {
+    fun closeProfile(onCloseXRoute: (() -> Unit)? = null) {
         profileJob?.cancel()
+        val wasX = _profile.value?.profile?.network == Network.X
         _profile.value = null
+        if (wasX && _thread.value?.focus?.network != Network.X) {
+            activeXRouteGen++
+            onCloseXRoute?.invoke()
+        }
     }
 
-    fun loadMoreProfilePosts() {
+    fun loadMoreProfilePosts(onScrollXRoute: (() -> Unit)? = null) {
         val cur = _profile.value ?: return
+        if (cur.profile.network == Network.X) {
+            onScrollXRoute?.invoke()
+            return
+        }
         val cursor = cur.cursor ?: return
-        if (cur.loadingMore || cur.profile.network != Network.BLUESKY || _bskySession.value == null) return
+        if (cur.loadingMore || _bskySession.value == null) return
         val key = cur.actorKey
         _profile.value = cur.copy(loadingMore = true)
         scope.launch {
@@ -459,7 +593,6 @@ class ReedController(
         val wasLiked = viewer.isLiked
         val prevLikeUri = viewer.likeUri
 
-        // <16ms lock-free in-memory patch (never blocks main thread on SQLite).
         val patched = patchPostInMemory(post.postKey) { cur ->
             val v = cur.viewer ?: viewer
             val c = cur.counts ?: Counts()
@@ -559,10 +692,9 @@ class ReedController(
                     cur.copy(counts = c.copy(replies = c.replies + 1))
                 }
                 patched?.let { repo.persistPost(it) }
-                // Refresh currently open thread in place without wiping its visible posts.
                 val openFocus = _thread.value?.focus
-                if (openFocus != null) {
-                    refreshOpenThread(openFocus)
+                if (openFocus != null && openFocus.network == Network.BLUESKY) {
+                    refreshOpenBlueskyThread(openFocus)
                 }
             }
             if (res.isSuccess) _statusMessage.value = "Reply sent"

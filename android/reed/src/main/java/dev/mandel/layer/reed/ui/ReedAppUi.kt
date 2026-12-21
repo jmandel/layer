@@ -58,6 +58,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -112,9 +113,15 @@ fun ReedAppUi(
     onShowXOverlay: (title: String) -> Unit,
     onHideXOverlay: () -> Unit,
     onRefreshAll: () -> Unit,
+    onLoadMoreX: () -> Unit,
+    onLoadMoreXRoute: () -> Unit,
     onOpenXSignIn: () -> Unit,
     onOpenInX: (Post) -> Unit,
+    onOpenXProfileOverlay: (String) -> Unit,
+    onOpenPost: (Post) -> Unit,
+    onCloseThread: () -> Unit,
     onOpenAuthor: (Author) -> Unit,
+    onCloseProfile: () -> Unit,
     onOpenMention: (Network, String) -> Unit,
     onSignOutX: () -> Unit,
     onOpenUrl: (String) -> Unit,
@@ -245,14 +252,14 @@ fun ReedAppUi(
                                 LayerIconButton(
                                     icon = ReedIcons.Refresh,
                                     description = "Reload X",
-                                    onClick = { xBridge.webView.reload() },
+                                    onClick = { xBridge.reloadActive() },
                                 )
                             },
                         )
                         BusyLine(busy = xState == XBridgeState.SYNCING)
                     }
                     AndroidView(
-                        factory = { xBridge.webView },
+                        factory = { xBridge.hostView },
                         modifier = Modifier
                             .fillMaxWidth()
                             .weight(1f),
@@ -350,22 +357,16 @@ fun ReedAppUi(
                                         initialLoading = isInitialEmptyLoading,
                                         hasAnyAccount = bskyConnected || xConnected,
                                         canLoadMoreBsky = filter != FeedFilter.X && bskySession != null && bskyCursor != null,
+                                        canLoadMoreX = filter != FeedFilter.BLUESKY && xConnected,
                                         loadingMore = bskyLoadingMore,
                                         images = images,
                                         gutter = paneGutter,
                                         nowMs = nowMs,
                                         onConnectBluesky = { accountsOpen = true },
                                         onSignInX = onOpenXSignIn,
-                                        onLoadMore = { controller.loadMoreBluesky() },
-                                        onOpenPost = { p ->
-                                            if (p.network == Network.BLUESKY) {
-                                                if (xOverlayOpen) onHideXOverlay()
-                                                if (profile != null) controller.closeProfile()
-                                                controller.openThread(p)
-                                            } else {
-                                                onOpenInX(p)
-                                            }
-                                        },
+                                        onLoadMoreBluesky = { controller.loadMoreBluesky() },
+                                        onLoadMoreX = onLoadMoreX,
+                                        onOpenPost = onOpenPost,
                                         onOpenAuthor = onOpenAuthor,
                                         onOpenMention = onOpenMention,
                                         onOpenUrl = onOpenUrl,
@@ -387,15 +388,7 @@ fun ReedAppUi(
                                     images = images,
                                     gutter = paneGutter,
                                     nowMs = nowMs,
-                                    onOpenPost = { p ->
-                                        if (p.network == Network.BLUESKY) {
-                                            if (xOverlayOpen) onHideXOverlay()
-                                            if (profile != null) controller.closeProfile()
-                                            controller.openThread(p)
-                                        } else {
-                                            onOpenInX(p)
-                                        }
-                                    },
+                                    onOpenPost = onOpenPost,
                                     onOpenAuthor = onOpenAuthor,
                                     onOpenMention = onOpenMention,
                                     onOpenUrl = onOpenUrl,
@@ -455,17 +448,14 @@ fun ReedAppUi(
                                     gutter = paneGutter,
                                     nowMs = nowMs,
                                     showBack = t != null,
-                                    onBack = { controller.closeProfile() },
-                                    onToggleFollow = { controller.toggleFollow() },
-                                    onLoadMore = { controller.loadMoreProfilePosts() },
-                                    onOpenPost = { post ->
-                                        if (post.network == Network.BLUESKY) {
-                                            controller.closeProfile()
-                                            controller.openThread(post)
-                                        } else {
-                                            onOpenInX(post)
-                                        }
+                                    onBack = onCloseProfile,
+                                    onToggleFollow = {
+                                        if (p.profile.network == Network.BLUESKY) controller.toggleFollow()
+                                        else onOpenXProfileOverlay(p.profile.handle)
                                     },
+                                    onOpenInXProfile = { onOpenXProfileOverlay(p.profile.handle) },
+                                    onLoadMore = { controller.loadMoreProfilePosts(onLoadMoreXRoute) },
+                                    onOpenPost = onOpenPost,
                                     onOpenAuthor = onOpenAuthor,
                                     onOpenMention = onOpenMention,
                                     onOpenUrl = onOpenUrl,
@@ -485,8 +475,9 @@ fun ReedAppUi(
                                     gutter = paneGutter,
                                     nowMs = nowMs,
                                     showBack = false,
-                                    onBack = { controller.closeThread() },
-                                    onOpenPost = { controller.openThread(it) },
+                                    onBack = onCloseThread,
+                                    onLoadMoreX = onLoadMoreXRoute,
+                                    onOpenPost = onOpenPost,
                                     onOpenAuthor = onOpenAuthor,
                                     onOpenMention = onOpenMention,
                                     onOpenUrl = onOpenUrl,
@@ -528,8 +519,9 @@ fun ReedAppUi(
                         gutter = paneGutter,
                         nowMs = nowMs,
                         showBack = true,
-                        onBack = { controller.closeThread() },
-                        onOpenPost = { controller.openThread(it) },
+                        onBack = onCloseThread,
+                        onLoadMoreX = onLoadMoreXRoute,
+                        onOpenPost = onOpenPost,
                         onOpenAuthor = onOpenAuthor,
                         onOpenMention = onOpenMention,
                         onOpenUrl = onOpenUrl,
@@ -562,17 +554,14 @@ fun ReedAppUi(
                         gutter = paneGutter,
                         nowMs = nowMs,
                         showBack = true,
-                        onBack = { controller.closeProfile() },
-                        onToggleFollow = { controller.toggleFollow() },
-                        onLoadMore = { controller.loadMoreProfilePosts() },
-                        onOpenPost = { post ->
-                            if (post.network == Network.BLUESKY) {
-                                controller.closeProfile()
-                                controller.openThread(post)
-                            } else {
-                                onOpenInX(post)
-                            }
+                        onBack = onCloseProfile,
+                        onToggleFollow = {
+                            if (currentProfile.profile.network == Network.BLUESKY) controller.toggleFollow()
+                            else onOpenXProfileOverlay(currentProfile.profile.handle)
                         },
+                        onOpenInXProfile = { onOpenXProfileOverlay(currentProfile.profile.handle) },
+                        onLoadMore = { controller.loadMoreProfilePosts(onLoadMoreXRoute) },
+                        onOpenPost = onOpenPost,
                         onOpenAuthor = onOpenAuthor,
                         onOpenMention = onOpenMention,
                         onOpenUrl = onOpenUrl,
@@ -717,13 +706,15 @@ private fun FeedList(
     initialLoading: Boolean,
     hasAnyAccount: Boolean,
     canLoadMoreBsky: Boolean,
+    canLoadMoreX: Boolean,
     loadingMore: Boolean,
     images: ImageCache,
     gutter: Dp,
     nowMs: Long,
     onConnectBluesky: () -> Unit,
     onSignInX: () -> Unit,
-    onLoadMore: () -> Unit,
+    onLoadMoreBluesky: () -> Unit,
+    onLoadMoreX: () -> Unit,
     onOpenPost: (Post) -> Unit,
     onOpenAuthor: (Author) -> Unit,
     onOpenMention: (Network, String) -> Unit,
@@ -785,10 +776,38 @@ private fun FeedList(
         return
     }
 
-    val caughtUpIndex = remember(posts, caughtUpMs) {
+    // Hold incoming batch updates while user is actively flinging so scroll never stutters or jumps.
+    var displayedPosts by remember { mutableStateOf(posts) }
+    LaunchedEffect(posts) {
+        if (displayedPosts.isEmpty() || !listState.isScrollInProgress) {
+            displayedPosts = posts
+        }
+    }
+    LaunchedEffect(listState, posts) {
+        snapshotFlow { listState.isScrollInProgress }.collect { scrolling ->
+            if (!scrolling && displayedPosts !== posts) {
+                displayedPosts = posts
+            }
+        }
+    }
+
+    // Automatic infinite scroll for both Bluesky and X as user nears the bottom.
+    LaunchedEffect(listState, canLoadMoreBsky, canLoadMoreX, displayedPosts.size) {
+        snapshotFlow {
+            val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
+            lastVisible to listState.layoutInfo.totalItemsCount
+        }.collect { (lastVisible, total) ->
+            if (total > 0 && lastVisible >= total - 8) {
+                if (canLoadMoreBsky) onLoadMoreBluesky()
+                if (canLoadMoreX) onLoadMoreX()
+            }
+        }
+    }
+
+    val caughtUpIndex = remember(displayedPosts, caughtUpMs) {
         if (caughtUpMs <= 0L) -1
         else {
-            val idx = posts.indexOfFirst { it.sortAtMs <= caughtUpMs }
+            val idx = displayedPosts.indexOfFirst { it.sortAtMs <= caughtUpMs }
             if (idx > 0) idx else -1
         }
     }
@@ -798,7 +817,7 @@ private fun FeedList(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(bottom = Space.xl),
     ) {
-        itemsIndexed(posts, key = { _, p -> p.postKey }) { index, post ->
+        itemsIndexed(displayedPosts, key = { _, p -> p.postKey }) { index, post ->
             if (index == caughtUpIndex) {
                 CaughtUpDivider(gutter)
             }
@@ -821,7 +840,7 @@ private fun FeedList(
                 onOpenInX = onOpenInX,
             )
         }
-        if (canLoadMoreBsky) {
+        if (canLoadMoreBsky || canLoadMoreX) {
             item(key = "load_more") {
                 Box(
                     modifier = Modifier
@@ -829,12 +848,18 @@ private fun FeedList(
                         .padding(vertical = Space.lg),
                     contentAlignment = Alignment.Center,
                 ) {
-                    OutlinedButton(
-                        onClick = onLoadMore,
-                        enabled = !loadingMore,
-                        modifier = Modifier.heightIn(min = TouchMin),
-                    ) {
-                        Text(if (loadingMore) "Loading…" else "Load older Bluesky")
+                    if (loadingMore) {
+                        CircularProgressIndicator(strokeWidth = 2.dp, modifier = Modifier.size(24.dp))
+                    } else {
+                        OutlinedButton(
+                            onClick = {
+                                if (canLoadMoreBsky) onLoadMoreBluesky()
+                                if (canLoadMoreX) onLoadMoreX()
+                            },
+                            modifier = Modifier.heightIn(min = TouchMin),
+                        ) {
+                            Text("Load older")
+                        }
                     }
                 }
             }
@@ -937,6 +962,7 @@ private fun ThreadPane(
     nowMs: Long,
     showBack: Boolean,
     onBack: () -> Unit,
+    onLoadMoreX: () -> Unit,
     onOpenPost: (Post) -> Unit,
     onOpenAuthor: (Author) -> Unit,
     onOpenMention: (Network, String) -> Unit,
@@ -949,6 +975,17 @@ private fun ThreadPane(
     onShare: (Post) -> Unit,
     onOpenInX: (Post) -> Unit,
 ) {
+    val focusPost = state.focus
+    if (focusPost?.network == Network.X) {
+        LaunchedEffect(listState, state.replies.size) {
+            snapshotFlow {
+                val last = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
+                last to listState.layoutInfo.totalItemsCount
+            }.collect { (last, total) ->
+                if (total > 0 && last >= total - 4) onLoadMoreX()
+            }
+        }
+    }
     Column(Modifier.fillMaxSize()) {
         LayerTopBar(
             title = "Thread",
@@ -956,9 +993,20 @@ private fun ThreadPane(
             leadingIcon = if (showBack) ReedIcons.Back else null,
             leadingDescription = if (showBack) "Back" else null,
             onLeadingClick = if (showBack) onBack else null,
-            trailing = if (!showBack) {
-                { LayerIconButton(ReedIcons.Close, "Close thread", onClick = onBack) }
-            } else null,
+            trailing = {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (focusPost?.network == Network.X) {
+                        LayerIconButton(
+                            icon = ReedIcons.OpenExternal,
+                            description = "Open in X",
+                            onClick = { onOpenInX(focusPost) },
+                        )
+                    }
+                    if (!showBack) {
+                        LayerIconButton(ReedIcons.Close, "Close thread", onClick = onBack)
+                    }
+                }
+            },
         )
         BusyLine(busy = state.loading)
         if (state.error != null) {
@@ -1061,6 +1109,7 @@ private fun ProfilePane(
     showBack: Boolean,
     onBack: () -> Unit,
     onToggleFollow: () -> Unit,
+    onOpenInXProfile: () -> Unit,
     onLoadMore: () -> Unit,
     onOpenPost: (Post) -> Unit,
     onOpenAuthor: (Author) -> Unit,
@@ -1079,6 +1128,16 @@ private fun ProfilePane(
     val avatarAuthor = remember(p) {
         Author(network = p.network, id = p.id, handle = p.handle, name = p.name, avatarUrl = p.avatarUrl)
     }
+    LaunchedEffect(listState, state.posts.size, state.cursor) {
+        snapshotFlow {
+            val last = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
+            last to listState.layoutInfo.totalItemsCount
+        }.collect { (last, total) ->
+            if (total > 1 && last >= total - 5 && (state.cursor != null || p.network == Network.X)) {
+                onLoadMore()
+            }
+        }
+    }
     Column(Modifier.fillMaxSize()) {
         LayerTopBar(
             title = p.name.ifBlank { "@${p.handle}" },
@@ -1087,9 +1146,20 @@ private fun ProfilePane(
             leadingIcon = if (showBack) ReedIcons.Back else null,
             leadingDescription = if (showBack) "Back" else null,
             onLeadingClick = if (showBack) onBack else null,
-            trailing = if (!showBack) {
-                { LayerIconButton(ReedIcons.Close, "Close profile", onClick = onBack) }
-            } else null,
+            trailing = {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (p.network == Network.X) {
+                        LayerIconButton(
+                            icon = ReedIcons.OpenExternal,
+                            description = "Open in X",
+                            onClick = onOpenInXProfile,
+                        )
+                    }
+                    if (!showBack) {
+                        LayerIconButton(ReedIcons.Close, "Close profile", onClick = onBack)
+                    }
+                }
+            },
         )
         BusyLine(busy = state.loading)
         LazyColumn(
@@ -1110,7 +1180,11 @@ private fun ProfilePane(
                         horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
                         AuthorAvatar(author = avatarAuthor, images = images, size = 64.dp)
-                        if (p.network == Network.BLUESKY && !state.isSelf && p.id.startsWith("did:")) {
+                        val showFollow = when (p.network) {
+                            Network.BLUESKY -> !state.isSelf && p.id.startsWith("did:")
+                            Network.X -> p.handle.isNotBlank()
+                        }
+                        if (showFollow) {
                             if (p.isFollowing) {
                                 OutlinedButton(
                                     onClick = onToggleFollow,
@@ -1176,18 +1250,18 @@ private fun ProfilePane(
                         )
                     }
 
-                    if (p.followersCount > 0 || p.followsCount > 0 || p.postsCount > 0) {
+                    if (p.followersCount > 0 || p.followsCount > 0 || p.postsCount > 0 || !p.followersLabel.isNullOrBlank()) {
+                        val flw = p.followersLabel ?: Format.compactCount(p.followersCount).ifEmpty { "0" }
+                        val flg = p.followingLabel ?: Format.compactCount(p.followsCount).ifEmpty { "0" }
                         val stats = buildString {
-                            append(Format.compactCount(p.followersCount).ifEmpty { "0" })
-                            append(" followers · ")
-                            append(Format.compactCount(p.followsCount).ifEmpty { "0" })
-                            append(" following · ")
-                            append(Format.compactCount(p.postsCount).ifEmpty { "0" })
-                            append(" posts")
+                            append("$flw followers · $flg following")
+                            if (p.postsCount > 0) {
+                                append(" · ${Format.compactCount(p.postsCount)} posts")
+                            }
                         }
                         Text(
                             text = stats,
-                            style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+                            style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
                             color = scheme.onSurfaceVariant,
                         )
                     }

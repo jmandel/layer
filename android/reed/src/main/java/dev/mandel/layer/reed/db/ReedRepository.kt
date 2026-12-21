@@ -12,13 +12,16 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
 /**
- * Local SQLite WAL store for Reed's unified timeline, saved archive, and reading
- * boundary. Uses `beginTransactionNonExclusive()` for writes and publishes snapshots
- * monotonically under `writeLock` so concurrent refreshes can never regress state.
+ * Local SQLite WAL store + in-memory identity-preserving cache for Reed.
+ *
+ * SQLite is read once at cold-start `hydrate()`; incremental upserts merge into
+ * an in-memory map, preserve existing `Post` object identity when unchanged (so
+ * Compose skips unchanged rows with zero GC churn), and persist only the delta.
  */
 class ReedRepository(context: Context) {
     private val helper = DbHelper(context.applicationContext)
     private val writeLock = Any()
+    private val postMap = LinkedHashMap<String, Post>()
 
     private val _posts = MutableStateFlow<List<Post>>(emptyList())
     val posts: StateFlow<List<Post>> = _posts.asStateFlow()
@@ -39,6 +42,8 @@ class ReedRepository(context: Context) {
         synchronized(writeLock) {
             trimOldCacheLocked()
             val loadedPosts = loadPosts(limit = MAX_TIMELINE_POSTS)
+            postMap.clear()
+            for (p in loadedPosts) postMap[p.postKey] = p
             val loadedSaved = loadSaved()
             val caughtUp = getMeta("caught_up_ms")?.toLongOrNull() ?: 0L
             _posts.value = loadedPosts
@@ -52,19 +57,28 @@ class ReedRepository(context: Context) {
     fun upsertPosts(incoming: List<Post>, nowMs: Long = System.currentTimeMillis()): Int {
         if (incoming.isEmpty()) return 0
         var inserted = 0
+        val changed = ArrayList<Post>()
         synchronized(writeLock) {
+            for (post in incoming) {
+                val existing = postMap[post.postKey]
+                if (existing == null) inserted++
+                // Preserve original first-seen sortAtMs for X reposts so refreshing doesn't shuffle the feed.
+                val effective = if (post.network == Network.X && post.repostedBy != null && existing != null) {
+                    post.copy(sortAtMs = existing.sortAtMs)
+                } else {
+                    post
+                }
+                // Preserve exact object identity when unchanged so Compose skips recomposition.
+                if (existing == effective) continue
+                postMap[effective.postKey] = effective
+                changed += effective
+            }
+            if (changed.isEmpty()) return 0
+
             val db = helper.writableDatabase
             db.beginTransactionNonExclusive()
             try {
-                for (post in incoming) {
-                    val existingSort = existingSortAtMs(db, post.postKey)
-                    if (existingSort == null) inserted++
-                    // Preserve original first-seen sortAtMs for X reposts so refreshing doesn't shuffle the feed.
-                    val effective = if (post.network == Network.X && post.repostedBy != null && existingSort != null) {
-                        post.copy(sortAtMs = existingSort)
-                    } else {
-                        post
-                    }
+                for (effective in changed) {
                     val cv = ContentValues().apply {
                         put("post_key", effective.postKey)
                         put("network", effective.network.wire)
@@ -78,7 +92,7 @@ class ReedRepository(context: Context) {
             } finally {
                 db.endTransaction()
             }
-            _posts.value = loadPosts(limit = MAX_TIMELINE_POSTS)
+            publishSortedLocked()
         }
         return inserted
     }
@@ -109,9 +123,12 @@ class ReedRepository(context: Context) {
         return result
     }
 
-    /** Persists a patched post on Dispatchers.IO without replacing newer concurrent state. */
+    /** Persists a patched post on Dispatchers.IO and updates the authoritative in-memory map. */
     fun persistPost(updated: Post) {
         synchronized(writeLock) {
+            if (postMap.containsKey(updated.postKey)) {
+                postMap[updated.postKey] = updated
+            }
             val db = helper.writableDatabase
             val cv = ContentValues().apply {
                 put("json", PostCodec.encode(updated))
@@ -124,7 +141,11 @@ class ReedRepository(context: Context) {
     fun clearNetworkPosts(network: Network) {
         synchronized(writeLock) {
             helper.writableDatabase.delete("posts", "network = ?", arrayOf(network.wire))
-            _posts.value = loadPosts(limit = MAX_TIMELINE_POSTS)
+            val it = postMap.entries.iterator()
+            while (it.hasNext()) {
+                if (it.next().value.network == network) it.remove()
+            }
+            publishSortedLocked()
         }
     }
 
@@ -209,6 +230,11 @@ class ReedRepository(context: Context) {
         }
     }
 
+    private fun publishSortedLocked() {
+        val sorted = postMap.values.sortedByDescending { it.sortAtMs }
+        _posts.value = if (sorted.size > MAX_TIMELINE_POSTS) sorted.take(MAX_TIMELINE_POSTS) else sorted
+    }
+
     /** Cold-start-only cache trim by `seen_at_ms` so active pagination never drops loaded pages. */
     private fun trimOldCacheLocked() {
         val db = helper.writableDatabase
@@ -227,12 +253,6 @@ class ReedRepository(context: Context) {
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
-        }
-    }
-
-    private fun existingSortAtMs(db: SQLiteDatabase, postKey: String): Long? {
-        db.rawQuery("SELECT sort_at_ms FROM posts WHERE post_key = ?", arrayOf(postKey)).use { c ->
-            return if (c.moveToFirst()) c.getLong(0) else null
         }
     }
 

@@ -8,11 +8,10 @@ import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.core.view.WindowCompat
-import dev.mandel.layer.reed.model.Author
-import dev.mandel.layer.reed.model.Network
 import dev.mandel.layer.reed.model.Post
 import dev.mandel.layer.reed.net.XWebViewBridge
 import dev.mandel.layer.reed.ui.ReedAppUi
@@ -29,10 +28,12 @@ class MainActivity : ComponentActivity() {
 
         xBridge = XWebViewBridge(
             context = this,
-            onRawBatch = { raw -> controller.onXRawBatch(raw) },
+            onHomeRawBatch = { raw -> controller.onXHomeRawBatch(raw) },
+            onRouteRawBatch = { gen, raw -> controller.onXRouteRawBatch(gen, raw) },
             onAuthRequired = { controller.onXSessionDetected(false) },
             onAuthCleared = { controller.onXSessionDetected(true) },
-            onPageState = { loading, _ -> controller.onXPageLoading(loading) },
+            onHomePageLoading = { loading -> controller.onXHomePageLoading(loading) },
+            onRoutePageLoading = { loading -> controller.onXRoutePageLoading(loading) },
             onExternalUrl = { url -> openExternalUrl(url) },
         )
 
@@ -47,10 +48,10 @@ class MainActivity : ComponentActivity() {
             object : OnBackPressedCallback(true) {
                 override fun handleOnBackPressed() {
                     when {
-                        controller.xOverlayOpen.value && xBridge.webView.canGoBack() -> xBridge.webView.goBack()
+                        controller.xOverlayOpen.value && xBridge.canGoBackInOverlay() -> xBridge.goBackInOverlay()
                         controller.xOverlayOpen.value -> controller.hideXOverlay()
-                        controller.profile.value != null -> controller.closeProfile()
-                        controller.thread.value != null -> controller.closeThread()
+                        controller.profile.value != null -> controller.closeProfile { xBridge.closeRoute() }
+                        controller.thread.value != null -> controller.closeThread { xBridge.closeRoute() }
                         else -> {
                             isEnabled = false
                             onBackPressedDispatcher.onBackPressed()
@@ -63,8 +64,14 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             val xOverlayOpen by controller.xOverlayOpen.collectAsState()
+            val xOverlayRoute by controller.xOverlayRoute.collectAsState()
             val xOverlayTitle by controller.xOverlayTitle.collectAsState()
             val layerMode by controller.layerMode.collectAsState()
+
+            LaunchedEffect(xOverlayOpen, xOverlayRoute) {
+                xBridge.setOverlayVisible(xOverlayOpen, xOverlayRoute)
+            }
+
             ReedAppUi(
                 controller = controller,
                 images = app.images,
@@ -73,8 +80,8 @@ class MainActivity : ComponentActivity() {
                 xOverlayTitle = xOverlayTitle,
                 layerMode = layerMode,
                 onShowXOverlay = { title ->
-                    controller.showXOverlay(title)
-                    if (xBridge.webView.url.isNullOrBlank() || xBridge.webView.url == "about:blank") {
+                    controller.showXOverlay(title, useRoute = false)
+                    if (xBridge.homeWebView.url.isNullOrBlank() || xBridge.homeWebView.url == "about:blank") {
                         xBridge.refreshHome()
                     }
                 },
@@ -85,16 +92,36 @@ class MainActivity : ComponentActivity() {
                         xBridge.refreshHome()
                     }
                 },
+                onLoadMoreX = { xBridge.scrollHomeMore() },
+                onLoadMoreXRoute = { xBridge.scrollRouteMore() },
                 onOpenXSignIn = {
-                    controller.showXOverlay("Sign in to X")
+                    controller.showXOverlay("Sign in to X", useRoute = false)
                     xBridge.openSignIn()
                 },
                 onOpenInX = { post ->
-                    controller.showXOverlay("@${post.author.handle.removePrefix("@")}")
-                    xBridge.openUrl(post.url)
+                    controller.showXOverlay("@${post.author.handle.removePrefix("@")}", useRoute = true)
+                    xBridge.openOverlayUrl(post.url)
                 },
-                onOpenAuthor = { author -> openAuthor(controller, author) },
-                onOpenMention = { network, target -> openMention(controller, network, target) },
+                onOpenXProfileOverlay = { handle ->
+                    val clean = handle.trim().removePrefix("@")
+                    controller.showXOverlay("@$clean", useRoute = true)
+                    xBridge.openOverlayUrl("https://x.com/$clean")
+                },
+                onOpenPost = { post ->
+                    if (controller.xOverlayOpen.value) controller.hideXOverlay()
+                    if (controller.profile.value != null) controller.closeProfile()
+                    controller.openThread(post, openXRoute = { url -> xBridge.openRoute(url) })
+                },
+                onCloseThread = { controller.closeThread { xBridge.closeRoute() } },
+                onOpenAuthor = { author ->
+                    if (controller.xOverlayOpen.value) controller.hideXOverlay()
+                    controller.openProfile(author, openXRoute = { url -> xBridge.openRoute(url) })
+                },
+                onCloseProfile = { controller.closeProfile { xBridge.closeRoute() } },
+                onOpenMention = { network, target ->
+                    if (controller.xOverlayOpen.value) controller.hideXOverlay()
+                    controller.openActorMention(network, target, openXRoute = { url -> xBridge.openRoute(url) })
+                },
                 onSignOutX = {
                     xBridge.clearSession()
                     controller.clearXCache()
@@ -127,35 +154,6 @@ class MainActivity : ComponentActivity() {
     override fun onDestroy() {
         xBridge.destroy()
         super.onDestroy()
-    }
-
-    private fun openAuthor(controller: ReedController, author: Author) {
-        if (author.network == Network.BLUESKY) {
-            if (controller.xOverlayOpen.value) controller.hideXOverlay()
-            controller.openProfile(author)
-        } else {
-            val handle = author.handle.trim().removePrefix("@")
-            if (handle.isNotBlank()) {
-                controller.showXOverlay("@$handle")
-                xBridge.openUrl("https://x.com/$handle")
-            }
-        }
-    }
-
-    private fun openMention(controller: ReedController, network: Network, target: String) {
-        if (network == Network.BLUESKY) {
-            if (controller.xOverlayOpen.value) controller.hideXOverlay()
-            controller.openBlueskyActor(target)
-        } else {
-            val url = if (target.startsWith("https://") || target.startsWith("http://")) {
-                target
-            } else {
-                "https://x.com/${target.trim().removePrefix("@")}"
-            }
-            val handle = Uri.parse(url).pathSegments.firstOrNull().orEmpty().removePrefix("@")
-            controller.showXOverlay(if (handle.isNotBlank()) "@$handle" else "X")
-            xBridge.openUrl(url)
-        }
     }
 
     private fun openExternalUrl(url: String) {
