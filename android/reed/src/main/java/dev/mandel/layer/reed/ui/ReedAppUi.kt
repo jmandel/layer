@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -204,35 +205,42 @@ fun ReedAppUi(
                     .fillMaxSize()
                     .zIndex(2f)
             }
-            Column(
-                modifier = webHostModifier
-                    .background(scheme.surface)
-                    .statusBarsPadding()
-                    .navigationBarsPadding(),
+            Surface(
+                color = scheme.surface,
+                contentColor = scheme.onSurface,
+                modifier = webHostModifier,
             ) {
-                if (xOverlayOpen) {
-                    LayerTopBar(
-                        title = xOverlayTitle,
-                        gutter = paneGutter,
-                        leadingIcon = ReedIcons.Back,
-                        leadingDescription = "Return to Reed",
-                        onLeadingClick = onHideXOverlay,
-                        trailing = {
-                            LayerIconButton(
-                                icon = ReedIcons.Refresh,
-                                description = "Reload X",
-                                onClick = { xBridge.webView.reload() },
-                            )
-                        },
-                    )
-                    BusyLine(busy = xState == XBridgeState.SYNCING)
-                }
-                AndroidView(
-                    factory = { xBridge.webView },
+                Column(
                     modifier = Modifier
-                        .fillMaxWidth()
-                        .weight(1f),
-                )
+                        .fillMaxSize()
+                        .statusBarsPadding()
+                        .navigationBarsPadding()
+                        .imePadding(),
+                ) {
+                    if (xOverlayOpen) {
+                        LayerTopBar(
+                            title = xOverlayTitle,
+                            gutter = paneGutter,
+                            leadingIcon = ReedIcons.Back,
+                            leadingDescription = "Return to Reed",
+                            onLeadingClick = onHideXOverlay,
+                            trailing = {
+                                LayerIconButton(
+                                    icon = ReedIcons.Refresh,
+                                    description = "Reload X",
+                                    onClick = { xBridge.webView.reload() },
+                                )
+                            },
+                        )
+                        BusyLine(busy = xState == XBridgeState.SYNCING)
+                    }
+                    AndroidView(
+                        factory = { xBridge.webView },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f),
+                    )
+                }
             }
 
             // Main Compose surface layered above the background WebView.

@@ -1,6 +1,7 @@
 package dev.mandel.layer.reed
 
 import android.content.Intent
+import android.content.res.Configuration
 import android.net.Uri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -9,6 +10,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.core.view.WindowCompat
 import dev.mandel.layer.reed.model.Post
 import dev.mandel.layer.reed.net.XWebViewBridge
 import dev.mandel.layer.reed.ui.ReedAppUi
@@ -95,6 +97,15 @@ class MainActivity : ComponentActivity() {
                 onOpenUrl = { url -> openExternalUrl(url) },
                 onShare = { post -> sharePost(post) },
             )
+        }
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        val night = (newConfig.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+        WindowCompat.getInsetsController(window, window.decorView).apply {
+            isAppearanceLightStatusBars = !night
+            isAppearanceLightNavigationBars = !night
         }
     }
 

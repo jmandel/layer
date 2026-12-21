@@ -160,7 +160,7 @@ object XDomParser {
   function flush() {
     flushTimer = null;
     var path = location.pathname || '';
-    var loggedOut = path.indexOf('/i/flow/') === 0 || path.indexOf('/login') === 0 || path.indexOf('/account/access') === 0;
+    var loggedOut = path.indexOf('/i/flow/') === 0 || path.indexOf('/i/jf/onboarding') === 0 || path.indexOf('/login') === 0 || path.indexOf('/account/access') === 0;
     if (!pending.size && !loggedOut && !parseMisses) return;
     var posts = Array.from(pending.values());
     pending.clear();
