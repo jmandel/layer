@@ -1,10 +1,13 @@
 package dev.mandel.layer.reed
 
+import dev.mandel.layer.reed.ai.AiDescribeState
+import dev.mandel.layer.reed.ai.ImageReaderEngine
 import dev.mandel.layer.reed.db.ReedRepository
 import dev.mandel.layer.reed.model.Author
 import dev.mandel.layer.reed.model.AuthorProfile
 import dev.mandel.layer.reed.model.BlueskySession
 import dev.mandel.layer.reed.model.Counts
+import dev.mandel.layer.reed.model.ImageInsight
 import dev.mandel.layer.reed.model.Network
 import dev.mandel.layer.reed.model.Post
 import dev.mandel.layer.reed.model.ProfileState
@@ -24,6 +27,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.Collections
@@ -31,12 +35,13 @@ import java.util.Collections
 /**
  * Coordinates Reed's unified timeline across Bluesky (official ATProto API) and
  * X (dual passive WebView DOM observer: home timeline + route thread/profile),
- * local SQLite WAL cache, and optional Layer sync.
+ * local SQLite WAL cache, on-device OCR + Gemini Nano image understanding, and optional Layer sync.
  */
 class ReedController(
     val repo: ReedRepository,
     private val bsky: BlueskyClient,
     private val layerSync: ReedLayerSync,
+    private val imageReader: ImageReaderEngine? = null,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val hydrated = CompletableDeferred<Unit>()
@@ -90,17 +95,34 @@ class ReedController(
     private val _statusMessage = MutableStateFlow<String?>(null)
     val statusMessage: StateFlow<String?> = _statusMessage.asStateFlow()
 
+    private val _ocrInFlight = MutableStateFlow<Set<String>>(emptySet())
+    val ocrInFlight: StateFlow<Set<String>> = _ocrInFlight.asStateFlow()
+
+    private val _ocrErrors = MutableStateFlow<Map<String, String>>(emptyMap())
+    val ocrErrors: StateFlow<Map<String, String>> = _ocrErrors.asStateFlow()
+
+    private val _aiDescribeStates = MutableStateFlow<Map<String, AiDescribeState>>(emptyMap())
+    val aiDescribeStates: StateFlow<Map<String, AiDescribeState>> = _aiDescribeStates.asStateFlow()
+
+    private val _readerFontStep = MutableStateFlow(1)
+    val readerFontStep: StateFlow<Int> = _readerFontStep.asStateFlow()
+
+    private val ocrJobs = Collections.synchronizedMap(HashMap<String, Job>())
+    private val aiJobs = Collections.synchronizedMap(HashMap<String, Job>())
+
     val posts: StateFlow<List<Post>> = repo.posts
     val saved: StateFlow<List<Post>> = repo.saved
     val savedKeys: StateFlow<Set<String>> = repo.savedKeys
     val caughtUpMs: StateFlow<Long> = repo.caughtUpMs
     val loaded: StateFlow<Boolean> = repo.loaded
+    val imageInsights: StateFlow<Map<String, ImageInsight>> = repo.imageInsights
     val layerMode: StateFlow<LayerSyncMode> = layerSync.mode
 
     fun start() {
         scope.launch {
             repo.hydrate()
             _bskyCursor.value = repo.getMeta("bsky_cursor")
+            _readerFontStep.value = repo.getMeta("reader_font_step")?.toIntOrNull()?.coerceIn(0, 3) ?: 1
             val session = bsky.hydrateSession()
             _bskySession.value = session
             hydrated.complete(Unit)
@@ -109,6 +131,81 @@ class ReedController(
             }
             layerSync.pullFromLayer()
         }
+    }
+
+    fun cycleReaderFontStep() {
+        val next = (_readerFontStep.value + 1) % 4
+        _readerFontStep.value = next
+        scope.launch {
+            hydrated.await()
+            repo.setMeta("reader_font_step", next.toString())
+        }
+    }
+
+    fun requestOcr(urls: List<String>, force: Boolean = false) {
+        val engine = imageReader ?: return
+        val targets = urls.filter { it.isNotBlank() }.distinct()
+        if (targets.isEmpty()) return
+        scope.launch {
+            hydrated.await()
+            for (url in targets) {
+                if (!force && repo.getImageInsight(url)?.ocrText != null) continue
+                if (ocrJobs[url]?.isActive == true) continue
+                val job = scope.launch {
+                    _ocrInFlight.update { it + url }
+                    _ocrErrors.update { it - url }
+                    try {
+                        val res = engine.transcribeUrl(url)
+                        res.onSuccess { text ->
+                            repo.saveImageInsight(url = url, ocrText = text)
+                        }.onFailure { err ->
+                            val msg = err.message?.takeIf { it.isNotBlank() }
+                                ?: "Text recognition unavailable right now"
+                            _ocrErrors.update { it + (url to msg) }
+                        }
+                    } finally {
+                        _ocrInFlight.update { it - url }
+                        ocrJobs.remove(url)
+                    }
+                }
+                ocrJobs[url] = job
+                job.join()
+            }
+        }
+    }
+
+    fun requestAiDescription(
+        url: String,
+        postContext: String? = null,
+        allowDownload: Boolean = false,
+        force: Boolean = false,
+    ) {
+        val engine = imageReader ?: return
+        if (url.isBlank()) return
+        if (!force && !repo.getImageInsight(url)?.aiDescription.isNullOrBlank()) return
+        if (aiJobs[url]?.isActive == true) return
+        val job = scope.launch {
+            hydrated.await()
+            try {
+                // If OCR is already running for this image, wait briefly so Gemini Nano receives the extracted text.
+                ocrJobs[url]?.join()
+                val ocrText = repo.getImageInsight(url)?.ocrText
+                engine.describeUrl(
+                    imageUrl = url,
+                    ocrText = ocrText,
+                    postContext = postContext,
+                    allowDownload = allowDownload,
+                ).collect { state ->
+                    _aiDescribeStates.update { it + (url to state) }
+                    if (state is AiDescribeState.Ready) {
+                        repo.saveImageInsight(url = url, aiDescription = state.text)
+                    }
+                }
+            } finally {
+                aiJobs.remove(url)
+            }
+        }
+        aiJobs[url] = job
     }
 
     fun showXOverlay(title: String, useRoute: Boolean = false) {
@@ -595,6 +692,10 @@ class ReedController(
             val nowSaved = repo.toggleSaved(post)
             layerSync.pushSaved(post, nowSaved)
             _statusMessage.value = if (nowSaved) "Saved to Reed" else "Removed from Saved"
+            if (nowSaved) {
+                val stillUrls = post.media.filter { !it.isVideo }.map { it.url }
+                if (stillUrls.isNotEmpty()) requestOcr(stillUrls)
+            }
         }
     }
 

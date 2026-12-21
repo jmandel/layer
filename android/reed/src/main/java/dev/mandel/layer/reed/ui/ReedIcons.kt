@@ -27,6 +27,9 @@ object ReedIcons {
     @DrawableRes val OpenExternal = R.drawable.ic_reed_open_external
     @DrawableRes val Feed = R.drawable.ic_reed_feed
     @DrawableRes val Account = R.drawable.ic_reed_account
+    @DrawableRes val Read = R.drawable.ic_reed_read
+    @DrawableRes val Explain = R.drawable.ic_reed_explain
+    @DrawableRes val Copy = R.drawable.ic_reed_copy
 }
 
 @Composable

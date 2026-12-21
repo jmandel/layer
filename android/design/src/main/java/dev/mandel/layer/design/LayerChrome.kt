@@ -60,6 +60,7 @@ fun LayerTopBar(
     onLeadingClick: (() -> Unit)? = null,
     leadingTint: Color = MaterialTheme.colorScheme.onSurface,
     titleMaxLines: Int = 1,
+    height: Dp = 64.dp,
     trailing: (@Composable () -> Unit)? = null,
 ) {
     val startPad = if (onLeadingClick != null) (gutter - 12.dp).coerceAtLeast(4.dp) else gutter
@@ -67,7 +68,7 @@ fun LayerTopBar(
     Row(
         Modifier
             .fillMaxWidth()
-            .heightIn(min = 64.dp)
+            .heightIn(min = height)
             .padding(start = startPad, end = endPad),
         verticalAlignment = Alignment.CenterVertically,
     ) {

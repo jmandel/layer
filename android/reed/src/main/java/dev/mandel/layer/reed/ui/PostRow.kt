@@ -69,7 +69,7 @@ fun PostRow(
     onOpenAuthor: (Author) -> Unit,
     onOpenMention: (Network, String) -> Unit,
     onOpenUrl: (String) -> Unit,
-    onOpenMedia: (MediaItem) -> Unit,
+    onOpenMedia: (Post, Int, Boolean) -> Unit,
     onReply: (Post) -> Unit,
     onToggleRepost: (Post) -> Unit,
     onToggleLike: (Post) -> Unit,
@@ -78,6 +78,7 @@ fun PostRow(
     onOpenInX: (Post) -> Unit,
     focused: Boolean = false,
     showDivider: Boolean = true,
+    imageMatchSnippet: String? = null,
 ) {
     val scheme = MaterialTheme.colorScheme
     Column(
@@ -199,7 +200,20 @@ fun PostRow(
                     MediaGrid(
                         media = post.media,
                         images = images,
-                        onOpenMedia = onOpenMedia,
+                        onOpenTile = { idx -> onOpenMedia(post, idx, false) },
+                        onOpenReader = { onOpenMedia(post, 0, true) },
+                    )
+                }
+
+                // Quiet match explanation when a Saved search hits inside an image's OCR or Gemini Nano description
+                if (!imageMatchSnippet.isNullOrBlank()) {
+                    Spacer(Modifier.height(Space.xs))
+                    Text(
+                        text = "In image: $imageMatchSnippet",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = scheme.onSurfaceVariant,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
 
@@ -482,9 +496,11 @@ fun AuthorAvatar(
 private fun MediaGrid(
     media: List<MediaItem>,
     images: ImageCache,
-    onOpenMedia: (MediaItem) -> Unit,
+    onOpenTile: (Int) -> Unit,
+    onOpenReader: () -> Unit,
 ) {
     val items = media.take(4)
+    val stillCount = items.count { !it.isVideo }
     val gap = Space.xs
     Box(
         modifier = Modifier
@@ -501,19 +517,19 @@ private fun MediaGrid(
                     modifier = Modifier
                         .fillMaxWidth()
                         .aspectRatio(ratio),
-                    onClick = { onOpenMedia(item) },
+                    onClick = { onOpenTile(0) },
                 )
             }
             2 -> {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(gap)) {
-                    items.forEach { item ->
+                    items.forEachIndexed { idx, item ->
                         MediaTile(
                             item = item,
                             images = images,
                             modifier = Modifier
                                 .weight(1f)
                                 .aspectRatio(0.95f),
-                            onClick = { onOpenMedia(item) },
+                            onClick = { onOpenTile(idx) },
                         )
                     }
                 }
@@ -531,7 +547,7 @@ private fun MediaGrid(
                         modifier = Modifier
                             .weight(1f)
                             .fillMaxSize(),
-                        onClick = { onOpenMedia(items[0]) },
+                        onClick = { onOpenTile(0) },
                     )
                     Column(
                         Modifier.weight(1f),
@@ -543,7 +559,7 @@ private fun MediaGrid(
                             modifier = Modifier
                                 .weight(1f)
                                 .fillMaxWidth(),
-                            onClick = { onOpenMedia(items[1]) },
+                            onClick = { onOpenTile(1) },
                         )
                         MediaTile(
                             item = items[2],
@@ -551,7 +567,7 @@ private fun MediaGrid(
                             modifier = Modifier
                                 .weight(1f)
                                 .fillMaxWidth(),
-                            onClick = { onOpenMedia(items[2]) },
+                            onClick = { onOpenTile(2) },
                         )
                     }
                 }
@@ -565,7 +581,7 @@ private fun MediaGrid(
                             modifier = Modifier
                                 .weight(1f)
                                 .aspectRatio(1.35f),
-                            onClick = { onOpenMedia(items[0]) },
+                            onClick = { onOpenTile(0) },
                         )
                         MediaTile(
                             item = items[1],
@@ -573,7 +589,7 @@ private fun MediaGrid(
                             modifier = Modifier
                                 .weight(1f)
                                 .aspectRatio(1.35f),
-                            onClick = { onOpenMedia(items[1]) },
+                            onClick = { onOpenTile(1) },
                         )
                     }
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(gap)) {
@@ -583,7 +599,7 @@ private fun MediaGrid(
                             modifier = Modifier
                                 .weight(1f)
                                 .aspectRatio(1.35f),
-                            onClick = { onOpenMedia(items[2]) },
+                            onClick = { onOpenTile(2) },
                         )
                         MediaTile(
                             item = items[3],
@@ -591,7 +607,47 @@ private fun MediaGrid(
                             modifier = Modifier
                                 .weight(1f)
                                 .aspectRatio(1.35f),
-                            onClick = { onOpenMedia(items[3]) },
+                            onClick = { onOpenTile(3) },
+                        )
+                    }
+                }
+            }
+        }
+
+        // Single quiet 1-tap Reader Mode pill at BottomEnd of the media grid (48dp hit target).
+        if (stillCount > 0) {
+            val scheme = MaterialTheme.colorScheme
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .size(width = if (stillCount > 1) 88.dp else 72.dp, height = TouchMin)
+                    .clickable(role = Role.Button, onClick = onOpenReader)
+                    .padding(end = Space.sm, bottom = Space.sm)
+                    .semantics {
+                        contentDescription = if (stillCount > 1) "Read text in $stillCount images" else "Read text in image"
+                    },
+                contentAlignment = Alignment.BottomEnd,
+            ) {
+                Surface(
+                    shape = PillShape,
+                    color = scheme.inverseSurface.copy(alpha = 0.86f),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.padding(horizontal = Space.sm, vertical = Space.xs),
+                    ) {
+                        ReedIcon(
+                            icon = ReedIcons.Read,
+                            contentDescription = null,
+                            tint = scheme.inverseOnSurface,
+                            modifier = Modifier.size(14.dp),
+                        )
+                        Spacer(Modifier.width(Space.xs))
+                        Text(
+                            text = if (stillCount > 1) "Read · $stillCount" else "Read",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = scheme.inverseOnSurface,
+                            maxLines = 1,
                         )
                     }
                 }

@@ -24,12 +24,39 @@ class ImageCache(
             (value.width * value.height * 4).coerceAtLeast(1024)
     }
 
-    fun peek(url: String?): ImageBitmap? = if (url.isNullOrBlank()) null else mem.get(url)
+    fun peek(url: String?, maxDim: Int = 960): ImageBitmap? =
+        if (url.isNullOrBlank()) null else mem.get(memKey(url, maxDim)) ?: mem.get(url)
 
     suspend fun load(url: String, maxDim: Int = 960): ImageBitmap? = withContext(Dispatchers.IO) {
-        mem.get(url)?.let { return@withContext it }
+        val key = memKey(url, maxDim)
+        mem.get(key)?.let { return@withContext it }
+        val fetchUrl = if (maxDim > 1024) fullResUrl(url) else url
+        val bytes = fetchBytes(fetchUrl) ?: if (fetchUrl != url) fetchBytes(url) else null
+        if (bytes == null) return@withContext null
+        val bmp = decodeBounded(bytes, maxDim, Bitmap.Config.RGB_565) ?: return@withContext null
+        bmp.prepareToDraw()
+        val img = bmp.asImageBitmap()
+        mem.put(key, img)
+        img
+    }
+
+    /**
+     * Loads a raw ARGB_8888 Android [Bitmap] at full resolution from the shared disk cache
+     * (upgrading X `pbs.twimg.com/media/` URLs to `name=large`) for crisp ML Kit OCR & Gemini Nano.
+     * Never pollutes the UI thumbnail memory cache; caller must recycle when done.
+     */
+    suspend fun loadBitmap(url: String, maxDim: Int = 2560): Bitmap? = withContext(Dispatchers.IO) {
+        val fetchUrl = fullResUrl(url)
+        val bytes = fetchBytes(fetchUrl) ?: if (fetchUrl != url) fetchBytes(url) else null
+        if (bytes == null) return@withContext null
+        decodeBounded(bytes, maxDim, Bitmap.Config.ARGB_8888)
+    }
+
+    private fun memKey(url: String, maxDim: Int): String = if (maxDim <= 960) url else "$url#$maxDim"
+
+    private fun fetchBytes(url: String): ByteArray? {
         val file = File(dir, hashKey(url))
-        val bytes = if (file.exists() && file.length() > 0L) {
+        return if (file.exists() && file.length() > 0L) {
             runCatching { file.readBytes() }.getOrNull()
         } else {
             runCatching {
@@ -47,16 +74,10 @@ class ImageCache(
                     data
                 }
             }.getOrNull()
-        } ?: return@withContext null
-
-        val bmp = decodeBounded(bytes, maxDim) ?: return@withContext null
-        bmp.prepareToDraw()
-        val img = bmp.asImageBitmap()
-        mem.put(url, img)
-        img
+        }
     }
 
-    private fun decodeBounded(bytes: ByteArray, maxDim: Int): Bitmap? {
+    private fun decodeBounded(bytes: ByteArray, maxDim: Int, config: Bitmap.Config): Bitmap? {
         val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
         val w = opts.outWidth
@@ -66,7 +87,7 @@ class ImageCache(
         while (w / sample > maxDim || h / sample > maxDim) sample *= 2
         val decodeOpts = BitmapFactory.Options().apply {
             inSampleSize = sample
-            inPreferredConfig = Bitmap.Config.RGB_565
+            inPreferredConfig = config
         }
         return runCatching { BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOpts) }.getOrNull()
     }
@@ -74,5 +95,19 @@ class ImageCache(
     private fun hashKey(url: String): String {
         val d = MessageDigest.getInstance("SHA-256").digest(url.toByteArray(Charsets.UTF_8))
         return d.take(16).joinToString("") { "%02x".format(it) }
+    }
+
+    companion object {
+        private val TWIMG_NAME = Regex("""([?&])name=[^&]+""")
+
+        /** Upgrades X `pbs.twimg.com/media/...` thumbnail URLs to `name=large` for zoom & OCR. */
+        fun fullResUrl(url: String): String {
+            if (!url.contains("pbs.twimg.com/media/", ignoreCase = true)) return url
+            if (TWIMG_NAME.containsMatchIn(url)) {
+                return TWIMG_NAME.replace(url, "$1name=large")
+            }
+            val sep = if ('?' in url) '&' else '?'
+            return "${url}${sep}name=large"
+        }
     }
 }

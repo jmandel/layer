@@ -4,6 +4,7 @@ import android.content.ContentValues
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
+import dev.mandel.layer.reed.model.ImageInsight
 import dev.mandel.layer.reed.model.Network
 import dev.mandel.layer.reed.model.Post
 import dev.mandel.layer.reed.model.PostCodec
@@ -38,6 +39,9 @@ class ReedRepository(context: Context) {
     private val _loaded = MutableStateFlow(false)
     val loaded: StateFlow<Boolean> = _loaded.asStateFlow()
 
+    private val _imageInsights = MutableStateFlow<Map<String, ImageInsight>>(emptyMap())
+    val imageInsights: StateFlow<Map<String, ImageInsight>> = _imageInsights.asStateFlow()
+
     fun hydrate() {
         synchronized(writeLock) {
             trimOldCacheLocked()
@@ -46,10 +50,12 @@ class ReedRepository(context: Context) {
             for (p in loadedPosts) postMap[p.postKey] = p
             val loadedSaved = loadSaved()
             val caughtUp = getMeta("caught_up_ms")?.toLongOrNull() ?: 0L
+            val insights = loadImageInsights()
             _posts.value = loadedPosts
             _saved.value = loadedSaved
             _savedKeys.value = loadedSaved.mapTo(HashSet()) { it.postKey }
             _caughtUpMs.value = caughtUp
+            _imageInsights.value = insights
             _loaded.value = true
         }
     }
@@ -215,6 +221,38 @@ class ReedRepository(context: Context) {
         }
     }
 
+    fun getImageInsight(url: String): ImageInsight? = _imageInsights.value[url]
+
+    /** Merges non-null fields into the cached [ImageInsight] for [url] and persists to SQLite. */
+    fun saveImageInsight(
+        url: String,
+        ocrText: String? = null,
+        aiDescription: String? = null,
+        nowMs: Long = System.currentTimeMillis(),
+    ): ImageInsight {
+        synchronized(writeLock) {
+            val prev = _imageInsights.value[url]
+            val merged = ImageInsight(
+                url = url,
+                ocrText = ocrText ?: prev?.ocrText,
+                aiDescription = aiDescription ?: prev?.aiDescription,
+                updatedAtMs = nowMs,
+            )
+            val db = helper.writableDatabase
+            val cv = ContentValues().apply {
+                put("url", merged.url)
+                if (merged.ocrText != null) put("ocr_text", merged.ocrText) else putNull("ocr_text")
+                if (merged.aiDescription != null) put("ai_desc", merged.aiDescription) else putNull("ai_desc")
+                put("updated_at_ms", merged.updatedAtMs)
+            }
+            db.insertWithOnConflict("image_insights", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+            val next = HashMap(_imageInsights.value)
+            next[url] = merged
+            _imageInsights.value = next
+            return merged
+        }
+    }
+
     fun setMeta(key: String, value: String?) {
         synchronized(writeLock) {
             val db = helper.writableDatabase
@@ -281,6 +319,24 @@ class ReedRepository(context: Context) {
         return out
     }
 
+    private fun loadImageInsights(): Map<String, ImageInsight> {
+        val db = helper.readableDatabase
+        val out = HashMap<String, ImageInsight>()
+        db.rawQuery(
+            "SELECT url, ocr_text, ai_desc, updated_at_ms FROM image_insights ORDER BY updated_at_ms DESC LIMIT ?",
+            arrayOf(MAX_IMAGE_INSIGHTS.toString()),
+        ).use { c ->
+            while (c.moveToNext()) {
+                val url = c.getString(0)
+                val ocr = if (c.isNull(1)) null else c.getString(1)
+                val ai = if (c.isNull(2)) null else c.getString(2)
+                val ts = c.getLong(3)
+                out[url] = ImageInsight(url = url, ocrText = ocr, aiDescription = ai, updatedAtMs = ts)
+            }
+        }
+        return out
+    }
+
     private class DbHelper(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, DB_VERSION) {
         override fun onConfigure(db: SQLiteDatabase) {
             super.onConfigure(db)
@@ -318,15 +374,35 @@ class ReedRepository(context: Context) {
                 )
                 """.trimIndent(),
             )
+            createImageInsightsTable(db)
         }
 
-        override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+        override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+            if (oldVersion < 2) {
+                createImageInsightsTable(db)
+            }
+        }
+
+        private fun createImageInsightsTable(db: SQLiteDatabase) {
+            db.execSQL(
+                """
+                CREATE TABLE IF NOT EXISTS image_insights (
+                    url TEXT PRIMARY KEY,
+                    ocr_text TEXT,
+                    ai_desc TEXT,
+                    updated_at_ms INTEGER NOT NULL
+                )
+                """.trimIndent(),
+            )
+            db.execSQL("CREATE INDEX IF NOT EXISTS idx_image_insights_ts ON image_insights(updated_at_ms DESC)")
+        }
     }
 
     companion object {
         private const val DB_NAME = "reed.db"
-        private const val DB_VERSION = 1
+        private const val DB_VERSION = 2
         private const val MAX_TIMELINE_POSTS = 1200
         private const val MAX_PER_NETWORK_COLD_TRIM = 600
+        private const val MAX_IMAGE_INSIGHTS = 1000
     }
 }

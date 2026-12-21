@@ -1,5 +1,8 @@
 package dev.mandel.layer.reed.ui
 
+import android.view.accessibility.AccessibilityManager
+import androidx.compose.animation.core.animate
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -49,11 +52,15 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
+import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.Stable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -64,16 +71,27 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.zIndex
 import dev.mandel.layer.design.BusyLine
 import dev.mandel.layer.design.LayerIconButton
@@ -88,9 +106,10 @@ import dev.mandel.layer.design.TouchMin
 import dev.mandel.layer.design.TwoPaneMin
 import dev.mandel.layer.design.screenGutter
 import dev.mandel.layer.reed.ReedController
+import dev.mandel.layer.reed.ai.OcrReflow
 import dev.mandel.layer.reed.model.Author
 import dev.mandel.layer.reed.model.FeedFilter
-import dev.mandel.layer.reed.model.MediaItem
+import dev.mandel.layer.reed.model.ImageInsight
 import dev.mandel.layer.reed.model.Network
 import dev.mandel.layer.reed.model.Post
 import dev.mandel.layer.reed.model.ProfileState
@@ -100,8 +119,11 @@ import dev.mandel.layer.reed.model.XBridgeState
 import dev.mandel.layer.reed.net.SessionStore
 import dev.mandel.layer.reed.net.XWebViewBridge
 import dev.mandel.layer.reed.sync.LayerSyncMode
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.text.BreakIterator
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -147,21 +169,63 @@ fun ReedAppUi(
         val thread by controller.thread.collectAsState()
         val profile by controller.profile.collectAsState()
         val statusMsg by controller.statusMessage.collectAsState()
+        val imageInsights by controller.imageInsights.collectAsState()
+        val ocrInFlight by controller.ocrInFlight.collectAsState()
+        val ocrErrors by controller.ocrErrors.collectAsState()
+        val aiStates by controller.aiDescribeStates.collectAsState()
+        val readerFontStep by controller.readerFontStep.collectAsState()
 
         var tab by rememberSaveable { mutableStateOf(ReedTab.FEED) }
         var filter by rememberSaveable { mutableStateOf(FeedFilter.ALL) }
         var savedQuery by rememberSaveable { mutableStateOf("") }
         var accountsOpen by rememberSaveable { mutableStateOf(false) }
         var replyTarget by remember { mutableStateOf<Post?>(null) }
-        var lightboxMedia by remember { mutableStateOf<MediaItem?>(null) }
+        var mediaViewer by remember { mutableStateOf<MediaViewerTarget?>(null) }
         var pulledRefresh by remember { mutableStateOf(false) }
 
-        // Hoist list states so tab switches and Fold/Unfold preserve exact reading position (§3).
+        // Hoist per-filter list states so filter/tab switches and Fold/Unfold preserve exact reading position.
         val uiScope = rememberCoroutineScope()
-        val feedListState = rememberLazyListState()
+        val feedAllState = rememberLazyListState()
+        val feedBskyState = rememberLazyListState()
+        val feedXState = rememberLazyListState()
+        val feedListState = when (filter) {
+            FeedFilter.ALL -> feedAllState
+            FeedFilter.BLUESKY -> feedBskyState
+            FeedFilter.X -> feedXState
+        }
         val savedListState = rememberLazyListState()
         val threadListState = remember(thread?.focusKey) { LazyListState() }
         val profileListState = remember(profile?.actorKey) { LazyListState() }
+
+        val context = LocalContext.current
+        val touchExploration = remember(context) {
+            val am = context.getSystemService(AccessibilityManager::class.java)
+            am?.isTouchExplorationEnabled == true
+        }
+        val barHeightDp = 56.dp
+        val barHeightPx = with(LocalDensity.current) { barHeightDp.toPx() }
+        val chrome = remember(barHeightPx) { CollapsingChrome(barHeightPx) }
+        chrome.pinned = touchExploration
+
+        val activeListState = if (tab == ReedTab.FEED) feedListState else savedListState
+        LaunchedEffect(tab, filter) {
+            chrome.show()
+        }
+        LaunchedEffect(activeListState, barHeightPx) {
+            snapshotFlow { activeListState.isScrollInProgress }
+                .filter { !it }
+                .collect {
+                    val atTop = activeListState.firstVisibleItemIndex == 0 &&
+                        activeListState.firstVisibleItemScrollOffset < barHeightPx
+                    chrome.settle(atTop)
+                }
+        }
+
+        val onOpenMedia: (Post, Int, Boolean) -> Unit = remember {
+            { post, idx, startInReader ->
+                mediaViewer = MediaViewerTarget(post = post, startIndex = idx, startInReader = startInReader)
+            }
+        }
 
         var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
         LaunchedEffect(Unit) {
@@ -185,13 +249,27 @@ fun ReedAppUi(
                 FeedFilter.X -> posts.filter { it.network == Network.X }
             }
         }
-        val visibleSaved = remember(saved, savedQuery) {
-            val q = savedQuery.trim().lowercase()
-            if (q.isEmpty()) saved
-            else saved.filter {
-                it.text.lowercase().contains(q) ||
-                    it.author.name.lowercase().contains(q) ||
-                    it.author.handle.lowercase().contains(q)
+        var visibleSaved by remember { mutableStateOf(saved) }
+        var savedSnippets by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
+        LaunchedEffect(saved, savedQuery, imageInsights) {
+            val q = savedQuery.trim()
+            if (q.isEmpty()) {
+                visibleSaved = saved
+                savedSnippets = emptyMap()
+            } else {
+                val (filtered, snippets) = withContext(Dispatchers.Default) {
+                    val out = ArrayList<Post>()
+                    val snips = HashMap<String, String>()
+                    for (p in saved) {
+                        if (OcrReflow.matchesSavedQuery(p, q, imageInsights)) {
+                            out += p
+                            extractImageOnlySnippet(p, q, imageInsights)?.let { snips[p.postKey] = it }
+                        }
+                    }
+                    out to snips
+                }
+                visibleSaved = filtered
+                savedSnippets = snippets
             }
         }
 
@@ -288,82 +366,44 @@ fun ReedAppUi(
                     ) {
                         val bskyConnected = bskySession != null
                         val xConnected = xState == XBridgeState.READY || xState == XBridgeState.SYNCING
-                        val subtitle = when {
-                            tab == ReedTab.SAVED -> "${saved.size} saved"
-                            bskyConnected && xConnected -> "Bluesky · X"
-                            bskyConnected -> "@${bskySession?.handle.orEmpty()}"
-                            xConnected -> "X connected"
-                            else -> null
+                        val pullState = rememberPullToRefreshState()
+
+                        val tapTopOrRefresh: () -> Unit = {
+                            chrome.show()
+                            val atTop = activeListState.firstVisibleItemIndex == 0 &&
+                                activeListState.firstVisibleItemScrollOffset == 0
+                            if (tab == ReedTab.FEED && atTop) {
+                                onRefreshAll()
+                            } else {
+                                uiScope.launch { activeListState.scrollToItem(0) }
+                            }
                         }
+
+                        // Condensed 56dp chrome overlaid on the list: collapses 1:1 while scrolling down
+                        // and peeks back immediately on scroll up, leaving 100% of screen height for reading.
                         Box(
                             modifier = Modifier
+                                .weight(1f)
                                 .fillMaxWidth()
-                                .clickable(
-                                    interactionSource = remember { MutableInteractionSource() },
-                                    indication = null,
-                                ) {
-                                    uiScope.launch {
-                                        if (tab == ReedTab.FEED) feedListState.scrollToItem(0)
-                                        else savedListState.scrollToItem(0)
-                                    }
-                                },
+                                .clipToBounds()
+                                .nestedScroll(chrome.connection),
                         ) {
-                            LayerTopBar(
-                                title = if (tab == ReedTab.FEED) "Reed" else "Saved",
-                                gutter = paneGutter,
-                                subtitle = subtitle,
-                                trailing = {
-                                    Row(verticalAlignment = Alignment.CenterVertically) {
-                                        if (tab == ReedTab.FEED) {
-                                            LayerIconButton(
-                                                icon = ReedIcons.Refresh,
-                                                description = "Refresh feed",
-                                                onClick = onRefreshAll,
-                                            )
-                                        }
-                                        LayerIconButton(
-                                            icon = ReedIcons.Account,
-                                            description = "Accounts",
-                                            onClick = { accountsOpen = true },
-                                        )
-                                    }
-                                },
-                            )
-                        }
-
-                        if (tab == ReedTab.FEED) {
-                            SegPill(
-                                selected = filter,
-                                onSelect = { filter = it },
-                                modifier = Modifier.padding(horizontal = paneGutter, vertical = Space.xs),
-                            )
-                        } else {
-                            PillSearch(
-                                query = savedQuery,
-                                onQueryChange = { savedQuery = it },
-                                placeholder = "Search saved posts",
-                                modifier = Modifier.padding(horizontal = paneGutter, vertical = Space.xs),
-                            )
-                        }
-
-                        BusyLine(busy = isFeedBusy)
-
-                        if (tab == ReedTab.FEED && xDrift) {
-                            QuietBanner(
-                                text = "X's page layout shifted — open X directly to keep reading.",
-                                actionLabel = "Open X",
-                                gutter = paneGutter,
-                                onAction = { onShowXOverlay("X") },
-                            )
-                        }
-
-                        Box(Modifier.weight(1f).fillMaxWidth()) {
                             when (tab) {
                                 ReedTab.FEED -> PullToRefreshBox(
                                     isRefreshing = pulledRefresh && isSyncActive,
+                                    state = pullState,
                                     onRefresh = {
                                         pulledRefresh = true
                                         onRefreshAll()
+                                    },
+                                    indicator = {
+                                        PullToRefreshDefaults.Indicator(
+                                            state = pullState,
+                                            isRefreshing = pulledRefresh && isSyncActive,
+                                            modifier = Modifier
+                                                .align(Alignment.TopCenter)
+                                                .padding(top = barHeightDp),
+                                        )
                                     },
                                     modifier = Modifier.fillMaxSize(),
                                 ) {
@@ -375,13 +415,16 @@ fun ReedAppUi(
                                         loaded = loaded,
                                         initialLoading = isInitialEmptyLoading,
                                         hasAnyAccount = bskyConnected || xConnected,
+                                        xDrift = xDrift,
                                         canLoadMoreBsky = filter != FeedFilter.X && bskySession != null && bskyCursor != null,
                                         canLoadMoreX = filter != FeedFilter.BLUESKY && xConnected,
                                         loadingMore = (filter != FeedFilter.X && bskyLoadingMore) ||
                                             (filter != FeedFilter.BLUESKY && xLoadingMore),
                                         images = images,
                                         gutter = paneGutter,
+                                        topPadding = barHeightDp,
                                         nowMs = nowMs,
+                                        onOpenXBanner = { onShowXOverlay("X") },
                                         onConnectBluesky = { accountsOpen = true },
                                         onSignInX = onOpenXSignIn,
                                         onLoadMoreBluesky = { controller.loadMoreBluesky() },
@@ -390,7 +433,7 @@ fun ReedAppUi(
                                         onOpenAuthor = onOpenAuthor,
                                         onOpenMention = onOpenMention,
                                         onOpenUrl = onOpenUrl,
-                                        onOpenMedia = { lightboxMedia = it },
+                                        onOpenMedia = onOpenMedia,
                                         onReply = { replyTarget = it },
                                         onToggleRepost = { controller.toggleRepost(it) },
                                         onToggleLike = { controller.toggleLike(it) },
@@ -404,15 +447,17 @@ fun ReedAppUi(
                                     listState = savedListState,
                                     posts = visibleSaved,
                                     savedKeys = savedKeys,
+                                    snippets = savedSnippets,
                                     query = savedQuery,
                                     images = images,
                                     gutter = paneGutter,
+                                    topPadding = 64.dp,
                                     nowMs = nowMs,
                                     onOpenPost = onOpenPost,
                                     onOpenAuthor = onOpenAuthor,
                                     onOpenMention = onOpenMention,
                                     onOpenUrl = onOpenUrl,
-                                    onOpenMedia = { lightboxMedia = it },
+                                    onOpenMedia = onOpenMedia,
                                     onReply = { replyTarget = it },
                                     onToggleRepost = { controller.toggleRepost(it) },
                                     onToggleLike = { controller.toggleLike(it) },
@@ -421,6 +466,49 @@ fun ReedAppUi(
                                     onOpenInX = onOpenInX,
                                 )
                             }
+
+                            // Overlaid 56dp single-row bar (draw-phase translationY only: zero relayout/recomposition)
+                            if (tab == ReedTab.FEED) {
+                                FeedChromeBar(
+                                    filter = filter,
+                                    gutter = paneGutter,
+                                    onSelectFilter = { next ->
+                                        if (next == filter) {
+                                            tapTopOrRefresh()
+                                        } else {
+                                            filter = next
+                                            chrome.show()
+                                        }
+                                    },
+                                    onTapTitle = tapTopOrRefresh,
+                                    onRefresh = onRefreshAll,
+                                    onOpenAccounts = { accountsOpen = true },
+                                    modifier = Modifier
+                                        .align(Alignment.TopCenter)
+                                        .graphicsLayer { translationY = chrome.offsetPx },
+                                )
+                            } else {
+                                SavedChromeBar(
+                                    query = savedQuery,
+                                    totalSaved = saved.size,
+                                    gutter = paneGutter,
+                                    onQueryChange = { savedQuery = it },
+                                    onOpenAccounts = { accountsOpen = true },
+                                    modifier = Modifier
+                                        .align(Alignment.TopCenter)
+                                        .graphicsLayer { translationY = chrome.offsetPx },
+                                )
+                            }
+
+                            // Progress hairline rides the bar's bottom edge and pins to top when bar hides.
+                            BusyLine(
+                                busy = isFeedBusy,
+                                modifier = Modifier
+                                    .align(Alignment.TopCenter)
+                                    .graphicsLayer {
+                                        translationY = (chrome.offsetPx + barHeightPx).coerceAtLeast(0f)
+                                    },
+                            )
                         }
 
                         NavigationBar(
@@ -429,8 +517,11 @@ fun ReedAppUi(
                             NavigationBarItem(
                                 selected = tab == ReedTab.FEED,
                                 onClick = {
-                                    if (tab == ReedTab.FEED) uiScope.launch { feedListState.scrollToItem(0) }
-                                    else tab = ReedTab.FEED
+                                    if (tab == ReedTab.FEED) tapTopOrRefresh()
+                                    else {
+                                        tab = ReedTab.FEED
+                                        chrome.show()
+                                    }
                                 },
                                 icon = { ReedIcon(ReedIcons.Feed, contentDescription = null, modifier = Modifier.size(24.dp)) },
                                 label = { Text("Feed") },
@@ -438,8 +529,13 @@ fun ReedAppUi(
                             NavigationBarItem(
                                 selected = tab == ReedTab.SAVED,
                                 onClick = {
-                                    if (tab == ReedTab.SAVED) uiScope.launch { savedListState.scrollToItem(0) }
-                                    else tab = ReedTab.SAVED
+                                    if (tab == ReedTab.SAVED) {
+                                        chrome.show()
+                                        uiScope.launch { savedListState.scrollToItem(0) }
+                                    } else {
+                                        tab = ReedTab.SAVED
+                                        chrome.show()
+                                    }
                                 },
                                 icon = {
                                     ReedIcon(
@@ -485,7 +581,7 @@ fun ReedAppUi(
                                     onOpenAuthor = onOpenAuthor,
                                     onOpenMention = onOpenMention,
                                     onOpenUrl = onOpenUrl,
-                                    onOpenMedia = { lightboxMedia = it },
+                                    onOpenMedia = onOpenMedia,
                                     onReply = { replyTarget = it },
                                     onToggleRepost = { controller.toggleRepost(it) },
                                     onToggleLike = { controller.toggleLike(it) },
@@ -507,7 +603,7 @@ fun ReedAppUi(
                                     onOpenAuthor = onOpenAuthor,
                                     onOpenMention = onOpenMention,
                                     onOpenUrl = onOpenUrl,
-                                    onOpenMedia = { lightboxMedia = it },
+                                    onOpenMedia = onOpenMedia,
                                     onReply = { replyTarget = it },
                                     onToggleRepost = { controller.toggleRepost(it) },
                                     onToggleLike = { controller.toggleLike(it) },
@@ -551,7 +647,7 @@ fun ReedAppUi(
                         onOpenAuthor = onOpenAuthor,
                         onOpenMention = onOpenMention,
                         onOpenUrl = onOpenUrl,
-                        onOpenMedia = { lightboxMedia = it },
+                        onOpenMedia = onOpenMedia,
                         onReply = { replyTarget = it },
                         onToggleRepost = { controller.toggleRepost(it) },
                         onToggleLike = { controller.toggleLike(it) },
@@ -591,7 +687,7 @@ fun ReedAppUi(
                         onOpenAuthor = onOpenAuthor,
                         onOpenMention = onOpenMention,
                         onOpenUrl = onOpenUrl,
-                        onOpenMedia = { lightboxMedia = it },
+                        onOpenMedia = onOpenMedia,
                         onReply = { replyTarget = it },
                         onToggleRepost = { controller.toggleRepost(it) },
                         onToggleLike = { controller.toggleLike(it) },
@@ -602,13 +698,35 @@ fun ReedAppUi(
                 }
             }
 
+            // Full-window opaque Media Viewer + Pinch-Zoom + Dual-Engine Reader Mode (0ms flip).
+            val activeViewer = mediaViewer
+            if (activeViewer != null) {
+                MediaViewerOverlay(
+                    target = activeViewer,
+                    images = images,
+                    insights = imageInsights,
+                    ocrInFlight = ocrInFlight,
+                    ocrErrors = ocrErrors,
+                    aiStates = aiStates,
+                    fontStep = readerFontStep,
+                    onRequestOcr = { urls, force -> controller.requestOcr(urls, force) },
+                    onRequestAi = { url, postCtx, allowDownload, force ->
+                        controller.requestAiDescription(url, postCtx, allowDownload, force)
+                    },
+                    onCycleFontStep = { controller.cycleReaderFontStep() },
+                    onShowMessage = { msg -> uiScope.launch { snackbar.showSnackbar(msg) } },
+                    onDismiss = { mediaViewer = null },
+                    modifier = Modifier.zIndex(4f),
+                )
+            }
+
             SnackbarHost(
                 hostState = snackbar,
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .navigationBarsPadding()
                     .padding(bottom = 84.dp)
-                    .zIndex(3f),
+                    .zIndex(5f),
             )
         }
 
@@ -645,20 +763,102 @@ fun ReedAppUi(
                 },
             )
         }
+    }
+}
 
-        val media = lightboxMedia
-        if (media != null) {
-            MediaLightbox(
-                item = media,
-                images = images,
-                onDismiss = { lightboxMedia = null },
-            )
+@Stable
+private class CollapsingChrome(private val heightPx: Float) {
+    var offsetPx by mutableFloatStateOf(0f)
+    var pinned by mutableStateOf(false)
+
+    val connection = object : NestedScrollConnection {
+        override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+            if (!pinned && heightPx > 0f) {
+                offsetPx = (offsetPx + available.y).coerceIn(-heightPx, 0f)
+            }
+            return Offset.Zero
         }
+    }
+
+    suspend fun settle(atTop: Boolean) {
+        if (pinned || heightPx <= 0f) {
+            offsetPx = 0f
+            return
+        }
+        val target = if (atTop || offsetPx > -heightPx / 2f) 0f else -heightPx
+        if (offsetPx != target) {
+            animate(offsetPx, target, animationSpec = tween(160)) { v, _ -> offsetPx = v }
+        }
+    }
+
+    fun show() {
+        offsetPx = 0f
     }
 }
 
 @Composable
-private fun SegPill(
+private fun FeedChromeBar(
+    filter: FeedFilter,
+    gutter: Dp,
+    onSelectFilter: (FeedFilter) -> Unit,
+    onTapTitle: () -> Unit,
+    onRefresh: () -> Unit,
+    onOpenAccounts: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val scheme = MaterialTheme.colorScheme
+    val endPad = (gutter - 12.dp).coerceAtLeast(4.dp)
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .height(56.dp)
+            .background(scheme.surface)
+            .padding(start = gutter, end = endPad),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .heightIn(min = TouchMin)
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = onTapTitle,
+                )
+                .semantics {
+                    heading()
+                    customActions = listOf(
+                        CustomAccessibilityAction("Refresh feed") {
+                            onRefresh()
+                            true
+                        },
+                    )
+                },
+            contentAlignment = Alignment.CenterStart,
+        ) {
+            Text(
+                text = "Reed",
+                style = MaterialTheme.typography.titleLarge,
+                color = scheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        SourceSwitch(
+            selected = filter,
+            onSelect = onSelectFilter,
+        )
+        Spacer(Modifier.width(Space.xs))
+        LayerIconButton(
+            icon = ReedIcons.Account,
+            description = "Accounts",
+            onClick = onOpenAccounts,
+        )
+    }
+}
+
+@Composable
+private fun SourceSwitch(
     selected: FeedFilter,
     onSelect: (FeedFilter) -> Unit,
     modifier: Modifier = Modifier,
@@ -666,32 +866,119 @@ private fun SegPill(
     val scheme = MaterialTheme.colorScheme
     Row(
         modifier = modifier
-            .fillMaxWidth()
+            .height(40.dp)
             .clip(PillShape)
             .background(scheme.surfaceContainerHigh)
-            .padding(Space.xs),
-        horizontalArrangement = Arrangement.spacedBy(Space.xs),
+            .padding(3.dp),
+        verticalAlignment = Alignment.CenterVertically,
     ) {
         FeedFilter.entries.forEach { option ->
             val isSelected = option == selected
+            val desc = when (option) {
+                FeedFilter.ALL -> "All sources"
+                FeedFilter.BLUESKY -> "Bluesky only"
+                FeedFilter.X -> "X only"
+            }
             Box(
                 modifier = Modifier
-                    .weight(1f)
-                    .heightIn(min = 40.dp)
+                    .height(34.dp)
+                    .width(46.dp)
                     .clip(PillShape)
                     .background(if (isSelected) scheme.secondaryContainer else Color.Transparent)
-                    .clickable(role = Role.Tab) { onSelect(option) },
+                    .clickable(role = Role.Tab) { onSelect(option) }
+                    .semantics { contentDescription = desc },
                 contentAlignment = Alignment.Center,
             ) {
-                Text(
-                    text = option.label,
-                    style = MaterialTheme.typography.labelLarge,
-                    color = if (isSelected) scheme.onSecondaryContainer else scheme.onSurfaceVariant,
-                    maxLines = 1,
-                )
+                val fg = if (isSelected) scheme.onSecondaryContainer else scheme.onSurfaceVariant
+                when (option) {
+                    FeedFilter.ALL -> Text(
+                        text = "All",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = fg,
+                        maxLines = 1,
+                    )
+                    FeedFilter.BLUESKY -> ReedIcon(
+                        icon = ReedIcons.Bluesky,
+                        contentDescription = null,
+                        tint = fg,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    FeedFilter.X -> ReedIcon(
+                        icon = ReedIcons.X,
+                        contentDescription = null,
+                        tint = fg,
+                        modifier = Modifier.size(17.dp),
+                    )
+                }
             }
         }
     }
+}
+
+@Composable
+private fun SavedChromeBar(
+    query: String,
+    totalSaved: Int,
+    gutter: Dp,
+    onQueryChange: (String) -> Unit,
+    onOpenAccounts: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val scheme = MaterialTheme.colorScheme
+    val endPad = (gutter - 12.dp).coerceAtLeast(4.dp)
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .heightIn(min = 56.dp)
+            .background(scheme.surface)
+            .padding(start = gutter, end = endPad, top = Space.xs, bottom = Space.xs),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        PillSearch(
+            query = query,
+            onQueryChange = onQueryChange,
+            placeholder = if (totalSaved > 0) "Search $totalSaved saved" else "Search saved",
+            modifier = Modifier.weight(1f),
+        )
+        Spacer(Modifier.width(Space.xs))
+        LayerIconButton(
+            icon = ReedIcons.Account,
+            description = "Accounts",
+            onClick = onOpenAccounts,
+        )
+    }
+}
+
+private fun extractImageOnlySnippet(
+    post: Post,
+    query: String,
+    insights: Map<String, ImageInsight>,
+): String? {
+    val q = query.trim().lowercase()
+    if (q.isEmpty()) return null
+    // Only show "In image:" caption when the match did NOT already appear in the post text or author.
+    if (post.text.lowercase().contains(q) ||
+        post.author.name.lowercase().contains(q) ||
+        post.author.handle.lowercase().contains(q) ||
+        post.quote?.text?.lowercase()?.contains(q) == true
+    ) {
+        return null
+    }
+    for (m in post.media) {
+        val candidates = listOfNotNull(insights[m.url]?.ocrText, insights[m.url]?.aiDescription, m.alt)
+        for (src in candidates) {
+            val idx = src.lowercase().indexOf(q)
+            if (idx >= 0) {
+                val start = (idx - 28).coerceAtLeast(0)
+                val end = (idx + q.length + 52).coerceAtMost(src.length)
+                val slice = src.substring(start, end).replace('\n', ' ').trim()
+                val prefix = if (start > 0) "…" else ""
+                val suffix = if (end < src.length) "…" else ""
+                return "$prefix$slice$suffix"
+            }
+        }
+    }
+    return null
 }
 
 @Composable
@@ -731,12 +1018,15 @@ private fun FeedList(
     loaded: Boolean,
     initialLoading: Boolean,
     hasAnyAccount: Boolean,
+    xDrift: Boolean,
     canLoadMoreBsky: Boolean,
     canLoadMoreX: Boolean,
     loadingMore: Boolean,
     images: ImageCache,
     gutter: Dp,
+    topPadding: Dp,
     nowMs: Long,
+    onOpenXBanner: () -> Unit,
     onConnectBluesky: () -> Unit,
     onSignInX: () -> Unit,
     onLoadMoreBluesky: () -> Unit,
@@ -745,7 +1035,7 @@ private fun FeedList(
     onOpenAuthor: (Author) -> Unit,
     onOpenMention: (Network, String) -> Unit,
     onOpenUrl: (String) -> Unit,
-    onOpenMedia: (MediaItem) -> Unit,
+    onOpenMedia: (Post, Int, Boolean) -> Unit,
     onReply: (Post) -> Unit,
     onToggleRepost: (Post) -> Unit,
     onToggleLike: (Post) -> Unit,
@@ -777,7 +1067,7 @@ private fun FeedList(
             Spacer(Modifier.height(Space.sm))
             Text(
                 text = if (hasAnyAccount) {
-                    "Tap Refresh to pull Bluesky or open X to capture your timeline."
+                    "Pull down to refresh Bluesky or open X to capture your timeline."
                 } else {
                     "Read Bluesky and X in one chronological stream. Nothing autoplays, nothing nags."
                 },
@@ -842,8 +1132,18 @@ private fun FeedList(
     LazyColumn(
         state = listState,
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(bottom = Space.xl),
+        contentPadding = PaddingValues(top = topPadding, bottom = Space.xl),
     ) {
+        if (xDrift) {
+            item(key = "x_drift_banner") {
+                QuietBanner(
+                    text = "X's page layout shifted — open X directly to keep reading.",
+                    actionLabel = "Open X",
+                    gutter = gutter,
+                    onAction = onOpenXBanner,
+                )
+            }
+        }
         itemsIndexed(displayedPosts, key = { _, p -> p.postKey }) { index, post ->
             if (index == caughtUpIndex) {
                 CaughtUpDivider(gutter)
@@ -931,15 +1231,17 @@ private fun SavedList(
     listState: LazyListState,
     posts: List<Post>,
     savedKeys: Set<String>,
+    snippets: Map<String, String>,
     query: String,
     images: ImageCache,
     gutter: Dp,
+    topPadding: Dp,
     nowMs: Long,
     onOpenPost: (Post) -> Unit,
     onOpenAuthor: (Author) -> Unit,
     onOpenMention: (Network, String) -> Unit,
     onOpenUrl: (String) -> Unit,
-    onOpenMedia: (MediaItem) -> Unit,
+    onOpenMedia: (Post, Int, Boolean) -> Unit,
     onReply: (Post) -> Unit,
     onToggleRepost: (Post) -> Unit,
     onToggleLike: (Post) -> Unit,
@@ -951,7 +1253,7 @@ private fun SavedList(
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(horizontal = Space.xxl),
+                .padding(top = topPadding, start = Space.xxl, end = Space.xxl),
             contentAlignment = Alignment.Center,
         ) {
             Text(
@@ -965,7 +1267,7 @@ private fun SavedList(
     LazyColumn(
         state = listState,
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(bottom = Space.xl),
+        contentPadding = PaddingValues(top = topPadding, bottom = Space.xl),
     ) {
         itemsIndexed(posts, key = { _, p -> "saved:${p.postKey}" }) { _, post ->
             PostRow(
@@ -974,6 +1276,7 @@ private fun SavedList(
                 images = images,
                 gutter = gutter,
                 nowMs = nowMs,
+                imageMatchSnippet = snippets[post.postKey],
                 onOpenPost = onOpenPost,
                 onOpenAuthor = onOpenAuthor,
                 onOpenMention = onOpenMention,
@@ -1005,7 +1308,7 @@ private fun ThreadPane(
     onOpenAuthor: (Author) -> Unit,
     onOpenMention: (Network, String) -> Unit,
     onOpenUrl: (String) -> Unit,
-    onOpenMedia: (MediaItem) -> Unit,
+    onOpenMedia: (Post, Int, Boolean) -> Unit,
     onReply: (Post) -> Unit,
     onToggleRepost: (Post) -> Unit,
     onToggleLike: (Post) -> Unit,
@@ -1028,6 +1331,7 @@ private fun ThreadPane(
         LayerTopBar(
             title = "Thread",
             gutter = gutter,
+            height = 56.dp,
             leadingIcon = if (showBack) ReedIcons.Back else null,
             leadingDescription = if (showBack) "Back" else null,
             onLeadingClick = if (showBack) onBack else null,
@@ -1153,7 +1457,7 @@ private fun ProfilePane(
     onOpenAuthor: (Author) -> Unit,
     onOpenMention: (Network, String) -> Unit,
     onOpenUrl: (String) -> Unit,
-    onOpenMedia: (MediaItem) -> Unit,
+    onOpenMedia: (Post, Int, Boolean) -> Unit,
     onReply: (Post) -> Unit,
     onToggleRepost: (Post) -> Unit,
     onToggleLike: (Post) -> Unit,
@@ -1181,6 +1485,7 @@ private fun ProfilePane(
             title = p.name.ifBlank { "@${p.handle}" },
             subtitle = if (p.handle.isNotBlank()) "@${p.handle.removePrefix("@")}" else null,
             gutter = gutter,
+            height = 56.dp,
             leadingIcon = if (showBack) ReedIcons.Back else null,
             leadingDescription = if (showBack) "Back" else null,
             onLeadingClick = if (showBack) onBack else null,
@@ -1655,59 +1960,4 @@ private fun countGraphemes(text: String): Int {
     var count = 0
     while (it.next() != BreakIterator.DONE) count++
     return count
-}
-
-@Composable
-private fun MediaLightbox(
-    item: MediaItem,
-    images: ImageCache,
-    onDismiss: () -> Unit,
-) {
-    val scheme = MaterialTheme.colorScheme
-    val bmp = rememberRemoteImage(item.url, images, maxDim = 1920)
-    Dialog(
-        onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false),
-    ) {
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(Color.Black.copy(alpha = 0.94f))
-                .clickable(onClick = onDismiss),
-        ) {
-            if (bmp != null) {
-                Image(
-                    bitmap = bmp,
-                    contentDescription = item.alt,
-                    contentScale = ContentScale.Fit,
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(Space.lg),
-                )
-            }
-            LayerIconButton(
-                icon = ReedIcons.Close,
-                description = "Close image",
-                tint = Color.White,
-                onClick = onDismiss,
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .statusBarsPadding()
-                    .padding(Space.sm),
-            )
-            if (!item.alt.isNullOrBlank()) {
-                Text(
-                    text = item.alt,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = scheme.inverseOnSurface,
-                    modifier = Modifier
-                        .align(Alignment.BottomStart)
-                        .navigationBarsPadding()
-                        .fillMaxWidth()
-                        .background(scheme.inverseSurface.copy(alpha = 0.88f))
-                        .padding(Space.lg),
-                )
-            }
-        }
-    }
 }

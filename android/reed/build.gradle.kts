@@ -54,7 +54,14 @@ dependencies {
     implementation("androidx.webkit:webkit:1.12.1")
 
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-play-services:1.9.0")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-guava:1.9.0")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
+
+    // On-device image OCR (unbundled via Google Play Services) + Gemini Nano multimodal Prompt / Image Description (via AICore).
+    implementation("com.google.android.gms:play-services-mlkit-text-recognition:19.0.2")
+    implementation("com.google.mlkit:genai-prompt:1.0.0")
+    implementation("com.google.mlkit:genai-image-description:1.0.0-beta2")
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")

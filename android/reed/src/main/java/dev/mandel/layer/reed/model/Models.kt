@@ -62,6 +62,19 @@ data class MediaItem(
     val isVideo: Boolean = false,
 )
 
+/**
+ * Cached on-device understanding for a single image URL.
+ * - [ocrText]: null = not yet run; "" = ran and found no text; non-blank = reflowed verbatim text.
+ * - [aiDescription]: null = not yet run; non-blank = Gemini Nano visual explanation.
+ */
+@Immutable
+data class ImageInsight(
+    val url: String,
+    val ocrText: String? = null,
+    val aiDescription: String? = null,
+    val updatedAtMs: Long = 0L,
+)
+
 @Immutable
 data class QuotePost(
     val postKey: String,

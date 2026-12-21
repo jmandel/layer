@@ -18,6 +18,11 @@
             android:name="dev.mandel.layer.namespaces"
             android:value="reed.saved/,reed.position/,reed.mute/,_meta.coll/reed.saved/,_meta.coll/reed.position/,_meta.coll/reed.mute/" />
 
+        <!-- Pre-fetch unbundled Google Play Services Latin OCR model on install. -->
+        <meta-data
+            android:name="com.google.mlkit.vision.DEPENDENCIES"
+            android:value="ocr" />
+
         <activity
             android:name=".MainActivity"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|navigation|uiMode|density|fontScale|locale|layoutDirection"
