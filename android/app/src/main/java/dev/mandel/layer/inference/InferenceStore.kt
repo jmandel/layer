@@ -1,0 +1,567 @@
+package dev.mandel.layer.inference
+
+import android.content.ContentValues
+import android.content.Context
+import android.database.sqlite.SQLiteDatabase
+import android.database.sqlite.SQLiteOpenHelper
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import android.util.Base64
+import dev.mandel.layer.client.inference.CostSource
+import dev.mandel.layer.client.inference.Provider
+import dev.mandel.layer.client.inference.Tier
+import org.json.JSONObject
+import java.io.File
+import java.io.RandomAccessFile
+import java.security.KeyStore
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
+
+data class InferenceGrant(
+    val principal: String,
+    val localAllowed: Boolean,
+    val cloudAllowed: Boolean,
+    val updatedAtMs: Long = 0L,
+)
+
+data class CloudAccount(
+    val id: String,
+    val provider: Provider,
+    val label: String,
+    val secret: String,
+    val meta: JSONObject,
+    val updatedAtMs: Long = 0L,
+)
+
+data class ModelDownloadRecord(
+    val modelId: String,
+    val status: String, // none | downloading | paused | verifying | ready | error
+    val bytesDownloaded: Long,
+    val totalBytes: Long,
+    val etag: String?,
+    val error: String?,
+    val updatedAtMs: Long,
+)
+
+data class UsageRecord(
+    val id: Long,
+    val tsMs: Long,
+    val principal: String,
+    val provider: Provider,
+    val modelId: String,
+    val inputTokens: Long?,
+    val outputTokens: Long?,
+    val costMicrosUsd: Long?,
+    val costSource: CostSource,
+    val outcome: String,
+)
+
+/**
+ * Multi-process safe SQLite WAL store for Layer's inference settings, grants, accounts,
+ * download state, and metadata-only usage log.
+ *
+ * Completely independent from Go `Layer.node` / `LayerProvider` locks (§12).
+ * Cloud secrets (OpenRouter key, OpenAI API key, ChatGPT OAuth tokens) are encrypted at rest
+ * with an Android Keystore AES-256-GCM key (`setUserAuthenticationRequired(false)`) so approved
+ * apps invoke Layer smoothly without biometric nags.
+ */
+class InferenceStore(context: Context) {
+    private val appContext = context.applicationContext
+    private val helper = DbHelper(appContext)
+
+    internal fun lockDir(): File = File(appContext.noBackupFilesDir, "inference").apply { mkdirs() }
+
+    // ---- Grants (per-device, never synced) ----
+
+    fun getGrant(principal: String): InferenceGrant {
+        if (principal == appContext.packageName) {
+            return InferenceGrant(principal, localAllowed = true, cloudAllowed = true)
+        }
+        val db = helper.readableDatabase
+        db.rawQuery(
+            "SELECT local_allowed, cloud_allowed, updated_at_ms FROM grants WHERE principal = ?",
+            arrayOf(principal),
+        ).use { c ->
+            if (c.moveToFirst()) {
+                val local = c.getInt(0) != 0
+                val cloud = c.getInt(1) != 0 && !isCloudProhibited(principal)
+                return InferenceGrant(principal, localAllowed = local, cloudAllowed = cloud, updatedAtMs = c.getLong(2))
+            }
+        }
+        return InferenceGrant(principal, localAllowed = false, cloudAllowed = false)
+    }
+
+    fun listGrants(): List<InferenceGrant> {
+        val db = helper.readableDatabase
+        val out = ArrayList<InferenceGrant>()
+        db.rawQuery(
+            "SELECT principal, local_allowed, cloud_allowed, updated_at_ms FROM grants ORDER BY principal ASC",
+            null,
+        ).use { c ->
+            while (c.moveToNext()) {
+                val p = c.getString(0)
+                out += InferenceGrant(
+                    principal = p,
+                    localAllowed = c.getInt(1) != 0,
+                    cloudAllowed = c.getInt(2) != 0 && !isCloudProhibited(p),
+                    updatedAtMs = c.getLong(3),
+                )
+            }
+        }
+        return out
+    }
+
+    fun setGrant(principal: String, localAllowed: Boolean, cloudAllowed: Boolean) {
+        val effectiveCloud = cloudAllowed && !isCloudProhibited(principal)
+        val db = helper.writableDatabase
+        val cv = ContentValues().apply {
+            put("principal", principal)
+            put("local_allowed", if (localAllowed) 1 else 0)
+            put("cloud_allowed", if (effectiveCloud) 1 else 0)
+            put("updated_at_ms", System.currentTimeMillis())
+        }
+        db.insertWithOnConflict("grants", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+    }
+
+    // ---- Cloud Accounts (Keystore AES-256-GCM encrypted at rest) ----
+
+    fun getAccount(id: String): CloudAccount? {
+        val db = helper.readableDatabase
+        db.rawQuery(
+            "SELECT id, provider, label, secret_enc, meta_json, updated_at_ms FROM accounts WHERE id = ?",
+            arrayOf(id),
+        ).use { c ->
+            if (!c.moveToFirst()) return null
+            return decodeAccountRow(c)
+        }
+    }
+
+    fun listAccounts(): List<CloudAccount> {
+        val db = helper.readableDatabase
+        val out = ArrayList<CloudAccount>()
+        db.rawQuery(
+            "SELECT id, provider, label, secret_enc, meta_json, updated_at_ms FROM accounts ORDER BY id ASC",
+            null,
+        ).use { c ->
+            while (c.moveToNext()) {
+                decodeAccountRow(c)?.let(out::add)
+            }
+        }
+        return out
+    }
+
+    fun saveAccount(id: String, provider: Provider, label: String, secret: String, meta: JSONObject = JSONObject()) {
+        val enc = KeystoreCrypto.encrypt(appContext, secret)
+        val db = helper.writableDatabase
+        val cv = ContentValues().apply {
+            put("id", id)
+            put("provider", provider.wire)
+            put("label", label)
+            put("secret_enc", enc)
+            put("meta_json", meta.toString())
+            put("updated_at_ms", System.currentTimeMillis())
+        }
+        db.insertWithOnConflict("accounts", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+    }
+
+    /**
+     * Atomically updates ONLY `meta_json` and `updated_at_ms` without reading or touching `secret_enc`.
+     * Prevents UI metadata edits (like model selection or ZDR toggle) from clobbering concurrent
+     * OAuth refresh-token rotations happening in `:inference`.
+     */
+    fun updateAccountMeta(id: String, meta: JSONObject): Boolean {
+        val db = helper.writableDatabase
+        val cv = ContentValues().apply {
+            put("meta_json", meta.toString())
+            put("updated_at_ms", System.currentTimeMillis())
+        }
+        return db.update("accounts", cv, "id = ?", arrayOf(id)) > 0
+    }
+
+    /**
+     * Atomically updates an existing account's encrypted secret ONLY if the row still exists and its
+     * `updated_at_ms` matches [expectedUpdatedAtMs]. Never resurrects deleted accounts.
+     */
+    fun updateAccountSecretIfUnchanged(
+        id: String,
+        expectedUpdatedAtMs: Long,
+        newSecret: JSONObject,
+        newUpdatedAtMs: Long = System.currentTimeMillis(),
+    ): Boolean = updateAccountSecretIfUnchanged(
+        id = id,
+        expectedUpdatedAtMs = expectedUpdatedAtMs,
+        newSecret = newSecret.toString(),
+        newUpdatedAtMs = newUpdatedAtMs,
+    )
+
+    fun updateAccountSecretIfUnchanged(
+        id: String,
+        expectedUpdatedAtMs: Long,
+        newSecret: String,
+        newUpdatedAtMs: Long = System.currentTimeMillis(),
+        newLabel: String? = null,
+        metaPatch: ((JSONObject) -> Unit)? = null,
+    ): Boolean {
+        val enc = KeystoreCrypto.encrypt(appContext, newSecret)
+        val db = helper.writableDatabase
+        db.beginTransaction()
+        try {
+            var curMetaJson: String? = null
+            var matched = false
+            db.rawQuery(
+                "SELECT meta_json, updated_at_ms FROM accounts WHERE id = ?",
+                arrayOf(id),
+            ).use { c ->
+                if (c.moveToFirst() && c.getLong(1) == expectedUpdatedAtMs) {
+                    curMetaJson = c.getString(0)
+                    matched = true
+                }
+            }
+            if (!matched) return false
+
+            val cv = ContentValues().apply {
+                put("secret_enc", enc)
+                put("updated_at_ms", newUpdatedAtMs)
+                if (newLabel != null) put("label", newLabel)
+                if (metaPatch != null) {
+                    val meta = runCatching { JSONObject(curMetaJson ?: "{}") }.getOrDefault(JSONObject())
+                    metaPatch(meta)
+                    put("meta_json", meta.toString())
+                }
+            }
+            val updated = db.update(
+                "accounts",
+                cv,
+                "id = ? AND updated_at_ms = ?",
+                arrayOf(id, expectedUpdatedAtMs.toString()),
+            )
+            if (updated > 0) {
+                db.setTransactionSuccessful()
+                return true
+            }
+            return false
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    fun deleteAccount(id: String) {
+        helper.writableDatabase.delete("accounts", "id = ?", arrayOf(id))
+    }
+
+    private fun decodeAccountRow(c: android.database.Cursor): CloudAccount? {
+        val secret = runCatching { KeystoreCrypto.decrypt(c.getString(3)) }.getOrNull() ?: return null
+        val meta = runCatching { JSONObject(c.getString(4) ?: "{}") }.getOrDefault(JSONObject())
+        return CloudAccount(
+            id = c.getString(0),
+            provider = Provider.fromWire(c.getString(1)),
+            label = c.getString(2),
+            secret = secret,
+            meta = meta,
+            updatedAtMs = c.getLong(5),
+        )
+    }
+
+    // ---- Tier defaults & key-value settings ----
+
+    fun getDefaultProfile(tier: Tier): String? = getSetting("default:${tier.wire}")
+
+    fun setDefaultProfile(tier: Tier, profileId: String?) = setSetting("default:${tier.wire}", profileId)
+
+    fun getSetting(key: String): String? {
+        val db = helper.readableDatabase
+        db.rawQuery("SELECT value FROM settings WHERE key = ?", arrayOf(key)).use { c ->
+            return if (c.moveToFirst()) c.getString(0) else null
+        }
+    }
+
+    fun setSetting(key: String, value: String?) {
+        val db = helper.writableDatabase
+        if (value == null) {
+            db.delete("settings", "key = ?", arrayOf(key))
+        } else {
+            val cv = ContentValues().apply {
+                put("key", key)
+                put("value", value)
+            }
+            db.insertWithOnConflict("settings", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+        }
+    }
+
+    // ---- Local model download state ----
+
+    fun getDownloadState(modelId: String): ModelDownloadRecord? {
+        val db = helper.readableDatabase
+        db.rawQuery(
+            "SELECT model_id, status, bytes_downloaded, total_bytes, etag, error, updated_at_ms FROM model_downloads WHERE model_id = ?",
+            arrayOf(modelId),
+        ).use { c ->
+            if (!c.moveToFirst()) return null
+            return ModelDownloadRecord(
+                modelId = c.getString(0),
+                status = c.getString(1),
+                bytesDownloaded = c.getLong(2),
+                totalBytes = c.getLong(3),
+                etag = if (c.isNull(4)) null else c.getString(4),
+                error = if (c.isNull(5)) null else c.getString(5),
+                updatedAtMs = c.getLong(6),
+            )
+        }
+    }
+
+    fun listDownloadStates(): Map<String, ModelDownloadRecord> {
+        val db = helper.readableDatabase
+        val out = LinkedHashMap<String, ModelDownloadRecord>()
+        db.rawQuery(
+            "SELECT model_id, status, bytes_downloaded, total_bytes, etag, error, updated_at_ms FROM model_downloads",
+            null,
+        ).use { c ->
+            while (c.moveToNext()) {
+                val r = ModelDownloadRecord(
+                    modelId = c.getString(0),
+                    status = c.getString(1),
+                    bytesDownloaded = c.getLong(2),
+                    totalBytes = c.getLong(3),
+                    etag = if (c.isNull(4)) null else c.getString(4),
+                    error = if (c.isNull(5)) null else c.getString(5),
+                    updatedAtMs = c.getLong(6),
+                )
+                out[r.modelId] = r
+            }
+        }
+        return out
+    }
+
+    fun saveDownloadState(record: ModelDownloadRecord) {
+        val db = helper.writableDatabase
+        val cv = ContentValues().apply {
+            put("model_id", record.modelId)
+            put("status", record.status)
+            put("bytes_downloaded", record.bytesDownloaded)
+            put("total_bytes", record.totalBytes)
+            if (record.etag != null) put("etag", record.etag) else putNull("etag")
+            if (record.error != null) put("error", record.error) else putNull("error")
+            put("updated_at_ms", record.updatedAtMs)
+        }
+        db.insertWithOnConflict("model_downloads", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+    }
+
+    fun deleteDownloadState(modelId: String) {
+        helper.writableDatabase.delete("model_downloads", "model_id = ?", arrayOf(modelId))
+    }
+
+    // ---- Metadata-only usage log (never logs prompts, images, or completions) ----
+
+    fun logUsage(
+        principal: String,
+        provider: Provider,
+        modelId: String,
+        inputTokens: Long?,
+        outputTokens: Long?,
+        costMicrosUsd: Long?,
+        costSource: CostSource,
+        outcome: String,
+    ) {
+        val db = helper.writableDatabase
+        val cv = ContentValues().apply {
+            put("ts_ms", System.currentTimeMillis())
+            put("principal", principal)
+            put("provider", provider.wire)
+            put("model_id", modelId)
+            if (inputTokens != null) put("input_tokens", inputTokens) else putNull("input_tokens")
+            if (outputTokens != null) put("output_tokens", outputTokens) else putNull("output_tokens")
+            if (costMicrosUsd != null) put("cost_micros", costMicrosUsd) else putNull("cost_micros")
+            put("cost_source", costSource.wire)
+            put("outcome", outcome)
+        }
+        db.beginTransaction()
+        try {
+            db.insert("usage_log", null, cv)
+            // Trim to most recent 500 metadata entries.
+            db.execSQL("DELETE FROM usage_log WHERE id NOT IN (SELECT id FROM usage_log ORDER BY id DESC LIMIT 500)")
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    fun recentUsage(limit: Int = 50): List<UsageRecord> {
+        val db = helper.readableDatabase
+        val out = ArrayList<UsageRecord>()
+        db.rawQuery(
+            "SELECT id, ts_ms, principal, provider, model_id, input_tokens, output_tokens, cost_micros, cost_source, outcome FROM usage_log ORDER BY id DESC LIMIT ?",
+            arrayOf(limit.toString()),
+        ).use { c ->
+            while (c.moveToNext()) {
+                out += UsageRecord(
+                    id = c.getLong(0),
+                    tsMs = c.getLong(1),
+                    principal = c.getString(2),
+                    provider = Provider.fromWire(c.getString(3)),
+                    modelId = c.getString(4),
+                    inputTokens = if (c.isNull(5)) null else c.getLong(5),
+                    outputTokens = if (c.isNull(6)) null else c.getLong(6),
+                    costMicrosUsd = if (c.isNull(7)) null else c.getLong(7),
+                    costSource = CostSource.fromWire(c.getString(8)),
+                    outcome = c.getString(9),
+                )
+            }
+        }
+        return out
+    }
+
+    private class DbHelper(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, DB_VERSION) {
+        override fun onConfigure(db: SQLiteDatabase) {
+            super.onConfigure(db)
+            db.enableWriteAheadLogging()
+            db.rawQuery("PRAGMA busy_timeout = 5000", null).use { it.moveToFirst() }
+        }
+
+        override fun onCreate(db: SQLiteDatabase) {
+            db.execSQL(
+                """
+                CREATE TABLE grants (
+                    principal TEXT PRIMARY KEY,
+                    local_allowed INTEGER NOT NULL,
+                    cloud_allowed INTEGER NOT NULL,
+                    updated_at_ms INTEGER NOT NULL
+                )
+                """.trimIndent(),
+            )
+            db.execSQL(
+                """
+                CREATE TABLE accounts (
+                    id TEXT PRIMARY KEY,
+                    provider TEXT NOT NULL,
+                    label TEXT NOT NULL,
+                    secret_enc TEXT NOT NULL,
+                    meta_json TEXT NOT NULL,
+                    updated_at_ms INTEGER NOT NULL
+                )
+                """.trimIndent(),
+            )
+            db.execSQL(
+                """
+                CREATE TABLE settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                )
+                """.trimIndent(),
+            )
+            db.execSQL(
+                """
+                CREATE TABLE model_downloads (
+                    model_id TEXT PRIMARY KEY,
+                    status TEXT NOT NULL,
+                    bytes_downloaded INTEGER NOT NULL,
+                    total_bytes INTEGER NOT NULL,
+                    etag TEXT,
+                    error TEXT,
+                    updated_at_ms INTEGER NOT NULL
+                )
+                """.trimIndent(),
+            )
+            db.execSQL(
+                """
+                CREATE TABLE usage_log (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ts_ms INTEGER NOT NULL,
+                    principal TEXT NOT NULL,
+                    provider TEXT NOT NULL,
+                    model_id TEXT NOT NULL,
+                    input_tokens INTEGER,
+                    output_tokens INTEGER,
+                    cost_micros INTEGER,
+                    cost_source TEXT NOT NULL,
+                    outcome TEXT NOT NULL
+                )
+                """.trimIndent(),
+            )
+        }
+
+        override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+    }
+
+    companion object {
+        private const val DB_NAME = "layer_inference.db"
+        private const val DB_VERSION = 1
+
+        const val ACCOUNT_OPENROUTER = "openrouter"
+        const val ACCOUNT_OPENAI_API = "openai_api"
+        const val ACCOUNT_CHATGPT = "chatgpt"
+
+        /** Pass and Codes are permanently prohibited from cloud inference inside Layer. */
+        val CLOUD_PROHIBITED_PACKAGES = setOf(
+            "dev.mandel.layer.pass",
+            "dev.mandel.layer.totp",
+        )
+
+        fun isCloudProhibited(principal: String): Boolean = principal in CLOUD_PROHIBITED_PACKAGES
+    }
+}
+
+private object KeystoreCrypto {
+    private const val ALIAS = "layer_inference_aes_v1"
+    private const val PROVIDER = "AndroidKeyStore"
+    private const val TRANSFORMATION = "AES/GCM/NoPadding"
+    private val KEY_LOCK = Any()
+
+    private fun getKeyOrNull(): SecretKey? {
+        val ks = KeyStore.getInstance(PROVIDER).apply { load(null) }
+        return ks.getKey(ALIAS, null) as? SecretKey
+    }
+
+    private fun getOrCreateKey(context: Context): SecretKey {
+        getKeyOrNull()?.let { return it }
+        synchronized(KEY_LOCK) {
+            getKeyOrNull()?.let { return it }
+            val lockFile = File(context.noBackupFilesDir, "inference/.keystore.lock").apply {
+                parentFile?.mkdirs()
+            }
+            RandomAccessFile(lockFile, "rw").use { raf ->
+                raf.channel.lock().use {
+                    getKeyOrNull()?.let { return it }
+                    val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, PROVIDER)
+                    val spec = KeyGenParameterSpec.Builder(
+                        ALIAS,
+                        KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
+                    )
+                        .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                        .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                        .setKeySize(256)
+                        .setUserAuthenticationRequired(false)
+                        .build()
+                    gen.init(spec)
+                    return gen.generateKey()
+                }
+            }
+        }
+    }
+
+    fun encrypt(context: Context, plaintext: String): String {
+        val cipher = Cipher.getInstance(TRANSFORMATION)
+        cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey(context))
+        val iv = cipher.iv
+        val ct = cipher.doFinal(plaintext.toByteArray(Charsets.UTF_8))
+        val combined = ByteArray(1 + iv.size + ct.size)
+        combined[0] = iv.size.toByte()
+        System.arraycopy(iv, 0, combined, 1, iv.size)
+        System.arraycopy(ct, 0, combined, 1 + iv.size, ct.size)
+        return Base64.encodeToString(combined, Base64.NO_WRAP)
+    }
+
+    fun decrypt(encoded: String): String {
+        val key = getKeyOrNull() ?: throw IllegalStateException("Keystore AES key is not present.")
+        val raw = Base64.decode(encoded, Base64.NO_WRAP)
+        require(raw.size > 2) { "Malformed encrypted payload." }
+        val ivLen = raw[0].toInt() and 0xff
+        require(ivLen > 0 && raw.size > 1 + ivLen) { "Malformed IV length." }
+        val iv = raw.copyOfRange(1, 1 + ivLen)
+        val ct = raw.copyOfRange(1 + ivLen, raw.size)
+        val cipher = Cipher.getInstance(TRANSFORMATION)
+        cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, iv))
+        return String(cipher.doFinal(ct), Charsets.UTF_8)
+    }
+}

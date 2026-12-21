@@ -1,5 +1,7 @@
 package dev.mandel.layer.reed
 
+import dev.mandel.layer.client.inference.Capabilities
+import dev.mandel.layer.client.inference.Profile
 import dev.mandel.layer.reed.ai.AiDescribeState
 import dev.mandel.layer.reed.ai.ImageReaderEngine
 import dev.mandel.layer.reed.db.ReedRepository
@@ -104,6 +106,12 @@ class ReedController(
     private val _aiDescribeStates = MutableStateFlow<Map<String, AiDescribeState>>(emptyMap())
     val aiDescribeStates: StateFlow<Map<String, AiDescribeState>> = _aiDescribeStates.asStateFlow()
 
+    private val _layerAiCaps = MutableStateFlow<Capabilities?>(null)
+    val layerAiCaps: StateFlow<Capabilities?> = _layerAiCaps.asStateFlow()
+
+    private val _selectedAiProfileId = MutableStateFlow<String?>(null) // null = auto (Layer local Gemma -> Gemini Nano)
+    val selectedAiProfileId: StateFlow<String?> = _selectedAiProfileId.asStateFlow()
+
     private val _readerFontStep = MutableStateFlow(1)
     val readerFontStep: StateFlow<Int> = _readerFontStep.asStateFlow()
 
@@ -174,28 +182,78 @@ class ReedController(
         }
     }
 
+    fun refreshLayerAiCapabilities() {
+        val engine = imageReader ?: return
+        scope.launch {
+            _layerAiCaps.value = engine.probeLayerCapabilities()
+        }
+    }
+
+    fun selectAiProfile(profileId: String?) {
+        // Never persist a cloud profile as sticky auto-selection across images (design §2 & §5).
+        if (profileId == null || profileId == GEMINI_NANO_PROFILE_ID) {
+            _selectedAiProfileId.value = profileId
+            return
+        }
+        val match = _layerAiCaps.value?.profiles?.firstOrNull { it.id == profileId }
+        if (match != null && match.local) {
+            _selectedAiProfileId.value = profileId
+        }
+    }
+
     fun requestAiDescription(
         url: String,
         postContext: String? = null,
         allowDownload: Boolean = false,
         force: Boolean = false,
+        explicitProfileId: String? = null,
     ) {
         val engine = imageReader ?: return
         if (url.isBlank()) return
-        if (!force && !repo.getImageInsight(url)?.aiDescription.isNullOrBlank()) return
-        if (aiJobs[url]?.isActive == true) return
+        if (!force && explicitProfileId == null && !repo.getImageInsight(url)?.aiDescription.isNullOrBlank()) return
+        if (force || explicitProfileId != null) {
+            aiJobs.remove(url)?.cancel()
+        } else if (aiJobs[url]?.isActive == true) {
+            return
+        }
         val job = scope.launch {
             hydrated.await()
             try {
-                // If OCR is already running for this image, wait briefly so Gemini Nano receives the extracted text.
+                // If OCR is already running for this image, wait briefly so the vision model receives extracted text.
                 ocrJobs[url]?.join()
                 val ocrText = repo.getImageInsight(url)?.ocrText
-                engine.describeUrl(
-                    imageUrl = url,
-                    ocrText = ocrText,
-                    postContext = postContext,
-                    allowDownload = allowDownload,
-                ).collect { state ->
+
+                // Refresh Layer capabilities if not yet known (or when user explicitly switched).
+                val caps = if (_layerAiCaps.value == null || explicitProfileId != null) {
+                    engine.probeLayerCapabilities().also { _layerAiCaps.value = it }
+                } else {
+                    _layerAiCaps.value
+                }
+
+                val route = resolveAiRoute(
+                    caps = caps,
+                    selectedLocalProfileId = _selectedAiProfileId.value,
+                    explicitProfileId = explicitProfileId,
+                )
+
+                val flow = if (route.profile != null) {
+                    engine.describeViaLayer(
+                        imageUrl = url,
+                        profile = route.profile,
+                        ocrText = ocrText,
+                        postContext = postContext,
+                        allowCloud = route.allowCloud,
+                    )
+                } else {
+                    engine.describeUrl(
+                        imageUrl = url,
+                        ocrText = ocrText,
+                        postContext = postContext,
+                        allowDownload = allowDownload,
+                    )
+                }
+
+                flow.collect { state ->
                     _aiDescribeStates.update { it + (url to state) }
                     if (state is AiDescribeState.Ready) {
                         repo.saveImageInsight(url = url, aiDescription = state.text)
@@ -211,10 +269,66 @@ class ReedController(
     fun cancelAiDescription(url: String) {
         aiJobs.remove(url)?.cancel()
         val prev = _aiDescribeStates.value[url]
-        val backend = (prev as? AiDescribeState.Downloading)?.backend
-            ?: (prev as? AiDescribeState.Downloadable)?.backend
-            ?: dev.mandel.layer.reed.ai.AiBackend.PROMPT
-        _aiDescribeStates.update { it + (url to AiDescribeState.Downloadable(backend)) }
+        when {
+            prev is AiDescribeState.Downloading && prev.backend != dev.mandel.layer.reed.ai.AiBackend.LAYER -> {
+                _aiDescribeStates.update { it + (url to AiDescribeState.Downloadable(prev.backend)) }
+            }
+            prev is AiDescribeState.Downloadable && prev.backend != dev.mandel.layer.reed.ai.AiBackend.LAYER -> Unit
+            prev is AiDescribeState.Ready -> Unit
+            else -> {
+                // For Layer inference or active generation cancellation, clear cleanly without resetting to Gemini Nano Downloadable.
+                _aiDescribeStates.update { it - url }
+            }
+        }
+    }
+
+    internal data class ResolvedAiRoute(
+        val profile: Profile?,
+        val allowCloud: Boolean,
+    )
+
+    companion object {
+        const val GEMINI_NANO_PROFILE_ID = "builtin:gemini-nano"
+
+        /**
+         * Resolves the AI profile for an image explanation request.
+         *
+         * - When [explicitProfileId] is null (automatic trigger on opening an image), selection
+         *   MUST stay strictly on-device (`profile.local == true`, `allowCloud = false`) or fall
+         *   back to standalone Gemini Nano (`profile == null`).
+         * - Only an explicit user tap ([explicitProfileId] pointing to a cloud profile) may use
+         *   `allowCloud = true`.
+         */
+        internal fun resolveAiRoute(
+            caps: Capabilities?,
+            selectedLocalProfileId: String?,
+            explicitProfileId: String?,
+        ): ResolvedAiRoute {
+            if (explicitProfileId != null) {
+                if (explicitProfileId == GEMINI_NANO_PROFILE_ID) {
+                    return ResolvedAiRoute(profile = null, allowCloud = false)
+                }
+                val match = caps?.profiles?.firstOrNull { it.id == explicitProfileId }
+                return if (match != null) {
+                    ResolvedAiRoute(profile = match, allowCloud = !match.local)
+                } else {
+                    ResolvedAiRoute(profile = null, allowCloud = false)
+                }
+            }
+
+            // Auto-selection: strictly local-only.
+            if (selectedLocalProfileId == GEMINI_NANO_PROFILE_ID) {
+                return ResolvedAiRoute(profile = null, allowCloud = false)
+            }
+            if (caps != null && caps.localGranted) {
+                val preferredLocal = selectedLocalProfileId?.let { id ->
+                    caps.profiles.firstOrNull { it.id == id && it.local }
+                }
+                val fallbackLocal = caps.profiles.firstOrNull { it.local }
+                return ResolvedAiRoute(profile = preferredLocal ?: fallbackLocal, allowCloud = false)
+            }
+            return ResolvedAiRoute(profile = null, allowCloud = false)
+        }
     }
 
     fun showXOverlay(title: String, useRoute: Boolean = false) {

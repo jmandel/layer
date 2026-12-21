@@ -1,5 +1,17 @@
 import com.android.build.api.dsl.ApplicationExtension
 
+buildscript {
+    repositories {
+        google()
+        mavenCentral()
+    }
+    dependencies {
+        // litertlm-android:0.21.0 ships Java 25 (classfile major 69) bytecode;
+        // R8 8.13+ supports classfile major version 69 while remaining compatible with AGP 8.5.2.
+        classpath("com.android.tools:r8:8.13.25")
+    }
+}
+
 plugins {
     id("com.android.application") version "8.5.2" apply false
     id("com.android.library") version "8.5.2" apply false

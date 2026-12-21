@@ -90,6 +90,7 @@ import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -175,6 +176,8 @@ fun ReedAppUi(
         val ocrInFlight by controller.ocrInFlight.collectAsState()
         val ocrErrors by controller.ocrErrors.collectAsState()
         val aiStates by controller.aiDescribeStates.collectAsState()
+        val layerAiCaps by controller.layerAiCaps.collectAsState()
+        val selectedAiProfileId by controller.selectedAiProfileId.collectAsState()
         val readerFontStep by controller.readerFontStep.collectAsState()
 
         var tab by rememberSaveable { mutableStateOf(ReedTab.FEED) }
@@ -696,11 +699,15 @@ fun ReedAppUi(
                     ocrInFlight = ocrInFlight,
                     ocrErrors = ocrErrors,
                     aiStates = aiStates,
+                    layerAiCaps = layerAiCaps,
+                    selectedAiProfileId = selectedAiProfileId,
                     fontStep = readerFontStep,
+                    onRefreshLayerCaps = { controller.refreshLayerAiCapabilities() },
                     onRequestOcr = { urls, force -> controller.requestOcr(urls, force) },
-                    onRequestAi = { url, postCtx, allowDownload, force ->
-                        controller.requestAiDescription(url, postCtx, allowDownload, force)
+                    onRequestAi = { url, postCtx, allowDownload, force, profileId ->
+                        controller.requestAiDescription(url, postCtx, allowDownload, force, profileId)
                     },
+                    onSelectAiProfile = { controller.selectAiProfile(it) },
                     onCancelAi = { url -> controller.cancelAiDescription(url) },
                     onCycleFontStep = { controller.cycleReaderFontStep() },
                     onShowMessage = { msg -> uiScope.launch { snackbar.showSnackbar(msg) } },
@@ -1076,6 +1083,7 @@ private fun FeedList(
                 },
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center,
             )
             if (!hasAnyAccount) {
                 Spacer(Modifier.height(Space.xl))
@@ -1264,6 +1272,7 @@ private fun SavedList(
                 text = if (query.isBlank()) "Bookmark posts from Bluesky or X to read offline." else "No saved posts match \"$query\".",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center,
             )
         }
         return

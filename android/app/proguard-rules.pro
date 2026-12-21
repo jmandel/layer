@@ -22,3 +22,27 @@
 -keep class dev.mandel.layer.remote.RemoteDoorTileService { *; }
 -keep class dev.mandel.layer.remote.PairingNotificationReceiver { *; }
 -keep class dev.mandel.layer.NightlyReceiver { *; }
+-keep class dev.mandel.layer.inference.InferenceService { *; }
+-keep class dev.mandel.layer.inference.ui.AiModelsActivity { *; }
+-keep class dev.mandel.layer.inference.ui.OpenRouterAuthCallbackActivity { *; }
+
+# Shared inference AIDL interfaces & stubs.
+-keep class dev.mandel.layer.client.inference.ILayerInference { *; }
+-keep class dev.mandel.layer.client.inference.ILayerInference$** { *; }
+-keep class dev.mandel.layer.client.inference.IInferenceCallback { *; }
+-keep class dev.mandel.layer.client.inference.IInferenceCallback$** { *; }
+
+# LiteRT-LM & LiteRT JNI callbacks (FindClass / GetMethodID from liblitertlm_jni.so).
+-keepattributes Signature,InnerClasses,EnclosingMethod
+-keep class com.google.ai.edge.litertlm.** { *; }
+-keep class com.google.ai.edge.litert.** { *; }
+-keep class com.google.gson.** { *; }
+-dontwarn com.google.ai.edge.litertlm.**
+-dontwarn com.google.ai.edge.litert.**
+-dontwarn com.google.gson.**
+
+# OkHttp optional platform TLS providers not present on Android.
+-dontwarn org.conscrypt.**
+-dontwarn org.bouncycastle.**
+-dontwarn org.openjsse.**
+-dontwarn javax.annotation.**

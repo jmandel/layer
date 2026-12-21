@@ -84,6 +84,38 @@
             android:exported="true"
             android:permission="dev.mandel.layer.ACCESS" />
 
+        <!-- Shared on-device (Gemma 4 / LiteRT-LM) & cloud (OpenRouter / ChatGPT / OpenAI) inference broker.
+             Isolated into :inference so multi-GB model memory and native crashes never impact vaults or sync (§12). -->
+        <service
+            android:name=".inference.InferenceService"
+            android:exported="true"
+            android:process=":inference"
+            android:permission="dev.mandel.layer.ACCESS" />
+
+        <!-- AI & Models manager (protected by Layer signature permission). -->
+        <activity
+            android:name=".inference.ui.AiModelsActivity"
+            android:exported="true"
+            android:label="AI &amp; Models"
+            android:launchMode="singleTop"
+            android:permission="dev.mandel.layer.ACCESS"
+            android:theme="@style/LayerNoBar" />
+
+        <!-- Narrow BROWSABLE trampoline for OpenRouter OAuth PKCE callback (layer://auth/openrouter). -->
+        <activity
+            android:name=".inference.ui.OpenRouterAuthCallbackActivity"
+            android:excludeFromRecents="true"
+            android:exported="true"
+            android:noHistory="true"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar">
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="layer" android:host="auth" android:path="/openrouter" />
+            </intent-filter>
+        </activity>
+
         <service
             android:name=".BtSyncService"
             android:exported="false"

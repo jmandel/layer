@@ -8,7 +8,13 @@ android {
     namespace = "dev.mandel.layer.client"
     compileSdk = 35
     buildToolsVersion = "35.0.0"
-    defaultConfig { minSdk = 29 }
+    defaultConfig {
+        minSdk = 29
+        consumerProguardFiles("consumer-rules.pro")
+    }
+    buildFeatures {
+        aidl = true
+    }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -24,4 +30,5 @@ kotlin {
 dependencies {
     implementation("androidx.lifecycle:lifecycle-common:2.8.6")
     implementation("androidx.core:core-ktx:1.13.1")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
 }

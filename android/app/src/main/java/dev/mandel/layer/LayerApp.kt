@@ -7,6 +7,9 @@ import android.util.Log
 class LayerApp : Application() {
     override fun onCreate() {
         super.onCreate()
+        // Secondary processes (e.g. :inference) must never initialize the Go sync node,
+        // device identity, or periodic sync schedulers (§12 process isolation).
+        if (getProcessName() != packageName) return
         Layer.init(this)
         // No setup screen: the device key is created on first launch. The card
         // is public; it's written to files/card.txt so it can be added on

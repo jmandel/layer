@@ -52,6 +52,22 @@ class ImageCache(
         decodeBounded(bytes, maxDim, Bitmap.Config.ARGB_8888)
     }
 
+    /** Ensures the full-resolution image is cached on disk and returns its [File] for zero-copy FD handoff to Layer. */
+    suspend fun ensureCachedFile(url: String): File? = withContext(Dispatchers.IO) {
+        val fetchUrl = fullResUrl(url)
+        val primary = File(dir, hashKey(fetchUrl))
+        if (primary.exists() && primary.length() > 0L) return@withContext primary
+        val bytes = fetchBytes(fetchUrl)
+        if (bytes != null && primary.exists() && primary.length() > 0L) return@withContext primary
+        if (fetchUrl != url) {
+            val fallback = File(dir, hashKey(url))
+            if (fallback.exists() && fallback.length() > 0L) return@withContext fallback
+            fetchBytes(url)
+            if (fallback.exists() && fallback.length() > 0L) return@withContext fallback
+        }
+        null
+    }
+
     private fun memKey(url: String, maxDim: Int): String = if (maxDim <= 960) url else "$url#$maxDim"
 
     private fun fetchBytes(url: String): ByteArray? {
@@ -66,9 +82,14 @@ class ImageCache(
                     val data = res.body?.bytes() ?: return@use null
                     if (data.size <= 12 * 1024 * 1024) {
                         runCatching {
-                            val tmp = File(dir, "${file.name}.tmp")
-                            tmp.writeBytes(data)
-                            if (!tmp.renameTo(file)) tmp.delete()
+                            val tmp = File.createTempFile("${file.name}.", ".tmp", dir)
+                            try {
+                                tmp.writeBytes(data)
+                                if (!tmp.renameTo(file)) tmp.delete()
+                            } catch (t: Throwable) {
+                                tmp.delete()
+                                throw t
+                            }
                         }
                     }
                     data

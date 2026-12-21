@@ -9,6 +9,8 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.Image
@@ -25,6 +27,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
@@ -41,6 +45,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.selection.DisableSelection
 import androidx.compose.foundation.text.selection.SelectionContainer
@@ -53,7 +58,9 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.VerticalDivider
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
@@ -62,6 +69,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -82,24 +90,39 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import dev.mandel.layer.client.inference.Availability
+import dev.mandel.layer.client.inference.Capabilities
+import dev.mandel.layer.client.inference.LayerInference
+import dev.mandel.layer.client.inference.Profile
+import dev.mandel.layer.client.inference.Provider
 import dev.mandel.layer.design.BusyLine
 import dev.mandel.layer.design.LayerIconButton
 import dev.mandel.layer.design.PillShape
 import dev.mandel.layer.design.Space
 import dev.mandel.layer.design.TileShape
 import dev.mandel.layer.design.TouchMin
+import dev.mandel.layer.reed.ReedController
+import dev.mandel.layer.reed.ai.AiBackend
 import dev.mandel.layer.reed.ai.AiDescribeState
 import dev.mandel.layer.reed.ai.OcrReflow
 import dev.mandel.layer.reed.model.ImageInsight
 import dev.mandel.layer.reed.model.MediaItem
 import dev.mandel.layer.reed.model.Post
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.Locale
 import kotlin.math.abs
 
@@ -169,9 +192,13 @@ fun MediaViewerOverlay(
     ocrInFlight: Set<String>,
     ocrErrors: Map<String, String>,
     aiStates: Map<String, AiDescribeState>,
+    layerAiCaps: Capabilities?,
+    selectedAiProfileId: String?,
     fontStep: Int,
+    onRefreshLayerCaps: () -> Unit,
     onRequestOcr: (List<String>, Boolean) -> Unit,
-    onRequestAi: (url: String, postContext: String?, allowDownload: Boolean, force: Boolean) -> Unit,
+    onRequestAi: (url: String, postContext: String?, allowDownload: Boolean, force: Boolean, explicitProfileId: String?) -> Unit,
+    onSelectAiProfile: (String?) -> Unit,
     onCancelAi: (url: String) -> Unit,
     onCycleFontStep: () -> Unit,
     onShowMessage: (String) -> Unit,
@@ -190,6 +217,52 @@ fun MediaViewerOverlay(
     val pagerState = rememberPagerState(initialPage = initialPage, pageCount = { stills.size })
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
+    // PackageManager IPC stays off the main thread; until it answers we draw the standalone UI (§1, §11).
+    val layerInstalled by produceState(initialValue = false, context) {
+        value = withContext(Dispatchers.IO) { LayerInference.isAvailable(context) }
+    }
+    val layerAi = remember(layerInstalled, layerAiCaps) { LayerAiUi.from(layerInstalled, layerAiCaps) }
+
+    // Refresh Layer inference capabilities whenever the viewer opens so newly connected models appear immediately.
+    LaunchedEffect(target.post.postKey, layerInstalled) {
+        if (layerInstalled) onRefreshLayerCaps()
+    }
+
+    // ...and again whenever we come back from Layer (approval / download / sign-in happen there).
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val latestRefresh by androidx.compose.runtime.rememberUpdatedState(onRefreshLayerCaps)
+    DisposableEffect(lifecycleOwner, layerInstalled) {
+        val lifecycle = lifecycleOwner.lifecycle
+        var skipSyntheticResume = lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                if (skipSyntheticResume) skipSyntheticResume = false
+                else if (layerInstalled) latestRefresh()
+            }
+        }
+        lifecycle.addObserver(observer)
+        onDispose { lifecycle.removeObserver(observer) }
+    }
+
+    // When the user leaves for Layer from an explanation card, retry that image as soon as Layer is ready.
+    var awaitingLayerUrl by remember(target.post.postKey) { mutableStateOf<String?>(null) }
+    LaunchedEffect(layerAi.mode, awaitingLayerUrl) {
+        val url = awaitingLayerUrl ?: return@LaunchedEffect
+        if (layerAi.mode == LayerAiMode.READY) {
+            awaitingLayerUrl = null
+            onRequestAi(url, target.post.text, false, true, null)
+        }
+    }
+    val openLayer: (url: String, requestAccess: Boolean) -> Unit = { url, requestAccess ->
+        awaitingLayerUrl = url
+        val intent = LayerInference(context).settingsIntent()
+            .putExtra(EXTRA_LAYER_REQUESTING_PACKAGE, context.packageName)
+        if (requestAccess) intent.action = ACTION_LAYER_REQUEST_AI_ACCESS
+        runCatching { context.startActivity(intent) }.onFailure {
+            awaitingLayerUrl = null
+            onShowMessage("Couldn't open Layer")
+        }
+    }
 
     // On compact screens, tapping or pinching an interleaved image opens full-screen zoom canvas.
     var zoomModalPage by remember(target.post.postKey) { mutableStateOf<Int?>(null) }
@@ -218,12 +291,12 @@ fun MediaViewerOverlay(
             onRequestOcr(ordered, false)
         }
 
-        // Start Gemini Nano explanation check for active image (never silently downloads models).
+        // Start AI explanation for active image (uses Layer Gemma 4 if ready, else Gemini Nano).
         LaunchedEffect(activeItem.url) {
             val existing = insights[activeItem.url]?.aiDescription
             val aiState = aiStates[activeItem.url]
             if (existing.isNullOrBlank() && aiState == null) {
-                onRequestAi(activeItem.url, target.post.text, false, false)
+                onRequestAi(activeItem.url, target.post.text, false, false, null)
             }
         }
 
@@ -396,12 +469,16 @@ fun MediaViewerOverlay(
                                 ocrInFlight = ocrInFlight,
                                 ocrErrors = ocrErrors,
                                 aiStates = aiStates,
+                                layerAi = layerAi,
+                                selectedAiProfileId = selectedAiProfileId,
                                 fontStep = fontStep,
                                 onSelectPage = { idx -> scope.launch { pagerState.animateScrollToPage(idx) } },
                                 onRetryOcr = { url -> onRequestOcr(listOf(url), true) },
-                                onTriggerAi = { url, allowDownload, force ->
-                                    onRequestAi(url, target.post.text, allowDownload, force)
+                                onTriggerAi = { url, allowDownload, force, profileId ->
+                                    if (profileId != null) onSelectAiProfile(profileId)
+                                    onRequestAi(url, target.post.text, allowDownload, force, profileId)
                                 },
+                                onOpenLayer = openLayer,
                                 onCancelAi = onCancelAi,
                             )
                         }
@@ -417,12 +494,16 @@ fun MediaViewerOverlay(
                         ocrInFlight = ocrInFlight,
                         ocrErrors = ocrErrors,
                         aiStates = aiStates,
+                        layerAi = layerAi,
+                        selectedAiProfileId = selectedAiProfileId,
                         fontStep = fontStep,
                         onOpenZoom = { idx -> zoomModalPage = idx },
                         onRetryOcr = { url -> onRequestOcr(listOf(url), true) },
-                        onTriggerAi = { url, allowDownload, force ->
-                            onRequestAi(url, target.post.text, allowDownload, force)
+                        onTriggerAi = { url, allowDownload, force, profileId ->
+                            if (profileId != null) onSelectAiProfile(profileId)
+                            onRequestAi(url, target.post.text, allowDownload, force, profileId)
                         },
+                        onOpenLayer = openLayer,
                         onCancelAi = onCancelAi,
                         modifier = Modifier
                             .weight(1f)
@@ -542,10 +623,13 @@ private fun InterleavedReaderColumn(
     ocrInFlight: Set<String>,
     ocrErrors: Map<String, String>,
     aiStates: Map<String, AiDescribeState>,
+    layerAi: LayerAiUi,
+    selectedAiProfileId: String?,
     fontStep: Int,
     onOpenZoom: (Int) -> Unit,
     onRetryOcr: (String) -> Unit,
-    onTriggerAi: (url: String, allowDownload: Boolean, force: Boolean) -> Unit,
+    onTriggerAi: (url: String, allowDownload: Boolean, force: Boolean, explicitProfileId: String?) -> Unit,
+    onOpenLayer: (url: String, requestAccess: Boolean) -> Unit,
     onCancelAi: (url: String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -636,21 +720,25 @@ private fun InterleavedReaderColumn(
                             }
                         }
 
-                        // 3. On-device Gemini Nano visual explanation
+                        // 3. Visual explanation (Layer Gemma 4 / OpenRouter / ChatGPT, or standalone Gemini Nano)
                         val cachedDesc = insights[media.url]?.aiDescription
                         val aiState = aiStates[media.url]
                         if (idx == startIndex || !cachedDesc.isNullOrBlank() || aiState != null) {
-                            GeminiNanoCard(
+                            ExplanationCard(
                                 cachedDescription = cachedDesc,
                                 state = aiState,
-                                onDownload = { onTriggerAi(media.url, true, true) },
-                                onRetry = { onTriggerAi(media.url, true, true) },
+                                layerAi = layerAi,
+                                selectedAiProfileId = selectedAiProfileId,
+                                onDownloadNano = { onTriggerAi(media.url, true, true, ReedController.GEMINI_NANO_PROFILE_ID) },
+                                onRetry = { onTriggerAi(media.url, true, true, selectedAiProfileId) },
+                                onPickProfile = { pid -> onTriggerAi(media.url, false, true, pid) },
+                                onOpenLayer = { requestAccess -> onOpenLayer(media.url, requestAccess) },
                                 onCancel = { onCancelAi(media.url) },
                             )
                         } else {
                             DisableSelection {
                                 TextButton(
-                                    onClick = { onTriggerAi(media.url, false, false) },
+                                    onClick = { onTriggerAi(media.url, false, false, null) },
                                     modifier = Modifier.heightIn(min = TouchMin),
                                 ) {
                                     ReedIcon(
@@ -660,7 +748,7 @@ private fun InterleavedReaderColumn(
                                         modifier = Modifier.size(16.dp),
                                     )
                                     Spacer(Modifier.width(Space.xs))
-                                    Text("Explain image ${idx + 1} with Gemini Nano")
+                                    Text("Explain image ${idx + 1}")
                                 }
                             }
                         }
@@ -692,10 +780,13 @@ private fun SplitReaderColumn(
     ocrInFlight: Set<String>,
     ocrErrors: Map<String, String>,
     aiStates: Map<String, AiDescribeState>,
+    layerAi: LayerAiUi,
+    selectedAiProfileId: String?,
     fontStep: Int,
     onSelectPage: (Int) -> Unit,
     onRetryOcr: (String) -> Unit,
-    onTriggerAi: (url: String, allowDownload: Boolean, force: Boolean) -> Unit,
+    onTriggerAi: (url: String, allowDownload: Boolean, force: Boolean, explicitProfileId: String?) -> Unit,
+    onOpenLayer: (url: String, requestAccess: Boolean) -> Unit,
     onCancelAi: (url: String) -> Unit,
 ) {
     val scheme = MaterialTheme.colorScheme
@@ -727,9 +818,10 @@ private fun SplitReaderColumn(
                                     shape = PillShape,
                                     color = if (selected) scheme.secondaryContainer else scheme.surfaceContainerHigh,
                                     modifier = Modifier
+                                        .minimumInteractiveComponentSize()
                                         .heightIn(min = 36.dp)
                                         .clip(PillShape)
-                                        .clickable { onSelectPage(idx) },
+                                        .selectable(selected = selected, role = Role.Tab) { onSelectPage(idx) },
                                 ) {
                                     Box(
                                         modifier = Modifier.padding(horizontal = Space.md, vertical = Space.xs),
@@ -772,11 +864,15 @@ private fun SplitReaderColumn(
                     }
                 }
 
-                GeminiNanoCard(
+                ExplanationCard(
                     cachedDescription = insights[activeItem.url]?.aiDescription,
                     state = aiStates[activeItem.url],
-                    onDownload = { onTriggerAi(activeItem.url, true, true) },
-                    onRetry = { onTriggerAi(activeItem.url, true, true) },
+                    layerAi = layerAi,
+                    selectedAiProfileId = selectedAiProfileId,
+                    onDownloadNano = { onTriggerAi(activeItem.url, true, true, ReedController.GEMINI_NANO_PROFILE_ID) },
+                    onRetry = { onTriggerAi(activeItem.url, true, true, selectedAiProfileId) },
+                    onPickProfile = { pid -> onTriggerAi(activeItem.url, false, true, pid) },
+                    onOpenLayer = { requestAccess -> onOpenLayer(activeItem.url, requestAccess) },
                     onCancel = { onCancelAi(activeItem.url) },
                 )
 
@@ -919,12 +1015,12 @@ private fun OcrSection(
                     horizontalArrangement = Arrangement.spacedBy(Space.sm),
                 ) {
                     Text(
-                        text = error,
+                        text = friendlyOcrError(error),
                         style = MaterialTheme.typography.bodySmall,
                         color = scheme.error,
                         modifier = Modifier.weight(1f),
                     )
-                    TextButton(onClick = onRetry) {
+                    TextButton(onClick = onRetry, modifier = Modifier.heightIn(min = TouchMin)) {
                         Text("Retry")
                     }
                 }
@@ -942,25 +1038,145 @@ private fun OcrSection(
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// Layer AI mode (one derived value used by every explanation surface, §11)
+// ---------------------------------------------------------------------------------------------
+
+/** Mirrors `AiModelsActivity.ACTION_REQUEST_ACCESS` / `EXTRA_REQUESTING_PACKAGE` in Layer. */
+private const val ACTION_LAYER_REQUEST_AI_ACCESS = "dev.mandel.layer.action.REQUEST_AI_ACCESS"
+private const val EXTRA_LAYER_REQUESTING_PACKAGE = "dev.mandel.layer.extra.REQUESTING_PACKAGE"
+
+private enum class LayerAiMode {
+    /** Layer absent, not yet checked, or its inference service didn't answer: standalone Gemini Nano only. */
+    STANDALONE,
+
+    /** Layer is here but hasn't allowed Reed to use AI yet. */
+    NEEDS_APPROVAL,
+
+    /** Reed is allowed, but Layer has no usable model (nothing downloaded / no account connected). */
+    NEEDS_MODEL,
+
+    /** At least one Layer profile can serve Reed right now. */
+    READY,
+}
+
+@Immutable
+private data class LayerAiUi(
+    val mode: LayerAiMode,
+    val profiles: List<Profile>,
+    val modelDownloading: Boolean,
+) {
+    companion object {
+        fun from(installed: Boolean, caps: Capabilities?): LayerAiUi {
+            if (!installed || caps == null) return LayerAiUi(LayerAiMode.STANDALONE, emptyList(), false)
+            val usable = caps.profiles.filter { p ->
+                p.availability == Availability.READY && (if (p.local) caps.localGranted else caps.cloudGranted)
+            }
+            val downloading = caps.models.any { it.provider == Provider.GEMMA && it.availability == Availability.DOWNLOADING }
+            val mode = when {
+                !caps.localGranted && !caps.cloudGranted -> LayerAiMode.NEEDS_APPROVAL
+                usable.isEmpty() -> LayerAiMode.NEEDS_MODEL
+                else -> LayerAiMode.READY
+            }
+            return LayerAiUi(mode, usable, downloading)
+        }
+    }
+}
+
+/** Provenance like "Gemma 4 E2B · On device", "Claude Sonnet 4.6 · OpenRouter", "Gemini Nano · On device". */
+private fun provenanceFor(state: AiDescribeState?, hasCached: Boolean, layerAi: LayerAiUi, selectedId: String?): String {
+    fun layerLabel(route: String): String =
+        if (" · " in route) route
+        else layerAi.profiles.firstOrNull { it.label.startsWith(route) }?.label ?: route
+    return when (state) {
+        is AiDescribeState.Streaming ->
+            if (state.backend == AiBackend.LAYER) layerLabel(state.routeLabel) else state.backend.label
+        is AiDescribeState.Ready ->
+            if (state.backend == AiBackend.LAYER) layerLabel(state.routeLabel) else state.backend.label
+        is AiDescribeState.Downloadable, is AiDescribeState.Downloading -> AiBackend.PROMPT.label
+        else -> when {
+            hasCached -> "Saved explanation"
+            selectedId == ReedController.GEMINI_NANO_PROFILE_ID -> AiBackend.PROMPT.label
+            else -> layerAi.profiles.firstOrNull { it.id == selectedId }?.label ?: "Explanation"
+        }
+    }
+}
+
+/** OCR failures surface ML Kit / decoder exception text; map them to calm copy (§6). */
+private fun friendlyOcrError(raw: String): String {
+    val m = raw.lowercase(Locale.ROOT)
+    return when {
+        "load image" in m || "decode" in m -> "Couldn't load this image to read its text."
+        "unavailable" in m || "download" in m || "module" in m -> "Text recognition isn't ready on this phone yet. Try again in a moment."
+        else -> "Couldn't read the text in this image."
+    }
+}
+
+/** Never show raw exception / HTTP / JSON strings (§6); keep the service's plain-English messages. */
+private fun friendlyAiError(raw: String): String {
+    val m = raw.lowercase(Locale.ROOT)
+    val technical = raw.isBlank() || listOf(
+        "exception", "http", "{", "java.", "kotlin.", "status code", "errno", "stack", "null",
+    ).any { it in m }
+    return when {
+        "429" in m || "rate limit" in m || "quota" in m || "usage limit" in m ->
+            "The provider's usage limit was reached. Try again later or switch models."
+        "unable to resolve" in m || "failed to connect" in m || "timeout" in m || "timed out" in m || "network" in m ->
+            "Couldn't reach the model. Check your connection and try again."
+        technical -> "Couldn't explain this image. Try again or switch models."
+        else -> raw.replace(" → AI & Models", "").trim()
+    }
+}
+
+private fun layerActionLabel(layerAi: LayerAiUi): String = when (layerAi.mode) {
+    LayerAiMode.NEEDS_APPROVAL -> "Allow in Layer"
+    LayerAiMode.NEEDS_MODEL -> if (layerAi.modelDownloading) "Check Layer" else "Set up in Layer"
+    else -> "Open Layer"
+}
+
+// ---------------------------------------------------------------------------------------------
+// Explanation card
+// ---------------------------------------------------------------------------------------------
+
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun GeminiNanoCard(
+private fun ExplanationCard(
     cachedDescription: String?,
     state: AiDescribeState?,
-    onDownload: () -> Unit,
+    layerAi: LayerAiUi,
+    selectedAiProfileId: String?,
+    onDownloadNano: () -> Unit,
     onRetry: () -> Unit,
+    onPickProfile: (String) -> Unit,
+    onOpenLayer: (requestAccess: Boolean) -> Unit,
     onCancel: () -> Unit,
 ) {
-    // If Gemini Nano is permanently unavailable on this device and nothing is cached, stay quiet.
-    if (cachedDescription.isNullOrBlank() && state is AiDescribeState.Unavailable) {
-        return
-    }
+    val layerOffered = layerAi.mode != LayerAiMode.STANDALONE
+    // Standalone and Gemini Nano unsupported: stay completely quiet (§11).
+    if (cachedDescription.isNullOrBlank() && state is AiDescribeState.Unavailable && !layerOffered) return
+
     val scheme = MaterialTheme.colorScheme
-    val headerLabel = when (state) {
-        is AiDescribeState.Streaming -> state.backend.label
-        is AiDescribeState.Ready -> state.backend.label
-        is AiDescribeState.Downloadable -> state.backend.label
-        is AiDescribeState.Downloading -> state.backend.label
-        else -> "Explanation · Gemini Nano"
+    var pickerOpen by remember { mutableStateOf(false) }
+    val nanoId = ReedController.GEMINI_NANO_PROFILE_ID
+    val canSwitch = layerOffered || layerAi.profiles.isNotEmpty()
+    val requestAccess = layerAi.mode == LayerAiMode.NEEDS_APPROVAL
+
+    val displayText = when {
+        state is AiDescribeState.Streaming && state.partialText.isNotBlank() -> state.partialText
+        state is AiDescribeState.Ready && state.text.isNotBlank() -> state.text
+        !cachedDescription.isNullOrBlank() -> cachedDescription
+        else -> null
+    }
+    val provenance = provenanceFor(state, !cachedDescription.isNullOrBlank(), layerAi, selectedAiProfileId)
+
+    // Which chip reads as "current": explicit choice first, else whatever produced the text on screen.
+    val currentId = selectedAiProfileId ?: when (state) {
+        is AiDescribeState.Ready, is AiDescribeState.Streaming -> {
+            val backend = (state as? AiDescribeState.Ready)?.backend ?: (state as AiDescribeState.Streaming).backend
+            if (backend == AiBackend.LAYER) layerAi.profiles.firstOrNull { it.label == provenance }?.id else nanoId
+        }
+        is AiDescribeState.Downloadable, is AiDescribeState.Downloading -> nanoId
+        else -> null
     }
 
     Column(
@@ -968,166 +1184,290 @@ private fun GeminiNanoCard(
             .fillMaxWidth()
             .clip(TileShape)
             .background(scheme.surfaceContainerHigh)
-            .padding(Space.md),
+            .padding(start = Space.md, end = Space.xs, top = Space.xs, bottom = Space.md),
         verticalArrangement = Arrangement.spacedBy(Space.sm),
     ) {
         DisableSelection {
+            // Header: icon + provenance badge, trailing Switch (or Regenerate when nothing to switch to).
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier.fillMaxWidth().heightIn(min = TouchMin),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    ReedIcon(
-                        icon = ReedIcons.Explain,
-                        contentDescription = null,
-                        tint = scheme.primary,
-                        modifier = Modifier.size(16.dp),
-                    )
-                    Spacer(Modifier.width(Space.xs))
-                    Text(
-                        text = "$headerLabel, on device",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = scheme.onSurfaceVariant,
-                    )
-                }
-                if (!cachedDescription.isNullOrBlank() || state is AiDescribeState.Ready) {
-                    Text(
-                        text = "Refresh",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = scheme.primary,
-                        modifier = Modifier
-                            .clip(PillShape)
-                            .clickable { onRetry() }
-                            .padding(horizontal = Space.sm, vertical = Space.xs)
-                            .semantics { contentDescription = "Regenerate on-device explanation" },
-                    )
-                }
-            }
-        }
-
-        val displayText = when {
-            state is AiDescribeState.Streaming && state.partialText.isNotBlank() -> state.partialText
-            state is AiDescribeState.Ready && state.text.isNotBlank() -> state.text
-            !cachedDescription.isNullOrBlank() -> cachedDescription
-            else -> null
-        }
-
-        when {
-            displayText != null -> {
-                Text(
-                    text = displayText,
-                    style = MaterialTheme.typography.bodyMedium.copy(lineHeight = 22.sp),
-                    color = scheme.onSurface,
+                ReedIcon(
+                    icon = ReedIcons.Explain,
+                    contentDescription = null,
+                    tint = scheme.primary,
+                    modifier = Modifier.size(18.dp),
                 )
-            }
-            state is AiDescribeState.Downloadable -> {
-                DisableSelection {
-                    Text(
-                        text = "Download the on-device Gemini Nano assets once to explain charts, diagrams, and photos privately.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = scheme.onSurfaceVariant,
-                    )
-                    FilledTonalButton(
-                        onClick = onDownload,
+                Spacer(Modifier.width(Space.sm))
+                Text(
+                    text = buildAnnotatedString {
+                        val name = provenance.substringBefore(" · ")
+                        val rest = provenance.substringAfter(" · ", missingDelimiterValue = "")
+                        withStyle(SpanStyle(color = scheme.onSurface, fontWeight = FontWeight.Medium)) { append(name) }
+                        if (rest.isNotEmpty()) {
+                            withStyle(SpanStyle(color = scheme.onSurfaceVariant)) { append(" · $rest") }
+                        }
+                    },
+                    style = MaterialTheme.typography.labelLarge,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .weight(1f)
+                        .semantics { contentDescription = "Explained by $provenance" },
+                )
+                if (canSwitch) {
+                    TextButton(
+                        onClick = { pickerOpen = !pickerOpen },
                         modifier = Modifier.heightIn(min = TouchMin),
                     ) {
-                        Text("Download on-device model")
+                        Text(if (pickerOpen) "Done" else "Switch")
                     }
+                } else if (displayText != null && state !is AiDescribeState.Streaming) {
+                    LayerIconButton(
+                        icon = ReedIcons.Refresh,
+                        description = "Regenerate explanation",
+                        tint = scheme.onSurfaceVariant,
+                        onClick = onRetry,
+                    )
                 }
             }
-            state is AiDescribeState.Downloading -> {
-                // Strict §8: NEVER render an indeterminate looping progress bar for a measurable download.
-                var nowMs by remember(state.startedAtMs) { mutableLongStateOf(System.currentTimeMillis()) }
-                LaunchedEffect(state.startedAtMs) {
-                    while (true) {
-                        delay(1000L)
-                        nowMs = System.currentTimeMillis()
-                    }
-                }
-                val elapsedSec = ((nowMs - state.startedAtMs) / 1000L).coerceAtLeast(0L)
-                val stalledSec = ((nowMs - state.lastProgressAtMs) / 1000L).coerceAtLeast(0L)
 
-                DisableSelection {
-                    when {
-                        state.totalBytes > 0L -> {
-                            val pct = (state.bytesDownloaded.toFloat() / state.totalBytes.toFloat()).coerceIn(0f, 1f)
-                            val pctInt = (pct * 100f).toInt()
-                            val suffix = if (stalledSec >= 15L && state.bytesDownloaded < state.totalBytes) {
-                                " · stalled ${stalledSec}s"
-                            } else ""
-                            Text(
-                                text = "Downloading Gemini Nano · ${formatBytes(state.bytesDownloaded)} / ${formatBytes(state.totalBytes)} ($pctInt%)$suffix",
-                                style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
-                                color = scheme.onSurfaceVariant,
-                            )
-                            LinearProgressIndicator(
-                                progress = { pct },
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(4.dp),
-                            )
-                        }
-                        state.bytesDownloaded > 0L -> {
-                            val suffix = if (stalledSec >= 15L) " · stalled ${stalledSec}s" else ""
-                            Text(
-                                text = "Downloading Gemini Nano · ${formatBytes(state.bytesDownloaded)} received$suffix",
-                                style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
-                                color = scheme.onSurfaceVariant,
-                            )
-                        }
-                        else -> {
-                            val msg = if (elapsedSec >= 8L) {
-                                "Waiting for Android AICore to start download (${elapsedSec}s). AICore may require Wi-Fi, charging, or free storage."
-                            } else {
-                                "Requesting download from Android AICore (${elapsedSec}s)…"
-                            }
-                            Text(
-                                text = msg,
-                                style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
-                                color = scheme.onSurfaceVariant,
-                            )
-                        }
+            AnimatedVisibility(
+                visible = pickerOpen && canSwitch,
+                enter = expandVertically(tween(180)) + fadeIn(tween(120)),
+                exit = shrinkVertically(tween(180)) + fadeOut(tween(120)),
+            ) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(Space.sm),
+                    modifier = Modifier.padding(end = Space.sm),
+                ) {
+                    for (prof in layerAi.profiles) {
+                        ModelPickChip(
+                            label = prof.label,
+                            selected = currentId == prof.id,
+                            onClick = {
+                                pickerOpen = false
+                                onPickProfile(prof.id)
+                            },
+                        )
                     }
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.End,
-                    ) {
-                        TextButton(onClick = onCancel, modifier = Modifier.heightIn(min = TouchMin)) {
-                            Text("Cancel")
-                        }
+                    ModelPickChip(
+                        label = AiBackend.PROMPT.label,
+                        selected = currentId == nanoId,
+                        onClick = {
+                            pickerOpen = false
+                            onPickProfile(nanoId)
+                        },
+                    )
+                    if (layerOffered) {
+                        ModelPickChip(
+                            label = when (layerAi.mode) {
+                                LayerAiMode.NEEDS_APPROVAL -> "Use Layer AI…"
+                                LayerAiMode.NEEDS_MODEL -> if (layerAi.modelDownloading) "Gemma 4 downloading in Layer…" else "Get models in Layer…"
+                                else -> "More in Layer…"
+                            },
+                            selected = false,
+                            accent = true,
+                            onClick = {
+                                pickerOpen = false
+                                onOpenLayer(requestAccess)
+                            },
+                        )
                     }
                 }
             }
-            state is AiDescribeState.Error -> {
-                DisableSelection {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(Space.sm),
-                    ) {
+        }
+
+        Column(
+            modifier = Modifier.padding(end = Space.sm),
+            verticalArrangement = Arrangement.spacedBy(Space.sm),
+        ) {
+            when {
+                displayText != null -> {
+                    Text(
+                        text = displayText,
+                        style = MaterialTheme.typography.bodyMedium.copy(lineHeight = 22.sp),
+                        color = scheme.onSurface,
+                    )
+                }
+
+                state is AiDescribeState.Downloadable -> DisableSelection {
+                    Column(verticalArrangement = Arrangement.spacedBy(Space.xs)) {
                         Text(
-                            text = state.message,
+                            text = "Explain charts, diagrams and photos privately with Gemini Nano. " +
+                                "Android downloads it once and keeps it on this phone.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = scheme.onSurfaceVariant,
+                        )
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(Space.sm)) {
+                            FilledTonalButton(onClick = onDownloadNano, modifier = Modifier.heightIn(min = TouchMin)) {
+                                Text("Download Gemini Nano")
+                            }
+                            if (layerAi.mode == LayerAiMode.NEEDS_APPROVAL || layerAi.mode == LayerAiMode.NEEDS_MODEL) {
+                                TextButton(onClick = { onOpenLayer(requestAccess) }, modifier = Modifier.heightIn(min = TouchMin)) {
+                                    Text(if (requestAccess) "Use Layer AI" else layerActionLabel(layerAi))
+                                }
+                            }
+                        }
+                    }
+                }
+
+                state is AiDescribeState.Downloading -> DisableSelection {
+                    NanoDownloadProgress(state = state, onCancel = onCancel)
+                }
+
+                state is AiDescribeState.Error -> DisableSelection {
+                    Column(verticalArrangement = Arrangement.spacedBy(Space.xs)) {
+                        Text(
+                            text = friendlyAiError(state.message),
                             style = MaterialTheme.typography.bodySmall,
                             color = scheme.error,
-                            modifier = Modifier.weight(1f),
                         )
-                        TextButton(onClick = onRetry) {
-                            Text("Retry")
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(Space.sm)) {
+                            if (state.openLayerSettings && layerOffered) {
+                                FilledTonalButton(onClick = { onOpenLayer(requestAccess) }, modifier = Modifier.heightIn(min = TouchMin)) {
+                                    Text(layerActionLabel(layerAi))
+                                }
+                            }
+                            TextButton(onClick = onRetry, modifier = Modifier.heightIn(min = TouchMin)) { Text("Try again") }
+                            if (currentId != nanoId) {
+                                TextButton(onClick = { onPickProfile(nanoId) }, modifier = Modifier.heightIn(min = TouchMin)) {
+                                    Text("Use Gemini Nano")
+                                }
+                            }
                         }
                     }
                 }
-            }
-            else -> {
-                // Top BusyLine already owns the single progress indicator; keep card calm with text only (§8).
-                DisableSelection {
+
+                state is AiDescribeState.Unavailable -> DisableSelection {
+                    Column(verticalArrangement = Arrangement.spacedBy(Space.xs)) {
+                        Text(
+                            text = when (layerAi.mode) {
+                                LayerAiMode.NEEDS_APPROVAL ->
+                                    "Gemini Nano isn't available on this phone. Allow Reed to use Layer AI to explain images."
+                                LayerAiMode.NEEDS_MODEL ->
+                                    if (layerAi.modelDownloading) "Gemma 4 is still downloading in Layer. Reed will use it when it's ready."
+                                    else "Gemini Nano isn't available on this phone. Download a model in Layer to explain images."
+                                else -> "Gemini Nano isn't available on this phone. Switch to another model."
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = scheme.onSurfaceVariant,
+                        )
+                        if (layerAi.mode == LayerAiMode.NEEDS_APPROVAL || layerAi.mode == LayerAiMode.NEEDS_MODEL) {
+                            FilledTonalButton(onClick = { onOpenLayer(requestAccess) }, modifier = Modifier.heightIn(min = TouchMin)) {
+                                Text(layerActionLabel(layerAi))
+                            }
+                        }
+                    }
+                }
+
+                else -> DisableSelection {
+                    // The viewer's top BusyLine owns the single progress indicator; the card stays text-only (§8).
                     Text(
-                        text = "Analyzing image on device…",
+                        text = (state as? AiDescribeState.Checking)?.label ?: "Analyzing image…",
                         style = MaterialTheme.typography.bodySmall,
                         color = scheme.onSurfaceVariant,
                     )
                 }
             }
         }
+    }
+}
+
+/** Real, measured Gemini Nano download progress — never an indeterminate loop (§8). */
+@Composable
+private fun NanoDownloadProgress(state: AiDescribeState.Downloading, onCancel: () -> Unit) {
+    val scheme = MaterialTheme.colorScheme
+    var nowMs by remember(state.startedAtMs) { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(state.startedAtMs) {
+        while (true) {
+            delay(1000L)
+            nowMs = System.currentTimeMillis()
+        }
+    }
+    val elapsedSec = ((nowMs - state.startedAtMs) / 1000L).coerceAtLeast(0L)
+    val stalledSec = ((nowMs - state.lastProgressAtMs) / 1000L).coerceAtLeast(0L)
+    val tnum = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum")
+
+    Column(verticalArrangement = Arrangement.spacedBy(Space.xs)) {
+        when {
+            state.totalBytes > 0L -> {
+                val pct = (state.bytesDownloaded.toFloat() / state.totalBytes.toFloat()).coerceIn(0f, 1f)
+                val stall = if (stalledSec >= 15L && state.bytesDownloaded < state.totalBytes) " · waiting (${stalledSec}s)" else ""
+                Text(
+                    text = "Downloading Gemini Nano · ${formatBytes(state.bytesDownloaded)} / " +
+                        "${formatBytes(state.totalBytes)} · ${(pct * 100f).toInt()}%$stall",
+                    style = tnum,
+                    color = scheme.onSurfaceVariant,
+                )
+                LinearProgressIndicator(
+                    progress = { pct },
+                    trackColor = scheme.surfaceContainerHighest,
+                    drawStopIndicator = {},
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(4.dp)
+                        .clip(PillShape),
+                )
+            }
+            state.bytesDownloaded > 0L -> {
+                val stall = if (stalledSec >= 15L) " · waiting (${stalledSec}s)" else ""
+                Text(
+                    text = "Downloading Gemini Nano · ${formatBytes(state.bytesDownloaded)} downloaded$stall",
+                    style = tnum,
+                    color = scheme.onSurfaceVariant,
+                )
+            }
+            else -> {
+                Text(
+                    text = if (elapsedSec >= 8L) {
+                        "Queued in Android AICore (${elapsedSec}s). It may wait for Wi-Fi, charging or free storage."
+                    } else {
+                        "Asking Android AICore to start the download (${elapsedSec}s)…"
+                    },
+                    style = tnum,
+                    color = scheme.onSurfaceVariant,
+                )
+            }
+        }
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+            TextButton(onClick = onCancel, modifier = Modifier.heightIn(min = TouchMin)) { Text("Cancel") }
+        }
+    }
+}
+
+/** 36 dp pill inside a 48 dp touch target (§5). */
+@Composable
+private fun ModelPickChip(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    accent: Boolean = false,
+) {
+    val scheme = MaterialTheme.colorScheme
+    Box(
+        modifier = Modifier
+            .minimumInteractiveComponentSize()
+            .heightIn(min = 36.dp)
+            .clip(PillShape)
+            .background(if (selected) scheme.secondaryContainer else scheme.surfaceContainerLowest)
+            .selectable(selected = selected, role = Role.RadioButton, onClick = onClick)
+            .padding(horizontal = Space.md),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelLarge,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+            color = when {
+                selected -> scheme.onSecondaryContainer
+                accent -> scheme.primary
+                else -> scheme.onSurface
+            },
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
     }
 }
 
@@ -1320,6 +1660,7 @@ private fun formatBytes(bytes: Long): String {
     val gb = mb * 1024.0
     return when {
         bytes >= gb -> String.format(Locale.US, "%.2f GB", bytes / gb)
+        bytes >= 10 * mb -> String.format(Locale.US, "%.0f MB", bytes / mb)
         bytes >= mb -> String.format(Locale.US, "%.1f MB", bytes / mb)
         bytes >= kb -> String.format(Locale.US, "%.0f KB", bytes / kb)
         else -> "$bytes B"

@@ -1,0 +1,541 @@
+package dev.mandel.layer.client.inference
+
+import android.os.Bundle
+import android.os.ParcelFileDescriptor
+import org.json.JSONArray
+import org.json.JSONObject
+
+enum class Privacy(val wire: String) {
+    LOCAL_ONLY("local_only"),
+    ALLOW_CLOUD("allow_cloud"),
+    ;
+
+    companion object {
+        fun fromWire(w: String?): Privacy = entries.firstOrNull { it.wire == w } ?: LOCAL_ONLY
+    }
+}
+
+enum class Tier(val wire: String) {
+    FAST_LOCAL("fast-local"),
+    VISION_LOCAL("vision-local"),
+    SMART_CLOUD("smart-cloud"),
+    ;
+
+    companion object {
+        fun fromWire(w: String?): Tier = entries.firstOrNull { it.wire == w } ?: VISION_LOCAL
+    }
+}
+
+enum class Provider(val wire: String, val label: String, val local: Boolean) {
+    GEMMA("gemma", "Gemma 4", true),
+    AICORE_PROMPT("aicore_prompt", "Gemini Nano", true),
+    AICORE_DESCRIPTION("aicore_description", "Gemini Nano", true),
+    OPENROUTER("openrouter", "OpenRouter", false),
+    OPENAI_API("openai_api", "OpenAI API", false),
+    CHATGPT("chatgpt", "ChatGPT", false),
+    ;
+
+    companion object {
+        fun fromWire(w: String?): Provider = entries.firstOrNull { it.wire == w } ?: GEMMA
+    }
+}
+
+enum class InputModality(val wire: String) {
+    TEXT("text"),
+    IMAGE("image"),
+    AUDIO("audio"),
+    ;
+
+    companion object {
+        fun fromWire(w: String?): InputModality? = entries.firstOrNull { it.wire == w }
+    }
+}
+
+enum class Availability(val wire: String) {
+    READY("ready"),
+    DOWNLOADABLE("downloadable"),
+    DOWNLOADING("downloading"),
+    LOCKED("locked"),
+    SIGN_IN_REQUIRED("sign_in_required"),
+    UNSUPPORTED("unsupported"),
+    ;
+
+    companion object {
+        fun fromWire(w: String?): Availability = entries.firstOrNull { it.wire == w } ?: UNSUPPORTED
+    }
+}
+
+enum class CostSource(val wire: String) {
+    PROVIDER_REPORTED("provider_reported"),
+    ESTIMATED("estimated"),
+    INCLUDED_IN_PLAN("included_in_plan"),
+    LOCAL("local"),
+    UNKNOWN("unknown"),
+    ;
+
+    companion object {
+        fun fromWire(w: String?): CostSource = entries.firstOrNull { it.wire == w } ?: UNKNOWN
+    }
+}
+
+enum class FinishReason(val wire: String) {
+    STOP("stop"),
+    LENGTH("length"),
+    CANCELLED("cancelled"),
+    ERROR("error"),
+    ;
+
+    companion object {
+        fun fromWire(w: String?): FinishReason = entries.firstOrNull { it.wire == w } ?: STOP
+    }
+}
+
+enum class InferenceErrorCode(val wire: String) {
+    LAYER_UNAVAILABLE("layer_unavailable"),
+    VERSION_UNSUPPORTED("version_unsupported"),
+    ACCESS_REQUIRED("access_required"),
+    LOCAL_ONLY("local_only"),
+    MODEL_MISSING("model_missing"),
+    UNSUPPORTED_INPUT("unsupported_input"),
+    FOREGROUND_REQUIRED("foreground_required"),
+    BUSY("busy"),
+    QUOTA_EXCEEDED("quota_exceeded"),
+    CONTEXT_TOO_LARGE("context_too_large"),
+    ACCOUNT_LOCKED("account_locked"),
+    SIGN_IN_REQUIRED("sign_in_required"),
+    NETWORK("network"),
+    RATE_LIMITED("rate_limited"),
+    PROVIDER_ERROR("provider_error"),
+    INTERRUPTED("interrupted"),
+    ENGINE_FAILED("engine_failed"),
+    ;
+
+    companion object {
+        fun fromWire(w: String?): InferenceErrorCode = entries.firstOrNull { it.wire == w } ?: ENGINE_FAILED
+    }
+}
+
+sealed interface Target {
+    data class TierTarget(val tier: Tier) : Target
+    data class Profile(val id: String) : Target
+    data class Model(val accountId: String, val modelId: String) : Target
+}
+
+sealed interface Part {
+    data class Text(val text: String) : Part
+    data class Image(val fd: ParcelFileDescriptor, val mime: String, val bytes: Long) : Part
+    data class Audio(val fd: ParcelFileDescriptor, val mime: String, val bytes: Long) : Part
+    data class TextFile(val fd: ParcelFileDescriptor, val bytes: Long) : Part
+}
+
+data class InferenceRequest(
+    val target: Target,
+    val parts: List<Part>,
+    val privacy: Privacy = Privacy.LOCAL_ONLY,
+    val maxOutputTokens: Int = 512,
+    val temperature: Float = 0.2f,
+)
+
+data class ModelInfo(
+    val id: String,
+    val provider: Provider,
+    val accountId: String = "",
+    val label: String,
+    val inputs: Set<InputModality>,
+    val maxImages: Int? = null,
+    val contextTokens: Int? = null,
+    val maxOutputTokens: Int? = null,
+    val streaming: Boolean = true,
+    val availability: Availability = Availability.READY,
+)
+
+data class Profile(
+    val id: String,
+    val label: String,
+    val accountId: String? = null,
+    val modelId: String,
+    val provider: Provider,
+    val local: Boolean = provider.local,
+    val inputs: Set<InputModality> = setOf(InputModality.TEXT),
+    val availability: Availability = Availability.READY,
+)
+
+data class Capabilities(
+    val protocolVersion: Int,
+    val models: List<ModelInfo>,
+    val profiles: List<Profile>,
+    val defaults: Map<Tier, String>,
+    val localGranted: Boolean,
+    val cloudGranted: Boolean,
+)
+
+data class Route(
+    val provider: Provider,
+    val modelId: String,
+    val displayName: String,
+    val local: Boolean,
+    val upstream: String? = null,
+)
+
+data class Usage(
+    val inputTokens: Long? = null,
+    val outputTokens: Long? = null,
+    val cachedTokens: Long? = null,
+    val costMicrosUsd: Long? = null,
+    val costSource: CostSource = CostSource.UNKNOWN,
+)
+
+data class InferenceError(
+    val code: InferenceErrorCode,
+    val message: String,
+)
+
+sealed interface InferenceEvent {
+    data class Queued(val ahead: Int) : InferenceEvent
+    data class Started(val route: Route) : InferenceEvent
+    data class Progress(
+        val stage: String,
+        val completed: Long? = null,
+        val total: Long? = null,
+        val unit: String? = null,
+    ) : InferenceEvent
+    data class Delta(val text: String) : InferenceEvent
+    data class Completed(val usage: Usage, val finishReason: FinishReason = FinishReason.STOP) : InferenceEvent
+    data class Failed(val error: InferenceError, val usage: Usage? = null) : InferenceEvent
+    data object Cancelled : InferenceEvent
+}
+
+/**
+ * Lossless Bundle codec shared between `:client` and `:app` (`:inference` process).
+ * Binary attachments travel out-of-band in the `ParcelFileDescriptor[]` array on AIDL `submit`.
+ */
+object InferenceWire {
+    const val PROTOCOL_VERSION = 1
+
+    const val KEY_TYPE = "t"
+    const val KEY_JSON = "j"
+
+    const val TYPE_CAPABILITIES = "caps"
+    const val TYPE_QUEUED = "queued"
+    const val TYPE_STARTED = "started"
+    const val TYPE_PROGRESS = "progress"
+    const val TYPE_DELTA = "delta"
+    const val TYPE_COMPLETED = "completed"
+    const val TYPE_FAILED = "failed"
+    const val TYPE_CANCELLED = "cancelled"
+
+    fun encodeRequest(req: InferenceRequest): Pair<Bundle, Array<ParcelFileDescriptor>> {
+        val (json, fds) = encodeRequestJson(req)
+        val bundle = Bundle().apply { putString(KEY_JSON, json) }
+        return bundle to fds
+    }
+
+    fun encodeRequestJson(req: InferenceRequest): Pair<String, Array<ParcelFileDescriptor>> {
+        val fds = ArrayList<ParcelFileDescriptor>()
+        val partsArr = JSONArray()
+        for (p in req.parts) {
+            when (p) {
+                is Part.Text -> partsArr.put(JSONObject().put("k", "text").put("text", p.text))
+                is Part.Image -> {
+                    val idx = fds.size
+                    fds += p.fd
+                    partsArr.put(JSONObject().put("k", "image").put("fd", idx).put("mime", p.mime).put("bytes", p.bytes))
+                }
+                is Part.Audio -> {
+                    val idx = fds.size
+                    fds += p.fd
+                    partsArr.put(JSONObject().put("k", "audio").put("fd", idx).put("mime", p.mime).put("bytes", p.bytes))
+                }
+                is Part.TextFile -> {
+                    val idx = fds.size
+                    fds += p.fd
+                    partsArr.put(JSONObject().put("k", "text_file").put("fd", idx).put("bytes", p.bytes))
+                }
+            }
+        }
+        val targetJson = when (val t = req.target) {
+            is Target.TierTarget -> JSONObject().put("k", "tier").put("tier", t.tier.wire)
+            is Target.Profile -> JSONObject().put("k", "profile").put("id", t.id)
+            is Target.Model -> JSONObject().put("k", "model").put("accountId", t.accountId).put("modelId", t.modelId)
+        }
+        val root = JSONObject()
+            .put("target", targetJson)
+            .put("privacy", req.privacy.wire)
+            .put("maxOutputTokens", req.maxOutputTokens)
+            .put("temperature", req.temperature.toDouble())
+            .put("parts", partsArr)
+        return root.toString() to fds.toTypedArray()
+    }
+
+    fun decodeRequest(bundle: Bundle, fds: Array<ParcelFileDescriptor>?): InferenceRequest =
+        decodeRequestJson(bundle.getString(KEY_JSON) ?: "{}", fds)
+
+    fun decodeRequestJson(json: String, fds: Array<ParcelFileDescriptor>?): InferenceRequest {
+        val root = JSONObject(json)
+        val tObj = root.getJSONObject("target")
+        val target: Target = when (tObj.optString("k")) {
+            "profile" -> Target.Profile(tObj.getString("id"))
+            "model" -> Target.Model(tObj.optString("accountId"), tObj.getString("modelId"))
+            else -> Target.TierTarget(Tier.fromWire(tObj.optString("tier")))
+        }
+        val partsArr = root.optJSONArray("parts") ?: JSONArray()
+        val parts = ArrayList<Part>(partsArr.length())
+        for (i in 0 until partsArr.length()) {
+            val po = partsArr.getJSONObject(i)
+            when (po.optString("k")) {
+                "text" -> parts += Part.Text(po.optString("text"))
+                "image" -> {
+                    val fdIdx = po.optInt("fd", -1)
+                    val fd = fds?.getOrNull(fdIdx) ?: continue
+                    parts += Part.Image(fd, po.optString("mime", "image/jpeg"), po.optLong("bytes"))
+                }
+                "audio" -> {
+                    val fdIdx = po.optInt("fd", -1)
+                    val fd = fds?.getOrNull(fdIdx) ?: continue
+                    parts += Part.Audio(fd, po.optString("mime", "audio/mpeg"), po.optLong("bytes"))
+                }
+                "text_file" -> {
+                    val fdIdx = po.optInt("fd", -1)
+                    val fd = fds?.getOrNull(fdIdx) ?: continue
+                    parts += Part.TextFile(fd, po.optLong("bytes"))
+                }
+            }
+        }
+        return InferenceRequest(
+            target = target,
+            parts = parts,
+            privacy = Privacy.fromWire(root.optString("privacy")),
+            maxOutputTokens = root.optInt("maxOutputTokens", 512).coerceIn(1, 8192),
+            temperature = root.optDouble("temperature", 0.2).toFloat().coerceIn(0f, 2f),
+        )
+    }
+
+    fun encodeCapabilities(caps: Capabilities): Bundle = Bundle().apply {
+        putString(KEY_TYPE, TYPE_CAPABILITIES)
+        putString(KEY_JSON, encodeCapabilitiesJson(caps))
+    }
+
+    fun encodeCapabilitiesJson(caps: Capabilities): String {
+        val models = JSONArray().apply {
+            for (m in caps.models) {
+                put(
+                    JSONObject()
+                        .put("id", m.id)
+                        .put("provider", m.provider.wire)
+                        .put("accountId", m.accountId)
+                        .put("label", m.label)
+                        .put("inputs", JSONArray(m.inputs.map { it.wire }))
+                        .put("maxImages", m.maxImages ?: JSONObject.NULL)
+                        .put("contextTokens", m.contextTokens ?: JSONObject.NULL)
+                        .put("maxOutputTokens", m.maxOutputTokens ?: JSONObject.NULL)
+                        .put("streaming", m.streaming)
+                        .put("availability", m.availability.wire),
+                )
+            }
+        }
+        val profiles = JSONArray().apply {
+            for (p in caps.profiles) {
+                put(
+                    JSONObject()
+                        .put("id", p.id)
+                        .put("label", p.label)
+                        .put("accountId", p.accountId ?: JSONObject.NULL)
+                        .put("modelId", p.modelId)
+                        .put("provider", p.provider.wire)
+                        .put("local", p.local)
+                        .put("inputs", JSONArray(p.inputs.map { it.wire }))
+                        .put("availability", p.availability.wire),
+                )
+            }
+        }
+        val defaults = JSONObject().apply {
+            for ((tier, id) in caps.defaults) put(tier.wire, id)
+        }
+        return JSONObject()
+            .put("protocolVersion", caps.protocolVersion)
+            .put("models", models)
+            .put("profiles", profiles)
+            .put("defaults", defaults)
+            .put("localGranted", caps.localGranted)
+            .put("cloudGranted", caps.cloudGranted)
+            .toString()
+    }
+
+    fun decodeCapabilities(bundle: Bundle): Capabilities =
+        decodeCapabilitiesJson(bundle.getString(KEY_JSON) ?: "{}")
+
+    fun decodeCapabilitiesJson(json: String): Capabilities {
+        val root = JSONObject(json)
+        val modelsArr = root.optJSONArray("models") ?: JSONArray()
+        val models = buildList {
+            for (i in 0 until modelsArr.length()) {
+                val o = modelsArr.getJSONObject(i)
+                add(
+                    ModelInfo(
+                        id = o.getString("id"),
+                        provider = Provider.fromWire(o.optString("provider")),
+                        accountId = o.optString("accountId"),
+                        label = o.optString("label"),
+                        inputs = parseInputs(o.optJSONArray("inputs")),
+                        maxImages = if (o.isNull("maxImages")) null else o.optInt("maxImages"),
+                        contextTokens = if (o.isNull("contextTokens")) null else o.optInt("contextTokens"),
+                        maxOutputTokens = if (o.isNull("maxOutputTokens")) null else o.optInt("maxOutputTokens"),
+                        streaming = o.optBoolean("streaming", true),
+                        availability = Availability.fromWire(o.optString("availability")),
+                    ),
+                )
+            }
+        }
+        val profilesArr = root.optJSONArray("profiles") ?: JSONArray()
+        val profiles = buildList {
+            for (i in 0 until profilesArr.length()) {
+                val o = profilesArr.getJSONObject(i)
+                val prov = Provider.fromWire(o.optString("provider"))
+                add(
+                    Profile(
+                        id = o.getString("id"),
+                        label = o.optString("label"),
+                        accountId = if (o.isNull("accountId")) null else o.optString("accountId"),
+                        modelId = o.optString("modelId"),
+                        provider = prov,
+                        local = o.optBoolean("local", prov.local),
+                        inputs = parseInputs(o.optJSONArray("inputs")),
+                        availability = Availability.fromWire(o.optString("availability")),
+                    ),
+                )
+            }
+        }
+        val defObj = root.optJSONObject("defaults") ?: JSONObject()
+        val defaults = LinkedHashMap<Tier, String>()
+        for (tier in Tier.entries) {
+            val v = defObj.optString(tier.wire)
+            if (v.isNotBlank()) defaults[tier] = v
+        }
+        return Capabilities(
+            protocolVersion = root.optInt("protocolVersion", PROTOCOL_VERSION),
+            models = models,
+            profiles = profiles,
+            defaults = defaults,
+            localGranted = root.optBoolean("localGranted", false),
+            cloudGranted = root.optBoolean("cloudGranted", false),
+        )
+    }
+
+    fun encodeEvent(ev: InferenceEvent): Bundle {
+        val (type, payload) = encodeEventPayload(ev)
+        return Bundle().apply {
+            putString(KEY_TYPE, type)
+            if (payload != null) putString(KEY_JSON, payload)
+        }
+    }
+
+    fun encodeEventPayload(ev: InferenceEvent): Pair<String, String?> = when (ev) {
+        is InferenceEvent.Queued -> TYPE_QUEUED to JSONObject().put("ahead", ev.ahead).toString()
+        is InferenceEvent.Started -> TYPE_STARTED to JSONObject()
+            .put("provider", ev.route.provider.wire)
+            .put("modelId", ev.route.modelId)
+            .put("displayName", ev.route.displayName)
+            .put("local", ev.route.local)
+            .put("upstream", ev.route.upstream ?: JSONObject.NULL)
+            .toString()
+        is InferenceEvent.Progress -> TYPE_PROGRESS to JSONObject()
+            .put("stage", ev.stage)
+            .put("completed", ev.completed ?: JSONObject.NULL)
+            .put("total", ev.total ?: JSONObject.NULL)
+            .put("unit", ev.unit ?: JSONObject.NULL)
+            .toString()
+        is InferenceEvent.Delta -> TYPE_DELTA to ev.text
+        is InferenceEvent.Completed -> TYPE_COMPLETED to JSONObject()
+            .put("usage", encodeUsage(ev.usage))
+            .put("finishReason", ev.finishReason.wire)
+            .toString()
+        is InferenceEvent.Failed -> TYPE_FAILED to JSONObject()
+            .put("code", ev.error.code.wire)
+            .put("message", ev.error.message)
+            .put("usage", ev.usage?.let(::encodeUsage) ?: JSONObject.NULL)
+            .toString()
+        InferenceEvent.Cancelled -> TYPE_CANCELLED to null
+    }
+
+    fun decodeEvent(bundle: Bundle): InferenceEvent? =
+        decodeEventPayload(bundle.getString(KEY_TYPE), bundle.getString(KEY_JSON))
+
+    fun decodeEventPayload(type: String?, payload: String?): InferenceEvent? {
+        if (type == null) return null
+        return when (type) {
+            TYPE_QUEUED -> {
+                val o = JSONObject(payload ?: "{}")
+                InferenceEvent.Queued(o.optInt("ahead", 0))
+            }
+            TYPE_STARTED -> {
+                val o = JSONObject(payload ?: "{}")
+                val prov = Provider.fromWire(o.optString("provider"))
+                InferenceEvent.Started(
+                    Route(
+                        provider = prov,
+                        modelId = o.optString("modelId"),
+                        displayName = o.optString("displayName"),
+                        local = o.optBoolean("local", prov.local),
+                        upstream = if (o.isNull("upstream")) null else o.optString("upstream"),
+                    ),
+                )
+            }
+            TYPE_PROGRESS -> {
+                val o = JSONObject(payload ?: "{}")
+                InferenceEvent.Progress(
+                    stage = o.optString("stage"),
+                    completed = if (o.isNull("completed")) null else o.optLong("completed"),
+                    total = if (o.isNull("total")) null else o.optLong("total"),
+                    unit = if (o.isNull("unit")) null else o.optString("unit"),
+                )
+            }
+            TYPE_DELTA -> InferenceEvent.Delta(payload ?: "")
+            TYPE_COMPLETED -> {
+                val o = JSONObject(payload ?: "{}")
+                InferenceEvent.Completed(
+                    usage = decodeUsage(o.optJSONObject("usage")),
+                    finishReason = FinishReason.fromWire(o.optString("finishReason")),
+                )
+            }
+            TYPE_FAILED -> {
+                val o = JSONObject(payload ?: "{}")
+                InferenceEvent.Failed(
+                    error = InferenceError(
+                        code = InferenceErrorCode.fromWire(o.optString("code")),
+                        message = o.optString("message", "Inference failed"),
+                    ),
+                    usage = if (o.isNull("usage")) null else decodeUsage(o.optJSONObject("usage")),
+                )
+            }
+            TYPE_CANCELLED -> InferenceEvent.Cancelled
+            else -> null
+        }
+    }
+
+    private fun encodeUsage(u: Usage): JSONObject = JSONObject()
+        .put("in", u.inputTokens ?: JSONObject.NULL)
+        .put("out", u.outputTokens ?: JSONObject.NULL)
+        .put("cached", u.cachedTokens ?: JSONObject.NULL)
+        .put("cost", u.costMicrosUsd ?: JSONObject.NULL)
+        .put("source", u.costSource.wire)
+
+    private fun decodeUsage(o: JSONObject?): Usage {
+        if (o == null) return Usage()
+        return Usage(
+            inputTokens = if (o.isNull("in")) null else o.optLong("in"),
+            outputTokens = if (o.isNull("out")) null else o.optLong("out"),
+            cachedTokens = if (o.isNull("cached")) null else o.optLong("cached"),
+            costMicrosUsd = if (o.isNull("cost")) null else o.optLong("cost"),
+            costSource = CostSource.fromWire(o.optString("source")),
+        )
+    }
+
+    private fun parseInputs(arr: JSONArray?): Set<InputModality> {
+        if (arr == null) return setOf(InputModality.TEXT)
+        val out = LinkedHashSet<InputModality>()
+        for (i in 0 until arr.length()) {
+            InputModality.fromWire(arr.optString(i))?.let(out::add)
+        }
+        return if (out.isEmpty()) setOf(InputModality.TEXT) else out
+    }
+}

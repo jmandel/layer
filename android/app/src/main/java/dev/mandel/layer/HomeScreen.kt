@@ -90,6 +90,7 @@ fun HomeScreen(
     onSyncNow: () -> Unit,
     onBluetoothSync: () -> Unit,
     onOpenAccess: () -> Unit,
+    onOpenAiModels: () -> Unit = {},
     onOpenRemoteDoor: () -> Unit,
     onOpenTrash: () -> Unit,
     onWaitingAction: (WaitingUi) -> Unit,
@@ -201,6 +202,7 @@ fun HomeScreen(
                                     state = state,
                                     nowMs = nowMs,
                                     onOpenAccess = onOpenAccess,
+                                    onOpenAiModels = onOpenAiModels,
                                     onOpenRemoteDoor = onOpenRemoteDoor,
                                     onOpenTrash = onOpenTrash,
                                 )
@@ -236,6 +238,7 @@ fun HomeScreen(
                                         state = state,
                                         nowMs = nowMs,
                                         onOpenAccess = onOpenAccess,
+                                        onOpenAiModels = onOpenAiModels,
                                         onOpenRemoteDoor = onOpenRemoteDoor,
                                         onOpenTrash = onOpenTrash,
                                     )
@@ -518,13 +521,14 @@ private fun SyncCard(
     }
 }
 
-// ---- Quick access (Apps with access, Remote agent access, Trash) ----
+// ---- Quick access (Apps with access, AI & Models, Remote agent access, Trash) ----
 
 @Composable
 private fun QuickAccessCard(
     state: HomeState,
     nowMs: Long,
     onOpenAccess: () -> Unit,
+    onOpenAiModels: () -> Unit,
     onOpenRemoteDoor: () -> Unit,
     onOpenTrash: () -> Unit,
 ) {
@@ -553,6 +557,16 @@ private fun QuickAccessCard(
                 highlightSubtitle = state.accessRequestCount > 0,
                 badge = if (state.accessRequestCount > 0) state.accessRequestCount.toString() else null,
                 onClick = onOpenAccess,
+            )
+            HorizontalDivider(
+                modifier = Modifier.padding(horizontal = 16.dp),
+                color = scheme.outlineVariant.copy(alpha = 0.5f),
+            )
+            NavRow(
+                icon = R.drawable.pl_ai,
+                title = "AI & Models",
+                subtitle = "On-device and cloud models for your apps",
+                onClick = onOpenAiModels,
             )
             HorizontalDivider(
                 modifier = Modifier.padding(horizontal = 16.dp),

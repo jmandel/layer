@@ -1,6 +1,7 @@
 package dev.mandel.layer.reed
 
 import android.app.Application
+import dev.mandel.layer.client.inference.LayerInference
 import dev.mandel.layer.reed.ai.ImageReaderEngine
 import dev.mandel.layer.reed.db.ReedRepository
 import dev.mandel.layer.reed.net.BlueskyClient
@@ -21,6 +22,8 @@ class ReedApp : Application() {
         private set
     lateinit var images: ImageCache
         private set
+    lateinit var layerInference: LayerInference
+        private set
     lateinit var imageReader: ImageReaderEngine
         private set
     lateinit var controller: ReedController
@@ -37,7 +40,8 @@ class ReedApp : Application() {
         bsky = BlueskyClient(http, SessionStore(this))
         layerSync = ReedLayerSync(this, repo)
         images = ImageCache(this, http)
-        imageReader = ImageReaderEngine(this, images)
+        layerInference = LayerInference(this)
+        imageReader = ImageReaderEngine(this, images, layerInference)
         controller = ReedController(repo, bsky, layerSync, imageReader)
         controller.start()
     }

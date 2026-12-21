@@ -24,6 +24,7 @@ import androidx.compose.runtime.setValue
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
+import dev.mandel.layer.inference.ui.AiModelsActivity
 import dev.mandel.layer.remote.RemoteDoorActivity
 import dev.mandel.layer.remote.RemoteDoorController
 import dev.mandel.layer.remote.adb.Mdns
@@ -89,6 +90,7 @@ class MainActivity : ComponentActivity() {
                     onSyncNow = ::triggerSync,
                     onBluetoothSync = ::startBluetoothSync,
                     onOpenAccess = { startActivity(Intent(this, AccessActivity::class.java)) },
+                    onOpenAiModels = { startActivity(Intent(this, AiModelsActivity::class.java)) },
                     onOpenRemoteDoor = { startActivity(Intent(this, RemoteDoorActivity::class.java)) },
                     onOpenTrash = { startActivity(Intent(this, TrashActivity::class.java)) },
                     onWaitingAction = ::handleWaitingAction,
