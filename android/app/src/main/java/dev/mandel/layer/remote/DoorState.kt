@@ -27,7 +27,7 @@ sealed interface HelperStatus {
 
 sealed interface TunnelStatus {
     data object Off : TunnelStatus
-    data class Connecting(val peerLabel: String, val attempt: Int) : TunnelStatus
+    data class Connecting(val peerLabel: String, val attempt: Int, val lastError: String? = null) : TunnelStatus
     data class Connected(val peerLabel: String, val connectedAtMs: Long) : TunnelStatus
     data class Reconnecting(val peerLabel: String, val attempt: Int, val nextRetryMs: Long, val lastError: String) : TunnelStatus
 }
@@ -56,6 +56,7 @@ data class DoorSnapshot(
     val statusNotice: String? = null,
     val layerJoined: Boolean = true,
     val localNetworkPermissionMissing: Boolean = false,
+    val vpnActive: Boolean = true,
     val lastClosedReason: DoorClosedReason? = null,
     val lastClosedAtMs: Long = 0L,
 ) {

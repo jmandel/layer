@@ -189,6 +189,8 @@ class RemoteDoorActivity : ComponentActivity() {
             onStopHelper = { askStop = true },
             onOpenWirelessDebugging = ::openWirelessDebugging,
             onOpenLayer = { startActivity(Intent(this, MainActivity::class.java)) },
+            onRetryTunnel = { RemoteDoorController.reconnectTunnel(this) },
+            onOpenTailscale = ::openTailscale,
             onRequestLocalNetwork = requestLocalNetwork,
             onDismissNotice = { RemoteDoorController.clearNotice(this) },
             refreshing = refreshing,
@@ -246,6 +248,18 @@ class RemoteDoorActivity : ComponentActivity() {
         val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", packageName, null))
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         runCatching { startActivity(intent) }
+    }
+
+    private fun openTailscale() {
+        val launch = packageManager.getLaunchIntentForPackage("com.tailscale.ipn")
+            ?.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        if (launch != null) {
+            runCatching { startActivity(launch) }
+            return
+        }
+        runCatching {
+            startActivity(Intent(Settings.ACTION_VPN_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        }
     }
 
     /**

@@ -51,6 +51,65 @@ object DoorLabels {
     fun isReconnecting(t: TunnelStatus): Boolean =
         t is TunnelStatus.Reconnecting || (t is TunnelStatus.Connecting && t.attempt > 1)
 
+    data class TunnelHint(
+        val message: String,
+        val showOpenTailscale: Boolean,
+    )
+
+    /**
+     * Inline recovery hint when the outbound tunnel fails to connect after the first try.
+     * Null on initial attempt and when connected so healthy sessions stay silent.
+     */
+    fun tunnelHint(t: TunnelStatus, vpnActive: Boolean): TunnelHint? {
+        val (peer, rawErr) = when (t) {
+            is TunnelStatus.Reconnecting -> peerName(t.peerLabel) to t.lastError
+            is TunnelStatus.Connecting -> if (t.attempt > 1) peerName(t.peerLabel) to (t.lastError ?: "") else return null
+            else -> return null
+        }
+        if (!vpnActive) {
+            return TunnelHint(
+                message = "Tailscale isn't active. Turn it on to reach $peer.",
+                showOpenTailscale = true,
+            )
+        }
+        val shortErr = summarizeTunnelError(rawErr)
+        val lower = rawErr.lowercase()
+        val looksLikeNetworkPath = lower.isEmpty() ||
+            lower.contains("timed out") ||
+            lower.contains("timeout") ||
+            lower.contains("unreachable") ||
+            lower.contains("noroute") ||
+            lower.contains("unknownhost") ||
+            lower.contains("unresolved") ||
+            lower.contains("reset") ||
+            lower.contains("eof") ||
+            lower.contains("closed")
+        return if (looksLikeNetworkPath) {
+            val detail = if (shortErr.isNotEmpty()) " ($shortErr)" else ""
+            TunnelHint(
+                message = "Can't reach $peer over Tailscale$detail. Try cycling Tailscale off and on, or switching Wi-Fi/cellular.",
+                showOpenTailscale = true,
+            )
+        } else {
+            TunnelHint(
+                message = "Couldn't connect to $peer ($shortErr).",
+                showOpenTailscale = false,
+            )
+        }
+    }
+
+    private fun summarizeTunnelError(raw: String): String {
+        val lower = raw.lowercase()
+        return when {
+            lower.contains("timed out") || lower.contains("timeout") -> "timed out"
+            lower.contains("enetunreach") || lower.contains("unreachable") -> "network unreachable"
+            lower.contains("econnrefused") || lower.contains("refused") -> "connection refused"
+            lower.contains("unknownhost") || lower.contains("unresolved") -> "host not found"
+            lower.contains("eof") || lower.contains("reset") || lower.contains("broken pipe") -> "connection dropped"
+            else -> raw.trim().take(60)
+        }
+    }
+
     /** Layer's home button: "Remote agent access · ON (45m left)". */
     fun homeEntry(s: DoorSnapshot, nowMs: Long): String = "$TITLE · " + when {
         s.doorOpen && s.expiresAtMs <= 0L -> "ON (until stopped)"

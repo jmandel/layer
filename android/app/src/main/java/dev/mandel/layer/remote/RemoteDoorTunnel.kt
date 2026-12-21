@@ -42,15 +42,37 @@ class RemoteDoorTunnel(
 ) {
     private val stopped = AtomicBoolean(false)
     private val wakeLock = Any()
+    @Volatile private var connectingSocket: Socket? = null
     @Volatile private var activeSocket: Socket? = null
     @Volatile private var activeStatusSender: ((Boolean?) -> Unit)? = null
+    @Volatile private var activePingProbe: (() -> Unit)? = null
     @Volatile private var networkBump = false
     private val workerPool = Executors.newCachedThreadPool()
     private val rng = SecureRandom()
 
     fun notifyNetworkChanged() {
-        networkBump = true
+        reconnectNow(resetBackoff = true)
+    }
+
+    /**
+     * Immediately wakes backoff, aborts any hung connect socket, or sends a one-shot liveness
+     * PING on an established socket (closing it if woodear doesn't PONG within 4s) so stale
+     * half-open Tailscale sockets self-heal right away with zero idle battery polling.
+     */
+    fun reconnectNow(resetBackoff: Boolean = true) {
+        if (resetBackoff) networkBump = true
         synchronized(wakeLock) { (wakeLock as Object).notifyAll() }
+        // Abort an in-flight wedged connect() immediately so we redial on the fresh network/VPN.
+        val pending = connectingSocket
+        if (pending != null) {
+            workerPool.execute { runCatching { pending.close() } }
+            return
+        }
+        // If already connected, run a one-shot liveness probe to catch half-open Tailscale zombies.
+        val probe = activePingProbe
+        if (probe != null) {
+            workerPool.execute { runCatching { probe() } }
+        }
     }
 
     /** Immediately pushes updated helper_ready / expires_at_ms to woodear if a tunnel session is active. */
@@ -63,6 +85,7 @@ class RemoteDoorTunnel(
 
     fun stop() {
         if (stopped.compareAndSet(false, true)) {
+            runCatching { connectingSocket?.close() }
             runCatching { activeSocket?.close() }
             synchronized(wakeLock) { (wakeLock as Object).notifyAll() }
             workerPool.shutdownNow()
@@ -72,6 +95,7 @@ class RemoteDoorTunnel(
     /** Blocking reconnect loop; call from a dedicated background thread inside RemoteDoorService. */
     fun runLoop() {
         var attempt = 0
+        var prevErr: String? = null
         while (!stopped.get() && isDoorStillOpen()) {
             val exp = expiresAtMs()
             if (exp > 0L && System.currentTimeMillis() >= exp) break
@@ -80,6 +104,10 @@ class RemoteDoorTunnel(
                 break
             }
 
+            if (networkBump) {
+                networkBump = false
+                attempt = 0
+            }
             attempt++
             var lastErr = "No reachable peer"
             var lastPeerLabel = peerLabel(peerUrls.firstOrNull().orEmpty())
@@ -89,21 +117,34 @@ class RemoteDoorTunnel(
                 if (stopped.get() || !isDoorStillOpen()) break
                 val label = peerLabel(rawUrl)
                 lastPeerLabel = label
-                onTunnelStatus(TunnelStatus.Connecting(label, attempt))
+                onTunnelStatus(TunnelStatus.Connecting(label, attempt, prevErr))
                 try {
                     runSingleSession(rawUrl, label)
                     connectedOnce = true
                     attempt = 0 // reset backoff after a healthy session
+                    prevErr = null
                     lastErr = "Connection closed"
                     break
                 } catch (e: Exception) {
                     if (stopped.get() || !isDoorStillOpen()) break
+                    if (networkBump) {
+                        // Aborted deliberately due to fresh network/VPN change: retry immediately without backoff.
+                        connectedOnce = true
+                        attempt = 0
+                        prevErr = null
+                        break
+                    }
                     lastErr = e.message?.take(120) ?: e.javaClass.simpleName
+                    prevErr = lastErr
                     Log.w(TAG, "tunnel to $rawUrl failed: $lastErr")
                 }
             }
 
             if (stopped.get() || !isDoorStillOpen()) break
+            if (networkBump) {
+                networkBump = false
+                continue
+            }
             val delayMs = if (connectedOnce) 1_000L else DoorStateMachine.reconnectBackoffMs(attempt.coerceAtLeast(1))
             val nextAt = System.currentTimeMillis() + delayMs
             onTunnelStatus(TunnelStatus.Reconnecting(lastPeerLabel, attempt.coerceAtLeast(1), nextAt, lastErr))
@@ -140,7 +181,12 @@ class RemoteDoorTunnel(
         val port = if (uri.port > 0) uri.port else if (scheme == "https") 443 else 80
 
         val sock = Socket()
-        sock.connect(InetSocketAddress(host, port), 15_000)
+        connectingSocket = sock
+        try {
+            sock.connect(InetSocketAddress(host, port), CONNECT_TIMEOUT_MS)
+        } finally {
+            connectingSocket = null
+        }
         sock.tcpNoDelay = true
         sock.keepAlive = true
         val conn: Socket = if (scheme == "https") {
@@ -151,7 +197,7 @@ class RemoteDoorTunnel(
         activeSocket = conn
 
         try {
-            conn.soTimeout = 15_000
+            conn.soTimeout = UPGRADE_TIMEOUT_MS
             val nonceBytes = ByteArray(12)
             rng.nextBytes(nonceBytes)
             val nonce = nonceBytes.joinToString("") { "%02x".format(it.toInt() and 0xff) }
@@ -228,6 +274,47 @@ class RemoteDoorTunnel(
                 }
             }
             activeStatusSender = sendStatusIfChanged
+            val probeLock = Any()
+            var probeInFlight = false
+            var probeAcked = false
+            val onPongReceived: () -> Unit = {
+                synchronized(probeLock) {
+                    probeAcked = true
+                    (probeLock as Object).notifyAll()
+                }
+            }
+            activePingProbe = {
+                val shouldRun = synchronized(probeLock) {
+                    if (probeInFlight) false
+                    else {
+                        probeInFlight = true
+                        probeAcked = false
+                        true
+                    }
+                }
+                if (shouldRun) {
+                    try {
+                        sendFrame(DoorFrame(DoorFrame.TYPE_PING, 0, byteArrayOf(1)))
+                        val alive = synchronized(probeLock) {
+                            val deadline = System.currentTimeMillis() + PROBE_TIMEOUT_MS
+                            while (!probeAcked && !stopped.get()) {
+                                val rem = deadline - System.currentTimeMillis()
+                                if (rem <= 0L) break
+                                runCatching { (probeLock as Object).wait(rem) }
+                            }
+                            probeAcked
+                        }
+                        if (!alive && !stopped.get()) {
+                            Log.w(TAG, "liveness probe timed out on $label; resetting stale socket")
+                            runCatching { conn.close() }
+                        }
+                    } catch (_: Exception) {
+                        runCatching { conn.close() }
+                    } finally {
+                        synchronized(probeLock) { probeInFlight = false }
+                    }
+                }
+            }
 
             val activeStreams = ConcurrentHashMap<Int, LocalBridge>()
             val din = DataInputStream(bin)
@@ -250,7 +337,7 @@ class RemoteDoorTunnel(
                             sendFrame(DoorFrame(DoorFrame.TYPE_PONG, 0, f.payload))
                             sendStatusIfChanged(true)
                         }
-                        DoorFrame.TYPE_PONG -> Unit
+                        DoorFrame.TYPE_PONG -> onPongReceived()
                         DoorFrame.TYPE_REQ_OPEN -> handleReqOpen(f, activeStreams, sendFrame)
                         DoorFrame.TYPE_STDIN -> activeStreams[f.streamId]?.sendToHelper(f)
                         DoorFrame.TYPE_STDIN_EOF -> activeStreams[f.streamId]?.sendToHelper(f)
@@ -258,6 +345,8 @@ class RemoteDoorTunnel(
                     }
                 }
             } finally {
+                activePingProbe = null
+                onPongReceived()
                 activeStatusSender = null
                 for (b in activeStreams.values) b.cancel()
                 activeStreams.clear()
@@ -373,6 +462,9 @@ class RemoteDoorTunnel(
 
     companion object {
         const val IDLE_READ_TIMEOUT_MS = 0
+        private const val CONNECT_TIMEOUT_MS = 8_000
+        private const val UPGRADE_TIMEOUT_MS = 8_000
+        private const val PROBE_TIMEOUT_MS = 4_000L
 
         private fun readHttpUpgradeResponse(input: InputStream): String {
             val buf = ByteArrayOutputStream()

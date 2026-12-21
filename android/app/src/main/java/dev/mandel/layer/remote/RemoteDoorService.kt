@@ -13,6 +13,7 @@ import android.graphics.drawable.Icon
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
@@ -56,6 +57,7 @@ class RemoteDoorService : Service() {
     private var lastStartId = 0
     private var expiryJob: Job? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private var vpnCallback: ConnectivityManager.NetworkCallback? = null
     private var shown: ShownNotification? = null
 
     /** Wakes the phone at the deadline; the ticker alone would pause with the CPU. */
@@ -178,33 +180,73 @@ class RemoteDoorService : Service() {
     }
 
     /**
-     * Wi-Fi to 5G and back. Over Tailscale the default network is the VPN and
-     * doesn't change, but its transports follow the network underneath, so watch
-     * those too.
+     * Watches both the default network (Wi-Fi <-> 5G) AND the VPN transport (Tailscale
+     * toggled off/on or re-establishing). Any transition immediately wakes backoff,
+     * aborts a wedged connect(), or probes an established socket for half-open zombies.
      */
     private fun registerNetworkCallback() {
-        if (networkCallback != null) return
-        val cb = object : ConnectivityManager.NetworkCallback() {
-            private var last: String? = null
-            private var seen = false
+        val cm = getSystemService(ConnectivityManager::class.java)
+        RemoteDoorController.updateVpnActive(isVpnActive(this))
 
-            override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
-                val now = "$network wifi=${caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)}" +
-                    " cell=${caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)}"
-                if (now == last) return
-                last = now
-                if (seen) session?.tunnel?.notifyNetworkChanged()
-                seen = true
-            }
+        if (networkCallback == null) {
+            val cb = object : ConnectivityManager.NetworkCallback() {
+                private var last: String? = null
+                private var seen = false
 
-            override fun onLost(network: Network) {
-                last = null
+                override fun onAvailable(network: Network) {
+                    RemoteDoorController.updateVpnActive(isVpnActive(this@RemoteDoorService))
+                    if (seen) session?.tunnel?.reconnectNow(resetBackoff = true)
+                    seen = true
+                }
+
+                override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                    val hasVpn = caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+                    RemoteDoorController.updateVpnActive(hasVpn || isVpnActive(this@RemoteDoorService))
+                    val now = "$network vpn=$hasVpn wifi=${caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)}" +
+                        " cell=${caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)}"
+                    if (now == last) return
+                    last = now
+                    if (seen) session?.tunnel?.reconnectNow(resetBackoff = true)
+                    seen = true
+                }
+
+                override fun onLost(network: Network) {
+                    last = null
+                    RemoteDoorController.updateVpnActive(isVpnActive(this@RemoteDoorService))
+                    session?.tunnel?.reconnectNow(resetBackoff = true)
+                }
             }
+            runCatching {
+                cm.registerDefaultNetworkCallback(cb, main)
+                networkCallback = cb
+            }.onFailure { Log.w(TAG, "no network callback; relying on reconnect backoff", it) }
         }
-        runCatching {
-            getSystemService(ConnectivityManager::class.java).registerDefaultNetworkCallback(cb, main)
-            networkCallback = cb
-        }.onFailure { Log.w(TAG, "no network callback; relying on reconnect backoff", it) }
+
+        if (vpnCallback == null) {
+            val vcb = object : ConnectivityManager.NetworkCallback() {
+                private var seenVpn = false
+
+                override fun onAvailable(network: Network) {
+                    RemoteDoorController.updateVpnActive(true)
+                    if (seenVpn) session?.tunnel?.reconnectNow(resetBackoff = true)
+                    seenVpn = true
+                }
+
+                override fun onLost(network: Network) {
+                    RemoteDoorController.updateVpnActive(isVpnActive(this@RemoteDoorService))
+                    seenVpn = true
+                    session?.tunnel?.reconnectNow(resetBackoff = true)
+                }
+            }
+            runCatching {
+                val req = NetworkRequest.Builder()
+                    .addTransportType(NetworkCapabilities.TRANSPORT_VPN)
+                    .removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                    .build()
+                cm.registerNetworkCallback(req, vcb, main)
+                vpnCallback = vcb
+            }.onFailure { Log.w(TAG, "no VPN callback", it) }
+        }
     }
 
     // ---- time limit ----
@@ -312,6 +354,10 @@ class RemoteDoorService : Service() {
             runCatching { getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(cb) }
         }
         networkCallback = null
+        vpnCallback?.let { cb ->
+            runCatching { getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(cb) }
+        }
+        vpnCallback = null
         session?.let { s ->
             s.closed = true
             // Closing a socket can block (TLS), so not on the main thread.
@@ -402,6 +448,18 @@ class RemoteDoorService : Service() {
         fun notifyStatusChanged(helperReadyOverride: Boolean? = null) = onMain {
             it.session?.tunnel?.notifyStatusChanged(helperReadyOverride)
         }
+
+        /** Immediately retries a stalled connect/backoff or probes an active socket for staleness. */
+        fun reconnectNow() = onMain {
+            it.session?.tunnel?.reconnectNow(resetBackoff = true)
+        }
+
+        fun isVpnActive(ctx: Context): Boolean = runCatching {
+            val cm = ctx.applicationContext.getSystemService(ConnectivityManager::class.java)
+            cm.allNetworks.any { net ->
+                cm.getNetworkCapabilities(net)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
+            }
+        }.getOrDefault(true)
 
         private fun onMain(action: (RemoteDoorService) -> Unit) {
             val s = live ?: return

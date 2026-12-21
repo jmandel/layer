@@ -70,6 +70,7 @@ object RemoteDoorController {
             val paired = HelperBootstrap.isPaired(app)
             val joined = Layer.hasDevice && Layer.joined
             val localNetMissing = Mdns.needsLocalNetworkPermission(app)
+            val vpnActive = RemoteDoorService.isVpnActive(app)
             val wasOpen = _state.value.doorOpen
             val pong = if (wasOpen) HelperBootstrap.pingConfirmed(app) else HelperBootstrap.ping(app)
             val now = System.currentTimeMillis()
@@ -80,6 +81,7 @@ object RemoteDoorController {
                             paired = true,
                             layerJoined = joined,
                             localNetworkPermissionMissing = localNetMissing,
+                            vpnActive = vpnActive,
                         ),
                         HelperStatus.Running(pong.first, pong.second),
                         now,
@@ -87,6 +89,7 @@ object RemoteDoorController {
                 }
                 RemoteDoorService.cancelAutoClosedNotification(app)
                 RemoteDoorService.notifyStatusChanged(helperReadyOverride = true)
+                if (wasOpen) RemoteDoorService.reconnectNow()
             } else {
                 val before = _state.getAndUpdate { cur ->
                     val nextHelper = when {
@@ -127,6 +130,16 @@ object RemoteDoorController {
 
     fun updateLocalNetworkPermission(missing: Boolean) {
         _state.update { it.copy(localNetworkPermissionMissing = missing) }
+    }
+
+    fun updateVpnActive(active: Boolean) {
+        _state.update { if (it.vpnActive == active) it else it.copy(vpnActive = active) }
+    }
+
+    fun reconnectTunnel(ctx: Context) {
+        val app = ctx.applicationContext
+        updateVpnActive(RemoteDoorService.isVpnActive(app))
+        RemoteDoorService.reconnectNow()
     }
 
     fun pairWithCode(

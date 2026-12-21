@@ -1,6 +1,10 @@
 package dev.mandel.layer.remote
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class DoorLabelsTest {
@@ -61,5 +65,35 @@ class DoorLabelsTest {
         assertEquals("Remote agent access · Reconnecting…", DoorLabels.notificationTitle(lost))
         assertEquals("Reconnecting to woodear…", DoorLabels.notificationText(lost))
         assertEquals("Remote agent access turned off", DoorLabels.AUTO_CLOSED_TITLE)
+    }
+
+    @Test
+    fun tunnelHintDetectsMissingVpnAndWedgedTailscale() {
+        // Silent on initial connect and when connected.
+        assertNull(DoorLabels.tunnelHint(TunnelStatus.Off, vpnActive = false))
+        assertNull(DoorLabels.tunnelHint(TunnelStatus.Connecting("100.64.0.1", 1), vpnActive = false))
+        assertNull(DoorLabels.tunnelHint(on.tunnelStatus, vpnActive = true))
+
+        // VPN off -> direct Tailscale prompt.
+        val noVpn = DoorLabels.tunnelHint(lost.tunnelStatus, vpnActive = false)
+        assertNotNull(noVpn)
+        assertTrue(noVpn!!.showOpenTailscale)
+        assertTrue(noVpn.message.contains("Tailscale isn't active"))
+
+        // VPN on + timeout -> Tailscale cycle hint.
+        val wedged = DoorLabels.tunnelHint(lost.tunnelStatus, vpnActive = true)
+        assertNotNull(wedged)
+        assertTrue(wedged!!.showOpenTailscale)
+        assertTrue(wedged.message.contains("timed out"))
+        assertTrue(wedged.message.contains("cycling Tailscale"))
+
+        // Non-network server rejection -> shows reason without blaming Tailscale.
+        val rejected = DoorLabels.tunnelHint(
+            TunnelStatus.Reconnecting("100.64.0.1", 2, now + 4_000L, "Server rejected tunnel: HTTP/1.1 401 Unauthorized"),
+            vpnActive = true,
+        )
+        assertNotNull(rejected)
+        assertFalse(rejected!!.showOpenTailscale)
+        assertTrue(rejected.message.contains("401"))
     }
 }

@@ -101,6 +101,8 @@ fun RemoteDoorScreen(
     onStopHelper: () -> Unit,
     onOpenWirelessDebugging: () -> Unit,
     onOpenLayer: () -> Unit,
+    onRetryTunnel: () -> Unit = {},
+    onOpenTailscale: () -> Unit = {},
     onRequestLocalNetwork: () -> Unit = {},
     onDismissNotice: () -> Unit,
     modifier: Modifier = Modifier,
@@ -150,7 +152,10 @@ fun RemoteDoorScreen(
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
                     val hero: @Composable () -> Unit = {
-                        HeroCard(state, nowMs, onTurnOn, onTurnOff, onSelectDuration, onPair, onStartHelper, onOpenLayer)
+                        HeroCard(
+                            state, nowMs, onTurnOn, onTurnOff, onSelectDuration,
+                            onPair, onStartHelper, onOpenLayer, onRetryTunnel, onOpenTailscale,
+                        )
                     }
                     val details: @Composable () -> Unit = {
                         HelperCard(state, onPair, onEnterCode, onStartHelperWithPort, onStopHelper)
@@ -286,6 +291,8 @@ private fun HeroCard(
     onPair: () -> Unit,
     onStartHelper: () -> Unit,
     onOpenLayer: () -> Unit,
+    onRetryTunnel: () -> Unit,
+    onOpenTailscale: () -> Unit,
 ) {
     val scheme = MaterialTheme.colorScheme
     val on = state.doorOpen
@@ -296,7 +303,7 @@ private fun HeroCard(
         modifier = Modifier.fillMaxWidth(),
     ) {
         Column(Modifier.padding(16.dp)) {
-            if (on) OnStatus(state, nowMs) else OffStatus(state, nowMs)
+            if (on) OnStatus(state, nowMs, onRetryTunnel, onOpenTailscale) else OffStatus(state, nowMs)
 
             val canChooseTime = state.layerJoined && (on || state.helperReady || state.helperStatus is HelperStatus.Checking)
             if (canChooseTime) {
@@ -387,13 +394,48 @@ private fun OffStatus(state: DoorSnapshot, nowMs: Long) {
     Text(body, style = MaterialTheme.typography.bodyMedium, color = scheme.onSurfaceVariant)
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun OnStatus(state: DoorSnapshot, nowMs: Long) {
+private fun OnStatus(
+    state: DoorSnapshot,
+    nowMs: Long,
+    onRetryTunnel: () -> Unit,
+    onOpenTailscale: () -> Unit,
+) {
     val scheme = MaterialTheme.colorScheme
     HeroHeader(
         R.drawable.pl_door_shield, scheme.primary, scheme.onPrimary,
         "Access is on", DoorLabels.connection(state.tunnelStatus), scheme.onPrimaryContainer,
     )
+    val hint = DoorLabels.tunnelHint(state.tunnelStatus, state.vpnActive)
+    if (hint != null) {
+        Spacer(Modifier.height(12.dp))
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(TileShape)
+                .background(scheme.surfaceContainerHigh)
+                .padding(start = 12.dp, end = 8.dp, top = 12.dp, bottom = 4.dp)
+                .semantics { liveRegion = LiveRegionMode.Polite },
+        ) {
+            Text(hint.message, style = MaterialTheme.typography.bodySmall, color = scheme.onSurface)
+            val btnColors = ButtonDefaults.textButtonColors(contentColor = scheme.primary)
+            val pad = PaddingValues(horizontal = 12.dp)
+            FlowRow(
+                Modifier.align(Alignment.End),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                if (hint.showOpenTailscale) {
+                    TextButton(onOpenTailscale, Modifier.heightIn(min = 48.dp), colors = btnColors, contentPadding = pad) {
+                        Text("Open Tailscale")
+                    }
+                }
+                TextButton(onRetryTunnel, Modifier.heightIn(min = 48.dp), colors = btnColors, contentPadding = pad) {
+                    Text("Retry now")
+                }
+            }
+        }
+    }
     Spacer(Modifier.height(16.dp))
     val remaining = state.remainingMs(nowMs)
     if (remaining == null) {
