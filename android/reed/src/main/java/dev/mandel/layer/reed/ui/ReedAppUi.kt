@@ -1,6 +1,7 @@
 package dev.mandel.layer.reed.ui
 
 import android.view.accessibility.AccessibilityManager
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
@@ -17,12 +18,15 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -41,8 +45,6 @@ import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.NavigationBar
-import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SnackbarHost
@@ -208,6 +210,17 @@ fun ReedAppUi(
         chrome.pinned = touchExploration
 
         val activeListState = if (tab == ReedTab.FEED) feedListState else savedListState
+        val navBottomPad = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+        BackHandler(
+            enabled = tab == ReedTab.SAVED &&
+                mediaViewer == null &&
+                !xOverlayOpen &&
+                profile == null &&
+                thread == null,
+        ) {
+            tab = ReedTab.FEED
+            chrome.show()
+        }
         LaunchedEffect(tab, filter) {
             chrome.show()
         }
@@ -423,6 +436,7 @@ fun ReedAppUi(
                                         images = images,
                                         gutter = paneGutter,
                                         topPadding = barHeightDp,
+                                        bottomPadding = navBottomPad + Space.xl,
                                         nowMs = nowMs,
                                         onOpenXBanner = { onShowXOverlay("X") },
                                         onConnectBluesky = { accountsOpen = true },
@@ -452,6 +466,7 @@ fun ReedAppUi(
                                     images = images,
                                     gutter = paneGutter,
                                     topPadding = 64.dp,
+                                    bottomPadding = navBottomPad + Space.xl,
                                     nowMs = nowMs,
                                     onOpenPost = onOpenPost,
                                     onOpenAuthor = onOpenAuthor,
@@ -467,10 +482,12 @@ fun ReedAppUi(
                                 )
                             }
 
-                            // Overlaid 56dp single-row bar (draw-phase translationY only: zero relayout/recomposition)
+                            // Overlaid 56dp single-row bar (draw-phase translationY only: zero relayout/recomposition).
+                            // Saved lives right in the bar so there is zero bottom bar taking up reading height.
                             if (tab == ReedTab.FEED) {
                                 FeedChromeBar(
                                     filter = filter,
+                                    savedCount = saved.size,
                                     gutter = paneGutter,
                                     onSelectFilter = { next ->
                                         if (next == filter) {
@@ -482,6 +499,10 @@ fun ReedAppUi(
                                     },
                                     onTapTitle = tapTopOrRefresh,
                                     onRefresh = onRefreshAll,
+                                    onOpenSaved = {
+                                        tab = ReedTab.SAVED
+                                        chrome.show()
+                                    },
                                     onOpenAccounts = { accountsOpen = true },
                                     modifier = Modifier
                                         .align(Alignment.TopCenter)
@@ -492,6 +513,10 @@ fun ReedAppUi(
                                     query = savedQuery,
                                     totalSaved = saved.size,
                                     gutter = paneGutter,
+                                    onBack = {
+                                        tab = ReedTab.FEED
+                                        chrome.show()
+                                    },
                                     onQueryChange = { savedQuery = it },
                                     onOpenAccounts = { accountsOpen = true },
                                     modifier = Modifier
@@ -508,43 +533,6 @@ fun ReedAppUi(
                                     .graphicsLayer {
                                         translationY = (chrome.offsetPx + barHeightPx).coerceAtLeast(0f)
                                     },
-                            )
-                        }
-
-                        NavigationBar(
-                            containerColor = scheme.surfaceContainer,
-                        ) {
-                            NavigationBarItem(
-                                selected = tab == ReedTab.FEED,
-                                onClick = {
-                                    if (tab == ReedTab.FEED) tapTopOrRefresh()
-                                    else {
-                                        tab = ReedTab.FEED
-                                        chrome.show()
-                                    }
-                                },
-                                icon = { ReedIcon(ReedIcons.Feed, contentDescription = null, modifier = Modifier.size(24.dp)) },
-                                label = { Text("Feed") },
-                            )
-                            NavigationBarItem(
-                                selected = tab == ReedTab.SAVED,
-                                onClick = {
-                                    if (tab == ReedTab.SAVED) {
-                                        chrome.show()
-                                        uiScope.launch { savedListState.scrollToItem(0) }
-                                    } else {
-                                        tab = ReedTab.SAVED
-                                        chrome.show()
-                                    }
-                                },
-                                icon = {
-                                    ReedIcon(
-                                        if (tab == ReedTab.SAVED) ReedIcons.BookmarkFilled else ReedIcons.Bookmark,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(24.dp),
-                                    )
-                                },
-                                label = { Text("Saved") },
                             )
                         }
                     }
@@ -713,6 +701,7 @@ fun ReedAppUi(
                     onRequestAi = { url, postCtx, allowDownload, force ->
                         controller.requestAiDescription(url, postCtx, allowDownload, force)
                     },
+                    onCancelAi = { url -> controller.cancelAiDescription(url) },
                     onCycleFontStep = { controller.cycleReaderFontStep() },
                     onShowMessage = { msg -> uiScope.launch { snackbar.showSnackbar(msg) } },
                     onDismiss = { mediaViewer = null },
@@ -725,7 +714,7 @@ fun ReedAppUi(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .navigationBarsPadding()
-                    .padding(bottom = 84.dp)
+                    .padding(bottom = Space.lg)
                     .zIndex(5f),
             )
         }
@@ -799,10 +788,12 @@ private class CollapsingChrome(private val heightPx: Float) {
 @Composable
 private fun FeedChromeBar(
     filter: FeedFilter,
+    savedCount: Int,
     gutter: Dp,
     onSelectFilter: (FeedFilter) -> Unit,
     onTapTitle: () -> Unit,
     onRefresh: () -> Unit,
+    onOpenSaved: () -> Unit,
     onOpenAccounts: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -850,6 +841,11 @@ private fun FeedChromeBar(
         )
         Spacer(Modifier.width(Space.xs))
         LayerIconButton(
+            icon = ReedIcons.Bookmark,
+            description = if (savedCount > 0) "Saved ($savedCount)" else "Saved",
+            onClick = onOpenSaved,
+        )
+        LayerIconButton(
             icon = ReedIcons.Account,
             description = "Accounts",
             onClick = onOpenAccounts,
@@ -882,7 +878,7 @@ private fun SourceSwitch(
             Box(
                 modifier = Modifier
                     .height(34.dp)
-                    .width(46.dp)
+                    .width(42.dp)
                     .clip(PillShape)
                     .background(if (isSelected) scheme.secondaryContainer else Color.Transparent)
                     .clickable(role = Role.Tab) { onSelect(option) }
@@ -920,27 +916,33 @@ private fun SavedChromeBar(
     query: String,
     totalSaved: Int,
     gutter: Dp,
+    onBack: () -> Unit,
     onQueryChange: (String) -> Unit,
     onOpenAccounts: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val scheme = MaterialTheme.colorScheme
-    val endPad = (gutter - 12.dp).coerceAtLeast(4.dp)
+    val edgePad = (gutter - 12.dp).coerceAtLeast(4.dp)
     Row(
         modifier = modifier
             .fillMaxWidth()
             .heightIn(min = 56.dp)
             .background(scheme.surface)
-            .padding(start = gutter, end = endPad, top = Space.xs, bottom = Space.xs),
+            .padding(start = edgePad, end = edgePad, top = Space.xs, bottom = Space.xs),
         verticalAlignment = Alignment.CenterVertically,
     ) {
+        LayerIconButton(
+            icon = ReedIcons.Back,
+            description = "Back to Feed",
+            tint = scheme.onSurface,
+            onClick = onBack,
+        )
         PillSearch(
             query = query,
             onQueryChange = onQueryChange,
             placeholder = if (totalSaved > 0) "Search $totalSaved saved" else "Search saved",
             modifier = Modifier.weight(1f),
         )
-        Spacer(Modifier.width(Space.xs))
         LayerIconButton(
             icon = ReedIcons.Account,
             description = "Accounts",
@@ -1025,6 +1027,7 @@ private fun FeedList(
     images: ImageCache,
     gutter: Dp,
     topPadding: Dp,
+    bottomPadding: Dp,
     nowMs: Long,
     onOpenXBanner: () -> Unit,
     onConnectBluesky: () -> Unit,
@@ -1132,7 +1135,7 @@ private fun FeedList(
     LazyColumn(
         state = listState,
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(top = topPadding, bottom = Space.xl),
+        contentPadding = PaddingValues(top = topPadding, bottom = bottomPadding),
     ) {
         if (xDrift) {
             item(key = "x_drift_banner") {
@@ -1236,6 +1239,7 @@ private fun SavedList(
     images: ImageCache,
     gutter: Dp,
     topPadding: Dp,
+    bottomPadding: Dp,
     nowMs: Long,
     onOpenPost: (Post) -> Unit,
     onOpenAuthor: (Author) -> Unit,
@@ -1267,7 +1271,7 @@ private fun SavedList(
     LazyColumn(
         state = listState,
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(top = topPadding, bottom = Space.xl),
+        contentPadding = PaddingValues(top = topPadding, bottom = bottomPadding),
     ) {
         itemsIndexed(posts, key = { _, p -> "saved:${p.postKey}" }) { _, post ->
             PostRow(

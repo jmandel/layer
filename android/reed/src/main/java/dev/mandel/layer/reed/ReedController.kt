@@ -208,6 +208,15 @@ class ReedController(
         aiJobs[url] = job
     }
 
+    fun cancelAiDescription(url: String) {
+        aiJobs.remove(url)?.cancel()
+        val prev = _aiDescribeStates.value[url]
+        val backend = (prev as? AiDescribeState.Downloading)?.backend
+            ?: (prev as? AiDescribeState.Downloadable)?.backend
+            ?: dev.mandel.layer.reed.ai.AiBackend.PROMPT
+        _aiDescribeStates.update { it + (url to AiDescribeState.Downloadable(backend)) }
+    }
+
     fun showXOverlay(title: String, useRoute: Boolean = false) {
         _xOverlayTitle.value = title
         _xOverlayRoute.value = useRoute

@@ -304,6 +304,16 @@ at once, and render it consistently everywhere the same fact appears.
       horizontally and vertically (`fillMaxWidth().fillParentMaxHeight(0.65f)`
       inside lists, `textAlign = TextAlign.Center`, `24–32 dp` horizontal
       padding). Never use `fillParentMaxSize(fraction)` before `fillMaxWidth()`.
+- [ ] **Real measured progress — never fake indeterminate loops for measurable work**:
+      for downloads, on-device model fetches, file transfers, and multi-step
+      jobs where bytes or item counts are measurable, always wire every
+      progress callback through to a determinate bar and human-readable figures
+      (e.g. `142 MB / 1.7 GB · 8%`, or `42 MB downloaded` if total size is
+      genuinely unknown). Never swallow progress callbacks or render an endless
+      indeterminate sweep/spinner when a download is queued, stalled, or
+      total-bytes is zero — show truthful plain-English status (e.g.
+      `"Queued in Android AICore… (12 s)"`), detect stalls honestly, and offer
+      explicit `Cancel` / `Retry`.
 
 ## 9. Crisp vector iconography, never emoji
 
@@ -432,3 +442,4 @@ offline.
 | Inserting a feed/source shell row before fetching & parsing succeeds | reporting "OK" for a broken 0-episode iconless ghost item (§6) |
 | Holding a Go/JVM state `Mutex` across `DialPeer` / HTTP / network I/O | 4–15 s IPC freeze across every Layer app during background sync (§12) |
 | Gating `BiometricPrompt` launch on `LayerProvider` IPC or `vault.load()` | multi-second blank unlock screen whenever Layer is busy or cold (§12) |
+| Indeterminate `LinearProgressIndicator()` / spinner or ignored `onDownloadProgress` callback on a file/model download | a fake forever-spinning bar that hides real byte progress or a stalled download (§8) |

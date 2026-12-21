@@ -38,7 +38,13 @@ enum class AiBackend(val label: String) {
 sealed interface AiDescribeState {
     data object Checking : AiDescribeState
     data class Downloadable(val backend: AiBackend) : AiDescribeState
-    data class Downloading(val bytesDownloaded: Long, val totalBytes: Long) : AiDescribeState
+    data class Downloading(
+        val bytesDownloaded: Long,
+        val totalBytes: Long,
+        val startedAtMs: Long = System.currentTimeMillis(),
+        val lastProgressAtMs: Long = startedAtMs,
+        val backend: AiBackend = AiBackend.PROMPT,
+    ) : AiDescribeState
     data class Streaming(val partialText: String, val backend: AiBackend) : AiDescribeState
     data class Ready(val text: String, val backend: AiBackend) : AiDescribeState
     data class Unavailable(val reason: String) : AiDescribeState
@@ -170,6 +176,7 @@ class ImageReaderEngine(
                 imageUrl = imageUrl,
                 allowDownload = allowDownload,
                 emit = { send(it) },
+                tryEmit = { trySend(it) },
             )
         }
     }
@@ -195,6 +202,7 @@ class ImageReaderEngine(
             Log.w(TAG, "Prompt API checkStatus failed, will try ImageDescription fallback", t)
             return false
         }
+        Log.i(TAG, "Prompt API checkStatus=$status allowDownload=$allowDownload")
 
         when (status) {
             FeatureStatus.UNAVAILABLE -> {
@@ -206,23 +214,34 @@ class ImageReaderEngine(
                     emit(AiDescribeState.Downloadable(AiBackend.PROMPT))
                     return true
                 }
+                val startedAt = System.currentTimeMillis()
                 var totalBytes = 0L
+                var downloaded = 0L
                 try {
-                    emit(AiDescribeState.Downloading(0L, 0L))
+                    emit(AiDescribeState.Downloading(0L, 0L, startedAt, startedAt, AiBackend.PROMPT))
                     model.download().collect { ds ->
+                        val now = System.currentTimeMillis()
                         when (ds) {
                             is DownloadStatus.DownloadStarted -> {
                                 totalBytes = ds.bytesToDownload
-                                emit(AiDescribeState.Downloading(0L, totalBytes))
+                                Log.i(TAG, "Prompt API DownloadStarted totalBytes=$totalBytes")
+                                emit(AiDescribeState.Downloading(downloaded, totalBytes, startedAt, now, AiBackend.PROMPT))
                             }
                             is DownloadStatus.DownloadProgress -> {
-                                emit(AiDescribeState.Downloading(ds.totalBytesDownloaded, totalBytes))
+                                downloaded = ds.totalBytesDownloaded
+                                emit(AiDescribeState.Downloading(downloaded, totalBytes, startedAt, now, AiBackend.PROMPT))
                             }
                             is DownloadStatus.DownloadFailed -> throw ds.e
-                            DownloadStatus.DownloadCompleted -> Unit
+                            DownloadStatus.DownloadCompleted -> {
+                                Log.i(TAG, "Prompt API DownloadCompleted")
+                                if (totalBytes > 0L) {
+                                    emit(AiDescribeState.Downloading(totalBytes, totalBytes, startedAt, now, AiBackend.PROMPT))
+                                }
+                            }
                         }
                     }
                 } catch (t: Throwable) {
+                    if (t is kotlinx.coroutines.CancellationException) throw t
                     Log.w(TAG, "Prompt API download failed", t)
                     emit(AiDescribeState.Error(friendlyAiError(t)))
                     return true
@@ -261,6 +280,7 @@ class ImageReaderEngine(
                 true
             }
         } catch (t: Throwable) {
+            if (t is kotlinx.coroutines.CancellationException) throw t
             Log.w(TAG, "Prompt API multimodal inference failed; trying ImageDescription fallback", t)
             false
         } finally {
@@ -272,6 +292,7 @@ class ImageReaderEngine(
         imageUrl: String,
         allowDownload: Boolean,
         emit: suspend (AiDescribeState) -> Unit,
+        tryEmit: (AiDescribeState) -> Unit,
     ) {
         val client = try {
             getDescriber()
@@ -284,10 +305,12 @@ class ImageReaderEngine(
         val status = try {
             client.checkFeatureStatus().await()
         } catch (t: Throwable) {
+            if (t is kotlinx.coroutines.CancellationException) throw t
             Log.w(TAG, "ImageDescriber checkFeatureStatus failed", t)
             emit(AiDescribeState.Unavailable(friendlyAiError(t)))
             return
         }
+        Log.i(TAG, "ImageDescriber checkFeatureStatus=$status allowDownload=$allowDownload")
 
         when (status) {
             FeatureStatus.UNAVAILABLE -> {
@@ -299,25 +322,63 @@ class ImageReaderEngine(
                     emit(AiDescribeState.Downloadable(AiBackend.IMAGE_DESCRIPTION))
                     return
                 }
-                var totalBytes = 0L
+                val startedAt = System.currentTimeMillis()
+                val totalBytes = java.util.concurrent.atomic.AtomicLong(0L)
+                val downloaded = java.util.concurrent.atomic.AtomicLong(0L)
                 try {
-                    emit(AiDescribeState.Downloading(0L, 0L))
+                    emit(AiDescribeState.Downloading(0L, 0L, startedAt, startedAt, AiBackend.IMAGE_DESCRIPTION))
                     client.downloadFeature(
                         object : DownloadCallback {
                             override fun onDownloadStarted(bytesToDownload: Long) {
-                                totalBytes = bytesToDownload
+                                totalBytes.set(bytesToDownload)
+                                Log.i(TAG, "ImageDescriber DownloadStarted totalBytes=$bytesToDownload")
+                                tryEmit(
+                                    AiDescribeState.Downloading(
+                                        bytesDownloaded = downloaded.get(),
+                                        totalBytes = bytesToDownload,
+                                        startedAtMs = startedAt,
+                                        lastProgressAtMs = System.currentTimeMillis(),
+                                        backend = AiBackend.IMAGE_DESCRIPTION,
+                                    ),
+                                )
                             }
 
-                            override fun onDownloadProgress(totalBytesDownloaded: Long) = Unit
+                            override fun onDownloadProgress(totalBytesDownloaded: Long) {
+                                downloaded.set(totalBytesDownloaded)
+                                tryEmit(
+                                    AiDescribeState.Downloading(
+                                        bytesDownloaded = totalBytesDownloaded,
+                                        totalBytes = totalBytes.get(),
+                                        startedAtMs = startedAt,
+                                        lastProgressAtMs = System.currentTimeMillis(),
+                                        backend = AiBackend.IMAGE_DESCRIPTION,
+                                    ),
+                                )
+                            }
 
                             override fun onDownloadFailed(e: GenAiException) {
                                 Log.w(TAG, "ImageDescriber download failed: code=${e.errorCode}", e)
                             }
 
-                            override fun onDownloadCompleted() = Unit
+                            override fun onDownloadCompleted() {
+                                Log.i(TAG, "ImageDescriber DownloadCompleted")
+                                val total = totalBytes.get()
+                                if (total > 0L) {
+                                    tryEmit(
+                                        AiDescribeState.Downloading(
+                                            bytesDownloaded = total,
+                                            totalBytes = total,
+                                            startedAtMs = startedAt,
+                                            lastProgressAtMs = System.currentTimeMillis(),
+                                            backend = AiBackend.IMAGE_DESCRIPTION,
+                                        ),
+                                    )
+                                }
+                            }
                         },
                     ).await()
                 } catch (t: Throwable) {
+                    if (t is kotlinx.coroutines.CancellationException) throw t
                     Log.w(TAG, "ImageDescriber downloadFeature failed", t)
                     emit(AiDescribeState.Error(friendlyAiError(t)))
                     return
@@ -342,6 +403,7 @@ class ImageReaderEngine(
             val result = client.runInference(request) { chunk ->
                 if (chunk.isNotEmpty()) {
                     acc.append(chunk)
+                    tryEmit(AiDescribeState.Streaming(acc.toString().trim(), AiBackend.IMAGE_DESCRIPTION))
                 }
             }.await()
             val finalText = result.description.trim().ifBlank { acc.toString().trim() }
@@ -351,6 +413,7 @@ class ImageReaderEngine(
                 emit(AiDescribeState.Ready(finalText, AiBackend.IMAGE_DESCRIPTION))
             }
         } catch (t: Throwable) {
+            if (t is kotlinx.coroutines.CancellationException) throw t
             Log.w(TAG, "ImageDescriber runInference failed", t)
             emit(AiDescribeState.Error(friendlyAiError(t)))
         } finally {
