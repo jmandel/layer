@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Gently leaning reed leaf silhouette with negative-space central vein (108x108 adaptive, radius <= 30dp). -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:fillType="evenOdd"
+        android:pathData="M43,79 C41,62 49,42 66,28 C67,46 60,65 46,79 L44.5,82 L41.5,81 Z M46.5,73.5 L62,36 L60.2,35.2 L44.7,72.7 Z" />
+</vector>
