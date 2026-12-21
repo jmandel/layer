@@ -66,6 +66,8 @@ fun PostRow(
     gutter: Dp,
     nowMs: Long,
     onOpenPost: (Post) -> Unit,
+    onOpenAuthor: (Author) -> Unit,
+    onOpenMention: (Network, String) -> Unit,
     onOpenUrl: (String) -> Unit,
     onOpenMedia: (MediaItem) -> Unit,
     onReply: (Post) -> Unit,
@@ -119,35 +121,48 @@ fun PostRow(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.Top,
         ) {
-            AuthorAvatar(
-                author = post.author,
-                images = images,
-                size = 48.dp,
-            )
+            Box(
+                modifier = Modifier
+                    .clip(ArtShape)
+                    .clickable(role = Role.Button) { onOpenAuthor(post.author) },
+            ) {
+                AuthorAvatar(
+                    author = post.author,
+                    images = images,
+                    size = 48.dp,
+                )
+            }
             Spacer(Modifier.width(Space.md))
             Column(Modifier.weight(1f)) {
-                // Header line: Display name, @handle, · time, quiet 18dp monochrome provenance glyph.
+                // Header line: Display name, @handle (tappable to view author & follow), · time, provenance glyph.
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text(
-                        text = post.author.name.ifBlank { post.author.handle },
-                        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
-                        color = scheme.onSurface,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f, fill = false),
-                    )
-                    Spacer(Modifier.width(Space.xs))
-                    Text(
-                        text = "@${post.author.handle.removePrefix("@")}",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = scheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f, fill = false),
-                    )
+                    Row(
+                        modifier = Modifier
+                            .weight(1f, fill = false)
+                            .clickable(role = Role.Button) { onOpenAuthor(post.author) },
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = post.author.name.ifBlank { post.author.handle },
+                            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                            color = scheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
+                        Spacer(Modifier.width(Space.xs))
+                        Text(
+                            text = "@${post.author.handle.removePrefix("@")}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = scheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
+                    }
                     val timeStr = Format.relativeTime(post.createdAtMs, nowMs)
                     if (timeStr.isNotEmpty()) {
                         Text(
@@ -173,6 +188,7 @@ fun PostRow(
                         post = post,
                         focused = focused,
                         onOpenPost = { onOpenPost(post) },
+                        onOpenMention = { target -> onOpenMention(post.network, target) },
                         onOpenUrl = onOpenUrl,
                     )
                 }
@@ -193,6 +209,7 @@ fun PostRow(
                     QuoteCardView(
                         quote = post.quote,
                         images = images,
+                        onOpenAuthor = { onOpenAuthor(post.quote.author) },
                         onClick = {
                             if (post.quote.url.isNotBlank()) onOpenUrl(post.quote.url)
                         },
@@ -236,6 +253,7 @@ private fun PostBodyText(
     post: Post,
     focused: Boolean,
     onOpenPost: () -> Unit,
+    onOpenMention: (String) -> Unit,
     onOpenUrl: (String) -> Unit,
 ) {
     val scheme = MaterialTheme.colorScheme
@@ -248,24 +266,24 @@ private fun PostBodyText(
                 val end = s.end.coerceIn(start, post.text.length)
                 if (end <= start) continue
                 addStyle(SpanStyle(color = linkColor), start, end)
-                val targetUrl = if (s.target.startsWith("https://") || s.target.startsWith("http://")) {
-                    s.target
+                if (s.kind == SpanKind.MENTION) {
+                    addStringAnnotation(tag = "MENTION", annotation = s.target, start = start, end = end)
                 } else {
-                    when (s.kind) {
-                        SpanKind.LINK -> s.target
-                        SpanKind.MENTION -> if (post.network == Network.BLUESKY) {
-                            "https://bsky.app/profile/${s.target}"
-                        } else {
-                            "https://x.com/${s.target.removePrefix("@")}"
-                        }
-                        SpanKind.TAG -> if (post.network == Network.BLUESKY) {
-                            "https://bsky.app/hashtag/${s.target.removePrefix("#")}"
-                        } else {
-                            "https://x.com/hashtag/${s.target.removePrefix("#")}"
+                    val targetUrl = if (s.target.startsWith("https://") || s.target.startsWith("http://")) {
+                        s.target
+                    } else {
+                        when (s.kind) {
+                            SpanKind.LINK -> s.target
+                            SpanKind.TAG -> if (post.network == Network.BLUESKY) {
+                                "https://bsky.app/hashtag/${s.target.removePrefix("#")}"
+                            } else {
+                                "https://x.com/hashtag/${s.target.removePrefix("#")}"
+                            }
+                            SpanKind.MENTION -> s.target
                         }
                     }
+                    addStringAnnotation(tag = "URL", annotation = targetUrl, start = start, end = end)
                 }
-                addStringAnnotation(tag = "URL", annotation = targetUrl, start = start, end = end)
             }
         }
     }
@@ -281,6 +299,11 @@ private fun PostBodyText(
             text = annotated,
             style = textStyle,
             onClick = { offset ->
+                val mention = annotated.getStringAnnotations(tag = "MENTION", start = offset, end = offset).firstOrNull()
+                if (mention != null) {
+                    onOpenMention(mention.item)
+                    return@ClickableText
+                }
                 val ann = annotated.getStringAnnotations(tag = "URL", start = offset, end = offset).firstOrNull()
                 if (ann != null) onOpenUrl(ann.item) else onOpenPost()
             },
@@ -638,6 +661,7 @@ private fun MediaTile(
 private fun QuoteCardView(
     quote: QuotePost,
     images: ImageCache,
+    onOpenAuthor: () -> Unit,
     onClick: () -> Unit,
 ) {
     val scheme = MaterialTheme.colorScheme
@@ -650,7 +674,10 @@ private fun QuoteCardView(
             .clickable(onClick = onClick)
             .padding(Space.md),
     ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.clickable(role = Role.Button, onClick = onOpenAuthor),
+        ) {
             AuthorAvatar(author = quote.author, images = images, size = 20.dp)
             Spacer(Modifier.width(Space.sm))
             Text(

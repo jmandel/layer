@@ -135,6 +135,34 @@ data class ThreadState(
     val error: String? = null,
 )
 
+data class AuthorProfile(
+    val network: Network,
+    val id: String,
+    val handle: String,
+    val name: String,
+    val avatarUrl: String? = null,
+    val description: String = "",
+    val followersCount: Int = 0,
+    val followsCount: Int = 0,
+    val postsCount: Int = 0,
+    val followUri: String? = null,
+    val followedBy: Boolean = false,
+) {
+    val isFollowing: Boolean get() = !followUri.isNullOrBlank()
+}
+
+data class ProfileState(
+    val actorKey: String,
+    val profile: AuthorProfile,
+    val posts: List<Post> = emptyList(),
+    val cursor: String? = null,
+    val loading: Boolean = false,
+    val loadingMore: Boolean = false,
+    val followBusy: Boolean = false,
+    val isSelf: Boolean = false,
+    val error: String? = null,
+)
+
 /** Lossless JSON codec for SQLite WAL cache and optional Layer saved-post sync. */
 object PostCodec {
     fun encode(post: Post): String = toJson(post).toString()

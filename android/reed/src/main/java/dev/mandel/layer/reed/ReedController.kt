@@ -1,10 +1,13 @@
 package dev.mandel.layer.reed
 
 import dev.mandel.layer.reed.db.ReedRepository
+import dev.mandel.layer.reed.model.Author
+import dev.mandel.layer.reed.model.AuthorProfile
 import dev.mandel.layer.reed.model.BlueskySession
 import dev.mandel.layer.reed.model.Counts
 import dev.mandel.layer.reed.model.Network
 import dev.mandel.layer.reed.model.Post
+import dev.mandel.layer.reed.model.ProfileState
 import dev.mandel.layer.reed.model.ThreadState
 import dev.mandel.layer.reed.model.XBridgeState
 import dev.mandel.layer.reed.net.BlueskyClient
@@ -39,8 +42,10 @@ class ReedController(
 
     private var bskyRefreshJob: Job? = null
     private var bskyLoadMoreJob: Job? = null
+    private var profileJob: Job? = null
     private val inFlightLikes = Collections.synchronizedSet(HashSet<String>())
     private val inFlightReposts = Collections.synchronizedSet(HashSet<String>())
+    private val inFlightFollows = Collections.synchronizedSet(HashSet<String>())
 
     private val _bskySession = MutableStateFlow<BlueskySession?>(null)
     val bskySession: StateFlow<BlueskySession?> = _bskySession.asStateFlow()
@@ -68,6 +73,9 @@ class ReedController(
 
     private val _thread = MutableStateFlow<ThreadState?>(null)
     val thread: StateFlow<ThreadState?> = _thread.asStateFlow()
+
+    private val _profile = MutableStateFlow<ProfileState?>(null)
+    val profile: StateFlow<ProfileState?> = _profile.asStateFlow()
 
     private val _statusMessage = MutableStateFlow<String?>(null)
     val statusMessage: StateFlow<String?> = _statusMessage.asStateFlow()
@@ -133,6 +141,9 @@ class ReedController(
         bsky.logout()
         _bskySession.value = null
         _bskyCursor.value = null
+        if (_profile.value?.profile?.network == Network.BLUESKY) {
+            closeProfile()
+        }
         scope.launch {
             hydrated.await()
             repo.setMeta("bsky_cursor", null)
@@ -282,6 +293,156 @@ class ReedController(
         _thread.value = null
     }
 
+    fun openProfile(author: Author) {
+        val actor = author.id.ifBlank { author.handle }.trim().removePrefix("@")
+        if (actor.isBlank()) return
+        val key = "${author.network.wire}:$actor"
+        val cachedPosts = repo.posts.value.filter {
+            it.network == author.network &&
+                (it.author.id.equals(author.id, ignoreCase = true) ||
+                    it.author.handle.equals(author.handle, ignoreCase = true))
+        }
+        val selfDid = _bskySession.value?.did
+        val seed = AuthorProfile(
+            network = author.network,
+            id = author.id,
+            handle = author.handle.removePrefix("@"),
+            name = author.name.ifBlank { author.handle.removePrefix("@") },
+            avatarUrl = author.avatarUrl,
+        )
+        _profile.value = ProfileState(
+            actorKey = key,
+            profile = seed,
+            posts = cachedPosts,
+            loading = author.network == Network.BLUESKY && _bskySession.value != null,
+            isSelf = author.network == Network.BLUESKY && !selfDid.isNullOrBlank() && author.id == selfDid,
+        )
+        if (author.network != Network.BLUESKY || _bskySession.value == null) return
+        profileJob?.cancel()
+        profileJob = scope.launch {
+            try {
+                val prof = bsky.getProfile(actor)
+                val feed = runCatching { bsky.getAuthorFeed(prof.id.ifBlank { actor }, cursor = null, limit = 30) }.getOrNull()
+                if (_profile.value?.actorKey == key) {
+                    _profile.value = ProfileState(
+                        actorKey = key,
+                        profile = prof,
+                        posts = feed?.posts ?: cachedPosts,
+                        cursor = feed?.cursor,
+                        loading = false,
+                        isSelf = prof.id == _bskySession.value?.did,
+                    )
+                }
+            } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                if (_profile.value?.actorKey == key) {
+                    _profile.value = _profile.value?.copy(loading = false, error = e.message ?: "Couldn't load profile")
+                }
+            }
+        }
+    }
+
+    fun openBlueskyActor(actorOrHandle: String) {
+        val clean = actorOrHandle.trim().removePrefix("@")
+        if (clean.isBlank()) return
+        openProfile(
+            Author(
+                network = Network.BLUESKY,
+                id = if (clean.startsWith("did:")) clean else "",
+                handle = if (clean.startsWith("did:")) "" else clean,
+                name = clean,
+            ),
+        )
+    }
+
+    fun closeProfile() {
+        profileJob?.cancel()
+        _profile.value = null
+    }
+
+    fun loadMoreProfilePosts() {
+        val cur = _profile.value ?: return
+        val cursor = cur.cursor ?: return
+        if (cur.loadingMore || cur.profile.network != Network.BLUESKY || _bskySession.value == null) return
+        val key = cur.actorKey
+        _profile.value = cur.copy(loadingMore = true)
+        scope.launch {
+            try {
+                val actor = cur.profile.id.ifBlank { cur.profile.handle }
+                val page = bsky.getAuthorFeed(actor, cursor = cursor, limit = 30)
+                val latest = _profile.value
+                if (latest?.actorKey == key) {
+                    val seen = latest.posts.mapTo(HashSet()) { it.postKey }
+                    val merged = latest.posts + page.posts.filter { seen.add(it.postKey) }
+                    _profile.value = latest.copy(posts = merged, cursor = page.cursor, loadingMore = false)
+                }
+            } catch (e: Exception) {
+                val latest = _profile.value
+                if (latest?.actorKey == key) {
+                    _profile.value = latest.copy(loadingMore = false)
+                }
+                _statusMessage.value = e.message ?: "Couldn't load older posts"
+            }
+        }
+    }
+
+    fun toggleFollow() {
+        val cur = _profile.value ?: return
+        if (cur.profile.network != Network.BLUESKY || cur.isSelf || _bskySession.value == null) return
+        val did = cur.profile.id.takeIf { it.startsWith("did:") } ?: return
+        if (!inFlightFollows.add(did)) return
+        val wasFollowing = cur.profile.isFollowing
+        val prevUri = cur.profile.followUri
+        val key = cur.actorKey
+
+        _profile.value = cur.copy(
+            followBusy = true,
+            profile = cur.profile.copy(
+                followUri = if (wasFollowing) null else "pending",
+                followersCount = (cur.profile.followersCount + if (wasFollowing) -1 else 1).coerceAtLeast(0),
+            ),
+        )
+        scope.launch {
+            try {
+                if (wasFollowing) {
+                    prevUri?.let { bsky.unfollow(it) }
+                    val latest = _profile.value
+                    if (latest?.actorKey == key) {
+                        _profile.value = latest.copy(
+                            followBusy = false,
+                            profile = latest.profile.copy(followUri = null),
+                        )
+                    }
+                    _statusMessage.value = "Unfollowed @${cur.profile.handle}"
+                } else {
+                    val uri = bsky.follow(did)
+                    val latest = _profile.value
+                    if (latest?.actorKey == key) {
+                        _profile.value = latest.copy(
+                            followBusy = false,
+                            profile = latest.profile.copy(followUri = uri),
+                        )
+                    }
+                    _statusMessage.value = "Following @${cur.profile.handle}"
+                }
+            } catch (e: Exception) {
+                val latest = _profile.value
+                if (latest?.actorKey == key) {
+                    _profile.value = latest.copy(
+                        followBusy = false,
+                        profile = latest.profile.copy(
+                            followUri = prevUri,
+                            followersCount = (latest.profile.followersCount + if (wasFollowing) 1 else -1).coerceAtLeast(0),
+                        ),
+                    )
+                }
+                _statusMessage.value = e.message ?: "Follow update failed"
+            } finally {
+                inFlightFollows.remove(did)
+            }
+        }
+    }
+
     fun toggleSaved(post: Post) {
         scope.launch {
             hydrated.await()
@@ -417,6 +578,12 @@ class ReedController(
                 parents = curThread.parents.map { if (it.postKey == postKey) (updated ?: transform(it)) else it },
                 focus = curThread.focus?.let { if (it.postKey == postKey) (updated ?: transform(it)) else it },
                 replies = curThread.replies.map { if (it.postKey == postKey) (updated ?: transform(it)) else it },
+            )
+        }
+        val curProfile = _profile.value
+        if (curProfile != null && curProfile.posts.any { it.postKey == postKey }) {
+            _profile.value = curProfile.copy(
+                posts = curProfile.posts.map { if (it.postKey == postKey) (updated ?: transform(it)) else it },
             )
         }
         return updated

@@ -1,5 +1,6 @@
 package dev.mandel.layer.reed.net
 
+import dev.mandel.layer.reed.model.AuthorProfile
 import dev.mandel.layer.reed.model.BlueskySession
 import dev.mandel.layer.reed.model.Post
 import kotlinx.coroutines.Dispatchers
@@ -81,6 +82,40 @@ class BlueskyClient(
             b.addQueryParameter("depth", depth.toString())
         }
         return BlueskyParser.parseThread(body)
+    }
+
+    suspend fun getProfile(actor: String): AuthorProfile {
+        val body = authedGet("app.bsky.actor.getProfile") { b ->
+            b.addQueryParameter("actor", actor.trim().removePrefix("@"))
+        }
+        return BlueskyParser.parseProfile(body)
+    }
+
+    suspend fun getAuthorFeed(actor: String, cursor: String? = null, limit: Int = 30): TimelinePage {
+        val body = authedGet("app.bsky.feed.getAuthorFeed") { b ->
+            b.addQueryParameter("actor", actor.trim().removePrefix("@"))
+            b.addQueryParameter("limit", limit.coerceIn(1, 100).toString())
+            if (!cursor.isNullOrBlank()) b.addQueryParameter("cursor", cursor)
+        }
+        return BlueskyParser.parseTimeline(body)
+    }
+
+    suspend fun follow(did: String): String {
+        val session = requireSession()
+        val body = authedPost("com.atproto.repo.createRecord", JSONObject().apply {
+            put("repo", session.did)
+            put("collection", "app.bsky.graph.follow")
+            put("record", JSONObject().apply {
+                put("\$type", "app.bsky.graph.follow")
+                put("subject", did)
+                put("createdAt", Instant.now().toString())
+            })
+        })
+        return JSONObject(body).getString("uri")
+    }
+
+    suspend fun unfollow(followUri: String) {
+        deleteRecordByUri("app.bsky.graph.follow", followUri)
     }
 
     suspend fun like(post: Post): String {

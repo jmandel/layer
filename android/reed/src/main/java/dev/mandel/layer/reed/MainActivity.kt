@@ -11,6 +11,8 @@ import androidx.activity.enableEdgeToEdge
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.core.view.WindowCompat
+import dev.mandel.layer.reed.model.Author
+import dev.mandel.layer.reed.model.Network
 import dev.mandel.layer.reed.model.Post
 import dev.mandel.layer.reed.net.XWebViewBridge
 import dev.mandel.layer.reed.ui.ReedAppUi
@@ -47,6 +49,7 @@ class MainActivity : ComponentActivity() {
                     when {
                         controller.xOverlayOpen.value && xBridge.webView.canGoBack() -> xBridge.webView.goBack()
                         controller.xOverlayOpen.value -> controller.hideXOverlay()
+                        controller.profile.value != null -> controller.closeProfile()
                         controller.thread.value != null -> controller.closeThread()
                         else -> {
                             isEnabled = false
@@ -90,6 +93,8 @@ class MainActivity : ComponentActivity() {
                     controller.showXOverlay("@${post.author.handle.removePrefix("@")}")
                     xBridge.openUrl(post.url)
                 },
+                onOpenAuthor = { author -> openAuthor(controller, author) },
+                onOpenMention = { network, target -> openMention(controller, network, target) },
                 onSignOutX = {
                     xBridge.clearSession()
                     controller.clearXCache()
@@ -122,6 +127,35 @@ class MainActivity : ComponentActivity() {
     override fun onDestroy() {
         xBridge.destroy()
         super.onDestroy()
+    }
+
+    private fun openAuthor(controller: ReedController, author: Author) {
+        if (author.network == Network.BLUESKY) {
+            if (controller.xOverlayOpen.value) controller.hideXOverlay()
+            controller.openProfile(author)
+        } else {
+            val handle = author.handle.trim().removePrefix("@")
+            if (handle.isNotBlank()) {
+                controller.showXOverlay("@$handle")
+                xBridge.openUrl("https://x.com/$handle")
+            }
+        }
+    }
+
+    private fun openMention(controller: ReedController, network: Network, target: String) {
+        if (network == Network.BLUESKY) {
+            if (controller.xOverlayOpen.value) controller.hideXOverlay()
+            controller.openBlueskyActor(target)
+        } else {
+            val url = if (target.startsWith("https://") || target.startsWith("http://")) {
+                target
+            } else {
+                "https://x.com/${target.trim().removePrefix("@")}"
+            }
+            val handle = Uri.parse(url).pathSegments.firstOrNull().orEmpty().removePrefix("@")
+            controller.showXOverlay(if (handle.isNotBlank()) "@$handle" else "X")
+            xBridge.openUrl(url)
+        }
     }
 
     private fun openExternalUrl(url: String) {

@@ -1,6 +1,7 @@
 package dev.mandel.layer.reed.net
 
 import dev.mandel.layer.reed.model.Author
+import dev.mandel.layer.reed.model.AuthorProfile
 import dev.mandel.layer.reed.model.Counts
 import dev.mandel.layer.reed.model.LinkCard
 import dev.mandel.layer.reed.model.MediaItem
@@ -37,6 +38,25 @@ object BlueskyParser {
             parseFeedViewPost(item)?.let(posts::add)
         }
         return TimelinePage(posts, cursor)
+    }
+
+    fun parseProfile(body: String): AuthorProfile {
+        val o = JSONObject(body)
+        val handle = o.optString("handle")
+        val viewer = o.optJSONObject("viewer")
+        return AuthorProfile(
+            network = Network.BLUESKY,
+            id = o.optString("did").ifBlank { handle },
+            handle = handle,
+            name = o.optString("displayName").ifBlank { handle },
+            avatarUrl = o.optString("avatar").takeIf { it.isNotBlank() },
+            description = o.optString("description").trim(),
+            followersCount = o.optInt("followersCount", 0),
+            followsCount = o.optInt("followsCount", 0),
+            postsCount = o.optInt("postsCount", 0),
+            followUri = viewer?.optString("following")?.takeIf { it.isNotBlank() },
+            followedBy = !viewer?.optString("followedBy").isNullOrBlank(),
+        )
     }
 
     fun parseThread(body: String): ParsedThread {

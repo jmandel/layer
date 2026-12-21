@@ -84,10 +84,12 @@ import dev.mandel.layer.design.TouchMin
 import dev.mandel.layer.design.TwoPaneMin
 import dev.mandel.layer.design.screenGutter
 import dev.mandel.layer.reed.ReedController
+import dev.mandel.layer.reed.model.Author
 import dev.mandel.layer.reed.model.FeedFilter
 import dev.mandel.layer.reed.model.MediaItem
 import dev.mandel.layer.reed.model.Network
 import dev.mandel.layer.reed.model.Post
+import dev.mandel.layer.reed.model.ProfileState
 import dev.mandel.layer.reed.model.ReedTab
 import dev.mandel.layer.reed.model.ThreadState
 import dev.mandel.layer.reed.model.XBridgeState
@@ -111,6 +113,8 @@ fun ReedAppUi(
     onRefreshAll: () -> Unit,
     onOpenXSignIn: () -> Unit,
     onOpenInX: (Post) -> Unit,
+    onOpenAuthor: (Author) -> Unit,
+    onOpenMention: (Network, String) -> Unit,
     onSignOutX: () -> Unit,
     onOpenUrl: (String) -> Unit,
     onShare: (Post) -> Unit,
@@ -129,6 +133,7 @@ fun ReedAppUi(
         val xState by controller.xState.collectAsState()
         val xDrift by controller.xDriftWarning.collectAsState()
         val thread by controller.thread.collectAsState()
+        val profile by controller.profile.collectAsState()
         val statusMsg by controller.statusMessage.collectAsState()
 
         var tab by rememberSaveable { mutableStateOf(ReedTab.FEED) }
@@ -142,6 +147,7 @@ fun ReedAppUi(
         val feedListState = rememberLazyListState()
         val savedListState = rememberLazyListState()
         val threadListState = remember(thread?.focusKey) { LazyListState() }
+        val profileListState = remember(profile?.actorKey) { LazyListState() }
 
         var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
         LaunchedEffect(Unit) {
@@ -335,11 +341,14 @@ fun ReedAppUi(
                                     onOpenPost = { p ->
                                         if (p.network == Network.BLUESKY) {
                                             if (xOverlayOpen) onHideXOverlay()
+                                            if (profile != null) controller.closeProfile()
                                             controller.openThread(p)
                                         } else {
                                             onOpenInX(p)
                                         }
                                     },
+                                    onOpenAuthor = onOpenAuthor,
+                                    onOpenMention = onOpenMention,
                                     onOpenUrl = onOpenUrl,
                                     onOpenMedia = { lightboxMedia = it },
                                     onReply = { replyTarget = it },
@@ -361,11 +370,14 @@ fun ReedAppUi(
                                     onOpenPost = { p ->
                                         if (p.network == Network.BLUESKY) {
                                             if (xOverlayOpen) onHideXOverlay()
+                                            if (profile != null) controller.closeProfile()
                                             controller.openThread(p)
                                         } else {
                                             onOpenInX(p)
                                         }
                                     },
+                                    onOpenAuthor = onOpenAuthor,
+                                    onOpenMention = onOpenMention,
                                     onOpenUrl = onOpenUrl,
                                     onOpenMedia = { lightboxMedia = it },
                                     onReply = { replyTarget = it },
@@ -412,18 +424,30 @@ fun ReedAppUi(
                                 .statusBarsPadding()
                                 .navigationBarsPadding(),
                         ) {
+                            val p = profile
                             val t = thread
-                            if (t != null) {
-                                ThreadPane(
-                                    listState = threadListState,
-                                    state = t,
+                            when {
+                                p != null -> ProfilePane(
+                                    listState = profileListState,
+                                    state = p,
                                     savedKeys = savedKeys,
                                     images = images,
                                     gutter = paneGutter,
                                     nowMs = nowMs,
-                                    showBack = false,
-                                    onBack = { controller.closeThread() },
-                                    onOpenPost = { controller.openThread(it) },
+                                    showBack = t != null,
+                                    onBack = { controller.closeProfile() },
+                                    onToggleFollow = { controller.toggleFollow() },
+                                    onLoadMore = { controller.loadMoreProfilePosts() },
+                                    onOpenPost = { post ->
+                                        if (post.network == Network.BLUESKY) {
+                                            controller.closeProfile()
+                                            controller.openThread(post)
+                                        } else {
+                                            onOpenInX(post)
+                                        }
+                                    },
+                                    onOpenAuthor = onOpenAuthor,
+                                    onOpenMention = onOpenMention,
                                     onOpenUrl = onOpenUrl,
                                     onOpenMedia = { lightboxMedia = it },
                                     onReply = { replyTarget = it },
@@ -433,8 +457,28 @@ fun ReedAppUi(
                                     onShare = onShare,
                                     onOpenInX = onOpenInX,
                                 )
-                            } else {
-                                EmptyDetailPane(
+                                t != null -> ThreadPane(
+                                    listState = threadListState,
+                                    state = t,
+                                    savedKeys = savedKeys,
+                                    images = images,
+                                    gutter = paneGutter,
+                                    nowMs = nowMs,
+                                    showBack = false,
+                                    onBack = { controller.closeThread() },
+                                    onOpenPost = { controller.openThread(it) },
+                                    onOpenAuthor = onOpenAuthor,
+                                    onOpenMention = onOpenMention,
+                                    onOpenUrl = onOpenUrl,
+                                    onOpenMedia = { lightboxMedia = it },
+                                    onReply = { replyTarget = it },
+                                    onToggleRepost = { controller.toggleRepost(it) },
+                                    onToggleLike = { controller.toggleLike(it) },
+                                    onToggleSaved = { controller.toggleSaved(it) },
+                                    onShare = onShare,
+                                    onOpenInX = onOpenInX,
+                                )
+                                else -> EmptyDetailPane(
                                     xConnected = xState == XBridgeState.READY || xState == XBridgeState.SYNCING,
                                     onOpenX = { onShowXOverlay("X") },
                                 )
@@ -446,7 +490,8 @@ fun ReedAppUi(
 
             // Compact-screen full-screen Thread overlay (0ms instant switch)
             val currentThread = thread
-            if (!twoPane && currentThread != null && !xOverlayOpen) {
+            val currentProfile = profile
+            if (!twoPane && currentThread != null && currentProfile == null && !xOverlayOpen) {
                 Surface(
                     color = scheme.surface,
                     modifier = Modifier
@@ -465,6 +510,51 @@ fun ReedAppUi(
                         showBack = true,
                         onBack = { controller.closeThread() },
                         onOpenPost = { controller.openThread(it) },
+                        onOpenAuthor = onOpenAuthor,
+                        onOpenMention = onOpenMention,
+                        onOpenUrl = onOpenUrl,
+                        onOpenMedia = { lightboxMedia = it },
+                        onReply = { replyTarget = it },
+                        onToggleRepost = { controller.toggleRepost(it) },
+                        onToggleLike = { controller.toggleLike(it) },
+                        onToggleSaved = { controller.toggleSaved(it) },
+                        onShare = onShare,
+                        onOpenInX = onOpenInX,
+                    )
+                }
+            }
+
+            // Compact-screen full-screen Profile overlay (0ms instant switch, sits above Thread)
+            if (!twoPane && currentProfile != null && !xOverlayOpen) {
+                Surface(
+                    color = scheme.surface,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .zIndex(2.5f)
+                        .statusBarsPadding()
+                        .navigationBarsPadding(),
+                ) {
+                    ProfilePane(
+                        listState = profileListState,
+                        state = currentProfile,
+                        savedKeys = savedKeys,
+                        images = images,
+                        gutter = paneGutter,
+                        nowMs = nowMs,
+                        showBack = true,
+                        onBack = { controller.closeProfile() },
+                        onToggleFollow = { controller.toggleFollow() },
+                        onLoadMore = { controller.loadMoreProfilePosts() },
+                        onOpenPost = { post ->
+                            if (post.network == Network.BLUESKY) {
+                                controller.closeProfile()
+                                controller.openThread(post)
+                            } else {
+                                onOpenInX(post)
+                            }
+                        },
+                        onOpenAuthor = onOpenAuthor,
+                        onOpenMention = onOpenMention,
                         onOpenUrl = onOpenUrl,
                         onOpenMedia = { lightboxMedia = it },
                         onReply = { replyTarget = it },
@@ -615,6 +705,8 @@ private fun FeedList(
     onSignInX: () -> Unit,
     onLoadMore: () -> Unit,
     onOpenPost: (Post) -> Unit,
+    onOpenAuthor: (Author) -> Unit,
+    onOpenMention: (Network, String) -> Unit,
     onOpenUrl: (String) -> Unit,
     onOpenMedia: (MediaItem) -> Unit,
     onReply: (Post) -> Unit,
@@ -696,6 +788,8 @@ private fun FeedList(
                 gutter = gutter,
                 nowMs = nowMs,
                 onOpenPost = onOpenPost,
+                onOpenAuthor = onOpenAuthor,
+                onOpenMention = onOpenMention,
                 onOpenUrl = onOpenUrl,
                 onOpenMedia = onOpenMedia,
                 onReply = onReply,
@@ -758,6 +852,8 @@ private fun SavedList(
     gutter: Dp,
     nowMs: Long,
     onOpenPost: (Post) -> Unit,
+    onOpenAuthor: (Author) -> Unit,
+    onOpenMention: (Network, String) -> Unit,
     onOpenUrl: (String) -> Unit,
     onOpenMedia: (MediaItem) -> Unit,
     onReply: (Post) -> Unit,
@@ -795,6 +891,8 @@ private fun SavedList(
                 gutter = gutter,
                 nowMs = nowMs,
                 onOpenPost = onOpenPost,
+                onOpenAuthor = onOpenAuthor,
+                onOpenMention = onOpenMention,
                 onOpenUrl = onOpenUrl,
                 onOpenMedia = onOpenMedia,
                 onReply = onReply,
@@ -819,6 +917,8 @@ private fun ThreadPane(
     showBack: Boolean,
     onBack: () -> Unit,
     onOpenPost: (Post) -> Unit,
+    onOpenAuthor: (Author) -> Unit,
+    onOpenMention: (Network, String) -> Unit,
     onOpenUrl: (String) -> Unit,
     onOpenMedia: (MediaItem) -> Unit,
     onReply: (Post) -> Unit,
@@ -861,6 +961,8 @@ private fun ThreadPane(
                     gutter = gutter,
                     nowMs = nowMs,
                     onOpenPost = onOpenPost,
+                    onOpenAuthor = onOpenAuthor,
+                    onOpenMention = onOpenMention,
                     onOpenUrl = onOpenUrl,
                     onOpenMedia = onOpenMedia,
                     onReply = onReply,
@@ -882,6 +984,8 @@ private fun ThreadPane(
                         nowMs = nowMs,
                         focused = true,
                         onOpenPost = {},
+                        onOpenAuthor = onOpenAuthor,
+                        onOpenMention = onOpenMention,
                         onOpenUrl = onOpenUrl,
                         onOpenMedia = onOpenMedia,
                         onReply = onReply,
@@ -908,6 +1012,8 @@ private fun ThreadPane(
                         gutter = gutter,
                         nowMs = nowMs,
                         onOpenPost = onOpenPost,
+                        onOpenAuthor = onOpenAuthor,
+                        onOpenMention = onOpenMention,
                         onOpenUrl = onOpenUrl,
                         onOpenMedia = onOpenMedia,
                         onReply = onReply,
@@ -917,6 +1023,202 @@ private fun ThreadPane(
                         onShare = onShare,
                         onOpenInX = onOpenInX,
                     )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ProfilePane(
+    listState: LazyListState,
+    state: ProfileState,
+    savedKeys: Set<String>,
+    images: ImageCache,
+    gutter: Dp,
+    nowMs: Long,
+    showBack: Boolean,
+    onBack: () -> Unit,
+    onToggleFollow: () -> Unit,
+    onLoadMore: () -> Unit,
+    onOpenPost: (Post) -> Unit,
+    onOpenAuthor: (Author) -> Unit,
+    onOpenMention: (Network, String) -> Unit,
+    onOpenUrl: (String) -> Unit,
+    onOpenMedia: (MediaItem) -> Unit,
+    onReply: (Post) -> Unit,
+    onToggleRepost: (Post) -> Unit,
+    onToggleLike: (Post) -> Unit,
+    onToggleSaved: (Post) -> Unit,
+    onShare: (Post) -> Unit,
+    onOpenInX: (Post) -> Unit,
+) {
+    val scheme = MaterialTheme.colorScheme
+    val p = state.profile
+    val avatarAuthor = remember(p) {
+        Author(network = p.network, id = p.id, handle = p.handle, name = p.name, avatarUrl = p.avatarUrl)
+    }
+    Column(Modifier.fillMaxSize()) {
+        LayerTopBar(
+            title = p.name.ifBlank { "@${p.handle}" },
+            subtitle = if (p.handle.isNotBlank()) "@${p.handle.removePrefix("@")}" else null,
+            gutter = gutter,
+            leadingIcon = if (showBack) ReedIcons.Back else null,
+            leadingDescription = if (showBack) "Back" else null,
+            onLeadingClick = if (showBack) onBack else null,
+            trailing = if (!showBack) {
+                { LayerIconButton(ReedIcons.Close, "Close profile", onClick = onBack) }
+            } else null,
+        )
+        BusyLine(busy = state.loading)
+        LazyColumn(
+            state = listState,
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(bottom = Space.xxl),
+        ) {
+            item(key = "profile_header") {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = gutter, vertical = Space.lg),
+                    verticalArrangement = Arrangement.spacedBy(Space.sm),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        AuthorAvatar(author = avatarAuthor, images = images, size = 64.dp)
+                        if (p.network == Network.BLUESKY && !state.isSelf && p.id.startsWith("did:")) {
+                            if (p.isFollowing) {
+                                OutlinedButton(
+                                    onClick = onToggleFollow,
+                                    enabled = !state.followBusy,
+                                    modifier = Modifier.heightIn(min = TouchMin),
+                                ) {
+                                    Text("Following")
+                                }
+                            } else {
+                                Button(
+                                    onClick = onToggleFollow,
+                                    enabled = !state.followBusy,
+                                    modifier = Modifier.heightIn(min = TouchMin),
+                                ) {
+                                    Text("Follow")
+                                }
+                            }
+                        }
+                    }
+
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Space.sm)) {
+                        Text(
+                            text = p.name.ifBlank { p.handle },
+                            style = MaterialTheme.typography.titleLarge,
+                            color = scheme.onSurface,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
+                        ReedIcon(
+                            icon = if (p.network == Network.BLUESKY) ReedIcons.Bluesky else ReedIcons.X,
+                            contentDescription = p.network.label,
+                            tint = scheme.onSurfaceVariant,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Space.sm)) {
+                        if (p.handle.isNotBlank()) {
+                            Text(
+                                text = "@${p.handle.removePrefix("@")}",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = scheme.onSurfaceVariant,
+                            )
+                        }
+                        if (p.followedBy) {
+                            Surface(shape = PillShape, color = scheme.surfaceContainerHigh) {
+                                Text(
+                                    text = "Follows you",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = scheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(horizontal = Space.sm, vertical = Space.xs),
+                                )
+                            }
+                        }
+                    }
+
+                    if (p.description.isNotBlank()) {
+                        Text(
+                            text = p.description,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = scheme.onSurface,
+                        )
+                    }
+
+                    if (p.followersCount > 0 || p.followsCount > 0 || p.postsCount > 0) {
+                        val stats = buildString {
+                            append(Format.compactCount(p.followersCount).ifEmpty { "0" })
+                            append(" followers · ")
+                            append(Format.compactCount(p.followsCount).ifEmpty { "0" })
+                            append(" following · ")
+                            append(Format.compactCount(p.postsCount).ifEmpty { "0" })
+                            append(" posts")
+                        }
+                        Text(
+                            text = stats,
+                            style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+                            color = scheme.onSurfaceVariant,
+                        )
+                    }
+
+                    if (state.error != null) {
+                        Text(
+                            text = state.error,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = scheme.error,
+                        )
+                    }
+                }
+                HorizontalDivider(thickness = 1.dp, color = scheme.outlineVariant)
+            }
+
+            itemsIndexed(state.posts, key = { _, post -> "prof:${post.postKey}" }) { _, post ->
+                PostRow(
+                    post = post,
+                    saved = post.postKey in savedKeys,
+                    images = images,
+                    gutter = gutter,
+                    nowMs = nowMs,
+                    onOpenPost = onOpenPost,
+                    onOpenAuthor = onOpenAuthor,
+                    onOpenMention = onOpenMention,
+                    onOpenUrl = onOpenUrl,
+                    onOpenMedia = onOpenMedia,
+                    onReply = onReply,
+                    onToggleRepost = onToggleRepost,
+                    onToggleLike = onToggleLike,
+                    onToggleSaved = onToggleSaved,
+                    onShare = onShare,
+                    onOpenInX = onOpenInX,
+                )
+            }
+
+            if (state.cursor != null) {
+                item(key = "prof_load_more") {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = Space.lg),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        OutlinedButton(
+                            onClick = onLoadMore,
+                            enabled = !state.loadingMore,
+                            modifier = Modifier.heightIn(min = TouchMin),
+                        ) {
+                            Text(if (state.loadingMore) "Loading…" else "Load older posts")
+                        }
+                    }
                 }
             }
         }

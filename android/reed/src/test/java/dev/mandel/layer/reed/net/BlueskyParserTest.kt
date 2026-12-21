@@ -176,6 +176,35 @@ class BlueskyParserTest {
         assertEquals("#LayerSuite", tagSlice)
     }
 
+    @Test
+    fun `parses Bluesky author profile with viewer follow state and counts`() {
+        val json = """
+        {
+          "did": "did:plc:alice123",
+          "handle": "alice.bsky.social",
+          "displayName": "Alice Example",
+          "avatar": "https://cdn.bsky.app/a.jpg",
+          "description": "Building calm tools.",
+          "followersCount": 1420,
+          "followsCount": 210,
+          "postsCount": 88,
+          "viewer": {
+            "following": "at://did:plc:me/app.bsky.graph.follow/3abc",
+            "followedBy": "at://did:plc:alice123/app.bsky.graph.follow/3xyz"
+          }
+        }
+        """.trimIndent()
+
+        val profile = BlueskyParser.parseProfile(json)
+        assertEquals("did:plc:alice123", profile.id)
+        assertEquals("alice.bsky.social", profile.handle)
+        assertEquals("Alice Example", profile.name)
+        assertEquals("Building calm tools.", profile.description)
+        assertEquals(1420, profile.followersCount)
+        assertTrue(profile.isFollowing)
+        assertTrue(profile.followedBy)
+    }
+
     private fun ByteArray.indexOfSlice(needle: ByteArray): Int {
         outer@ for (i in 0..(size - needle.size)) {
             for (j in needle.indices) {
