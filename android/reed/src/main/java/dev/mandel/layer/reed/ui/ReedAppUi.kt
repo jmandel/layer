@@ -113,7 +113,7 @@ fun ReedAppUi(
     onShowXOverlay: (title: String) -> Unit,
     onHideXOverlay: () -> Unit,
     onRefreshAll: () -> Unit,
-    onLoadMoreX: () -> Unit,
+    onLoadMoreX: (manual: Boolean) -> Unit,
     onLoadMoreXRoute: () -> Unit,
     onOpenXSignIn: () -> Unit,
     onOpenInX: (Post) -> Unit,
@@ -139,6 +139,7 @@ fun ReedAppUi(
         val bskyLoadingMore by controller.bskyLoadingMore.collectAsState()
         val bskyCursor by controller.bskyCursor.collectAsState()
         val xState by controller.xState.collectAsState()
+        val xLoadingMore by controller.xLoadingMore.collectAsState()
         val xDrift by controller.xDriftWarning.collectAsState()
         val thread by controller.thread.collectAsState()
         val profile by controller.profile.collectAsState()
@@ -358,7 +359,8 @@ fun ReedAppUi(
                                         hasAnyAccount = bskyConnected || xConnected,
                                         canLoadMoreBsky = filter != FeedFilter.X && bskySession != null && bskyCursor != null,
                                         canLoadMoreX = filter != FeedFilter.BLUESKY && xConnected,
-                                        loadingMore = bskyLoadingMore,
+                                        loadingMore = (filter != FeedFilter.X && bskyLoadingMore) ||
+                                            (filter != FeedFilter.BLUESKY && xLoadingMore),
                                         images = images,
                                         gutter = paneGutter,
                                         nowMs = nowMs,
@@ -714,7 +716,7 @@ private fun FeedList(
     onConnectBluesky: () -> Unit,
     onSignInX: () -> Unit,
     onLoadMoreBluesky: () -> Unit,
-    onLoadMoreX: () -> Unit,
+    onLoadMoreX: (manual: Boolean) -> Unit,
     onOpenPost: (Post) -> Unit,
     onOpenAuthor: (Author) -> Unit,
     onOpenMention: (Network, String) -> Unit,
@@ -791,15 +793,16 @@ private fun FeedList(
         }
     }
 
-    // Automatic infinite scroll for both Bluesky and X as user nears the bottom.
+    // Proactive read-ahead for both Bluesky and X: stay ~20 posts ahead of the user's viewport
+    // so scrolling stays continuous without hitting the bottom button.
     LaunchedEffect(listState, canLoadMoreBsky, canLoadMoreX, displayedPosts.size) {
         snapshotFlow {
             val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
             lastVisible to listState.layoutInfo.totalItemsCount
         }.collect { (lastVisible, total) ->
-            if (total > 0 && lastVisible >= total - 8) {
+            if (total > 0 && lastVisible >= total - 20) {
                 if (canLoadMoreBsky) onLoadMoreBluesky()
-                if (canLoadMoreX) onLoadMoreX()
+                if (canLoadMoreX) onLoadMoreX(false)
             }
         }
     }
@@ -849,12 +852,23 @@ private fun FeedList(
                     contentAlignment = Alignment.Center,
                 ) {
                     if (loadingMore) {
-                        CircularProgressIndicator(strokeWidth = 2.dp, modifier = Modifier.size(24.dp))
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(Space.sm),
+                            modifier = Modifier.heightIn(min = TouchMin),
+                        ) {
+                            CircularProgressIndicator(strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
+                            Text(
+                                text = "Loading older…",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
                     } else {
                         OutlinedButton(
                             onClick = {
                                 if (canLoadMoreBsky) onLoadMoreBluesky()
-                                if (canLoadMoreX) onLoadMoreX()
+                                if (canLoadMoreX) onLoadMoreX(true)
                             },
                             modifier = Modifier.heightIn(min = TouchMin),
                         ) {

@@ -485,6 +485,7 @@ object XDomParser {
     scanPage();
     var obs = new MutationObserver(scheduleScan);
     obs.observe(document.body, { childList: true, subtree: true });
+    window.addEventListener('scroll', scheduleScan, { passive: true });
     scheduleFlush();
   }
 

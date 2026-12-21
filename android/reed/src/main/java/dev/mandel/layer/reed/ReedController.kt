@@ -66,6 +66,9 @@ class ReedController(
     private val _xState = MutableStateFlow(XBridgeState.SIGNED_OUT)
     val xState: StateFlow<XBridgeState> = _xState.asStateFlow()
 
+    private val _xLoadingMore = MutableStateFlow(false)
+    val xLoadingMore: StateFlow<Boolean> = _xLoadingMore.asStateFlow()
+
     private val _xDriftWarning = MutableStateFlow(false)
     val xDriftWarning: StateFlow<Boolean> = _xDriftWarning.asStateFlow()
 
@@ -239,11 +242,18 @@ class ReedController(
         }
     }
 
+    fun onXHomePumpState(pumping: Boolean, yieldedNew: Boolean, manual: Boolean) {
+        _xLoadingMore.value = pumping
+        if (!pumping && manual && !yieldedNew) {
+            _statusMessage.value = "No older X posts loaded right now"
+        }
+    }
+
     /** Parses home timeline DOM batches off the main thread before merging into the repository. */
-    fun onXHomeRawBatch(raw: String) {
+    fun onXHomeRawBatch(raw: String, onNewPosts: (Int) -> Unit = {}) {
         scope.launch(Dispatchers.Default) {
             val batch = XDomParser.parseBatch(raw)
-            handleXHomeBatch(batch)
+            handleXHomeBatch(batch, onNewPosts)
         }
     }
 
@@ -261,9 +271,10 @@ class ReedController(
         }
     }
 
-    private fun handleXHomeBatch(batch: XDomBatch) {
+    private fun handleXHomeBatch(batch: XDomBatch, onNewPosts: (Int) -> Unit) {
         if (batch.loggedOut) {
             _xState.value = XBridgeState.SIGNED_OUT
+            _xLoadingMore.value = false
             return
         }
         if (batch.parseMisses >= 5 && batch.posts.isEmpty()) {
@@ -275,6 +286,7 @@ class ReedController(
                 hydrated.await()
                 val prevTop = repo.posts.value.firstOrNull()?.sortAtMs ?: 0L
                 val inserted = repo.upsertPosts(batch.posts)
+                if (inserted > 0) onNewPosts(inserted)
                 if (prevTop > 0L && inserted > 0 && repo.caughtUpMs.value == 0L) {
                     repo.setCaughtUpMs(prevTop)
                     layerSync.pushCaughtUp(prevTop)

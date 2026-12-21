@@ -28,12 +28,13 @@ class MainActivity : ComponentActivity() {
 
         xBridge = XWebViewBridge(
             context = this,
-            onHomeRawBatch = { raw -> controller.onXHomeRawBatch(raw) },
+            onHomeRawBatch = { raw -> controller.onXHomeRawBatch(raw) { n -> xBridge.notifyNewHomePosts(n) } },
             onRouteRawBatch = { gen, raw -> controller.onXRouteRawBatch(gen, raw) },
             onAuthRequired = { controller.onXSessionDetected(false) },
             onAuthCleared = { controller.onXSessionDetected(true) },
             onHomePageLoading = { loading -> controller.onXHomePageLoading(loading) },
             onRoutePageLoading = { loading -> controller.onXRoutePageLoading(loading) },
+            onHomePumpState = { pumping, yielded, manual -> controller.onXHomePumpState(pumping, yielded, manual) },
             onExternalUrl = { url -> openExternalUrl(url) },
         )
 
@@ -92,7 +93,9 @@ class MainActivity : ComponentActivity() {
                         xBridge.refreshHome()
                     }
                 },
-                onLoadMoreX = { xBridge.scrollHomeMore() },
+                onLoadMoreX = { manual ->
+                    xBridge.pumpHomeMore(manual = manual, targetNew = if (manual) 10 else 14, maxSteps = if (manual) 9 else 6)
+                },
                 onLoadMoreXRoute = { xBridge.scrollRouteMore() },
                 onOpenXSignIn = {
                     controller.showXOverlay("Sign in to X", useRoute = false)
