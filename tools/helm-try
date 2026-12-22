@@ -9,7 +9,6 @@
   --keep                      leave the chat in Helm afterwards
   --off GROUP,…               tools to leave out: COMMANDS LINUX SCREENS MEMORY. On the real phone, MEMORY always is
   --no-debrief                don't ask afterwards what got in the way
-  --trial <name>              a variant under test in this build, if there is one
   --limit <seconds>           stop after this long, default 900
 
 The calls run inside Helm by the same code as its own models', on a hidden
@@ -41,6 +40,18 @@ def helm(on, **a):
     return json.loads(base64.b64decode(m[1])) if m else {"error": (out.decode(errors="replace") + err).strip()[:500] or "no answer from the phone"}
 
 
+def content(on, r):
+    """What a call gave back, for Claude: its text, its pictures, and anything the owner said meanwhile."""
+    t = r["results"][0]
+    out = [{"type": "text", "text": t["output"]}]
+    for p in t["pictures"]:
+        img, _ = shell(on, f"content read --uri {URI}pictures/{p}")
+        out.append({"type": "image", "data": base64.b64encode(img).decode(), "mimeType": "image/webp"})
+    if r["owner"]:
+        out.append({"type": "text", "text": "The owner adds: " + r["owner"]})
+    return out
+
+
 def serve():
     """The tools, as an MCP server on stdin and stdout."""
     on, chat, tools = os.environ["HELM_ON"], os.environ["HELM_CHAT"], json.loads(os.environ["HELM_TOOLS"])
@@ -54,14 +65,7 @@ def serve():
         r = helm(on, do="serve", chat=chat, calls=[[p["name"], p.get("arguments") or {}]])
         if "error" in r:
             return reply(id, result={"content": [{"type": "text", "text": "error: " + r["error"]}], "isError": True})
-        t = r["results"][0]
-        content = [{"type": "text", "text": t["output"]}]
-        if t["picture"]:
-            img, _ = shell(on, f"content read --uri {URI}pictures/{t['picture']}")
-            content.append({"type": "image", "data": base64.b64encode(img).decode(), "mimeType": "image/webp"})
-        if r["owner"]:
-            content.append({"type": "text", "text": "The owner adds: " + r["owner"]})
-        reply(id, result={"content": content, "isError": t["output"].startswith("error")})
+        reply(id, result={"content": content(on, r), "isError": r["results"][0]["output"].startswith("error")})
 
     for line in sys.stdin:
         m = json.loads(line)
@@ -96,6 +100,13 @@ def claude(args, prompt, env, limit, each):
     return last or {"result": "", "is_error": True, "why": p.stderr.read()[-500:] or f"stopped after {limit} s"}
 
 
+def step(tool, took, b):
+    """What a call's result says about it, and the result as text."""
+    parts = [{"type": "text", "text": b["content"]}] if isinstance(b["content"], str) else b["content"] or []
+    got = "\n".join("(picture)" if x["type"] == "image" else x.get("text", "") for x in parts)
+    return {"tool": tool, "took": took, "read": len(got), "failed": bool(b.get("is_error")), "looks": sum(x["type"] == "image" for x in parts)}, got
+
+
 def main():
     ap = argparse.ArgumentParser(usage=__doc__)
     ap.add_argument("task")
@@ -105,14 +116,13 @@ def main():
     ap.add_argument("--keep", action="store_true")
     ap.add_argument("--off", default="")
     ap.add_argument("--no-debrief", action="store_true")
-    ap.add_argument("--trial", default="", help="a variant under test in this build")
     ap.add_argument("--limit", type=int, default=900)
     a = ap.parse_args()
     off = a.off + (",MEMORY" if a.on == "layer" else "")  # a test mustn't teach the owner's Helm things
 
     # Android lets an app in the background start its service only if told to expect it.
     shell(a.on, "cmd deviceidle tempwhitelist -d 60000 dev.mandel.layer.helm")
-    c = helm(a.on, do="admit", text=a.task, name="Claude Code · " + a.model, off=off, trial=a.trial)
+    c = helm(a.on, do="admit", text=a.task, name="Claude Code · " + a.model, off=off)
     if "error" in c:
         sys.exit("Couldn't start: " + c["error"])
     chat = c["chat"]
@@ -139,8 +149,8 @@ def main():
                 asked[b["id"]] = (at, b["name"].replace("mcp__helm__", ""), b["input"])
             elif b["type"] == "tool_result" and b["tool_use_id"] in asked:
                 t0, tool, inp = asked.pop(b["tool_use_id"])
-                got = b["content"] if isinstance(b["content"], str) else "\n".join(x.get("text", "(picture)") for x in b["content"])
-                steps.append((tool, at - t0, len(got), bool(b.get("is_error")), got[-12:]))
+                s, got = step(tool, at - t0, b)
+                steps.append(s)
                 log.write(f"\n[{t0:.0f}s, took {at - t0:.1f}s] {inp.get('about')}\n{inp.get('code')}\n  -> " + got.replace("\n", "\n     ") + "\n")
         log.flush()
 
@@ -156,8 +166,8 @@ def main():
     finally:
         helm(a.on, do="dismiss", chat=chat, answer=end.get("result") or "", keep=a.keep)
     r = {
-        "task": a.task, "trial": a.trial, "model": a.model, "on": a.on, "seconds": round(took), "in_tools": round(sum(s[1] for s in steps)), "steps": len(steps),
-        "failed": sum(s[3] for s in steps), "looks": sum("(picture)" in s[4] for s in steps), "read": sum(s[2] for s in steps),
+        "task": a.task, "model": a.model, "on": a.on, "seconds": round(took), "in_tools": round(sum(s["took"] for s in steps)), "steps": len(steps),
+        "failed": sum(s["failed"] for s in steps), "looks": sum(s["looks"] for s in steps), "read": sum(s["read"] for s in steps),
         "cost_if_paid": round(end.get("total_cost_usd") or 0, 3), "error": end.get("why") or bool(end.get("is_error")), "answer": end.get("result"), "debrief": said, "log": name + ".md",
     }
     with open(os.path.join(a.out, "runs.jsonl"), "a") as f:
@@ -165,4 +175,5 @@ def main():
     print(json.dumps(r, indent=1, ensure_ascii=False))
 
 
-serve() if sys.argv[1:] == ["serve"] else main()
+if __name__ == "__main__":
+    serve() if sys.argv[1:] == ["serve"] else main()

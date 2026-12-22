@@ -27,14 +27,10 @@ interface IHelmServer {
     boolean takeBack(int screen, String pkg);
     /** The screen as text: one numbered line per control. */
     String see(int screen);
-    /** Whether an app is showing something here that it doesn't put in words. */
-    boolean unsaid(int screen);
-    /** Lines of text seen in a picture of the screen, with left, top, right, bottom for each. Used in readings until something is done to the screen. */
-    void seen(int screen, in String[] lines, in int[] boxes);
+    /** Whether nothing in the last reading was in words. */
+    boolean wordless(int screen);
     /** Every element on the screen as the app describes it, as JSON. Each keeps its ref for act. */
     ParcelFileDescriptor nodes(int screen);
-    /** see, without waiting for it to load. */
-    String reread(int screen);
     /** The owner's own screen, for "do something with this". Never includes Helm. */
     String seeOwner();
     Bitmap picture(int screen, int maxSide);
@@ -45,11 +41,17 @@ interface IHelmServer {
     String again(int screen, int ref);
     /** By position, in the screen's own pixels: for what a picture shows and see() doesn't list. */
     String tapAt(int screen, float x, float y, boolean longPress);
-    /** Types into the field with the cursor. */
+    /** Drags from one place to another, stopping before letting go. */
+    String drag(int screen, float x1, float y1, float x2, float y2, int ms);
+    /** Puts text in the field with the cursor, in place of what's there. */
     String type(int screen, String text, boolean enter);
-    String scroll(int screen, int item, String direction);
-    String key(int screen, int code);
-    /** Does something with an element from nodes: tap, hold, type, enter, show, down, up, left, right, or any action it lists itself. "end": no further to scroll. */
+    /** Types with keys into whatever has the cursor, listed or not. */
+    String keys(int screen, String text);
+    /** One key by name, or with others held: "ctrl+a". */
+    String key(int screen, String name);
+    /** Drags the middle of the screen. "end": nothing moved. */
+    String scroll(int screen, String way);
+    /** Does something with an element from nodes: tap, hold, type, enter, show, down, up, left, right, or any action it lists itself. When scrolling, arg is how many pixels, or empty for a page, and "end" means nothing moved. */
     String act(int screen, int ref, String action, String arg);
 
     /** The owner driving a screen by hand. */

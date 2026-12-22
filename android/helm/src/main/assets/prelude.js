@@ -30,24 +30,27 @@ const look = (path, page = 1) => { _op('lookAt', { path, page }); };
 const ui = (() => {
   const clean = s => String(s ?? '').replace(/\s+/g, ' ').trim();
   const low = s => clean(s).toLowerCase();
+  // Whether one text has all of another in it, as whole words: "15 min" doesn't hold "5".
+  const bare = s => ' ' + clean(s).split(' ').map(w => w.replace(/^[("']+|[,.;:)"']+$/g, '') || w).join(' ') + ' ';
+  const holds = (a, b) => bare(a).includes(bare(b));
 
   // One element: what the app says about it, and what can be done with it.
   class El {
     constructor(d) { Object.assign(this, d); this.kids = []; }
     get label() { return clean(this.name || this.text || this.desc || this.more || this.hint); }
     get all() { return this.kids.flatMap(k => [k, ...k.all]); }
-    get words() {
-      const own = clean(this.text || this.desc || this.more);
-      const parts = this.kids.map(k => [k, k.words]).filter(([, w]) => w && !own.includes(w));
-      // Drawn text belongs where it's seen: line by line, left to right.
-      if (this.all.some(k => k.class === 'Drawn')) parts.sort(([a], [b]) => Math.abs(a.at[1] - b.at[1]) > 20 ? a.at[1] - b.at[1] : a.at[0] - b.at[0]);
-      return [own, ...parts.map(([, w]) => w)].filter(Boolean).join(' · ');
+    get texts() {
+      const own = [];
+      for (const t of [this.text, this.desc, this.more].map(clean)) if (t && !own.some(o => holds(o, t))) own.push(t);
+      return [...own, ...this.kids.flatMap(k => k.texts).filter(t => !own.some(o => holds(o, t)))];
     }
+    get words() { return this.texts.join(' · '); }
     get usable() { return !!(this.can || this.edit || 'checked' in this); }
     do(action, arg = '') {
       if (this.ref) return _op('act', { ref: this.ref, action, arg: String(arg) });
-      if (action !== 'tap' && action !== 'hold') throw new Error('it\'s only drawn, so it can only be tapped: ' + this.label);
-      return _op('point', { x: (this.at[0] + this.at[2]) / 2, y: (this.at[1] + this.at[3]) / 2, hold: action === 'hold' });
+      if (action !== 'tap' && action !== 'hold') throw new Error('that\'s only a place on the screen, so it can only be tapped, held or dragged');
+      const [x, y] = mid(this.at);
+      return _op('point', { x, y, hold: action === 'hold' });
     }
     tap() { this.do('tap'); }
     hold() { this.do('hold'); }
@@ -68,19 +71,20 @@ const ui = (() => {
   const all = () => {
     const by = {}, top = [];
     for (const d of JSON.parse(_op('nodes'))) {
+      // What's in a hidden one belongs to whatever shows around it.
+      if (d.hidden) { by[d.ref] = by[d.in]; continue; }
       const e = by[d.ref] = new El(d);
-      if (e.hidden) continue;
       e.up = by[d.in];
       (e.up ? e.up.kids : top).push(e);
     }
     return top.flatMap(e => [e, ...e.all]);
   };
-  const test = q => typeof q === 'function' ? q : q instanceof RegExp ? e => q.test(e.label) || q.test(clean(e.text)) : e => low(e.label).includes(low(q));
+  const test = q => typeof q === 'function' ? q : q instanceof RegExp ? e => q.test(e.label) || q.test(clean(e.text)) : q.startsWith('id:') ? e => e.id === q.slice(3) : e => low(e.label).includes(low(q));
   const findAll = q => { const t = test(q); return all().filter(e => t(e)); };
-  // The likeliest one: an exact match before a partial one, then what can be used, then what's on the screen.
+  // The likeliest one: an exact match before a partial one, then what can be used, then what's on the screen, then the one that says least besides.
   const find = q => {
     const rank = e => (typeof q === 'string' && low(e.label) === low(q) ? 0 : 4) + (e.usable ? 0 : 2) + (e.place ? 1 : 0);
-    return findAll(q).sort((a, b) => rank(a) - rank(b))[0] ?? null;
+    return findAll(q).sort((a, b) => rank(a) - rank(b) || a.label.length - b.label.length)[0] ?? null;
   };
   const wait = (q, seconds = 10) => {
     const end = Date.now() + seconds * 1000;
@@ -91,7 +95,10 @@ const ui = (() => {
       _nap(300);
     }
   };
-  const el = q => q instanceof El ? q : typeof q === 'number' ? new El(JSON.parse(_op('item', { item: q }))) : wait(q, 6);
+  // Anything with a place will do, such as a line from ocr.
+  const el = q => q instanceof El ? q : Array.isArray(q?.at) ? new El({ ref: q.ref, at: q.at }) : typeof q === 'number' ? new El(JSON.parse(_op('item', { item: q }))) : wait(q, 6);
+  const ocr = at => JSON.parse(_op('ocr', at ? { at } : {}));
+  const mid = at => [(at[0] + at[2]) / 2, (at[1] + at[3]) / 2];
   const area = e => (e.at[2] - e.at[0]) * (e.at[3] - e.at[1]);
   const lists = q => {
     if (typeof q === 'number') q = el(q);
@@ -100,43 +107,50 @@ const ui = (() => {
     // Not one that only holds another.
     return found.filter(e => q != null || !e.all.some(k => found.includes(k) && area(k) > area(e) * 0.4)).sort((a, b) => area(b) - area(a));
   };
-  // The same row seen twice: cut off by the edge, or drawn text read a little differently.
-  const same = (a, b) => {
-    if (a.includes(b) || b.includes(a)) return true;
-    const w = s => new Set(low(s).match(/[\p{L}\p{N}]{2,}/gu) ?? []);
-    const x = w(a), y = w(b), least = Math.min(x.size, y.size);
-    return least > 3 && [...x].filter(k => y.has(k)).length / least > 0.85;
-  };
+  // Some lists hold their rows inside a wrapper.
+  const rowsOf = list => { let box = list; while (box.kids.length === 1 && box.kids[0].kids.length) box = box.kids[0]; return box.kids.filter(k => !k.place); };
 
   return {
     open: (target, more = {}) => { _op('open', { target, ...more }); },
     see: () => _op('see'),
     look: q => { _op('look', q == null ? {} : { at: el(q).at }); },
+    ocr: q => ocr(q == null ? null : Array.isArray(q) ? q : el(q).at),
     all, find, findAll, wait,
     tap: (q, y) => { if (y != null) _op('tapAt', { x: q, y }); else el(q).tap(); },
     hold: q => { el(q).hold(); },
-    type: (q, text, enter = false) => { el(q).type(text, enter); },
+    // A field before a button of the same name, though a button may open one.
+    type: (q, text, enter = false) => { ((typeof q === 'string' && findAll(q).find(e => e.edit)) || el(q)).type(text, enter); },
+    keys: text => { _op('keys', { text: String(text) }); },
+    key: name => { _op('key', { name }); },
+    // Two numbers are a spot in the last picture, which may be smaller than the screen.
+    drag: (from, to, seconds = 0.5) => {
+      const spot = q => Array.isArray(q) ? q.map(n => n * Number(_op('scale'))) : mid(el(q).at);
+      const [x1, y1] = spot(from), [x2, y2] = spot(to);
+      _op('drag', { x1, y1, x2, y2, seconds });
+    },
     set: (q, on = true) => { el(q).set(on); },
     back: () => { _op('back'); },
-    scroll: (way = 'down') => { _op('scroll', { direction: way }); },
-    // Every row of a list, top to bottom, scrolling as it goes: the largest list, or the one named.
-    rows: (q, most = 60) => {
+    scroll: (way = 'down') => _op('scroll', { direction: way }) !== 'end',
+    // The rows of a list from here down: reads them, brings the last to the top, and goes on from there.
+    rows: (q, most = 200) => {
       const got = [];
-      for (let page = 0, still = 0; page < 50 && still < 2 && got.length < most; page++) {
-        const list = lists(q)[0];
-        if (!list) throw new Error('no list to read on this screen; a pop-up may be covering it');
-        let box = list;
-        while (box.kids.length === 1 && box.kids[0].kids.length) box = box.kids[0];
-        let added = 0;
-        for (const w of box.kids.map(k => k.words).filter(Boolean)) {
-          // A row cut off by the edge comes again whole.
-          const i = got.findIndex((g, k) => k > got.length - 30 && same(g, w));
-          if (i < 0) { got.push(w); added++; } else if (w.length > got[i].length) got[i] = w;
+      let list = lists(q)[0];
+      if (!list) throw new Error('no such list on this screen; to read a page, loop over ui.see() or ui.ocr() with ui.scroll()');
+      for (;;) {
+        let now = rowsOf(list).map(r => ({ words: r.words || '(no words)', at: r.at }));
+        if (got.length) {
+          // The last row may have been cut off after its first words, so it's taken again. Not finding it means some were skipped.
+          const last = got.pop(), i = now.findIndex(r => r.words.startsWith(last) || last.startsWith(r.words));
+          if (i < 0) got.push(last, '(some rows may be missing here)'); else now = now.slice(i);
         }
-        still = added ? 0 : still + 1;
-        if (!list.scroll('down')) break;
+        got.push(...now.map(r => r.words));
+        const x = list.sideways ? 0 : 1, far = now.length ? now.at(-1).at[x] - list.at[x] : 0;
+        if (got.length > most || list.do(x ? 'down' : 'right', far > 100 ? far : '') === 'end') break;
+        list = lists(list)[0] ?? lists(q)[0];
+        if (!list) { got.push('(the list went away here)'); break; }
       }
-      return got.slice(0, most);
+      if (got.length > most) got.splice(most, Infinity, '(there are more: ui.rows(x, ' + most * 2 + '))');
+      return got;
     },
   };
 })();

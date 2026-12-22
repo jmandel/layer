@@ -86,7 +86,7 @@ class ServerProvider : ContentProvider() {
                 val r = runCatching {
                     runBlocking(Dispatchers.IO) {
                         when (a.getString("do")) {
-                            "admit" -> agent.admit(a.getString("text"), a.getString("name"), Tools.Group.entries.filter { it.name in a.optString("off").split(',') }.toSet(), a.optString("trial"))
+                            "admit" -> agent.admit(a.getString("text"), a.getString("name"), Tools.Group.entries.filter { it.name in a.optString("off").split(',') }.toSet())
                             "serve" -> agent.serve(a.getString("chat"), a.getJSONArray("calls"))
                             else -> JSONObject().also { agent.dismiss(a.getString("chat"), a.optString("answer"), a.optBoolean("keep")) }
                         }

@@ -16,8 +16,8 @@ data class ToolRun(
     val args: String,
     val output: String = "",
     val state: State = State.FORMING,
-    /** A picture was taken (kept beside the chat as <entry id>.webp). */
-    val picture: Boolean = false,
+    /** What it looked at, in order: each is kept beside the chat as <id>.webp. */
+    val pictures: List<String> = emptyList(),
 ) {
     enum class State { FORMING, RUNNING, DONE, FAILED }
 }
@@ -124,7 +124,7 @@ class Chats(ctx: Context) {
     fun delete(c: Chat) {
         File(dir, "${c.id}.json").delete()
         c.pictureAt?.let { File(dir, "left-$it.webp").delete() }
-        for (e in c.entries) if (e.tool?.picture == true) File(dir, "${e.id}.webp").delete()
+        for (e in c.entries) for (p in e.tool?.pictures.orEmpty()) pictureFile(p).delete()
         for (e in c.entries) for (a in e.files) delete(a)
     }
 
@@ -144,7 +144,7 @@ class Chats(ctx: Context) {
         }
     }
 
-    /** [id] is an entry's (what it looked at), or left-<entry> (how the app was left after it). */
+    /** [id] is one of a tool call's (what it looked at), or left-<entry> (how the app was left after it). */
     fun savePicture(id: String, b: Bitmap) = File(dir, "$id.webp").outputStream().use { b.compress(Bitmap.CompressFormat.WEBP_LOSSY, 82, it) }
 
     fun pictureFile(id: String) = File(dir, "$id.webp")
@@ -189,7 +189,7 @@ class Chats(ctx: Context) {
                     put(
                         "tool",
                         JSONObject().put("callId", it.callId).put("name", it.name).put("args", it.args)
-                            .put("output", it.output.take(OUTPUT_KEPT)).put("state", it.state.name).put("picture", it.picture),
+                            .put("output", it.output.take(OUTPUT_KEPT)).put("state", it.state.name).put("pictures", JSONArray(it.pictures)),
                     )
                 }
             }
@@ -218,7 +218,8 @@ class Chats(ctx: Context) {
                     it.getString("callId"), it.getString("name"), it.optString("args"), it.optString("output"),
                     // Cut off by the app closing.
                     if (state == ToolRun.State.FORMING || state == ToolRun.State.RUNNING) ToolRun.State.FAILED else state,
-                    it.optBoolean("picture"),
+                    // Chats from when a call could take only one named it after the entry.
+                    it.optJSONArray("pictures")?.let { p -> List(p.length()) { i -> p.getString(i) } } ?: if (it.optBoolean("picture")) listOf(o.getString("id")) else emptyList(),
                 )
             },
         )

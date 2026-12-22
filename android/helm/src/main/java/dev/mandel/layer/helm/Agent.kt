@@ -3,6 +3,7 @@ package dev.mandel.layer.helm
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
+import android.graphics.Rect
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.os.Build
@@ -24,6 +25,7 @@ import dev.mandel.layer.client.inference.Target
 import dev.mandel.layer.client.inference.Tier
 import dev.mandel.layer.client.inference.ToolUse
 import dev.mandel.layer.helm.server.IHelmServer
+import dev.mandel.layer.helm.server.Light
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -68,8 +70,11 @@ data class Run(
     val shape: Shape = Shape.PHONE,
     /** Pixels of the screen per pixel of the last picture the model took. */
     val pictureScale: Float? = null,
-    /** The screen as last read. */
+    /** The screen as last read, and how it looked. */
     val read: String = "",
+    val looked: Light? = null,
+    /** How the last picture given of the whole screen looked. */
+    val pictured: Light? = null,
     /** Whether the app from the last answer has been looked for. */
     val lookedForApp: Boolean = false,
     /** What the owner added meanwhile, given to the model after its current step. */
@@ -78,6 +83,9 @@ data class Run(
 
 /** What the owner said, and any files that came with it. */
 data class Ask(val text: String, val files: List<Attached> = emptyList())
+
+/** Whether a program already printed the screen as it still is. [saw]: how it last read it, if it did nothing since. */
+internal fun printed(said: String, saw: String?, now: String) = saw != null && saw.trim() == now.trim() && saw.trim() in said
 
 /** Runs chats: streams the model's answer, does what it calls for, and goes on until it's done talking. */
 class Agent(private val app: Context) {
@@ -413,11 +421,10 @@ class Agent(private val app: Context) {
         val over = CompletableDeferred<Unit>()
         val one = Mutex()
         @Volatile var usedAt = SystemClock.elapsedRealtime()
-        var trial = ""
     }
 
     /** Opens a chat for a guest: what it's told, and the tools it gets. */
-    suspend fun admit(text: String, name: String, off: Set<Tools.Group>, trial: String = ""): JSONObject {
+    suspend fun admit(text: String, name: String, off: Set<Tools.Group>): JSONObject {
         val server = (if (Phone.connect(app)) Phone.server.value else null) ?: return JSONObject().put("error", "phone control is off")
         linux.refresh()
         findFunctions(server)
@@ -425,7 +432,7 @@ class Agent(private val app: Context) {
         val c = Chat(id, text.lineSequence().first().take(60), model = ModelChoice(name), updatedAt = System.currentTimeMillis(), off = off)
         _list.update { listOf(c) + it.orEmpty() }
         edit(id) { it.with(Entry(parent = null, kind = Entry.Kind.OWNER, text = text)) }
-        val g = Guest().also { it.trial = trial }
+        val g = Guest()
         guests[id] = g
         start(id) { while (withTimeoutOrNull(30_000) { g.over.await() } == null) if (SystemClock.elapsedRealtime() - g.usedAt > GUEST_IDLE_MS) throw IllegalStateException("$name went away.") }
         val tools = JSONArray()
@@ -433,7 +440,7 @@ class Agent(private val app: Context) {
         return JSONObject().put("chat", id).put("system", system(id)).put("tools", tools).put("server", server.version())
     }
 
-    /** Does a guest's calls: [[name, args], …]. Returns each result, and the picture's id where there is one. */
+    /** Does a guest's calls: [[name, args], …]. Returns each result, and the ids of its pictures. */
     suspend fun serve(id: String, calls: JSONArray): JSONObject {
         val g = guests[id]?.takeIf { jobs[id]?.isActive == true } ?: return JSONObject().put("error", "this chat is over: the owner stopped it")
         val server = Phone.server.value ?: return JSONObject().put("error", "phone control is off")
@@ -451,7 +458,7 @@ class Agent(private val app: Context) {
             val said = _runs.value[id]?.queued.orEmpty().joinToString("\n") { it.text }
             takeQueued(id)
             val out = JSONArray()
-            for (m in made) chat(id)?.entry(m.id)?.tool?.let { out.put(JSONObject().put("output", it.output).put("picture", if (it.picture) m.id else "")) }
+            for (m in made) chat(id)?.entry(m.id)?.tool?.let { out.put(JSONObject().put("output", it.output).put("pictures", JSONArray(it.pictures))) }
             JSONObject().put("results", out).put("owner", said)
         }
     }
@@ -653,7 +660,7 @@ class Agent(private val app: Context) {
         val sees = (c.model.accountId to c.model.modelId) !in blind
         val given = if (!sees) emptyList() else path.flatMap { e -> e.files.flatMap { a -> List(a.pictures) { a.picture(it) } } }
             .filter { chats.pictureFile(it).exists() }.takeLast(if (small) 1 else GIVEN_PICTURES)
-        val pictures = given + if (!sees) emptyList() else tools.filter { it.tool!!.picture && chats.pictureFile(it.id).exists() }.takeLast(if (small) 1 else PICTURES).map { it.id }
+        val pictures = given + if (!sees) emptyList() else tools.flatMap { it.tool!!.pictures }.filter { chats.pictureFile(it).exists() }.takeLast(if (small) 1 else PICTURES)
         val out = ArrayList<ChatMessage>()
         var i = 0
         while (i < path.size) {
@@ -682,8 +689,8 @@ class Agent(private val app: Context) {
                 val o = if (small && whole.length > SMALL_RESULT) whole.take(SMALL_RESULT) + "\n(the rest is left out)" else whole
                 out += ChatMessage.ToolResult(k.tool.callId, k.tool.name, if (k.id !in cleared || o.length <= OLD_RESULT) o else o.take(OLD_RESULT) + "\n(cleared to save space; run it again if you need the rest)")
             }
-            val seen = calls.filter { it.id in pictures }
-            if (seen.isNotEmpty()) out += ChatMessage.User("The picture you took of your screen:", seen.map { pictures.indexOf(it.id) })
+            val seen = calls.flatMap { it.tool!!.pictures }.map(pictures::indexOf).filter { it >= 0 }
+            if (seen.isNotEmpty()) out += ChatMessage.User(if (seen.size == 1) "The picture you took:" else "The pictures you took, in order:", seen)
             i = j
         }
         return out.filterNot { it is ChatMessage.Assistant && it.text.isEmpty() && it.calls.isEmpty() } to pictures
@@ -731,18 +738,18 @@ class Agent(private val app: Context) {
             tool(id, e.id) { it.copy(output = printed.takeLast(LIVE_TAIL)) }
         }
         val screen = _runs.value[id]?.screen?.takeIf { desk.usedScreen } ?: return said.ifEmpty { "(It printed nothing.)" }
-        val now = see(id, server, screen)
-        // Nothing but what could be read off it: the picture says more.
-        if ((now.lines().none { it.startsWith("[") } || (photos(id) && server.unsaid(screen))) && chat(id)?.entry(e.id)?.tool?.picture != true) server.picture(screen, 1400)?.let { b ->
-            change(id) { it.copy(pictureScale = it.shape.height.toFloat() / b.height) }
-            show(e.id, b)
-        }
-        val same = now == _runs.value[id]?.read
-        change(id) { it.copy(read = now) }
+        val now = server.see(screen)
+        val b = server.picture(screen, 1400)
+        val looks = b?.let(Light::of)
+        val run = _runs.value[id]
+        val same = now == run?.read
+        val still = same && looks != null && run?.looked?.let(looks::differs) == false
+        // A picture is the only way to know a screen without words.
+        if (b != null && server.wordless(screen) && run?.pictured?.let(looks!!::differs) != false && chat(id)?.entry(e.id)?.tool?.pictures.orEmpty().size < PER_PROGRAM) give(id, e.id, b)
+        change(id) { it.copy(read = now, looked = looks) }
         val popped = server.messages(screen).lines().filter { it.isNotBlank() }.joinToString("") { "\nA message popped up: $it" }
-        // Some print it all the same.
-        if (now in said || desk.saw?.let { it.take(200) in said } == true) return (said + popped).trim()
-        return (said + popped + "\n\n" + (if (same) "Your screen reads the same as before:\n" else "Your screen now:\n") + now).trim()
+        if (printed(said, desk.saw, now)) return (said + popped).trim()
+        return (said + popped + "\n\n" + (if (still) "Your screen reads the same as before:\n" else if (same) "The words are the same as before, but the picture changed.\n" else "Your screen now:\n") + now).trim()
     }
 
     /** One call from a chat's program (assets/prelude.js). */
@@ -752,7 +759,7 @@ class Agent(private val app: Context) {
         if (what in Tools.Group.SCREENS.calls) {
             waitWhileDriving(id)
             desk.usedScreen = true
-            if (what !in setOf("nodes", "item", "again", "look")) desk.saw = null
+            if (what !in setOf("nodes", "item", "again", "look", "ocr", "scale")) desk.saw = null
         }
         fun ok(r: String) = if (r == "ok" || r == "opened") "" else r
         fun output(command: String) = ParcelFileDescriptor.AutoCloseInputStream(server.shellStream(id, "(\n$command\n) 2>&1", 3_600_000)).use { String(it.readAllBytes()) }
@@ -789,8 +796,8 @@ class Agent(private val app: Context) {
             else -> {
                 val s = existing(id, server) ?: return "error: nothing is open on your screen; use ui.open"
                 when (what) {
-                    "see" -> see(id, server, s).also { desk.saw = it }
-                    "nodes" -> { if (!photos(id)) sight.fill(server, s); ParcelFileDescriptor.AutoCloseInputStream(server.nodes(s)).use { String(it.readAllBytes()) } }
+                    "see" -> server.see(s).also { desk.saw = it }
+                    "nodes" -> ParcelFileDescriptor.AutoCloseInputStream(server.nodes(s)).use { String(it.readAllBytes()) }
                     "act" -> server.act(s, a.optInt("ref"), a.optString("action"), a.optString("arg")).let { if (it == "end") it else ok(it) }
                     "item" -> server.item(s, a.optInt("item"))
                     "again" -> server.again(s, a.optInt("ref"))
@@ -799,22 +806,34 @@ class Agent(private val app: Context) {
                         ok(server.tapAt(s, (a.optDouble("x") * k).toFloat(), (a.optDouble("y") * k).toFloat(), false))
                     }
                     "point" -> ok(server.tapAt(s, a.optDouble("x").toFloat(), a.optDouble("y").toFloat(), a.optBoolean("hold")))
-                    "scroll" -> ok(server.scroll(s, 0, a.optString("direction")))
-                    "back" -> ok(server.key(s, 4))
+                    "drag" -> {
+                        fun at(name: String) = a.getDouble(name).toFloat()
+                        ok(server.drag(s, at("x1"), at("y1"), at("x2"), at("y2"), (a.optDouble("seconds", 0.5) * 1000).toInt()))
+                    }
+                    "scale" -> _runs.value[id]?.pictureScale?.toString() ?: "error: take a picture with ui.look() first"
+                    "scroll" -> ok(server.scroll(s, a.optString("direction")))
+                    "keys" -> ok(server.keys(s, a.optString("text")))
+                    "key" -> ok(server.key(s, a.optString("name")))
+                    "back" -> ok(server.key(s, "back"))
+                    "ocr" -> {
+                        val b = server.picture(s, 10_000) ?: return "error: no picture yet"
+                        val at = a.optJSONArray("at")
+                        // The recognizer takes nothing smaller than 32 across.
+                        val part = if (at == null) Rect(0, 0, b.width, b.height) else part(at, b, 0, 32)
+                        val lines = try { sight.read(Bitmap.createBitmap(b, part.left, part.top, part.width(), part.height())) }
+                            catch (e: CancellationException) { throw e }
+                            catch (e: Exception) { return "error: can't read text off the picture: ${e.message}" }
+                        JSONArray(lines.map { (text, r) -> JSONObject().put("text", text).put("at", JSONArray(listOf(r.left + part.left, r.top + part.top, r.right + part.left, r.bottom + part.top))) }).toString()
+                    }
                     "look" -> {
                         delay(400)
                         val at = a.optJSONArray("at")
                         if (at == null) {
-                            val b = server.picture(s, 1400) ?: return "error: no picture yet"
-                            change(id) { it.copy(pictureScale = it.shape.height.toFloat() / b.height) }
-                            show(desk.entry, b)
+                            give(id, desk.entry, server.picture(s, 1400) ?: return "error: no picture yet")
                         } else {
                             val b = server.picture(s, 10_000) ?: return "error: no picture yet"
-                            val l = (at.getInt(0) - 24).coerceIn(0, b.width - 1)
-                            val top = (at.getInt(1) - 24).coerceIn(0, b.height - 1)
-                            val w = (at.getInt(2) + 24).coerceIn(l + 1, b.width) - l
-                            val h = (at.getInt(3) + 24).coerceIn(top + 1, b.height) - top
-                            show(desk.entry, Bitmap.createBitmap(b, l, top, w, h))
+                            val r = part(at, b, 24, 1)
+                            show(desk.entry, Bitmap.createBitmap(b, r.left, r.top, r.width(), r.height()))
                         }
                     }
                     else -> "error: there's no $what"
@@ -825,21 +844,33 @@ class Agent(private val app: Context) {
 
     private val sight = Sight()
 
-    /** On trial: a picture for what apps leave unsaid, in place of reading it off one. */
-    private fun photos(id: String) = guests[id]?.trial == "photos"
-
-    /** The screen as text, once loaded, with what apps only draw read off the picture. */
-    private suspend fun see(id: String, server: IHelmServer, screen: Int): String {
-        val now = server.see(screen)
-        return if (!photos(id) && sight.fill(server, screen)) server.reread(screen) else now
+    /** An area of a picture with some room around it, and no smaller than [least] either way where the picture isn't. */
+    private fun part(at: JSONArray, b: Bitmap, room: Int, least: Int): Rect {
+        fun side(from: Int, to: Int, max: Int): Pair<Int, Int> {
+            val size = (to - from + 2 * room).coerceIn(minOf(least, max), max)
+            return (from - room).coerceIn(0, max - size).let { it to it + size }
+        }
+        val (left, right) = side(at.getInt(0), at.getInt(2), b.width)
+        val (top, bottom) = side(at.getInt(1), at.getInt(3), b.height)
+        return Rect(left, top, right, bottom)
     }
 
     private fun quoted(s: String) = "'" + s.replace("'", "'\\''") + "'"
 
+    /** Shows the model its whole screen. Places it gives next are in this picture. */
+    private fun give(id: String, entry: String, b: Bitmap): String {
+        val r = show(entry, b)
+        if (r.isEmpty()) change(id) { it.copy(pictureScale = it.shape.height.toFloat() / b.height, pictured = Light.of(b)) }
+        return r
+    }
+
     /** Puts a picture with a call's result. */
     private fun show(entry: String, b: Bitmap): String {
-        chats.savePicture(entry, b)
-        _list.value?.firstOrNull { c -> c.entries.any { it.id == entry } }?.let { c -> tool(c.id, entry) { it.copy(picture = true) } }
+        val c = _list.value?.firstOrNull { c -> c.entries.any { it.id == entry } } ?: return ""
+        val n = c.entry(entry)!!.tool!!.pictures.size
+        if (n >= PER_PROGRAM) return "error: $PER_PROGRAM pictures are the most for one program"
+        chats.savePicture("$entry.$n", b)
+        tool(c.id, entry) { it.copy(pictures = it.pictures + "$entry.$n") }
         return ""
     }
 
@@ -1028,7 +1059,8 @@ class Agent(private val app: Context) {
         private const val OLD_RESULT = 400
         private const val GIVEN_PICTURES = 8 // of the owner's
         private const val INLINE_TEXT = 8_000L
-        private const val PICTURES = 3
+        private const val PER_PROGRAM = 4 // pictures
+        private const val PICTURES = PER_PROGRAM
         private const val GUEST_IDLE_MS = 10 * 60_000L
         private const val OFFLINE_MS = 30 * 60_000L // how long to wait for a connection to come back
         private const val FAILING_MS = 2 * 60_000L // and for a model that can't be reached though there is one

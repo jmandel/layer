@@ -128,7 +128,7 @@ class Sync(ctx: Context, private val chats: Chats, private val skills: Skills) {
                 "entries",
                 JSONArray().apply {
                     for (e in c.entries.takeLast(ENTRIES_MAX)) if (e.kind != Entry.Kind.THINKING || c.entries.any { it.parent == e.id }) {
-                        put(Chats.encode(e.copy(text = if (e.kind == Entry.Kind.THINKING) "" else e.text, carry = null, seen = "", tool = e.tool?.copy(output = "", picture = false))))
+                        put(Chats.encode(e.copy(text = if (e.kind == Entry.Kind.THINKING) "" else e.text, carry = null, seen = "", tool = e.tool?.copy(output = "", pictures = emptyList()))))
                     }
                 },
             ).toString()

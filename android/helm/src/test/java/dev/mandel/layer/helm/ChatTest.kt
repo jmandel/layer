@@ -40,6 +40,14 @@ class ChatTest {
         assertEquals(t, Sync.merge(t, JSONObject(shared))) // details here survive
     }
 
+    @Test fun keepsPicturesAndReadsOldChatsWithOne() {
+        fun c(pictures: List<String>) = chat.with(Entry("x", "a2", Entry.Kind.TOOL, tool = ToolRun("c1", "js", "{}", "", ToolRun.State.DONE, pictures), at = 7))
+        assertEquals(c(listOf("x.0", "x.1")), Chats.decode(Chats.encode(c(listOf("x.0", "x.1")))))
+        val old = Chats.encode(c(emptyList()))
+        old.getJSONArray("entries").let { it.getJSONObject(it.length() - 1) }.getJSONObject("tool").apply { remove("pictures") }.put("picture", true)
+        assertEquals(c(listOf("x")), Chats.decode(old))
+    }
+
     @Test fun toolsReadWellWhileStillBeingWritten() {
         fun t(name: String, args: String) = ToolRun("c", name, args)
         assertEquals("Working", Tools.title(t("js", "{\"ab")))
@@ -75,6 +83,26 @@ class ChatTest {
         for (f in told) assertTrue(f, if (f.startsWith("ui.")) Regex("\\b${f.drop(3)}\\b[:,]").containsMatchIn(prelude) else "const $f =" in prelude || Regex("\\n    $f\\(").containsMatchIn(prelude))
         val calls = Regex("_op\\('(\\w+)'").findAll(prelude).map { it.groupValues[1] }.toSet()
         assertEquals(setOf("apps", "guide", "lookAt"), calls - Tools.Group.entries.flatMap { it.calls }.toSet())
+    }
+
+    @Test fun whatsDescribedTakesWhatItsSaidTo() {
+        val prelude = java.io.File("src/main/assets/prelude.js").readText()
+        for (m in Regex("ui\\.(\\w+)\\(((?:\"[^\"]*\"|\\[[^]]*]|\\{(?:[^{}]|\\{[^}]*\\})*\\}|[^()\"\\[{])*)\\)").findAll(Tools.offered(emptySet()).single().description)) {
+            val (f, given) = m.destructured
+            val args = given.replace(Regex("\\[[^]]*]|\"[^\"]*\""), "_").replace(Regex("\\{.*\\}"), "{}").split(',').map { it.trim() }.filter { it.isNotEmpty() }
+            val takes = Regex("\\b$f(?::| =) (?:\\(([^)]*)\\)|(\\w+)) =>").find(prelude)!!.let { it.groupValues[1] + it.groupValues[2] }.split(',').map { it.trim() }.filter { it.isNotEmpty() }
+            assertTrue(m.value, args.size <= takes.size)
+            for ((a, t) in args.zip(takes)) if (a == "{}") assertTrue(m.value, t.endsWith("= {}"))
+        }
+    }
+
+    @Test fun theScreenIsShownOnceButNeverLeftOut() {
+        val s = "[1] button Buy\nThis app is new\n"
+        assertTrue(printed(("first\n" + s).trim(), s, s)) // short, and last
+        assertTrue(!printed(s.trim(), null, s)) // something was done after
+        assertTrue(!printed(s.trim(), s, s + "Loaded\n"))
+        assertTrue(!printed("[1] button Buy\n… 90 characters left out …", s, s))
+        assertTrue(!printed("done", s, s))
     }
 
     @Test fun markdown() {

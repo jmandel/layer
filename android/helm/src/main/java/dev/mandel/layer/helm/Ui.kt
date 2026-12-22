@@ -3,6 +3,8 @@ package dev.mandel.layer.helm
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -666,9 +668,11 @@ private fun ToolRow(agent: Agent, chat: Chat, e: Entry, current: Boolean) {
             val tail = (if (t.output.isNotEmpty()) t.output else body).trimEnd().lines().takeLast(5).joinToString("\n")
             if (tail.isNotBlank()) CodeBox(tail, pad, maxLines = 5)
         }
-        if (t.picture) {
-            val picture by produceState<ImageBitmap?>(null, e.id) { value = withContext(Dispatchers.IO) { agent.chats.picture(e.id)?.asImageBitmap() } }
-            picture?.let { Image(it, "What it saw", pad.width(if (open) 260.dp else 96.dp).clip(RoundedCornerShape(8.dp))) }
+        if (t.pictures.isNotEmpty()) Row(pad.horizontalScroll(rememberScrollState()), Arrangement.spacedBy(8.dp)) {
+            for (id in t.pictures) {
+                val picture by produceState<ImageBitmap?>(null, id) { value = withContext(Dispatchers.IO) { agent.chats.picture(id)?.asImageBitmap() } }
+                picture?.let { Image(it, "What it saw", Modifier.width(if (open) 260.dp else 96.dp).clip(RoundedCornerShape(8.dp))) }
+            }
         }
         if (current) Hairline(pad)
     }
