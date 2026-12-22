@@ -3,8 +3,11 @@ package dev.mandel.layer.helm
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.ParcelFileDescriptor
+import android.os.SystemClock
 import dev.mandel.layer.client.inference.Availability
 import dev.mandel.layer.client.inference.InputModality
 import dev.mandel.layer.client.inference.Capabilities
@@ -39,6 +42,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import java.io.File
 import java.text.SimpleDateFormat
@@ -480,7 +484,10 @@ class Agent(private val app: Context) {
         val turn = newId()
         val model = chat(id)?.model ?: ModelChoice()
         val modelName = model.label
-        for (attempt in 0..2) {
+        var tries = 0
+        var failingSince = 0L
+        var offlineSince = 0L
+        while (true) {
             val before = chat(id) ?: return emptyList()
             val (messages, pictures) = messages(before)
             val asked = Conversation(system, messages + listOfNotNull(nudge?.let { ChatMessage.User(it) }), if (tools) Tools.offered(without(id)) else emptyList())
@@ -547,13 +554,24 @@ class Agent(private val app: Context) {
                 return chat(id)?.path.orEmpty().filter { it.turn == turn && it.kind == Entry.Kind.TOOL }
             }
             if (f.error.code == InferenceErrorCode.ACCESS_REQUIRED) needsModelAccess.value = true
-            if (f.error.code !in RETRY || attempt == 2) throw IllegalStateException(f.error.message)
+            val at = SystemClock.elapsedRealtime()
+            if (tries++ == 0) failingSince = at
+            val offline = f.error.code == InferenceErrorCode.NETWORK && !online()
+            if (offline && offlineSince == 0L) offlineSince = at
+            if (f.error.code !in RETRY || (if (offline) at - offlineSince > OFFLINE_MS else at - failingSince > FAILING_MS)) throw IllegalStateException(f.error.message)
             // Start the turn over; what arrived of it is dropped.
             edit(id, save = false) { c -> c.copy(entries = c.entries.filter { it.turn != turn }, leaf = before.leaf) }
-            change(id) { it.copy(status = "Trying again") }
-            delay(2_000L * (attempt + 1))
+            change(id) { it.copy(status = if (offline) "Waiting for a connection" else "Trying again") }
+            if (offline) {
+                withTimeoutOrNull(30_000) { while (!online()) delay(1_000) }
+                tries = 0
+            } else delay(minOf(30_000L, 1_000L shl minOf(tries, 5)))
         }
-        return emptyList()
+    }
+
+    private fun online(): Boolean {
+        val c = app.getSystemService(ConnectivityManager::class.java)
+        return c.getNetworkCapabilities(c.activeNetwork)?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
     }
 
     /**
@@ -818,6 +836,8 @@ class Agent(private val app: Context) {
         private const val GIVEN_PICTURES = 8 // of the owner's
         private const val INLINE_TEXT = 8_000L
         private const val PICTURES = 3
+        private const val OFFLINE_MS = 30 * 60_000L // how long to wait for a connection to come back
+        private const val FAILING_MS = 2 * 60_000L // and for a model that can't be reached though there is one
         private val RETRY = setOf(
             InferenceErrorCode.NETWORK, InferenceErrorCode.RATE_LIMITED, InferenceErrorCode.INTERRUPTED, InferenceErrorCode.BUSY,
         )
