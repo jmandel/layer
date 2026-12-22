@@ -45,7 +45,10 @@ class DoorLabelsTest {
         assertEquals("Remote agent access · Setup needed", DoorLabels.homeEntry(off.copy(layerJoined = false), now))
         assertEquals("45m left", DoorLabels.tileSubtitle(on, now))
         assertEquals("Until stopped", DoorLabels.tileSubtitle(on.copy(expiresAtMs = 0L), now))
-        assertEquals("Reconnecting", DoorLabels.tileSubtitle(lost, now))
+        assertEquals("Can't connect", DoorLabels.tileSubtitle(lost, now))
+        assertEquals("Tailscale is off", DoorLabels.tileSubtitle(lost.copy(vpnActive = false), now))
+        assertEquals("Remote agent access · ON, but can't reach woodear", DoorLabels.homeEntry(lost, now))
+        assertEquals("Remote agent access · ON, but Tailscale is off", DoorLabels.homeEntry(lost.copy(vpnActive = false), now))
         assertEquals("Helper stopped", DoorLabels.tileSubtitle(off.copy(helperStatus = HelperStatus.Stopped), now))
     }
 
@@ -62,8 +65,9 @@ class DoorLabelsTest {
             "Connected to woodear · Shell: id",
             DoorLabels.notificationText(on.copy(lastCommand = CommandActivity("Shell: id", now))),
         )
-        assertEquals("Remote agent access · Reconnecting…", DoorLabels.notificationTitle(lost))
-        assertEquals("Reconnecting to woodear…", DoorLabels.notificationText(lost))
+        assertEquals("Remote agent access: can't reach woodear", DoorLabels.notificationTitle(lost))
+        assertEquals("Tailscale isn't active. Turn it on to reach woodear.", DoorLabels.notificationText(lost.copy(vpnActive = false)))
+        assertTrue(DoorLabels.notificationText(lost).startsWith("Can't reach woodear over Tailscale"))
         assertEquals("Remote agent access turned off", DoorLabels.AUTO_CLOSED_TITLE)
     }
 

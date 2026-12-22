@@ -35,6 +35,7 @@ import dev.mandel.layer.inference.ModelCatalog
 import dev.mandel.layer.inference.ui.AiModelsActivity
 import dev.mandel.layer.remote.RemoteDoorActivity
 import dev.mandel.layer.remote.RemoteDoorController
+import dev.mandel.layer.remote.RemoteDoorService
 import dev.mandel.layer.remote.adb.Mdns
 import dev.mandel.layer.ui.LayerTheme
 import dev.mandel.layer.ui.formatRelativeTime
@@ -135,6 +136,8 @@ class MainActivity : ComponentActivity() {
         contentResolver.registerContentObserver(Uri.parse("content://${Layer.AUTHORITY}"), true, changes)
         RemoteDoorController.updateLocalNetworkPermission(Mdns.needsLocalNetworkPermission(this))
         RemoteDoorController.refreshHelperStatus(this)
+        // A connection can die without either end hearing of it; looking at Layer is when it matters.
+        RemoteDoorService.reconnectNow()
         // Load cached/local state first so UI paints immediately even if woodear is unreachable, then sync.
         lifecycleScope.launch {
             reloadLocalState()

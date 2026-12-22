@@ -71,7 +71,9 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardCapitalization
@@ -323,12 +325,13 @@ private fun Home(
             }
         }
         val model by agent.model.collectAsState()
+        val off by agent.off.collectAsState()
         var picking by remember { mutableStateOf(false) }
         if (picking) ModelSheet(model, "Model", { picking = false }) { picking = false; agent.choose(it, null) }
         Composer(
             host, "What do you want done?", Modifier.padding(horizontal = gutter).padding(bottom = 12.dp),
             initial = draft, onInitialUsed = onDraftUsed, typeAtOnce = typing, onTyping = onTyping,
-            model = model.label, onModel = { picking = true },
+            model = model.label, onModel = { picking = true }, off = off, onAllow = { g, on -> agent.allow(g, on, null) },
         ) { text, files -> onChat(agent.send(null, text, files = files)) }
     }
 }
@@ -510,6 +513,7 @@ private fun ChatPane(
             host, if (run != null) "Add something" else "Ask for more", Modifier.padding(horizontal = gutter).padding(bottom = 12.dp),
             onStop = if (run != null) ({ agent.stop(chat.id) }) else null,
             model = chat.model.label, onModel = { picking = Picking(null) }, onNew = onNew,
+            off = chat.off, onAllow = { g, on -> agent.allow(g, on, chat.id) },
         ) { text, files -> follow = true; agent.send(chat.id, text, files = files) }
     }
     picking?.let { p ->
@@ -741,10 +745,12 @@ private fun LeftBehind(host: Host, chat: Chat) {
 fun Composer(
     host: Host, hint: String, modifier: Modifier = Modifier, initial: String? = null, onInitialUsed: () -> Unit = {},
     listenAtOnce: Boolean = false, typeAtOnce: Boolean = false, onTyping: () -> Unit = {}, onStop: (() -> Unit)? = null,
-    model: String? = null, onModel: () -> Unit = {}, onNew: (() -> Unit)? = null, onSend: (String, List<Attached>) -> Unit,
+    model: String? = null, onModel: () -> Unit = {}, onNew: (() -> Unit)? = null,
+    off: Set<Tools.Group> = emptySet(), onAllow: ((Tools.Group, Boolean) -> Unit)? = null, onSend: (String, List<Attached>) -> Unit,
 ) {
     var text by rememberSaveable { mutableStateOf("") }
     var adding by remember { mutableStateOf(false) }
+    var allowing by remember { mutableStateOf(false) }
     LaunchedEffect(initial) { if (!initial.isNullOrEmpty()) { text = initial; onInitialUsed() } }
     val scheme = MaterialTheme.colorScheme
     val focus = remember { FocusRequester() }
@@ -778,6 +784,11 @@ fun Composer(
             Row(Modifier.fillMaxWidth().padding(start = 4.dp, end = 4.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                 LayerIconButton(LayerIcons.Add, "Add photos or files", onClick = { adding = true })
                 if (onNew != null) LayerIconButton(R.drawable.ic_helm_new, "New chat", onClick = onNew)
+                // Coloured while something is off, so a chat that can't do everything says so.
+                if (onAllow != null) LayerIconButton(
+                    R.drawable.ic_helm_tools, if (off.isEmpty()) "Tools" else "Tools, ${off.size} off", onClick = { allowing = true },
+                    tint = if (off.isEmpty()) scheme.onSurfaceVariant else scheme.primary,
+                )
                 Box(Modifier.weight(1f)) {
                     if (model != null) TextButton(onModel, Modifier.heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 8.dp)) {
                         Text(model.substringBefore(" · ").substringAfter(": "), Modifier.weight(1f, fill = false), style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -798,6 +809,7 @@ fun Composer(
             }
         }
     }
+    if (allowing && onAllow != null) ToolSheet(off, { allowing = false }, onAllow)
     if (adding) AddSheet({ adding = false }) { adding = false; host.pick(it) }
 }
 
@@ -812,6 +824,24 @@ private fun AddSheet(onDismiss: () -> Unit, onPick: (Pick) -> Unit) = androidx.c
                 Icon(painterResource(icon), null, Modifier.size(24.dp))
                 Text(name, style = MaterialTheme.typography.labelLarge, maxLines = 1)
             }
+        }
+    }
+}
+
+/** What Helm may use in this chat. */
+@OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
+@Composable
+private fun ToolSheet(off: Set<Tools.Group>, onDismiss: () -> Unit, onAllow: (Tools.Group, Boolean) -> Unit) = androidx.compose.material3.ModalBottomSheet(onDismiss) {
+    Column(Modifier.navigationBarsPadding().padding(bottom = 8.dp)) {
+        for (g in Tools.Group.entries) Row(
+            Modifier.fillMaxWidth().toggleable(g !in off, role = Role.Switch) { onAllow(g, it) }.heightIn(min = 64.dp).padding(horizontal = 24.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text(g.label, style = MaterialTheme.typography.bodyLarge)
+                Text(g.about, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            androidx.compose.material3.Switch(g !in off, null)
         }
     }
 }

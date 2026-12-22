@@ -145,6 +145,20 @@ class Agent(private val app: Context) {
         if (chatId != null) edit(chatId) { it.copy(model = m) }
     }
 
+    // ---- tools ----
+
+    private val _off = MutableStateFlow(Tools.Group.entries.filter { it.name in prefs.getStringSet("off", emptySet()).orEmpty() }.toSet())
+    /** What new chats start without. */
+    val off: StateFlow<Set<Tools.Group>> = _off.asStateFlow()
+
+    /** Turns a group of tools on or off, in [chatId] or, with none, for new chats. */
+    fun allow(g: Tools.Group, on: Boolean, chatId: String?) {
+        fun Set<Tools.Group>.with() = if (on) this - g else this + g
+        if (chatId != null) return edit(chatId) { it.copy(off = it.off.with()) }
+        _off.update { it.with() }
+        prefs.edit().putStringSet("off", _off.value.map { it.name }.toSet()).apply()
+    }
+
     fun accessIntent(): Intent = inference.requestAccessIntent()
 
     // ---- chats ----
@@ -168,7 +182,7 @@ class Agent(private val app: Context) {
         }
         val id = chatId ?: newId()
         if (chat(id) == null) {
-            val c = Chat(id, text.lineSequence().first().ifBlank { files.firstOrNull()?.name.orEmpty() }.take(60), model = _model.value, updatedAt = System.currentTimeMillis())
+            val c = Chat(id, text.lineSequence().first().ifBlank { files.firstOrNull()?.name.orEmpty() }.take(60), model = _model.value, updatedAt = System.currentTimeMillis(), off = _off.value)
             _list.update { listOf(c) + it.orEmpty() }
         }
         edit(id) { it.with(Entry(parent = it.leaf, kind = Entry.Kind.OWNER, text = text, seen = seen.orEmpty(), files = files)) }
@@ -300,13 +314,12 @@ class Agent(private val app: Context) {
 
     private suspend fun run(id: String) {
         val server = if (Phone.connect(app)) Phone.server.value else null
-        val apps = Apps.list(app)
-        // Asked for each turn, since the owner can change the model midway.
+        // Asked for each turn, since the owner can change the model or the tools midway.
         fun system() = Tools.system(
-            apps = if (chat(id)?.model?.onPhone == true) "Open them by name. For package names, run: pm list packages" else apps,
             skills = skills.index(),
             notes = chats.notes(),
             device = "${Build.MODEL}, Android ${Build.VERSION.RELEASE}",
+            off = chat(id)?.off.orEmpty(),
         ) + (if (chat(id)?.model?.onPhone == true) Tools.SMALL_MODEL else "") + if (server == null) "\n\nPhone control is off right now, so you have no tools. If the goal needs the phone, say that control needs starting." else ""
 
         var lastDid = ""
@@ -433,7 +446,7 @@ class Agent(private val app: Context) {
         for (attempt in 0..2) {
             val before = chat(id) ?: return emptyList()
             val (messages, pictures) = messages(before)
-            val asked = Conversation(system, messages + listOfNotNull(nudge?.let { ChatMessage.User(it) }), if (tools) Tools.all else emptyList())
+            val asked = Conversation(system, messages + listOfNotNull(nudge?.let { ChatMessage.User(it) }), if (tools) Tools.offered(before.off) else emptyList())
             val open = LinkedHashMap<String, String>() // call id → entry id
             var talking: String? = null
             var talkingAs: Entry.Kind? = null
@@ -594,6 +607,7 @@ class Agent(private val app: Context) {
 
     private suspend fun perform(id: String, e: Entry, server: IHelmServer): String {
         val t = e.tool!!
+        chat(id)?.off?.firstOrNull { t.name in it.tools }?.let { return "error: the owner turned off ${it.label.lowercase()} for this chat" }
         val a = runCatching { JSONObject(t.args.ifBlank { "{}" }) }.getOrElse { return "error: the arguments weren't valid JSON" }
         fun existing(): Int? = _runs.value[id]?.screen
         fun screen(): Int = existing() ?: (stage ?: Shape.PHONE).let { shape ->
@@ -609,7 +623,7 @@ class Agent(private val app: Context) {
                 val target = a.optString("target").trim()
                 val url = target.takeIf { Regex("^[a-z][a-z0-9+.-]*:").containsMatchIn(it) }
                 val pkg = if (url == null) target else a.optString("app").ifEmpty { null }
-                val component = pkg?.let { Apps.component(app, it) ?: return "error: $it isn't installed" }
+                val component = pkg?.let { Apps.component(app, it) ?: return "error: no app is called $it. Closest:\n" + Apps.find(app, it).take(8).joinToString("\n") }
                 val r = server.open(screen(), component, url)
                 if (r == "opened" && component != null) edit(id, save = false) { it.copy(lastApp = component.substringBefore('/')) }
                 ok(r)
@@ -627,6 +641,7 @@ class Agent(private val app: Context) {
                 tool(id, e.id) { it.copy(picture = true) }
                 "The picture follows."
             } ?: none
+            "apps" -> Apps.find(app, a.optString("query")).joinToString("\n").ifEmpty { "No app matches." }
             "skill" -> skills.read(a.optString("name")) ?: "error: there's no guide called ${a.optString("name")}"
             "save_skill" -> skills.save(a.optString("name"), a.optString("text"))
             "note" -> { chats.addNote(a.optString("text")); "Noted." }
@@ -727,10 +742,19 @@ object Apps {
         Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0,
     )
 
-    fun list(ctx: Context): String = launchers(ctx)
-        .filter { it.activityInfo.packageName != ctx.packageName }
-        .map { it.loadLabel(ctx.packageManager).toString() + " = " + it.activityInfo.packageName }
-        .distinct().sorted().joinToString("\n")
+    /** Installed apps matching [query], best first, as "name = package". Everything for an empty one. */
+    fun find(ctx: Context, query: String): List<String> = rank(
+        launchers(ctx).filter { it.activityInfo.packageName != ctx.packageName }.map { it.loadLabel(ctx.packageManager).toString() to it.activityInfo.packageName }.distinct(), query,
+    ).map { (name, pkg) -> "$name = $pkg" }
+
+    fun rank(apps: List<Pair<String, String>>, query: String): List<Pair<String, String>> {
+        val words = query.lowercase().split(Regex("[^\\p{L}\\p{N}]+")).filter { it.isNotEmpty() }
+        if (words.isEmpty()) return apps.sortedBy { it.first.lowercase() }
+        return apps.map { a ->
+            val name = a.first.lowercase()
+            a to words.sumOf { w -> (if (name == w) 5 else if (name.startsWith(w)) 4 else if (w in name) 3 else if (w in a.second.lowercase()) 1 else 0).toInt() }
+        }.filter { it.second > 0 }.sortedWith(compareBy({ -it.second }, { it.first.first.length })).map { it.first }
+    }
 
     fun label(ctx: Context, pkg: String): String = runCatching {
         ctx.packageManager.getApplicationLabel(ctx.packageManager.getApplicationInfo(pkg, 0)).toString()

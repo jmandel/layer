@@ -110,15 +110,23 @@ object DoorLabels {
         }
     }
 
+    /** Why agents can't get through, in a few words. */
+    fun unreachable(s: DoorSnapshot): String {
+        if (!s.vpnActive) return "Tailscale is off"
+        val t = s.tunnelStatus
+        return "can't reach " + peerName((t as? TunnelStatus.Reconnecting)?.peerLabel ?: (t as? TunnelStatus.Connecting)?.peerLabel ?: "woodear")
+    }
+
     /** Layer's home button: "Remote agent access · ON (45m left)". */
     fun homeEntry(s: DoorSnapshot, nowMs: Long): String = "$TITLE · " + when {
+        s.doorOpen && isReconnecting(s.tunnelStatus) -> "ON, but ${unreachable(s)}"
         s.doorOpen && s.expiresAtMs <= 0L -> "ON (until stopped)"
         s.doorOpen -> "ON (${DoorStateMachine.formatRemaining(s.remainingMs(nowMs))})"
         else -> offState(s)
     }
 
     fun tileSubtitle(s: DoorSnapshot, nowMs: Long): String = when {
-        s.doorOpen && isReconnecting(s.tunnelStatus) -> "Reconnecting"
+        s.doorOpen && isReconnecting(s.tunnelStatus) -> if (s.vpnActive) "Can't connect" else "Tailscale is off"
         s.doorOpen -> DoorStateMachine.formatRemaining(s.remainingMs(nowMs))
         else -> offState(s)
     }
@@ -138,7 +146,7 @@ object DoorLabels {
      * + `setWhen(expiresAtMs)`) so SystemUI ticks live with zero app wakeups or re-posts.
      */
     fun notificationTitle(s: DoorSnapshot): String = when {
-        isReconnecting(s.tunnelStatus) -> "$TITLE · Reconnecting…"
+        isReconnecting(s.tunnelStatus) -> "$TITLE: ${unreachable(s)}"
         s.expiresAtMs <= 0L -> "$TITLE ON · Until stopped"
         else -> "$TITLE ON"
     }
@@ -147,7 +155,7 @@ object DoorLabels {
         val t = s.tunnelStatus
         val last = s.lastCommand
         return when {
-            isReconnecting(t) -> connection(t)
+            isReconnecting(t) -> tunnelHint(t, s.vpnActive)?.message ?: connection(t)
             s.activeCommands > 0 && last != null -> last.summary
             t is TunnelStatus.Connected && last != null && last.atMs >= t.connectedAtMs ->
                 "${connection(t)} · ${last.summary}"

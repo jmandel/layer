@@ -49,6 +49,24 @@ class ChatTest {
         assertEquals("Open example.com/a", Tools.title(t("open", "{\"target\":\"https://example.com/a\"}")))
     }
 
+    @Test fun whatsOffIsNeitherOfferedNorMentioned() {
+        val grouped = Tools.Group.entries.flatMap { it.tools }
+        assertEquals(Tools.all.map { it.name }.toSet(), grouped.toSet() + setOf("skill", "apps"))
+        val noScreens = setOf(Tools.Group.SCREENS)
+        assertTrue(Tools.offered(noScreens).none { it.name in Tools.SCREEN })
+        assertTrue("browser" !in Tools.system("- g: x", emptyList(), "Pixel", noScreens))
+        assertTrue(Tools.offered(Tools.Group.entries.toSet()).isEmpty())
+        val c = chat.copy(off = noScreens)
+        assertEquals(c, Chats.decode(Chats.encode(c)))
+    }
+
+    @Test fun appsAreFoundByName() {
+        val apps = listOf("Google Calendar" to "com.google.android.calendar", "Calculator" to "com.android.calc", "Signal" to "org.thoughtcrime.securesms")
+        assertEquals("Google Calendar", Apps.rank(apps, "calendar").first().first)
+        assertEquals(listOf("Signal"), Apps.rank(apps, "signal messenger").map { it.first })
+        assertEquals(3, Apps.rank(apps, "").size)
+    }
+
     @Test fun toolSchemasAreValid() {
         for (d in Tools.all) {
             val s = JSONObject(d.parameters)

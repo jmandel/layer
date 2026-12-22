@@ -538,6 +538,7 @@ private fun QuickAccessCard(
 ) {
     val scheme = MaterialTheme.colorScheme
     val doorOpen = state.door.doorOpen
+    val cutOff = doorOpen && DoorLabels.isReconnecting(state.door.tunnelStatus)
     val doorSummary = DoorLabels.homeEntry(state.door, nowMs).removePrefix("${DoorLabels.TITLE} · ")
     val accessSubtitle = when {
         state.accessRequestCount > 0 ->
@@ -580,7 +581,7 @@ private fun QuickAccessCard(
                 icon = R.drawable.pl_door_shield,
                 title = DoorLabels.TITLE,
                 subtitle = doorSummary,
-                iconTint = if (doorOpen) scheme.primary else scheme.onSurfaceVariant,
+                iconTint = if (cutOff) scheme.error else if (doorOpen) scheme.primary else scheme.onSurfaceVariant,
                 highlightSubtitle = doorOpen,
                 badge = if (doorOpen) "ON" else null,
                 onClick = onOpenRemoteDoor,

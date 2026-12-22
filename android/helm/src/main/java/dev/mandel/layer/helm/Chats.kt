@@ -65,6 +65,8 @@ data class Chat(
     val lastApp: String? = null,
     /** The answer after which an app was left behind; its picture is kept as left-<id>.webp. */
     val pictureAt: String? = null,
+    /** Tools the owner turned off here. */
+    val off: Set<Tools.Group> = emptySet(),
 ) {
     private val byId by lazy { entries.associateBy { it.id } }
     private val children by lazy { entries.groupBy { it.parent } }
@@ -95,7 +97,7 @@ data class Chat(
     fun update(id: String, f: (Entry) -> Entry): Chat = copy(entries = entries.map { if (it.id == id) f(it) else it })
 
     /** A new chat holding this branch up to [id]. */
-    fun branch(id: String): Chat = Chat(newId(), title, pathTo(id), id, model, System.currentTimeMillis())
+    fun branch(id: String): Chat = Chat(newId(), title, pathTo(id), id, model, System.currentTimeMillis(), off = off)
 }
 
 fun newId(): String = UUID.randomUUID().toString().take(13)
@@ -169,7 +171,7 @@ class Chats(ctx: Context) {
         fun encode(c: Chat): JSONObject = JSONObject()
             .put("id", c.id).put("title", c.title).put("updatedAt", c.updatedAt).put("leaf", c.leaf ?: "")
             .put("model", JSONObject().put("label", c.model.label).put("account", c.model.accountId ?: "").put("id", c.model.modelId ?: ""))
-            .put("lastApp", c.lastApp ?: "").put("pictureAt", c.pictureAt ?: "")
+            .put("lastApp", c.lastApp ?: "").put("pictureAt", c.pictureAt ?: "").put("off", JSONArray(c.off.map { it.name }))
             .put("entries", JSONArray().apply { for (e in c.entries) put(encode(e)) })
 
         fun encode(e: Entry): JSONObject = JSONObject()
@@ -194,6 +196,7 @@ class Chats(ctx: Context) {
                 leaf = o.optString("leaf").ifEmpty { null },
                 model = ModelChoice(m.optString("label").ifEmpty { "Auto" }, m.optString("account").ifEmpty { null }, m.optString("id").ifEmpty { null }),
                 lastApp = o.optString("lastApp").ifEmpty { null }, pictureAt = o.optString("pictureAt").ifEmpty { null },
+                off = o.optJSONArray("off")?.let { x -> List(x.length()) { x.getString(it) } }.orEmpty().let { names -> Tools.Group.entries.filter { it.name in names }.toSet() },
                 entries = List(a.length()) { entry(a.getJSONObject(it)) },
             )
         }
