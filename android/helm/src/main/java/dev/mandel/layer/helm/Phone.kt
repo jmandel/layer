@@ -8,6 +8,7 @@ import android.os.Binder
 import android.os.Bundle
 import android.os.IBinder
 import android.os.ParcelFileDescriptor
+import android.util.Base64
 import dev.mandel.layer.helm.server.HelmServer
 import dev.mandel.layer.helm.server.IHelmListener
 import dev.mandel.layer.helm.server.IHelmServer
@@ -16,8 +17,10 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONObject
 import java.io.FileNotFoundException
 import java.net.InetSocketAddress
 import java.net.Socket
@@ -77,6 +80,20 @@ class ServerProvider : ContentProvider() {
             "server" -> extras?.getBinder("server")?.let(Phone::attach)
             // Starts a chat, or adds to one, as if the owner had typed it (tools/helm-chats ask).
             "ask" -> if (!arg.isNullOrBlank()) return Bundle().apply { putString("chat", context!!.agent.send(extras?.getString("chat"), arg)) }
+            "guest" -> return Bundle().apply {
+                val a = JSONObject(String(Base64.decode(arg, Base64.DEFAULT)))
+                val agent = context!!.agent
+                val r = runCatching {
+                    runBlocking(Dispatchers.IO) {
+                        when (a.getString("do")) {
+                            "admit" -> agent.admit(a.getString("text"), a.getString("name"), Tools.Group.entries.filter { it.name in a.optString("off").split(',') }.toSet())
+                            "serve" -> agent.serve(a.getString("chat"), a.getJSONArray("calls"))
+                            else -> JSONObject().also { agent.dismiss(a.getString("chat"), a.optString("answer"), a.optBoolean("keep")) }
+                        }
+                    }
+                }.getOrElse { JSONObject().put("error", it.toString()) }
+                putString("result", Base64.encodeToString(r.toString().toByteArray(), Base64.NO_WRAP))
+            }
         }
         return null
     }

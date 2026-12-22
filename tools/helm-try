@@ -1,0 +1,166 @@
+#!/usr/bin/env python3
+"""Has Claude do a job on a phone with Helm's own tools and instructions, and records how it went.
+
+  helm-try [options] <task>
+
+  --model sonnet|opus|fable   default sonnet
+  --on layer|<adb serial>     the phone in Layer's remote access (default), or an emulator
+  --out <dir>                 where the record goes, default ./helm-tries
+  --keep                      leave the chat in Helm afterwards
+  --off GROUP,…               tools to leave out: COMMANDS LINUX SCREENS MEMORY. On the real phone, MEMORY always is
+  --no-debrief                don't ask afterwards what got in the way
+  --limit <seconds>           stop after this long, default 900
+
+The calls run inside Helm by the same code as its own models', on a hidden
+screen, in a chat the owner can watch, take over or stop. Claude runs through
+the Claude Code login on this machine. Several can run at once, but Android
+gives an app one window, so give each its own app.
+"""
+import argparse, base64, json, os, re, subprocess, sys, threading, time
+
+URI = "content://dev.mandel.layer.helm.server/"
+
+DEBRIEF = """The job is over. This was a test of the tools and instructions, not of you. Look back over what you did, and answer in plain text without calling tools, 200 words at most:
+1. Which steps were wasted, and what about a tool, its result or your instructions caused each? Quote the output that misled you.
+2. What did you need that no tool gave you, or that took several calls and should take one?
+3. The one change that would have helped most.
+Say "nothing" where that's the truth."""
+
+
+def shell(on, cmd, timeout=3700):
+    c = ["layer", "phone", "shell", cmd] if on == "layer" else ["adb", "-s", on, "shell", cmd]
+    r = subprocess.run(c, capture_output=True, stdin=subprocess.DEVNULL, timeout=timeout)
+    return r.stdout, r.stderr.decode(errors="replace")
+
+
+def helm(on, **a):
+    arg = base64.b64encode(json.dumps(a).encode()).decode()
+    out, err = shell(on, f"content call --uri {URI} --method guest --arg {arg}")
+    m = re.search(rb"result=([A-Za-z0-9+/=]*)", out)
+    return json.loads(base64.b64decode(m[1])) if m else {"error": (out.decode(errors="replace") + err).strip()[:500] or "no answer from the phone"}
+
+
+def serve():
+    """The tools, as an MCP server on stdin and stdout."""
+    on, chat, tools = os.environ["HELM_ON"], os.environ["HELM_CHAT"], json.loads(os.environ["HELM_TOOLS"])
+    lock = threading.Lock()
+
+    def reply(id, **r):
+        with lock:
+            print(json.dumps({"jsonrpc": "2.0", "id": id, **r}), flush=True)
+
+    def call(id, p):
+        r = helm(on, do="serve", chat=chat, calls=[[p["name"], p.get("arguments") or {}]])
+        if "error" in r:
+            return reply(id, result={"content": [{"type": "text", "text": "error: " + r["error"]}], "isError": True})
+        t = r["results"][0]
+        content = [{"type": "text", "text": t["output"]}]
+        if t["picture"]:
+            img, _ = shell(on, f"content read --uri {URI}pictures/{t['picture']}")
+            content.append({"type": "image", "data": base64.b64encode(img).decode(), "mimeType": "image/webp"})
+        if r["owner"]:
+            content.append({"type": "text", "text": "The owner adds: " + r["owner"]})
+        reply(id, result={"content": content, "isError": t["output"].startswith("error")})
+
+    for line in sys.stdin:
+        m = json.loads(line)
+        if m.get("method") == "initialize":
+            reply(m["id"], result={"protocolVersion": m["params"]["protocolVersion"], "capabilities": {"tools": {}}, "serverInfo": {"name": "helm", "version": "1"}})
+        elif m.get("method") == "tools/list":
+            reply(m["id"], result={"tools": tools})
+        elif m.get("method") == "tools/call":
+            threading.Thread(target=call, args=(m["id"], m["params"])).start()
+        elif "id" in m:
+            reply(m["id"], result={})
+
+
+def claude(args, prompt, env, limit, each):
+    # A clean environment, so it uses this machine's own login whatever it's started from.
+    base = {"HOME": os.environ["HOME"], "PATH": os.environ["HOME"] + "/.local/bin:/usr/local/bin:/usr/bin:/bin", "LANG": "C.UTF-8", "MCP_TOOL_TIMEOUT": "3700000", "ENABLE_TOOL_SEARCH": "false"}
+    p = subprocess.Popen(["claude", "-p", prompt, "--output-format", "stream-json", "--verbose", "--tools", "", "--setting-sources", "", "--strict-mcp-config", *args],
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, text=True, env={**base, **env})
+    stop = threading.Timer(limit, p.kill)
+    stop.start()
+    last = None
+    for line in p.stdout:
+        try:
+            m = json.loads(line)
+        except ValueError:
+            continue
+        each(m)
+        if m.get("type") == "result":
+            last = m
+    stop.cancel()
+    p.wait()
+    return last or {"result": "", "is_error": True, "why": p.stderr.read()[-500:] or f"stopped after {limit} s"}
+
+
+def main():
+    ap = argparse.ArgumentParser(usage=__doc__)
+    ap.add_argument("task")
+    ap.add_argument("--model", default="sonnet")
+    ap.add_argument("--on", default="layer")
+    ap.add_argument("--out", default="helm-tries")
+    ap.add_argument("--keep", action="store_true")
+    ap.add_argument("--off", default="")
+    ap.add_argument("--no-debrief", action="store_true")
+    ap.add_argument("--limit", type=int, default=900)
+    a = ap.parse_args()
+    off = a.off + (",MEMORY" if a.on == "layer" else "")  # a test mustn't teach the owner's Helm things
+
+    # Android lets an app in the background start its service only if told to expect it.
+    shell(a.on, "cmd deviceidle tempwhitelist -d 60000 dev.mandel.layer.helm")
+    c = helm(a.on, do="admit", text=a.task, name="Claude Code · " + a.model, off=off)
+    if "error" in c:
+        sys.exit("Couldn't start: " + c["error"])
+    chat = c["chat"]
+    os.makedirs(a.out, exist_ok=True)
+    name = os.path.join(a.out, time.strftime("%m%d-%H%M%S-") + a.model + "-" + re.sub(r"\W+", "-", a.task.lower())[:40].strip("-"))
+    me = os.path.abspath(__file__)
+    mcp = json.dumps({"mcpServers": {"helm": {"command": me, "args": ["serve"], "env": {"HELM_ON": a.on, "HELM_CHAT": chat, "HELM_TOOLS": json.dumps(c["tools"])}}}})
+    args = ["--model", a.model, "--system-prompt", c["system"], "--mcp-config", mcp, "--allowedTools", "mcp__helm"]
+
+    start = time.time()
+    steps, notes, asked = [], [], {}
+    log = open(name + ".md", "w")
+    log.write(f"# {a.task}\n{a.model} on {a.on}, chat {chat}\n")
+
+    def each(m):
+        at = time.time() - start
+        body = (m.get("message") or {}).get("content")
+        for b in body if isinstance(body, list) else []:
+            if b["type"] == "text":
+                log.write(f"\n[{at:.0f}s] SAYS {b['text']}\n")
+            elif b["type"] == "thinking" and b.get("thinking"):
+                log.write(f"\n[{at:.0f}s] THINKS {b['thinking']}\n")
+            elif b["type"] == "tool_use":
+                asked[b["id"]] = (at, b["name"].replace("mcp__helm__", ""), b["input"])
+            elif b["type"] == "tool_result" and b["tool_use_id"] in asked:
+                t0, tool, inp = asked.pop(b["tool_use_id"])
+                got = b["content"] if isinstance(b["content"], str) else "\n".join(x.get("text", "(picture)") for x in b["content"])
+                steps.append((tool, at - t0, len(got), bool(b.get("is_error"))))
+                log.write(f"\n[{t0:.0f}s, took {at - t0:.1f}s] {tool} {json.dumps(inp, ensure_ascii=False)}\n  -> " + got.replace("\n", "\n     ") + "\n")
+        log.flush()
+
+    end = {"result": ""}
+    try:
+        end = claude(args, time.strftime("(%a %d %b %Y, %H:%M %Z) ") + a.task, {}, a.limit, each)
+        took = time.time() - start
+        log.write(f"\n## Answer\n{end.get('result')}\n{end.get('why', '')}\n")
+        said = ""
+        if not a.no_debrief and end.get("session_id"):
+            said = claude(["--resume", end["session_id"], *args], DEBRIEF, {}, 180, lambda m: None).get("result") or ""
+            log.write(f"\n## Debrief\n{said}\n")
+    finally:
+        helm(a.on, do="dismiss", chat=chat, answer=end.get("result") or "", keep=a.keep)
+    r = {
+        "task": a.task, "model": a.model, "on": a.on, "seconds": round(took), "in_tools": round(sum(s[1] for s in steps)), "steps": len(steps),
+        "failed": sum(s[3] for s in steps), "looks": sum(s[0] == "look" for s in steps), "read": sum(s[2] for s in steps),
+        "cost_if_paid": round(end.get("total_cost_usd") or 0, 3), "error": end.get("why") or bool(end.get("is_error")), "answer": end.get("result"), "debrief": said, "log": name + ".md",
+    }
+    with open(os.path.join(a.out, "runs.jsonl"), "a") as f:
+        f.write(json.dumps(r, ensure_ascii=False) + "\n")
+    print(json.dumps(r, indent=1, ensure_ascii=False))
+
+
+serve() if sys.argv[1:] == ["serve"] else main()

@@ -25,6 +25,7 @@ import dev.mandel.layer.client.inference.Tier
 import dev.mandel.layer.client.inference.ToolUse
 import dev.mandel.layer.helm.server.IHelmServer
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -41,8 +42,11 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runInterruptible
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.text.SimpleDateFormat
@@ -259,12 +263,12 @@ class Agent(private val app: Context) {
         }
     }
 
-    private fun start(id: String) {
+    private fun start(id: String, work: suspend () -> Unit = { run(id) }) {
         _runs.update { it + (id to Run(id, System.currentTimeMillis(), "Thinking")) }
         RunService.start(app)
         jobs[id] = scope.launch {
             try {
-                run(id)
+                work()
             } catch (e: CancellationException) {
                 withContext(NonCancellable) { problem(id, STOPPED) }
                 throw e
@@ -332,7 +336,7 @@ class Agent(private val app: Context) {
         val stopped = chat(id)?.let { it.entry(it.leaf)?.text } == STOPPED
         if (left.isNotEmpty() && !stopped) {
             send(id, left.joinToString("\n") { it.text }.trim(), files = left.flatMap { it.files })
-        } else {
+        } else if (!guests.containsKey(id)) {
             RunService.finished(app, chat(id))
             syncNow()
         }
@@ -344,13 +348,7 @@ class Agent(private val app: Context) {
         val server = if (Phone.connect(app)) Phone.server.value else null
         if (server != null) linux.refresh()
         // Asked for each turn, since the owner can change the model or the tools midway.
-        fun system() = Tools.system(
-            skills = skills.index(if (Tools.Group.LINUX in without(id)) setOf("linux") else emptySet()),
-            notes = chats.notes(),
-            device = "${Build.MODEL}, Android ${Build.VERSION.RELEASE}",
-            off = chat(id)?.off.orEmpty(),
-            missing = missing(),
-        ) + (if (chat(id)?.model?.onPhone == true) Tools.SMALL_MODEL else "") + if (server == null) "\n\nPhone control is off right now, so you have no tools. If the goal needs the phone, say that control needs starting." else ""
+        fun system() = system(id) + (if (chat(id)?.model?.onPhone == true) Tools.SMALL_MODEL else "") + if (server == null) "\n\nPhone control is off right now, so you have no tools. If the goal needs the phone, say that control needs starting." else ""
 
         var lastDid = ""
         var repeats = 0
@@ -364,47 +362,7 @@ class Agent(private val app: Context) {
                 if (!takeQueued(id)) return
                 continue
             }
-            val lastScreen = calls.indexOfLast { it.tool!!.name in Tools.SCREEN }
-            var failed = false
-            var i = 0
-            while (i < calls.size) {
-                // Commands don't depend on the screen or, asked for together, on each other: run them side by side.
-                val together = calls.drop(i).takeWhile { it.tool!!.name in Tools.PARALLEL }
-                if (together.size > 1) {
-                    change(id) { it.copy(status = "Running ${together.size} commands") }
-                    coroutineScope { for (e in together) launch { settle(id, e.id, attempt(id, e, server!!)) } }
-                    i += together.size
-                    continue
-                }
-                val e = calls[i]
-                val t = e.tool!!
-                if (failed && t.name in Tools.SCREEN) {
-                    settle(id, e.id, "error: skipped, because the step before it failed")
-                } else {
-                    waitWhileDriving(id)
-                    change(id) { it.copy(status = titleOf(chat(id), t)) }
-                    val r = attempt(id, e, server!!)
-                    val bad = r.startsWith("error")
-                    if (bad && t.name in Tools.SCREEN) failed = true
-                    val screen = _runs.value[id]?.screen
-                    settle(
-                        id, e.id,
-                        if (t.name in Tools.SCREEN && screen != null && (i == lastScreen || bad)) {
-                            val before = _runs.value[id]?.read
-                            var now = server.see(screen)
-                            if (t.name in Tools.ACTS && !bad && now == before) { // a web page's list can lag behind what's drawn
-                                delay(1_000)
-                                now = server.see(screen)
-                            }
-                            val same = t.name in Tools.ACTS && !bad && now == before
-                            change(id) { it.copy(read = now) }
-                            (if (r.isEmpty()) "" else "$r\n\n") + (if (same) "(The list reads the same as before.)\n" else "") + now
-                        }
-                        else r.ifEmpty { "Done." },
-                    )
-                }
-                i++
-            }
+            steps(id, calls, server!!)
             // The same calls giving the same results, over and over: say so once, then give up.
             val did = calls.joinToString("\n") { c -> chat(id)?.entry(c.id)?.tool.let { "${it?.name}${it?.args}${it?.output}" } }
             repeats = if (did == lastDid) repeats + 1 else 0
@@ -413,6 +371,120 @@ class Agent(private val app: Context) {
             if (repeats >= 5) throw IllegalStateException("Stuck: the same step kept giving the same result.")
             takeQueued(id)
         }
+    }
+
+    private fun system(id: String) = Tools.system(
+        skills = skills.index(if (Tools.Group.LINUX in without(id)) setOf("linux") else emptySet()),
+        notes = chats.notes(),
+        device = "${Build.MODEL}, Android ${Build.VERSION.RELEASE}",
+        off = chat(id)?.off.orEmpty(),
+        missing = missing(),
+    )
+
+    /** Does one turn's calls, each with its result written into the chat. */
+    private suspend fun steps(id: String, calls: List<Entry>, server: IHelmServer) {
+        val lastScreen = calls.indexOfLast { it.tool!!.name in Tools.SCREEN }
+        var failed = false
+        var i = 0
+        while (i < calls.size) {
+            // Commands don't depend on the screen or, asked for together, on each other: run them side by side.
+            val together = calls.drop(i).takeWhile { it.tool!!.name in Tools.PARALLEL }
+            if (together.size > 1) {
+                change(id) { it.copy(status = "Running ${together.size} commands") }
+                coroutineScope { for (e in together) launch { settle(id, e.id, attempt(id, e, server)) } }
+                i += together.size
+                continue
+            }
+            val e = calls[i]
+            val t = e.tool!!
+            if (failed && t.name in Tools.SCREEN) {
+                settle(id, e.id, "error: skipped, because the step before it failed")
+            } else {
+                waitWhileDriving(id)
+                change(id) { it.copy(status = titleOf(chat(id), t)) }
+                val r = attempt(id, e, server)
+                val bad = r.startsWith("error")
+                if (bad && t.name in Tools.SCREEN) failed = true
+                val screen = _runs.value[id]?.screen
+                settle(
+                    id, e.id,
+                    if (t.name in Tools.SCREEN && screen != null && (i == lastScreen || bad)) {
+                        val before = _runs.value[id]?.read
+                        var now = server.see(screen)
+                        if (t.name in Tools.ACTS && !bad && now == before) { // a web page's list can lag behind what's drawn
+                            delay(1_000)
+                            now = server.see(screen)
+                        }
+                        val same = t.name in Tools.ACTS && !bad && now == before
+                        change(id) { it.copy(read = now) }
+                        (if (r.isEmpty()) "" else "$r\n\n") + (if (same) "(The list reads the same as before.)\n" else "") + now
+                    }
+                    else r.ifEmpty { "Done." },
+                )
+            }
+            i++
+        }
+    }
+
+    // ---- guests ----
+
+    /** Chats a model outside the phone works in, by the same tools as Helm's own (tools/helm-try). */
+    private val guests = java.util.concurrent.ConcurrentHashMap<String, Guest>()
+
+    private class Guest {
+        val over = CompletableDeferred<Unit>()
+        val one = Mutex()
+        @Volatile var usedAt = SystemClock.elapsedRealtime()
+    }
+
+    /** Opens a chat for a guest: what it's told, and the tools it gets. */
+    suspend fun admit(text: String, name: String, off: Set<Tools.Group>): JSONObject {
+        val server = (if (Phone.connect(app)) Phone.server.value else null) ?: return JSONObject().put("error", "phone control is off")
+        linux.refresh()
+        val id = newId()
+        val c = Chat(id, text.lineSequence().first().take(60), model = ModelChoice(name), updatedAt = System.currentTimeMillis(), off = off)
+        _list.update { listOf(c) + it.orEmpty() }
+        edit(id) { it.with(Entry(parent = null, kind = Entry.Kind.OWNER, text = text)) }
+        val g = Guest()
+        guests[id] = g
+        start(id) { while (withTimeoutOrNull(30_000) { g.over.await() } == null) if (SystemClock.elapsedRealtime() - g.usedAt > GUEST_IDLE_MS) throw IllegalStateException("$name went away.") }
+        val tools = JSONArray()
+        for (t in Tools.offered(without(id))) tools.put(JSONObject().put("name", t.name).put("description", t.description).put("inputSchema", JSONObject(t.parameters)))
+        return JSONObject().put("chat", id).put("system", system(id)).put("tools", tools).put("server", server.version())
+    }
+
+    /** Does a guest's calls: [[name, args], …]. Returns each result, and the picture's id where there is one. */
+    suspend fun serve(id: String, calls: JSONArray): JSONObject {
+        val g = guests[id]?.takeIf { jobs[id]?.isActive == true } ?: return JSONObject().put("error", "this chat is over: the owner stopped it")
+        val server = Phone.server.value ?: return JSONObject().put("error", "phone control is off")
+        return g.one.withLock {
+            g.usedAt = SystemClock.elapsedRealtime()
+            val turn = newId()
+            val made = List(calls.length()) { i ->
+                val (name, args) = calls.getJSONArray(i).let { it.getString(0) to it.getJSONObject(1).toString() }
+                Entry(parent = chat(id)?.leaf, kind = Entry.Kind.TOOL, turn = turn, model = chat(id)!!.model.label, tool = ToolRun(newId(), name, args))
+                    .also { e -> edit(id, save = false) { it.with(e) } }
+            }
+            // Ends with the chat, if the owner stops it.
+            withContext(jobs.getValue(id)) { steps(id, made, server) }
+            g.usedAt = SystemClock.elapsedRealtime()
+            val said = _runs.value[id]?.queued.orEmpty().joinToString("\n") { it.text }
+            takeQueued(id)
+            val out = JSONArray()
+            for (m in made) chat(id)?.entry(m.id)?.tool?.let { out.put(JSONObject().put("output", it.output).put("picture", if (it.picture) m.id else "")) }
+            JSONObject().put("results", out).put("owner", said)
+        }
+    }
+
+    /** A guest is done. Its chat stays only if asked to. */
+    suspend fun dismiss(id: String, answer: String, keep: Boolean) {
+        val g = guests[id] ?: return
+        if (answer.isNotBlank()) edit(id) { it.with(Entry(parent = it.leaf, kind = Entry.Kind.SAY, text = answer, turn = newId(), model = it.model.label)) }
+        val job = jobs[id]
+        g.over.complete(Unit)
+        job?.join()
+        guests.remove(id)
+        if (keep) syncNow() else delete(id)
     }
 
     private val handedOver = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
@@ -836,6 +908,7 @@ class Agent(private val app: Context) {
         private const val GIVEN_PICTURES = 8 // of the owner's
         private const val INLINE_TEXT = 8_000L
         private const val PICTURES = 3
+        private const val GUEST_IDLE_MS = 10 * 60_000L
         private const val OFFLINE_MS = 30 * 60_000L // how long to wait for a connection to come back
         private const val FAILING_MS = 2 * 60_000L // and for a model that can't be reached though there is one
         private val RETRY = setOf(
