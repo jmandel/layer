@@ -144,6 +144,7 @@ object Layer {
             .putString("lastSync", r.fold({ it }, { "error: ${it.message}" }))
             .apply { if (r.isSuccess) putLong("lastOkAt", now) }
             .apply()
+        r.onSuccess { Log.i(TAG, "synced: $it") }
         r.onFailure { Log.w(TAG, "sync failed", it) }
         if (r.isSuccess && now - prefs.getLong("trashSweptAt", 0) > 24 * 3600_000L) {
             prefs.edit().putLong("trashSweptAt", now).apply()

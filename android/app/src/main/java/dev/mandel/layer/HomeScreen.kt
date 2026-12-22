@@ -135,7 +135,7 @@ fun HomeScreen(
                         }
                     } else null,
                 )
-                BusyLine(state.phase is HomePhase.Loading || state.sync.syncing)
+                BusyLine(state.sync.syncing)
 
                 HomeNoticeBanner(
                     notice = state.notice,

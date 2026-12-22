@@ -11,6 +11,8 @@ import org.json.JSONObject
 
 /** A [Conversation] with its images read, ready for a provider. */
 class ResolvedConversation(val chat: Conversation, private val images: List<ResolvedInputPart>) {
+    fun image(i: Int): ByteArray? = images.getOrNull(i)?.imageBytes
+
     fun dataUrl(i: Int): String? = images.getOrNull(i)?.takeIf { it.imageBytes != null }?.let {
         "data:${it.imageMime ?: "image/jpeg"};base64," + Base64.encodeToString(it.imageBytes, Base64.NO_WRAP)
     }

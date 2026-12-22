@@ -26,6 +26,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -47,6 +49,7 @@ import androidx.compose.material3.TextField
 import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -62,6 +65,8 @@ import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -113,6 +118,7 @@ fun HelmUi(host: Host, posture: Posture, chatId: String?, onChat: (String?) -> U
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val wide = maxWidth >= TwoPaneMin && maxHeight >= 480.dp
         val split = wide || posture.tabletop
+        val window = maxWidth
         val gutter = if (wide) 24.dp else screenGutter(maxWidth)
         val chat = chatId?.let { id -> list?.firstOrNull { it.id == id } }
 
@@ -142,10 +148,10 @@ fun HelmUi(host: Host, posture: Posture, chatId: String?, onChat: (String?) -> U
         when {
             posture.tabletop -> Column(Modifier.fillMaxSize()) {
                 Stage(chat, list, runs, host, onChat, Modifier.weight(1f).fillMaxWidth().statusBarsPadding())
-                talk(Modifier.weight(1f).fillMaxWidth())
+                talk(Modifier.weight(1f).fillMaxWidth().handsBack(agent))
             }
             wide -> Row(Modifier.fillMaxSize()) {
-                talk(Modifier.weight(1f))
+                talk(Modifier.width((window * 0.42f).coerceIn(320.dp, 480.dp)).handsBack(agent))
                 VerticalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 Stage(chat, list, runs, host, onChat, Modifier.weight(1f).fillMaxHeight().statusBarsPadding().navigationBarsPadding())
             }
@@ -165,7 +171,9 @@ fun HelmUi(host: Host, posture: Posture, chatId: String?, onChat: (String?) -> U
 @Composable
 private fun Stage(chat: Chat?, list: List<Chat>?, runs: Map<String, Run>, host: Host, onChat: (String) -> Unit, modifier: Modifier) {
     val agent = LocalContext.current.agent
-    Box(modifier.padding(16.dp), contentAlignment = Alignment.Center) {
+    BoxWithConstraints(modifier.padding(8.dp), contentAlignment = Alignment.Center) {
+        val room = Shape.filling(maxWidth.value, (maxHeight - CAPTION).value)
+        DisposableEffect(room) { agent.stage = room; onDispose { agent.stage = null } }
         val live = if (chat != null) listOfNotNull(runs[chat.id]?.takeIf { it.screen != null })
         else runs.values.filter { it.screen != null }.sortedBy { it.startedAt }
         when {
@@ -177,21 +185,32 @@ private fun Stage(chat: Chat?, list: List<Chat>?, runs: Map<String, Run>, host: 
                         Caption(if (chat.lastApp != null) "How Helm left it. Tap to open the app." else "How Helm left it.")
                         Image(
                             it, "The app as Helm left it",
-                            Modifier.weight(1f, fill = false).aspectRatio(SCREEN_RATIO, matchHeightConstraintsFirst = true).clip(RoundedCornerShape(16.dp))
+                            Modifier.weight(1f, fill = false).aspectRatio(it.width.toFloat() / it.height).clip(RoundedCornerShape(16.dp))
                                 .then(chat.lastApp?.let { app -> Modifier.clickable { host.openApp(app) } } ?: Modifier),
                         )
                     }
                 }
             }
             chat != null -> Caption(if (chat.id in runs) "No app needed so far." else "")
-            else -> Ideas(Modifier.widthIn(max = 420.dp)) { onChat(agent.send(null, it)) }
+            else -> Ideas(Modifier.padding(horizontal = 16.dp).widthIn(max = 420.dp)) { onChat(agent.send(null, it)) }
         }
+    }
+}
+
+/** Room for the line above a live screen. */
+private val CAPTION = 28.dp
+
+/** Touching this pane gives the live screen back to Helm at once. The touch still does what it does. */
+private fun Modifier.handsBack(agent: Agent) = pointerInput(agent) {
+    awaitEachGesture {
+        awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+        agent.handBack()
     }
 }
 
 @Composable
 private fun Caption(text: String) = Text(
-    text, Modifier.padding(bottom = 12.dp), style = MaterialTheme.typography.bodyMedium,
+    text, Modifier.height(CAPTION), style = MaterialTheme.typography.bodyMedium,
     color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis,
 )
 
@@ -201,7 +220,7 @@ private fun Wall(live: List<Run>, list: List<Chat>, alone: Boolean, onChat: (Str
     val n = live.size
     val columns = (1..n).maxByOrNull { c ->
         val rows = (n + c - 1) / c
-        minOf(maxWidth / c, (maxHeight / rows - 44.dp) * SCREEN_RATIO)
+        minOf(maxWidth / c, (maxHeight / rows - CAPTION) * live[0].shape.ratio)
     } ?: 1
     Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         for (row in live.chunked(columns)) Row(Modifier.weight(1f).fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(16.dp, Alignment.CenterHorizontally)) {
@@ -213,12 +232,12 @@ private fun Wall(live: List<Run>, list: List<Chat>, alone: Boolean, onChat: (Str
                         alone -> "Live. Touch it to take over."
                         else -> title
                     },
-                    Modifier.then(if (alone) Modifier else Modifier.clickable { onChat(r.chatId) }).padding(bottom = 12.dp),
+                    Modifier.then(if (alone) Modifier else Modifier.clickable { onChat(r.chatId) }).height(CAPTION),
                     style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis,
                 )
                 Box(Modifier.weight(1f), contentAlignment = Alignment.TopCenter) {
                     BoxWithConstraints(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
-                        DrivenScreen(r.screen!!, Modifier.aspectRatio(SCREEN_RATIO, matchHeightConstraintsFirst = maxWidth / maxHeight > SCREEN_RATIO).clip(RoundedCornerShape(16.dp)))
+                        DrivenScreen(r.screen!!, r.shape, Modifier.aspectRatio(r.shape.ratio, matchHeightConstraintsFirst = maxWidth / maxHeight > r.shape.ratio).clip(RoundedCornerShape(16.dp)))
                     }
                 }
             }
@@ -328,7 +347,7 @@ private fun WorkingRow(c: Chat, run: Run, live: Boolean, onClick: () -> Unit, on
     Modifier.fillMaxWidth().clickable(onClick = onClick).padding(vertical = 8.dp),
     verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp),
 ) {
-    if (live && run.screen != null) Miniature(run.screen, Modifier.width(72.dp), onGrow)
+    if (live && run.screen != null) Miniature(run.screen, run.shape, Modifier.width(72.dp), onGrow)
     Column(Modifier.weight(1f)) {
         Text(c.title, style = MaterialTheme.typography.bodyLarge, maxLines = 2, overflow = TextOverflow.Ellipsis)
         Text(run.status, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
@@ -461,7 +480,7 @@ private fun ChatPane(
                         val moving = last?.tool?.state == ToolRun.State.FORMING || last?.tool?.state == ToolRun.State.RUNNING ||
                             (last?.kind == Entry.Kind.SAY && run.status == "Answering") || (last?.kind == Entry.Kind.THINKING)
                         if (!moving) StepLine(R.drawable.ic_helm_now, run.status, Tone.NOW)
-                        if (showLive && run.screen != null) Miniature(run.screen, Modifier.padding(top = 12.dp).width(168.dp), onGrow)
+                        if (showLive && run.screen != null) Miniature(run.screen, run.shape, Modifier.padding(top = 12.dp).width(168.dp), onGrow)
                         for (q in run.queued) Asked(Entry(parent = null, kind = Entry.Kind.OWNER, text = q), false, waiting = true, onCopy = {}) {}
                     } else if (showLive) LeftBehind(host, chat)
                 }
@@ -696,7 +715,7 @@ private fun ModelSheet(current: ModelChoice, title: String, onDismiss: () -> Uni
 @Composable
 private fun ColumnScope.LeftBehindPicture(b: ImageBitmap, onClick: (() -> Unit)?) = Image(
     b, "The app as Helm left it",
-    Modifier.width(168.dp).aspectRatio(SCREEN_RATIO).clip(RoundedCornerShape(12.dp)).then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier),
+    Modifier.width(168.dp).aspectRatio(b.width.toFloat() / b.height).clip(RoundedCornerShape(12.dp)).then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier),
 )
 
 @Composable

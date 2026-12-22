@@ -38,7 +38,7 @@ object Tools {
         ),
         def(
             "open", "Opens an app or a link on your own hidden screen, and returns what's on it.",
-            P("target", "string", "A package name, or a URL."), P("app", "string", "For a URL: the package to open it in.", false),
+            P("target", "string", "An app's name or package, or a URL."), P("app", "string", "For a URL: the package to open it in.", false),
         ),
         def("tap", "Taps a control on your screen by its number, and returns the new screen.", P("item", "integer", "The number in [brackets]."), P("long", "boolean", "Hold it down.", false)),
         def(
@@ -107,6 +107,9 @@ object Tools {
         "save_skill" -> partial(t.args, "text")
         else -> ""
     }
+
+    /** Added for models on the phone, which don't know Android's commands well enough to go from memory. */
+    const val SMALL_MODEL = "\n\nFirst step, every time: if a guide above fits the job, read it with the skill tool, then use the commands it gives, exactly as written. Don't make commands up."
 
     fun system(apps: String, skills: String, notes: List<String>, device: String): String = """
 You are Helm, an agent that runs the owner's Android phone and finishes what they ask. You work through tools: a shell, code, and apps on your own hidden screen, so the owner can keep using theirs.

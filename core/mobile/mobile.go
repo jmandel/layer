@@ -262,7 +262,8 @@ func (n *Node) SyncPeers(urlsCSV string) (string, error) {
 		return "", err
 	}
 	defer peer.CloseIdleConnections()
-	got, err := core.FetchCheckpoints(store, peer, coveredFn)
+	view := core.Snapshot(peer)
+	got, err := core.FetchCheckpoints(store, view, coveredFn)
 	if err != nil {
 		return "", err
 	}
@@ -275,7 +276,7 @@ func (n *Node) SyncPeers(urlsCSV string) (string, error) {
 	coveredFn = n.l.CoveredSnapshot()
 	n.mu.Unlock()
 
-	rep, err := core.ReplicateSkipping(store, peer, coveredFn)
+	rep, err := core.ReplicateSkipping(store, view, coveredFn)
 	rep.Received += got
 	if err != nil {
 		return "", err

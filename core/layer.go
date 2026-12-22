@@ -511,6 +511,7 @@ func (l *Layer) SyncWith(peer Store) (Report, error) {
 	if err := l.Flush(); err != nil {
 		return Report{}, err
 	}
+	peer = Snapshot(peer)
 	// Take the peer's checkpoints first, so segments they cover aren't sent.
 	got, err := FetchCheckpoints(l.store, peer, l.isCovered)
 	if err != nil {

@@ -360,8 +360,9 @@ class MainActivity : ComponentActivity() {
 
     private fun triggerSync(silent: Boolean) {
         if (!Layer.hasDevice || !Layer.joined) return
+        // Progress shows only for a sync that was asked for, even if one was already under way.
+        if (!silent) state.update { it.copy(sync = it.sync.copy(syncing = true)) }
         if (!syncing.compareAndSet(false, true)) return
-        state.update { it.copy(sync = it.sync.copy(syncing = true)) }
         lifecycleScope.launch {
             val result = withContext(syncIo) { Layer.syncNow() }
             syncing.set(false)

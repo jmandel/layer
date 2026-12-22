@@ -5,6 +5,7 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.os.Build
 import android.os.ParcelFileDescriptor
+import dev.mandel.layer.client.inference.Availability
 import dev.mandel.layer.client.inference.Capabilities
 import dev.mandel.layer.client.inference.ChatMessage
 import dev.mandel.layer.client.inference.Conversation
@@ -52,6 +53,8 @@ data class Run(
     val screen: Int? = null,
     /** The owner has taken over the screen; the agent waits. */
     val driving: Boolean = false,
+    /** The hidden screen's shape, fixed when it's made. */
+    val shape: Shape = Shape.PHONE,
     /** What the owner added meanwhile, given to the model after its current step. */
     val queued: List<String> = emptyList(),
 )
@@ -123,7 +126,8 @@ class Agent(private val app: Context) {
         val caps: Capabilities = inference.capabilities() ?: return@launch
         needsLayerUpdate.value = caps.protocolVersion < InferenceWire.CONVERSATION_PROTOCOL_VERSION
         needsModelAccess.value = !caps.cloudGranted
-        _models.value = listOf(ModelChoice()) + caps.models.filter { !it.provider.local }.map { ModelChoice(it.label, it.accountId, it.id) }
+        _models.value = listOf(ModelChoice()) + caps.models.filter { !it.provider.local || it.availability == Availability.READY }
+            .map { ModelChoice(if (it.provider.local) it.label + " · On this phone" else it.label, it.accountId, it.id) }
     }
 
     /** Uses [m] from here on in [chatId], and for new chats. */
@@ -233,6 +237,14 @@ class Agent(private val app: Context) {
         job.cancel()
     }
 
+    /** The room the owner has to watch a screen in, when there's a pane for it. New screens are made to fill it. */
+    @Volatile var stage: Shape? = null
+
+    /** The owner turned to something else: every screen is Helm's again, now. */
+    fun handBack() {
+        for (r in _runs.value.values) if (r.driving && r.screen != null) setDriving(r.screen, false)
+    }
+
     fun setDriving(screen: Int, driving: Boolean) {
         val run = _runs.value.values.firstOrNull { it.screen == screen } ?: return
         if (run.driving == driving) return
@@ -280,19 +292,21 @@ class Agent(private val app: Context) {
 
     private suspend fun run(id: String) {
         val server = if (Phone.connect(app)) Phone.server.value else null
-        val system = Tools.system(
-            apps = Apps.list(app),
+        val apps = Apps.list(app)
+        // Asked for each turn, since the owner can change the model midway.
+        fun system() = Tools.system(
+            apps = if (chat(id)?.model?.onPhone == true) "Open them by name. For package names, run: pm list packages" else apps,
             skills = skills.index(),
             notes = chats.notes(),
             device = "${Build.MODEL}, Android ${Build.VERSION.RELEASE}",
-        ) + if (server == null) "\n\nPhone control is off right now, so you have no tools. If the goal needs the phone, say that control needs starting." else ""
+        ) + (if (chat(id)?.model?.onPhone == true) Tools.SMALL_MODEL else "") + if (server == null) "\n\nPhone control is off right now, so you have no tools. If the goal needs the phone, say that control needs starting." else ""
 
         var lastDid = ""
         var repeats = 0
         var nudge: String? = null
         while (true) {
             change(id) { it.copy(status = "Thinking") }
-            val calls = answer(id, system, tools = server != null, nudge)
+            val calls = answer(id, system(), tools = server != null, nudge)
             nudge = null
             if (calls.isEmpty()) {
                 if (!takeQueued(id)) return
@@ -418,8 +432,8 @@ class Agent(private val app: Context) {
             val request = InferenceRequest(
                 target = model.modelId?.let { Target.Model(model.accountId.orEmpty(), it) } ?: Target.TierTarget(Tier.SMART_CLOUD),
                 parts = listOf(textPart(asked.encode())) + pictures.mapNotNull { chats.picture(it)?.let(::imagePart) },
-                privacy = Privacy.ALLOW_CLOUD,
-                maxOutputTokens = 16_000,
+                privacy = if (model.onPhone) Privacy.LOCAL_ONLY else Privacy.ALLOW_CLOUD,
+                maxOutputTokens = if (model.onPhone) 2_048 else 16_000,
                 conversation = true,
             )
             (scripted() ?: inference.generate(request)).collect { ev ->
@@ -482,8 +496,9 @@ class Agent(private val app: Context) {
         val tools = path.filter { it.kind == Entry.Kind.TOOL }
         // Results stay whole, so each request begins exactly like the last and the provider's cache holds.
         // Only when they'd outgrow the model are the older half cleared, in one go.
-        val cleared = cleared(tools)
-        val pictures = tools.filter { it.tool!!.picture && chats.pictureFile(it.id).exists() }.takeLast(PICTURES).map { it.id }
+        val small = c.model.onPhone
+        val cleared = cleared(tools, if (small) SMALL_RESULTS_MAX else RESULTS_MAX)
+        val pictures = tools.filter { it.tool!!.picture && chats.pictureFile(it.id).exists() }.takeLast(if (small) 1 else PICTURES).map { it.id }
         val out = ArrayList<ChatMessage>()
         var i = 0
         while (i < path.size) {
@@ -505,7 +520,8 @@ class Agent(private val app: Context) {
                 e.carry?.takeIf { e.model.isNotEmpty() && lastModel(path) == e.model },
             )
             for (k in calls) {
-                val o = k.tool!!.output.ifEmpty { "Stopped by the owner before it finished." }
+                val whole = k.tool!!.output.ifEmpty { "Stopped by the owner before it finished." }
+                val o = if (small && whole.length > SMALL_RESULT) whole.take(SMALL_RESULT) + "\n(the rest is left out)" else whole
                 out += ChatMessage.ToolResult(k.tool.callId, k.tool.name, if (k.id !in cleared || o.length <= OLD_RESULT) o else o.take(OLD_RESULT) + "\n(cleared to save space; run it again if you need the rest)")
             }
             val seen = calls.filter { it.id in pictures }
@@ -515,12 +531,12 @@ class Agent(private val app: Context) {
         return out.filterNot { it is ChatMessage.Assistant && it.text.isEmpty() && it.calls.isEmpty() } to pictures
     }
 
-    private fun cleared(tools: List<Entry>): Set<String> {
+    private fun cleared(tools: List<Entry>, max: Int): Set<String> {
         var size = 0
         var from = 0 // everything before this is cleared
         for (i in tools.indices) {
             size += tools[i].tool!!.output.length
-            if (size > RESULTS_MAX) {
+            if (size > max) {
                 val keep = (i - from) / 2
                 from = i - keep
                 size = tools.subList(from, i + 1).sumOf { it.tool!!.output.length }
@@ -539,7 +555,9 @@ class Agent(private val app: Context) {
         val t = e.tool!!
         val a = runCatching { JSONObject(t.args.ifBlank { "{}" }) }.getOrElse { return "error: the arguments weren't valid JSON" }
         fun existing(): Int? = _runs.value[id]?.screen
-        fun screen(): Int = existing() ?: server.createScreen(SCREEN_W, SCREEN_H, SCREEN_DPI).also { s -> change(id) { it.copy(screen = s) } }
+        fun screen(): Int = existing() ?: (stage ?: Shape.PHONE).let { shape ->
+            server.createScreen(shape.width, shape.height, Shape.DPI).also { s -> change(id) { it.copy(screen = s, shape = shape) } }
+        }
         val none = "error: nothing is open yet"
         fun ok(r: String) = if (r == "ok" || r == "opened") "" else r
         val seconds = a.optInt("seconds", 60).coerceIn(1, 600)
@@ -628,14 +646,13 @@ class Agent(private val app: Context) {
     }
 
     companion object {
-        const val SCREEN_W = 1080
-        const val SCREEN_H = 2340
-        const val SCREEN_DPI = 400
         const val STOPPED = "Stopped"
         private const val LIVE_TAIL = 2_000
         private const val OUTPUT_READ = 2_000_000
         private const val OUTPUT_GIVEN = 12_000
         private const val RESULTS_MAX = 300_000 // characters, about 90,000 tokens
+        private const val SMALL_RESULTS_MAX = 20_000 // for models on the phone
+        private const val SMALL_RESULT = 6_000
         private const val OLD_RESULT = 400
         private const val PICTURES = 3
         private val RETRY = setOf(
@@ -645,6 +662,23 @@ class Agent(private val app: Context) {
 }
 
 /** Installed apps the owner can launch. */
+/** A hidden screen's size in its own pixels. */
+data class Shape(val width: Int, val height: Int) {
+    val ratio get() = width.toFloat() / height
+
+    companion object {
+        const val DPI = 400
+        val PHONE = Shape(1080, 2340)
+
+        /** To fill [w] by [h] dp, within what apps still lay out as a phone. */
+        fun filling(w: Float, h: Float): Shape {
+            val width = w.coerceIn(360f, 590f)
+            val height = (width * h / w).coerceIn(640f, 1000f)
+            return Shape((width * DPI / 160).toInt() / 2 * 2, (height * DPI / 160).toInt() / 2 * 2)
+        }
+    }
+}
+
 object Apps {
     private fun launchers(ctx: Context) = ctx.packageManager.queryIntentActivities(
         Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0,

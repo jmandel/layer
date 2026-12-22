@@ -56,8 +56,6 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.util.concurrent.Executors
 
-const val SCREEN_RATIO = Agent.SCREEN_W.toFloat() / Agent.SCREEN_H
-
 private val mirrorIo = Executors.newSingleThreadExecutor()
 
 /**
@@ -66,7 +64,7 @@ private val mirrorIo = Executors.newSingleThreadExecutor()
  */
 @SuppressLint("ClickableViewAccessibility")
 @Composable
-fun LiveScreen(screen: Int, modifier: Modifier = Modifier, onTouch: ((MotionEvent) -> Unit)? = null) {
+fun LiveScreen(screen: Int, shape: Shape, modifier: Modifier = Modifier, onTouch: ((MotionEvent) -> Unit)? = null) {
     AndroidView(
         modifier = modifier,
         factory = { ctx ->
@@ -106,7 +104,7 @@ fun LiveScreen(screen: Int, modifier: Modifier = Modifier, onTouch: ((MotionEven
             v.setOnTouchListener(
                 if (onTouch == null) null else { view, e ->
                     val copy = MotionEvent.obtain(e)
-                    copy.transform(Matrix().apply { setScale(Agent.SCREEN_W.toFloat() / view.width, Agent.SCREEN_H.toFloat() / view.height) })
+                    copy.transform(Matrix().apply { setScale(shape.width.toFloat() / view.width, shape.height.toFloat() / view.height) })
                     onTouch(copy)
                     copy.recycle()
                     true
@@ -116,12 +114,12 @@ fun LiveScreen(screen: Int, modifier: Modifier = Modifier, onTouch: ((MotionEven
     )
 }
 
-/** The live screen under the owner's control: touching it takes over, and a few seconds after letting go Helm carries on. */
+/** The live screen under the owner's control: touching it takes over. Helm carries on when they touch anything else, or after a few seconds. */
 @Composable
-fun DrivenScreen(screen: Int, modifier: Modifier = Modifier) {
+fun DrivenScreen(screen: Int, shape: Shape, modifier: Modifier = Modifier) {
     val agent = LocalContext.current.agent
     var touchedAt by remember(screen) { mutableLongStateOf(0L) }
-    LiveScreen(screen, modifier) { e ->
+    LiveScreen(screen, shape, modifier) { e ->
         if (e.actionMasked == MotionEvent.ACTION_DOWN) agent.setDriving(screen, true)
         touchedAt = System.currentTimeMillis()
         runCatching { Phone.server.value?.touch(screen, e) }
@@ -138,15 +136,15 @@ private const val HAND_BACK_MS = 6_000L
 
 /** A small live picture of a run's screen. Tapping it reports where it is, so the big one can grow from there. */
 @Composable
-fun Miniature(screen: Int, modifier: Modifier = Modifier, onOpen: (Rect) -> Unit) {
+fun Miniature(screen: Int, shape: Shape, modifier: Modifier = Modifier, onOpen: (Rect) -> Unit) {
     var at by remember { mutableStateOf(Rect.Zero) }
     Surface(
         onClick = { onOpen(at) },
-        modifier = modifier.aspectRatio(SCREEN_RATIO).onGloballyPositioned { at = it.boundsInRoot() },
+        modifier = modifier.aspectRatio(shape.ratio).onGloballyPositioned { at = it.boundsInRoot() },
         shape = RoundedCornerShape(12.dp),
         color = MaterialTheme.colorScheme.surfaceContainerHighest,
     ) {
-        LiveScreen(screen, Modifier.fillMaxSize())
+        LiveScreen(screen, shape, Modifier.fillMaxSize())
     }
 }
 
@@ -158,7 +156,7 @@ fun Expanded(run: Run, title: String, from: Rect, onClosed: () -> Unit) {
     val open = remember(screen) { Animatable(0f) }
     val scope = rememberCoroutineScope()
     var target by remember { mutableStateOf(Rect.Zero) }
-    fun close() { scope.launch { open.animateTo(0f, tween(220, easing = FastOutSlowInEasing)); onClosed() } }
+    fun close() { agent.handBack(); scope.launch { open.animateTo(0f, tween(220, easing = FastOutSlowInEasing)); onClosed() } }
     LaunchedEffect(screen) { open.animateTo(1f, tween(260, easing = FastOutSlowInEasing)) }
     BackHandler { close() }
 
@@ -188,10 +186,10 @@ fun Expanded(run: Run, title: String, from: Rect, onClosed: () -> Unit) {
                 LayerIconButton(LayerIcons.Close, "Shrink", onClick = ::close)
             }
             BoxWithConstraints(Modifier.weight(1f).fillMaxWidth().padding(8.dp), contentAlignment = Alignment.TopCenter) {
-                val fitHeight = maxWidth / maxHeight > SCREEN_RATIO
+                val fitHeight = maxWidth / maxHeight > run.shape.ratio
                 DrivenScreen(
-                    screen,
-                    Modifier.aspectRatio(SCREEN_RATIO, matchHeightConstraintsFirst = fitHeight)
+                    screen, run.shape,
+                    Modifier.aspectRatio(run.shape.ratio, matchHeightConstraintsFirst = fitHeight)
                         .onGloballyPositioned { if (open.value == 0f || target == Rect.Zero) target = it.boundsInRoot() }
                         .graphicsLayer {
                             val k = open.value

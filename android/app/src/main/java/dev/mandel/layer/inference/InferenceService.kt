@@ -562,10 +562,7 @@ class InferenceService : Service() {
         suspend fun runGenerationFlow() {
             val chat = if (req.conversation) ResolvedConversation.from(parts) else null
             val flow = when (provider) {
-                Provider.GEMMA -> if (chat != null) {
-                    sendEvent(callback, InferenceEvent.Failed(InferenceError(InferenceErrorCode.UNSUPPORTED_INPUT, "On-device models can't use tools yet. Pick a cloud model.")))
-                    return
-                } else gemma.generate(modelId, parts, req.temperature, req.maxOutputTokens)
+                Provider.GEMMA -> gemma.generate(modelId, parts, req.temperature, req.maxOutputTokens, chat)
                 Provider.OPENROUTER -> openRouter.generate(account!!, modelId, parts, req.temperature, req.maxOutputTokens, displayLabel, chat)
                 Provider.OPENAI_API, Provider.CHATGPT -> openAi.generate(account!!, modelId, parts, req.temperature, req.maxOutputTokens, displayLabel, chat)
                 else -> {

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"path"
 )
 
 // Report says what one Replicate call moved.
@@ -23,6 +24,7 @@ func Replicate(local, peer Store) (Report, error) {
 // ReplicateSkipping is Replicate, leaving out paths skip reports (segments and
 // checkpoints already folded into an adopted checkpoint) in both directions.
 func ReplicateSkipping(local, peer Store, skip func(path string) bool) (Report, error) {
+	peer = Snapshot(peer)
 	var rep Report
 	n, err := copyMissing(local, peer, "roster", true, nil)
 	rep.Sent += n
@@ -77,6 +79,54 @@ func FetchCheckpoints(local, peer Store, skip func(path string) bool) (int, erro
 	return got, nil
 }
 
+// snapshot is a peer's copy as it looked when each directory was first listed.
+// Files are immutable and only ever added, so an earlier view is still a true
+// one: whatever arrived since is picked up by the next sync.
+type snapshot struct {
+	Store
+	lists   map[string][]string
+	rosters map[string][]byte
+}
+
+// Snapshot wraps peer so that one sync asks it for each listing and roster
+// version once, however many steps need it.
+func Snapshot(peer Store) Store {
+	if s, ok := peer.(*snapshot); ok {
+		return s
+	}
+	return &snapshot{Store: peer, lists: map[string][]string{}, rosters: map[string][]byte{}}
+}
+
+func (s *snapshot) List(dir string) ([]string, error) {
+	if names, ok := s.lists[dir]; ok {
+		return names, nil
+	}
+	names, err := s.Store.List(dir)
+	if err == nil {
+		s.lists[dir] = names
+	}
+	return names, err
+}
+
+func (s *snapshot) Read(p string) ([]byte, error) {
+	if data, ok := s.rosters[p]; ok {
+		return data, nil
+	}
+	data, err := s.Store.Read(p)
+	if err == nil && path.Dir(p) == "roster" {
+		s.rosters[p] = data
+	}
+	return data, err
+}
+
+// Create adds a file. The listings it changes are asked for again if needed.
+func (s *snapshot) Create(p string, data []byte) error {
+	for d := path.Dir(p); d != "."; d = path.Dir(d) {
+		delete(s.lists, d)
+	}
+	return s.Store.Create(p, data)
+}
+
 // ErrRosterFork: two different roster files claim the same version.
 var ErrRosterFork = errors.New("roster forked: two devices changed it while apart")
 
@@ -93,18 +143,26 @@ func copyMissing(from, to Store, dir string, compare bool, skip func(string) boo
 	for _, n := range dst {
 		have[n] = true
 	}
+	if compare {
+		// Only the newest version both have needs comparing. A fork stops the
+		// copying right here, so nothing newer is ever shared across one: if
+		// this version is the same on both sides, so are all before it.
+		newest := ""
+		for _, name := range src {
+			if have[name] && name > newest {
+				newest = name
+			}
+		}
+		if newest != "" {
+			if err := sameBytes(from, to, dir+"/"+newest); err != nil {
+				return 0, err
+			}
+		}
+	}
 	copied := 0
 	for _, name := range src {
 		path := dir + "/" + name
-		if skip != nil && skip(path) {
-			continue
-		}
-		if have[name] {
-			if compare {
-				if err := sameBytes(from, to, path); err != nil {
-					return copied, err
-				}
-			}
+		if have[name] || skip != nil && skip(path) {
 			continue
 		}
 		data, err := from.Read(path)

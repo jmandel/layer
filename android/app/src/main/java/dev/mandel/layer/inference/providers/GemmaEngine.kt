@@ -60,6 +60,7 @@ class GemmaEngine(context: Context) {
     private var loadedModelId: String? = null
     @Volatile
     private var engine: Engine? = null
+    private var loadedTokens = 0
     private var activeConversation: Conversation? = null
     @Volatile
     var lastUsedAtMs: Long = 0L
@@ -73,6 +74,7 @@ class GemmaEngine(context: Context) {
         parts: List<ResolvedInputPart>,
         temperature: Float,
         maxOutputTokens: Int,
+        chat: ResolvedConversation? = null,
     ): Flow<InferenceEvent> = channelFlow {
         if (parts.any { it.audioBytes != null && it.audioBytes.isNotEmpty() }) {
             send(
@@ -99,6 +101,11 @@ class GemmaEngine(context: Context) {
             return@channelFlow
         }
 
+        if (chat != null && GemmaChat.tooLong(chat, CHAT_TOKENS - maxOutputTokens)) {
+            send(InferenceEvent.Failed(InferenceError(InferenceErrorCode.CONTEXT_TOO_LARGE, "This chat has grown too long for ${spec.label}. Pick another model.")))
+            return@channelFlow
+        }
+
         val route = Route(
             provider = Provider.GEMMA,
             modelId = spec.id,
@@ -112,7 +119,7 @@ class GemmaEngine(context: Context) {
                 if (loadedModelId != spec.id || engine == null) {
                     send(InferenceEvent.Progress(stage = "Opening ${spec.label}…"))
                 }
-                ensureEngineLocked(spec.id)
+                ensureEngineLocked(spec.id, if (chat != null) CHAT_TOKENS else MAX_NUM_TOKENS)
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
                 Log.w(TAG, "Failed to initialize Gemma engine for ${spec.id}", t)
@@ -132,19 +139,26 @@ class GemmaEngine(context: Context) {
                 if (!p.text.isNullOrEmpty()) contentList += Content.Text(p.text)
                 if (p.imageBytes != null && p.imageBytes.isNotEmpty()) contentList += Content.ImageBytes(p.imageBytes)
             }
-            if (contentList.isEmpty()) {
+            if (chat == null && contentList.isEmpty()) {
                 send(InferenceEvent.Failed(InferenceError(InferenceErrorCode.UNSUPPORTED_INPUT, "Empty request.")))
                 return@withLock
             }
 
+            val sampler = SamplerConfig(
+                topK = 40,
+                topP = 0.95,
+                temperature = temperature.toDouble().coerceIn(0.0, 2.0),
+            )
+            val history = chat?.let(GemmaChat::messages)
             val conv = try {
                 eng.createConversation(
-                    ConversationConfig(
-                        samplerConfig = SamplerConfig(
-                            topK = 40,
-                            topP = 0.95,
-                            temperature = temperature.toDouble().coerceIn(0.0, 2.0),
-                        ),
+                    if (chat == null || history == null) ConversationConfig(samplerConfig = sampler)
+                    else ConversationConfig(
+                        systemInstruction = Contents.of(chat.chat.system),
+                        initialMessages = history.dropLast(1),
+                        tools = GemmaChat.tools(chat),
+                        samplerConfig = sampler,
+                        automaticToolCalling = false, // the app runs them
                     ),
                 )
             } catch (t: Throwable) {
@@ -159,7 +173,9 @@ class GemmaEngine(context: Context) {
             lastUsedAtMs = System.currentTimeMillis()
             var emittedChars = 0L
 
-            val deltaChannel = Channel<String>(Channel.UNLIMITED)
+            var called = false
+
+            val deltaChannel = Channel<InferenceEvent>(Channel.UNLIMITED)
             val terminal = CompletableDeferred<Throwable?>()
             var streamStarted = false
 
@@ -168,9 +184,12 @@ class GemmaEngine(context: Context) {
                     val chunk = message.contents.contents
                         .filterIsInstance<Content.Text>()
                         .joinToString("") { it.text }
+                        .replace(GemmaChat.CHANNEL_END, "")
+                    for (thought in message.channels.values) if (thought.isNotEmpty()) deltaChannel.trySend(InferenceEvent.Thinking(thought))
                     if (chunk.isNotEmpty()) {
-                        deltaChannel.trySend(chunk)
+                        deltaChannel.trySend(InferenceEvent.Delta(chunk))
                     }
+                    for (c in message.toolCalls) deltaChannel.trySend(InferenceEvent.ToolCall(GemmaChat.use(c)))
                 }
 
                 override fun onDone() {
@@ -191,15 +210,19 @@ class GemmaEngine(context: Context) {
                     }
                 }) {
                     conv.sendMessageStream(
-                        contents = Contents.of(contentList),
+                        message = history?.last() ?: Message.user(Contents.of(contentList)),
                         callback = callback,
                         maxOutputToken = maxOutputTokens.coerceAtLeast(1),
                     )
                     streamStarted = true
 
-                    for (chunk in deltaChannel) {
-                        emittedChars += chunk.length
-                        send(InferenceEvent.Delta(chunk))
+                    for (ev in deltaChannel) {
+                        when (ev) {
+                            is InferenceEvent.Delta -> emittedChars += ev.text.length
+                            is InferenceEvent.ToolCall -> called = true
+                            else -> {}
+                        }
+                        send(ev)
                     }
 
                     val err = terminal.await()
@@ -216,7 +239,7 @@ class GemmaEngine(context: Context) {
                             costMicrosUsd = 0L,
                             costSource = CostSource.LOCAL,
                         ),
-                        finishReason = FinishReason.STOP,
+                        finishReason = if (called) FinishReason.TOOL_CALLS else FinishReason.STOP,
                     ),
                 )
             } catch (ce: CancellationException) {
@@ -278,9 +301,9 @@ class GemmaEngine(context: Context) {
         lock.withLock { unloadLocked() }
     }
 
-    private fun ensureEngineLocked(modelId: String): Engine {
+    private fun ensureEngineLocked(modelId: String, tokens: Int): Engine {
         val current = engine
-        if (current != null && loadedModelId == modelId && current.isInitialized()) {
+        if (current != null && loadedModelId == modelId && loadedTokens >= tokens && current.isInitialized()) {
             return current
         }
         unloadLocked()
@@ -295,7 +318,7 @@ class GemmaEngine(context: Context) {
                 modelPath = modelPath,
                 backend = Backend.GPU(),
                 visionBackend = Backend.GPU(),
-                maxNumTokens = MAX_NUM_TOKENS,
+                maxNumTokens = tokens,
                 maxNumImages = 4,
                 cacheDir = cacheDir,
             )
@@ -309,7 +332,7 @@ class GemmaEngine(context: Context) {
                     modelPath = modelPath,
                     backend = Backend.CPU(),
                     visionBackend = Backend.CPU(),
-                    maxNumTokens = MAX_NUM_TOKENS,
+                    maxNumTokens = tokens,
                     maxNumImages = 4,
                     cacheDir = cacheDir,
                 )
@@ -322,6 +345,7 @@ class GemmaEngine(context: Context) {
 
         engine = created
         loadedModelId = modelId
+        loadedTokens = tokens
         lastUsedAtMs = System.currentTimeMillis()
         return created
     }
@@ -352,6 +376,9 @@ class GemmaEngine(context: Context) {
     companion object {
         private const val TAG = "LayerGemmaEngine"
         const val MAX_NUM_TOKENS = 4096
+
+        /** Room for a chat with tools: instructions, tool definitions and results. Costs memory, so only chats get it. */
+        const val CHAT_TOKENS = 16_384
         private const val CANCEL_DRAIN_TIMEOUT_MS = 2_000L
     }
 }

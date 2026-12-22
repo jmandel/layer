@@ -46,7 +46,12 @@ data class Entry(
 }
 
 /** A model to use. Null [modelId]: whatever Layer has as the default cloud model. */
-data class ModelChoice(val label: String = "Auto", val accountId: String? = null, val modelId: String? = null)
+data class ModelChoice(val label: String = "Auto", val accountId: String? = null, val modelId: String? = null) {
+    /** Runs on the phone, with far less room to think in. */
+    val onPhone get() = accountId == ON_PHONE
+
+    companion object { const val ON_PHONE = "local" }
+}
 
 data class Chat(
     val id: String,
