@@ -13,7 +13,7 @@ object Tools {
     enum class Group(val label: String, val about: String, val calls: Set<String>) {
         COMMANDS("Commands", "Settings, files, data and web pages", setOf("sh", "shs", "read", "write", "http")),
         LINUX("Linux", "Python, documents, media, code and a scriptable browser", setOf("linux", "copy")),
-        SCREENS("App screens", "Opening and using apps on a hidden screen", setOf("open", "see", "nodes", "item", "again", "act", "tapAt", "scroll", "back", "look")),
+        SCREENS("App screens", "Opening and using apps on a hidden screen", setOf("open", "see", "nodes", "item", "again", "act", "tapAt", "point", "scroll", "back", "look")),
         MEMORY("Memory", "Saving facts about you and new skills", setOf("learn", "note")),
     }
 
@@ -33,13 +33,13 @@ look(path, page) shows you a picture or a page of a PDF from the phone."""
 
 Apps, on your own hidden screen:
 ui.open(target): an app's name or package, a link, a file's path, a settings page such as "android.settings.BLUETOOTH_SETTINGS", or "package/.Activity". ui.open(target, {app, action, type, extras: {name: value}}) to choose the app or send an exact intent.
-ui.see() returns the screen as text, with a [number] for each control. After a program that used the screen you're shown it anyway: don't print it.
+ui.see() returns the screen as text, with a [number] for each control; for a web page that includes what's further down. After a program that used the screen you're shown it anyway: don't print it.
 ui.tap(x), ui.hold(x), ui.type(x, "text", enter), ui.set(x, true) for a box or switch. x is words on the control, a number from the last ui.see(), or an element. Words are waited for, up to 6 s. Use words once the screen has changed, since numbers are for the one you last saw. ui.tap(px, py) taps a spot in your last picture. ui.type replaces what's there.
 ui.wait(x, seconds) returns the element once it's there. ui.find(x) returns it or null, ui.findAll(x) all of them; x can also be a regular expression or a test such as e => e.edit.
 An element has label, words (all the text inside it), checked, selected, edit, id, at [left, top, right, bottom], up, kids; and tap(), hold(), type(text, enter), set(on), scroll("down"), which is false at the end, and do("name") for any other action it offers.
 ui.rows() reads a whole list from top to bottom, scrolling, as an array of texts. ui.rows("id or words") for one list among several. Read the whole list before you say what's best, cheapest, newest or missing, and compare in the program.
 ui.scroll("down"), ui.back().
-ui.look() shows you a picture of the screen, or ui.look(x) one control close up. For what the text leaves out: images, maps, charts, or a tap that did nothing. One picture per program. Text an app only draws is read off the picture for you, so a character may be wrong."""
+ui.look() shows you a picture of the screen, or ui.look(x) one control close up. For what the text leaves out: images, maps, charts, or a tap that did nothing. One picture per program. Text an app only draws is read off the picture for you and marked ~; you can tap it by its words, but a character may be wrong."""
 
     private const val LINUX = """
 

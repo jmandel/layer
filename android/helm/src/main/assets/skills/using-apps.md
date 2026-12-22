@@ -7,6 +7,7 @@ Working through an app's screens when it isn't going smoothly: links that don't 
 - Name controls by their words, not numbers, when a program goes on past the first change: numbers are only good for the screen you last saw.
 - Read a whole list with ui.rows() before you say what's best, cheapest, newest or missing. Sort and compare in the program. If it picks the wrong list, name one by the id shown.
 - What to do depends on what comes up: const x = ui.find("Not now"); if (x) x.tap();
+- A clock or calendar pop-up: look for a button that switches it to typing, then type the value.
 - First run: skip tours, dismiss tips, decline notifications and ratings.
 - Some text is read off the picture, because the app only draws it, so a character may be wrong. Take a close look, ui.look(x), when an exact figure matters.
 - A tap did nothing: ui.look(). A pop-up may cover the page, or what you want is only drawn: ui.tap(px, py).

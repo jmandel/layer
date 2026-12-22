@@ -55,7 +55,7 @@ import java.util.concurrent.TimeUnit;
  */
 @SuppressLint({"PrivateApi", "SoonBlockedPrivateApi", "BlockedPrivateApi"})
 public final class HelmServer extends IHelmServer.Stub {
-    public static final int VERSION = 10;
+    public static final int VERSION = 11;
     public static final int PORT = 28417;
     static final String PKG = "dev.mandel.layer.helm";
     static final String AUTHORITY = PKG + ".server";
@@ -587,8 +587,9 @@ public final class HelmServer extends IHelmServer.Stub {
                 AccessibilityNodeInfo root = w.getRoot();
                 if (root != null) roots.add(root);
             }
-            java.util.Map<AccessibilityNodeInfo, String> drawn = drawn(s, roots);
+            java.util.Map<AccessibilityNodeInfo, List<Integer>> drawn = drawn(s, roots);
             for (AccessibilityNodeInfo root : roots) raw(s, root, 0, out, drawn);
+            lines(s, 0, drawn.get(null), out);
             if (out.length() > 1) out.setLength(out.length() - 2);
             byte[] all = out.append(']').toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);
             ParcelFileDescriptor[] pipe = ParcelFileDescriptor.createPipe();
@@ -604,15 +605,25 @@ public final class HelmServer extends IHelmServer.Stub {
     }
 
     /** One element and those in it, as JSON with only what isn't usual. */
-    private void raw(Screen s, AccessibilityNodeInfo n, int parent, StringBuilder out, java.util.Map<AccessibilityNodeInfo, String> drawn) {
+    private void raw(Screen s, AccessibilityNodeInfo n, int parent, StringBuilder out, java.util.Map<AccessibilityNodeInfo, List<Integer>> drawn) {
         int ref = describe(s, n, parent, out, drawn);
         for (int i = 0; i < n.getChildCount(); i++) {
             AccessibilityNodeInfo c = n.getChild(i);
             if (c != null) raw(s, c, ref, out, drawn);
         }
+        lines(s, ref, drawn.get(n), out);
     }
 
-    private int describe(Screen s, AccessibilityNodeInfo n, int parent, StringBuilder out, java.util.Map<AccessibilityNodeInfo, String> drawn) {
+    /** Lines that are only drawn, as elements that can be tapped where they are. */
+    private static void lines(Screen s, int parent, List<Integer> which, StringBuilder out) {
+        if (which != null) for (int i : which) {
+            out.append("{\"ref\":0,\"in\":").append(parent).append(",\"class\":\"Drawn\",\"at\":[").append(s.seenAt[i * 4]).append(',').append(s.seenAt[i * 4 + 1]).append(',').append(s.seenAt[i * 4 + 2]).append(',').append(s.seenAt[i * 4 + 3]).append(']');
+            put(out, "text", s.seen[i]);
+            out.append("},\n");
+        }
+    }
+
+    private int describe(Screen s, AccessibilityNodeInfo n, int parent, StringBuilder out, java.util.Map<AccessibilityNodeInfo, List<Integer>> drawn) {
         int ref = s.keep(n);
         Rect b = new Rect();
         n.getBoundsInScreen(b);
@@ -620,7 +631,6 @@ public final class HelmServer extends IHelmServer.Stub {
                 .append(",\"at\":[").append(b.left).append(',').append(b.top).append(',').append(b.right).append(',').append(b.bottom).append(']');
         put(out, "class", String.valueOf(n.getClassName()).replaceAll(".*[.]", ""));
         put(out, "text", n.getText());
-        put(out, "drawn", drawn.get(n));
         put(out, "desc", n.getContentDescription());
         put(out, "hint", n.getHintText());
         put(out, "state", n.getStateDescription());
@@ -628,10 +638,11 @@ public final class HelmServer extends IHelmServer.Stub {
         put(out, "role", n.getExtras().getCharSequence("AccessibilityNodeInfo.roleDescription"));
         put(out, "id", n.getViewIdResourceName() == null ? null : n.getViewIdResourceName().replaceAll(".*/", ""));
         if (parent == 0) put(out, "app", n.getPackageName());
-        if (n.isClickable() || n.isEditable() || n.isCheckable() || n.isScrollable()) put(out, "name", name(n, drawn));
+        if (n.isClickable() || n.isEditable() || n.isCheckable() || n.isScrollable()) put(out, "name", name(s, n, drawn));
         flag(out, "can", n.isClickable());
         flag(out, "edit", n.isEditable());
         flag(out, "scrolls", n.isScrollable());
+        flag(out, "sideways", n.isScrollable() && sideways(n));
         if (n.isCheckable()) out.append(",\"checked\":").append(n.isChecked());
         flag(out, "selected", n.isSelected());
         flag(out, "focused", n.isFocused());
@@ -654,13 +665,14 @@ public final class HelmServer extends IHelmServer.Stub {
         if (ws == null) return "";
         Screen s;
         synchronized (screens) { s = screens.get(display); }
-        java.util.Map<AccessibilityNodeInfo, String> drawn = drawn(s, ws.stream().map(AccessibilityWindowInfo::getRoot).filter(java.util.Objects::nonNull).toList());
+        java.util.Map<AccessibilityNodeInfo, List<Integer>> drawn = drawn(s, ws.stream().map(AccessibilityWindowInfo::getRoot).filter(java.util.Objects::nonNull).toList());
         for (AccessibilityWindowInfo w : ws) {
             if (display == 0 && w.getType() != AccessibilityWindowInfo.TYPE_APPLICATION) continue;
             AccessibilityNodeInfo root = w.getRoot();
             if (root == null || PKG.contentEquals(String.valueOf(root.getPackageName()))) continue;
-            walk(root, items, out, below, drawn);
+            walk(s, root, items, out, below, drawn);
         }
+        for (int i : drawn.getOrDefault(null, List.of())) out.append('~').append(s.seen[i]).append('\n');
         if (out.length() > ON_MAX) return out.substring(0, ON_MAX) + "\n(more; scroll)";
         if (below.length() == 0) return out.toString();
         String more = below.length() > BELOW_MAX ? below.substring(0, below.lastIndexOf("\n", BELOW_MAX)) + "\n(and more)" : below.toString().trim();
@@ -687,24 +699,23 @@ public final class HelmServer extends IHelmServer.Stub {
         return more == null || more.length() == 0 || own.toString().contains(more) ? own : own + ", " + more;
     }
 
-    private static void gather(AccessibilityNodeInfo n, StringBuilder into, java.util.Map<AccessibilityNodeInfo, String> drawn) {
-        String here = drawn.get(n);
-        if (here != null) into.append(into.length() > 0 ? " · " : "").append(here);
+    private static void gather(Screen s, AccessibilityNodeInfo n, StringBuilder into, java.util.Map<AccessibilityNodeInfo, List<Integer>> drawn) {
+        for (int i : drawn.getOrDefault(n, List.of())) into.append(into.length() > 0 ? " " : "").append(s.seen[i]);
         for (int i = 0; i < n.getChildCount() && into.length() < 200; i++) {
             AccessibilityNodeInfo c = n.getChild(i);
             if (c == null || !c.isVisibleToUser() || c.isClickable() || c.isEditable()) continue;
             CharSequence l = label(c);
             if (l != null) into.append(into.length() > 0 ? " · " : "").append(l);
-            else gather(c, into, drawn);
+            else gather(s, c, into, drawn);
         }
     }
 
     /** What to call an element: its own words, or those inside it. */
-    private String name(AccessibilityNodeInfo n, java.util.Map<AccessibilityNodeInfo, String> drawn) {
+    private static String name(Screen s, AccessibilityNodeInfo n, java.util.Map<AccessibilityNodeInfo, List<Integer>> drawn) {
         CharSequence own = label(n);
         if (own != null) return own.toString();
         StringBuilder in = new StringBuilder();
-        gather(n, in, drawn);
+        gather(s, n, in, drawn);
         return in.toString();
     }
 
@@ -713,8 +724,16 @@ public final class HelmServer extends IHelmServer.Stub {
         long me = Binder.clearCallingIdentity();
         try {
             List<AccessibilityWindowInfo> ws = ui().getWindowsOnAllDisplays().get(id);
-            if (ws != null) for (AccessibilityWindowInfo w : ws) if (w.getRoot() != null && unsaid(w.getRoot())) return true;
-            return false;
+            boolean words = false;
+            if (ws != null) for (AccessibilityWindowInfo w : ws) {
+                AccessibilityNodeInfo root = w.getRoot();
+                if (root == null) continue;
+                if (unsaid(root)) return true;
+                List<Object[]> said = new ArrayList<>();
+                words(root, said);
+                words |= !said.isEmpty();
+            }
+            return !words;
         } catch (Exception e) {
             return false;
         } finally {
@@ -726,7 +745,7 @@ public final class HelmServer extends IHelmServer.Stub {
     private boolean unsaid(AccessibilityNodeInfo n) {
         if (!n.isVisibleToUser() || place(n) != 0) return false;
         boolean control = n.isClickable() || n.isCheckable();
-        if (control && name(n, java.util.Map.of()).isEmpty()) return true;
+        if (control && name(null, n, java.util.Map.of()).isEmpty()) return true;
         if (n.getChildCount() == 0 && label(n) == null && !String.valueOf(n.getClassName()).endsWith("ImageView")) {
             Rect r = new Rect();
             n.getBoundsInScreen(r);
@@ -746,9 +765,10 @@ public final class HelmServer extends IHelmServer.Stub {
     }
 
     /** The lines seen in the picture that no element says, each with the innermost element it's drawn in. */
-    private java.util.Map<AccessibilityNodeInfo, String> drawn(Screen s, List<AccessibilityNodeInfo> roots) {
-        java.util.Map<AccessibilityNodeInfo, String> out = new java.util.HashMap<>();
+    private java.util.Map<AccessibilityNodeInfo, List<Integer>> drawn(Screen s, List<AccessibilityNodeInfo> roots) {
+        java.util.Map<AccessibilityNodeInfo, List<Integer>> out = new java.util.HashMap<>();
         if (s == null || s.seen.length == 0) return out;
+        List<Integer> loose = new ArrayList<>();
         List<Object[]> words = new ArrayList<>();
         for (AccessibilityNodeInfo root : roots) words(root, words);
         for (int i = 0; i < s.seen.length; i++) {
@@ -757,9 +777,11 @@ public final class HelmServer extends IHelmServer.Stub {
             // The smallest, since clear layers often cover everything.
             AccessibilityNodeInfo in = null;
             for (AccessibilityNodeInfo root : roots) in = smallest(root, x, y, in);
+            if (in == null) loose.add(i);
             // Words in a photo aren't the app's.
-            if (in != null && !said(in) && !String.valueOf(in.getClassName()).endsWith("ImageView")) out.merge(in, s.seen[i], (a, b) -> a + " " + b);
+            else if (!said(in) && !String.valueOf(in.getClassName()).endsWith("ImageView")) out.computeIfAbsent(in, k -> new ArrayList<>()).add(i);
         }
+        if (!loose.isEmpty()) out.put(null, loose);
         return out;
     }
 
@@ -814,6 +836,16 @@ public final class HelmServer extends IHelmServer.Stub {
         return best;
     }
 
+    private static boolean sideways(AccessibilityNodeInfo n) {
+        boolean across = false;
+        for (AccessibilityNodeInfo.AccessibilityAction a : n.getActionList()) {
+            int id = a.getId();
+            if (id == AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_DOWN.getId() || id == AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_UP.getId()) return false;
+            across |= id == AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_RIGHT.getId() || id == AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_LEFT.getId();
+        }
+        return across || String.valueOf(n.getClassName()).matches(".*(HorizontalScrollView|ViewPager)");
+    }
+
     private static boolean hasControls(AccessibilityNodeInfo n) {
         for (int i = 0; i < n.getChildCount(); i++) {
             AccessibilityNodeInfo c = n.getChild(i);
@@ -822,7 +854,7 @@ public final class HelmServer extends IHelmServer.Stub {
         return false;
     }
 
-    private void walk(AccessibilityNodeInfo n, List<AccessibilityNodeInfo> items, StringBuilder on, StringBuilder below, java.util.Map<AccessibilityNodeInfo, String> drawn) {
+    private void walk(Screen s, AccessibilityNodeInfo n, List<AccessibilityNodeInfo> items, StringBuilder on, StringBuilder below, java.util.Map<AccessibilityNodeInfo, List<Integer>> drawn) {
         if (n == null || !n.isVisibleToUser()) return;
         int place = place(n);
         if (place < 0 && n.getChildCount() == 0) return;
@@ -831,7 +863,7 @@ public final class HelmServer extends IHelmServer.Stub {
         boolean control = n.isClickable() || n.isEditable() || n.isCheckable() || n.isLongClickable();
         boolean deeper = true;
         if (place >= 0 && (control || n.isScrollable())) {
-            String l = control ? name(n, drawn) : own == null ? "" : own.toString();
+            String l = control ? name(s, n, drawn) : own == null ? "" : own.toString();
             items.add(n);
             String kind = n.isEditable() ? "field" : n.isCheckable() ? (n.isChecked() ? "on" : "off") : control ? "button" : "list";
             out.append('[').append(items.size()).append("] ").append(kind);
@@ -844,6 +876,7 @@ public final class HelmServer extends IHelmServer.Stub {
             }
             else if (l.length() > 0) out.append(' ').append(clip(l.replace('\n', ' '), 220));
             else if (n.getViewIdResourceName() != null) out.append(" id:").append(n.getViewIdResourceName().replaceAll(".*/", ""));
+            if (!control && sideways(n)) out.append(" (sideways)");
             if (n.isSelected()) out.append(" (selected)");
             if (n.isFocused()) out.append(" (focused)");
             if (!n.isEnabled()) out.append(" (disabled)");
@@ -852,14 +885,14 @@ public final class HelmServer extends IHelmServer.Stub {
         } else if (own != null && place >= 0) {
             out.append(clip(own.toString().replace('\n', ' '), 4_000)).append('\n');
         } else if (drawn.containsKey(n)) {
-            out.append(drawn.get(n)).append('\n');
+            for (int i : drawn.get(n)) out.append('~').append(s.seen[i]).append('\n');
         }
         if (!deeper) return;
         for (int i = 0; i < n.getChildCount() && on.length() < ON_MAX + 1_000 && below.length() < BELOW_MAX + 1_000; i++) {
             AccessibilityNodeInfo c = n.getChild(i);
             // Texts already folded into an unlabelled control above aren't repeated.
             if (control && own == null && c != null && !c.isClickable() && !c.isEditable() && !hasControls(c)) continue;
-            walk(c, items, on, below, drawn);
+            walk(s, c, items, on, below, drawn);
         }
     }
 

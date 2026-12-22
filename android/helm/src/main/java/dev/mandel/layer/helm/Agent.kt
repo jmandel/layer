@@ -712,6 +712,8 @@ class Agent(private val app: Context) {
     private class Desk(val session: JsSession) {
         var entry = ""
         var usedScreen = false
+        /** The screen as the program last read it, if it did nothing since. */
+        var saw: String? = null
     }
 
     private val desks = java.util.concurrent.ConcurrentHashMap<String, Desk>()
@@ -723,16 +725,22 @@ class Agent(private val app: Context) {
         val desk = desks.getOrPut(id) { Desk(JsSession(app) { what, args -> call(id, server, what, args) }) }
         desk.entry = e.id
         desk.usedScreen = false
+        desk.saw = null
         val said = desk.session.run(a.optString("code"), a.optInt("seconds", 120).coerceIn(1, 3600) * 1000L) { printed ->
             tool(id, e.id) { it.copy(output = printed.takeLast(LIVE_TAIL)) }
         }
         val screen = _runs.value[id]?.screen?.takeIf { desk.usedScreen } ?: return said.ifEmpty { "(It printed nothing.)" }
         val now = see(server, screen)
+        // Nothing but what could be read off it: the picture says more.
+        if (now.lines().none { it.startsWith("[") } && chat(id)?.entry(e.id)?.tool?.picture != true) server.picture(screen, 1400)?.let { b ->
+            change(id) { it.copy(pictureScale = it.shape.height.toFloat() / b.height) }
+            show(e.id, b)
+        }
         val same = now == _runs.value[id]?.read
         change(id) { it.copy(read = now) }
         val popped = server.messages(screen).lines().filter { it.isNotBlank() }.joinToString("") { "\nA message popped up: $it" }
         // Some print it all the same.
-        if (now in said) return (said + popped).trim()
+        if (now in said || desk.saw?.let { it.take(200) in said } == true) return (said + popped).trim()
         return (said + popped + "\n\n" + (if (same) "Your screen reads the same as before:\n" else "Your screen now:\n") + now).trim()
     }
 
@@ -743,6 +751,7 @@ class Agent(private val app: Context) {
         if (what in Tools.Group.SCREENS.calls) {
             waitWhileDriving(id)
             desk.usedScreen = true
+            if (what !in setOf("nodes", "item", "again", "look")) desk.saw = null
         }
         fun ok(r: String) = if (r == "ok" || r == "opened") "" else r
         fun output(command: String) = ParcelFileDescriptor.AutoCloseInputStream(server.shellStream(id, "(\n$command\n) 2>&1", 3_600_000)).use { String(it.readAllBytes()) }
@@ -779,7 +788,7 @@ class Agent(private val app: Context) {
             else -> {
                 val s = existing(id, server) ?: return "error: nothing is open on your screen; use ui.open"
                 when (what) {
-                    "see" -> see(server, s)
+                    "see" -> see(server, s).also { desk.saw = it }
                     "nodes" -> { sight.fill(server, s); ParcelFileDescriptor.AutoCloseInputStream(server.nodes(s)).use { String(it.readAllBytes()) } }
                     "act" -> server.act(s, a.optInt("ref"), a.optString("action"), a.optString("arg")).let { if (it == "end") it else ok(it) }
                     "item" -> server.item(s, a.optInt("item"))
@@ -788,6 +797,7 @@ class Agent(private val app: Context) {
                         val k = _runs.value[id]?.pictureScale ?: return "error: take a picture with ui.look() first; x and y are places in it"
                         ok(server.tapAt(s, (a.optDouble("x") * k).toFloat(), (a.optDouble("y") * k).toFloat(), false))
                     }
+                    "point" -> ok(server.tapAt(s, a.optDouble("x").toFloat(), a.optDouble("y").toFloat(), a.optBoolean("hold")))
                     "scroll" -> ok(server.scroll(s, 0, a.optString("direction")))
                     "back" -> ok(server.key(s, 4))
                     "look" -> {
@@ -1065,10 +1075,13 @@ object Apps {
         ctx.packageManager.getApplicationLabel(ctx.packageManager.getApplicationInfo(pkg, 0)).toString()
     }.getOrDefault(pkg.substringAfterLast('.'))
 
+    private fun plain(name: String) = name.lowercase().replace(Regex("\\b(google|app|the)\\b"), "").replace(Regex("[^\\p{L}\\p{N}]"), "")
+
     fun component(ctx: Context, app: String): String? {
         val all = launchers(ctx)
         val hit = all.firstOrNull { it.activityInfo.packageName == app }
             ?: all.firstOrNull { it.loadLabel(ctx.packageManager).toString().equals(app, ignoreCase = true) }
+            ?: all.filter { plain(it.loadLabel(ctx.packageManager).toString()) == plain(app) }.singleOrNull() // "Google Translate" is just Translate on the phone
         return hit?.activityInfo?.let { "${it.packageName}/${it.name}" }
     }
 }

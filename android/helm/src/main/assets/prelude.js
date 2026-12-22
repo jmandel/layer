@@ -34,15 +34,21 @@ const ui = (() => {
   // One element: what the app says about it, and what can be done with it.
   class El {
     constructor(d) { Object.assign(this, d); this.kids = []; }
-    get label() { return clean(this.name || this.text || this.desc || this.more || this.drawn || this.hint); }
+    get label() { return clean(this.name || this.text || this.desc || this.more || this.hint); }
     get all() { return this.kids.flatMap(k => [k, ...k.all]); }
     get words() {
-      const own = clean(this.text || this.desc || this.more || this.drawn);
-      const inside = this.kids.map(k => k.words).filter(w => w && !own.includes(w));
-      return [own, ...inside].filter(Boolean).join(' · ');
+      const own = clean(this.text || this.desc || this.more);
+      const parts = this.kids.map(k => [k, k.words]).filter(([, w]) => w && !own.includes(w));
+      // Drawn text belongs where it's seen: line by line, left to right.
+      if (this.all.some(k => k.class === 'Drawn')) parts.sort(([a], [b]) => Math.abs(a.at[1] - b.at[1]) > 20 ? a.at[1] - b.at[1] : a.at[0] - b.at[0]);
+      return [own, ...parts.map(([, w]) => w)].filter(Boolean).join(' · ');
     }
     get usable() { return !!(this.can || this.edit || 'checked' in this); }
-    do(action, arg = '') { return _op('act', { ref: this.ref, action, arg: String(arg) }); }
+    do(action, arg = '') {
+      if (this.ref) return _op('act', { ref: this.ref, action, arg: String(arg) });
+      if (action !== 'tap' && action !== 'hold') throw new Error('it\'s only drawn, so it can only be tapped: ' + this.label);
+      return _op('point', { x: (this.at[0] + this.at[2]) / 2, y: (this.at[1] + this.at[3]) / 2, hold: action === 'hold' });
+    }
     tap() { this.do('tap'); }
     hold() { this.do('hold'); }
     type(text, enter = false) { this.do(enter ? 'enter' : 'type', text); }
@@ -88,8 +94,18 @@ const ui = (() => {
   const el = q => q instanceof El ? q : typeof q === 'number' ? new El(JSON.parse(_op('item', { item: q }))) : wait(q, 6);
   const area = e => (e.at[2] - e.at[0]) * (e.at[3] - e.at[1]);
   const lists = q => {
-    const t = q == null ? () => true : test(q);
-    return all().filter(e => e.scrolls && !e.place && (t(e) || e.id === q)).sort((a, b) => area(b) - area(a));
+    if (typeof q === 'number') q = el(q);
+    const t = q == null ? e => !e.sideways : q instanceof El ? e => e.id === q.id && e.class === q.class && e.at[0] === q.at[0] && e.at[2] === q.at[2] : test(q);
+    const found = all().filter(e => e.scrolls && !e.place && (t(e) || (typeof q === 'string' && e.id === q)));
+    // Not one that only holds another.
+    return found.filter(e => q != null || !e.all.some(k => found.includes(k) && area(k) > area(e) * 0.4)).sort((a, b) => area(b) - area(a));
+  };
+  // The same row seen twice: cut off by the edge, or drawn text read a little differently.
+  const same = (a, b) => {
+    if (a.includes(b) || b.includes(a)) return true;
+    const w = s => new Set(low(s).match(/[\p{L}\p{N}]{2,}/gu) ?? []);
+    const x = w(a), y = w(b), least = Math.min(x.size, y.size);
+    return least > 3 && [...x].filter(k => y.has(k)).length / least > 0.85;
   };
 
   return {
@@ -114,7 +130,7 @@ const ui = (() => {
         let added = 0;
         for (const w of box.kids.map(k => k.words).filter(Boolean)) {
           // A row cut off by the edge comes again whole.
-          const i = got.findIndex(g => g.includes(w) || w.includes(g));
+          const i = got.findIndex((g, k) => k > got.length - 30 && same(g, w));
           if (i < 0) { got.push(w); added++; } else if (w.length > got[i].length) got[i] = w;
         }
         still = added ? 0 : still + 1;
