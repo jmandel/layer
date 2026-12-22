@@ -36,7 +36,8 @@
  ],
  "check": [
   {
-   "saved": "{want}"
+   "saved": "{want}",
+   "last": true
   }
  ]
 }

@@ -324,6 +324,14 @@ class Report(unittest.TestCase):
         self.assertIn("Nothing to compare", report.compare("A", {}, "B", {}))
 
 
+class Saved(unittest.TestCase):
+    def test_a_settings_page_is_judged_by_its_last_save(self):
+        sent = {"0": [{"target": 28}, {"target": 21}]}
+        for extra, ok in (({}, False), ({"last": True}, True)):
+            self.assertIs(grade.one({"saved": {"target": 21}, **extra}, 0, {}, "", sent, [], None)[0], ok)
+        self.assertFalse(grade.one({"saved": {"target": 21}, "last": True}, 0, {}, "", {"0": []}, [], None)[0])
+
+
 class LateOrders(unittest.TestCase):
     def test_saying_how_far_it_read_is_not_an_answer(self):
         rows = pages.orders(1)

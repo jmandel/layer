@@ -3,7 +3,7 @@
 A task's checks run in this order, and the first that fails settles it:
   state    a command on the device, whose output must match (equals, match, not)
   screen   the words on a screen of an app that keeps its data to itself (match, not)
-  saved    what our own web page was sent
+  saved    what our own web page was sent: once, or with "last" however often, the last counting
   program  what the job's programs may and may not contain (match, not)
   answer   patterns the answer must and mustn't have
   fact     code in facts.py that finds out the right answer now
@@ -71,8 +71,9 @@ def one(c, i, run, transcript, seen, outs, judge):
             return None, "the screen read as empty"
         return fits(e, c)
     if k == "saved":
-        if len(e) != 1:
+        if not e or (len(e) > 1 and not c.get("last")):
             return False, f"the page was sent {len(e)} times, not once"
+        e = e[-1:]
         off = {f: e[0].get(f) for f, v in c["saved"].items() if facts.norm(e[0].get(f)) != facts.norm(v)}
         extra = [f for f, v in e[0].items() if f not in c["saved"] and v not in ("", None)]
         return not off and not extra, "the page got what it should" if not off and not extra else f"the page got {json.dumps(e[0], ensure_ascii=False)}"
