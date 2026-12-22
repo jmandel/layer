@@ -52,6 +52,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import dev.mandel.layer.design.LayerIconButton
 import dev.mandel.layer.design.LayerIcons
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -158,13 +159,21 @@ fun FieldBox(screen: Int, use: MutableLongState, modifier: Modifier = Modifier) 
     var text by remember(screen) { mutableStateOf<TextFieldValue?>(null) }
     var typedAt by remember(screen) { mutableLongStateOf(0L) }
     val focus = remember { FocusRequester() }
-    val scope = rememberCoroutineScope()
-    fun put(t: String, enter: Boolean) = scope.launch(Dispatchers.IO) { runCatching { Phone.server.value?.type(screen, 0, t, enter) } }
+    // One at a time, newest last, so the field always ends up with what's in the box.
+    val puts = remember(screen) { Channel<Pair<String, Boolean>>(Channel.CONFLATED) }
+    LaunchedEffect(screen) {
+        withContext(Dispatchers.IO) { for ((t, enter) in puts) runCatching { Phone.server.value?.type(screen, 0, t, enter) } }
+    }
+    fun put(t: String, enter: Boolean) = puts.trySend(t to enter)
     // Each touch may have moved the cursor into a field, or out of one.
     LaunchedEffect(use.longValue) {
         if (use.longValue == 0L || use.longValue == typedAt) return@LaunchedEffect
-        delay(700)
-        val now = withContext(Dispatchers.IO) { runCatching { Phone.server.value?.field(screen) }.getOrNull() }
+        var now: String? = null
+        for (i in 1..6) {
+            delay(500)
+            now = withContext(Dispatchers.IO) { runCatching { Phone.server.value?.field(screen) }.getOrNull() }
+            if (now != null) break
+        }
         text = now?.let { TextFieldValue(it, TextRange(0, it.length)) }
     }
     val t = text ?: return
