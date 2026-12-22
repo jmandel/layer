@@ -87,6 +87,19 @@
         </provider>
 
         <service
+            android:name=".Reader"
+            android:exported="false"
+            android:label="Helm"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/helm_reader" />
+        </service>
+
+        <service
             android:name=".RunService"
             android:exported="false"
             android:foregroundServiceType="specialUse">

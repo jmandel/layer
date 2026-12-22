@@ -56,6 +56,13 @@ data class Run(
     val driving: Boolean = false,
     /** The hidden screen's shape, fixed when it's made. */
     val shape: Shape = Shape.PHONE,
+    /** The last picture the model took, small, to tell whether anything has changed; and pixels of the screen per pixel of it. */
+    val picture: Bitmap? = null,
+    val pictureScale: Float? = null,
+    /** The screen as last read. */
+    val read: String = "",
+    /** Whether the app from the last answer has been looked for. */
+    val lookedForApp: Boolean = false,
     /** What the owner added meanwhile, given to the model after its current step. */
     val queued: List<Ask> = emptyList(),
 )
@@ -276,6 +283,11 @@ class Agent(private val app: Context) {
         for (r in _runs.value.values) if (r.driving && r.screen != null) setDriving(r.screen, false)
     }
 
+    init {
+        // They opened the app Helm is using. It's shown to them in Helm, and Helm waits until they hand it back or leave.
+        scope.launch { Phone.ownerTook.collect { setDriving(it, true) } }
+    }
+
     fun setDriving(screen: Int, driving: Boolean) {
         val run = _runs.value.values.firstOrNull { it.screen == screen } ?: return
         if (run.driving == driving) return
@@ -370,7 +382,17 @@ class Agent(private val app: Context) {
                     val screen = _runs.value[id]?.screen
                     settle(
                         id, e.id,
-                        if (t.name in Tools.SCREEN && screen != null && (i == lastScreen || bad)) (if (r.isEmpty()) "" else "$r\n\n") + server.see(screen)
+                        if (t.name in Tools.SCREEN && screen != null && (i == lastScreen || bad)) {
+                            val before = _runs.value[id]?.read
+                            var now = server.see(screen)
+                            if (t.name in Tools.ACTS && !bad && now == before) { // a web page's list can lag behind what's drawn
+                                delay(1_000)
+                                now = server.see(screen)
+                            }
+                            val same = t.name in Tools.ACTS && !bad && now == before
+                            change(id) { it.copy(read = now) }
+                            (if (r.isEmpty()) "" else "$r\n\n") + (if (same) "(Nothing on the screen changed.)\n" else "") + now
+                        }
                         else r.ifEmpty { "Done." },
                     )
                 }
@@ -621,11 +643,17 @@ class Agent(private val app: Context) {
         val t = e.tool!!
         chat(id)?.off?.firstOrNull { t.name in it.tools }?.let { return "error: the owner turned off ${it.label.lowercase()} for this chat" }
         val a = runCatching { JSONObject(t.args.ifBlank { "{}" }) }.getOrElse { return "error: the arguments weren't valid JSON" }
-        fun existing(): Int? = _runs.value[id]?.screen
-        fun screen(): Int = existing() ?: (stage ?: Shape.PHONE).let { shape ->
+        fun make(): Int = (stage ?: Shape.PHONE).let { shape ->
             server.createScreen(shape.width, shape.height, Shape.DPI).also { s -> change(id) { it.copy(screen = s, shape = shape) } }
         }
-        val none = "error: nothing is open yet"
+        // After an answer the app went to the owner's recents. If this goes on from there, take it back as it was.
+        fun existing(): Int? = _runs.value[id]?.screen ?: chat(id)?.lastApp?.takeIf { _runs.value[id]?.lookedForApp != true }?.let { app ->
+            change(id) { it.copy(lookedForApp = true) }
+            val s = make()
+            if (server.takeBack(s, app)) s else { server.releaseScreen(s); change(id) { it.copy(screen = null) }; null }
+        }
+        fun screen(): Int = _runs.value[id]?.screen ?: make()
+        val none = "error: nothing is open on your screen; use open"
         fun ok(r: String) = if (r == "ok" || r == "opened") "" else r
         val seconds = a.optInt("seconds", 60).coerceIn(1, 600)
         return when (t.name) {
@@ -640,7 +668,13 @@ class Agent(private val app: Context) {
                 if (r == "opened" && component != null) edit(id, save = false) { it.copy(lastApp = component.substringBefore('/')) }
                 ok(r)
             }
-            "tap" -> existing()?.let { ok(server.tap(it, a.optInt("item"), a.optBoolean("long"))) } ?: none
+            "tap" -> existing()?.let { s ->
+                if (a.has("item")) ok(server.tap(s, a.optInt("item"), a.optBoolean("long")))
+                else if (a.has("x") && a.has("y")) {
+                    val k = _runs.value[id]?.pictureScale ?: return "error: take a picture with look first; x and y are places in it"
+                    ok(server.tapAt(s, a.optInt("x") * k, a.optInt("y") * k, a.optBoolean("long")))
+                } else "error: give item, or x and y"
+            } ?: none
             "type" -> existing()?.let { ok(server.type(it, a.optInt("item"), a.optString("text"), a.optBoolean("enter"))) } ?: none
             "scroll" -> existing()?.let { ok(server.scroll(it, a.optInt("item"), a.optString("direction"))) } ?: none
             "back" -> existing()?.let { ok(server.key(it, 4)) } ?: none
@@ -649,9 +683,12 @@ class Agent(private val app: Context) {
             "look" -> existing()?.let { s ->
                 delay(400)
                 val b = server.picture(s, 1400) ?: return "error: no picture yet"
+                val before = _runs.value[id]?.picture
+                val now = Bitmap.createScaledBitmap(b, 64, 128, true)
+                change(id) { it.copy(picture = now, pictureScale = it.shape.height.toFloat() / b.height) }
                 chats.savePicture(e.id, b)
                 tool(id, e.id) { it.copy(picture = true) }
-                "The picture follows."
+                "The picture follows. It's ${b.width} by ${b.height}." + if (before?.sameAs(now) == true) " Nothing has changed since the last one, so what you did in between had no effect." else ""
             } ?: none
             "linux" -> {
                 handOverToLinux(id)

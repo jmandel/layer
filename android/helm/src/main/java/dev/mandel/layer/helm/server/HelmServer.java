@@ -55,7 +55,7 @@ import java.util.concurrent.TimeUnit;
  */
 @SuppressLint({"PrivateApi", "SoonBlockedPrivateApi", "BlockedPrivateApi"})
 public final class HelmServer extends IHelmServer.Stub {
-    public static final int VERSION = 3;
+    public static final int VERSION = 4;
     public static final int PORT = 28417;
     static final String PKG = "dev.mandel.layer.helm";
     static final String AUTHORITY = PKG + ".server";
@@ -141,6 +141,8 @@ public final class HelmServer extends IHelmServer.Stub {
             System.exit(0);
             return;
         }
+        guard();
+        reader(false); // left on, if the last one was killed
         HelmServer server = new HelmServer(shell);
         server.introduce();
         Thread t = new Thread(() -> {
@@ -236,7 +238,10 @@ public final class HelmServer extends IHelmServer.Stub {
                 s.display = displays.createVirtualDisplay("helm", width, height, dpi, s.reader.getSurface(), FLAGS_BASIC);
             }
             s.id = s.display.getDisplay().getDisplayId();
-            synchronized (screens) { screens.put(s.id, s); }
+            synchronized (screens) {
+                if (screens.size() == 0) reader(true);
+                screens.put(s.id, s);
+            }
             imePolicy(s.id, IME_HIDE);
             return s.id;
         } finally {
@@ -263,6 +268,7 @@ public final class HelmServer extends IHelmServer.Stub {
                 s.last = null;
                 s.reader.close();
             }
+            synchronized (screens) { if (screens.size() == 0) reader(false); }
         } finally {
             Binder.restoreCallingIdentity(me);
         }
@@ -323,6 +329,7 @@ public final class HelmServer extends IHelmServer.Stub {
             else cmd.addAll(List.of("-a", "android.intent.action.MAIN", "-c", "android.intent.category.LAUNCHER"));
             String out = exec(cmd, null, 15_000);
             if (out.contains("Error") || out.contains("Exception")) return "error: " + clip(out, 400);
+            drawn(s);
             settle(s, 4000);
             trackTasks(s);
             return "opened";
@@ -330,6 +337,58 @@ public final class HelmServer extends IHelmServer.Stub {
             return "error: " + e;
         } finally {
             Binder.restoreCallingIdentity(me);
+        }
+    }
+
+    @Override public boolean takeBack(int id, String pkg) {
+        Screen s = screen(id);
+        long me = Binder.clearCallingIdentity();
+        try {
+            for (Object t : rootTasks(0)) {
+                android.content.ComponentName base = (android.content.ComponentName) field(t, "baseActivity");
+                if (base == null || !pkg.equals(base.getPackageName()) || (Boolean) field(t, "visible")) continue;
+                int task = (Integer) field(t, "taskId");
+                tasks.getClass().getMethod("moveRootTaskToDisplay", int.class, int.class).invoke(tasks, task, id);
+                synchronized (s.taskIds) { s.taskIds.add(task); }
+                drawn(s);
+                SystemClock.sleep(1000); // its first picture is blank
+                settle(s, 3000);
+                return true;
+            }
+        } catch (Exception e) {
+            System.err.println("take back: " + e);
+        } finally {
+            Binder.restoreCallingIdentity(me);
+        }
+        return false;
+    }
+
+    // ---- making Chrome readable ----
+
+    private static final String READER = PKG + "/" + PKG + ".Reader";
+
+    /** Adds our accessibility service to the owner's own, or takes only ours away. */
+    private static void reader(boolean on) {
+        try {
+            String had = exec(List.of("settings", "get", "secure", "enabled_accessibility_services"), null, 5000);
+            List<String> all = new ArrayList<>();
+            for (String x : had.split(":")) if (x.contains("/") && !x.equals(READER)) all.add(x);
+            boolean others = !all.isEmpty();
+            if (on) all.add(READER);
+            if (on == had.contains(READER)) return;
+            if (all.isEmpty()) exec(List.of("settings", "delete", "secure", "enabled_accessibility_services"), null, 5000);
+            else exec(List.of("settings", "put", "secure", "enabled_accessibility_services", String.join(":", all)), null, 5000);
+            if (on || !others) exec(List.of("settings", "put", "secure", "accessibility_enabled", on ? "1" : "0"), null, 5000);
+        } catch (Exception e) {
+            System.err.println("reader: " + e);
+        }
+    }
+
+    /** Waits for something to be drawn on a screen that's just been given an app. */
+    private static void drawn(Screen s) {
+        for (int i = 0; i < 40; i++) {
+            synchronized (s) { if (s.last != null) return; }
+            SystemClock.sleep(100);
         }
     }
 
@@ -439,6 +498,12 @@ public final class HelmServer extends IHelmServer.Stub {
             settle(s, 2500);
             List<AccessibilityNodeInfo> items = new ArrayList<>();
             String text = read(id, items);
+            // An app that has only just come up says nothing at first.
+            for (int i = 0; i < 6 && text.isEmpty(); i++) {
+                SystemClock.sleep(400);
+                items.clear();
+                text = read(id, items);
+            }
             s.items = items;
             return text.isEmpty() ? "(nothing readable; use look)" : text;
         } catch (Exception e) {
@@ -463,16 +528,36 @@ public final class HelmServer extends IHelmServer.Stub {
 
     private String read(int display, List<AccessibilityNodeInfo> items) throws Exception {
         List<AccessibilityWindowInfo> ws = ui().getWindowsOnAllDisplays().get(display);
-        StringBuilder out = new StringBuilder();
+        StringBuilder out = new StringBuilder(), below = new StringBuilder();
         if (ws == null) return "";
         for (AccessibilityWindowInfo w : ws) {
             if (display == 0 && w.getType() != AccessibilityWindowInfo.TYPE_APPLICATION) continue;
             AccessibilityNodeInfo root = w.getRoot();
             if (root == null || PKG.contentEquals(String.valueOf(root.getPackageName()))) continue;
-            walk(root, items, out);
-            if (out.length() > 14_000) return out.substring(0, 14_000) + "\n(more below; scroll)";
+            walk(root, items, out, below);
         }
-        return out.toString();
+        if (out.length() > ON_MAX) return out.substring(0, ON_MAX) + "\n(more; scroll)";
+        if (below.length() == 0) return out.toString();
+        String more = below.length() > BELOW_MAX ? below.substring(0, below.lastIndexOf("\n", BELOW_MAX)) + "\n(and more)" : below.toString().trim();
+        return out + "\nFurther down the page, not on your screen yet (tapping one scrolls to it):\n" + more;
+    }
+
+    private static final int ON_MAX = 14_000, BELOW_MAX = 4_000;
+
+    /** Web pages list everything in them. 0: on the screen; -1: scrolled past; 1: further down. */
+    private static int place(AccessibilityNodeInfo n) {
+        Bundle x = n.getExtras();
+        if (!x.getBoolean("AccessibilityNodeInfo.offscreen")) return 0;
+        Rect r = new Rect();
+        n.getBoundsInScreen(r);
+        return x.getInt("AccessibilityNodeInfo.unclippedBottom", r.bottom) <= r.top ? -1 : 1;
+    }
+
+    /** Scrolls an item of a web page into view, if it isn't. */
+    private void show(Screen s, int item) {
+        if (item < 1 || item > s.items.size()) return;
+        AccessibilityNodeInfo n = s.items.get(item - 1);
+        if (n.refresh() && place(n) != 0 && n.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SHOW_ON_SCREEN.getId())) settle(s, 2000);
     }
 
     private static CharSequence label(AccessibilityNodeInfo n) {
@@ -499,12 +584,15 @@ public final class HelmServer extends IHelmServer.Stub {
         return false;
     }
 
-    private void walk(AccessibilityNodeInfo n, List<AccessibilityNodeInfo> items, StringBuilder out) {
+    private void walk(AccessibilityNodeInfo n, List<AccessibilityNodeInfo> items, StringBuilder on, StringBuilder below) {
         if (n == null || !n.isVisibleToUser()) return;
+        int place = place(n);
+        if (place < 0 && n.getChildCount() == 0) return;
+        StringBuilder out = place == 0 ? on : below;
         CharSequence own = label(n);
         boolean control = n.isClickable() || n.isEditable() || n.isCheckable() || n.isLongClickable();
         boolean deeper = true;
-        if (control || n.isScrollable()) {
+        if (place >= 0 && (control || n.isScrollable())) {
             StringBuilder l = new StringBuilder(own == null ? "" : own);
             if (own == null && control) gather(n, l);
             items.add(n);
@@ -519,15 +607,15 @@ public final class HelmServer extends IHelmServer.Stub {
             if (!n.isEnabled()) out.append(" (disabled)");
             out.append('\n');
             deeper = !control || hasControls(n);
-        } else if (own != null) {
+        } else if (own != null && place >= 0) {
             out.append(clip(own.toString().replace('\n', ' '), 600)).append('\n');
         }
         if (!deeper) return;
-        for (int i = 0; i < n.getChildCount() && out.length() < 15_000; i++) {
+        for (int i = 0; i < n.getChildCount() && on.length() < ON_MAX + 1_000 && below.length() < BELOW_MAX + 1_000; i++) {
             AccessibilityNodeInfo c = n.getChild(i);
             // Texts already folded into an unlabelled control above aren't repeated.
             if (control && own == null && c != null && !c.isClickable() && !c.isEditable() && !hasControls(c)) continue;
-            walk(c, items, out);
+            walk(c, items, on, below);
         }
     }
 
@@ -604,10 +692,41 @@ public final class HelmServer extends IHelmServer.Stub {
         }
     }
 
+    @Override public String tapAt(int id, float x, float y, boolean longPress) {
+        Screen s = screen(id);
+        return act(s, () -> {
+            if (x < 0 || y < 0 || x >= s.width || y >= s.height) return "error: that's off the screen";
+            gesture(id, x, y, x, y, longPress ? 700 : 40);
+            return "ok";
+        });
+    }
+
+    /** Whether something else, like a bar along the bottom, lies over the middle of an item. */
+    private boolean covered(Screen s, int item, Rect r) {
+        Rect o = new Rect();
+        for (int i = 0; i < s.items.size(); i++) {
+            if (i == item - 1) continue;
+            s.items.get(i).getBoundsInScreen(o);
+            // One inside the other is a part of it, or what it's part of.
+            if (o.contains(r.centerX(), r.centerY()) && !o.contains(r) && !r.contains(o)) return true;
+        }
+        return false;
+    }
+
     @Override public String tap(int id, int item, boolean longPress) {
         Screen s = screen(id);
         return act(s, () -> {
+            show(s, item);
             Rect r = find(s, item);
+            if (covered(s, item, r)) {
+                AccessibilityNodeInfo n = s.items.get(item - 1);
+                if (n.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SHOW_ON_SCREEN.getId())) {
+                    settle(s, 1500);
+                    r = find(s, item);
+                }
+                // Still under it: press the control itself, wherever it is.
+                if (covered(s, item, r) && n.performAction(longPress ? AccessibilityNodeInfo.ACTION_LONG_CLICK : AccessibilityNodeInfo.ACTION_CLICK)) return "ok";
+            }
             gesture(id, r.exactCenterX(), r.exactCenterY(), r.exactCenterX(), r.exactCenterY(), longPress ? 700 : 40);
             return "ok";
         });
@@ -618,6 +737,7 @@ public final class HelmServer extends IHelmServer.Stub {
         return act(s, () -> {
             AccessibilityNodeInfo field = null;
             if (item > 0) {
+                show(s, item);
                 Rect r = find(s, item);
                 gesture(id, r.exactCenterX(), r.exactCenterY(), r.exactCenterX(), r.exactCenterY(), 40);
                 settle(s, 1500);
@@ -709,7 +829,7 @@ public final class HelmServer extends IHelmServer.Stub {
         checkCaller();
         long me = Binder.clearCallingIdentity();
         try {
-            return exec(List.of("sh", "-c", command), run, timeoutMs);
+            return exec(run == null ? List.of("sh", "-c", command) : script(command), run, timeoutMs);
         } catch (Exception e) {
             return "error: " + e;
         } finally {
@@ -721,6 +841,7 @@ public final class HelmServer extends IHelmServer.Stub {
         ProcessBuilder pb = new ProcessBuilder(cmd).redirectErrorStream(true);
         pb.environment().remove("CLASSPATH");
         if (run != null) {
+            pb.environment().put("PATH", BIN + ":" + pb.environment().get("PATH"));
             pb.environment().put("HELM_RUN", run);
             HOME.mkdirs();
             pb.directory(HOME);
@@ -731,13 +852,50 @@ public final class HelmServer extends IHelmServer.Stub {
     }
 
     private static final File HOME = new File("/data/local/tmp/helm");
+    private static final File BIN = new File(HOME, "bin");
+
+    /**
+     * Commands that act on the owner's own screen, which is theirs alone. An
+     * agent's scripts find these in place of the real ones.
+     */
+    private static void guard() throws Exception {
+        BIN.mkdirs();
+        String theirs = "echo \"error: $0 would act on the owner's own screen, so it's not allowed. ";
+        String start = "case \" $* \" in *SKIP_UI\\ true*) exec /system/bin/cmd activity \"$@\";; esac\n" + theirs + "Use the open tool: it opens apps and links on yours.\"; exit 1\n";
+        put("input", theirs + "Use tap (by number, or x and y from your last picture), type, scroll and back.\"; exit 1\n");
+        put("screencap", theirs + "Use look.\"; exit 1\n");
+        put("screenrecord", theirs + "Use look.\"; exit 1\n");
+        put("uiautomator", theirs + "Use see.\"; exit 1\n");
+        put("monkey", theirs + "Use the open tool.\"; exit 1\n");
+        put("am", "case \"$1\" in start|start-activity|start-in-vsync|to-app-uri|stack|task|display) ;; *) exec /system/bin/cmd activity \"$@\";; esac\n" + start);
+        put("cmd", "case \"$1 $2\" in input*) exec " + BIN + "/input;; \"activity start\"|\"activity start-activity\"|\"activity start-in-vsync\"|\"activity stack\"|\"activity task\") shift; exec " + BIN + "/am \"$@\";;\n"
+                + "statusbar*) " + theirs.replace("$0", "cmd statusbar") + "\"; exit 1;; esac\nexec /system/bin/cmd \"$@\"\n");
+        for (String x : new String[] {"curl", "wget"}) put(x, "echo \"error: there's no $0 on the phone. Use http(url) in js, or $0 in linux.\"; exit 127\n");
+        for (String x : new String[] {"python3", "python", "sqlite3", "jq", "node"}) put(x, "echo \"error: there's no $0 on the phone. Use js, or $0 in linux.\"; exit 127\n");
+    }
+
+    private static void put(String name, String body) throws Exception {
+        File f = new File(BIN, name);
+        try (java.io.FileWriter w = new java.io.FileWriter(f)) { w.write("#!/system/bin/sh\n" + body.replace("$0", name)); }
+        f.setExecutable(true, false);
+    }
+
+    /** The same commands by their full names, or in some other way around {@link #guard}. */
+    private static final java.util.regex.Pattern AROUND =
+            java.util.regex.Pattern.compile("/(system|apex|vendor)/\\S*bin/(input|am|cmd|screencap|screenrecord|uiautomator|monkey|app_process)\\b|\\bservice\\s+call\\s+(input|activity|window)|\\bapp_process|\\b(un)?set\\s+PATH|\\bPATH=|\\benv\\s+-i|/dev/input|\\bsendevent\\b");
+
+    private static List<String> script(String command) {
+        java.util.regex.Matcher m = AROUND.matcher(command);
+        if (!m.find()) return List.of("sh", "-c", command);
+        return List.of("sh", "-c", "printf \"error: '%s' isn't allowed: it could act on the owner's own screen. Use the screen tools for yours.\\036126\" \"$1\"; exit 126", "sh", m.group().trim());
+    }
 
     @Override public ParcelFileDescriptor shellStream(String run, String command, int timeoutMs) {
         checkCaller();
         long me = Binder.clearCallingIdentity();
         try {
             ParcelFileDescriptor[] pipe = ParcelFileDescriptor.createPipe();
-            Process p = spawn(List.of("sh", "-c", command), run);
+            Process p = spawn(run == null ? List.of("sh", "-c", command) : script(command), run);
             Thread t = new Thread(() -> {
                 try (InputStream in = p.getInputStream(); java.io.OutputStream out = new ParcelFileDescriptor.AutoCloseOutputStream(pipe[1])) {
                     in.transferTo(out);

@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="helm_reader">Lets Helm read web pages on its hidden screen. Helm turns it on while it is using an app, and off again after.</string>
+</resources>

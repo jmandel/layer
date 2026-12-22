@@ -7,6 +7,7 @@ import android.net.Uri
 import android.os.Binder
 import android.os.Bundle
 import android.os.IBinder
+import android.os.ParcelFileDescriptor
 import dev.mandel.layer.helm.server.HelmServer
 import dev.mandel.layer.helm.server.IHelmListener
 import dev.mandel.layer.helm.server.IHelmServer
@@ -17,8 +18,10 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import java.io.FileNotFoundException
 import java.net.InetSocketAddress
 import java.net.Socket
+import kotlin.concurrent.thread
 
 /** The connection to [HelmServer], which does the things only the shell user may. */
 object Phone {
@@ -28,8 +31,11 @@ object Phone {
     /** Screens the owner opened themselves; the UI shows them expanded. */
     val openedByOwner = MutableStateFlow<Int?>(null)
 
+    /** The owner opened the app on a hidden screen: it's theirs until they're done with it. */
+    val ownerTook = kotlinx.coroutines.flow.MutableSharedFlow<Int>(extraBufferCapacity = 8)
+
     private val listener = object : IHelmListener.Stub() {
-        override fun onOpenedByOwner(screen: Int) { openedByOwner.value = screen }
+        override fun onOpenedByOwner(screen: Int) { openedByOwner.value = screen; ownerTook.tryEmit(screen) }
     }
 
     internal fun attach(binder: IBinder) {
@@ -69,6 +75,31 @@ class ServerProvider : ContentProvider() {
         if (uid != 2000 && uid != 0) throw SecurityException("shell only")
         if (method == "server") extras?.getBinder("server")?.let(Phone::attach)
         return null
+    }
+
+    /**
+     * The owner's chats, read-only, for looking into how a job went (tools/helm-chats):
+     * /chats lists them, /chats/<id> is one with everything its tools returned,
+     * /pictures/<id> is what it looked at.
+     */
+    override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor {
+        val uid = Binder.getCallingUid()
+        if (uid != 2000 && uid != 0) throw SecurityException("shell only")
+        if (mode != "r") throw SecurityException("read only")
+        val chats = context!!.agent.chats
+        val path = uri.pathSegments
+        val id = path.getOrNull(1)?.takeIf { it.matches(Regex("[A-Za-z0-9.-]+")) }
+        val file = when {
+            path == listOf("chats") -> null
+            path.size == 2 && path[0] == "chats" && id != null -> chats.file(id)
+            path.size == 2 && path[0] == "pictures" && id != null -> chats.pictureFile(id)
+            else -> throw FileNotFoundException(uri.toString())
+        }
+        if (file != null) return ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+        val list = chats.all().joinToString("") { "${it.id}\t${it.updatedAt}\t${it.entries.size}\t${it.title}\n" }
+        val pipe = ParcelFileDescriptor.createPipe()
+        thread { ParcelFileDescriptor.AutoCloseOutputStream(pipe[1]).use { it.write(list.toByteArray()) } }
+        return pipe[0]
     }
 
     override fun query(u: Uri, p: Array<out String>?, s: String?, a: Array<out String>?, o: String?) = null

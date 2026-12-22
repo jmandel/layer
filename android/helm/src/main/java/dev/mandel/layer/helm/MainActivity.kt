@@ -236,6 +236,11 @@ class MainActivity : HelmActivity() {
         lifecycleScope.launch { if (Phone.connect(this@MainActivity)) agent.linux.refresh() }
     }
 
+    override fun onStop() {
+        agent.handBack()
+        super.onStop()
+    }
+
     override fun onPause() {
         showing = null
         super.onPause()

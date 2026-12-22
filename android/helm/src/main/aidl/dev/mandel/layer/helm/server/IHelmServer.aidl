@@ -20,6 +20,8 @@ interface IHelmServer {
     void unmirror(int token);
 
     String open(int screen, String component, String uri);
+    /** Brings back an app left behind earlier, as it was. False if it's gone or the owner is using it. */
+    boolean takeBack(int screen, String pkg);
     /** The screen as text: one numbered line per control. */
     String see(int screen);
     /** The owner's own screen, for "do something with this". Never includes Helm. */
@@ -27,6 +29,8 @@ interface IHelmServer {
     Bitmap picture(int screen, int maxSide);
 
     String tap(int screen, int item, boolean longPress);
+    /** By position, in the screen's own pixels: for what a picture shows and see() doesn't list. */
+    String tapAt(int screen, float x, float y, boolean longPress);
     String type(int screen, int item, String text, boolean enter);
     String scroll(int screen, int item, String direction);
     String key(int screen, int code);

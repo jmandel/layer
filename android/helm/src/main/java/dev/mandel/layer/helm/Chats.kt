@@ -111,8 +111,10 @@ class Chats(ctx: Context) {
         .mapNotNull { runCatching { decode(JSONObject(it.readText())) }.getOrNull() }
         .sortedByDescending { it.updatedAt }
 
+    fun file(id: String) = File(dir, "$id.json")
+
     @Synchronized
-    fun save(c: Chat) = write(File(dir, "${c.id}.json"), encode(c).toString())
+    fun save(c: Chat) = write(file(c.id), encode(c).toString())
 
     @Synchronized
     fun delete(c: Chat) {
