@@ -37,7 +37,8 @@ interface IHelmServer {
 
     /** The owner driving a screen by hand. */
     oneway void touch(int screen, in MotionEvent event);
-    void setDriving(int screen, boolean driving);
+    /** What's in the text field with the cursor, or null without one. A screen of ours never gets the keyboard, so Helm offers its own box. */
+    @nullable String field(int screen);
 
     String shell(String run, String command, int timeoutMs);
     /** The same, with all of the output, for scripts to read. */

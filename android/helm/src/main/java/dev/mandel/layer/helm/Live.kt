@@ -54,6 +54,19 @@ import dev.mandel.layer.design.LayerIconButton
 import dev.mandel.layer.design.LayerIcons
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.Dispatchers
+import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.runtime.MutableLongState
+import androidx.compose.material3.TextFieldDefaults
+import androidx.compose.material3.TextField
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.KeyboardActions
 import java.util.concurrent.Executors
 
 private val mirrorIo = Executors.newSingleThreadExecutor()
@@ -116,9 +129,9 @@ fun LiveScreen(screen: Int, shape: Shape, modifier: Modifier = Modifier, onTouch
 
 /** The live screen under the owner's control: touching it takes over. Helm carries on when they touch anything else, or after a few seconds. */
 @Composable
-fun DrivenScreen(screen: Int, shape: Shape, modifier: Modifier = Modifier) {
+fun DrivenScreen(screen: Int, shape: Shape, modifier: Modifier = Modifier, use: MutableLongState = remember(screen) { mutableLongStateOf(0L) }) {
     val agent = LocalContext.current.agent
-    var touchedAt by remember(screen) { mutableLongStateOf(0L) }
+    var touchedAt by use
     LiveScreen(screen, shape, modifier) { e ->
         if (e.actionMasked == MotionEvent.ACTION_DOWN) agent.setDriving(screen, true)
         touchedAt = System.currentTimeMillis()
@@ -133,6 +146,42 @@ fun DrivenScreen(screen: Int, shape: Shape, modifier: Modifier = Modifier) {
 }
 
 private const val HAND_BACK_MS = 6_000L
+
+/**
+ * Types into the field the owner tapped on a driven screen. That screen never
+ * has the keyboard, so that it can't take it from what they're doing; this box
+ * has it, and every change goes straight in. [use] is when they last did
+ * anything there.
+ */
+@Composable
+fun FieldBox(screen: Int, use: MutableLongState, modifier: Modifier = Modifier) {
+    var text by remember(screen) { mutableStateOf<TextFieldValue?>(null) }
+    var typedAt by remember(screen) { mutableLongStateOf(0L) }
+    val focus = remember { FocusRequester() }
+    val scope = rememberCoroutineScope()
+    fun put(t: String, enter: Boolean) = scope.launch(Dispatchers.IO) { runCatching { Phone.server.value?.type(screen, 0, t, enter) } }
+    // Each touch may have moved the cursor into a field, or out of one.
+    LaunchedEffect(use.longValue) {
+        if (use.longValue == 0L || use.longValue == typedAt) return@LaunchedEffect
+        delay(700)
+        val now = withContext(Dispatchers.IO) { runCatching { Phone.server.value?.field(screen) }.getOrNull() }
+        text = now?.let { TextFieldValue(it, TextRange(0, it.length)) }
+    }
+    val t = text ?: return
+    LaunchedEffect(Unit) { focus.requestFocus() }
+    TextField(
+        t, { v ->
+            val changed = v.text != t.text
+            text = v
+            typedAt = System.currentTimeMillis()
+            use.longValue = typedAt
+            if (changed) put(v.text, false)
+        },
+        modifier.fillMaxWidth().focusRequester(focus), singleLine = true, placeholder = { Text("Type here") },
+        shape = RoundedCornerShape(28.dp), keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go), keyboardActions = KeyboardActions(onAny = { put(t.text, true); text = null }),
+        colors = TextFieldDefaults.colors(focusedIndicatorColor = Color.Transparent, unfocusedIndicatorColor = Color.Transparent),
+    )
+}
 
 /** A small live picture of a run's screen. Tapping it reports where it is, so the big one can grow from there. */
 @Composable
@@ -156,6 +205,7 @@ fun Expanded(run: Run, title: String, from: Rect, onClosed: () -> Unit) {
     val open = remember(screen) { Animatable(0f) }
     val scope = rememberCoroutineScope()
     var target by remember { mutableStateOf(Rect.Zero) }
+    val use = remember(screen) { mutableLongStateOf(0L) }
     fun close() { agent.handBack(); scope.launch { open.animateTo(0f, tween(220, easing = FastOutSlowInEasing)); onClosed() } }
     LaunchedEffect(screen) { open.animateTo(1f, tween(260, easing = FastOutSlowInEasing)) }
     BackHandler { close() }
@@ -203,8 +253,10 @@ fun Expanded(run: Run, title: String, from: Rect, onClosed: () -> Unit) {
                             } else alpha = k
                         }
                         .clip(RoundedCornerShape(16.dp)),
+                    use,
                 )
             }
+            FieldBox(screen, use, Modifier.padding(start = 16.dp, end = 16.dp, bottom = 8.dp))
         }
     }
 }

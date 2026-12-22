@@ -73,7 +73,11 @@ class ServerProvider : ContentProvider() {
     override fun call(method: String, arg: String?, extras: Bundle?): Bundle? {
         val uid = Binder.getCallingUid()
         if (uid != 2000 && uid != 0) throw SecurityException("shell only")
-        if (method == "server") extras?.getBinder("server")?.let(Phone::attach)
+        when (method) {
+            "server" -> extras?.getBinder("server")?.let(Phone::attach)
+            // Starts a chat, or adds to one, as if the owner had typed it (tools/helm-chats ask).
+            "ask" -> if (!arg.isNullOrBlank()) return Bundle().apply { putString("chat", context!!.agent.send(extras?.getString("chat"), arg)) }
+        }
         return null
     }
 

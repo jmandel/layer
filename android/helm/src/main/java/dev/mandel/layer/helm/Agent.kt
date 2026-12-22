@@ -102,7 +102,11 @@ class Agent(private val app: Context) {
     private val jobs = java.util.concurrent.ConcurrentHashMap<String, Job>()
 
     init {
-        scope.launch { _list.value = chats.all().also(chats::sweep) }
+        scope.launch {
+            val disk = chats.all().also(chats::sweep)
+            // One may have been started already, by a share or the power button.
+            _list.update { mine -> mine.orEmpty() + disk.filter { d -> mine.orEmpty().none { it.id == d.id } } }
+        }
     }
 
     // ---- sync ----
@@ -292,7 +296,6 @@ class Agent(private val app: Context) {
         val run = _runs.value.values.firstOrNull { it.screen == screen } ?: return
         if (run.driving == driving) return
         change(run.chatId) { it.copy(driving = driving) }
-        scope.launch { runCatching { Phone.server.value?.setDriving(screen, driving) } }
     }
 
     private fun change(id: String, f: (Run) -> Run) = _runs.update { m -> m[id]?.let { m + (id to f(it)) } ?: m }
@@ -528,7 +531,10 @@ class Agent(private val app: Context) {
                     is InferenceEvent.ToolCall -> call(ev.call, ToolRun.State.FORMING, more = false)
                     is InferenceEvent.Carry -> carry = ev.json
                     is InferenceEvent.Failed -> failure = ev
-                    is InferenceEvent.Progress, is InferenceEvent.Completed, InferenceEvent.Cancelled -> {}
+                    is InferenceEvent.Completed -> edit(id, save = false) {
+                        it.copy(spent = it.spent + (ev.usage.costMicrosUsd ?: 0), tokensIn = it.tokensIn + (ev.usage.inputTokens ?: 0), tokensOut = it.tokensOut + (ev.usage.outputTokens ?: 0))
+                    }
+                    is InferenceEvent.Progress, InferenceEvent.Cancelled -> {}
                 }
             }
 

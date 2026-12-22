@@ -169,7 +169,7 @@ fun HelmUi(host: Host, posture: Posture, chatId: String?, onChat: (String?) -> U
             wide -> Row(Modifier.fillMaxSize()) {
                 talk(Modifier.width((window * 0.42f).coerceIn(320.dp, 480.dp)).handsBack(agent))
                 VerticalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                Stage(chat, list, runs, host, onChat, Modifier.weight(1f).fillMaxHeight().statusBarsPadding().navigationBarsPadding())
+                Stage(chat, list, runs, host, onChat, Modifier.weight(1f).fillMaxHeight().statusBarsPadding().navigationBarsPadding().imePadding())
             }
             else -> talk(Modifier.fillMaxSize())
         }
@@ -251,11 +251,13 @@ private fun Wall(live: List<Run>, list: List<Chat>, alone: Boolean, onChat: (Str
                     Modifier.then(if (alone) Modifier else Modifier.clickable { onChat(r.chatId) }).height(CAPTION),
                     style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis,
                 )
+                val use = remember(r.screen) { androidx.compose.runtime.mutableLongStateOf(0L) }
                 Box(Modifier.weight(1f), contentAlignment = Alignment.TopCenter) {
                     BoxWithConstraints(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
-                        DrivenScreen(r.screen!!, r.shape, Modifier.aspectRatio(r.shape.ratio, matchHeightConstraintsFirst = maxWidth / maxHeight > r.shape.ratio).clip(RoundedCornerShape(16.dp)))
+                        DrivenScreen(r.screen!!, r.shape, Modifier.aspectRatio(r.shape.ratio, matchHeightConstraintsFirst = maxWidth / maxHeight > r.shape.ratio).clip(RoundedCornerShape(16.dp)), use)
                     }
                 }
+                FieldBox(r.screen!!, use, Modifier.padding(top = 8.dp))
             }
         }
     }

@@ -55,7 +55,7 @@ import java.util.concurrent.TimeUnit;
  */
 @SuppressLint({"PrivateApi", "SoonBlockedPrivateApi", "BlockedPrivateApi"})
 public final class HelmServer extends IHelmServer.Stub {
-    public static final int VERSION = 7;
+    public static final int VERSION = 8;
     public static final int PORT = 28417;
     static final String PKG = "dev.mandel.layer.helm";
     static final String AUTHORITY = PKG + ".server";
@@ -63,10 +63,10 @@ public final class HelmServer extends IHelmServer.Stub {
     // DisplayManager flags: public, presentation, own content only, touch, rotates with content,
     // trusted, own display group, always unlocked, own focus. Without "destroy content on
     // removal", apps move to the back of the main display when the screen closes.
-    private static final int FLAGS = 1 | 2 | 8 | 1 << 6 | 1 << 7 | 1 << 10 | 1 << 11 | 1 << 12 | 1 << 14;
+    // The last keeps it from ever taking the focus, and with it the keyboard, from the owner's screen.
+    private static final int FLAGS = 1 | 2 | 8 | 1 << 6 | 1 << 7 | 1 << 10 | 1 << 11 | 1 << 12 | 1 << 14 | 1 << 16;
     private static final int FLAGS_BASIC = 1 | 2 | 8 | 1 << 6 | 1 << 7 | 1 << 10;
 
-    private static final int IME_FALLBACK = 1; // keyboard on the owner's screen, typing here
     private static final int IME_HIDE = 2;
 
     private final Context ctx;
@@ -799,10 +799,18 @@ public final class HelmServer extends IHelmServer.Stub {
         }
     }
 
-    @Override public void setDriving(int id, boolean driving) {
+    @Override public String field(int id) {
         screen(id);
         long me = Binder.clearCallingIdentity();
-        try { imePolicy(id, driving ? IME_FALLBACK : IME_HIDE); } finally { Binder.restoreCallingIdentity(me); }
+        try {
+            AccessibilityNodeInfo f = focusedField(id);
+            if (f == null) return null;
+            return f.isPassword() || f.isShowingHintText() || f.getText() == null ? "" : f.getText().toString();
+        } catch (Exception e) {
+            return null;
+        } finally {
+            Binder.restoreCallingIdentity(me);
+        }
     }
 
     private void imePolicy(int id, int policy) {

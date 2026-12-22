@@ -65,6 +65,10 @@ data class Chat(
     val lastApp: String? = null,
     /** The answer after which an app was left behind; its picture is kept as left-<id>.webp. */
     val pictureAt: String? = null,
+    /** What its answers have cost, in millionths of a dollar, as far as the provider says; and tokens in, and out. */
+    val spent: Long = 0,
+    val tokensIn: Long = 0,
+    val tokensOut: Long = 0,
     /** Tools the owner turned off here. */
     val off: Set<Tools.Group> = emptySet(),
 ) {
@@ -173,7 +177,7 @@ class Chats(ctx: Context) {
         fun encode(c: Chat): JSONObject = JSONObject()
             .put("id", c.id).put("title", c.title).put("updatedAt", c.updatedAt).put("leaf", c.leaf ?: "")
             .put("model", JSONObject().put("label", c.model.label).put("account", c.model.accountId ?: "").put("id", c.model.modelId ?: ""))
-            .put("lastApp", c.lastApp ?: "").put("pictureAt", c.pictureAt ?: "").put("off", JSONArray(c.off.map { it.name }))
+            .put("lastApp", c.lastApp ?: "").put("pictureAt", c.pictureAt ?: "").put("spent", c.spent).put("tokensIn", c.tokensIn).put("tokensOut", c.tokensOut).put("off", JSONArray(c.off.map { it.name }))
             .put("entries", JSONArray().apply { for (e in c.entries) put(encode(e)) })
 
         fun encode(e: Entry): JSONObject = JSONObject()
@@ -198,6 +202,7 @@ class Chats(ctx: Context) {
                 leaf = o.optString("leaf").ifEmpty { null },
                 model = ModelChoice(m.optString("label").ifEmpty { "Auto" }, m.optString("account").ifEmpty { null }, m.optString("id").ifEmpty { null }),
                 lastApp = o.optString("lastApp").ifEmpty { null }, pictureAt = o.optString("pictureAt").ifEmpty { null },
+                spent = o.optLong("spent"), tokensIn = o.optLong("tokensIn"), tokensOut = o.optLong("tokensOut"),
                 off = o.optJSONArray("off")?.let { x -> List(x.length()) { x.getString(it) } }.orEmpty().let { names -> Tools.Group.entries.filter { it.name in names }.toSet() },
                 entries = List(a.length()) { entry(a.getJSONObject(it)) },
             )
