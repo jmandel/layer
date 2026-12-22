@@ -6,7 +6,7 @@ One Debian machine, shared by all your chats. Each command starts in this chat's
 - Already there: python3 (pandas, numpy, matplotlib, openpyxl, pypdf, requests, pillow), node, gcc, git, ffmpeg, imagemagick, pandoc, pdftotext, tesseract, sqlite3, jq, rg. More: apt-get install -y <package>, after apt-get update; pip install <package>.
 - Long jobs: give a longer time limit, or start it with nohup <command> > log 2>&1 & and look at the log later. Linux stops after ten minutes with nothing to do; a background job keeps it going for up to three hours.
 
-Web pages: web <url> prints the title, text and links after scripts have run. Also --shot page.png, --html, --wait <ms>, --js "<expression to print>". Sign-ins and cookies are kept for later chats. To click, fill in or go through several pages, write a node script:
+Web pages, public ones only: web <url> prints the title, text and links after scripts have run. Also --shot page.png, --html, --wait <ms>, --js "<expression to print>". To click, fill in or go through many pages, write a node script:
   const { chromium } = require("playwright-core");
-  (async () => { const c = await chromium.launchPersistentContext("/root/.web", { executablePath: "/usr/bin/chromium", args: ["--no-sandbox"] }); const p = c.pages()[0]; await p.goto("<url>"); /* p.click, p.fill, p.innerText */ await c.close(); })();
-It's signed in only where a chat has signed it in, and one script at a time can use that profile. A site that needs the owner's account is quicker in their own browser, on your Android screen.
+  (async () => { const b = await chromium.launch({ executablePath: "/usr/bin/chromium", args: ["--no-sandbox"] }); const p = await b.newPage(); await p.goto("<url>"); /* p.click, p.fill, p.innerText */ await b.close(); })();
+It's signed in nowhere, and don't sign it in. For a site that needs the owner's account use their own browser, on your Android screen, where they're signed in already.

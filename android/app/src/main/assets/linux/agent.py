@@ -193,21 +193,17 @@ def op_get(conn, req):
     raise BrokenPipeError  # answered already
 
 
-KEPT = ("work", "root/.web")  # the chats' files, and what the browser is signed in to
-
-
 def op_reset(conn=None, req=None):
-    """Back to plain Debian, but for what's KEPT."""
+    """Back to plain Debian, but for the chats' files."""
     with lock:
         halt()
         old = MACHINE + ".old"
         shutil.rmtree(old, ignore_errors=True)
         if os.path.exists(MACHINE):
             os.rename(MACHINE, old)
-        for x in KEPT:
-            if os.path.isdir(f"{old}/up/{x}"):
-                os.makedirs(os.path.dirname(f"{MACHINE}/up/{x}"), exist_ok=True)
-                os.rename(f"{old}/up/{x}", f"{MACHINE}/up/{x}")
+        if os.path.isdir(old + "/up/work"):
+            os.makedirs(MACHINE + "/up")
+            os.rename(old + "/up/work", MACHINE + "/up/work")
         shutil.rmtree(old, ignore_errors=True)
 
 

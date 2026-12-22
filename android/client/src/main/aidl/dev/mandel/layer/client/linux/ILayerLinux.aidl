@@ -34,6 +34,6 @@ interface ILayerLinux {
     /** Reads a file. Null if it isn't there. */
     ParcelFileDescriptor get(String path);
 
-    /** Back to plain Debian. Files in /work and browser sign-ins stay; whatever was installed is gone. Returns "" or what went wrong. */
+    /** Back to plain Debian. Files in /work stay; whatever was installed is gone. Returns "" or what went wrong. */
     String reset();
 }

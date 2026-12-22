@@ -157,7 +157,7 @@ object Tools {
             if (linux) "Documents, spreadsheets, media, code, or serious data work: linux. Fetch what it needs from the phone, work there, bring back the result." else null,
             listOfNotNull(
                 if (commands) "http() in js" else null,
-                if (linux) "web in linux when the page needs scripts or clicking" else null,
+                if (linux) "web in linux when the page needs scripts, or there are many to go through" else null,
                 if (screens && !linux) "a browser screen when the page needs scripts or clicking" else null,
             ).takeIf { it.isNotEmpty() }?.let { "Public web pages: " + it.joinToString("; ") + "." },
         )

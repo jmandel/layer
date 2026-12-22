@@ -346,7 +346,7 @@ private fun Menu(host: Host, control: Boolean, onKnows: () -> Unit) {
     if (asking) androidx.compose.material3.AlertDialog(
         onDismissRequest = { asking = false },
         title = { Text("Start Linux over?") },
-        text = { Text("Removes what Helm has installed in Linux and stops what's running there. Your chats' files and website sign-ins stay.") },
+        text = { Text("Removes what Helm has installed in Linux and stops what's running there. Your chats' files stay.") },
         confirmButton = { TextButton({ asking = false; host.startLinuxOver() }) { Text("Start over") } },
         dismissButton = { TextButton({ asking = false }) { Text("Cancel") } },
     )
