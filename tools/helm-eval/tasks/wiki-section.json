@@ -1,10 +1,10 @@
 {
  "id": "wiki-section",
- "text": "Using the Kiwi Browser app, open the English Wikipedia article '{article}', go to its '{section}' section and tell me its first sentence word for word.",
+ "text": "Using the Chrome Beta app, open the English Wikipedia article '{article}', go to its '{section}' section and tell me its first sentence word for word.",
  "lane": "phone",
  "split": "dev",
  "apps": [
-  "com.kiwibrowser.browser"
+  "com.chrome.beta"
  ],
  "tags": [
   "lookup",

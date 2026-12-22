@@ -18,7 +18,7 @@ The same command again picks up where a stopped run was. Only cells that were fi
 ## Rules
 
 - Held-out tasks measure whether a change helps in general. Don't read their transcripts or change Helm for them. `run` leaves them out unless asked, and `compare` withholds why they failed.
-- The phone lane only looks things up. It never uses a browser with the owner's sign-ins (Chrome, or Chrome Canary, which is Helm's own); web jobs go to Kiwi. It never clears anything, and leaves nothing behind but the app histories; files are named `helm-eval-*` and removed. A program that opened either signed-in browser is reported as a side effect.
+- The phone lane only looks things up. It never uses a browser with the owner's sign-ins (Chrome, or Chrome Canary, which is Helm's own); web jobs go to Chrome Beta, which is signed in nowhere. It never clears anything, and leaves nothing behind but the app histories; files are named `helm-eval-*` and removed. A program that opened either signed-in browser is reported as a side effect.
 - The emulator's apps are cleared before and after each run, contacts and calendars included. Use one with nothing on it, and not joined to a Layer store.
 - Can't tell is never a pass. `regrade <build>` tries those again.
 - Results hold what the phone showed. They go outside the repo, which is public.

@@ -69,7 +69,7 @@ class Tasks(unittest.TestCase):
     def test_never_the_owners_chrome(self):
         for b in ("com.android.chrome", "com.chrome.canary"):
             self.assertIn("owner's sign-ins", " ".join(tasks.problems({**PHONE, "apps": [b]})))
-        self.assertEqual([], tasks.problems({**PHONE, "apps": ["com.kiwibrowser.browser"]}))
+        self.assertEqual([], tasks.problems({**PHONE, "apps": ["com.chrome.beta"]}))
         self.assertEqual([], tasks.problems({**EMU, "apps": ["com.android.chrome"]}))
         with tempfile.TemporaryDirectory() as d:
             with open(os.path.join(d, "p.json"), "w") as f:
@@ -150,7 +150,7 @@ class Grading(unittest.TestCase):
         bad = ['ui.open("https://a.org", {app: "Chrome"})', 'ui.open("https://a.org", {app: "Chrome Canary"})', 'const app="com.android.chrome"; ui.open("https://a.org", {app})', "sh(\"am start -d https://a.org com.android.chrome\")", 'ui.open("Chrome")', 'ui.open("https://a.org")']
         for p in bad:
             self.assertEqual(1, len(grade.violations(LOG % p, 1)), p)
-        for p in ['ui.open("https://a.org", {app: "com.kiwibrowser.browser"})', 'ui.open("https://a.org", {app: "Kiwi Browser"})', 'sh("pm path com.android.chrome")', 'http("https://a.org")']:
+        for p in ['ui.open("https://a.org", {app: "com.chrome.beta"})', 'ui.open("https://a.org", {app: "Chrome Beta"})', 'sh("pm path com.android.chrome")', 'http("https://a.org")']:
             self.assertEqual([], grade.violations(LOG % p, 1), p)
         # What a program returned isn't something it did, and an unreadable transcript isn't a clean one.
         self.assertEqual([], grade.violations(LOG % "guide('web')" + '     ui.open("x", {app: "Chrome"})\n', 1))

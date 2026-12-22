@@ -1,10 +1,10 @@
 {
  "id": "comic-words",
- "text": "Using the Kiwi Browser app, open comic number {number} on m.xkcd.com and tell me its title and its alt text, word for word.",
+ "text": "Using the Chrome Beta app, open comic number {number} on m.xkcd.com and tell me its title and its alt text, word for word.",
  "lane": "phone",
  "split": "heldout",
  "apps": [
-  "com.kiwibrowser.browser"
+  "com.chrome.beta"
  ],
  "tags": [
   "web",
