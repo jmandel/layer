@@ -260,7 +260,7 @@ class AiModelsActivity : ComponentActivity() {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         // Both constructors are allocation-only (SQLiteOpenHelper opens lazily on first query).
-        store = InferenceStore(this)
+        store = InferenceStore.shared(this)
         chatGptAuth = ChatGptAuth(store)
         requestDismissed = savedInstanceState?.getBoolean(STATE_REQUEST_DISMISSED) ?: false
         // Folding / unfolding recreates the activity; that isn't a new open, so don't refetch.

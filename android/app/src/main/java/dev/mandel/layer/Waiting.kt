@@ -101,8 +101,9 @@ object Waiting {
 
         // Namespaces of apps that haven't called the provider since they were installed or updated.
         runCatching {
-            pm.getInstalledApplications(PackageManager.GET_META_DATA)
-                .filter { it.metaData?.containsKey(Layer.NAMESPACES_META) == true }
+            // Only apps that may call the provider at all; reading every app on the phone takes seconds.
+            pm.getPackagesHoldingPermissions(arrayOf("dev.mandel.layer.ACCESS"), PackageManager.GET_META_DATA)
+                .filter { it.applicationInfo?.metaData?.containsKey(Layer.NAMESPACES_META) == true }
                 .forEach { Layer.declareFrom(it.packageName) }
         }
         val policy = JSONObject(Layer.access.snapshot())

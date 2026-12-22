@@ -96,7 +96,7 @@ class InferenceService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        store = InferenceStore(this)
+        store = InferenceStore.shared(this)
         gemma = GemmaEngine(this)
         parakeet = ParakeetRecognizer(this)
         liteRtTranscriber = LiteRtAudioTranscriber(this)

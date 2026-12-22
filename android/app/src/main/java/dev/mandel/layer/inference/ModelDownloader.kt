@@ -483,7 +483,7 @@ class ModelDownloader(
         ): Boolean = withContext(Dispatchers.IO) {
             val appContext = context.applicationContext
             val spec = ModelCatalog.byId(modelId) ?: return@withContext false
-            val store = InferenceStore(appContext)
+            val store = InferenceStore.shared(appContext)
             val myJob = currentCoroutineContext()[Job]
 
             modelMutex(modelId).withLock {

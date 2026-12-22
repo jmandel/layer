@@ -68,7 +68,7 @@ data class UsageRecord(
  * with an Android Keystore AES-256-GCM key (`setUserAuthenticationRequired(false)`) so approved
  * apps invoke Layer smoothly without biometric nags.
  */
-class InferenceStore(context: Context) {
+class InferenceStore private constructor(context: Context) {
     private val appContext = context.applicationContext
     private val helper = DbHelper(appContext)
 
@@ -547,6 +547,13 @@ class InferenceStore(context: Context) {
     }
 
     companion object {
+        @Volatile private var instance: InferenceStore? = null
+
+        /** One store, and so one set of database connections, per process. */
+        fun shared(context: Context): InferenceStore = instance ?: synchronized(this) {
+            instance ?: InferenceStore(context).also { instance = it }
+        }
+
         private const val DB_NAME = "layer_inference.db"
         private const val DB_VERSION = 1
 

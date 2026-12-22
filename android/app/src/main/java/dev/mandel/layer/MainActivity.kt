@@ -11,6 +11,10 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.Mutex
+import android.util.Log
+import android.os.SystemClock
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -61,6 +65,8 @@ class MainActivity : ComponentActivity() {
     private val syncing = AtomicBoolean(false)
     private val reloadQueued = AtomicBoolean(false)
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val reloading = Mutex()
+    private var loggedLoad = false
     @Volatile private var cachedAiModels: String = ""
     @Volatile private var cachedAiGrants: String = ""
 
@@ -135,6 +141,7 @@ class MainActivity : ComponentActivity() {
             if (Layer.hasDevice && Layer.joined) {
                 triggerSync(silent = true)
             }
+            withContext(Dispatchers.IO) { readAiSummary(applicationContext) }
         }
     }
 
@@ -194,24 +201,77 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private suspend fun reloadLocalState() {
+    /**
+     * Refreshes the screen a part at a time, quickest first, so no part waits
+     * for a slower one. What's already shown stays until its own part is read.
+     */
+    private suspend fun reloadLocalState() = reloading.withLock {
         val app = applicationContext
-        val snapshot = withContext(loadIo) { readLocalSnapshot(app) }
+        val t0 = SystemClock.elapsedRealtime()
+        val took = StringBuilder()
+        fun lap(what: String) { took.append(what).append(' ').append(SystemClock.elapsedRealtime() - t0).append(" ms, ") }
+
+        val setup = withContext(loadIo) { readSetup() }
         state.update { cur ->
-            snapshot.copy(
-                door = cur.door,
-                sync = snapshot.sync.copy(
-                    syncing = cur.sync.syncing,
-                    btSyncing = BtSyncService.running.value,
+            if (setup.phase !is HomePhase.Ready) {
+                setup.copy(door = cur.door, pendingJoin = cur.pendingJoin, notice = cur.notice, noticeIsError = cur.noticeIsError)
+            } else {
+                cur.copy(
+                    phase = setup.phase,
+                    deviceName = cur.deviceName.ifBlank { setup.deviceName },
+                    deviceId = setup.deviceId,
+                    addCommand = setup.addCommand,
+                    sync = setup.sync.copy(
+                        syncing = cur.sync.syncing,
+                        btSyncing = BtSyncService.running.value,
+                        pendingChanges = cur.sync.pendingChanges,
+                        rejectedSegments = cur.sync.rejectedSegments,
+                    ),
+                )
+            }
+        }
+        lap("setup")
+        if (setup.deviceId.isEmpty() || setup.phase is HomePhase.NeedsJoin) return@withLock
+
+        // Until the first sync has worked, opening the store may dial the network; then only if it's open already.
+        if (!Layer.isOpen && setup.sync.lastOkAt <= 0L) return@withLock
+        val opened = withContext(loadIo) { runCatching { Layer.status() } }
+        val status = opened.getOrElse { e ->
+            state.update { it.copy(sync = it.sync.copy(errorSummary = it.sync.errorSummary ?: HomeModel.humanizeSyncError(e.message ?: e.toString()))) }
+            return@withLock
+        }
+        state.update { cur ->
+            cur.copy(
+                phase = HomePhase.Ready,
+                deviceName = status.optString("name").ifBlank { Build.MODEL },
+                rosterVersion = status.optInt("roster", 0),
+                devices = HomeModel.parseDevices(status),
+                sync = cur.sync.copy(
+                    pendingChanges = status.optInt("pending", 0),
+                    rejectedSegments = status.optJSONArray("rejected")?.length() ?: 0,
                 ),
-                pendingJoin = cur.pendingJoin,
-                notice = cur.notice,
-                noticeIsError = cur.noticeIsError,
             )
+        }
+        lap("store")
+
+        val (apps, requests) = withContext(loadIo) { readAccess() }
+        state.update { it.copy(accessAppCount = apps ?: it.accessAppCount, accessRequestCount = requests) }
+        val records = withContext(loadIo) { readTestRecords() }
+        state.update { it.copy(testRecords = records) }
+        lap("access")
+
+        val nowMs = System.currentTimeMillis()
+        val waiting = withContext(loadIo) { runCatching { Waiting.load(app, nowMs) }.getOrDefault(emptyList()) }
+        state.update { it.copy(waiting = HomeModel.mapWaiting(waiting, nowMs, ::formatRelativeTime)) }
+        lap("waiting")
+        if (!loggedLoad) {
+            loggedLoad = true
+            Log.i("Layer", "home screen: ${took.removeSuffix(", ")}")
         }
     }
 
-    private fun readLocalSnapshot(app: android.content.Context): HomeState {
+    /** What setup and the last syncs left in preferences: enough to draw the screen. Never opens the store. */
+    private fun readSetup(): HomeState {
         if (!Layer.hasDevice) {
             return HomeState(phase = HomePhase.NeedsDevice(Build.MODEL))
         }
@@ -239,41 +299,43 @@ class MainActivity : ComponentActivity() {
         val (btAt, btRaw) = Layer.lastBt()
         val syncStatus = Layer.syncStatus()
         val lastOkAt = syncStatus.optLong("lastOkAt", 0L)
-        val syncErrorRaw = syncStatus.optString("error").takeIf { !syncStatus.isNull("error") && it.isNotEmpty() }
+        val error = HomeModel.humanizeSyncError(syncStatus.optString("error").takeIf { !syncStatus.isNull("error") && it.isNotEmpty() })
+        return HomeState(
+            phase = if (lastOkAt > 0L || Layer.isOpen) HomePhase.Ready
+            else HomePhase.AwaitingApproval(deviceId = deviceId, addCommand = addCmd, errorSummary = error),
+            deviceName = Build.MODEL,
+            deviceId = deviceId,
+            addCommand = addCmd,
+            sync = SyncUi(
+                lastSyncAt = syncAt,
+                lastOkAt = lastOkAt,
+                lastSyncRaw = syncRaw,
+                errorSummary = error,
+                lastBtAt = btAt,
+                lastBtSummary = HomeModel.humanizeBtResult(btRaw),
+            ),
+        )
+    }
 
-        // Only open/read the Go node if already open or previously synced; otherwise avoid stalling on a network dial.
-        var statusJson: JSONObject? = null
-        var openError: String? = null
-        if (Layer.isOpen || lastOkAt > 0L) {
-            runCatching { Layer.status() }
-                .onSuccess { statusJson = it }
-                .onFailure { openError = it.message ?: it.toString() }
-        }
+    private fun readAccess(): Pair<Int?, Int> = runCatching {
+        val policy = JSONObject(Layer.access.snapshot())
+        (policy.optJSONObject("namespaces")?.length() ?: 0) to (policy.optJSONArray("requests")?.length() ?: 0)
+    }.getOrDefault(null to 0)
 
-        val devices = HomeModel.parseDevices(statusJson)
-        val deviceName = statusJson?.optString("name").orEmpty().ifBlank { Build.MODEL }
-        val rosterVersion = statusJson?.optInt("roster", 0) ?: 0
-        val pendingChanges = statusJson?.optInt("pending", 0) ?: 0
-        val rejectedCount = statusJson?.optJSONArray("rejected")?.length() ?: 0
+    private fun readTestRecords(): List<TestRecordUi> = runCatching {
+        val n = Layer.node()
+        val ids = JSONArray(n.iDs("test.ping"))
+        (0 until ids.length()).mapNotNull { i ->
+            val id = ids.getString(i)
+            val rec = runCatching { JSONObject(n.get("test.ping", id)) }.getOrNull() ?: return@mapNotNull null
+            TestRecordUi(id = id, atMs = rec.optLong("at", 0L), model = rec.optString("model", ""))
+        }.sortedByDescending { it.atMs }
+    }.getOrDefault(emptyList())
 
-        val nowMs = System.currentTimeMillis()
-        val waitingItems = if (statusJson != null) {
-            runCatching { Waiting.load(app, nowMs) }.getOrDefault(emptyList())
-        } else {
-            emptyList()
-        }
-        val waitingUi = HomeModel.mapWaiting(waitingItems, nowMs, ::formatRelativeTime)
-
-        val accessSummary = runCatching {
-            val policy = JSONObject(Layer.access.snapshot())
-            val appsCount = (policy.optJSONObject("namespaces")?.length() ?: 0)
-            val reqCount = policy.optJSONArray("requests")?.length() ?: 0
-            appsCount to reqCount
-        }.getOrNull()
-
-        // Cache non-secret AI model & grant summary off-main (NEVER call listAccounts(), which decrypts secrets).
+    /** Model and grant summary for feedback reports only (never listAccounts(), which decrypts secrets). */
+    private fun readAiSummary(app: android.content.Context) {
         runCatching {
-            val infStore = InferenceStore(app)
+            val infStore = InferenceStore.shared(app)
             val dlStates = infStore.listDownloadStates()
             cachedAiModels = ModelCatalog.ALL_MODELS.joinToString(",") { spec ->
                 val st = when {
@@ -292,56 +354,6 @@ class MainActivity : ComponentActivity() {
                 "$appShort:$flags"
             }
         }
-
-        val testRecords = if (statusJson != null) {
-            runCatching {
-                val n = Layer.node()
-                val ids = JSONArray(n.iDs("test.ping"))
-                (0 until ids.length()).mapNotNull { i ->
-                    val id = ids.getString(i)
-                    val rec = runCatching { JSONObject(n.get("test.ping", id)) }.getOrNull() ?: return@mapNotNull null
-                    TestRecordUi(
-                        id = id,
-                        atMs = rec.optLong("at", 0L),
-                        model = rec.optString("model", ""),
-                    )
-                }.sortedByDescending { it.atMs }
-            }.getOrDefault(emptyList())
-        } else {
-            emptyList()
-        }
-
-        val phase = when {
-            statusJson != null || lastOkAt > 0L -> HomePhase.Ready
-            else -> HomePhase.AwaitingApproval(
-                deviceId = deviceId,
-                addCommand = addCmd,
-                errorSummary = HomeModel.humanizeSyncError(openError ?: syncErrorRaw),
-            )
-        }
-
-        return HomeState(
-            phase = phase,
-            deviceName = deviceName,
-            deviceId = deviceId,
-            rosterVersion = rosterVersion,
-            addCommand = addCmd,
-            sync = SyncUi(
-                lastSyncAt = syncAt,
-                lastOkAt = lastOkAt,
-                lastSyncRaw = syncRaw,
-                errorSummary = HomeModel.humanizeSyncError(syncErrorRaw ?: openError),
-                pendingChanges = pendingChanges,
-                rejectedSegments = rejectedCount,
-                lastBtAt = btAt,
-                lastBtSummary = HomeModel.humanizeBtResult(btRaw),
-            ),
-            waiting = waitingUi,
-            devices = devices,
-            accessAppCount = accessSummary?.first,
-            accessRequestCount = accessSummary?.second ?: 0,
-            testRecords = testRecords,
-        )
     }
 
     private fun triggerSync() = triggerSync(silent = false)
