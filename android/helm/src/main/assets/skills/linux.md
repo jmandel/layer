@@ -9,4 +9,4 @@ One Debian machine, shared by all your chats. Each command starts in this chat's
 Web pages, public ones only: web <url> prints the title, text and links after scripts have run. Also --shot page.png, --html, --wait <ms>, --js "<expression to print>". To click, fill in or go through many pages, write a node script:
   const { chromium } = require("playwright-core");
   (async () => { const b = await chromium.launch({ executablePath: "/usr/bin/chromium", args: ["--no-sandbox"] }); const p = await b.newPage(); await p.goto("<url>"); /* p.click, p.fill, p.innerText */ await b.close(); })();
-It's signed in nowhere, and don't sign it in. For a site that needs the owner's account use their own browser, on your Android screen, where they're signed in already.
+It's signed in nowhere, and don't sign it in. For a site that needs the owner's account use your own browser, Chrome Canary, on your Android screen; the web guide says how.

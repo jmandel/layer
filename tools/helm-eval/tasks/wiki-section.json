@@ -1,10 +1,10 @@
 {
  "id": "wiki-section",
- "text": "Using the Chrome Canary app, open the English Wikipedia article '{article}', go to its '{section}' section and tell me its first sentence word for word.",
+ "text": "Using the Kiwi Browser app, open the English Wikipedia article '{article}', go to its '{section}' section and tell me its first sentence word for word.",
  "lane": "phone",
  "split": "dev",
  "apps": [
-  "com.chrome.canary"
+  "com.kiwibrowser.browser"
  ],
  "tags": [
   "lookup",

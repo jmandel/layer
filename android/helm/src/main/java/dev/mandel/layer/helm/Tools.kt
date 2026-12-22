@@ -97,7 +97,7 @@ learn("name", "text") keeps something you worked out as a guide: its first line 
         val ways = listOfNotNull(
             if (commands) "The phone itself (settings, battery, storage, notifications, calendar, files), and anything to count or compare: sh." else null,
             if (commands && functions.isNotEmpty()) "Something in an app that has functions of its own ($functions): call them; the app-functions guide shows how." else null,
-            if (screens) "What only the app can show or do, or a site that needs the owner's sign-in: ui. Slower, so open a link straight to the right page when there is one." else null,
+            if (screens) "What only the app can show or do, or a site that needs the owner's sign-in (in Chrome Canary; see the web guide): ui. Slower, so open a link straight to the right page when there is one." else null,
             if (linux) "Documents, spreadsheets, media, code, or serious data work: linux. Fetch what it needs from the phone, work there, bring back the result." else null,
             listOfNotNull(
                 if (commands) "http" else null,

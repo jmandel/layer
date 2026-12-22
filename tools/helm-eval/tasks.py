@@ -2,7 +2,8 @@
 import glob, hashlib, json, os, re
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-OWNERS_CHROME = "com.android.chrome"
+# The owner's own browser, and the one they sign in for Helm.
+SIGNED_IN = {"com.android.chrome", "com.chrome.canary"}
 KINDS = {"state", "screen", "saved", "answer", "program", "fact", "judge"}
 FIELDS = {"id", "text", "lane", "apps", "tags", "split", "params", "setup", "teardown", "restore", "files", "check", "limit"}
 OURS = r"/sdcard/Download/helm-eval-[\w.-]+"
@@ -24,8 +25,8 @@ def problems(t):
         if len(KINDS & set(c)) != 1:
             bad.append(f"a check needs exactly one of {sorted(KINDS)}: {c}")
     if t["lane"] == "phone":
-        if OWNERS_CHROME in t["apps"]:
-            bad.append("phone tasks never use the owner's Chrome; use com.chrome.canary")
+        if SIGNED_IN & set(t["apps"]):
+            bad.append("phone tasks never use a browser with the owner's sign-ins; use com.kiwibrowser.browser")
         if "{page}" in json.dumps(t) or "10.0.2.2" in json.dumps(t):
             bad.append("local pages are for the emulator only")
         for k in ("setup", "teardown", "restore"):

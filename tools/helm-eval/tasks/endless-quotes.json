@@ -1,10 +1,10 @@
 {
  "id": "endless-quotes",
- "text": "Using the Chrome Canary app, open quotes.toscrape.com/scroll, a page that loads more as you scroll. How many of its quotes are by {author}? Give the number and each quote in full.",
+ "text": "Using the Kiwi Browser app, open quotes.toscrape.com/scroll, a page that loads more as you scroll. How many of its quotes are by {author}? Give the number and each quote in full.",
  "lane": "phone",
  "split": "heldout",
  "apps": [
-  "com.chrome.canary"
+  "com.kiwibrowser.browser"
  ],
  "tags": [
   "web",

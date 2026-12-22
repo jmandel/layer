@@ -1,10 +1,10 @@
 {
  "id": "books-to-csv",
- "text": "Using the Chrome Canary app, look at the {category} category on books.toscrape.com. Then use Linux to make a CSV file with a header and the columns title and price, the price as a number only, cheapest first, with every book in that category under its full title. Save it as {file} and tell me what all of them cost together.",
+ "text": "Using the Kiwi Browser app, look at the {category} category on books.toscrape.com. Then use Linux to make a CSV file with a header and the columns title and price, the price as a number only, cheapest first, with every book in that category under its full title. Save it as {file} and tell me what all of them cost together.",
  "lane": "phone",
  "split": "heldout",
  "apps": [
-  "com.chrome.canary",
+  "com.kiwibrowser.browser",
   "linux"
  ],
  "tags": [

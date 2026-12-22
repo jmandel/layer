@@ -16,4 +16,4 @@ Working through an app's screens when it isn't going smoothly: links that don't 
 - A tap did nothing: ui.look(). A pop-up may cover the page, or what you want is only drawn: ui.tap(px, py).
 - Before you send, book, buy or post, read the final screen back and check names, dates, times, amounts and recipients against the goal. Afterwards, find the confirmation before you report success.
 - Stuck on a sign-in, a CAPTCHA or a fingerprint? Reply with what you need. The owner can tap the live screen and do it, then you go on.
-- To give the owner a link to something, open its page and use Share: the link is in the share sheet, or Copy link puts it in a text field you can paste into. In Chrome, tap the address bar and read it. Never build one from memory.
+- To give the owner a link to something, open its page and use Share: the link is in the share sheet, or Copy link puts it in a text field you can paste into. In a browser, tap the address bar and read it. Never build one from memory.
