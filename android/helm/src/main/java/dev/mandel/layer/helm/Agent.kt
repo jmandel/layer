@@ -70,6 +70,7 @@ class Agent(private val app: Context) {
     private val sync = Sync(app, chats, skills)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val inference = LayerInference(app)
+    val linux = Linux(app)
     private val prefs = app.getSharedPreferences("helm", Context.MODE_PRIVATE)
 
     private val _list = MutableStateFlow<List<Chat>?>(null)
@@ -147,6 +148,11 @@ class Agent(private val app: Context) {
 
     // ---- tools ----
 
+    /** What this phone hasn't got. */
+    private fun missing(): Set<Tools.Group> = if (linux.ready.value) emptySet() else setOf(Tools.Group.LINUX)
+
+    private fun without(id: String) = chat(id)?.off.orEmpty() + missing()
+
     private val _off = MutableStateFlow(Tools.Group.entries.filter { it.name in prefs.getStringSet("off", emptySet()).orEmpty() }.toSet())
     /** What new chats start without. */
     val off: StateFlow<Set<Tools.Group>> = _off.asStateFlow()
@@ -220,6 +226,7 @@ class Agent(private val app: Context) {
         val c = from.branch(entryId)
         _list.update { listOf(c) + it.orEmpty() }
         chats.save(c)
+        if (from.entries.any { it.tool?.name == "linux" }) scope.launch { linux.copy(chatId, c.id) }
         return c.id
     }
 
@@ -232,6 +239,7 @@ class Agent(private val app: Context) {
             val elsewhere = _list.value.orEmpty().flatMap { o -> o.entries.map { it.id } }.toSet()
             c?.let { chats.delete(it.copy(entries = it.entries.filter { e -> e.id !in elsewhere })) }
             sync.deleted(Sync.CHAT, id)
+            if (c?.entries?.any { it.tool?.name == "linux" } == true) linux.drop(id)
             syncNow()
         }
     }
@@ -256,6 +264,7 @@ class Agent(private val app: Context) {
     fun stop(id: String) {
         val job = jobs[id] ?: return
         scope.launch { runCatching { Phone.server.value?.stopRun(id) } }
+        scope.launch { linux.stop(id) }
         job.cancel()
     }
 
@@ -314,12 +323,14 @@ class Agent(private val app: Context) {
 
     private suspend fun run(id: String) {
         val server = if (Phone.connect(app)) Phone.server.value else null
+        if (server != null) linux.refresh()
         // Asked for each turn, since the owner can change the model or the tools midway.
         fun system() = Tools.system(
-            skills = skills.index(),
+            skills = skills.index(if (Tools.Group.LINUX in without(id)) setOf("linux") else emptySet()),
             notes = chats.notes(),
             device = "${Build.MODEL}, Android ${Build.VERSION.RELEASE}",
             off = chat(id)?.off.orEmpty(),
+            missing = missing(),
         ) + (if (chat(id)?.model?.onPhone == true) Tools.SMALL_MODEL else "") + if (server == null) "\n\nPhone control is off right now, so you have no tools. If the goal needs the phone, say that control needs starting." else ""
 
         var lastDid = ""
@@ -398,7 +409,8 @@ class Agent(private val app: Context) {
             else -> ". Shown here"
         }
         val text = if (a.isText && a.size <= INLINE_TEXT) runCatching { ":\n" + f.readText() }.getOrDefault("") else ""
-        "\n\n(Attached: ${a.name}, ${a.mime}, ${Attached.sizeText(a.size)}, saved for your tools as ${a.path}$shown)$text"
+        val places = a.path + if (linux.ready.value) ", in Linux /${a.inShell}" else ""
+        "\n\n(Attached: ${a.name}, ${a.mime}, ${Attached.sizeText(a.size)}, saved for your tools as $places$shown)$text"
     }
 
     /** Adds what the owner said meanwhile. False if there was nothing. */
@@ -446,7 +458,7 @@ class Agent(private val app: Context) {
         for (attempt in 0..2) {
             val before = chat(id) ?: return emptyList()
             val (messages, pictures) = messages(before)
-            val asked = Conversation(system, messages + listOfNotNull(nudge?.let { ChatMessage.User(it) }), if (tools) Tools.offered(before.off) else emptyList())
+            val asked = Conversation(system, messages + listOfNotNull(nudge?.let { ChatMessage.User(it) }), if (tools) Tools.offered(without(id)) else emptyList())
             val open = LinkedHashMap<String, String>() // call id → entry id
             var talking: String? = null
             var talkingAs: Entry.Kind? = null
@@ -641,6 +653,13 @@ class Agent(private val app: Context) {
                 tool(id, e.id) { it.copy(picture = true) }
                 "The picture follows."
             } ?: none
+            "linux" -> {
+                handOverToLinux(id)
+                val limit = a.optInt("seconds", 60).coerceIn(1, 3600)
+                stream(id, e.id, linux.run(id, a.optString("command"), limit), limit)
+            }
+            "linux_copy" -> copyFile(id, server, a.optString("from").trim(), a.optString("to").trim())
+            "linux_keep" -> linux.keep(id).let { if (it.isEmpty()) "Kept. New chats start with it." else "error: $it" }
             "apps" -> Apps.find(app, a.optString("query")).joinToString("\n").ifEmpty { "No app matches." }
             "skill" -> skills.read(a.optString("name")) ?: "error: there's no guide called ${a.optString("name")}"
             "save_skill" -> skills.save(a.optString("name"), a.optString("text"))
@@ -650,10 +669,43 @@ class Agent(private val app: Context) {
     }
 
     /** Runs a script, showing its output as it comes. */
-    private suspend fun shell(id: String, entry: String, server: IHelmServer, command: String, seconds: Int): String {
-        val out = StringBuilder()
+    private suspend fun shell(id: String, entry: String, server: IHelmServer, command: String, seconds: Int): String =
         // In a subshell, so a script that exits still reports how.
-        val fd = server.shellStream(id, "(\n$command\n)\nprintf '\\036%d' $?", seconds * 1000)
+        stream(id, entry, server.shellStream(id, "(\n$command\n)\nprintf '\\036%d' $?", seconds * 1000), seconds)
+
+    private val inLinux = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
+    /** Puts the chat's files where its Linux can reach them, the first time it's used. */
+    private suspend fun handOverToLinux(id: String) {
+        for (a in chat(id)?.path.orEmpty().flatMap { it.files }) {
+            val f = chats.attachment(a.id)
+            if ("$id ${a.id}" in inLinux || !f.exists()) continue
+            linux.put(id, f, "/" + a.inShell)
+            inLinux += "$id ${a.id}"
+        }
+    }
+
+    private suspend fun copyFile(id: String, server: IHelmServer, from: String, to: String): String {
+        fun String.inLinux() = removePrefix("linux:").takeIf { it != this }
+        fun quoted(s: String) = "'" + s.replace("'", "'\\''") + "'"
+        val source = from.inLinux()
+        val target = to.inLinux()
+        if ((source == null) == (target == null)) return "error: write exactly one side as linux:/path"
+        if (target != null) {
+            val size = server.shell(null, "stat -Lc %s " + quoted(from), 10_000).trim().toLongOrNull() ?: return "error: can't read $from"
+            linux.put(id, server.shellStream(id, "cat " + quoted(from), 600_000), size, if (target.endsWith("/")) target + from.substringAfterLast('/') else target)
+        } else {
+            val path = if (to.endsWith("/")) to + source!!.substringAfterLast('/') else to
+            val r = linux.get(id, source!!).use { server.writeFile(path, it) }
+            if (r != "ok") return r
+            server.shell(null, "content call --uri content://media --method scan_file --arg " + quoted(path) + " >/dev/null 2>&1", 10_000)
+        }
+        return "Copied."
+    }
+
+    /** Reads what a command prints, showing it as it comes. */
+    private suspend fun stream(id: String, entry: String, fd: ParcelFileDescriptor, seconds: Int): String {
+        val out = StringBuilder()
         ParcelFileDescriptor.AutoCloseInputStream(fd).use { input ->
             val buf = ByteArray(16 * 1024)
             val bytes = java.io.ByteArrayOutputStream()

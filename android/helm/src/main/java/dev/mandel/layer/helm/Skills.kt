@@ -20,7 +20,8 @@ class Skills(private val ctx: Context) {
         return (built + own).sortedBy { it.name }
     }
 
-    fun index(): String = all().joinToString("\n") { "- ${it.name}: ${it.about}" }
+    /** [without]: guides to something this chat can't use. */
+    fun index(without: Set<String> = emptySet()): String = all().filter { it.name !in without }.joinToString("\n") { "- ${it.name}: ${it.about}" }
 
     fun read(name: String): String? {
         val n = clean(name)

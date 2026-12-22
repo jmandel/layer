@@ -32,6 +32,10 @@
 -keep class dev.mandel.layer.feedback.FeedbackActivity { *; }
 -keep class dev.mandel.layer.feedback.FeedbackTileService { *; }
 
+# Started by name with app_process, as the shell user.
+-keep class dev.mandel.layer.linux.LinuxServer { *; }
+-keep class dev.mandel.layer.client.linux.** { *; }
+
 # Shared inference AIDL interfaces & stubs.
 -keep class dev.mandel.layer.client.inference.ILayerInference { *; }
 -keep class dev.mandel.layer.client.inference.ILayerInference$** { *; }

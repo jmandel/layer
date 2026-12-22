@@ -11,9 +11,6 @@ import android.os.CancellationSignal
 import android.os.IBinder
 import androidx.activity.ComponentActivity
 import dev.mandel.layer.client.shell.ILayerShell
-import org.json.JSONObject
-import java.io.BufferedInputStream
-import java.io.DataInputStream
 
 /**
  * Lends the uid 2000 helper to Helm (`dev.mandel.layer.helm`) and nobody else,
@@ -39,21 +36,7 @@ class ShellService : Service() {
 
         override fun start(command: String): Boolean {
             if (state() != ILayerShell.READY) return false
-            val port = HelperBootstrap.savedPort(this@ShellService)
-            val token = HelperBootstrap.token(this@ShellService)
-            return runCatching {
-                HelperBootstrap.openAuthenticatedSocket(port, token, readTimeoutMs = 10_000).use { s ->
-                    val req = JSONObject().put("op", "exec").put("command", command).toString()
-                    DoorFrame.write(s.getOutputStream(), DoorFrame(DoorFrame.TYPE_REQ_OPEN, 1, req.toByteArray()))
-                    DoorFrame.write(s.getOutputStream(), DoorFrame(DoorFrame.TYPE_STDIN_EOF, 1))
-                    val inp = DataInputStream(BufferedInputStream(s.getInputStream()))
-                    while (true) {
-                        val f = DoorFrame.read(inp)
-                        if (f.type == DoorFrame.TYPE_CLOSE) return@use JSONObject(String(f.payload)).optInt("exit", 1) == 0
-                    }
-                    @Suppress("UNREACHABLE_CODE") false
-                }
-            }.getOrDefault(false)
+            return HelperBootstrap.start(this@ShellService, command)
         }
     }
 

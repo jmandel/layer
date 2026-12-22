@@ -192,6 +192,21 @@ object HelperBootstrap {
         }
     }
 
+    /** Runs a command as the shell user and waits for it. It must detach whatever should go on running. */
+    fun start(ctx: Context, command: String): Boolean = runCatching {
+        openAuthenticatedSocket(savedPort(ctx), token(ctx), readTimeoutMs = 20_000).use { s ->
+            val req = JSONObject().put("op", "exec").put("command", command).toString()
+            DoorFrame.write(s.getOutputStream(), DoorFrame(DoorFrame.TYPE_REQ_OPEN, 1, req.toByteArray()))
+            DoorFrame.write(s.getOutputStream(), DoorFrame(DoorFrame.TYPE_STDIN_EOF, 1))
+            val inp = DataInputStream(BufferedInputStream(s.getInputStream()))
+            while (true) {
+                val f = DoorFrame.read(inp)
+                if (f.type == DoorFrame.TYPE_CLOSE) return@use JSONObject(String(f.payload)).optInt("exit", 1) == 0
+            }
+            @Suppress("UNREACHABLE_CODE") false
+        }
+    }.getOrDefault(false)
+
     /** Sends clean shutdown to the running local helper (if any). */
     fun stopHelper(ctx: Context) {
         val port = savedPort(ctx)

@@ -37,6 +37,18 @@ object Tools {
             ABOUT, P("code", "string", "The program."), P("seconds", "integer", "Time limit. 60 if left out, 600 at most.", false),
         ),
         def(
+            "linux",
+            """Runs a bash script as root in this chat's own Debian machine, and returns its output. For real software: Python with pandas, ffmpeg, git,
+            compilers, a scriptable browser, anything apt or pip can install. Private to the chat and kept between calls. It can't see the phone or
+            its files; use linux_copy. Output is cut at 12,000 characters.""",
+            ABOUT, P("command", "string", "The script."), P("seconds", "integer", "Time limit. 60 if left out, 3600 at most.", false),
+        ),
+        def(
+            "linux_copy", "Copies a file between the phone and Linux. Write the Linux side as linux:/path.",
+            P("from", "string", "The file. Like: /sdcard/Download/a.pdf"), P("to", "string", "Where to. Like: linux:/work/a.pdf"),
+        ),
+        def("linux_keep", "Makes what you installed in Linux part of every later chat's. For tools worth having every time.", ABOUT),
+        def(
             "open", """Opens an app or a link on your own hidden screen, and returns what's on it: numbered controls you can use, and plain text. Numbers
             change with every step, so use the latest. When you're sure of several steps, such as filling in a form, call them together.""",
             P("target", "string", "An app's name or package, or a URL."), P("app", "string", "For a URL: the package to open it in.", false),
@@ -66,14 +78,15 @@ object Tools {
     /** What the owner can turn off in a chat. */
     enum class Group(val label: String, val about: String, val tools: Set<String>) {
         COMMANDS("Commands", "Settings, files, data, scripts and web pages", setOf("shell", "js")),
+        LINUX("Linux", "Python, documents, media, code and a scriptable browser, on a private machine", setOf("linux", "linux_copy", "linux_keep")),
         SCREENS("App screens", "Opening and using apps on a hidden screen", setOf("open", "tap", "type", "scroll", "back", "see", "look", "wait")),
         MEMORY("Memory", "Saving facts about you and new skills", setOf("save_skill", "note")),
     }
 
     /** Guides and finding apps come with whichever way of working is left on. */
-    fun offered(off: Set<Group>): List<ToolDef> {
+    fun offered(off: Set<Group>): List<ToolDef> { // [off] includes what this phone hasn't got
         val gone = off.flatMap { it.tools }.toSet()
-        val works = Group.COMMANDS !in off || Group.SCREENS !in off
+        val works = off.size < Group.entries.size && !(Group.entries.toSet() - off).all { it == Group.MEMORY }
         return all.filter { it.name !in gone && (works || it.name !in setOf("skill", "apps")) }
     }
 
@@ -81,7 +94,7 @@ object Tools {
     val SCREEN = setOf("open", "tap", "type", "scroll", "back", "see", "wait")
 
     /** Tools that may run at the same time as each other. */
-    val PARALLEL = setOf("shell", "js", "skill", "apps")
+    val PARALLEL = setOf("shell", "js", "skill", "apps", "linux")
 
     /** A string value from a call's JSON, even while it's still being written. */
     fun partial(args: String, key: String): String {
@@ -109,6 +122,9 @@ object Tools {
             "see" -> "Read the screen"
             "look" -> "Look at the screen"
             "wait" -> "Wait ${number(a, "seconds") ?: ""} s"
+            "linux" -> partial(a, "about").ifEmpty { "Working in Linux" }
+            "linux_copy" -> partial(a, "to").let { to -> "Copy ${partial(a, "from").substringAfterLast('/')} ${if (to.startsWith("linux:")) "into Linux" else "to the phone"}" }
+            "linux_keep" -> partial(a, "about").ifEmpty { "Keep this for later chats" }
             "apps" -> partial(a, "query").let { if (it.isEmpty()) "List the apps" else "Find the app “${it.take(40)}”" }
             "skill" -> "Read the ${partial(a, "name").replace('-', ' ')} guide"
             "save_skill" -> "Learn: ${partial(a, "name").replace('-', ' ')}"
@@ -119,7 +135,7 @@ object Tools {
 
     /** The part of a call worth reading in full: the script, or the arguments. */
     fun body(t: ToolRun): String = when (t.name) {
-        "shell" -> partial(t.args, "command")
+        "shell", "linux" -> partial(t.args, "command")
         "js" -> partial(t.args, "code")
         "save_skill" -> partial(t.args, "text")
         else -> ""
@@ -132,14 +148,20 @@ object Tools {
      * What every request carries. It holds only what shapes every job; how to
      * do a particular one is in the guides, and installed apps are looked up.
      */
-    fun system(skills: String, notes: List<String>, device: String, off: Set<Group> = emptySet()): String {
+    fun system(skills: String, notes: List<String>, device: String, off: Set<Group> = emptySet(), missing: Set<Group> = emptySet()): String {
         val commands = Group.COMMANDS !in off
         val screens = Group.SCREENS !in off
+        val linux = Group.LINUX !in off && Group.LINUX !in missing
         val ways = listOfNotNull(
             if (commands) "The phone itself (settings, battery, storage, notifications, calendar, files) and anything to count, compare or do many times: shell or js. One good script beats ten small commands." else null,
             if (commands) "Something in an app: ask for the app's own functions first; the app-functions guide shows how." else null,
             if (screens) "What only the app can show or do, or a site that needs the owner's sign-in: its screens. Slower, so open a link straight to the right page when there is one." else null,
-            if (commands) "Reading a public web page: http() in js." + (if (screens) " Use a browser screen only if the page comes back empty or needs clicking." else "") else null,
+            if (linux) "Documents, spreadsheets, media, code, or serious data work: linux. Fetch what it needs from the phone, work there, bring back the result." else null,
+            listOfNotNull(
+                if (commands) "http() in js" else null,
+                if (linux) "web in linux when the page needs scripts or clicking" else null,
+                if (screens && !linux) "a browser screen when the page needs scripts or clicking" else null,
+            ).takeIf { it.isNotEmpty() }?.let { "Public web pages: " + it.joinToString("; ") + "." },
         )
         return """
 You are Helm, an agent that works on the owner's Android phone and finishes what they ask. The owner keeps using their own screen meanwhile; yours is hidden.

@@ -833,7 +833,8 @@ private fun AddSheet(onDismiss: () -> Unit, onPick: (Pick) -> Unit) = androidx.c
 @Composable
 private fun ToolSheet(off: Set<Tools.Group>, onDismiss: () -> Unit, onAllow: (Tools.Group, Boolean) -> Unit) = androidx.compose.material3.ModalBottomSheet(onDismiss) {
     Column(Modifier.navigationBarsPadding().padding(bottom = 8.dp)) {
-        for (g in Tools.Group.entries) Row(
+        val linux by LocalContext.current.agent.linux.ready.collectAsState()
+        for (g in Tools.Group.entries) if (g != Tools.Group.LINUX || linux) Row(
             Modifier.fillMaxWidth().toggleable(g !in off, role = Role.Switch) { onAllow(g, it) }.heightIn(min = 64.dp).padding(horizontal = 24.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp),
         ) {

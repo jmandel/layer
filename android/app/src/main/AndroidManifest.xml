@@ -186,6 +186,18 @@
             android:exported="true"
             android:permission="dev.mandel.layer.ACCESS" />
 
+        <!-- The phone's Linux, for apps the owner allowed. -->
+        <service
+            android:name=".linux.LinuxService"
+            android:exported="true"
+            android:permission="dev.mandel.layer.ACCESS" />
+
+        <!-- Exported for the shell user, who can't hold a permission of ours; the provider checks the caller's uid. -->
+        <provider
+            android:name=".linux.LinuxProvider"
+            android:authorities="dev.mandel.layer.linux"
+            android:exported="true" />
+
         <activity
             android:name=".remote.ShellAccessActivity"
             android:exported="true"

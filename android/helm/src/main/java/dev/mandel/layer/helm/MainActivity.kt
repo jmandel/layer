@@ -231,7 +231,7 @@ class MainActivity : HelmActivity() {
         showing = chat
         agent.refreshModels()
         agent.syncNow()
-        lifecycleScope.launch { Phone.connect(this@MainActivity) }
+        lifecycleScope.launch { if (Phone.connect(this@MainActivity)) agent.linux.refresh() }
     }
 
     override fun onPause() {
