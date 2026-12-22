@@ -440,6 +440,8 @@ private fun ChatPane(
     var rewriting by rememberSaveable(chat.id) { mutableStateOf<String?>(null) }
     val path = chat.path
     val idle = run == null
+    // Of steps asked for together, the one being done now. Only it moves.
+    val current = if (idle) null else (path.lastOrNull { it.tool?.state == ToolRun.State.RUNNING } ?: path.lastOrNull { it.tool?.state == ToolRun.State.FORMING })?.id
     val lastQuestion = path.indexOfLast { it.kind == Entry.Kind.OWNER }
 
     // Stay with the newest line while it grows, unless the owner has scrolled up to read.
@@ -481,7 +483,7 @@ private fun ChatPane(
                             } else Asked(e, idle, onCopy = { host.copy(e.text) }) { rewriting = e.id }
                             Entry.Kind.THINKING -> Thought(e.text, live = run != null && next == null)
                             Entry.Kind.SAY -> SelectionContainer { Markdown(e.text, Modifier.padding(vertical = 8.dp).widthIn(max = 600.dp)) }
-                            Entry.Kind.TOOL -> ToolRow(agent, chat, e)
+                            Entry.Kind.TOOL -> ToolRow(agent, chat, e, e.id == current)
                             Entry.Kind.PROBLEM -> Text(e.text, Modifier.padding(vertical = 8.dp), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.error)
                         }
                         // Alternatives sit where the branches part: on the owner's message, or at the end of the answer they belong to.
@@ -633,7 +635,7 @@ private fun Thought(text: String, live: Boolean) {
 
 /** One tool call: what it's for, the code as it's written, its output as it comes, and all of it on a tap. */
 @Composable
-private fun ToolRow(agent: Agent, chat: Chat, e: Entry) {
+private fun ToolRow(agent: Agent, chat: Chat, e: Entry, current: Boolean) {
     val t = e.tool ?: return
     var open by rememberSaveable(e.id) { mutableStateOf(false) }
     val body = remember(t.args) { Tools.body(t) }
@@ -648,7 +650,7 @@ private fun ToolRow(agent: Agent, chat: Chat, e: Entry) {
     Column(Modifier.fillMaxWidth().clickable { open = !open }) {
         StepLine(
             icon, remember(t.args, t.name, chat.leaf) { agent.titleOf(chat, t) },
-            when { t.state == ToolRun.State.FAILED -> Tone.FAILED; busy -> Tone.NOW; else -> Tone.PAST },
+            when { t.state == ToolRun.State.FAILED -> Tone.FAILED; current || t.state == ToolRun.State.RUNNING -> Tone.NOW; else -> Tone.PAST },
             note = when {
                 t.state == ToolRun.State.FAILED -> t.output.removePrefix("error: ").lineSequence().firstOrNull()?.take(120) ?: "Didn't finish"
                 busy || open || t.name in Tools.SCREEN || t.name == "skill" -> null
@@ -671,7 +673,7 @@ private fun ToolRow(agent: Agent, chat: Chat, e: Entry) {
             val picture by produceState<ImageBitmap?>(null, e.id) { value = withContext(Dispatchers.IO) { agent.chats.picture(e.id)?.asImageBitmap() } }
             picture?.let { Image(it, "What it saw", pad.width(if (open) 260.dp else 96.dp).clip(RoundedCornerShape(8.dp))) }
         }
-        if (busy) Hairline(pad)
+        if (current) Hairline(pad)
     }
 }
 

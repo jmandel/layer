@@ -55,7 +55,7 @@ import java.util.concurrent.TimeUnit;
  */
 @SuppressLint({"PrivateApi", "SoonBlockedPrivateApi", "BlockedPrivateApi"})
 public final class HelmServer extends IHelmServer.Stub {
-    public static final int VERSION = 4;
+    public static final int VERSION = 5;
     public static final int PORT = 28417;
     static final String PKG = "dev.mandel.layer.helm";
     static final String AUTHORITY = PKG + ".server";
@@ -744,7 +744,11 @@ public final class HelmServer extends IHelmServer.Stub {
                 field = s.items.get(item - 1);
                 if (!field.refresh() || !field.isEditable()) field = null;
             }
-            if (field == null) field = focusedField(id); // e.g. a search box that opens a new page
+            // e.g. a search box that opens a new page, which may still be on its way
+            for (int i = 0; i < 12 && field == null; i++) {
+                if (i > 0) SystemClock.sleep(250);
+                field = focusedField(id);
+            }
             boolean ok = false;
             if (field != null) {
                 Bundle b = new Bundle();
