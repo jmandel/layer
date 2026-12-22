@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Bundle
+import android.view.MotionEvent
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -35,6 +36,9 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
+import androidx.window.layout.FoldingFeature
+import androidx.window.layout.WindowInfoTracker
+import dev.mandel.layer.client.LayerSession
 import dev.mandel.layer.design.LayerTheme
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
@@ -105,21 +109,34 @@ abstract class HelmActivity : ComponentActivity() {
 class MainActivity : HelmActivity() {
     private var chat by mutableStateOf<String?>(null)
     private var draft by mutableStateOf<String?>(null)
+    private var posture by mutableStateOf(Posture())
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         chat = savedInstanceState?.getString("chat")
         if (savedInstanceState == null) take(intent)
+        session = LayerSession(this, listOf(Sync.CHAT, Sync.NOTE, Sync.SKILL)) { agent.syncNow() }
+        lifecycle.addObserver(session)
         askToNotify()
+        lifecycleScope.launch {
+            WindowInfoTracker.getOrCreate(this@MainActivity).windowLayoutInfo(this@MainActivity).collect { info ->
+                val fold = info.displayFeatures.filterIsInstance<FoldingFeature>().firstOrNull()
+                posture = Posture(tabletop = fold?.state == FoldingFeature.State.HALF_OPENED && fold.orientation == FoldingFeature.Orientation.HORIZONTAL)
+            }
+        }
         setContent {
             LayerTheme {
                 Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.surface) {
-                    HelmUi(host, chat, ::show, draft) { draft = null }
+                    HelmUi(host, posture, chat, ::show, draft) { draft = null }
                 }
             }
         }
     }
+
+    private lateinit var session: LayerSession
+
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean = super.dispatchTouchEvent(ev).also { session.active() }
 
     private fun show(id: String?) {
         chat = id
@@ -151,6 +168,7 @@ class MainActivity : HelmActivity() {
         super.onResume()
         showing = chat
         agent.refreshModels()
+        agent.syncNow()
         lifecycleScope.launch { Phone.connect(this@MainActivity) }
     }
 

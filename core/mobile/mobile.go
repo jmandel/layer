@@ -114,7 +114,7 @@ func OpenNode(home string, secret []byte, pinned string, peersCSV string) (*Node
 			return nil, fmt.Errorf("first sync (is this device added on woodear?): %w", err)
 		}
 	}
-	l, err := core.Open(d, local, pinned)
+	l, err := core.OpenVerified(d, local, pinned, filepath.Join(home, "verified"))
 	if err != nil {
 		return nil, err
 	}

@@ -3,6 +3,7 @@ package dev.mandel.layer
 import android.app.Application
 import android.os.Build
 import android.util.Log
+import kotlin.concurrent.thread
 
 class LayerApp : Application() {
     override fun onCreate() {
@@ -15,8 +16,11 @@ class LayerApp : Application() {
         // is public; it's written to files/card.txt so it can be added on
         // woodear over adb (`run-as dev.mandel.layer cat files/card.txt`).
         if (!Layer.hasDevice) Layer.createDevice(Build.MODEL)
-        runCatching { java.io.File(filesDir, "card.txt").writeText(Layer.card()) }
-            .onFailure { Log.w("Layer", "writing card", it) }
+        // Off the main thread: the first read of the card unlocks the device key.
+        thread(name = "card") {
+            runCatching { java.io.File(filesDir, "card.txt").writeText(Layer.card()) }
+                .onFailure { Log.w("Layer", "writing card", it) }
+        }
         Nightly.cancelLegacyAlarm(this)
         if (Layer.joined) {
             Layer.schedulePeriodic()

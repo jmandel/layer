@@ -56,4 +56,16 @@ class ProtocolTest {
         assertEquals(Action.Skill("battery"), t.actions[1])
         assertEquals("rail-times", Skills.clean((t.actions[2] as Action.SaveSkill).name))
     }
+
+    @Test fun twoPhonesKeepBothSetsOfLines() {
+        val shared = Entry(Entry.Kind.OWNER, "hi", at = 1)
+        val here = Chat("a", "Old", listOf(shared, Entry(Entry.Kind.STEP, "here", "did", "saw", 3)), 3)
+        val there = Chat("a", "New", listOf(shared, Entry(Entry.Kind.REPLY, "there", at = 4)), 4)
+        val m = Sync.merge(here, org.json.JSONObject(Sync.shared(there)))
+        assertEquals(listOf("hi", "here", "there"), m.entries.map { it.text })
+        assertEquals("saw", m.entries[1].result) // details stay with the phone that has them
+        assertEquals("New", m.title)
+        assertEquals(m, Sync.merge(m, org.json.JSONObject(Sync.shared(m))))
+        assertTrue("saw" !in Sync.shared(m))
+    }
 }

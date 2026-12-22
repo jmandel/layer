@@ -63,8 +63,19 @@ object Layer {
 
     private fun secret(): ByteArray = KeyWrap.unwrap(secretFile.readBytes())
 
-    fun card(): String = Mobile.deviceCard(secret())
-    fun deviceId(): String = Mobile.deviceID(secret())
+    /**
+     * This phone's public card and id. Remembered, because working them out
+     * means unlocking the device key, which can take the security chip a second.
+     */
+    fun card(): String = public("card") { Mobile.deviceCard(secret()) }
+    fun deviceId(): String = public("deviceId") { Mobile.deviceID(secret()) }
+
+    private fun public(name: String, read: () -> String): String {
+        val key = "$name@${secretFile.lastModified()}" // a new device key makes new ones
+        prefs.getString(key, null)?.let { return it }
+        return read().also { prefs.edit().putString(key, it).apply() }
+    }
+
 
     /** Apply a layer://join?pinned=..&peers=.. link (no secrets in it). */
     fun applyJoin(pinned: String, peers: String) {
@@ -78,7 +89,13 @@ object Layer {
     fun node(): Node {
         node?.let { return it }
         check(hasDevice && joined) { "set up the device and join first" }
-        return Mobile.openNode(home, secret(), pinned, peers).also { node = it }
+        val t = android.os.SystemClock.elapsedRealtime()
+        val key = secret()
+        val unlocked = android.os.SystemClock.elapsedRealtime()
+        return Mobile.openNode(home, key, pinned, peers).also {
+            node = it
+            Log.i(TAG, "store open: key ${unlocked - t} ms, read ${android.os.SystemClock.elapsedRealtime() - unlocked} ms")
+        }
     }
 
     val isOpen get() = node != null

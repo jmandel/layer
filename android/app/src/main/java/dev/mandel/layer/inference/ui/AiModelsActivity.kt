@@ -877,6 +877,7 @@ class AiModelsActivity : ComponentActivity() {
 
         private val SUITE_LABELS = linkedMapOf(
             "dev.mandel.layer.reed" to "Reed",
+            "dev.mandel.layer.helm" to "Helm",
             "dev.mandel.layer.pods" to "Pods",
             "dev.mandel.layer.totp" to "Codes",
             "dev.mandel.layer.pass" to "Pass",

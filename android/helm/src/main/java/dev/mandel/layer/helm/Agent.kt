@@ -53,6 +53,7 @@ data class ModelChoice(val label: String, val profileId: String?, val local: Boo
 class Agent(private val app: Context) {
     val chats = Chats(app)
     val skills = Skills(app)
+    private val sync = Sync(app, chats, skills)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val inference = LayerInference(app)
     private val prefs = app.getSharedPreferences("helm", Context.MODE_PRIVATE)
@@ -79,6 +80,32 @@ class Agent(private val app: Context) {
 
     init {
         scope.launch { _list.value = chats.all() }
+    }
+
+    /** Exchanges chats, notes and skills with the owner's other phone, through Layer. */
+    fun syncNow() = scope.launch {
+        _list.first { it != null }
+        if (sync.run(_runs.value.keys)) {
+            val disk = chats.all()
+            _list.update { l ->
+                // Chats being worked on here are newer in memory.
+                val live = l.orEmpty().filter { it.id in _runs.value }
+                (live + disk.filter { d -> live.none { it.id == d.id } }).sortedByDescending { it.updatedAt }
+            }
+        }
+        sync.describe()
+    }
+
+    fun forgetNote(note: String) {
+        chats.setNotes(chats.notes() - note)
+        sync.deleted(Sync.NOTE, Sync.hash(note))
+        syncNow()
+    }
+
+    fun forgetSkill(name: String) {
+        skills.delete(name)
+        sync.deleted(Sync.SKILL, name)
+        syncNow()
     }
 
     fun refreshModels() = scope.launch {
@@ -141,7 +168,11 @@ class Agent(private val app: Context) {
     fun delete(id: String) {
         stop(id)
         _list.update { l -> l?.filter { it.id != id } }
-        scope.launch { chats.delete(id) }
+        scope.launch {
+            chats.delete(id)
+            sync.deleted(Sync.CHAT, id)
+            syncNow()
+        }
     }
 
     fun setDriving(screen: Int, driving: Boolean) {
@@ -176,7 +207,10 @@ class Agent(private val app: Context) {
         _runs.update { it - id }
         // Something the owner added after the last step would otherwise be lost.
         val last = chat(id)?.entries?.lastOrNull()
-        if (last?.kind == Entry.Kind.OWNER) start(id) else RunService.finished(app, chat(id))
+        if (last?.kind == Entry.Kind.OWNER) start(id) else {
+            RunService.finished(app, chat(id))
+            syncNow()
+        }
     }
 
     // ---- one run ----

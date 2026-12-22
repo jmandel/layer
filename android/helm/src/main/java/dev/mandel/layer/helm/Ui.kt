@@ -94,8 +94,11 @@ class Host(
 
 private data class Grown(val chatId: String, val from: Rect)
 
+/** How the window is folded: [tabletop] is half open with the crease across it, so the top half stands up like a screen. */
+data class Posture(val tabletop: Boolean = false)
+
 @Composable
-fun HelmUi(host: Host, chatId: String?, onChat: (String?) -> Unit, draft: String?, onDraftUsed: () -> Unit) {
+fun HelmUi(host: Host, posture: Posture, chatId: String?, onChat: (String?) -> Unit, draft: String?, onDraftUsed: () -> Unit) {
     val agent = LocalContext.current.agent
     val runs by agent.runs.collectAsState()
     val list by agent.list.collectAsState()
@@ -103,45 +106,46 @@ fun HelmUi(host: Host, chatId: String?, onChat: (String?) -> Unit, draft: String
     var knows by rememberSaveable { mutableStateOf(false) }
     val opened by Phone.openedByOwner.collectAsState()
 
-    LaunchedEffect(opened, runs) {
-        val run = runs.values.firstOrNull { it.screen != null && it.screen == opened } ?: return@LaunchedEffect
-        Phone.openedByOwner.value = null
-        onChat(run.chatId)
-        grown = Grown(run.chatId, Rect.Zero)
-    }
-
     BoxWithConstraints(Modifier.fillMaxSize()) {
-        val gutter = screenGutter(maxWidth)
-        val wide = maxWidth >= TwoPaneMin
+        val wide = maxWidth >= TwoPaneMin && maxHeight >= 480.dp
+        val split = wide || posture.tabletop
+        val gutter = if (wide) 24.dp else screenGutter(maxWidth)
         val chat = chatId?.let { id -> list?.firstOrNull { it.id == id } }
-        if (knows && chat == null) {
-            BackHandler { knows = false }
-            Knows(gutter) { knows = false }
-        } else if (chat == null) {
-            Home(host, list, runs, gutter, onChat, { id, r -> grown = Grown(id, r) }, draft, onDraftUsed) { knows = true }
-        } else {
-            BackHandler { onChat(null) }
-            val run = runs[chat.id]
-            if (wide && run?.screen != null) {
-                Row(Modifier.fillMaxSize()) {
-                    ChatPane(host, chat, run, 16.dp, Modifier.weight(1f), showLive = false, { onChat(null) }) {}
-                    VerticalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                    Column(
-                        Modifier.weight(1f).fillMaxHeight().statusBarsPadding().navigationBarsPadding().padding(16.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                    ) {
-                        Text(
-                            if (run.driving) "You have it. Helm waits until you let go." else "Live. Touch it to take over.",
-                            style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(bottom = 12.dp),
-                        )
-                        DrivenScreen(run.screen, Modifier.weight(1f).aspectRatio(SCREEN_RATIO, matchHeightConstraintsFirst = true).clip(RoundedCornerShape(16.dp)))
-                    }
+
+        LaunchedEffect(opened, runs) {
+            val run = runs.values.firstOrNull { it.screen != null && it.screen == opened } ?: return@LaunchedEffect
+            Phone.openedByOwner.value = null
+            knows = false
+            onChat(run.chatId)
+            if (!split) grown = Grown(run.chatId, Rect.Zero)
+        }
+        LaunchedEffect(split) { if (split) grown = null }
+
+        // The conversation keeps its place on the left (or below) whatever happens on the stage.
+        val talk: @Composable (Modifier) -> Unit = { m ->
+            when {
+                chat != null -> {
+                    BackHandler { onChat(null) }
+                    ChatPane(host, chat, runs[chat.id], gutter, m, showLive = !split, { onChat(null) }) { grown = Grown(chat.id, it) }
                 }
-            } else {
-                ChatPane(host, chat, run, gutter, Modifier.fillMaxSize(), showLive = true, { onChat(null) }) { grown = Grown(chat.id, it) }
+                knows -> {
+                    BackHandler { knows = false }
+                    Knows(gutter, m) { knows = false }
+                }
+                else -> Home(host, list, runs, gutter, m, live = !split, onChat, { id, r -> grown = Grown(id, r) }, draft, onDraftUsed) { knows = true }
             }
-            LaunchedEffect(wide) { if (wide) grown = null }
+        }
+        when {
+            posture.tabletop -> Column(Modifier.fillMaxSize()) {
+                Stage(chat, list, runs, host, onChat, Modifier.weight(1f).fillMaxWidth().statusBarsPadding())
+                talk(Modifier.weight(1f).fillMaxWidth())
+            }
+            wide -> Row(Modifier.fillMaxSize()) {
+                talk(Modifier.weight(1f))
+                VerticalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                Stage(chat, list, runs, host, onChat, Modifier.weight(1f).fillMaxHeight().statusBarsPadding().navigationBarsPadding())
+            }
+            else -> talk(Modifier.fillMaxSize())
         }
         grown?.let { g ->
             val run = runs[g.chatId]
@@ -151,18 +155,109 @@ fun HelmUi(host: Host, chatId: String?, onChat: (String?) -> Unit, draft: String
     }
 }
 
+// ---- the other half of an open Fold ----
+
+/** What Helm is doing, large and live: this chat's screen, or every running job's when no chat is open. */
+@Composable
+private fun Stage(chat: Chat?, list: List<Chat>?, runs: Map<String, Run>, host: Host, onChat: (String) -> Unit, modifier: Modifier) {
+    val agent = LocalContext.current.agent
+    Box(modifier.padding(16.dp), contentAlignment = Alignment.Center) {
+        val live = if (chat != null) listOfNotNull(runs[chat.id]?.takeIf { it.screen != null })
+        else runs.values.filter { it.screen != null }.sortedBy { it.startedAt }
+        when {
+            live.isNotEmpty() -> Wall(live, list.orEmpty(), alone = chat != null, onChat)
+            chat != null && chat.hasPicture && chat.id !in runs -> {
+                val picture = rememberPicture(chat)
+                picture?.let {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Caption(if (chat.lastApp != null) "How Helm left it. Tap to open the app." else "How Helm left it.")
+                        Image(
+                            it, "The app as Helm left it",
+                            Modifier.weight(1f, fill = false).aspectRatio(SCREEN_RATIO, matchHeightConstraintsFirst = true).clip(RoundedCornerShape(16.dp))
+                                .then(chat.lastApp?.let { app -> Modifier.clickable { host.openApp(app) } } ?: Modifier),
+                        )
+                    }
+                }
+            }
+            chat != null -> Caption(if (chat.id in runs) "No app needed so far." else "")
+            else -> Ideas(Modifier.widthIn(max = 420.dp)) { onChat(agent.send(null, it)) }
+        }
+    }
+}
+
+@Composable
+private fun Caption(text: String) = Text(
+    text, Modifier.padding(bottom = 12.dp), style = MaterialTheme.typography.bodyMedium,
+    color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis,
+)
+
+@Composable
+private fun Wall(live: List<Run>, list: List<Chat>, alone: Boolean, onChat: (String) -> Unit) = BoxWithConstraints(Modifier.fillMaxSize()) {
+    // As many columns as show the screens largest.
+    val n = live.size
+    val columns = (1..n).maxByOrNull { c ->
+        val rows = (n + c - 1) / c
+        minOf(maxWidth / c, (maxHeight / rows - 44.dp) * SCREEN_RATIO)
+    } ?: 1
+    Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        for (row in live.chunked(columns)) Row(Modifier.weight(1f).fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(16.dp, Alignment.CenterHorizontally)) {
+            for (r in row) Column(Modifier.weight(1f).fillMaxHeight(), horizontalAlignment = Alignment.CenterHorizontally) {
+                val title = list.firstOrNull { it.id == r.chatId }?.title.orEmpty()
+                Text(
+                    when {
+                        r.driving -> "You have it. Helm waits until you let go."
+                        alone -> "Live. Touch it to take over."
+                        else -> title
+                    },
+                    Modifier.then(if (alone) Modifier else Modifier.clickable { onChat(r.chatId) }).padding(bottom = 12.dp),
+                    style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                )
+                Box(Modifier.weight(1f), contentAlignment = Alignment.TopCenter) {
+                    BoxWithConstraints(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
+                        DrivenScreen(r.screen!!, Modifier.aspectRatio(SCREEN_RATIO, matchHeightConstraintsFirst = maxWidth / maxHeight > SCREEN_RATIO).clip(RoundedCornerShape(16.dp)))
+                    }
+                }
+            }
+        }
+    }
+}
+
+private val IDEAS = listOf(
+    "Why did my battery drop last night? Fix it.",
+    "What's filling up my storage?",
+    "Sum up my notifications",
+    "What's on this week, and what clashes?",
+    "Which apps haven't I opened in months?",
+)
+
+@Composable
+private fun Ideas(modifier: Modifier = Modifier, onPick: (String) -> Unit) = Column(modifier) {
+    SectionTitle("Try", Modifier.padding(bottom = 4.dp))
+    for (i in IDEAS) Box(Modifier.fillMaxWidth().heightIn(min = 56.dp).clickable { onPick(i) }, contentAlignment = Alignment.CenterStart) {
+        Text(i, Modifier.padding(vertical = 8.dp), style = MaterialTheme.typography.bodyLarge)
+    }
+}
+
+@Composable
+private fun rememberPicture(chat: Chat): ImageBitmap? {
+    val agent = LocalContext.current.agent
+    return produceState<ImageBitmap?>(null, chat.id, chat.updatedAt) {
+        value = withContext(Dispatchers.IO) { agent.chats.picture(chat.id)?.asImageBitmap() }
+    }.value
+}
+
 // ---- home ----
 
 @Composable
 private fun Home(
-    host: Host, list: List<Chat>?, runs: Map<String, Run>, gutter: Dp,
+    host: Host, list: List<Chat>?, runs: Map<String, Run>, gutter: Dp, modifier: Modifier, live: Boolean,
     onChat: (String) -> Unit, onGrow: (String, Rect) -> Unit, draft: String?, onDraftUsed: () -> Unit, onKnows: () -> Unit,
 ) {
     val agent = LocalContext.current.agent
     val connected by Phone.server.collectAsState()
     val shell by LayerShell.state.collectAsState()
     val needsModel by agent.needsModelAccess.collectAsState()
-    Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().imePadding()) {
+    Column(modifier.statusBarsPadding().navigationBarsPadding().imePadding()) {
         LayerTopBar("Helm", gutter, trailing = { Menu(host, connected != null, onKnows) })
         val working = list.orEmpty().filter { it.id in runs }
         val done = list.orEmpty().filter { it.id !in runs }
@@ -181,8 +276,9 @@ private fun Home(
             }
             if (working.isNotEmpty()) {
                 item("working") { SectionTitle("Working", Modifier.padding(top = 8.dp, bottom = 4.dp)) }
-                items(working, key = { "w" + it.id }) { c -> WorkingRow(c, runs.getValue(c.id), { onChat(c.id) }) { onGrow(c.id, it) } }
+                items(working, key = { "w" + it.id }) { c -> WorkingRow(c, runs.getValue(c.id), live, { onChat(c.id) }) { onGrow(c.id, it) } }
             }
+            if (live && list?.isEmpty() == true) item("ideas") { Ideas(Modifier.padding(top = 8.dp)) { onChat(agent.send(null, it)) } }
             if (done.isNotEmpty()) {
                 item("done") { SectionTitle("Done", Modifier.padding(top = 16.dp, bottom = 4.dp)) }
                 items(done, key = { it.id }) { c -> DoneRow(c) { onChat(c.id) } }
@@ -233,11 +329,11 @@ private fun Notice(text: String, action: String?, onClick: () -> Unit) = Row(
 }
 
 @Composable
-private fun WorkingRow(c: Chat, run: Run, onClick: () -> Unit, onGrow: (Rect) -> Unit) = Row(
+private fun WorkingRow(c: Chat, run: Run, live: Boolean, onClick: () -> Unit, onGrow: (Rect) -> Unit) = Row(
     Modifier.fillMaxWidth().clickable(onClick = onClick).padding(vertical = 8.dp),
     verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp),
 ) {
-    if (run.screen != null) Miniature(run.screen, Modifier.width(72.dp), onGrow)
+    if (live && run.screen != null) Miniature(run.screen, Modifier.width(72.dp), onGrow)
     Column(Modifier.weight(1f)) {
         Text(c.title, style = MaterialTheme.typography.bodyLarge, maxLines = 2, overflow = TextOverflow.Ellipsis)
         Text(run.status, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
@@ -255,7 +351,7 @@ private fun DoneRow(c: Chat, onClick: () -> Unit) = Column(
 
 /** Notes and skills the agent has kept, each of which the owner can remove. */
 @Composable
-private fun Knows(gutter: Dp, onBack: () -> Unit) {
+private fun Knows(gutter: Dp, modifier: Modifier, onBack: () -> Unit) {
     val agent = LocalContext.current.agent
     val scope = androidx.compose.runtime.rememberCoroutineScope()
     var notes by remember { mutableStateOf<List<String>>(emptyList()) }
@@ -263,14 +359,14 @@ private fun Knows(gutter: Dp, onBack: () -> Unit) {
     suspend fun load() = withContext(Dispatchers.IO) { notes = agent.chats.notes(); skills = agent.skills.all() }
     LaunchedEffect(Unit) { load() }
     fun change(f: () -> Unit) { scope.launch { withContext(Dispatchers.IO) { f() }; load() } }
-    Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
+    Column(modifier.statusBarsPadding().navigationBarsPadding()) {
         LayerTopBar("What Helm knows", gutter, leadingIcon = LayerIcons.Back, leadingDescription = "Back", onLeadingClick = onBack)
         LazyColumn(Modifier.weight(1f), contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = gutter)) {
             if (notes.isNotEmpty()) item { SectionTitle("About you", Modifier.padding(top = 8.dp)) }
-            items(notes) { n -> KnownRow(n, null) { change { agent.chats.setNotes(agent.chats.notes() - n) } } }
+            items(notes) { n -> KnownRow(n, null) { change { agent.forgetNote(n) } } }
             val own = skills.filter { it.own }
             if (own.isNotEmpty()) item { SectionTitle("Learned", Modifier.padding(top = 16.dp)) }
-            items(own, key = { "o" + it.name }) { s -> KnownRow(s.name.replace('-', ' '), s.about) { change { agent.skills.delete(s.name) } } }
+            items(own, key = { "o" + it.name }) { s -> KnownRow(s.name.replace('-', ' '), s.about) { change { agent.forgetSkill(s.name) } } }
             item { SectionTitle("Built in", Modifier.padding(top = 16.dp)) }
             items(skills.filter { !it.own }, key = { it.name }) { s -> KnownRow(s.name.replace('-', ' '), s.about, null) }
         }
@@ -327,7 +423,7 @@ private fun ChatPane(
                     if (showLive && run.screen != null) Miniature(run.screen, Modifier.padding(top = 12.dp).width(168.dp), onGrow)
                 }
             }
-            item("left") { if (run == null) LeftBehind(host, chat) }
+            item("left") { if (run == null && showLive) LeftBehind(host, chat) }
         }
         Composer(
             host, if (run != null) "Add something" else "Ask for more", Modifier.padding(horizontal = gutter, vertical = 12.dp),
@@ -385,10 +481,7 @@ private fun ColumnScope.LeftBehindPicture(b: ImageBitmap, onClick: (() -> Unit)?
 @Composable
 private fun LeftBehind(host: Host, chat: Chat) {
     if (!chat.hasPicture) return
-    val agent = LocalContext.current.agent
-    val picture by produceState<ImageBitmap?>(null, chat.id, chat.updatedAt) {
-        value = withContext(Dispatchers.IO) { agent.chats.picture(chat.id)?.asImageBitmap() }
-    }
+    val picture = rememberPicture(chat)
     Column(Modifier.padding(vertical = 8.dp)) {
         picture?.let { LeftBehindPicture(it, chat.lastApp?.let { app -> { host.openApp(app) } }) } ?: Spacer(Modifier.height(364.dp))
     }

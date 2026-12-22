@@ -78,7 +78,10 @@ func (l *Layer) Checkpoint() error {
 	l.ckptSeq = seq
 	l.recordCkptMax(l.dev.ID(), seq)
 	l.adopt(p, covers)
-	return l.prune()
+	if err := l.prune(); err != nil {
+		return err
+	}
+	return l.saveVerified()
 }
 
 // seal signs body under a domain tag and encrypts it to every roster device.
@@ -206,6 +209,7 @@ func (l *Layer) syncCheckpoints() error {
 }
 
 func (l *Layer) adopt(p string, covers map[string]int) {
+	l.unsaved += saveEvery // a checkpoint takes as long as many segments
 	l.ckpts[p] = covers
 	for d, n := range covers {
 		if n > l.covered[d] {

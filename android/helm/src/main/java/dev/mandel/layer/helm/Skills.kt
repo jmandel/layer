@@ -35,6 +35,15 @@ class Skills(private val ctx: Context) {
         return "saved"
     }
 
+    /** The agent's own skills and when each was last changed. */
+    fun own(): Map<String, Long> = dir.listFiles { f -> f.extension == "md" }.orEmpty().associate { it.nameWithoutExtension to it.lastModified() }
+
+    fun put(name: String, text: String, at: Long) {
+        val f = File(dir, "${clean(name)}.md")
+        f.writeText(text)
+        f.setLastModified(at)
+    }
+
     fun delete(name: String) = File(dir, "${clean(name)}.md").delete()
 
     private fun asset(name: String) = ctx.assets.open("skills/$name.md").bufferedReader().use { it.readText() }

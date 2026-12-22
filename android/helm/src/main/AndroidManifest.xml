@@ -29,6 +29,10 @@
         android:supportsRtl="true"
         android:theme="@style/Helm">
 
+        <meta-data
+            android:name="dev.mandel.layer.namespaces"
+            android:value="helm.,_meta.coll/helm." />
+
         <activity
             android:name=".MainActivity"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|navigation|uiMode|density|fontScale|locale|layoutDirection"

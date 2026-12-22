@@ -1,0 +1,147 @@
+package dev.mandel.layer.helm
+
+import android.content.Context
+import dev.mandel.layer.client.LayerClient
+import org.json.JSONArray
+import org.json.JSONObject
+import java.security.MessageDigest
+
+/**
+ * Keeps chats, notes and learned skills the same on the owner's phones.
+ *
+ *   helm.chat/<id>     {title, updatedAt, entries}   what was said, and each step's one line
+ *   helm.note/<hash>   {text, at}
+ *   helm.skill/<name>  {text, at}
+ *
+ * What a step did and saw stays on the phone it ran on. Everything here is
+ * optional: without Layer, or when it's busy, Helm works from its own files.
+ */
+class Sync(ctx: Context, private val chats: Chats, private val skills: Skills) {
+    private val app = ctx.applicationContext
+    private val layer = LayerClient(app)
+    private val prefs = app.getSharedPreferences("sync", Context.MODE_PRIVATE)
+
+    /** One pass, both ways. Returns true if anything here changed. */
+    @Synchronized
+    fun run(running: Set<String>): Boolean {
+        if (!LayerClient.isAvailable(app)) return false
+        return runCatching { syncChats(running) or syncNotes() or syncSkills() }.getOrDefault(false)
+    }
+
+    fun deleted(coll: String, id: String) {
+        // Remembered until Layer has it, so the next pass doesn't bring it back.
+        prefs.edit().putStringSet("gone", gone() + "$coll/$id").apply()
+    }
+
+    private fun gone(): Set<String> = prefs.getStringSet("gone", emptySet()).orEmpty()
+
+    private fun pushDeletes(coll: String) {
+        for (g in gone().filter { it.startsWith("$coll/") }) {
+            layer.delete(coll, g.substringAfter('/'))
+            prefs.edit().putStringSet("gone", gone() - g).apply()
+        }
+    }
+
+    private fun syncChats(running: Set<String>): Boolean {
+        pushDeletes(CHAT)
+        val remote = layer.listAllPaged(CHAT)
+        val removed = layer.deleted(CHAT).associate { it.id to it.deletedAt }
+        val local = chats.all().associateBy { it.id }
+        var changed = false
+        for (c in local.values) {
+            if (c.id in running) continue
+            val r = remote.optJSONObject(c.id)
+            if (r == null) {
+                if ((removed[c.id] ?: 0) > c.updatedAt) { chats.delete(c.id); changed = true } else push(c)
+                continue
+            }
+            val merged = merge(c, r)
+            if (merged != c) { chats.save(merged); changed = true }
+            if (shared(merged) != shared(merge(empty(c.id), r))) push(merged)
+        }
+        for (id in remote.keys()) if (id !in local && id !in running) {
+            chats.save(merge(empty(id), remote.getJSONObject(id)))
+            changed = true
+        }
+        return changed
+    }
+
+    private fun push(c: Chat) = layer.set(CHAT, c.id, JSONObject(shared(c)))
+
+    private fun syncNotes(): Boolean {
+        pushDeletes(NOTE)
+        val remote = layer.listAllPaged(NOTE)
+        val removed = layer.deleted(NOTE).map { it.id }.toSet()
+        val local = chats.notes()
+        val keep = local.filter { hash(it) !in removed || remote.has(hash(it)) }
+        for (n in keep) if (!remote.has(hash(n))) layer.set(NOTE, hash(n), JSONObject().put("text", n).put("at", System.currentTimeMillis()))
+        val here = keep.map(::hash).toSet()
+        val new = remote.keys().asSequence().filter { it !in here }.map { remote.getJSONObject(it) }.sortedBy { it.optLong("at") }.map { it.optString("text") }.toList()
+        val all = (keep + new).takeLast(Chats.NOTES_MAX)
+        if (all == local) return false
+        chats.setNotes(all)
+        return true
+    }
+
+    private fun syncSkills(): Boolean {
+        pushDeletes(SKILL)
+        val remote = layer.listAllPaged(SKILL)
+        val removed = layer.deleted(SKILL).associate { it.id to it.deletedAt }
+        var changed = false
+        val own = skills.own()
+        for ((name, at) in own) {
+            val r = remote.optJSONObject(name)
+            when {
+                r == null && (removed[name] ?: 0) > at -> { skills.delete(name); changed = true }
+                r == null || r.optLong("at") < at -> layer.set(SKILL, name, JSONObject().put("text", skills.read(name)).put("at", at))
+                r.optLong("at") > at -> { skills.put(name, r.optString("text"), r.optLong("at")); changed = true }
+            }
+        }
+        for (name in remote.keys()) if (name !in own) {
+            val r = remote.getJSONObject(name)
+            skills.put(name, r.optString("text"), r.optLong("at"))
+            changed = true
+        }
+        return changed
+    }
+
+    fun describe() {
+        runCatching {
+            layer.describe(CHAT, "Helm", listOf("title"), emptyList())
+            layer.describe(SKILL, "Helm", listOf("text"), emptyList())
+        }
+    }
+
+    companion object {
+        const val CHAT = "helm.chat"
+        const val NOTE = "helm.note"
+        const val SKILL = "helm.skill"
+        private const val ENTRIES_MAX = 400
+
+        fun hash(s: String) = MessageDigest.getInstance("SHA-256").digest(s.toByteArray()).take(8).joinToString("") { "%02x".format(it) }
+
+        private fun empty(id: String) = Chat(id, "", emptyList(), 0)
+
+        /** A chat as other phones see it. */
+        fun shared(c: Chat): String = JSONArray().apply {
+            for (e in c.entries.takeLast(ENTRIES_MAX)) put(JSONObject().put("k", e.kind.name).put("t", e.text).put("at", e.at))
+        }.let { JSONObject().put("title", c.title).put("updatedAt", c.updatedAt).put("entries", it).toString() }
+
+        /** Both phones' lines, in order. A line both have keeps this phone's details. */
+        fun merge(local: Chat, remote: JSONObject): Chat {
+            val a = remote.optJSONArray("entries") ?: JSONArray()
+            val theirs = List(a.length()) { i ->
+                val o = a.getJSONObject(i)
+                Entry(Entry.Kind.valueOf(o.getString("k")), o.optString("t"), at = o.optLong("at"))
+            }
+            val have = local.entries.map { Triple(it.kind, it.text, it.at) }.toSet()
+            val all = (local.entries + theirs.filter { Triple(it.kind, it.text, it.at) !in have }).sortedBy { it.at }
+            val newer = remote.optLong("updatedAt") > local.updatedAt
+            return local.copy(
+                title = if (newer) remote.optString("title") else local.title,
+                entries = all,
+                updatedAt = maxOf(local.updatedAt, remote.optLong("updatedAt")),
+            )
+        }
+    }
+}

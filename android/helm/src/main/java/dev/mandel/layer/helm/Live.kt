@@ -154,6 +154,7 @@ fun Miniature(screen: Int, modifier: Modifier = Modifier, onOpen: (Rect) -> Unit
 @Composable
 fun Expanded(run: Run, title: String, from: Rect, onClosed: () -> Unit) {
     val screen = run.screen ?: return
+    val agent = LocalContext.current.agent
     val open = remember(screen) { Animatable(0f) }
     val scope = rememberCoroutineScope()
     var target by remember { mutableStateOf(Rect.Zero) }
@@ -183,6 +184,7 @@ fun Expanded(run: Run, title: String, from: Rect, onClosed: () -> Unit) {
                         maxLines = 1, overflow = TextOverflow.Ellipsis,
                     )
                 }
+                LayerIconButton(R.drawable.ic_helm_stop, "Stop", onClick = { agent.stop(run.chatId) })
                 LayerIconButton(LayerIcons.Close, "Shrink", onClick = ::close)
             }
             BoxWithConstraints(Modifier.weight(1f).fillMaxWidth().padding(8.dp), contentAlignment = Alignment.TopCenter) {

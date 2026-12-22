@@ -41,6 +41,9 @@ type Layer struct {
 	ownSeq  int
 	pending []Op
 
+	verifiedFile string // verified.go; "" keeps nothing
+	unsaved      int    // segments and checkpoints read or written since it was saved
+
 	// Rejected collects segments that failed verification (tampering, a
 	// removed device writing after removal, ...). They are skipped, not fatal.
 	Rejected []error
@@ -79,10 +82,8 @@ func Create(dev *Device, store Store) (*Layer, error) {
 	return Open(dev, store, dev.ID())
 }
 
-// Open joins an existing store, trusting the roster chain that starts with a
-// v1 signed by pinnedID.
-func Open(dev *Device, store Store, pinnedID string) (*Layer, error) {
-	l := &Layer{
+func newLayer(dev *Device, store Store, pinnedID string) *Layer {
+	return &Layer{
 		dev: dev, store: store, pinned: pinnedID,
 		cards: map[string]Card{}, state: newState(),
 		applied: map[string]map[int]bool{}, unreadable: map[string]map[int]bool{},
@@ -92,6 +93,12 @@ func Open(dev *Device, store Store, pinnedID string) (*Layer, error) {
 		ckptMax: map[string]int{}, dropped: map[string]bool{},
 		clock: clock{now: time.Now},
 	}
+}
+
+// Open joins an existing store, trusting the roster chain that starts with a
+// v1 signed by pinnedID.
+func Open(dev *Device, store Store, pinnedID string) (*Layer, error) {
+	l := newLayer(dev, store, pinnedID)
 	if err := l.Sync(); err != nil {
 		return nil, err
 	}
@@ -190,7 +197,13 @@ func (l *Layer) Sync() error {
 			l.markApplied(d, seq)
 		}
 	}
-	return l.prune()
+	if err := l.prune(); err != nil {
+		return err
+	}
+	if l.unsaved >= saveEvery {
+		return l.saveVerified()
+	}
+	return nil
 }
 
 func (l *Layer) syncRoster() error {
@@ -434,6 +447,7 @@ func (l *Layer) changeRoster(edit func(*Roster) error, snapshot bool) error {
 }
 
 func (l *Layer) markApplied(device string, seq int) {
+	l.unsaved++
 	if l.applied == nil {
 		l.applied = map[string]map[int]bool{}
 	}
@@ -444,6 +458,7 @@ func (l *Layer) markApplied(device string, seq int) {
 }
 
 func (l *Layer) markUnreadable(device string, seq int) {
+	l.unsaved++
 	if l.unreadable == nil {
 		l.unreadable = map[string]map[int]bool{}
 	}
