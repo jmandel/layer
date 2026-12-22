@@ -32,8 +32,9 @@ final class ClockGestures {
     private long downTime;
     private int penId;
     private boolean moved, slidingVolume, hasMovement, heardTitle, leftSlopBeforeHold;
+    private float volumeX;
     private int count, lastVolumeStep;
-    private final Runnable complete = this::complete;
+    private final Runnable complete = this::complete, held = this::startVolume;
 
     ClockGestures(Handler handler, float slop, float density, Actions actions) {
         this.handler = handler;
@@ -49,6 +50,8 @@ final class ClockGestures {
             case MotionEvent.ACTION_DOWN:
                 heardTitle = actions.touched();
                 handler.removeCallbacks(complete);
+                handler.removeCallbacks(held);
+                handler.postDelayed(held, VOLUME_HOLD_MS);
                 penId = event.getPointerId(0);
                 downX = event.getX();
                 downY = event.getY();
@@ -88,7 +91,16 @@ final class ClockGestures {
         return true;
     }
 
+    /** A finger held still changes the volume from here on, whichever way it then goes. */
+    private void startVolume() {
+        if (stroke == null || moved || hasMovement || leftSlopBeforeHold) return;
+        slidingVolume = moved = true;
+        volumeX = previousX;
+        actions.volume(0); // shows the bar
+    }
+
     private void finishStroke(MotionEvent event) {
+        handler.removeCallbacks(held);
         trackMovement(event);
         long duration = event.getEventTime() - downTime;
         if (slidingVolume || (!moved && !hasMovement && duration >= VOLUME_HOLD_MS)) {
@@ -122,7 +134,8 @@ final class ClockGestures {
         addPoints(event);
         if (!slidingVolume) return;
         float x = event.getX(event.findPointerIndex(penId));
-        int step = (int) ((x - downX) / NightSession.PX_PER_STEP);
+        // Only the sideways part of the drag counts.
+        int step = (int) ((x - volumeX) / NightSession.PX_PER_STEP);
         if (step != lastVolumeStep) {
             // Consume travel even at the volume cap, so reversing works on the next step.
             actions.volume(step - lastVolumeStep);
@@ -139,6 +152,8 @@ final class ClockGestures {
     }
 
     private void point(float x, float y, long time) {
+        // Touches can arrive before the timer does.
+        if (time - downTime >= VOLUME_HOLD_MS) startVolume();
         minY = Math.min(minY, y);
         maxY = Math.max(maxY, y);
         travelX += Math.abs(x - previousX);
@@ -152,8 +167,6 @@ final class ClockGestures {
         // stroke, or a small stroke that doubles back can start handwriting.
         if (!moved && farthest > slop && (farthest > tapRadius || elapsed > QUICK_TAP_MS
                 || farthest - distance > slop)) {
-            slidingVolume = !hasMovement && !leftSlopBeforeHold && elapsed >= VOLUME_HOLD_MS
-                    && Math.abs(dx) > Math.abs(dy);
             if (edgeDirection * dx <= Math.abs(dy)) edgeDirection = 0;
             moved = true;
         }
@@ -185,6 +198,7 @@ final class ClockGestures {
 
     void reset() {
         handler.removeCallbacks(complete);
+        handler.removeCallbacks(held);
         count = 0;
         hasMovement = false;
         ink = Ink.builder();

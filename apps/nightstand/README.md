@@ -8,8 +8,9 @@ very low volume. No buttons to press, nothing out loud, no vibration.
   with at least 15 minutes left (an in-progress one resumes), at volume 2/25.
 - **Tap** to pause or resume the same episode, including one already playing when Nightstand opens.
 - **Double-tap:** forward 30 s. **Triple-tap:** back 10 s.
-- **Hold one finger still anywhere for half a second, then slide sideways.**
-  Volume changes as you move. Right is louder and left is quieter. The default cap is 20%.
+- **Hold one finger still anywhere for half a second, then slide.**
+  The volume bar appears once you've held long enough. From there the finger can go any way:
+  only how far it moves sideways counts. Right is louder and left is quieter. The default cap is 20%.
   You can adjust the volume while a show name is being read. Spoken names use the same media volume and cap.
 - **Write a few letters of a title anywhere on the clock with one finger.** The first stroke pauses the podcast.
   Write side by side,
@@ -122,8 +123,8 @@ before raising the volume and stops on route loss. Nothing vibrates.
   playback.
 - Taps are counted by hand (GestureDetector has no triple tap). Once a stroke
   starts as handwriting, it stays handwriting through pauses and crossbars.
-  A sideways slide that begins after a stationary hold changes the volume
-  as your finger crosses each volume step.
+  A stationary hold switches the touch to volume until the finger lifts, and
+  the volume changes as its sideways distance crosses each step.
 
 Settings live in `Settings` (SharedPreferences) and are re-read each time the
 screensaver starts.
