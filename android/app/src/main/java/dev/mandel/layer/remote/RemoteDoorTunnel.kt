@@ -15,6 +15,7 @@ import java.net.URI
 import java.nio.charset.StandardCharsets
 import java.security.SecureRandom
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.net.ssl.SSLSocketFactory
@@ -113,7 +114,7 @@ class RemoteDoorTunnel(
             var lastPeerLabel = peerLabel(peerUrls.firstOrNull().orEmpty())
             var connectedOnce = false
 
-            for (rawUrl in peerUrls) {
+            for (rawUrl in answeringFirst(peerUrls)) {
                 if (stopped.get() || !isDoorStillOpen()) break
                 val label = peerLabel(rawUrl)
                 lastPeerLabel = label
@@ -151,6 +152,33 @@ class RemoteDoorTunnel(
             waitOrWake(delayMs)
         }
         onTunnelStatus(TunnelStatus.Off)
+    }
+
+    /** [urls] with the first that accepts a connection in front, so home's address isn't waited for elsewhere. */
+    private fun answeringFirst(urls: List<String>): List<String> {
+        if (urls.size < 2) return urls
+        val found = java.util.concurrent.LinkedBlockingQueue<String>()
+        val pool = Executors.newFixedThreadPool(urls.size) { r -> Thread(r, "remote-door-probe").apply { isDaemon = true } }
+        try {
+            for (u in urls) {
+                pool.execute {
+                    runCatching {
+                        val uri = URI(u.trimEnd('/'))
+                        val port = if (uri.port > 0) uri.port else if (uri.scheme.equals("https", true)) 443 else 80
+                        Socket().use { it.connect(InetSocketAddress(uri.host, port), PROBE_CONNECT_MS) }
+                        found.add(u)
+                    }
+                }
+                // Each has a head start on the next.
+                found.poll(PROBE_HEAD_START_MS, TimeUnit.MILLISECONDS)?.let { return listOf(it) + (urls - it) }
+            }
+            val first = found.poll(PROBE_CONNECT_MS.toLong(), TimeUnit.MILLISECONDS) ?: return urls
+            return listOf(first) + (urls - first)
+        } catch (_: InterruptedException) {
+            return urls
+        } finally {
+            pool.shutdownNow()
+        }
     }
 
     private fun waitOrWake(delayMs: Long) {
@@ -463,6 +491,8 @@ class RemoteDoorTunnel(
     companion object {
         const val IDLE_READ_TIMEOUT_MS = 0
         private const val CONNECT_TIMEOUT_MS = 8_000
+        private const val PROBE_CONNECT_MS = 3_000
+        private const val PROBE_HEAD_START_MS = 200L
         private const val UPGRADE_TIMEOUT_MS = 8_000
         private const val PROBE_TIMEOUT_MS = 4_000L
 

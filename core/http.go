@@ -512,34 +512,78 @@ type HTTPStore struct {
 	client *http.Client
 }
 
-// DialPeer returns the first of urls that answers a ping within 2 seconds.
+// DialPeer returns the first of urls to answer a ping. They're in order of
+// preference: each gets a short head start on the next, or none if it has
+// already failed, so an address that only works at home costs nothing away.
 func DialPeer(dev *Device, urls ...string) (*HTTPStore, error) {
+	type answer struct {
+		peer *HTTPStore
+		err  error
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	answers := make(chan answer, len(urls))
+	var errs []error
+	next, waiting := 0, 0
+	for next < len(urls) || waiting > 0 {
+		var headStart <-chan time.Time
+		if next < len(urls) {
+			u := urls[next]
+			next++
+			waiting++
+			go func() {
+				peer, err := ping(ctx, dev, u)
+				answers <- answer{peer, err}
+			}()
+			if next < len(urls) {
+				headStart = time.After(peerHeadStart)
+			}
+		}
+		select {
+		case a := <-answers:
+			waiting--
+			if a.err == nil {
+				go func(left int) { // any that answer too late
+					for range left {
+						(<-answers).peer.CloseIdleConnections()
+					}
+				}(waiting)
+				return a.peer, nil
+			}
+			errs = append(errs, a.err)
+		case <-headStart:
+		}
+	}
+	return nil, fmt.Errorf("no peer reachable: %w", errors.Join(errs...))
+}
+
+const peerHeadStart = 200 * time.Millisecond
+
+// ping connects to u and waits up to 2 seconds for an answer.
+func ping(ctx context.Context, dev *Device, u string) (*HTTPStore, error) {
 	// One connection per peer: the Bluetooth bridge carries a single stream,
 	// so every request (ping included) must reuse the same connection.
 	client := &http.Client{Timeout: 30 * time.Second, Transport: &http.Transport{MaxConnsPerHost: 1}}
-	var errs []error
-	for _, u := range urls {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, u+"/v1/ping", nil)
-		resp, err := client.Do(req)
-		if err != nil {
-			cancel()
-			errs = append(errs, err)
-			continue
-		}
-		// Drain and close before cancelling: cancelling first makes the
-		// transport discard the connection, and the next request would need
-		// a second one, which the Bluetooth bridge can't carry.
-		io.Copy(io.Discard, resp.Body)
-		resp.Body.Close()
-		cancel()
-		if resp.StatusCode == http.StatusOK {
-			return &HTTPStore{Base: u, dev: dev, client: client}, nil
-		}
-		errs = append(errs, fmt.Errorf("%s: %s", u, resp.Status))
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u+"/v1/ping", nil)
+	if err != nil {
+		return nil, err
 	}
-	client.CloseIdleConnections()
-	return nil, fmt.Errorf("no peer reachable: %w", errors.Join(errs...))
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	// Drain and close before cancelling: cancelling first makes the
+	// transport discard the connection, and the next request would need
+	// a second one, which the Bluetooth bridge can't carry.
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		client.CloseIdleConnections()
+		return nil, fmt.Errorf("%s: %s", u, resp.Status)
+	}
+	return &HTTPStore{Base: u, dev: dev, client: client}, nil
 }
 
 // CloseIdleConnections closes any idle keep-alive connections held by this peer's HTTP transport.
