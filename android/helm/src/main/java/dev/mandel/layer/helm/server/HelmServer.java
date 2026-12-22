@@ -55,7 +55,7 @@ import java.util.concurrent.TimeUnit;
  */
 @SuppressLint({"PrivateApi", "SoonBlockedPrivateApi", "BlockedPrivateApi"})
 public final class HelmServer extends IHelmServer.Stub {
-    public static final int VERSION = 5;
+    public static final int VERSION = 6;
     public static final int PORT = 28417;
     static final String PKG = "dev.mandel.layer.helm";
     static final String AUTHORITY = PKG + ".server";
@@ -495,17 +495,28 @@ public final class HelmServer extends IHelmServer.Stub {
         Screen s = screen(id);
         long me = Binder.clearCallingIdentity();
         try {
-            settle(s, 2500);
+            settle(s, 1500);
             List<AccessibilityNodeInfo> items = new ArrayList<>();
-            String text = read(id, items);
-            // An app that has only just come up says nothing at first.
-            for (int i = 0; i < 6 && text.isEmpty(); i++) {
-                SystemClock.sleep(400);
-                items.clear();
-                text = read(id, items);
+            long start = SystemClock.uptimeMillis(), changed = start;
+            String text = "";
+            boolean loading;
+            // A page that's still loading can look finished: nothing moves, and only its frame is there. So wait
+            // until what it says has stopped changing, and give one that says little, or shows a spinner, longer.
+            while (true) {
+                List<AccessibilityNodeInfo> found = new ArrayList<>();
+                busy = web = false;
+                String now = read(id, found);
+                long at = SystemClock.uptimeMillis();
+                if (!now.equals(text)) changed = at;
+                text = now;
+                items = found;
+                loading = busy;
+                boolean thin = text.isEmpty() || (web && text.length() < THIN);
+                if (at - changed >= 500 && at - start >= (loading ? 6_000 : thin ? 4_000 : 500) || at - start >= 8_000) break;
+                SystemClock.sleep(200);
             }
             s.items = items;
-            return text.isEmpty() ? "(nothing readable; use look)" : text;
+            return text.isEmpty() ? "(nothing readable; use look)" : loading ? text + "\n(something is still loading)" : text;
         } catch (Exception e) {
             return "error: " + e;
         } finally {
@@ -540,6 +551,20 @@ public final class HelmServer extends IHelmServer.Stub {
         if (below.length() == 0) return out.toString();
         String more = below.length() > BELOW_MAX ? below.substring(0, below.lastIndexOf("\n", BELOW_MAX)) + "\n(and more)" : below.toString().trim();
         return out + "\nFurther down the page, not on your screen yet (tapping one scrolls to it):\n" + more;
+    }
+
+    /** What the last reading came across: a spinner, and a web page. */
+    private boolean busy, web;
+    private static final int THIN = 900;
+
+    private void note(AccessibilityNodeInfo n) {
+        String c = String.valueOf(n.getClassName());
+        if (c.equals("android.webkit.WebView")) web = true;
+        // Chrome before it has passed on what's in the page.
+        if (n.getChildCount() == 0 && "Web View".contentEquals(String.valueOf(label(n)))) busy = true;
+        if (!c.equals("android.widget.ProgressBar")) return;
+        AccessibilityNodeInfo.RangeInfo r = n.getRangeInfo();
+        if (r == null || (r.getCurrent() > r.getMin() && r.getCurrent() < r.getMax())) busy = true;
     }
 
     private static final int ON_MAX = 14_000, BELOW_MAX = 4_000;
@@ -586,6 +611,7 @@ public final class HelmServer extends IHelmServer.Stub {
 
     private void walk(AccessibilityNodeInfo n, List<AccessibilityNodeInfo> items, StringBuilder on, StringBuilder below) {
         if (n == null || !n.isVisibleToUser()) return;
+        note(n);
         int place = place(n);
         if (place < 0 && n.getChildCount() == 0) return;
         StringBuilder out = place == 0 ? on : below;

@@ -48,12 +48,12 @@ object Tools {
             P("from", "string", "The file. Like: /sdcard/Download/a.pdf"), P("to", "string", "Where to. Like: linux:a.pdf"),
         ),
         def(
-            "open", """Opens an app or a link on your own hidden screen, and returns what's on it: numbered controls you can use, and plain text. Numbers
+            "open", """Opens an app or a link on your own hidden screen, and returns what's on it once it has loaded: numbered controls you can use, and plain text. Numbers
             change with every step, so use the latest. When you're sure of several steps, such as filling in a form, call them together.""",
             P("target", "string", "An app's name or package, or a URL."), P("app", "string", "For a URL: the package to open it in.", false),
         ),
         def(
-            "tap", "Taps your screen, and returns what it then shows. By number; or by position, for what only a picture shows.",
+            "tap", "Taps your screen, and returns what it then shows, once loaded. By number; or by position, for what only a picture shows.",
             P("item", "integer", "The number in [brackets].", false), P("x", "integer", "Pixels from the left of your last picture.", false),
             P("y", "integer", "Pixels from its top.", false), P("long", "boolean", "Hold it down.", false),
         ),
@@ -68,7 +68,11 @@ object Tools {
         def("back", "Goes back on your screen, and returns the new screen."),
         def("see", "Reads your screen again."),
         def("look", "Takes a picture of your screen. For what the text leaves out: images, maps, charts, or a tap that did nothing."),
-        def("wait", "Waits, then reads your screen again.", P("seconds", "integer", "1 to 60.")),
+        def(
+            "wait", """Waits for something slow, such as a reply, a download or an answer being written, and returns the screen as soon as it's there. Pages
+            loading don't need it: every other step already waits for that.""",
+            P("text", "string", "What to wait for on the screen. Left out: any change.", false), P("seconds", "integer", "Give up after this long. 20 if left out.", false),
+        ),
         def("apps", "Finds installed apps by name or package, most likely first.", P("query", "string", "A word from the name. Empty for all of them.")),
         def("skill", "Reads one of the guides listed in your instructions. They hold commands that work on this phone.", P("name", "string", "Its name.")),
         def(
@@ -127,7 +131,7 @@ object Tools {
             "back" -> "Go back"
             "see" -> "Read the screen"
             "look" -> "Look at the screen"
-            "wait" -> "Wait ${number(a, "seconds") ?: ""} s"
+            "wait" -> partial(a, "text").let { if (it.isEmpty()) "Wait for a change" else "Wait for “${it.take(40)}”" }
             "linux" -> partial(a, "about").ifEmpty { "Working in Linux" }
             "linux_copy" -> partial(a, "to").let { to -> "Copy ${partial(a, "from").substringAfterLast('/').removePrefix("linux:")} ${if (to.startsWith("linux:")) "into Linux" else "to the phone"}" }
             "apps" -> partial(a, "query").let { if (it.isEmpty()) "List the apps" else "Find the app “${it.take(40)}”" }

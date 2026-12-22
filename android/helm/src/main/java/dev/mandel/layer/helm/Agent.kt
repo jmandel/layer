@@ -679,7 +679,18 @@ class Agent(private val app: Context) {
             "scroll" -> existing()?.let { ok(server.scroll(it, a.optInt("item"), a.optString("direction"))) } ?: none
             "back" -> existing()?.let { ok(server.key(it, 4)) } ?: none
             "see" -> if (existing() == null) none else ""
-            "wait" -> { delay(a.optInt("seconds", 2).coerceIn(1, 60) * 1000L); if (existing() == null) "Waited." else "" }
+            "wait" -> {
+                val end = android.os.SystemClock.elapsedRealtime() + a.optInt("seconds", 20).coerceIn(1, 300) * 1000L
+                val text = a.optString("text").trim()
+                val s = existing()
+                val before = _runs.value[id]?.read.orEmpty()
+                while (s != null && android.os.SystemClock.elapsedRealtime() < end) {
+                    val now = server.see(s)
+                    if (if (text.isEmpty()) now != before else now.contains(text, ignoreCase = true)) return ""
+                    delay(500)
+                }
+                if (s == null) none else if (text.isEmpty()) "Nothing changed in that time." else "It didn't come up in that time."
+            }
             "look" -> existing()?.let { s ->
                 delay(400)
                 val b = server.picture(s, 1400) ?: return "error: no picture yet"
