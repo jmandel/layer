@@ -2,13 +2,17 @@ package dev.mandel.layer.feedback
 
 import android.content.Context
 import android.util.Log
+import dev.mandel.layer.FlushUrgency
 import dev.mandel.layer.Layer
 import dev.mandel.layer.client.feedback.ShakeFeedback
 import dev.mandel.layer.core.mobile.Mobile
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
@@ -18,10 +22,12 @@ private const val TAG = "FeedbackStore"
 /**
  * Feedback mailbox store backed by atomic file-per-report local storage under
  * `context.noBackupFilesDir/feedback_mailbox/` and authenticated `/v1/feedback` HTTP requests
- * via Go's `Node.feedbackRequest` (ZERO Layer KV writes!).
+ * via Go's `Node.feedbackRequest` (ZERO Layer KV writes for reports).
  *
- * Read-only Layer KV access is used solely to fetch `layer.feedback.key/mailbox` (woodear's
- * age encryption recipient + Ed25519 reply-verification public key), cached locally for offline use.
+ * Layer KV is used solely for `layer.feedback.key/mailbox` (woodear's age encryption recipient +
+ * Ed25519 reply-verification public key): read and cached locally for offline use, and optionally
+ * published once via explicit user confirmation ([publishMailboxKey]) using the phone's unlocked
+ * Layer device key.
  */
 object FeedbackStore {
     const val KEY_COLLECTION = FeedbackMailboxEngine.KEY_COLLECTION
@@ -32,6 +38,7 @@ object FeedbackStore {
 
     val ALLOWED_ATTACHMENT_PACKAGES: Set<String> = FeedbackMailboxEngine.ALLOWED_ATTACHMENT_PACKAGES
 
+    private val publishSyncScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val _changes = MutableSharedFlow<Unit>(extraBufferCapacity = 8)
 
     /** Emits whenever local feedback storage, outbox state, or `inbox_cache.json` changes. */
@@ -55,6 +62,14 @@ object FeedbackStore {
                 if (!Layer.hasDevice || !Layer.joined) return ""
                 return runCatching { Layer.node().get(KEY_COLLECTION, KEY_RECORD_ID).orEmpty() }
                     .getOrDefault("")
+            }
+
+            override fun writeMailboxKeyJson(rawJson: String) {
+                Layer.init(app)
+                check(Layer.hasDevice && Layer.joined) { "Layer isn't set up on this phone yet." }
+                val node = Layer.node()
+                node.set(KEY_COLLECTION, KEY_RECORD_ID, rawJson)
+                node.flush()
             }
         }
         val transport = object : FeedbackTransport {
@@ -163,6 +178,40 @@ object FeedbackStore {
     /** True if the mailbox public key (`layer.feedback.key/mailbox`) is synced or cached locally. */
     fun hasMailboxKey(context: Context): Boolean =
         engine(context).hasMailboxKey()
+
+    /**
+     * Validates [ageRecipient] and [replyPub] (including an age seal smoke test), writes the
+     * public descriptor `{"version":1,"ageRecipient":...,"replyPub":...}` into Layer KV
+     * (`layer.feedback.key/mailbox`) using this phone's unlocked device key, immediately updates
+     * the local `mailbox_key.json` cache, and kicks off `Layer.syncNow()` +
+     * [FeedbackSyncWorker.onLayerSyncSucceeded] so any `WAITING_KEY` reports seal and upload now.
+     */
+    suspend fun publishMailboxKey(
+        context: Context,
+        ageRecipient: String,
+        replyPub: String,
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val app = context.applicationContext
+            Layer.init(app)
+            check(Layer.hasDevice && Layer.joined) { "Layer isn't set up on this phone yet." }
+            engine(app).publishMailboxKey(ageRecipient, replyPub)
+            emitChanged()
+            runCatching { app.contentResolver.notifyChange(Layer.uriFor(KEY_COLLECTION), null) }
+            Layer.onChange(FlushUrgency.URGENT)
+            // Seal & upload any WAITING_KEY reports immediately from the fresh local cache, and
+            // kick off Layer.syncNow() + onLayerSyncSucceeded in the background to replicate KV.
+            if (engine(app).hasPendingWork()) {
+                FeedbackSyncWorker.enqueue(app)
+                FeedbackSyncWorker.triggerImmediate(app)
+            }
+            publishSyncScope.launch {
+                runCatching { Layer.syncNow() }
+                runCatching { FeedbackSyncWorker.onLayerSyncSucceeded(app) }
+            }
+            Unit
+        }
+    }
 
     /** True if any non-failed outbox reports or delete/rmatt ops are waiting to be synced. */
     fun hasPendingWork(context: Context): Boolean =

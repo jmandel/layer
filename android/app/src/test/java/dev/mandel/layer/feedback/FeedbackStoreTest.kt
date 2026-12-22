@@ -17,7 +17,14 @@ import java.nio.charset.StandardCharsets
 import java.util.Base64
 
 private class FakeKeySource(var rawJson: String = "") : FeedbackKeySource {
+    val writtenJsons = mutableListOf<String>()
+
     override fun readMailboxKeyJson(): String = rawJson
+
+    override fun writeMailboxKeyJson(rawJson: String) {
+        writtenJsons.add(rawJson)
+        this.rawJson = rawJson
+    }
 }
 
 private data class RecordedRequest(
@@ -47,6 +54,7 @@ private class FakeCrypto : FeedbackCrypto {
     var sealCalls = 0
     var unsealCalls = 0
     var verifyCalls = 0
+    var rejectRecipient: ((String) -> String?)? = null
 
     override fun generateReplyKey(): DeviceReplyKey {
         generateReplyKeyCalls++
@@ -57,6 +65,7 @@ private class FakeCrypto : FeedbackCrypto {
     }
 
     override fun seal(recipient: String, plaintext: ByteArray): ByteArray {
+        rejectRecipient?.invoke(recipient)?.let { throw IllegalArgumentException(it) }
         sealCalls++
         // Include sealCalls nonce so re-sealing would produce different bytes — proves retries don't re-seal!
         val envelope = JSONObject()
@@ -953,5 +962,162 @@ class FeedbackStoreTest {
 
         // Once 5 minutes have elapsed -> fires again!
         assertTrue(gate.shouldTriggerImmediateDrain(hasMailboxKey = true, nowMs = 46_000L + 5L * 60_000L))
+    }
+
+    // ---- Phone-side mailbox key parsing, validation, and KV publishing ----
+
+    @Test
+    fun parseDescriptorAcceptsInitJsonAndCompactV1TokenAndRejectsMalformedInputs() {
+        val validAge = "age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p"
+        val pubBytes = ByteArray(32) { i -> (i + 7).toByte() }
+        val validReplyPub = Base64.getEncoder().encodeToString(pubBytes)
+        val unpaddedReplyPub = validReplyPub.trimEnd('=')
+
+        // Full `layer feedback init` stdout JSON (with extra fields)
+        val initStdout = JSONObject()
+            .put("keyPath", "/home/jmandel/.config/layer/feedback.key")
+            .put("created", true)
+            .put("published", false)
+            .put("version", 1)
+            .put("ageRecipient", validAge)
+            .put("replyPub", validReplyPub)
+            .toString(2)
+        val parsedInit = FeedbackMailboxKey.parseDescriptor(initStdout)
+        assertNotNull(parsedInit)
+        assertEquals(1, parsedInit!!.version)
+        assertEquals(validAge, parsedInit.ageRecipient)
+        assertEquals(validReplyPub, parsedInit.replyPub)
+
+        // Minimal JSON without explicit version
+        val minimalJson = """{"ageRecipient":"$validAge","replyPub":"$unpaddedReplyPub"}"""
+        val parsedMinimal = FeedbackMailboxKey.parseDescriptor("  $minimalJson\n")
+        assertNotNull(parsedMinimal)
+        assertEquals(validAge, parsedMinimal!!.ageRecipient)
+        assertEquals(validReplyPub, parsedMinimal.replyPub) // canonicalized with '=' padding
+
+        // Compact token format: layer-feedback-key:v1:<ageRecipient>:<replyPub>
+        val compact = "layer-feedback-key:v1:$validAge:$validReplyPub"
+        val parsedCompact = FeedbackMailboxKey.parseDescriptor("  $compact \n")
+        assertNotNull(parsedCompact)
+        assertEquals(parsedInit, parsedCompact)
+
+        // Fingerprints shorten long keys cleanly
+        assertTrue(parsedInit.ageFingerprint().startsWith("age1ql3z7hjy"))
+        assertTrue(parsedInit.ageFingerprint().contains("…"))
+        assertTrue(parsedInit.ageFingerprint().endsWith("mcac8p"))
+        assertTrue(parsedInit.replyPubFingerprint().contains("…"))
+
+        // Malformed inputs must all return null
+        val shortPub = Base64.getEncoder().encodeToString(ByteArray(31))
+        val longPub = Base64.getEncoder().encodeToString(ByteArray(33))
+        val invalid = listOf(
+            "",
+            "   ",
+            "not a descriptor",
+            "{}",
+            """{"ageRecipient":"notage1abc","replyPub":"$validReplyPub"}""",
+            """{"ageRecipient":"age1","replyPub":"$validReplyPub"}""",
+            """{"ageRecipient":"age1has space","replyPub":"$validReplyPub"}""",
+            """{"ageRecipient":"$validAge","replyPub":"not!base64!"}""",
+            """{"ageRecipient":"$validAge","replyPub":"$shortPub"}""",
+            """{"ageRecipient":"$validAge","replyPub":"$longPub"}""",
+            """{"version":2,"ageRecipient":"$validAge","replyPub":"$validReplyPub"}""",
+            "layer-feedback-key:v2:$validAge:$validReplyPub",
+            "layer-feedback-key:v1:$validAge",
+            "layer-feedback-key:v1::$validReplyPub",
+            "layer-feedback-key:v1:$validAge:$validReplyPub:extra",
+            "layer-feedback-key:v1:badprefix:$validReplyPub",
+            "layer-feedback-key:v1:$validAge:$shortPub",
+        )
+        for (bad in invalid) {
+            assertNull("Expected malformed descriptor to return null: '$bad'", FeedbackMailboxKey.parseDescriptor(bad))
+        }
+    }
+
+    @Test
+    fun publishMailboxKeyValidatesSmokeTestsWritesKvAndCacheAndUnblocksWaitingReports() {
+        val validAge = "age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p"
+        val validReplyPub = Base64.getEncoder().encodeToString(ByteArray(32) { it.toByte() })
+
+        val keySource = FakeKeySource("")
+        val postedBodies = mutableListOf<ByteArray>()
+        val transport = FakeTransport { req ->
+            if (req.method == "POST") {
+                val raw = requireNotNull(req.body)
+                postedBodies.add(raw)
+                val id = JSONObject(String(raw, StandardCharsets.UTF_8)).getString("id")
+                val sha = FeedbackMailboxEngine.sha256Hex(raw)
+                FeedbackHttpResponse(201, JSONObject().put("id", id).put("sha256", sha).put("status", "open").toString())
+            } else {
+                FeedbackHttpResponse(200, """{"items":[]}""")
+            }
+        }
+        val crypto = FakeCrypto()
+        val rootDir = tmp.newFolder("publish_mailbox")
+        val engine = newEngine(rootDir = rootDir, keySource = keySource, transport = transport, crypto = crypto)
+
+        // 1. Submit a report while no mailbox key exists -> WAITING_KEY.
+        val item = sampleItem()
+        val saved = engine.submit(item)
+        assertEquals(FeedbackDeliveryState.WAITING_KEY, saved.deliveryState)
+        assertFalse(engine.hasMailboxKey())
+
+        // 2. Reject invalid inputs without touching KV or local cache.
+        val badCalls = listOf(
+            "" to validReplyPub,
+            "notage1foo" to validReplyPub,
+            validAge to "",
+            validAge to "!!!not-base64!!!",
+            validAge to Base64.getEncoder().encodeToString(ByteArray(31)),
+            validAge to Base64.getEncoder().encodeToString(ByteArray(33)),
+        )
+        for ((age, pub) in badCalls) {
+            val failed = runCatching { engine.publishMailboxKey(age, pub) }
+            assertTrue("Expected failure for ($age, $pub)", failed.isFailure)
+        }
+        assertTrue("KV must not be written on validation failure", keySource.writtenJsons.isEmpty())
+        assertFalse("mailbox_key.json must not exist on validation failure", File(rootDir, "mailbox_key.json").exists())
+
+        // 3. Reject an age1 string that fails crypto.seal smoke test.
+        crypto.rejectRecipient = { r -> if (r == "age1badchecksum") "invalid bech32 checksum" else null }
+        val smokeFail = runCatching { engine.publishMailboxKey("age1badchecksum", validReplyPub) }
+        assertTrue("Expected failure when crypto.seal smoke test throws", smokeFail.isFailure)
+        assertTrue(keySource.writtenJsons.isEmpty())
+        assertFalse(File(rootDir, "mailbox_key.json").exists())
+        crypto.rejectRecipient = null
+
+        // 4. Publish valid key -> runs smoke test, writes KV, and writes local mailbox_key.json cache!
+        val published = engine.publishMailboxKey("  $validAge  ", "  $validReplyPub  ")
+        assertEquals(1, published.version)
+        assertEquals(validAge, published.ageRecipient)
+        assertEquals(validReplyPub, published.replyPub)
+        assertEquals("Expected 1 smoke-test seal call", 1, crypto.sealCalls)
+        assertEquals(1, keySource.writtenJsons.size)
+
+        val kvObj = JSONObject(keySource.writtenJsons.single())
+        assertEquals(1, kvObj.getInt("version"))
+        assertEquals(validAge, kvObj.getString("ageRecipient"))
+        assertEquals(validReplyPub, kvObj.getString("replyPub"))
+
+        val cacheFile = File(rootDir, "mailbox_key.json")
+        assertTrue("mailbox_key.json must be written immediately", cacheFile.isFile)
+        val cacheObj = JSONObject(cacheFile.readText(StandardCharsets.UTF_8))
+        assertEquals(kvObj.toString(), cacheObj.toString())
+
+        // Even if KV later returns empty, cached key is immediately active!
+        keySource.rawJson = ""
+        assertTrue(engine.hasMailboxKey())
+
+        // 5. Draining now seals the WAITING_KEY report to the newly published recipient and uploads it!
+        val drain = engine.drainAndRefresh(refreshInbox = false)
+        assertFalse(drain.waitingForKey)
+        assertFalse(drain.shouldRetry)
+        assertEquals(1, drain.uploadedCount)
+        assertEquals(1, postedBodies.size)
+        assertEquals(FeedbackDeliveryState.SENT, engine.list().single().deliveryState)
+
+        val reqObj = JSONObject(String(postedBodies.single(), StandardCharsets.UTF_8))
+        val sealedEnv = JSONObject(String(Base64.getDecoder().decode(reqObj.getString("sealedReport")), StandardCharsets.UTF_8))
+        assertEquals(validAge, sealedEnv.getString("recipient"))
     }
 }

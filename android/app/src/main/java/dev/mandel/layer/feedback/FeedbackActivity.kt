@@ -101,6 +101,7 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -179,6 +180,9 @@ private val ChipShape = RoundedCornerShape(12.dp)
  * Opens dictation-ready (field focused, keyboard up), saves to the encrypted `layer.feedback`
  * collection via [FeedbackStore], and lists recent feedback with replies from the user's agent.
  * When another Layer app opened it, Send returns straight to that app.
+ *
+ * Exported, so it never reads a mailbox key from its intent: here a key can only be pasted by the
+ * user. Keys passed by intent go through the unexported [FeedbackKeySetupActivity].
  */
 class FeedbackActivity : ComponentActivity() {
     private val vm: FeedbackViewModel by viewModels()
@@ -387,7 +391,10 @@ private fun FeedbackScreen(
         onDelete = vm::requestDelete,
         onReload = vm::refresh,
         onCheckNow = vm::checkNow,
-        onDeliveryAction = { item, action -> vm.performDeliveryAction(item, action) },
+        onDeliveryAction = { item, action ->
+            if (action == DeliveryAction.SETUP_KEY) keyboard?.hide()
+            vm.performDeliveryAction(item, action)
+        },
         onOpenAttachments = { item ->
             keyboard?.hide()
             vm.openViewer(item)
@@ -542,6 +549,14 @@ private fun FeedbackScreen(
     }
     vm.viewer?.let { open ->
         ReportViewerSheet(open, onRemove = { vm.removeAttachments(open.item) }, onClose = vm::closeViewer)
+    }
+    if (vm.keySheetOpen) {
+        MailboxKeySheet(
+            save = vm.keySave,
+            onEdit = vm::clearKeyError,
+            onTrust = vm::saveMailboxKey,
+            onClose = vm::closeKeySheet,
+        )
     }
 }
 
@@ -1070,6 +1085,78 @@ private fun ReportViewerSheet(viewer: ReportViewer, onRemove: () -> Unit, onClos
             ) {
                 Text(if (confirming) "Remove" else "Remove attachments")
             }
+        }
+    }
+}
+
+/** Longest text the key field keeps: many times a real descriptor, small enough for saved state. */
+private const val MAX_PASTED_KEY_CHARS = 4_000
+
+/** Paste the output of `layer feedback init`, check the fingerprints, then trust the key. */
+@Composable
+private fun MailboxKeySheet(
+    save: MailboxKeySave,
+    onEdit: () -> Unit,
+    onTrust: (FeedbackMailboxKey) -> Unit,
+    onClose: () -> Unit,
+) {
+    val clipboard = LocalClipboardManager.current
+    var raw by rememberSaveable { mutableStateOf("") }
+    val key = remember(raw) { FeedbackMailboxKey.parseDescriptor(raw) }
+    val saving = save == MailboxKeySave.Saving
+    val update = { text: String ->
+        raw = text.take(MAX_PASTED_KEY_CHARS)
+        onEdit()
+    }
+    FeedbackSheet(onClose) {
+        SheetHeader(
+            title = "Set up mailbox key",
+            subtitle = "Run “layer feedback init” on your desktop, then paste what it prints.",
+            action = "Paste",
+            onAction = { if (!saving) clipboard.getText()?.text?.let(update) },
+        )
+        // Only this part scrolls, so "Trust & save" stays in view above the keyboard.
+        Column(
+            Modifier
+                .weight(1f, fill = false)
+                .verticalScroll(rememberScrollState())
+                .padding(start = 24.dp, end = 24.dp, top = 12.dp, bottom = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            OutlinedTextField(
+                value = raw,
+                onValueChange = update,
+                enabled = !saving,
+                label = { Text("Mailbox key") },
+                textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                minLines = 2,
+                maxLines = 4,
+                keyboardOptions = KeyboardOptions(
+                    capitalization = KeyboardCapitalization.None,
+                    autoCorrectEnabled = false,
+                    keyboardType = KeyboardType.Ascii,
+                ),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth(),
+            )
+            if (key != null) {
+                MailboxKeyCard(key)
+            } else if (raw.isNotBlank()) {
+                QuietText(
+                    FeedbackUiModel.MAILBOX_KEY_PASTE_HINT,
+                    Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                )
+            }
+            QuietText(FeedbackUiModel.MAILBOX_KEY_EXPLANATION)
+            MailboxKeyStatus(save)
+        }
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .padding(start = 24.dp, end = 24.dp, top = 4.dp, bottom = 16.dp),
+            horizontalArrangement = Arrangement.End,
+        ) {
+            TrustKeyButton(save = save, enabled = key != null, onClick = { key?.let(onTrust) })
         }
     }
 }

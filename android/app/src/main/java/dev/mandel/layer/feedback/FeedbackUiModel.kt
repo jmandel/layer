@@ -68,11 +68,24 @@ data class AttachmentChip(
 
 enum class BadgeTone { NEUTRAL, PROGRESS, DONE, ERROR }
 
-/** What a report's action button does. [SYNC] drains the outbox; the others send a fresh copy. */
+/** Progress of saving a mailbox key, shared by the paste sheet and [FeedbackKeySetupActivity]. */
+@Immutable
+sealed interface MailboxKeySave {
+    data object Idle : MailboxKeySave
+    data object Saving : MailboxKeySave
+    data object Saved : MailboxKeySave
+    data class Failed(val message: String) : MailboxKeySave
+}
+
+/**
+ * What a report's action button does. [SYNC] drains the outbox, [SETUP_KEY] opens the paste-key
+ * sheet, and the others send a fresh copy.
+ */
 enum class DeliveryAction(val label: String) {
     SYNC("Retry"),
     RESEND("Retry"),
     RESEND_WITHOUT_ATTACHMENTS("Send without attachments"),
+    SETUP_KEY("Set up key"),
 }
 
 /** Badge, optional explanation, and optional action for one report's delivery state. */
@@ -192,8 +205,8 @@ object FeedbackUiModel {
             FeedbackDeliveryState.WAITING_KEY -> DeliveryUi(
                 label = "Waiting for mailbox setup",
                 tone = BadgeTone.NEUTRAL,
-                detail = "Run “layer feedback init --publish” on your desktop. This then sends by itself.",
-                action = DeliveryAction.SYNC,
+                detail = "Set up the key here, or run “layer feedback init --publish” on your desktop. This then sends by itself.",
+                action = DeliveryAction.SETUP_KEY,
             )
             FeedbackDeliveryState.FAILED -> DeliveryUi(
                 label = "Couldn't send",
@@ -364,6 +377,19 @@ object FeedbackUiModel {
 
     /** Plain-English copy when saved feedback can't be read. */
     const val LOAD_ERROR_MESSAGE = "Couldn't read your saved feedback."
+
+    const val MAILBOX_KEY_EXPLANATION =
+        "Your phone will save this public key to Layer so reports are sealed end-to-end without touching your YubiKey."
+    const val MAILBOX_KEY_PASTE_HINT =
+        "That doesn't look like a mailbox key yet. Paste everything “layer feedback init” printed."
+    const val MAILBOX_KEY_SAVED_NOTICE = "Mailbox key saved. Sending waiting reports…"
+
+    /** Plain-English copy for a mailbox key that couldn't be saved. Never surfaces raw exception text (§6). */
+    fun mailboxKeyErrorMessage(error: Throwable?): String = when {
+        isNotSetUp(error) -> "Layer isn't set up on this phone yet, so this key can't be saved. Finish setup in Layer, then try again."
+        error is IllegalArgumentException -> "This key didn't pass Layer's check, so it wasn't saved. Copy it again from your desktop."
+        else -> "Couldn't save the mailbox key. Try again."
+    }
 
     private fun isNotSetUp(error: Throwable?): Boolean {
         val msg = error?.message ?: return false

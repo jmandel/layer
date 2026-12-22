@@ -93,7 +93,8 @@ class FeedbackUiModelTest {
         for (e in ugly) {
             val send = FeedbackUiModel.sendErrorMessage(e)
             val del = FeedbackUiModel.deleteErrorMessage(e)
-            for (msg in listOf(send, del)) {
+            val key = FeedbackUiModel.mailboxKeyErrorMessage(e)
+            for (msg in listOf(send, del, key)) {
                 assertFalse(msg, msg.contains("CLEARTEXT"))
                 assertFalse(msg, msg.contains("sqlite", ignoreCase = true))
                 assertFalse(msg, msg.contains("Exception"))
@@ -110,6 +111,16 @@ class FeedbackUiModelTest {
         val e = IllegalStateException("Layer isn't set up on this phone yet.")
         assertTrue(FeedbackUiModel.sendErrorMessage(e).startsWith("Layer isn't set up on this phone yet"))
         assertTrue(FeedbackUiModel.deleteErrorMessage(e).startsWith("Layer isn't set up on this phone yet"))
+        assertTrue(FeedbackUiModel.mailboxKeyErrorMessage(e).startsWith("Layer isn't set up on this phone yet"))
+    }
+
+    @Test
+    fun rejectedMailboxKeyAsksForAFreshCopyWithoutRawDetails() {
+        val e = IllegalArgumentException("Encryption key failed validation: malformed recipient: bech32")
+        assertEquals(
+            "This key didn't pass Layer's check, so it wasn't saved. Copy it again from your desktop.",
+            FeedbackUiModel.mailboxKeyErrorMessage(e),
+        )
     }
 
     @Test
@@ -277,6 +288,8 @@ class FeedbackUiModelTest {
         assertEquals("Open", label(FeedbackDeliveryState.SENT))
         val waiting = FeedbackUiModel.delivery(delivering(FeedbackDeliveryState.WAITING_KEY))
         assertTrue(waiting.detail!!.contains("layer feedback init --publish"))
+        assertEquals(DeliveryAction.SETUP_KEY, waiting.action)
+        assertEquals("Set up key", waiting.action?.label)
         assertEquals(
             DeliveryAction.SYNC,
             FeedbackUiModel.delivery(delivering(FeedbackDeliveryState.QUEUED_OFFLINE)).action,

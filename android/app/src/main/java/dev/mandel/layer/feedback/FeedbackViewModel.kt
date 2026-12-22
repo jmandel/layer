@@ -63,7 +63,7 @@ data class ReportViewer(
  * Writes that must finish even if the screen goes away (Back, auto-return, process trimming of
  * the activity). Local Layer writes take milliseconds; sync is queued by [FeedbackStore].
  */
-private object FeedbackCommits {
+internal object FeedbackCommits {
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 }
 
@@ -148,6 +148,12 @@ class FeedbackViewModel(
 
     /** True when the last manual check didn't reach the mailbox. */
     var checkFailed by mutableStateOf(false)
+        private set
+
+    /** True while the paste-key sheet is open. */
+    var keySheetOpen by mutableStateOf(false)
+        private set
+    var keySave by mutableStateOf<MailboxKeySave>(MailboxKeySave.Idle)
         private set
 
     private var lastCheckStartedMs = 0L
@@ -377,6 +383,51 @@ class FeedbackViewModel(
         DeliveryAction.SYNC -> checkNow()
         DeliveryAction.RESEND -> resend(item, keepAttachments = true)
         DeliveryAction.RESEND_WITHOUT_ATTACHMENTS -> resend(item, keepAttachments = false)
+        DeliveryAction.SETUP_KEY -> openKeySheet()
+    }
+
+    // ---- Mailbox key setup ----
+
+    private fun openKeySheet() {
+        keySheetOpen = true
+    }
+
+    /** Closing during a save doesn't cancel it; the outcome then arrives as a snackbar. */
+    fun closeKeySheet() {
+        keySheetOpen = false
+        clearKeyError()
+    }
+
+    fun clearKeyError() {
+        if (keySave is MailboxKeySave.Failed) keySave = MailboxKeySave.Idle
+    }
+
+    /** Saves a key the user has just reviewed and confirmed; waiting reports then seal and send. */
+    fun saveMailboxKey(key: FeedbackMailboxKey) {
+        if (keySave == MailboxKeySave.Saving) return
+        keySave = MailboxKeySave.Saving
+        val app = getApplication<Application>()
+        FeedbackCommits.scope.launch {
+            val result = FeedbackStore.publishMailboxKey(app, key.ageRecipient, key.replyPub)
+            withContext(Dispatchers.Main.immediate) {
+                result
+                    .onSuccess {
+                        keySave = MailboxKeySave.Idle
+                        keySheetOpen = false
+                        notice = FeedbackUiModel.MAILBOX_KEY_SAVED_NOTICE
+                        refresh()
+                    }
+                    .onFailure { e ->
+                        val message = FeedbackUiModel.mailboxKeyErrorMessage(e)
+                        if (keySheetOpen) {
+                            keySave = MailboxKeySave.Failed(message)
+                        } else {
+                            keySave = MailboxKeySave.Idle
+                            notice = message
+                        }
+                    }
+            }
+        }
     }
 
     /**

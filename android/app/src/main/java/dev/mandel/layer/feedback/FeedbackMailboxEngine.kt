@@ -76,10 +76,19 @@ data class FeedbackItem(
     }
 }
 
-/** Read-only source for the mailbox public key (`layer.feedback.key` / `mailbox`) in Layer KV. */
+/** Source (and optional publisher) for the mailbox public key (`layer.feedback.key` / `mailbox`) in Layer KV. */
 interface FeedbackKeySource {
     /** Returns the raw JSON of `layer.feedback.key/mailbox`, or empty string if not yet synced. */
     fun readMailboxKeyJson(): String
+
+    /**
+     * Writes the public key descriptor JSON to `layer.feedback.key/mailbox` in Layer KV and flushes
+     * locally. Read-only test doubles may rely on the default unsupported implementation.
+     */
+    @Throws(Exception::class)
+    fun writeMailboxKeyJson(rawJson: String) {
+        throw UnsupportedOperationException("Mailbox key publishing is not supported by this key source.")
+    }
 }
 
 /** HTTP response returned by [FeedbackTransport]. */
@@ -102,11 +111,116 @@ data class DeviceReplyKey(
 )
 
 /** Mailbox public key published once in Layer KV (`layer.feedback.key/mailbox`). */
-data class MailboxPublicKey(
-    val version: Int,
+@Immutable
+data class FeedbackMailboxKey(
     val ageRecipient: String,
     val replyPub: String,
-)
+    val version: Int = 1,
+) {
+    /** Short human-verifiable preview of the age encryption key, e.g. `age1abcdef12…xyz789`. */
+    fun ageFingerprint(): String = shortFingerprint(ageRecipient, prefixLen = 12, suffixLen = 6)
+
+    /** Short human-verifiable preview of the Ed25519 reply-signing key, e.g. `AbCd1234…wXyZ90`. */
+    fun replyPubFingerprint(): String = shortFingerprint(replyPub, prefixLen = 8, suffixLen = 6)
+
+    /** Canonical Layer KV descriptor JSON (`{"version":1,"ageRecipient":...,"replyPub":...}`). */
+    fun toDescriptorJson(): String = JSONObject()
+        .put("version", version)
+        .put("ageRecipient", ageRecipient)
+        .put("replyPub", replyPub)
+        .toString()
+
+    companion object {
+        const val PREFIX_V1 = "layer-feedback-key:v1:"
+        const val ED25519_PUBLIC_KEY_BYTES = 32
+
+        /**
+         * Parses a mailbox public key descriptor from either:
+         * - JSON (e.g. stdout of `layer feedback init`, ignoring extra fields like `keyPath`):
+         *   `{"ageRecipient":"age1...","replyPub":"..."}`, or
+         * - Compact token form: `layer-feedback-key:v1:<ageRecipient>:<replyPub>`.
+         *
+         * Validates `age1...` prefix (no whitespace) and that `replyPub` decodes via Base64 to
+         * exactly 32 raw Ed25519 public key bytes. Returns `null` if malformed.
+         */
+        fun parseDescriptor(raw: String): FeedbackMailboxKey? {
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty()) return null
+            val candidate = when {
+                trimmed.startsWith("{") -> {
+                    val obj = runCatching { JSONObject(trimmed) }.getOrNull() ?: return null
+                    if (obj.has("version") && !obj.isNull("version")) {
+                        val ver = runCatching { obj.getInt("version") }.getOrNull() ?: return null
+                        if (ver != 1) return null
+                    }
+                    val ageRecipient = obj.optString("ageRecipient", "").trim()
+                    val replyPub = obj.optString("replyPub", "").trim()
+                    Triple(1, ageRecipient, replyPub)
+                }
+                trimmed.startsWith(PREFIX_V1) -> {
+                    val rest = trimmed.removePrefix(PREFIX_V1)
+                    val colon = rest.indexOf(':')
+                    if (colon <= 0 || colon >= rest.length - 1) return null
+                    val ageRecipient = rest.substring(0, colon).trim()
+                    val replyPub = rest.substring(colon + 1).trim()
+                    if (':' in replyPub) return null
+                    Triple(1, ageRecipient, replyPub)
+                }
+                else -> return null
+            }
+            val (version, ageRecipient, replyPub) = candidate
+            return validateAndBuild(
+                ageRecipient = ageRecipient,
+                replyPub = replyPub,
+                version = version,
+            ).getOrNull()
+        }
+
+        /**
+         * Validates [ageRecipient] (`age1...`, non-blank, no whitespace) and [replyPub] (valid
+         * standard Base64 decoding to exactly 32 raw Ed25519 public key bytes), returning a
+         * canonicalized [FeedbackMailboxKey] or a failure with a clear reason.
+         */
+        fun validateAndBuild(
+            ageRecipient: String,
+            replyPub: String,
+            version: Int = 1,
+        ): Result<FeedbackMailboxKey> = runCatching {
+            require(version == 1) { "Unsupported mailbox key version: $version" }
+            val cleanAge = ageRecipient.trim()
+            val cleanReply = replyPub.trim()
+            require(cleanAge.isNotEmpty() && cleanAge.startsWith("age1") && cleanAge.length > 4) {
+                "Encryption key must start with \"age1\"."
+            }
+            require(cleanAge.none { it.isWhitespace() }) {
+                "Encryption key must not contain whitespace."
+            }
+            require(cleanReply.isNotEmpty() && cleanReply.none { it.isWhitespace() }) {
+                "Signing key is required."
+            }
+            val decoded = runCatching { Base64.getDecoder().decode(cleanReply) }.getOrElse {
+                throw IllegalArgumentException("Signing key is not valid Base64.", it)
+            }
+            require(decoded.size == ED25519_PUBLIC_KEY_BYTES) {
+                "Signing key must decode to $ED25519_PUBLIC_KEY_BYTES bytes (got ${decoded.size})."
+            }
+            val canonicalReply = Base64.getEncoder().encodeToString(decoded)
+            FeedbackMailboxKey(
+                ageRecipient = cleanAge,
+                replyPub = canonicalReply,
+                version = version,
+            )
+        }
+
+        private fun shortFingerprint(value: String, prefixLen: Int, suffixLen: Int): String {
+            val s = value.trim()
+            if (s.length <= prefixLen + suffixLen + 1) return s
+            return "${s.take(prefixLen)}…${s.takeLast(suffixLen)}"
+        }
+    }
+}
+
+typealias MailboxPublicKey = FeedbackMailboxKey
 
 /** Age + Ed25519 crypto primitives backed by `dev.mandel.layer.core.mobile.Mobile`. */
 interface FeedbackCrypto {
@@ -200,6 +314,32 @@ internal class FeedbackMailboxEngine(
 
     /** Returns `true` if a valid mailbox public key is available (from KV or local cache). */
     fun hasMailboxKey(): Boolean = synchronized(ioLock) { resolveMailboxPublicKeyLocked() != null }
+
+    /**
+     * Validates [ageRecipient] and [replyPub], smoke-tests sealing 1 byte with [crypto], writes
+     * the canonical descriptor to Layer KV via [keySource], and atomically refreshes the local
+     * `mailbox_key.json` cache so any `WAITING_KEY` reports can seal immediately.
+     */
+    fun publishMailboxKey(ageRecipient: String, replyPub: String): FeedbackMailboxKey {
+        val validated = FeedbackMailboxKey.validateAndBuild(
+            ageRecipient = ageRecipient,
+            replyPub = replyPub,
+            version = 1,
+        ).getOrThrow()
+
+        // Smoke-test the age recipient using the real/injected age sealer before writing anything.
+        val smoke = runCatching { crypto.seal(validated.ageRecipient, byteArrayOf(0)) }.getOrElse { err ->
+            throw IllegalArgumentException("Encryption key failed validation: ${err.message}", err)
+        }
+        require(smoke.isNotEmpty()) { "Encryption key smoke test returned empty ciphertext." }
+
+        val json = validated.toDescriptorJson()
+        synchronized(ioLock) {
+            keySource.writeMailboxKeyJson(json)
+            writeFileAtomic(mailboxKeyFile, json.toByteArray(StandardCharsets.UTF_8), ownerOnly = true)
+        }
+        return validated
+    }
 
     /** Returns `true` if there are any non-failed outbox items or queued delete/rmatt ops. */
     fun hasPendingWork(): Boolean = synchronized(ioLock) {

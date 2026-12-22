@@ -90,6 +90,18 @@
             android:theme="@style/LayerNoBar"
             android:windowSoftInputMode="adjustResize|stateVisible" />
 
+        <!-- Confirms a mailbox public key passed by intent. Unexported so no other app can propose
+             one, and it always needs a tap. Own task (empty affinity), so it opens over whatever is
+             on screen; singleTop, so a second launch shows its own key instead of the earlier one. -->
+        <activity
+            android:name=".feedback.FeedbackKeySetupActivity"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:label="Trust feedback mailbox key"
+            android:launchMode="singleTop"
+            android:taskAffinity=""
+            android:theme="@style/LayerDialogOverlay" />
+
         <service
             android:name=".feedback.FeedbackTileService"
             android:exported="true"
