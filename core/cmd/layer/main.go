@@ -88,6 +88,7 @@ const usageText = `usage: layer <command> [args]
   compact                          write a checkpoint now (also automatic at 200 segments)
   serve [--listen ADDR]            keyless relay of the local copy (default :7321)
   phone ...                        remote agent door on connected phones (layer phone for help)
+  feedback ...                     encrypted feedback mailbox CLI (layer feedback for help)
   pass ...                         password manager, TEST VAULT prototype (layer pass for help)
   codes ...                        Codes (TOTP) vault: devices, ls, otp (layer codes for help)
   trash COLL                       deleted records of COLL with their last values (owner only)
@@ -156,6 +157,8 @@ func run(cmd string, args []string, out io.Writer) error {
 		return cmdServe(args, out)
 	case "phone":
 		return cmdPhone(args, out)
+	case "feedback":
+		return cmdFeedback(args, out)
 	case "key":
 		return cmdKey(args, out)
 	case "unlock":

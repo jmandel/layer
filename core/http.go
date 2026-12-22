@@ -17,6 +17,8 @@ import (
 	"strconv"
 	"sync"
 	"time"
+
+	"personal-layer/core/feedback"
 )
 
 // Peer sync over HTTP. Every request is signed by a roster member's device
@@ -74,9 +76,12 @@ type Server struct {
 	Owner string
 	// AgentTunnel handles authenticated outbound phone tunnels on /v1/agent-tunnel.
 	AgentTunnel AgentTunnelHandler
+	// Feedback holds the optional feedback mailbox store served on /v1/feedback.
+	// Nil disables the endpoint (returns 404), e.g. on phones.
+	Feedback *feedback.Store
 
 	replayMu sync.Mutex
-	replays  map[string]time.Time // prevents replaying a captured tunnel Upgrade within clockSkew
+	replays  map[string]time.Time // prevents replaying a captured tunnel Upgrade or feedback request within clockSkew
 }
 
 func NewServer(l *Layer) *Server { return &Server{l: l, mu: &sync.Mutex{}} }
@@ -107,6 +112,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.Method == http.MethodPost && r.URL.Path == "/v1/agent-tunnel" {
 		s.serveAgentTunnel(w, r)
+		return
+	}
+	if r.URL.Path == "/v1/feedback" || r.URL.Path == "/v1/feedback/attachments" {
+		s.serveFeedback(w, r)
 		return
 	}
 	body, err := io.ReadAll(io.LimitReader(r.Body, maxFile+1))
@@ -212,6 +221,159 @@ func (s *Server) serveAgentTunnel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.AgentTunnel.HandleAgentTunnel(w, r, card)
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeJSONError(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]string{"error": msg})
+}
+
+// serveFeedback handles /v1/feedback and /v1/feedback/attachments BEFORE the
+// 16 MiB body read and without holding s.mu across mailbox disk I/O.
+func (s *Server) serveFeedback(w http.ResponseWriter, r *http.Request) {
+	if s.Feedback == nil {
+		http.Error(w, "feedback mailbox not enabled", http.StatusNotFound)
+		return
+	}
+	w.Header().Set("X-Layer-Feedback", "enabled")
+
+	isAttRoute := r.URL.Path == "/v1/feedback/attachments"
+	if isAttRoute {
+		if r.Method != http.MethodDelete {
+			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+	} else {
+		switch r.Method {
+		case http.MethodPost, http.MethodGet, http.MethodDelete:
+		default:
+			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+	}
+
+	nonce := r.URL.Query().Get("nonce")
+	if nonce == "" || len(nonce) > 64 {
+		writeJSONError(w, http.StatusBadRequest, "missing or invalid nonce")
+		return
+	}
+
+	rc := http.NewResponseController(w)
+	_ = rc.SetReadDeadline(time.Now().Add(15 * time.Second))
+	r.Body = http.MaxBytesReader(w, r.Body, feedback.MaxRequestBodyBytes)
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeJSONError(w, http.StatusRequestEntityTooLarge, "body too large")
+			return
+		}
+		writeJSONError(w, http.StatusBadRequest, "failed to read request body")
+		return
+	}
+
+	// Hold s.mu ONLY for roster sync + signature verification.
+	s.mu.Lock()
+	if err := s.l.syncRoster(); err != nil {
+		s.mu.Unlock()
+		writeJSONError(w, http.StatusInternalServerError, "server roster: "+err.Error())
+		return
+	}
+	if err := s.authenticate(r, body); err != nil {
+		s.mu.Unlock()
+		writeJSONError(w, http.StatusUnauthorized, "unauthorized: "+err.Error())
+		return
+	}
+	card, ok := s.l.roster.member(r.Header.Get("X-Layer-Device"))
+	s.mu.Unlock()
+	if !ok {
+		writeJSONError(w, http.StatusUnauthorized, "unauthorized: not a member device")
+		return
+	}
+
+	// Reject replayed feedback requests within the clockSkew window.
+	replayKey := "fb\x00" + card.ID + "\x00" + nonce
+	if !s.claimReplayKey(replayKey) {
+		writeJSONError(w, http.StatusUnauthorized, "unauthorized: replayed feedback request")
+		return
+	}
+
+	if isAttRoute {
+		id := r.URL.Query().Get("id")
+		err := s.Feedback.DeleteAttachments(id)
+		switch {
+		case err == nil:
+			writeJSON(w, http.StatusOK, map[string]any{"id": id, "hasAttachments": false})
+		case errors.Is(err, feedback.ErrInvalidID):
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+		case errors.Is(err, feedback.ErrDeleted):
+			writeJSON(w, http.StatusGone, map[string]string{"id": id, "status": "deleted"})
+		case errors.Is(err, feedback.ErrNotFound):
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found", "id": id})
+		default:
+			writeJSONError(w, http.StatusInternalServerError, err.Error())
+		}
+		return
+	}
+
+	switch r.Method {
+	case http.MethodPost:
+		var peek struct {
+			ID         string `json:"id"`
+			AppPackage string `json:"appPackage"`
+		}
+		_ = json.Unmarshal(body, &peek)
+		res, err := s.Feedback.Submit(card.ID, body)
+		switch {
+		case err == nil:
+			status := http.StatusCreated
+			if res.Duplicate {
+				status = http.StatusOK
+			}
+			writeJSON(w, status, res)
+		case errors.Is(err, feedback.ErrInvalidID), errors.Is(err, feedback.ErrInvalidRequest):
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+		case errors.Is(err, feedback.ErrAttachmentDisallowed):
+			writeJSON(w, http.StatusUnprocessableEntity, map[string]string{
+				"error":      err.Error(),
+				"appPackage": peek.AppPackage,
+			})
+		case errors.Is(err, feedback.ErrConflict):
+			writeJSON(w, http.StatusConflict, map[string]string{"error": "conflict", "id": peek.ID})
+		case errors.Is(err, feedback.ErrDeleted):
+			writeJSON(w, http.StatusGone, map[string]string{"id": peek.ID, "status": "deleted"})
+		case errors.Is(err, feedback.ErrQuotaExceeded):
+			writeJSONError(w, http.StatusInsufficientStorage, "mailbox storage quota exceeded")
+		default:
+			writeJSONError(w, http.StatusInternalServerError, err.Error())
+		}
+	case http.MethodGet:
+		items, err := s.Feedback.List(false)
+		if err != nil {
+			writeJSONError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if items == nil {
+			items = []feedback.RecordMeta{}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"items": items})
+	case http.MethodDelete:
+		id := r.URL.Query().Get("id")
+		err := s.Feedback.Delete(id)
+		switch {
+		case err == nil:
+			w.WriteHeader(http.StatusNoContent)
+		case errors.Is(err, feedback.ErrInvalidID):
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+		default:
+			writeJSONError(w, http.StatusInternalServerError, err.Error())
+		}
+	}
 }
 
 func (s *Server) claimReplayKey(key string) bool {
@@ -376,29 +538,47 @@ func DialPeer(dev *Device, urls ...string) (*HTTPStore, error) {
 		}
 		errs = append(errs, fmt.Errorf("%s: %s", u, resp.Status))
 	}
+	client.CloseIdleConnections()
 	return nil, fmt.Errorf("no peer reachable: %w", errors.Join(errs...))
 }
 
-func (h *HTTPStore) do(method, target string, body []byte) ([]byte, int, error) {
+// CloseIdleConnections closes any idle keep-alive connections held by this peer's HTTP transport.
+func (h *HTTPStore) CloseIdleConnections() {
+	if h != nil && h.client != nil {
+		h.client.CloseIdleConnections()
+	}
+}
+
+// Do sends a signed HTTP request to this peer using the device's Ed25519 + ML-DSA-65
+// keys and returns the HTTP status code, response body, and response headers.
+func (h *HTTPStore) Do(method, target string, body []byte) (int, []byte, http.Header, error) {
 	when := strconv.FormatInt(time.Now().UnixMilli(), 10)
 	sig, err := h.dev.sign(requestMessage(method, target, when, body))
 	if err != nil {
-		return nil, 0, err
+		return 0, nil, nil, err
 	}
 	req, err := http.NewRequest(method, h.Base+target, bytes.NewReader(body))
 	if err != nil {
-		return nil, 0, err
+		return 0, nil, nil, err
 	}
 	req.Header.Set("X-Layer-Device", h.dev.ID())
 	req.Header.Set("X-Layer-Time", when)
 	req.Header.Set("X-Layer-Sig", base64.StdEncoding.EncodeToString(sig))
+	if method == http.MethodPost && len(body) > 0 {
+		req.Header.Set("Content-Type", "application/json")
+	}
 	resp, err := h.client.Do(req)
 	if err != nil {
-		return nil, 0, err
+		return 0, nil, nil, err
 	}
 	defer resp.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxFile+1))
-	return data, resp.StatusCode, err
+	return resp.StatusCode, data, resp.Header.Clone(), err
+}
+
+func (h *HTTPStore) do(method, target string, body []byte) ([]byte, int, error) {
+	code, data, _, err := h.Do(method, target, body)
+	return data, code, err
 }
 
 func (h *HTTPStore) List(dir string) ([]string, error) {

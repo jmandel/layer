@@ -26,6 +26,8 @@ import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import dev.mandel.layer.client.feedback.ShakeFeedback
 import dev.mandel.layer.feedback.FeedbackActivity
+import dev.mandel.layer.inference.InferenceStore
+import dev.mandel.layer.inference.ModelCatalog
 import dev.mandel.layer.inference.ui.AiModelsActivity
 import dev.mandel.layer.remote.RemoteDoorActivity
 import dev.mandel.layer.remote.RemoteDoorController
@@ -59,6 +61,8 @@ class MainActivity : ComponentActivity() {
     private val syncing = AtomicBoolean(false)
     private val reloadQueued = AtomicBoolean(false)
     private val mainHandler = Handler(Looper.getMainLooper())
+    @Volatile private var cachedAiModels: String = ""
+    @Volatile private var cachedAiGrants: String = ""
 
     private val changes = object : ContentObserver(mainHandler) {
         override fun onChange(selfChange: Boolean) = scheduleReload()
@@ -73,7 +77,12 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         Layer.init(this)
         RemoteDoorController.init(this)
-        ShakeFeedback.attach(this, "Layer") { "Home" }
+        ShakeFeedback.attach(
+            activity = this,
+            appName = "Layer",
+            screenProvider = { "Home" },
+            stateProvider = { layerDebugState() },
+        )
 
         if (savedInstanceState == null) {
             intent?.data?.let(::queueJoinLink)
@@ -261,6 +270,28 @@ class MainActivity : ComponentActivity() {
             val reqCount = policy.optJSONArray("requests")?.length() ?: 0
             appsCount to reqCount
         }.getOrNull()
+
+        // Cache non-secret AI model & grant summary off-main (NEVER call listAccounts(), which decrypts secrets).
+        runCatching {
+            val infStore = InferenceStore(app)
+            val dlStates = infStore.listDownloadStates()
+            cachedAiModels = ModelCatalog.ALL_MODELS.joinToString(",") { spec ->
+                val st = when {
+                    ModelCatalog.isInstalled(app, spec.id) -> "ready"
+                    else -> dlStates[spec.id]?.status ?: "none"
+                }
+                "${spec.id}:$st"
+            }
+            cachedAiGrants = infStore.listGrants().joinToString(",") { g ->
+                val appShort = g.principal.substringAfterLast('.')
+                val flags = buildString {
+                    if (g.localAllowed) append('L')
+                    if (g.cloudAllowed) append('C')
+                    if (isEmpty()) append('-')
+                }
+                "$appShort:$flags"
+            }
+        }
 
         val testRecords = if (statusJson != null) {
             runCatching {
@@ -477,5 +508,34 @@ class MainActivity : ComponentActivity() {
                 .setPrimaryClip(ClipData.newPlainText(label, text))
         }
         state.update { it.copy(notice = "Copied to clipboard.", noticeIsError = false) }
+    }
+
+    private fun layerDebugState(): Map<String, String> {
+        val s = state.value
+        val phaseLabel = when (s.phase) {
+            HomePhase.Loading -> "loading"
+            is HomePhase.NeedsDevice -> "needs_device"
+            is HomePhase.NeedsJoin -> "needs_join"
+            is HomePhase.AwaitingApproval -> "awaiting_approval"
+            HomePhase.Ready -> "ready"
+            is HomePhase.Broken -> "broken"
+        }
+        val out = LinkedHashMap<String, String>()
+        out["phase"] = phaseLabel
+        out["syncing"] = (s.sync.syncing || s.sync.btSyncing).toString()
+        if (s.sync.lastOkAt > 0L) {
+            out["last_ok_age_s"] = ((System.currentTimeMillis() - s.sync.lastOkAt) / 1000L).coerceAtLeast(0L).toString()
+        }
+        s.sync.errorSummary?.takeIf { it.isNotBlank() }?.let { out["sync_error"] = it }
+        out["pending"] = s.sync.pendingChanges.toString()
+        out["rejected"] = s.sync.rejectedSegments.toString()
+        out["devices"] = s.devices.size.toString()
+        out["waiting"] = s.waiting.size.toString()
+        s.accessAppCount?.let { out["apps"] = it.toString() }
+        out["requests"] = s.accessRequestCount.toString()
+        out["door_open"] = s.door.doorOpen.toString()
+        cachedAiModels.takeIf { it.isNotEmpty() }?.let { out["models"] = it }
+        cachedAiGrants.takeIf { it.isNotEmpty() }?.let { out["ai_grants"] = it }
+        return out
     }
 }

@@ -50,9 +50,9 @@ YubiKey-protected".
 | Threat | Before | After |
 |---|---|---|
 | Disk stolen while powered off | LUKS already protects it | Same, plus the keyguard |
-| Someone reads files on the running system, or a copy or backup of `~/.local/share/layer` or `/var/lib/layer` | `device.key` gives every past and future record; the identity files open every password and 2FA secret | `device.keyguard` is useless without an enrolled YubiKey and its PIN (or the recovery code). Store files are age-encrypted to member devices. |
-| Code running as `jmandel` (not root) | Reads `device.key` and the identity files | Can't unwrap without a YubiKey. Can't read or change the relay's files (owned by `layer`, 0700). Can't attach to a running `layer` command. **But** see "Not protected". |
-| The relay process is compromised (it faces the LAN and Tailscale) | It held the device key | It holds no key. The worst it can do is withhold, delete or garble files; phones verify every file they read. |
+| Someone reads files on the running system, or a copy or backup of `~/.local/share/layer` or `/var/lib/layer` | `device.key` gives every past and future record; the identity files open every password and 2FA secret | `device.keyguard` is useless without an enrolled YubiKey and its PIN (or the recovery code). Store files are age-encrypted to member devices. Feedback reports in `/var/lib/layer/feedback` are E2E age-sealed to `~/.config/layer/feedback.key` (mode `0600`, no YubiKey required). |
+| Code running as `jmandel` (not root) | Reads `device.key` and the identity files | Can't unwrap `device.keyguard` without a YubiKey. Can't read or change the relay's files (owned by `layer`, 0700). Can't attach to a running `layer` command. **Can** read `~/.config/layer/feedback.key` and talk to `/run/layer/agent-door.sock` to decrypt feedback reports (non-vault apps only) and post signed feedback replies. **See also** "Not protected". |
+| The relay process is compromised (it faces the LAN and Tailscale) | It held the device key | It holds no device key and no feedback private key. The worst it can do is withhold, delete or garble files or feedback blobs; phones verify every KV file and every feedback reply signature, and reports/attachments stay age-sealed end-to-end. |
 | A YubiKey is lost | n/a | The finder needs its PIN (8 tries, then it locks) and a copy of `device.keyguard`. Remove its slot anyway. |
 | Root on woodear | Everything | Not protected. Root can read keys from a command's memory while it runs, swap the binary, or log the PIN. |
 | Quantum computer, "harvest now, decrypt later" | Data: hybrid ML-KEM. Keys at rest: plaintext. | The keyguard is symmetric (AES-256-GCM, HKDF-SHA256 over a 256-bit `hmac-secret`). FIDO2's PIN protocol runs ECDH P-256 over USB, only inside woodear. The optional touch proofs use ECDSA P-256, which only proves a touch happened at that moment. |
@@ -91,6 +91,14 @@ YubiKey-protected".
   old blocks can survive, inside the LUKS volume. Backups or snapshots taken
   before the migration still hold them: delete them, or rotate (see
   "Recovery").
+- **Feedback mailbox key (`~/.config/layer/feedback.key`).** Feedback reports
+  and debug attachments (strictly limited to Layer, Pods, and Reed; vault apps
+  Pass and Codes are blocked by Wall 5 allowlists on phone, relay, and CLI) are
+  E2E age-sealed to `~/.config/layer/feedback.key` (mode `0600`, no YubiKey
+  required) so local triage agents can read reports and post signed replies
+  unattended. Any process running as `jmandel` or `root` on `woodear` can
+  decrypt feedback reports and sign feedback replies; compromising it does not
+  expose `device.keyguard` or any vault secrets.
 - **What phones hold.** Each phone keeps its own keys in its Keystore; this
   change doesn't touch them.
 

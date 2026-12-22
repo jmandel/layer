@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"personal-layer/core"
+	"personal-layer/core/feedback"
 )
 
 // Hub manages authenticated outbound reverse tunnels from Layer phones.
@@ -23,6 +24,9 @@ import (
 type Hub struct {
 	mu       sync.RWMutex
 	sessions map[string]*PhoneSession // verified device ID -> active session
+
+	// Feedback optionally attaches the local feedback mailbox store to ServeUnix.
+	Feedback *feedback.Store
 
 	// Tuning knobs (zero means defaults; tests may shorten them).
 	HelloTimeout       time.Duration

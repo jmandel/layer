@@ -132,6 +132,9 @@ object Layer {
             prefs.edit().putLong("trashSweptAt", now).apply()
             runCatching { Trash.eraseExpired(now) }
         }
+        if (r.isSuccess) {
+            runCatching { dev.mandel.layer.feedback.FeedbackSyncWorker.onLayerSyncSucceeded(ctx) }
+        }
         notifyChanged()
         ctx.contentResolver.notifyChange(uriFor(SYNC_STATUS), null)
     }

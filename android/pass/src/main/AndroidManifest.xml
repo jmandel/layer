@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
 
     <application
         android:allowBackup="false"
@@ -7,6 +8,10 @@
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher_round"
         android:theme="@style/Pass">
+        <!-- Wall 2 of 4-wall vault isolation: strip feedback capture provider from Pass. -->
+        <provider
+            android:name="dev.mandel.layer.client.feedback.FeedbackCaptureProvider"
+            tools:node="remove" />
         <!-- Layer namespaces (core/access): only Pass reads or writes pass.*. -->
         <meta-data
             android:name="dev.mandel.layer.namespaces"

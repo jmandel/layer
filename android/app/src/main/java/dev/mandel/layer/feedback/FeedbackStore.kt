@@ -1,107 +1,142 @@
 package dev.mandel.layer.feedback
 
 import android.content.Context
-import androidx.compose.runtime.Immutable
-import dev.mandel.layer.FlushUrgency
+import android.util.Log
 import dev.mandel.layer.Layer
 import dev.mandel.layer.client.feedback.ShakeFeedback
+import dev.mandel.layer.core.mobile.Mobile
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.withContext
-import org.json.JSONArray
 import org.json.JSONObject
-import java.util.Locale
-import java.util.UUID
+import java.io.File
+
+private const val TAG = "FeedbackStore"
 
 /**
- * One user feedback item stored in Layer's encrypted `layer.feedback` collection.
- */
-@Immutable
-data class FeedbackItem(
-    val id: String,
-    val appName: String,
-    val appPackage: String,
-    val appVersion: String,
-    val screen: String,
-    val folded: Boolean,
-    val dark: Boolean,
-    val text: String,
-    val status: String = STATUS_OPEN,
-    val createdAtMs: Long,
-    val reply: String? = null,
-    val resolvedAtMs: Long? = null,
-) {
-    val isResolved: Boolean get() = status.equals(STATUS_RESOLVED, ignoreCase = true)
-
-    companion object {
-        const val STATUS_OPEN = "open"
-        const val STATUS_RESOLVED = "resolved"
-    }
-}
-
-/**
- * Encrypted `layer.feedback` store backed by [Layer.node] + local `shake_feedback_enabled` setting.
+ * Feedback mailbox store backed by atomic file-per-report local storage under
+ * `context.noBackupFilesDir/feedback_mailbox/` and authenticated `/v1/feedback` HTTP requests
+ * via Go's `Node.feedbackRequest` (ZERO Layer KV writes!).
  *
- * All Layer node reads/writes run off-main (`Dispatchers.IO`). Writes flush locally immediately
- * and trigger [Layer.onChange] with [FlushUrgency.URGENT] so sync runs in the background without
- * blocking UI or local IPC (§12).
+ * Read-only Layer KV access is used solely to fetch `layer.feedback.key/mailbox` (woodear's
+ * age encryption recipient + Ed25519 reply-verification public key), cached locally for offline use.
  */
 object FeedbackStore {
-    const val COLLECTION = "layer.feedback"
+    const val KEY_COLLECTION = FeedbackMailboxEngine.KEY_COLLECTION
+    const val KEY_RECORD_ID = FeedbackMailboxEngine.KEY_RECORD_ID
     const val PREFS_NAME = "layer_feedback"
     const val KEY_SHAKE_ENABLED = "shake_feedback_enabled"
+    const val MAX_LOCAL_ATTACHMENTS_BYTES = FeedbackMailboxEngine.MAX_LOCAL_ATTACHMENTS_BYTES
 
-    /** Generates a chronologically sortable, globally unique feedback record ID. */
-    fun newId(nowMs: Long = System.currentTimeMillis()): String {
-        val suffix = UUID.randomUUID().toString().substring(0, 8)
-        return String.format(Locale.US, "%013d-%s", nowMs.coerceAtLeast(0L), suffix)
+    val ALLOWED_ATTACHMENT_PACKAGES: Set<String> = FeedbackMailboxEngine.ALLOWED_ATTACHMENT_PACKAGES
+
+    private val _changes = MutableSharedFlow<Unit>(extraBufferCapacity = 8)
+
+    /** Emits whenever local feedback storage, outbox state, or `inbox_cache.json` changes. */
+    val changes: SharedFlow<Unit> = _changes.asSharedFlow()
+
+    @Volatile
+    private var engineInstance: FeedbackMailboxEngine? = null
+
+    private fun engine(context: Context): FeedbackMailboxEngine {
+        engineInstance?.let { return it }
+        return synchronized(this) {
+            engineInstance ?: createDefaultEngine(context.applicationContext).also { engineInstance = it }
+        }
     }
 
-    /** Encodes a [FeedbackItem] to its Layer record JSON object. Null optional fields are omitted. */
-    fun encodeJson(item: FeedbackItem): JSONObject = JSONObject().apply {
-        put("appName", item.appName)
-        put("appPackage", item.appPackage)
-        put("appVersion", item.appVersion)
-        put("screen", item.screen)
-        put("folded", item.folded)
-        put("dark", item.dark)
-        put("text", item.text)
-        put("status", item.status.ifBlank { FeedbackItem.STATUS_OPEN })
-        put("createdAtMs", item.createdAtMs)
-        item.reply?.takeIf { it.isNotEmpty() }?.let { put("reply", it) }
-        item.resolvedAtMs?.let { put("resolvedAtMs", it) }
-    }
+    private fun createDefaultEngine(app: Context): FeedbackMailboxEngine {
+        val rootDir = File(app.noBackupFilesDir, "feedback_mailbox")
+        val keySource = object : FeedbackKeySource {
+            override fun readMailboxKeyJson(): String {
+                Layer.init(app)
+                if (!Layer.hasDevice || !Layer.joined) return ""
+                return runCatching { Layer.node().get(KEY_COLLECTION, KEY_RECORD_ID).orEmpty() }
+                    .getOrDefault("")
+            }
+        }
+        val transport = object : FeedbackTransport {
+            override fun request(method: String, pathAndQuery: String, body: ByteArray?): FeedbackHttpResponse {
+                Layer.init(app)
+                check(Layer.hasDevice && Layer.joined) { "Layer isn't set up on this phone yet." }
+                val peers = Layer.peers
+                check(peers.isNotBlank()) { "No Layer peers configured." }
+                val resp = Layer.node().feedbackRequest(peers, method, pathAndQuery, body)
+                return FeedbackHttpResponse(
+                    status = resp.status.toInt(),
+                    body = resp.body.orEmpty(),
+                    peer = resp.peer.orEmpty(),
+                )
+            }
+        }
+        val crypto = object : FeedbackCrypto {
+            override fun generateReplyKey(): DeviceReplyKey {
+                val raw = Mobile.feedbackGenerateReplyKey()
+                val obj = JSONObject(raw)
+                return DeviceReplyKey(
+                    identity = obj.getString("identity"),
+                    recipient = obj.getString("recipient"),
+                )
+            }
 
-    /** Decodes a Layer `layer.feedback` record JSON object under record key [id]. */
-    fun decodeJson(id: String, json: JSONObject): FeedbackItem {
-        val reply = if (json.has("reply") && !json.isNull("reply")) {
-            json.optString("reply").takeIf { it.isNotEmpty() }
-        } else {
-            null
+            override fun seal(recipient: String, plaintext: ByteArray): ByteArray =
+                Mobile.feedbackSeal(recipient, plaintext)
+
+            override fun unseal(identity: String, ciphertext: ByteArray): ByteArray =
+                Mobile.feedbackUnseal(identity, ciphertext)
+
+            override fun verifyReply(
+                pubB64: String,
+                id: String,
+                status: String,
+                repliedAt: Long,
+                message: String,
+                sigB64: String,
+            ) {
+                Mobile.feedbackVerifyReply(pubB64, id, status, repliedAt, message, sigB64)
+            }
         }
-        val resolvedAtMs = if (json.has("resolvedAtMs") && !json.isNull("resolvedAtMs")) {
-            runCatching { json.getLong("resolvedAtMs") }.getOrNull()
-        } else {
-            null
-        }
-        return FeedbackItem(
-            id = id,
-            appName = json.optString("appName", ""),
-            appPackage = json.optString("appPackage", ""),
-            appVersion = json.optString("appVersion", ""),
-            screen = json.optString("screen", ""),
-            folded = json.optBoolean("folded", false),
-            dark = json.optBoolean("dark", false),
-            text = json.optString("text", ""),
-            status = json.optString("status", FeedbackItem.STATUS_OPEN).ifBlank { FeedbackItem.STATUS_OPEN },
-            createdAtMs = json.optLong("createdAtMs", 0L),
-            reply = reply,
-            resolvedAtMs = resolvedAtMs,
+        return FeedbackMailboxEngine(
+            rootDir = rootDir,
+            keySource = keySource,
+            transport = transport,
+            crypto = crypto,
+            logger = { msg -> Log.w(TAG, msg) },
         )
     }
 
+    internal fun emitChanged() {
+        _changes.tryEmit(Unit)
+    }
+
+    // ---- Pure helpers ----
+
+    fun isAttachmentAllowed(appPackage: String): Boolean =
+        FeedbackMailboxEngine.isAttachmentAllowed(appPackage)
+
+    /** Generates a chronologically sortable, globally unique feedback record ID (`^\d{13}-[0-9a-f]{8}$`). */
+    fun newId(nowMs: Long = System.currentTimeMillis()): String =
+        FeedbackMailboxEngine.newId(nowMs)
+
+    /** Extracts the 13-digit millisecond timestamp prefix from a feedback record ID, or `0L`. */
+    fun parseIdTimestampMs(id: String): Long =
+        FeedbackMailboxEngine.parseIdTimestampMs(id)
+
+    /** Encodes a [FeedbackItem] to its local JSON object. */
+    fun encodeJson(item: FeedbackItem): JSONObject =
+        FeedbackMailboxEngine.encodeLocalItemJson(item)
+
+    /** Decodes a local [FeedbackItem] JSON object under record key [id]. */
+    fun decodeJson(id: String, json: JSONObject): FeedbackItem =
+        FeedbackMailboxEngine.decodeLocalItemJson(id, json)
+
     /** Sorts feedback items newest-first (deterministic tie-break on [FeedbackItem.id]). */
     fun sortNewestFirst(items: List<FeedbackItem>): List<FeedbackItem> =
-        items.sortedWith(compareByDescending<FeedbackItem> { it.createdAtMs }.thenByDescending { it.id })
+        FeedbackMailboxEngine.sortNewestFirst(items)
+
+    // ---- Local Shake preference ----
 
     /** Local preference for Shake-to-Feedback (default ON). Safe to read quickly from SharedPreferences. */
     fun isShakeEnabled(context: Context): Boolean =
@@ -119,31 +154,55 @@ object FeedbackStore {
         ShakeFeedback.setCachedEnabled(enabled)
     }
 
+    // ---- Mailbox status helpers ----
+
+    /** Timestamp (epoch ms) of the last successful server inbox refresh, or `null` if never synced. */
+    fun inboxLastSyncedMs(context: Context): Long? =
+        engine(context).inboxLastSyncedMs()
+
+    /** True if the mailbox public key (`layer.feedback.key/mailbox`) is synced or cached locally. */
+    fun hasMailboxKey(context: Context): Boolean =
+        engine(context).hasMailboxKey()
+
+    /** True if any non-failed outbox reports or delete/rmatt ops are waiting to be synced. */
+    fun hasPendingWork(context: Context): Boolean =
+        engine(context).hasPendingWork()
+
+    // ---- Public store operations ----
+
     /**
-     * Writes [item] to Layer's encrypted `layer.feedback` collection off-main, flushes locally,
-     * notifies observers, and queues an urgent background sync (§12).
+     * Saves [item] (and optional [payload]) atomically to local storage + outbox off-main,
+     * enqueues [FeedbackSyncWorker], and triggers an immediate background drain.
      */
-    suspend fun submit(context: Context, item: FeedbackItem): Result<FeedbackItem> =
+    suspend fun submit(
+        context: Context,
+        item: FeedbackItem,
+        payload: FeedbackAttachmentPayload? = null,
+    ): Result<FeedbackItem> =
         withContext(Dispatchers.IO) {
-            runCatching { submitBlocking(context, item) }
+            runCatching { submitBlocking(context, item, payload) }
         }
 
     /** Blocking IO helper for [submit]; callers must be off the main thread. */
-    fun submitBlocking(context: Context, item: FeedbackItem): FeedbackItem {
+    fun submitBlocking(
+        context: Context,
+        item: FeedbackItem,
+        payload: FeedbackAttachmentPayload? = null,
+    ): FeedbackItem {
         val app = context.applicationContext
         Layer.init(app)
         check(Layer.hasDevice && Layer.joined) { "Layer isn't set up on this phone yet." }
-        val node = Layer.node()
-        node.set(COLLECTION, item.id, encodeJson(item).toString())
-        node.flush()
-        Layer.onChange(FlushUrgency.URGENT)
-        runCatching { app.contentResolver.notifyChange(Layer.uriFor(COLLECTION), null) }
-        return item
+        val saved = engine(app).submit(item, payload)
+        emitChanged()
+        FeedbackSyncWorker.enqueue(app)
+        FeedbackSyncWorker.triggerImmediate(app)
+        return saved
     }
 
     /**
-     * Reads all live items in `layer.feedback` off-main, sorted newest-first.
-     * Returns an empty list if Layer is not yet set up/joined.
+     * Returns the merged inbox view (pending outbox + local submitted archive + cached server
+     * inbox), sorted newest-first, deriving [FeedbackDeliveryState.SENDING] live from
+     * [FeedbackSyncWorker.inFlightIds].
      */
     suspend fun list(context: Context): Result<List<FeedbackItem>> =
         withContext(Dispatchers.IO) {
@@ -155,31 +214,89 @@ object FeedbackStore {
         val app = context.applicationContext
         Layer.init(app)
         if (!Layer.hasDevice || !Layer.joined) return emptyList()
-        val node = Layer.node()
-        val ids = JSONArray(node.iDs(COLLECTION))
-        val out = ArrayList<FeedbackItem>(ids.length())
-        for (i in 0 until ids.length()) {
-            val id = ids.getString(i)
-            val raw = node.get(COLLECTION, id)
-            if (raw.isNullOrEmpty()) continue
-            runCatching { decodeJson(id, JSONObject(raw)) }.onSuccess { out.add(it) }
-        }
-        return sortNewestFirst(out)
+        return engine(app).list(inFlightIds = FeedbackSyncWorker.inFlightIds.value)
     }
 
-    /** Deletes a feedback item by [id] (moves to Layer Trash) off-main and queues sync. */
+    /**
+     * Fetches `GET /v1/feedback`, verifies & unseals replies, updates `inbox_cache.json`,
+     * and returns the merged list.
+     */
+    suspend fun refreshFromServer(context: Context): Result<List<FeedbackItem>> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val app = context.applicationContext
+                Layer.init(app)
+                check(Layer.hasDevice && Layer.joined) { "Layer isn't set up on this phone yet." }
+                engine(app).refreshFromServer()
+                emitChanged()
+                engine(app).list(inFlightIds = FeedbackSyncWorker.inFlightIds.value)
+            }
+        }
+
+    /** Reads the local phone copy of debug attachments for [id] (for the viewer). */
+    suspend fun readBlob(context: Context, id: String): Result<FeedbackAttachmentPayload?> =
+        withContext(Dispatchers.IO) {
+            runCatching { readBlobBlocking(context, id) }
+        }
+
+    /** Blocking IO helper for [readBlob]; callers must be off the main thread. */
+    fun readBlobBlocking(context: Context, id: String): FeedbackAttachmentPayload? =
+        engine(context).readLocalAttachment(id)
+
+    /**
+     * Immediately removes local attachment copies for [id], updates local metadata, and either
+     * strips attachments from an unattempted outbox entry or queues `DELETE /v1/feedback/attachments`.
+     */
+    suspend fun removeAttachments(context: Context, id: String): Result<Unit> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val app = context.applicationContext
+                Layer.init(app)
+                check(Layer.hasDevice && Layer.joined) { "Layer isn't set up on this phone yet." }
+                engine(app).removeAttachments(id)
+                emitChanged()
+                FeedbackSyncWorker.enqueue(app)
+                FeedbackSyncWorker.triggerImmediate(app)
+                Unit
+            }
+        }
+
+    /**
+     * Deletes [id] immediately from the local view and queues `DELETE /v1/feedback?id=<id>` if
+     * the item may already exist on the server.
+     */
     suspend fun delete(context: Context, id: String): Result<Unit> =
         withContext(Dispatchers.IO) {
             runCatching {
                 val app = context.applicationContext
                 Layer.init(app)
                 check(Layer.hasDevice && Layer.joined) { "Layer isn't set up on this phone yet." }
-                val node = Layer.node()
-                node.delete(COLLECTION, id)
-                node.flush()
-                Layer.onChange(FlushUrgency.URGENT)
-                runCatching { app.contentResolver.notifyChange(Layer.uriFor(COLLECTION), null) }
+                engine(app).delete(id)
+                emitChanged()
+                if (engine(app).hasPendingWork()) {
+                    FeedbackSyncWorker.enqueue(app)
+                    FeedbackSyncWorker.triggerImmediate(app)
+                }
                 Unit
             }
         }
+
+    /** Drains queued ops and outbox entries, then refreshes `inbox_cache.json`. */
+    suspend fun drainAndRefresh(
+        context: Context,
+        onInFlightChanged: (id: String, inFlight: Boolean) -> Unit = { _, _ -> },
+    ): FeedbackDrainResult = withContext(Dispatchers.IO) {
+        drainAndRefreshBlocking(context, onInFlightChanged)
+    }
+
+    /** Blocking drain + refresh used by [FeedbackSyncWorker]. */
+    fun drainAndRefreshBlocking(
+        context: Context,
+        onInFlightChanged: (id: String, inFlight: Boolean) -> Unit = { _, _ -> },
+    ): FeedbackDrainResult {
+        val app = context.applicationContext
+        val result = engine(app).drainAndRefresh(onInFlightChanged = onInFlightChanged)
+        emitChanged()
+        return result
+    }
 }

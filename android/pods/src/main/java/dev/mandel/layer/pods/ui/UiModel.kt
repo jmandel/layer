@@ -72,6 +72,10 @@ class UiModel : ViewModel() {
     /** Two panes are showing; set by PodsRoot from the window width. */
     var split by mutableStateOf(false)
 
+    /** Most recent transcript status wire value observed on the active Episode page (for Shake-to-Feedback). */
+    @Volatile
+    var transcriptStatus: String? = null
+
     // What the right half last showed beside Feeds, Recent and For You, so it comes back
     // with its tab and holds still when the lists re-rank.
     private var heldShow: HeldShow? = null

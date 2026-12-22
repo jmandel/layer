@@ -54,7 +54,12 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         controller = PodsController.from(this)
         session = runCatching { controller.attachSession(this) }.getOrNull()?.also { lifecycle.addObserver(it) }
-        ShakeFeedback.attach(this, "Pods") { vm.currentScreenName }
+        ShakeFeedback.attach(
+            activity = this,
+            appName = "Pods",
+            screenProvider = { vm.currentScreenName },
+            stateProvider = { podsDebugState() },
+        )
         if (savedInstanceState == null) {
             handle(intent)
             requestNotificationsOnceIfNeeded()
@@ -216,5 +221,48 @@ class MainActivity : ComponentActivity() {
                 importText(text)
             }
         }
+    }
+
+    private fun podsDebugState(): Map<String, String> {
+        val out = LinkedHashMap<String, String>()
+        out["tab"] = vm.tab.label
+        out["split"] = vm.split.toString()
+        when (val top = vm.top) {
+            is Screen.Show -> out["feed_id"] = top.feedId
+            is Screen.EpisodeDetail -> {
+                out["feed_id"] = top.feedId
+                out["episode_id"] = top.episodeId
+            }
+            Screen.Home, Screen.Archived -> Unit
+        }
+        val pb = controller.playbackState.value
+        pb.episode?.let { out["play_id"] = it.id }
+        out["playing"] = pb.isPlaying.toString()
+        out["buffering"] = pb.isBuffering.toString()
+        out["loading"] = pb.isLoading.toString()
+        if (pb.episode != null) {
+            out["pos_ms"] = pb.positionMs.toString()
+            out["dur_ms"] = pb.durationMs.toString()
+            out["speed"] = pb.speed.toString()
+        }
+        pb.error?.takeIf { it.isNotBlank() }?.let { out["play_error"] = it }
+
+        val home = controller.homeState.value
+        out["layer_mode"] = home.sync.mode.name.lowercase()
+        home.sync.error?.takeIf { it.isNotBlank() }?.let { out["layer_error"] = it }
+        val ref = home.refresh
+        out["refresh"] = if (ref.active) "${ref.completed}/${ref.total}" else "idle(ok=${ref.succeededCount},err=${ref.failedCount})"
+
+        val dl = controller.downloadsState.value
+        out["downloads"] = "act=${dl.active.size},q=${dl.queued.size},err=${dl.failed.size}"
+
+        vm.transcriptStatus?.takeIf { it.isNotBlank() }?.let { out["transcript"] = it }
+        controller.autoTranscribeBlockedReason.value?.takeIf { it.isNotBlank() }?.let {
+            out["auto_transcribe_blocked"] = it
+        }
+        controller.tasteProfileState.value.lastError?.takeIf { it.isNotBlank() }?.let {
+            out["ai_error"] = it
+        }
+        return out
     }
 }

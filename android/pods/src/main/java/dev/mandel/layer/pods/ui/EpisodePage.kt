@@ -45,6 +45,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -187,6 +188,7 @@ private fun Body(a: Actions, s: EpisodeDetailState, playback: PlaybackStateUi, p
     // Transcript state is its own narrow flow; null until the first emission (never assert absence early, §2).
     val transcript by remember(ep.mediaId) { a.c.observeEpisodeTranscript(ep.feedId, ep.id) }
         .collectAsState(initial = null as EpisodeTranscriptUi?)
+    SideEffect { a.vm.transcriptStatus = transcript?.status?.wire }
     val tabs = remember(s.chapters.isNotEmpty()) {
         if (s.chapters.isNotEmpty()) DetailTab.entries.toList() else listOf(DetailTab.NOTES, DetailTab.TRANSCRIPT)
     }

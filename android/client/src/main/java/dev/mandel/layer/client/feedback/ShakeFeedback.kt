@@ -1,5 +1,6 @@
 package dev.mandel.layer.client.feedback
 
+import android.content.ClipData
 import android.content.Context
 import android.content.Intent
 import android.content.res.Configuration
@@ -7,6 +8,7 @@ import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
+import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import androidx.activity.ComponentActivity
@@ -132,6 +134,8 @@ object LayerFeedback {
     const val EXTRA_SCREEN = "dev.mandel.layer.feedback.EXTRA_SCREEN"
     const val EXTRA_FOLDED = "dev.mandel.layer.feedback.EXTRA_FOLDED"
     const val EXTRA_DARK = "dev.mandel.layer.feedback.EXTRA_DARK"
+    const val EXTRA_CAPTURE_TOKEN = "dev.mandel.layer.feedback.EXTRA_CAPTURE_TOKEN"
+    const val EXTRA_WITHHELD = "dev.mandel.layer.feedback.EXTRA_WITHHELD"
 
     /**
      * Fast `PackageManager` check for whether Layer is installed AND exposes `FeedbackActivity`
@@ -152,6 +156,9 @@ object LayerFeedback {
         screen: String,
         folded: Boolean,
         dark: Boolean,
+        captureToken: String? = null,
+        captureUris: List<Uri> = emptyList(),
+        withheld: String? = null,
     ): Intent = Intent()
         .setClassName(LayerClient.LAYER_PACKAGE, FEEDBACK_ACTIVITY_CLASS)
         .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
@@ -161,6 +168,22 @@ object LayerFeedback {
         .putExtra(EXTRA_SCREEN, screen)
         .putExtra(EXTRA_FOLDED, folded)
         .putExtra(EXTRA_DARK, dark)
+        .apply {
+            if (!captureToken.isNullOrBlank()) {
+                putExtra(EXTRA_CAPTURE_TOKEN, captureToken)
+            }
+            if (!withheld.isNullOrBlank()) {
+                putExtra(EXTRA_WITHHELD, withheld)
+            }
+            if (captureUris.isNotEmpty()) {
+                val clip = ClipData.newRawUri("feedback_attachments", captureUris.first())
+                for (i in 1 until captureUris.size) {
+                    clip.addItem(ClipData.Item(captureUris[i]))
+                }
+                clipData = clip
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+        }
 
     /**
      * Queries Layer's `LayerProvider` for the user's `shake_feedback_enabled` setting.
@@ -215,8 +238,20 @@ object ShakeFeedback {
         activity: ComponentActivity,
         appName: String,
         screenProvider: () -> String = { "" },
+    ): DefaultLifecycleObserver = attach(activity, appName, screenProvider, stateProvider = { emptyMap() })
+
+    /**
+     * Overload that also supplies a main-thread-safe [stateProvider] for bounded debug state.
+     * Vault apps (`Pass`, `Codes`) must never pass a [stateProvider] and are also blocked by
+     * [CapturePolicy].
+     */
+    fun attach(
+        activity: ComponentActivity,
+        appName: String,
+        screenProvider: () -> String,
+        stateProvider: () -> Map<String, String>,
     ): DefaultLifecycleObserver {
-        val observer = ShakeLifecycleObserver(activity, appName, screenProvider)
+        val observer = ShakeLifecycleObserver(activity, appName, screenProvider, stateProvider)
         activity.lifecycle.addObserver(observer)
         return observer
     }
@@ -225,6 +260,7 @@ object ShakeFeedback {
         private val activity: ComponentActivity,
         private val appName: String,
         private val screenProvider: () -> String,
+        private val stateProvider: () -> Map<String, String>,
     ) : DefaultLifecycleObserver {
         private val appContext = activity.applicationContext
         private val sensorManager = appContext.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
@@ -319,13 +355,23 @@ object ShakeFeedback {
             val folded = config.smallestScreenWidthDp < 600
             val dark = (config.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
             val screen = runCatching { screenProvider() }.getOrDefault("")
+            val appPkg = appContext.packageName
+            val capture = runCatching { FeedbackCapture.startOnShake(activity, stateProvider) }.getOrNull()
+            val uris = if (capture?.token != null) {
+                capture.parts.map { part -> FeedbackCaptureProvider.uriFor(appPkg, capture.token, part) }
+            } else {
+                emptyList()
+            }
             val intent = LayerFeedback.buildIntent(
                 appName = appName,
-                appPackage = appContext.packageName,
+                appPackage = appPkg,
                 appVersion = cachedVersionName.orEmpty(),
                 screen = screen,
                 folded = folded,
                 dark = dark,
+                captureToken = capture?.token,
+                captureUris = uris,
+                withheld = capture?.allowed?.withheld,
             )
             runCatching { activity.startActivity(intent) }
         }

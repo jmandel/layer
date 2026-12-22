@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+
+	"personal-layer/core/feedback"
 )
 
 // Wire protocol constants shared between the Go relay/CLI and the Android app / uid 2000 helper.
@@ -128,12 +130,21 @@ type DeviceInfo struct {
 	ActiveStreams int    `json:"active_streams"`
 }
 
-// LocalControlReq is the 1-line JSON header sent by `layer phone` over the local Unix socket.
+// LocalControlReq is the 1-line JSON header sent by `layer phone` and `layer feedback`
+// over the local Unix socket.
 type LocalControlReq struct {
-	Action string          `json:"action"` // "status" or "open"
+	Action string          `json:"action"` // "status", "open", "feedback_ls", "feedback_get", "feedback_reply", "feedback_delete", "feedback_watch"
 	Device string          `json:"device,omitempty"`
 	Probe  bool            `json:"probe,omitempty"` // for "status": send on-demand PING probe to verify live phone + helper
 	Req    *ReqOpenPayload `json:"req,omitempty"`
+
+	// Feedback mailbox actions
+	ID               string `json:"id,omitempty"`
+	OpenOnly         bool   `json:"open_only,omitempty"`
+	Status           string `json:"status,omitempty"`
+	RepliedAt        int64  `json:"replied_at,omitempty"`
+	SealedReply      string `json:"sealed_reply,omitempty"`
+	PurgeAttachments bool   `json:"purge_attachments,omitempty"`
 }
 
 // LocalControlResp is the 1-line JSON reply from `layer serve` over the local Unix socket.
@@ -143,6 +154,28 @@ type LocalControlResp struct {
 	DeviceID   string       `json:"device_id,omitempty"`
 	DeviceName string       `json:"device_name,omitempty"`
 	Devices    []DeviceInfo `json:"devices,omitempty"`
+}
+
+// FeedbackListResp is the 1-line JSON reply for action="feedback_ls".
+type FeedbackListResp struct {
+	OK    bool                  `json:"ok"`
+	Error string                `json:"error,omitempty"`
+	Items []feedback.RecordMeta `json:"items"`
+}
+
+// FeedbackGetResp is the 1-line JSON reply for action="feedback_get".
+type FeedbackGetResp struct {
+	OK                   bool             `json:"ok"`
+	Error                string           `json:"error,omitempty"`
+	Record               *feedback.Record `json:"record,omitempty"`
+	SealedAttachmentsB64 string           `json:"sealedAttachmentsB64,omitempty"`
+}
+
+// FeedbackWatchReadyResp is the initial 1-line JSON handshake for action="feedback_watch".
+type FeedbackWatchReadyResp struct {
+	OK    bool   `json:"ok"`
+	Ready bool   `json:"ready,omitempty"`
+	Error string `json:"error,omitempty"`
 }
 
 func marshalFrame(typ byte, streamID uint32, v any) (Frame, error) {

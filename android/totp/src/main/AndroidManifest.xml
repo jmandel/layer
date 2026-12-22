@@ -10,6 +10,10 @@
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher_round"
         android:theme="@style/Codes">
+        <!-- Wall 2 of 4-wall vault isolation: strip feedback capture provider from Codes. -->
+        <provider
+            android:name="dev.mandel.layer.client.feedback.FeedbackCaptureProvider"
+            tools:node="remove" />
         <!-- Layer namespaces (core/access): what Codes owns (accounts, usage, and
              its vault: totp.wrap, totp.member). It reads totp.logo
              (written by the logo helper on woodear) through a default grant. -->

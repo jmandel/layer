@@ -60,6 +60,7 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -193,6 +194,10 @@ fun ReedAppUi(
 
         var tab by rememberSaveable { mutableStateOf(ReedTab.FEED) }
         var filter by rememberSaveable { mutableStateOf(FeedFilter.ALL) }
+        SideEffect {
+            controller.debugTab = tab.label
+            controller.debugFilter = filter.label
+        }
         var savedQuery by rememberSaveable { mutableStateOf("") }
         var accountsOpen by rememberSaveable { mutableStateOf(false) }
         var replyTarget by remember { mutableStateOf<Post?>(null) }

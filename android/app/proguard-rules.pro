@@ -15,6 +15,7 @@
 -keep class dev.mandel.layer.inference.ModelDownloadWorker {
     public <init>(android.content.Context, androidx.work.WorkerParameters);
 }
+-keep class dev.mandel.layer.feedback.FeedbackSyncWorker { *; }
 
 # Manifest components (explicit safeguard alongside AAPT2 generated rules).
 -keep class dev.mandel.layer.LayerApp { *; }

@@ -208,6 +208,13 @@ class ReedController internal constructor(
     private val _readerFontStep = MutableStateFlow(1)
     val readerFontStep: StateFlow<Int> = _readerFontStep.asStateFlow()
 
+    /** Active UI tab & feed filter mirrored via `SideEffect` for Shake-to-Feedback debug state. */
+    @Volatile
+    var debugTab: String = "Feed"
+
+    @Volatile
+    var debugFilter: String = "All"
+
     private val ocrJobs = ConcurrentHashMap<String, Job>()
     private val aiJobs = ConcurrentHashMap<String, Job>()
     private val aiJobsLock = Any()

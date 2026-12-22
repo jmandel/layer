@@ -10,6 +10,8 @@ import (
 	"net"
 	"sync"
 	"time"
+
+	"personal-layer/core/feedback"
 )
 
 // Client talks to `layer serve`'s local agent-door Unix socket.
@@ -198,6 +200,149 @@ func (s *LocalStream) PumpOutput(stdout, stderr io.Writer) (ClosePayload, error)
 				return ClosePayload{Exit: 255, Error: "malformed close frame"}, err
 			}
 			return cp, nil
+		}
+	}
+}
+
+func (c *Client) feedbackRoundTrip(req LocalControlReq, dst any) error {
+	conn, err := net.DialTimeout("unix", c.SockPath, 3*time.Second)
+	if err != nil {
+		return fmt.Errorf("agent door socket %s (is layer-serve running?): %w", c.SockPath, err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(15 * time.Second))
+
+	b, err := json.Marshal(req)
+	if err != nil {
+		return err
+	}
+	if _, err := conn.Write(append(b, '\n')); err != nil {
+		return err
+	}
+	// bufio.Reader.ReadBytes handles arbitrarily large JSON lines (> 64 KiB, e.g. 512 KiB attachments).
+	br := bufio.NewReaderSize(conn, 64*1024)
+	line, err := br.ReadBytes('\n')
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(line, dst)
+}
+
+// FeedbackList lists feedback report metadata from the local mailbox over agent-door.sock.
+func (c *Client) FeedbackList(openOnly bool) ([]feedback.RecordMeta, error) {
+	var resp FeedbackListResp
+	if err := c.feedbackRoundTrip(LocalControlReq{Action: "feedback_ls", OpenOnly: openOnly}, &resp); err != nil {
+		return nil, err
+	}
+	if !resp.OK {
+		return nil, errors.New(resp.Error)
+	}
+	return resp.Items, nil
+}
+
+// FeedbackGet fetches a single feedback record and optional base64-encoded sealed attachments.
+func (c *Client) FeedbackGet(id string) (*feedback.Record, string, error) {
+	var resp FeedbackGetResp
+	if err := c.feedbackRoundTrip(LocalControlReq{Action: "feedback_get", ID: id}, &resp); err != nil {
+		return nil, "", err
+	}
+	if !resp.OK {
+		return nil, "", errors.New(resp.Error)
+	}
+	return resp.Record, resp.SealedAttachmentsB64, nil
+}
+
+// FeedbackReply stores a signed+sealed reply on id via agent-door.sock.
+func (c *Client) FeedbackReply(id, status string, repliedAt int64, sealedReply string, purgeAttachments bool) error {
+	var resp LocalControlResp
+	err := c.feedbackRoundTrip(LocalControlReq{
+		Action:           "feedback_reply",
+		ID:               id,
+		Status:           status,
+		RepliedAt:        repliedAt,
+		SealedReply:      sealedReply,
+		PurgeAttachments: purgeAttachments,
+	}, &resp)
+	if err != nil {
+		return err
+	}
+	if !resp.OK {
+		return errors.New(resp.Error)
+	}
+	return nil
+}
+
+// FeedbackDelete deletes and tombstones id via agent-door.sock.
+func (c *Client) FeedbackDelete(id string) error {
+	var resp LocalControlResp
+	if err := c.feedbackRoundTrip(LocalControlReq{Action: "feedback_delete", ID: id}, &resp); err != nil {
+		return err
+	}
+	if !resp.OK {
+		return errors.New(resp.Error)
+	}
+	return nil
+}
+
+// FeedbackWatch subscribes to instant new-report events over agent-door.sock.
+// Calls onReady (if non-nil) once the server acknowledges subscription, then invokes
+// onEvent for each arriving event until ctx is cancelled or the server closes the connection.
+func (c *Client) FeedbackWatch(ctx context.Context, onReady func(), onEvent func(feedback.Event)) error {
+	var d net.Dialer
+	d.Timeout = 3 * time.Second
+	conn, err := d.DialContext(ctx, "unix", c.SockPath)
+	if err != nil {
+		return fmt.Errorf("agent door socket %s (is layer-serve running?): %w", c.SockPath, err)
+	}
+	defer conn.Close()
+
+	done := make(chan struct{})
+	defer close(done)
+	if ctx != nil && ctx.Done() != nil {
+		go func() {
+			select {
+			case <-ctx.Done():
+				_ = conn.Close()
+			case <-done:
+			}
+		}()
+	}
+
+	b, _ := json.Marshal(LocalControlReq{Action: "feedback_watch"})
+	if _, err := conn.Write(append(b, '\n')); err != nil {
+		return err
+	}
+
+	br := bufio.NewReader(conn)
+	line, err := br.ReadBytes('\n')
+	if err != nil {
+		return err
+	}
+	var ready FeedbackWatchReadyResp
+	if err := json.Unmarshal(line, &ready); err != nil {
+		return err
+	}
+	if !ready.OK {
+		return errors.New(ready.Error)
+	}
+	if onReady != nil {
+		onReady()
+	}
+
+	for {
+		line, err := br.ReadBytes('\n')
+		if err != nil {
+			if ctx != nil && ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return err
+		}
+		var ev feedback.Event
+		if err := json.Unmarshal(line, &ev); err != nil {
+			continue
+		}
+		if onEvent != nil {
+			onEvent(ev)
 		}
 	}
 }

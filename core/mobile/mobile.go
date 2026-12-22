@@ -3,17 +3,22 @@
 package mobile
 
 import (
+	"crypto/rand"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
 	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 
 	"personal-layer/core"
+	"personal-layer/core/feedback"
 	"personal-layer/core/vault"
 )
 
@@ -104,6 +109,7 @@ func OpenNode(home string, secret []byte, pinned string, peersCSV string) (*Node
 		if err != nil {
 			return nil, err
 		}
+		defer peer.CloseIdleConnections()
 		if _, err := core.Replicate(local, peer); err != nil {
 			return nil, fmt.Errorf("first sync (is this device added on woodear?): %w", err)
 		}
@@ -255,6 +261,7 @@ func (n *Node) SyncPeers(urlsCSV string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	defer peer.CloseIdleConnections()
 	got, err := core.FetchCheckpoints(store, peer, coveredFn)
 	if err != nil {
 		return "", err
@@ -381,4 +388,118 @@ func (n *Node) StopServe() {
 	if srv != nil {
 		srv.Close()
 	}
+}
+
+// FeedbackResponse is the HTTP result returned by Node.FeedbackRequest.
+type FeedbackResponse struct {
+	Status int
+	Body   string
+	Peer   string
+}
+
+// FeedbackRequest sends an authenticated HTTP request (Ed25519 + ML-DSA-65 signed)
+// to the first peer in urlsCSV that hosts the /v1/feedback mailbox.
+//
+// It never holds syncMu (so feedback calls never stall behind KV SyncPeers) and only
+// briefly holds mu.RLock to fetch the device handle. A 404 from a peer without the
+// mailbox enabled (e.g. another phone) falls through to try the remaining peers.
+func (n *Node) FeedbackRequest(urlsCSV, method, pathAndQuery string, body []byte) (*FeedbackResponse, error) {
+	urls := split(urlsCSV)
+	if len(urls) == 0 {
+		return nil, errors.New("no peers configured")
+	}
+	method = strings.ToUpper(strings.TrimSpace(method))
+	switch method {
+	case http.MethodGet, http.MethodPost, http.MethodDelete:
+	default:
+		return nil, fmt.Errorf("unsupported feedback method %q", method)
+	}
+	parsed, err := url.Parse(pathAndQuery)
+	if err != nil {
+		return nil, fmt.Errorf("invalid feedback path %q: %w", pathAndQuery, err)
+	}
+	if parsed.Path != "/v1/feedback" && parsed.Path != "/v1/feedback/attachments" {
+		return nil, fmt.Errorf("disallowed feedback path %q", parsed.Path)
+	}
+
+	n.mu.RLock()
+	dev := n.l.Device()
+	n.mu.RUnlock()
+
+	var fallback404 *FeedbackResponse
+	var errs []error
+	for _, u := range urls {
+		target, err := withFeedbackNonce(parsed)
+		if err != nil {
+			return nil, err
+		}
+		peer, err := core.DialPeer(dev, u)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		code, data, hdr, err := peer.Do(method, target, body)
+		peer.CloseIdleConnections()
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		if code == http.StatusNotFound && hdr.Get("X-Layer-Feedback") != "enabled" {
+			if fallback404 == nil {
+				fallback404 = &FeedbackResponse{Status: code, Body: string(data), Peer: peer.Base}
+			}
+			continue
+		}
+		return &FeedbackResponse{Status: code, Body: string(data), Peer: peer.Base}, nil
+	}
+	if fallback404 != nil {
+		return fallback404, nil
+	}
+	return nil, fmt.Errorf("no feedback peer reachable: %w", errors.Join(errs...))
+}
+
+func withFeedbackNonce(base *url.URL) (string, error) {
+	cp := *base
+	q := cp.Query()
+	if q.Get("nonce") == "" {
+		var rnd [16]byte
+		if _, err := rand.Read(rnd[:]); err != nil {
+			return "", err
+		}
+		q.Set("nonce", hex.EncodeToString(rnd[:]))
+		cp.RawQuery = q.Encode()
+	}
+	return cp.RequestURI(), nil
+}
+
+// FeedbackGenerateReplyKey creates a fresh X25519 age keypair for receiving sealed
+// replies from woodear and returns JSON {"identity":"AGE-SECRET-KEY-1...","recipient":"age1..."}.
+func FeedbackGenerateReplyKey() (string, error) {
+	identity, recipient, err := feedback.GenerateReplyKey()
+	if err != nil {
+		return "", err
+	}
+	b, err := json.Marshal(map[string]string{
+		"identity":  identity,
+		"recipient": recipient,
+	})
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
+// FeedbackSeal encrypts plaintext to an age X25519 recipient ("age1...").
+func FeedbackSeal(recipient string, plaintext []byte) ([]byte, error) {
+	return feedback.SealToRecipient(recipient, plaintext)
+}
+
+// FeedbackUnseal decrypts age ciphertext using an age X25519 identity ("AGE-SECRET-KEY-1...").
+func FeedbackUnseal(identity string, ciphertext []byte) ([]byte, error) {
+	return feedback.UnsealWithIdentity(identity, ciphertext)
+}
+
+// FeedbackVerifyReply verifies woodear's Ed25519 reply signature against pubB64.
+func FeedbackVerifyReply(pubB64, id, status string, repliedAt int64, message, sigB64 string) error {
+	return feedback.VerifyReply(pubB64, id, status, repliedAt, message, sigB64)
 }

@@ -8,4 +8,13 @@
     <queries>
         <package android:name="dev.mandel.layer" />
     </queries>
+
+    <application>
+        <!-- In-memory debug attachment handoff for Shake-to-Feedback (stripped in Pass & Codes). -->
+        <provider
+            android:name="dev.mandel.layer.client.feedback.FeedbackCaptureProvider"
+            android:authorities="${applicationId}.layerfeedback"
+            android:exported="false"
+            android:grantUriPermissions="true" />
+    </application>
 </manifest>

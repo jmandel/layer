@@ -9,11 +9,13 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strconv"
 	"time"
 
 	"personal-layer/core"
 	"personal-layer/core/agentdoor"
+	"personal-layer/core/feedback"
 )
 
 // cmdServe runs the keyless relay: it serves $LAYER_HOME/store to member
@@ -29,6 +31,8 @@ func cmdServe(args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	listen := fs.String("listen", ":7321", "listen address")
 	received := fs.String("received", "", "file to rewrite after another device uploads (layer-helpers.path watches it)")
+	feedbackDir := fs.String("feedback-dir", "", "directory for the feedback mailbox store (default $LAYER_HOME/feedback; 'none' disables)")
+	feedbackReceived := fs.String("feedback-received", "", "optional wake-up stamp file rewritten (0644) when a new feedback report arrives")
 	doorSock := fs.String("agent-door-sock", "", "Unix socket for `layer phone` (default $LAYER_HOME/agent-door.sock; 'none' disables)")
 	var doorUIDs intMulti
 	fs.Var(&doorUIDs, "agent-door-uid", "additional local UID permitted on the agent-door Unix socket (repeatable)")
@@ -50,6 +54,26 @@ func cmdServe(args []string, out io.Writer) error {
 		srv.Owner = c.Pinned
 	}
 
+	var fbStore *feedback.Store
+	fbPath := *feedbackDir
+	if fbPath == "" {
+		fbPath = homeFile("feedback")
+	}
+	if fbPath != "none" {
+		fbStamp := *feedbackReceived
+		if fbStamp == "" && *received != "" {
+			fbStamp = filepath.Join(filepath.Dir(*received), "feedback-received")
+		}
+		fbStore, err = feedback.NewStore(fbPath, feedback.StoreOptions{
+			ReceivedStamp: fbStamp,
+		})
+		if err != nil {
+			return fmt.Errorf("feedback store %s: %w", fbPath, err)
+		}
+		srv.Feedback = fbStore
+		fmt.Fprintf(out, "feedback mailbox: %s\n", fbPath)
+	}
+
 	sockPath := *doorSock
 	if sockPath == "" {
 		sockPath = homeFile("agent-door.sock")
@@ -59,6 +83,7 @@ func cmdServe(args []string, out io.Writer) error {
 
 	if sockPath != "none" {
 		hub := agentdoor.NewHub()
+		hub.Feedback = fbStore
 		hub.Logf = func(format string, args ...any) {
 			fmt.Fprintf(out, format+"\n", args...)
 		}

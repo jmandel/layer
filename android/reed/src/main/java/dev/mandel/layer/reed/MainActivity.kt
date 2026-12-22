@@ -26,7 +26,19 @@ class MainActivity : ComponentActivity() {
 
         val app = application as ReedApp
         val controller = app.controller
-        ShakeFeedback.attach(this, "Reed") { when { controller.xOverlayOpen.value -> "XOverlay"; controller.profile.value != null -> "Profile"; controller.thread.value != null -> "Thread"; else -> "Feed" } }
+        ShakeFeedback.attach(
+            activity = this,
+            appName = "Reed",
+            screenProvider = {
+                when {
+                    controller.xOverlayOpen.value -> "XOverlay"
+                    controller.profile.value != null -> "Profile"
+                    controller.thread.value != null -> "Thread"
+                    else -> "Feed"
+                }
+            },
+            stateProvider = { reedDebugState(controller) },
+        )
 
         xBridge = XWebViewBridge(
             context = this,
@@ -184,5 +196,37 @@ class MainActivity : ComponentActivity() {
             putExtra(Intent.EXTRA_TEXT, text)
         }
         runCatching { startActivity(Intent.createChooser(intent, "Share post")) }
+    }
+
+    private fun reedDebugState(controller: ReedController): Map<String, String> {
+        val out = LinkedHashMap<String, String>()
+        out["tab"] = controller.debugTab
+        out["filter"] = controller.debugFilter
+        out["x_state"] = controller.xState.value.name.lowercase()
+        out["bsky_signed_in"] = (controller.bskySession.value != null).toString()
+        out["posts"] = controller.posts.value.size.toString()
+        out["gaps"] = controller.feedGaps.value.size.toString()
+        controller.thread.value?.let { t ->
+            out["thread"] = when {
+                t.error != null -> "error"
+                t.loading -> "loading"
+                else -> "open"
+            }
+        }
+        controller.profile.value?.let { p ->
+            out["profile"] = when {
+                p.error != null -> "error"
+                p.loading -> "loading"
+                else -> "open"
+            }
+        }
+        controller.statusMessage.value?.takeIf { it.isNotBlank() }?.let { out["status_msg"] = it }
+        out["layer_mode"] = controller.layerMode.value.name.lowercase()
+        controller.layerAiCaps.value?.let { caps ->
+            out["ai_local"] = caps.localGranted.toString()
+            out["ai_cloud"] = caps.cloudGranted.toString()
+        }
+        controller.selectedAiProfileId.value?.takeIf { it.isNotBlank() }?.let { out["ai_profile"] = it }
+        return out
     }
 }
