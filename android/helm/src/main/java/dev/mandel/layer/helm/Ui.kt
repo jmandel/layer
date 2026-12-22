@@ -78,6 +78,12 @@ import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.layout.PaddingValues
 import dev.mandel.layer.design.LayerIconButton
 import dev.mandel.layer.design.LayerIcons
 import dev.mandel.layer.design.LayerTopBar
@@ -99,7 +105,12 @@ class Host(
     val dictate: ((String, Boolean) -> Unit) -> Unit,
     val copy: (String) -> Unit,
     val voice: Voice,
+    /** Picked and waiting to be sent with the next message. */
+    val files: MutableList<Attached>,
+    val pick: (Pick) -> Unit,
 )
+
+enum class Pick { CAMERA, PHOTOS, FILES }
 
 private data class Grown(val chatId: String, val from: Rect)
 
@@ -113,6 +124,7 @@ fun HelmUi(host: Host, posture: Posture, chatId: String?, onChat: (String?) -> U
     val list by agent.list.collectAsState()
     var grown by remember { mutableStateOf<Grown?>(null) }
     var knows by rememberSaveable { mutableStateOf(false) }
+    var starting by remember { mutableStateOf(false) } // the owner tapped New chat: the box takes the keyboard
     val opened by Phone.openedByOwner.collectAsState()
 
     BoxWithConstraints(Modifier.fillMaxSize()) {
@@ -136,13 +148,13 @@ fun HelmUi(host: Host, posture: Posture, chatId: String?, onChat: (String?) -> U
             when {
                 chat != null -> {
                     BackHandler { onChat(null) }
-                    ChatPane(host, chat, runs[chat.id], gutter, m, showLive = !split, { onChat(null) }, { onChat(it) }) { grown = Grown(chat.id, it) }
+                    ChatPane(host, chat, runs[chat.id], gutter, m, showLive = !split, { onChat(null) }, { starting = true; onChat(null) }, { onChat(it) }) { grown = Grown(chat.id, it) }
                 }
                 knows -> {
                     BackHandler { knows = false }
                     Knows(gutter, m) { knows = false }
                 }
-                else -> Home(host, list, runs, gutter, m, live = !split, onChat, { id, r -> grown = Grown(id, r) }, draft, onDraftUsed) { knows = true }
+                else -> Home(host, list, runs, gutter, m, live = !split, onChat, { id, r -> grown = Grown(id, r) }, draft, onDraftUsed, starting, { starting = false }) { knows = true }
             }
         }
         when {
@@ -274,7 +286,8 @@ private fun rememberPicture(chat: Chat): ImageBitmap? {
 @Composable
 private fun Home(
     host: Host, list: List<Chat>?, runs: Map<String, Run>, gutter: Dp, modifier: Modifier, live: Boolean,
-    onChat: (String) -> Unit, onGrow: (String, Rect) -> Unit, draft: String?, onDraftUsed: () -> Unit, onKnows: () -> Unit,
+    onChat: (String) -> Unit, onGrow: (String, Rect) -> Unit, draft: String?, onDraftUsed: () -> Unit,
+    typing: Boolean, onTyping: () -> Unit, onKnows: () -> Unit,
 ) {
     val agent = LocalContext.current.agent
     val connected by Phone.server.collectAsState()
@@ -311,12 +324,12 @@ private fun Home(
         }
         val model by agent.model.collectAsState()
         var picking by remember { mutableStateOf(false) }
-        ModelLine(model.label, Modifier.padding(horizontal = gutter)) { picking = true }
         if (picking) ModelSheet(model, "Model", { picking = false }) { picking = false; agent.choose(it, null) }
         Composer(
             host, "What do you want done?", Modifier.padding(horizontal = gutter).padding(bottom = 12.dp),
-            initial = draft, onInitialUsed = onDraftUsed,
-        ) { onChat(agent.send(null, it)) }
+            initial = draft, onInitialUsed = onDraftUsed, typeAtOnce = typing, onTyping = onTyping,
+            model = model.label, onModel = { picking = true },
+        ) { text, files -> onChat(agent.send(null, text, files = files)) }
     }
 }
 
@@ -403,7 +416,7 @@ private fun KnownRow(title: String, about: String?, onDelete: (() -> Unit)?) = R
 @Composable
 private fun ChatPane(
     host: Host, chat: Chat, run: Run?, gutter: Dp, modifier: Modifier, showLive: Boolean,
-    onBack: () -> Unit, onOpenChat: (String) -> Unit, onGrow: (Rect) -> Unit,
+    onBack: () -> Unit, onNew: () -> Unit, onOpenChat: (String) -> Unit, onGrow: (Rect) -> Unit,
 ) {
     val agent = LocalContext.current.agent
     val state = rememberLazyListState()
@@ -481,7 +494,7 @@ private fun ChatPane(
                             (last?.kind == Entry.Kind.SAY && run.status == "Answering") || (last?.kind == Entry.Kind.THINKING)
                         if (!moving) StepLine(R.drawable.ic_helm_now, run.status, Tone.NOW)
                         if (showLive && run.screen != null) Miniature(run.screen, run.shape, Modifier.padding(top = 12.dp).width(168.dp), onGrow)
-                        for (q in run.queued) Asked(Entry(parent = null, kind = Entry.Kind.OWNER, text = q), false, waiting = true, onCopy = {}) {}
+                        for (q in run.queued) Asked(Entry(parent = null, kind = Entry.Kind.OWNER, text = q.text, files = q.files), false, waiting = true, onCopy = {}) {}
                     } else if (showLive) LeftBehind(host, chat)
                 }
             }
@@ -493,11 +506,11 @@ private fun ChatPane(
                 ) { Box(contentAlignment = Alignment.Center) { Icon(painterResource(R.drawable.ic_helm_down), "Newest", Modifier.size(24.dp)) } }
             }
         }
-        ModelLine(chat.model.label, Modifier.padding(horizontal = gutter)) { picking = Picking(null) }
         Composer(
             host, if (run != null) "Add something" else "Ask for more", Modifier.padding(horizontal = gutter).padding(bottom = 12.dp),
             onStop = if (run != null) ({ agent.stop(chat.id) }) else null,
-        ) { follow = true; agent.send(chat.id, it) }
+            model = chat.model.label, onModel = { picking = Picking(null) }, onNew = onNew,
+        ) { text, files -> follow = true; agent.send(chat.id, text, files = files) }
     }
     picking?.let { p ->
         ModelSheet(chat.model, if (p.rerun == null) "Model" else "Answer again with", { picking = null }) { m ->
@@ -522,8 +535,9 @@ private fun asText(agent: Agent, chat: Chat) = chat.path.mapNotNull { e ->
 @Composable
 private fun Asked(e: Entry, canEdit: Boolean, waiting: Boolean = false, onCopy: () -> Unit, onEdit: () -> Unit) {
     var menu by remember { mutableStateOf(false) }
-    Box(Modifier.fillMaxWidth().padding(start = 48.dp, top = 12.dp, bottom = 4.dp), contentAlignment = Alignment.CenterEnd) {
-        Surface(
+    Column(Modifier.fillMaxWidth().padding(start = 48.dp, top = 12.dp, bottom = 4.dp), Arrangement.spacedBy(6.dp), Alignment.End) {
+        if (e.files.isNotEmpty()) FileRow(e.files, null, Alignment.End)
+        if (e.text.isNotBlank()) Surface(
             onClick = { menu = true }, enabled = !waiting, shape = RoundedCornerShape(20.dp),
             color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = if (waiting) 0.5f else 1f),
         ) { Text(e.text, Modifier.padding(horizontal = 16.dp, vertical = 10.dp), style = MaterialTheme.typography.bodyLarge) }
@@ -675,16 +689,6 @@ private fun StepLine(icon: Int, text: String, tone: Tone, note: String? = null) 
 
 // ---- models ----
 
-@Composable
-private fun ModelLine(label: String, modifier: Modifier, onClick: () -> Unit) = Row(
-    modifier.offset(x = (-12).dp), verticalAlignment = Alignment.CenterVertically,
-) {
-    TextButton(onClick, Modifier.heightIn(min = 44.dp)) {
-        Text(label, style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        Icon(painterResource(R.drawable.ic_helm_down), "Change model", Modifier.padding(start = 4.dp).size(18.dp))
-    }
-}
-
 @OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
 @Composable
 private fun ModelSheet(current: ModelChoice, title: String, onDismiss: () -> Unit, onPick: (ModelChoice) -> Unit) {
@@ -729,49 +733,112 @@ private fun LeftBehind(host: Host, chat: Chat) {
 
 // ---- the box ----
 
+/**
+ * What to do next, all within reach of a thumb: the message on top, and under
+ * it what goes with it (files, a new chat, the model) and ways to send it.
+ */
 @Composable
 fun Composer(
     host: Host, hint: String, modifier: Modifier = Modifier, initial: String? = null, onInitialUsed: () -> Unit = {},
-    listenAtOnce: Boolean = false, onStop: (() -> Unit)? = null, onSend: (String) -> Unit,
+    listenAtOnce: Boolean = false, typeAtOnce: Boolean = false, onTyping: () -> Unit = {}, onStop: (() -> Unit)? = null,
+    model: String? = null, onModel: () -> Unit = {}, onNew: (() -> Unit)? = null, onSend: (String, List<Attached>) -> Unit,
 ) {
     var text by rememberSaveable { mutableStateOf("") }
+    var adding by remember { mutableStateOf(false) }
     LaunchedEffect(initial) { if (!initial.isNullOrEmpty()) { text = initial; onInitialUsed() } }
     val scheme = MaterialTheme.colorScheme
+    val focus = remember { FocusRequester() }
+    val keyboard = LocalSoftwareKeyboardController.current
     fun send(t: String) {
         host.voice.stop()
-        if (t.isBlank()) return
+        if (t.isBlank() && host.files.isEmpty()) return
+        val files = host.files.toList()
         text = ""
-        onSend(t.trim())
+        host.files.clear()
+        onSend(t.trim(), files)
     }
     fun listen() = host.dictate { t, last -> text = t; if (last && listenAtOnce) send(t) }
     LaunchedEffect(Unit) { if (listenAtOnce) listen() }
-    TextField(
-        value = text,
-        onValueChange = { host.voice.stop(); text = it },
-        modifier = modifier.fillMaxWidth().heightIn(min = 56.dp),
-        placeholder = { Text(if (host.voice.listening) "Listening" else hint) },
-        maxLines = 6,
-        shape = SearchShape,
-        keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
-        trailingIcon = {
-            val solid = IconButtonDefaults.iconButtonColors(containerColor = scheme.primary, contentColor = scheme.onPrimary)
-            Box(Modifier.padding(end = 4.dp)) {
-                when {
-                    text.isNotBlank() -> IconButton({ send(text) }, Modifier.size(48.dp).padding(4.dp), colors = solid) {
-                        Icon(painterResource(R.drawable.ic_helm_send), "Send", Modifier.size(24.dp))
+    LaunchedEffect(typeAtOnce) { if (typeAtOnce) { focus.requestFocus(); keyboard?.show(); onTyping() } }
+    Surface(modifier.fillMaxWidth(), shape = SearchShape, color = scheme.surfaceContainerHigh) {
+        Column {
+            if (host.files.isNotEmpty()) FileRow(host.files, { host.files.remove(it) }, Alignment.Start, Modifier.padding(start = 12.dp, end = 12.dp, top = 12.dp))
+            TextField(
+                value = text,
+                onValueChange = { host.voice.stop(); text = it },
+                modifier = Modifier.fillMaxWidth().focusRequester(focus),
+                placeholder = { Text(if (host.voice.listening) "Listening" else hint) },
+                maxLines = 6,
+                keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
+                colors = TextFieldDefaults.colors(
+                    focusedContainerColor = Color.Transparent, unfocusedContainerColor = Color.Transparent,
+                    focusedIndicatorColor = Color.Transparent, unfocusedIndicatorColor = Color.Transparent,
+                ),
+            )
+            Row(Modifier.fillMaxWidth().padding(start = 4.dp, end = 4.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                LayerIconButton(LayerIcons.Add, "Add photos or files", onClick = { adding = true })
+                if (onNew != null) LayerIconButton(R.drawable.ic_helm_new, "New chat", onClick = onNew)
+                Box(Modifier.weight(1f)) {
+                    if (model != null) TextButton(onModel, Modifier.heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 8.dp)) {
+                        Text(model.substringBefore(" · ").substringAfter(": "), Modifier.weight(1f, fill = false), style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Icon(painterResource(R.drawable.ic_helm_down), "Change model", Modifier.padding(start = 4.dp).size(18.dp))
                     }
-                    onStop != null -> IconButton(onStop, Modifier.size(48.dp).padding(4.dp), colors = solid) {
-                        Icon(painterResource(R.drawable.ic_helm_stop), "Stop", Modifier.size(24.dp))
+                }
+                LayerIconButton(
+                    R.drawable.ic_helm_mic, "Speak", onClick = { if (host.voice.listening) host.voice.stop() else listen() },
+                    tint = if (host.voice.listening) scheme.primary else scheme.onSurfaceVariant,
+                )
+                val solid = IconButtonDefaults.iconButtonColors(containerColor = scheme.primary, contentColor = scheme.onPrimary)
+                val ready = text.isNotBlank() || host.files.isNotEmpty()
+                if (ready) IconButton({ send(text) }, Modifier.size(48.dp).padding(4.dp), colors = solid) {
+                    Icon(painterResource(R.drawable.ic_helm_send), "Send", Modifier.size(24.dp))
+                } else if (onStop != null) IconButton(onStop, Modifier.size(48.dp).padding(4.dp), colors = solid) {
+                    Icon(painterResource(R.drawable.ic_helm_stop), "Stop", Modifier.size(24.dp))
+                }
+            }
+        }
+    }
+    if (adding) AddSheet({ adding = false }) { adding = false; host.pick(it) }
+}
+
+@OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
+@Composable
+private fun AddSheet(onDismiss: () -> Unit, onPick: (Pick) -> Unit) = androidx.compose.material3.ModalBottomSheet(onDismiss) {
+    Row(Modifier.fillMaxWidth().navigationBarsPadding().padding(start = 16.dp, end = 16.dp, bottom = 16.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        for ((what, icon, name) in listOf(
+            Triple(Pick.CAMERA, R.drawable.ic_helm_camera, "Camera"), Triple(Pick.PHOTOS, LayerIcons.Image, "Photos"), Triple(Pick.FILES, R.drawable.ic_helm_file, "Files"),
+        )) Surface({ onPick(what) }, Modifier.weight(1f), shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.surfaceContainerHighest) {
+            Column(Modifier.padding(vertical = 20.dp), Arrangement.spacedBy(8.dp), Alignment.CenterHorizontally) {
+                Icon(painterResource(icon), null, Modifier.size(24.dp))
+                Text(name, style = MaterialTheme.typography.labelLarge, maxLines = 1)
+            }
+        }
+    }
+}
+
+/** Files with a message: pictures as themselves, the rest by name. */
+@Composable
+private fun FileRow(files: List<Attached>, onRemove: ((Attached) -> Unit)?, align: Alignment.Horizontal, modifier: Modifier = Modifier) =
+    LazyRow(modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp, align)) {
+        items(files, key = { it.id }) { a ->
+            val agent = LocalContext.current.agent
+            val picture = produceState<ImageBitmap?>(null, a.id) {
+                if (a.pictures > 0) value = withContext(Dispatchers.IO) { agent.chats.picture(a.picture(0))?.asImageBitmap() }
+            }.value
+            Box {
+                Surface(Modifier.height(72.dp), shape = RoundedCornerShape(12.dp), color = MaterialTheme.colorScheme.surfaceContainerHighest) {
+                    if (picture != null) Image(picture, a.name, Modifier.size(72.dp), contentScale = ContentScale.Crop)
+                    else Row(Modifier.widthIn(max = 200.dp).padding(start = 12.dp, end = if (onRemove != null) 36.dp else 12.dp), Arrangement.spacedBy(8.dp), Alignment.CenterVertically) {
+                        Icon(painterResource(R.drawable.ic_helm_file), null, Modifier.size(24.dp))
+                        Text(a.name, style = MaterialTheme.typography.bodyMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
                     }
-                    else -> IconButton({ if (host.voice.listening) host.voice.stop() else listen() }, Modifier.size(48.dp)) {
-                        Icon(painterResource(R.drawable.ic_helm_mic), "Speak", Modifier.size(24.dp), tint = if (host.voice.listening) scheme.primary else scheme.onSurfaceVariant)
+                }
+                // The mark is small but its corner of the tile is a full touch target.
+                if (onRemove != null) Box(Modifier.align(Alignment.TopEnd).size(48.dp).clickable { onRemove(a) }.padding(4.dp), Alignment.TopEnd) {
+                    Surface(shape = CircleShape, color = MaterialTheme.colorScheme.inverseSurface) {
+                        Icon(painterResource(LayerIcons.Close), "Remove ${a.name}", Modifier.padding(4.dp).size(14.dp), tint = MaterialTheme.colorScheme.inverseOnSurface)
                     }
                 }
             }
-        },
-        colors = TextFieldDefaults.colors(
-            focusedContainerColor = scheme.surfaceContainerHigh, unfocusedContainerColor = scheme.surfaceContainerHigh,
-            focusedIndicatorColor = Color.Transparent, unfocusedIndicatorColor = Color.Transparent,
-        ),
-    )
-}
+        }
+    }

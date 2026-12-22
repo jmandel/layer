@@ -40,6 +40,7 @@ data class Entry(
     val carry: String? = null,
     /** What was on the owner's screen when they asked. */
     val seen: String = "",
+    val files: List<Attached> = emptyList(),
     val at: Long = System.currentTimeMillis(),
 ) {
     enum class Kind { OWNER, THINKING, SAY, TOOL, PROBLEM }
@@ -116,6 +117,23 @@ class Chats(ctx: Context) {
         File(dir, "${c.id}.json").delete()
         c.pictureAt?.let { File(dir, "left-$it.webp").delete() }
         for (e in c.entries) if (e.tool?.picture == true) File(dir, "${e.id}.webp").delete()
+        for (e in c.entries) for (a in e.files) delete(a)
+    }
+
+    fun attachment(id: String) = File(dir, "att-$id")
+
+    fun delete(a: Attached) {
+        attachment(a.id).delete()
+        for (n in 0 until a.pictures) pictureFile(a.picture(n)).delete()
+    }
+
+    /** Clears out files that were picked but never sent. */
+    fun sweep(all: List<Chat>) {
+        val used = all.flatMap { c -> c.entries.flatMap { e -> e.files.map { it.id } } }.toSet()
+        val old = System.currentTimeMillis() - 24 * 3600_000L
+        for (f in dir.listFiles { f -> f.name.startsWith("att-") }.orEmpty()) {
+            if (f.name.removePrefix("att-").substringBefore('.') !in used && f.lastModified() < old) f.delete()
+        }
     }
 
     /** [id] is an entry's (what it looked at), or left-<entry> (how the app was left after it). */
@@ -158,6 +176,7 @@ class Chats(ctx: Context) {
             .put("id", e.id).put("parent", e.parent ?: "").put("kind", e.kind.name).put("text", e.text).put("turn", e.turn)
             .put("model", e.model).put("at", e.at).put("seen", e.seen).put("carry", e.carry ?: "")
             .apply {
+                if (e.files.isNotEmpty()) put("files", JSONArray().apply { for (f in e.files) put(f.encode()) })
                 e.tool?.let {
                     put(
                         "tool",
@@ -182,7 +201,7 @@ class Chats(ctx: Context) {
         fun entry(o: JSONObject): Entry = Entry(
             id = o.getString("id"), parent = o.optString("parent").ifEmpty { null }, kind = Entry.Kind.valueOf(o.getString("kind")),
             text = o.optString("text"), turn = o.optString("turn"), model = o.optString("model"), at = o.optLong("at"),
-            seen = o.optString("seen"), carry = o.optString("carry").ifEmpty { null },
+            seen = o.optString("seen"), files = Attached.decode(o.optJSONArray("files")), carry = o.optString("carry").ifEmpty { null },
             tool = o.optJSONObject("tool")?.let {
                 val state = ToolRun.State.valueOf(it.getString("state"))
                 ToolRun(

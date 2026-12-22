@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- New chat (2 dp rounded stroke, docs/VISUAL_LANGUAGE.md §7). -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:fillColor="@android:color/transparent"
+        android:strokeColor="#FF000000"
+        android:strokeWidth="2"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M12 4 H6 Q4 4 4 6 V18 Q4 20 6 20 H18 Q20 20 20 18 V12 M18.2 3.6 Q19.3 2.7 20.4 3.6 Q21.3 4.7 20.4 5.8 L12.5 13.7 L9.5 14.5 L10.3 11.5 Z" />
+</vector>

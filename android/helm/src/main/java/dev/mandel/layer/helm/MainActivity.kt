@@ -4,12 +4,14 @@ import android.Manifest
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Bundle
 import android.view.MotionEvent
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -27,6 +29,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -35,6 +38,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
+import androidx.core.content.IntentCompat
 import androidx.lifecycle.lifecycleScope
 import androidx.window.layout.FoldingFeature
 import androidx.window.layout.WindowInfoTracker
@@ -45,6 +50,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import java.io.File
+
+private const val FILES_MAX = 8
 
 /** Shared by the app and the power-button sheet: permissions, dictation, phone control. */
 abstract class HelmActivity : ComponentActivity() {
@@ -55,6 +64,50 @@ abstract class HelmActivity : ComponentActivity() {
     }
     private val askNotify = registerForActivityResult(ActivityResultContracts.RequestPermission()) {}
     private val voice by lazy { Voice(this) }
+
+    /** Picked and waiting to be sent. */
+    protected val files = mutableStateListOf<Attached>()
+    private var photo: Uri? = null
+    private val pickPhotos = registerForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(FILES_MAX), ::attach)
+    private val pickFiles = registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments(), ::attach)
+    private val takePhoto = registerForActivityResult(ActivityResultContracts.TakePicture()) { ok -> if (ok) photo?.let { attach(listOf(it)) } }
+
+    protected fun attach(uris: List<Uri>) {
+        lifecycleScope.launch {
+            for (u in uris) {
+                if (files.size >= FILES_MAX) return@launch toast("$FILES_MAX files at most")
+                runCatching { withContext(Dispatchers.IO) { Attached.take(applicationContext, agent.chats, u) } }
+                    .onSuccess { files += it }
+                    .also { if (u == photo) runCatching { contentResolver.delete(u, null, null) } } // the camera's copy
+                    .onFailure { toast(if (it is IllegalArgumentException) it.message.orEmpty() else "Couldn't read that file") }
+            }
+        }
+    }
+
+    private fun pick(what: Pick) {
+        runCatching {
+            when (what) {
+                Pick.PHOTOS -> pickPhotos.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                Pick.FILES -> pickFiles.launch(arrayOf("*/*"))
+                Pick.CAMERA -> {
+                    val f = File(cacheDir, "camera").apply { mkdirs() }.resolve("photo-${System.currentTimeMillis()}.jpg")
+                    photo = FileProvider.getUriForFile(this, "$packageName.files", f).also(takePhoto::launch)
+                }
+            }
+        }.onFailure { toast("No app here can do that") }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        photo = savedInstanceState?.getString("photo")?.let(Uri::parse)
+        savedInstanceState?.getString("files")?.let { files += Attached.decode(JSONArray(it)) }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putString("photo", photo?.toString())
+        outState.putString("files", JSONArray().apply { for (f in files) put(f.encode()) }.toString())
+    }
 
     protected val host by lazy {
         Host(
@@ -79,6 +132,8 @@ abstract class HelmActivity : ComponentActivity() {
             },
             copy = { getSystemService(android.content.ClipboardManager::class.java).setPrimaryClip(android.content.ClipData.newPlainText("Helm", it)) },
             voice = voice,
+            files = files,
+            pick = ::pick,
         )
     }
 
@@ -140,6 +195,7 @@ class MainActivity : HelmActivity() {
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean = super.dispatchTouchEvent(ev).also { session.active() }
 
     private fun show(id: String?) {
+        if (id != chat) files.clear()
         chat = id
         showing = id
         if (id != null) RunService.clear(this, id)
@@ -151,6 +207,11 @@ class MainActivity : HelmActivity() {
         if (i.action == Intent.ACTION_SEND) {
             show(null)
             draft = listOfNotNull(i.getStringExtra(Intent.EXTRA_SUBJECT), i.getStringExtra(Intent.EXTRA_TEXT)).joinToString("\n")
+            IntentCompat.getParcelableExtra(i, Intent.EXTRA_STREAM, Uri::class.java)?.let { attach(listOf(it)) }
+        }
+        if (i.action == Intent.ACTION_SEND_MULTIPLE) {
+            show(null)
+            IntentCompat.getParcelableArrayListExtra(i, Intent.EXTRA_STREAM, Uri::class.java)?.let(::attach)
         }
     }
 
@@ -218,9 +279,9 @@ class AssistActivity : HelmActivity() {
                                 app?.let { "Can see: $it" } ?: "Helm", style = MaterialTheme.typography.labelLarge,
                                 color = MaterialTheme.colorScheme.primary, modifier = Modifier.padding(start = 4.dp, bottom = 12.dp),
                             )
-                            Composer(host, "What do you want done?", listenAtOnce = true) { text ->
+                            Composer(host, "What do you want done?", listenAtOnce = true) { text, given ->
                                 lifecycleScope.launch {
-                                    agent.send(null, text, screen.await())
+                                    agent.send(null, text, screen.await(), given)
                                     finish()
                                 }
                             }

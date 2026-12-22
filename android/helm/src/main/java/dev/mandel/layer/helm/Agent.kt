@@ -6,6 +6,7 @@ import android.graphics.Bitmap
 import android.os.Build
 import android.os.ParcelFileDescriptor
 import dev.mandel.layer.client.inference.Availability
+import dev.mandel.layer.client.inference.InputModality
 import dev.mandel.layer.client.inference.Capabilities
 import dev.mandel.layer.client.inference.ChatMessage
 import dev.mandel.layer.client.inference.Conversation
@@ -56,8 +57,11 @@ data class Run(
     /** The hidden screen's shape, fixed when it's made. */
     val shape: Shape = Shape.PHONE,
     /** What the owner added meanwhile, given to the model after its current step. */
-    val queued: List<String> = emptyList(),
+    val queued: List<Ask> = emptyList(),
 )
+
+/** What the owner said, and any files that came with it. */
+data class Ask(val text: String, val files: List<Attached> = emptyList())
 
 /** Runs chats: streams the model's answer, does what it calls for, and goes on until it's done talking. */
 class Agent(private val app: Context) {
@@ -90,7 +94,7 @@ class Agent(private val app: Context) {
     private val jobs = java.util.concurrent.ConcurrentHashMap<String, Job>()
 
     init {
-        scope.launch { _list.value = chats.all() }
+        scope.launch { _list.value = chats.all().also(chats::sweep) }
     }
 
     // ---- sync ----
@@ -122,10 +126,14 @@ class Agent(private val app: Context) {
 
     // ---- models ----
 
+    /** Models that take only text. */
+    @Volatile private var blind: Set<Pair<String?, String?>> = emptySet()
+
     fun refreshModels() = scope.launch {
         val caps: Capabilities = inference.capabilities() ?: return@launch
         needsLayerUpdate.value = caps.protocolVersion < InferenceWire.CONVERSATION_PROTOCOL_VERSION
         needsModelAccess.value = !caps.cloudGranted
+        blind = caps.models.filter { InputModality.IMAGE !in it.inputs }.map { it.accountId to it.id }.toSet()
         _models.value = listOf(ModelChoice()) + caps.models.filter { !it.provider.local || it.availability == Availability.READY }
             .map { ModelChoice(if (it.provider.local) it.label + " · On this phone" else it.label, it.accountId, it.id) }
     }
@@ -153,17 +161,17 @@ class Agent(private val app: Context) {
      * Sends [text]. In a chat that's working it's a change of direction, taken
      * up after the current step. Returns the chat's id.
      */
-    fun send(chatId: String?, text: String, seen: String? = null): String {
+    fun send(chatId: String?, text: String, seen: String? = null, files: List<Attached> = emptyList()): String {
         if (chatId != null && jobs[chatId]?.isActive == true) {
-            change(chatId) { it.copy(queued = it.queued + text) }
+            change(chatId) { it.copy(queued = it.queued + Ask(text, files)) }
             return chatId
         }
         val id = chatId ?: newId()
         if (chat(id) == null) {
-            val c = Chat(id, text.lineSequence().first().take(60), model = _model.value, updatedAt = System.currentTimeMillis())
+            val c = Chat(id, text.lineSequence().first().ifBlank { files.firstOrNull()?.name.orEmpty() }.take(60), model = _model.value, updatedAt = System.currentTimeMillis())
             _list.update { listOf(c) + it.orEmpty() }
         }
-        edit(id) { it.with(Entry(parent = it.leaf, kind = Entry.Kind.OWNER, text = text, seen = seen.orEmpty())) }
+        edit(id) { it.with(Entry(parent = it.leaf, kind = Entry.Kind.OWNER, text = text, seen = seen.orEmpty(), files = files)) }
         _list.update { l -> l?.sortedByDescending { it.updatedAt } }
         start(id)
         return id
@@ -182,7 +190,7 @@ class Agent(private val app: Context) {
     fun rewrite(chatId: String, entryId: String, text: String) {
         if (jobs[chatId]?.isActive == true) return
         val old = chat(chatId)?.entry(entryId) ?: return
-        edit(chatId) { it.with(Entry(parent = old.parent, kind = Entry.Kind.OWNER, text = text, seen = old.seen)) }
+        edit(chatId) { it.with(Entry(parent = old.parent, kind = Entry.Kind.OWNER, text = text, seen = old.seen, files = old.files)) }
         start(chatId)
     }
 
@@ -281,7 +289,7 @@ class Agent(private val app: Context) {
         val left = run?.queued.orEmpty()
         val stopped = chat(id)?.let { it.entry(it.leaf)?.text } == STOPPED
         if (left.isNotEmpty() && !stopped) {
-            send(id, left.joinToString("\n"))
+            send(id, left.joinToString("\n") { it.text }.trim(), files = left.flatMap { it.files })
         } else {
             RunService.finished(app, chat(id))
             syncNow()
@@ -306,6 +314,7 @@ class Agent(private val app: Context) {
         var nudge: String? = null
         while (true) {
             change(id) { it.copy(status = "Thinking") }
+            if (server != null) handOver(id, server)
             val calls = answer(id, system(), tools = server != null, nudge)
             nudge = null
             if (calls.isEmpty()) {
@@ -353,12 +362,38 @@ class Agent(private val app: Context) {
         }
     }
 
+    private val handedOver = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
+    /** Puts the chat's files where the shell can reach them. */
+    private fun handOver(id: String, server: IHelmServer) {
+        for (a in chat(id)?.path.orEmpty().flatMap { it.files }) {
+            val f = chats.attachment(a.id)
+            if (a.id in handedOver || !f.exists()) continue
+            val r = ParcelFileDescriptor.open(f, ParcelFileDescriptor.MODE_READ_ONLY).use { server.writeFile(a.inShell, it) }
+            if (r == "ok") handedOver += a.id
+        }
+    }
+
+    /** What the model is told about the files with a message. */
+    private fun about(files: List<Attached>, sees: Boolean): String = files.joinToString("") { a ->
+        val f = chats.attachment(a.id)
+        if (!f.exists()) return@joinToString "\n\n(Attached: ${a.name}. It's on the owner's other phone, not this one.)"
+        val shown = when {
+            a.pictures == 0 -> ""
+            !sees -> ". You can't see pictures with this model"
+            a.pages > a.pictures -> ". The first ${a.pictures} of its ${a.pages} pages are shown"
+            else -> ". Shown here"
+        }
+        val text = if (a.isText && a.size <= INLINE_TEXT) runCatching { ":\n" + f.readText() }.getOrDefault("") else ""
+        "\n\n(Attached: ${a.name}, ${a.mime}, ${Attached.sizeText(a.size)}, saved for your tools as ${a.path}$shown)$text"
+    }
+
     /** Adds what the owner said meanwhile. False if there was nothing. */
     private fun takeQueued(id: String): Boolean {
         val q = _runs.value[id]?.queued.orEmpty()
         if (q.isEmpty()) return false
         change(id) { it.copy(queued = it.queued.drop(q.size)) }
-        edit(id) { it.with(Entry(parent = it.leaf, kind = Entry.Kind.OWNER, text = q.joinToString("\n"))) }
+        edit(id) { it.with(Entry(parent = it.leaf, kind = Entry.Kind.OWNER, text = q.joinToString("\n") { it.text }.trim(), files = q.flatMap { it.files })) }
         return true
     }
 
@@ -498,14 +533,20 @@ class Agent(private val app: Context) {
         // Only when they'd outgrow the model are the older half cleared, in one go.
         val small = c.model.onPhone
         val cleared = cleared(tools, if (small) SMALL_RESULTS_MAX else RESULTS_MAX)
-        val pictures = tools.filter { it.tool!!.picture && chats.pictureFile(it.id).exists() }.takeLast(if (small) 1 else PICTURES).map { it.id }
+        val sees = (c.model.accountId to c.model.modelId) !in blind
+        val given = if (!sees) emptyList() else path.flatMap { e -> e.files.flatMap { a -> List(a.pictures) { a.picture(it) } } }
+            .filter { chats.pictureFile(it).exists() }.takeLast(if (small) 1 else GIVEN_PICTURES)
+        val pictures = given + if (!sees) emptyList() else tools.filter { it.tool!!.picture && chats.pictureFile(it.id).exists() }.takeLast(if (small) 1 else PICTURES).map { it.id }
         val out = ArrayList<ChatMessage>()
         var i = 0
         while (i < path.size) {
             val e = path[i]
             if (e.kind == Entry.Kind.OWNER) {
                 val at = "(" + SimpleDateFormat("EEE d MMM yyyy, HH:mm zzz", Locale.US).format(Date(e.at)) + ") "
-                out += ChatMessage.User(at + if (e.seen.isEmpty()) e.text else e.text + "\n\n(On the owner's own screen when they asked this:\n" + e.seen + ")")
+                out += ChatMessage.User(
+                    at + e.text + about(e.files, sees) + if (e.seen.isEmpty()) "" else "\n\n(On the owner's own screen when they asked this:\n" + e.seen + ")",
+                    e.files.flatMap { a -> List(a.pictures) { a.picture(it) } }.map(pictures::indexOf).filter { it >= 0 },
+                )
                 i++
                 continue
             }
@@ -654,6 +695,8 @@ class Agent(private val app: Context) {
         private const val SMALL_RESULTS_MAX = 20_000 // for models on the phone
         private const val SMALL_RESULT = 6_000
         private const val OLD_RESULT = 400
+        private const val GIVEN_PICTURES = 8 // of the owner's
+        private const val INLINE_TEXT = 8_000L
         private const val PICTURES = 3
         private val RETRY = setOf(
             InferenceErrorCode.NETWORK, InferenceErrorCode.RATE_LIMITED, InferenceErrorCode.INTERRUPTED, InferenceErrorCode.BUSY,

@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Camera (2 dp rounded stroke, docs/VISUAL_LANGUAGE.md §7). -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:fillColor="@android:color/transparent"
+        android:strokeColor="#FF000000"
+        android:strokeWidth="2"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M5 7 H7.5 L9 4.5 H15 L16.5 7 H19 Q21 7 21 9 V17 Q21 19 19 19 H5 Q3 19 3 17 V9 Q3 7 5 7 Z M12 9.5 A3.25 3.25 0 1 1 11.99 9.5 Z" />
+</vector>
