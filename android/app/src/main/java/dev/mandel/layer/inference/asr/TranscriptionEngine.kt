@@ -16,7 +16,12 @@ import dev.mandel.layer.inference.LocalModelSlot
 import dev.mandel.layer.inference.LocalWorkPriority
 import dev.mandel.layer.inference.ModelCatalog
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -24,6 +29,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
@@ -168,6 +174,7 @@ class TranscriptionEngine(
         val thermalBinding = thermalGovernor.attach(appContext)
         var decoder: AudioWindowDecoder? = null
         var segmenter: SileroSegmenter? = null
+        var prefetcher: WindowPrefetcher? = null
 
         try {
             var lastThermal = thermalGovernor.evaluate()
@@ -203,6 +210,11 @@ class TranscriptionEngine(
                 )
                 return@channelFlow
             }
+            val activePrefetcher = WindowPrefetcher(
+                scope = this,
+                decodeDispatcher = Dispatchers.IO,
+                decodeFn = { range, cancelCheck -> activeDecoder.decodeWindow(range, cancelCheck) },
+            ).also { prefetcher = it }
 
             val rawDurationMs = activeDecoder.durationMs ?: req.durationMs
             val vadFile = File(ModelCatalog.installedDir(appContext, modelSpec.id), ModelCatalog.ASSET_SILERO_VAD)
@@ -253,13 +265,15 @@ class TranscriptionEngine(
                 }
 
                 // Check thermal policy with pause loop for interactive SEVERE state;
-                // always release the exclusive ASR lease before PAUSED cooldown delays.
+                // always discard any in-flight prefetch and release the exclusive ASR lease
+                // before PAUSED cooldown delays.
                 val thermalOk = awaitSafeThermalState(
                     thermalGovernor = thermalGovernor,
                     priority = req.priority,
                     handle = handle,
                     getLease = { activeLease },
                     releaseLease = {
+                        activePrefetcher.discard()
                         activeLease?.let {
                             activeLease = null
                             it.release()
@@ -288,6 +302,7 @@ class TranscriptionEngine(
                 // or re-acquire after releasing the lease for a thermal cooldown.
                 val shouldYield = completedAnyWindow && scheduler.hasWaiting(workPriority)
                 if (activeLease == null || shouldYield) {
+                    activePrefetcher.discard()
                     completedAnyWindow = false
                     val prevLease = activeLease
                     activeLease = null
@@ -327,8 +342,8 @@ class TranscriptionEngine(
                 val planned = planner.nextWindow() ?: break
 
                 val callCtx = currentCoroutineContext()
-                val decoded = activeDecoder.decodeWindow(
-                    range = planned.range,
+                val decoded = activePrefetcher.obtain(
+                    planned = planned,
                     isCancelled = { handle.isCancelled || !callCtx.isActive },
                 )
 
@@ -367,6 +382,25 @@ class TranscriptionEngine(
                         if (planner.isComplete()) break
                     }
                     continue
+                }
+
+                // Overlap MediaCodec decode of window N+1 on Dispatchers.IO while Silero VAD +
+                // Parakeet ONNX recognize window N on this coroutine. At most 1 decode is ever in
+                // flight, preserving strict single-owner MediaExtractor/MediaCodec access.
+                if (!decoded.reachedEof && !handle.isCancelled && activeLease?.isPreempted != true) {
+                    val assumingCovered = if (planned.isPreview) null else effectiveRange
+                    val nextCandidate = planner.peekNextWindow(assumingCovered = assumingCovered)
+                    if (nextCandidate != null) {
+                        activePrefetcher.prefetch(
+                            candidate = nextCandidate,
+                            isCancelled = {
+                                handle.isCancelled ||
+                                    !callCtx.isActive ||
+                                    activeLease?.isPreempted == true ||
+                                    planner.currentEpoch != nextCandidate.epoch
+                            },
+                        )
+                    }
                 }
 
                 val threads = thermalGovernor.recommendedThreads(req.priority).coerceAtLeast(1)
@@ -527,6 +561,9 @@ class TranscriptionEngine(
                 ),
             )
         } finally {
+            withContext(NonCancellable) {
+                runCatching { prefetcher?.discard() }
+            }
             runCatching { segmenter?.close() }
             runCatching { decoder?.close() }
             runCatching { thermalBinding.close() }
@@ -647,6 +684,89 @@ class TranscriptionEngine(
                 }
                 return true
             }
+        }
+    }
+}
+
+/**
+ * Single-slot decode-ahead pipeline that overlaps MediaCodec decoding of window `N+1` with
+ * Parakeet ONNX recognition of window `N` while enforcing strict single-owner sequential access
+ * to [AudioWindowDecoder] (at most one `decodeFn` invocation is ever active at a time).
+ */
+internal class WindowPrefetcher(
+    private val scope: CoroutineScope,
+    private val decodeDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val decodeFn: (AudioRange, () -> Boolean) -> DecodedAudioWindow,
+) {
+    private data class InFlight(
+        val planned: PlannedWindow,
+        val cancelFlag: AtomicBoolean,
+        val deferred: Deferred<Result<DecodedAudioWindow>>,
+    )
+
+    private var inFlight: InFlight? = null
+
+    fun prefetch(
+        candidate: PlannedWindow,
+        isCancelled: () -> Boolean,
+    ) {
+        check(inFlight == null) { "Previous prefetch must be consumed or discarded before starting a new one." }
+        val localCancel = AtomicBoolean(false)
+        val deferred = scope.async(decodeDispatcher) {
+            runCatching {
+                decodeFn(candidate.range) { localCancel.get() || isCancelled() }
+            }
+        }
+        inFlight = InFlight(candidate, localCancel, deferred)
+    }
+
+    suspend fun obtain(
+        planned: PlannedWindow,
+        isCancelled: () -> Boolean,
+    ): DecodedAudioWindow {
+        val current = inFlight
+        if (current != null) {
+            if (current.planned == planned) {
+                try {
+                    val res = current.deferred.await()
+                    inFlight = null
+                    val err = res.exceptionOrNull()
+                    if (err == null) {
+                        return res.getOrThrow()
+                    }
+                    if (err !is CancellationException || isCancelled()) {
+                        throw err
+                    }
+                } catch (ce: CancellationException) {
+                    inFlight = null
+                    current.cancelFlag.set(true)
+                    current.deferred.cancel()
+                    withContext(NonCancellable) {
+                        runCatching { current.deferred.join() }
+                    }
+                    throw ce
+                }
+            } else {
+                inFlight = null
+                current.cancelFlag.set(true)
+                current.deferred.cancel()
+                withContext(NonCancellable) {
+                    runCatching { current.deferred.join() }
+                }
+            }
+        }
+        return withContext(decodeDispatcher) {
+            decodeFn(planned.range, isCancelled)
+        }
+    }
+
+    suspend fun discard() {
+        val current = inFlight ?: return
+        inFlight = null
+        current.cancelFlag.set(true)
+        current.deferred.cancel()
+        withContext(NonCancellable) {
+            runCatching { current.deferred.join() }
         }
     }
 }

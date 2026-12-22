@@ -29,6 +29,7 @@ class ThermalGovernor(
     private val clockMs: () -> Long = { System.currentTimeMillis() },
     private val resumeBelowSevereMs: Long = RESUME_BELOW_SEVERE_MS,
     private val restoreNormalMs: Long = RESTORE_NORMAL_MS,
+    private val availableProcessors: Int = Runtime.getRuntime().availableProcessors(),
 ) {
     private val lock = Any()
     private var lastRawStatus: Int = RAW_NONE
@@ -60,7 +61,11 @@ class ThermalGovernor(
     }
 
     fun recommendedThreads(priority: TranscriptionPriority): Int = when (evaluate()) {
-        TranscriptionThermalState.NORMAL -> NORMAL_THREADS
+        TranscriptionThermalState.NORMAL -> when (priority) {
+            TranscriptionPriority.INTERACTIVE ->
+                minOf(MAX_INTERACTIVE_THREADS, maxOf(NORMAL_THREADS, availableProcessors - 2))
+            TranscriptionPriority.BACKGROUND -> NORMAL_THREADS
+        }
         TranscriptionThermalState.REDUCED -> REDUCED_THREADS
         TranscriptionThermalState.PAUSED,
         TranscriptionThermalState.CRITICAL,
@@ -159,6 +164,7 @@ class ThermalGovernor(
         const val RAW_EMERGENCY = 5
         const val RAW_SHUTDOWN = 6
 
+        const val MAX_INTERACTIVE_THREADS = 6
         const val NORMAL_THREADS = 4
         const val REDUCED_THREADS = 2
         const val RESUME_BELOW_SEVERE_MS = 60_000L

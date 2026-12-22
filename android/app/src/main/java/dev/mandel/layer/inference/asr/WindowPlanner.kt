@@ -96,38 +96,96 @@ class WindowPlanner(
         covered.sumOf { it.durationMs }
     }
 
+    private data class PlannerState(
+        val covered: List<AudioRange>,
+        val previewEmittedForEpoch: Boolean,
+        val initialStage: Int,
+        val forwardCursorMs: Long,
+        val alternateCounter: Int,
+        val unknownDurationCursorMs: Long,
+    )
+
+    /**
+     * Pure, side-effect-free preview of what [nextWindow] will return once [assumingCovered]
+     * (if non-null) is marked covered. Used to overlap decoding of window N+1 with ONNX
+     * recognition of window N without advancing planner cursors prematurely.
+     */
+    fun peekNextWindow(assumingCovered: AudioRange? = null): PlannedWindow? = synchronized(lock) {
+        val hypotheticalCovered = if (assumingCovered != null && !assumingCovered.isEmpty) {
+            TranscriptionWire.normalizeRanges(covered + assumingCovered, totalMs)
+        } else {
+            covered
+        }
+        val state = PlannerState(
+            covered = hypotheticalCovered,
+            previewEmittedForEpoch = previewEmittedForEpoch,
+            initialStage = initialStage,
+            forwardCursorMs = forwardCursorMs,
+            alternateCounter = alternateCounter,
+            unknownDurationCursorMs = unknownDurationCursorMs,
+        )
+        computeNextWindowLocked(state).first
+    }
+
     /**
      * Returns the next window to decode & transcribe, or `null` when all audio is covered.
      */
     fun nextWindow(): PlannedWindow? = synchronized(lock) {
+        val state = PlannerState(
+            covered = covered,
+            previewEmittedForEpoch = previewEmittedForEpoch,
+            initialStage = initialStage,
+            forwardCursorMs = forwardCursorMs,
+            alternateCounter = alternateCounter,
+            unknownDurationCursorMs = unknownDurationCursorMs,
+        )
+        val (planned, nextState) = computeNextWindowLocked(state)
+        previewEmittedForEpoch = nextState.previewEmittedForEpoch
+        initialStage = nextState.initialStage
+        forwardCursorMs = nextState.forwardCursorMs
+        alternateCounter = nextState.alternateCounter
+        unknownDurationCursorMs = nextState.unknownDurationCursorMs
+        planned
+    }
+
+    private fun computeNextWindowLocked(state: PlannerState): Pair<PlannedWindow?, PlannerState> {
         val total = totalMs
         if (total == null) {
-            return@synchronized nextWindowUnknownDurationLocked()
+            return nextWindowUnknownDurationLocked(state)
         }
-        if (total <= 0L) return@synchronized null
+        if (total <= 0L) return null to state
 
         if (priority == TranscriptionPriority.BACKGROUND) {
-            val range = earliestUncoveredWindowLocked(0L, total) ?: return@synchronized null
-            return@synchronized PlannedWindow(range = range, isPreview = false, epoch = epoch)
+            val range = earliestUncoveredWindowLocked(state.covered, 0L, total) ?: return null to state
+            return PlannedWindow(range = range, isPreview = false, epoch = epoch) to state
         }
 
-        // P0 provisional preview around playhead A: [A - 1s, A + 5s]
-        if (!previewEmittedForEpoch) {
-            previewEmittedForEpoch = true
-            val pStart = (anchorMs - previewBeforeMs).coerceAtLeast(0L)
-            val pEnd = (anchorMs + previewAfterMs).coerceAtMost(total)
-            if (pEnd > pStart && !isFullyCoveredLocked(pStart, pEnd)) {
-                return@synchronized PlannedWindow(
-                    range = AudioRange(pStart, pEnd),
-                    isPreview = true,
-                    epoch = epoch,
-                )
+        var previewEmitted = state.previewEmittedForEpoch
+        var stageCursor = state.initialStage
+        var fwdCursor = state.forwardCursorMs
+        var altCounter = state.alternateCounter
+
+        // P0 provisional preview around playhead A: [A - 1s, A + 5s].
+        // Skip when anchorMs == 0L so starting from 0:00 lands durable [0, 30s] directly without
+        // decoding and recognizing the first 5 seconds twice.
+        if (!previewEmitted) {
+            previewEmitted = true
+            if (anchorMs > 0L) {
+                val pStart = (anchorMs - previewBeforeMs).coerceAtLeast(0L)
+                val pEnd = (anchorMs + previewAfterMs).coerceAtMost(total)
+                if (pEnd > pStart && !isFullyCoveredLocked(state.covered, pStart, pEnd)) {
+                    return PlannedWindow(
+                        range = AudioRange(pStart, pEnd),
+                        isPreview = true,
+                        epoch = epoch,
+                    ) to state.copy(previewEmittedForEpoch = previewEmitted)
+                }
             }
         }
 
         // Initial radiating burst: P1 [A, A+30s], P2 [A+30s, A+60s], P3 [A-30s, A], P4 [A+60s, A+90s]
-        while (initialStage < 4) {
-            val stage = initialStage++
+        while (stageCursor < 4) {
+            val stage = stageCursor++
             val (candStart, candEnd) = when (stage) {
                 0 -> anchorMs to (anchorMs + windowSizeMs)
                 1 -> (anchorMs + windowSizeMs) to (anchorMs + 2 * windowSizeMs)
@@ -137,67 +195,90 @@ class WindowPlanner(
             val clampedStart = candStart.coerceIn(0L, total)
             val clampedEnd = candEnd.coerceIn(0L, total)
             if (clampedEnd > clampedStart) {
-                val uncovered = firstUncoveredInBoundsLocked(clampedStart, clampedEnd)
+                val uncovered = firstUncoveredInBoundsLocked(state.covered, clampedStart, clampedEnd)
                 if (uncovered != null) {
                     if (stage == 3) {
-                        forwardCursorMs = maxOf(forwardCursorMs, clampedEnd)
+                        fwdCursor = maxOf(fwdCursor, clampedEnd)
                     }
-                    return@synchronized PlannedWindow(range = uncovered, isPreview = false, epoch = epoch)
+                    return PlannedWindow(range = uncovered, isPreview = false, epoch = epoch) to state.copy(
+                        previewEmittedForEpoch = previewEmitted,
+                        initialStage = stageCursor,
+                        forwardCursorMs = fwdCursor,
+                    )
                 }
             }
             if (stage == 3) {
-                forwardCursorMs = maxOf(forwardCursorMs, (anchorMs + 3 * windowSizeMs).coerceAtMost(total))
+                fwdCursor = maxOf(fwdCursor, (anchorMs + 3 * windowSizeMs).coerceAtMost(total))
             }
         }
 
         // Steady state: 2 forward windows for every 1 earliest-uncovered window from 0.
-        val wantForward = (alternateCounter % 3) != 2
-        alternateCounter += 1
+        val wantForward = (altCounter % 3) != 2
+        altCounter += 1
 
         if (wantForward) {
-            val fwd = earliestUncoveredWindowLocked(forwardCursorMs, total)
+            val fwd = earliestUncoveredWindowLocked(state.covered, fwdCursor, total)
             if (fwd != null) {
-                forwardCursorMs = fwd.endMs
-                return@synchronized PlannedWindow(range = fwd, isPreview = false, epoch = epoch)
+                fwdCursor = fwd.endMs
+                return PlannedWindow(range = fwd, isPreview = false, epoch = epoch) to state.copy(
+                    previewEmittedForEpoch = previewEmitted,
+                    initialStage = stageCursor,
+                    forwardCursorMs = fwdCursor,
+                    alternateCounter = altCounter,
+                )
             }
         }
 
-        val earliest = earliestUncoveredWindowLocked(0L, total)
+        val earliest = earliestUncoveredWindowLocked(state.covered, 0L, total)
         if (earliest != null) {
-            return@synchronized PlannedWindow(range = earliest, isPreview = false, epoch = epoch)
+            return PlannedWindow(range = earliest, isPreview = false, epoch = epoch) to state.copy(
+                previewEmittedForEpoch = previewEmitted,
+                initialStage = stageCursor,
+                forwardCursorMs = fwdCursor,
+                alternateCounter = altCounter,
+            )
         }
-        null
+        return null to state.copy(
+            previewEmittedForEpoch = previewEmitted,
+            initialStage = stageCursor,
+            forwardCursorMs = fwdCursor,
+            alternateCounter = altCounter,
+        )
     }
 
-    private fun nextWindowUnknownDurationLocked(): PlannedWindow {
-        var cursor = unknownDurationCursorMs
-        for (r in covered) {
+    private fun nextWindowUnknownDurationLocked(state: PlannerState): Pair<PlannedWindow, PlannerState> {
+        var cursor = state.unknownDurationCursorMs
+        for (r in state.covered) {
             if (r.endMs <= cursor) continue
             if (r.startMs <= cursor) {
                 cursor = r.endMs
             } else {
                 val end = minOf(r.startMs, cursor + windowSizeMs)
-                unknownDurationCursorMs = end
-                return PlannedWindow(AudioRange(cursor, end), isPreview = false, epoch = epoch)
+                return PlannedWindow(AudioRange(cursor, end), isPreview = false, epoch = epoch) to
+                    state.copy(unknownDurationCursorMs = end)
             }
         }
         val start = cursor
         val end = start + windowSizeMs
-        unknownDurationCursorMs = end
-        return PlannedWindow(AudioRange(start, end), isPreview = false, epoch = epoch)
+        return PlannedWindow(AudioRange(start, end), isPreview = false, epoch = epoch) to
+            state.copy(unknownDurationCursorMs = end)
     }
 
-    private fun isFullyCoveredLocked(startMs: Long, endMs: Long): Boolean {
-        for (r in covered) {
+    private fun isFullyCoveredLocked(ranges: List<AudioRange>, startMs: Long, endMs: Long): Boolean {
+        for (r in ranges) {
             if (r.startMs <= startMs && r.endMs >= endMs) return true
             if (r.startMs > startMs) return false
         }
         return false
     }
 
-    private fun firstUncoveredInBoundsLocked(boundStart: Long, boundEnd: Long): AudioRange? {
+    private fun firstUncoveredInBoundsLocked(
+        ranges: List<AudioRange>,
+        boundStart: Long,
+        boundEnd: Long,
+    ): AudioRange? {
         var cursor = boundStart
-        for (r in covered) {
+        for (r in ranges) {
             if (r.endMs <= cursor) continue
             if (r.startMs >= boundEnd) break
             if (r.startMs > cursor) {
@@ -214,10 +295,14 @@ class WindowPlanner(
         return null
     }
 
-    private fun earliestUncoveredWindowLocked(fromMs: Long, total: Long): AudioRange? {
+    private fun earliestUncoveredWindowLocked(
+        ranges: List<AudioRange>,
+        fromMs: Long,
+        total: Long,
+    ): AudioRange? {
         var cursor = fromMs.coerceIn(0L, total)
         if (cursor >= total) return null
-        for (r in covered) {
+        for (r in ranges) {
             if (r.endMs <= cursor) continue
             if (r.startMs > cursor) {
                 val end = minOf(r.startMs, total, cursor + windowSizeMs)

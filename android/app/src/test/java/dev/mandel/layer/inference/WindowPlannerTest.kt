@@ -174,4 +174,62 @@ class WindowPlannerTest {
         assertEquals(42_500L, planner.completedMs)
         assertNull(planner.nextWindow())
     }
+
+    @Test
+    fun interactiveAtZeroAnchorSkipsPreviewAndStartsWithFinalizedWindow() {
+        val planner = WindowPlanner(
+            totalDurationMs = 180_000L,
+            initialAnchorMs = 0L,
+            priority = TranscriptionPriority.INTERACTIVE,
+        )
+
+        val first = planner.nextWindow()!!
+        assertFalse("anchorMs == 0L must skip P0 preview", first.isPreview)
+        assertEquals(AudioRange(0L, 30_000L), first.range)
+        planner.markCovered(first.range)
+
+        val second = planner.nextWindow()!!
+        assertFalse(second.isPreview)
+        assertEquals(AudioRange(30_000L, 60_000L), second.range)
+        planner.markCovered(second.range)
+
+        // Reprioritizing back to 0L also skips P0 preview.
+        planner.reprioritize(0L)
+        val afterReprioritize = planner.nextWindow()!!
+        assertFalse(afterReprioritize.isPreview)
+        assertEquals(AudioRange(60_000L, 90_000L), afterReprioritize.range)
+    }
+
+    @Test
+    fun peekNextWindowMatchesNextWindowWithoutMutatingState() {
+        val interactive = WindowPlanner(
+            totalDurationMs = 240_000L,
+            initialAnchorMs = 120_000L,
+            priority = TranscriptionPriority.INTERACTIVE,
+        )
+        while (true) {
+            val w = interactive.nextWindow() ?: break
+            val assuming = if (w.isPreview) null else w.range
+            val peeked = interactive.peekNextWindow(assumingCovered = assuming)
+            if (!w.isPreview) {
+                interactive.markCovered(w.range)
+            }
+            val actualNext = interactive.peekNextWindow()
+            assertEquals("peekNextWindow(assumingCovered) must match post-commit next window", peeked, actualNext)
+        }
+        assertTrue(interactive.isComplete())
+
+        val background = WindowPlanner(
+            totalDurationMs = 95_000L,
+            initialAnchorMs = 0L,
+            priority = TranscriptionPriority.BACKGROUND,
+        )
+        while (true) {
+            val w = background.nextWindow() ?: break
+            val peeked = background.peekNextWindow(assumingCovered = w.range)
+            background.markCovered(w.range)
+            assertEquals(peeked, background.peekNextWindow())
+        }
+        assertTrue(background.isComplete())
+    }
 }

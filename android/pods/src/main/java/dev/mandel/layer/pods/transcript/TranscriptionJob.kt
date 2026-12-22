@@ -58,7 +58,115 @@ data class LiveTranscriptionTransient(
     val thermal: TranscriptThermalBanner = TranscriptThermalBanner.NONE,
     val queuedAhead: Int? = null,
     val waitingForDownload: Boolean = false,
+    val estimatedRemainingMs: Long? = null,
+    val realtimeFactor: Float? = null,
 )
+
+data class TranscriptionEtaSnapshot(
+    val estimatedRemainingMs: Long? = null,
+    val realtimeFactor: Float? = null,
+)
+
+/**
+ * Pure measured ETA estimator for on-device ASR sessions.
+ *
+ * Tracks wall-clock timing across finalized chunks (`isPreview == false`), blends instantaneous
+ * chunk throughput (`chunkAudioMs / chunkWallMs`) with an exponential moving average (`alpha = 0.35`,
+ * seeded on chunk 1 and clamped to `[MIN_SPEED, MAX_SPEED]`), and resets its moving baseline on
+ * thermal state transitions (`NORMAL`/`REDUCED`/`PAUSED`/`CRITICAL`) or session resume.
+ * Never fabricates an ETA before the first finalized chunk commits.
+ */
+class TranscriptionEtaEstimator(
+    private val alpha: Double = DEFAULT_ALPHA,
+) {
+    private var windowStartWallMs: Long? = null
+    private var emaSpeed: Double? = null
+    private var lastThermal: TranscriptionThermalState = TranscriptionThermalState.NORMAL
+
+    fun onStarted(nowWallMs: Long) {
+        windowStartWallMs = nowWallMs
+        emaSpeed = null
+    }
+
+    /**
+     * Resets the moving baseline and EMA when thermal state changes between `NORMAL`, `REDUCED`,
+     * `PAUSED`, or `CRITICAL`. Returns `true` when a state transition occurred.
+     */
+    fun onThermalChanged(nextThermal: TranscriptionThermalState, nowWallMs: Long): Boolean {
+        if (nextThermal == lastThermal) return false
+        lastThermal = nextThermal
+        emaSpeed = null
+        windowStartWallMs = when (nextThermal) {
+            TranscriptionThermalState.NORMAL,
+            TranscriptionThermalState.REDUCED,
+            -> nowWallMs
+            TranscriptionThermalState.PAUSED,
+            TranscriptionThermalState.CRITICAL,
+            -> null
+        }
+        return true
+    }
+
+    fun onFinalizedChunk(
+        chunkAudioMs: Long,
+        totalCoveredMs: Long,
+        totalDurationMs: Long?,
+        nowWallMs: Long,
+    ): TranscriptionEtaSnapshot {
+        val prevStart = windowStartWallMs
+        windowStartWallMs = nowWallMs
+
+        if (prevStart != null && chunkAudioMs > 0L && nowWallMs >= prevStart) {
+            val chunkWallMs = (nowWallMs - prevStart).coerceAtLeast(1L)
+            val instantSpeed = (chunkAudioMs.toDouble() / chunkWallMs.toDouble())
+                .coerceIn(MIN_SPEED, MAX_SPEED)
+            val prevEma = emaSpeed
+            val nextEma = if (prevEma == null) {
+                instantSpeed
+            } else {
+                alpha * instantSpeed + (1.0 - alpha) * prevEma
+            }.coerceIn(MIN_SPEED, MAX_SPEED)
+            emaSpeed = nextEma
+        }
+
+        return snapshot(totalCoveredMs = totalCoveredMs, totalDurationMs = totalDurationMs)
+    }
+
+    fun snapshot(
+        totalCoveredMs: Long,
+        totalDurationMs: Long?,
+    ): TranscriptionEtaSnapshot {
+        val speed = emaSpeed ?: return TranscriptionEtaSnapshot()
+        if (totalDurationMs == null || totalDurationMs <= 0L) {
+            return TranscriptionEtaSnapshot(
+                estimatedRemainingMs = null,
+                realtimeFactor = speed.toFloat(),
+            )
+        }
+        val remainingAudioMs = (totalDurationMs - totalCoveredMs).coerceAtLeast(0L)
+        val etaMs = if (remainingAudioMs == 0L) {
+            0L
+        } else {
+            (remainingAudioMs.toDouble() / speed).toLong().coerceAtLeast(0L)
+        }
+        return TranscriptionEtaSnapshot(
+            estimatedRemainingMs = etaMs,
+            realtimeFactor = speed.toFloat(),
+        )
+    }
+
+    fun reset() {
+        windowStartWallMs = null
+        emaSpeed = null
+        lastThermal = TranscriptionThermalState.NORMAL
+    }
+
+    companion object {
+        const val DEFAULT_ALPHA = 0.35
+        const val MIN_SPEED = 0.05
+        const val MAX_SPEED = 100.0
+    }
+}
 
 data class BackgroundSliceOutcome(
     val result: String,
@@ -83,6 +191,7 @@ class TranscriptionCoordinator(
     private val resolver: TranscriptResolver,
     private val downloader: EpisodeDownloader,
     private val layerInference: LayerInference,
+    private val monotonicClockMs: () -> Long = { System.nanoTime() / 1_000_000L },
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -430,6 +539,8 @@ class TranscriptionCoordinator(
         var activeModelId = asr.modelId
         var activeModelRev = asr.modelRevision
         var effectiveDur = rawDur
+        var lastCoveredMs = meta.coveredMs
+        val etaEstimator = TranscriptionEtaEstimator()
         var outcome = BackgroundSliceOutcome(AutoTranscribePlanner.RESULT_PAUSED, completedNow = false)
 
         try {
@@ -452,7 +563,14 @@ class TranscriptionCoordinator(
                             if (startedDur != null && startedDur > 0L) {
                                 effectiveDur = startedDur
                             }
-                            updateTransient(mediaId) { it.copy(queuedAhead = null) }
+                            etaEstimator.onStarted(monotonicClockMs())
+                            updateTransient(mediaId) {
+                                it.copy(
+                                    queuedAhead = null,
+                                    estimatedRemainingMs = null,
+                                    realtimeFactor = null,
+                                )
+                            }
                             transcriptRepo.updateStatus(
                                 feedId = episode.feedId,
                                 epId = episode.id,
@@ -487,7 +605,7 @@ class TranscriptionCoordinator(
                                         text = s.text,
                                     )
                                 }
-                                transcriptRepo.commitChunkAtomic(
+                                val committed = transcriptRepo.commitChunkAtomic(
                                     feedId = episode.feedId,
                                     epId = episode.id,
                                     generation = generation,
@@ -497,13 +615,23 @@ class TranscriptionCoordinator(
                                     modelId = activeModelId,
                                     modelRevision = activeModelRev,
                                 )
-                                // Drop preview cues now covered by the finalized chunk
+                                val totalCoveredMs = committed?.coveredMs ?: (lastCoveredMs + ev.range.durationMs)
+                                lastCoveredMs = totalCoveredMs
+                                val eta = etaEstimator.onFinalizedChunk(
+                                    chunkAudioMs = ev.range.durationMs,
+                                    totalCoveredMs = totalCoveredMs,
+                                    totalDurationMs = effectiveDur,
+                                    nowWallMs = monotonicClockMs(),
+                                )
+                                // Drop preview cues now covered by the finalized chunk and publish measured ETA
                                 updateTransient(mediaId) { cur ->
                                     cur.copy(
                                         previewCues = cur.previewCues.filterNot { p ->
                                             val ps = p.startMs ?: p.sortMs
                                             ps >= ev.range.startMs && ps < ev.range.endMs
                                         },
+                                        estimatedRemainingMs = eta.estimatedRemainingMs,
+                                        realtimeFactor = eta.realtimeFactor,
                                     )
                                 }
                             }
@@ -513,11 +641,37 @@ class TranscriptionCoordinator(
                             if (totalMs != null && totalMs > 0L) {
                                 effectiveDur = totalMs
                             }
-                            updateTransient(mediaId) { it.copy(thermal = mapThermal(ev.thermal)) }
+                            if (ev.completedMs > lastCoveredMs) {
+                                lastCoveredMs = ev.completedMs
+                            }
+                            val thermalReset = etaEstimator.onThermalChanged(ev.thermal, monotonicClockMs())
+                            val eta = if (thermalReset) {
+                                TranscriptionEtaSnapshot()
+                            } else {
+                                etaEstimator.snapshot(lastCoveredMs, effectiveDur)
+                            }
+                            updateTransient(mediaId) {
+                                it.copy(
+                                    thermal = mapThermal(ev.thermal),
+                                    estimatedRemainingMs = eta.estimatedRemainingMs,
+                                    realtimeFactor = eta.realtimeFactor,
+                                )
+                            }
                         }
                         is TranscriptionEvent.ThermalChanged -> {
                             val banner = mapThermal(ev.thermal)
-                            updateTransient(mediaId) { it.copy(thermal = banner) }
+                            val thermalReset = etaEstimator.onThermalChanged(ev.thermal, monotonicClockMs())
+                            updateTransient(mediaId) { cur ->
+                                if (thermalReset) {
+                                    cur.copy(
+                                        thermal = banner,
+                                        estimatedRemainingMs = null,
+                                        realtimeFactor = null,
+                                    )
+                                } else {
+                                    cur.copy(thermal = banner)
+                                }
+                            }
                             if (priority == TranscriptionPriority.BACKGROUND &&
                                 (ev.thermal == TranscriptionThermalState.PAUSED || ev.thermal == TranscriptionThermalState.CRITICAL)
                             ) {
@@ -530,6 +684,10 @@ class TranscriptionCoordinator(
                             }
                         }
                         is TranscriptionEvent.Completed -> {
+                            etaEstimator.reset()
+                            updateTransient(mediaId) {
+                                it.copy(estimatedRemainingMs = null, realtimeFactor = null)
+                            }
                             val finalDur = ev.totalMs.takeIf { it > 0L } ?: effectiveDur
                             transcriptRepo.updateStatus(
                                 feedId = episode.feedId,
@@ -546,6 +704,10 @@ class TranscriptionCoordinator(
                             )
                         }
                         is TranscriptionEvent.Failed -> {
+                            etaEstimator.reset()
+                            updateTransient(mediaId) {
+                                it.copy(estimatedRemainingMs = null, realtimeFactor = null)
+                            }
                             val isThermal = ev.error.code == InferenceErrorCode.INTERRUPTED &&
                                 ev.error.message.contains("cool", ignoreCase = true)
                             val targetStatus = if (ev.resumable && priority == TranscriptionPriority.BACKGROUND) {
@@ -567,6 +729,10 @@ class TranscriptionCoordinator(
                             )
                         }
                         TranscriptionEvent.Cancelled -> {
+                            etaEstimator.reset()
+                            updateTransient(mediaId) {
+                                it.copy(estimatedRemainingMs = null, realtimeFactor = null)
+                            }
                             val intent = stopIntent.remove(mediaId)
                             val nextStatus = when {
                                 sliceExpired.get() -> TranscriptStatus.PAUSED

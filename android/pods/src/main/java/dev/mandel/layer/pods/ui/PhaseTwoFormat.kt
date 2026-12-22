@@ -91,6 +91,36 @@ fun Fmt.transcriptCoverage(coveredMs: Long, durationMs: Long?, fraction: Float?)
 fun Fmt.transcriptFraction(t: EpisodeTranscriptUi): Float? =
     t.progressFraction ?: t.durationMs?.takeIf { it > 0L }?.let { (t.coveredMs.toFloat() / it).coerceIn(0f, 1f) }
 
+/**
+ * Measured time left, only as precise as an estimate deserves: "Finishing…" at zero, "<10 sec left",
+ * "~45 sec left" (nearest 5 s), "~2 min left" (nearest minute), "~1 h 5 min left" (nearest 5 min).
+ * Rounding carries into the next unit, so it never says "60 sec" or "60 min".
+ */
+fun Fmt.eta(ms: Long): String {
+    if (ms <= 0L) return "Finishing…"
+    if (ms < 10_000L) return "<10 sec left"
+    val sec = nearest(ms, 5_000L) / 1_000L
+    if (sec < 60L) return "~$sec sec left"
+    val min = nearest(ms, 60_000L) / 60_000L
+    return "~${words(if (min < 60L) min * 60_000L else nearest(ms, 300_000L))} left"
+}
+
+private fun nearest(ms: Long, step: Long): Long = (ms + step / 2) / step * step
+
+/**
+ * The line under the bar while recognition runs: time left, and why it's slow when the phone is warm.
+ * The detail line above says how far; this one says how long, so they never repeat each other (§8).
+ * Null when the length is unknown: no estimate is coming, so none is promised.
+ */
+fun Fmt.transcriptRunningNote(t: EpisodeTranscriptUi): String? {
+    val left = t.estimatedRemainingMs?.let { eta(it) }
+        ?: "Estimating time left…".takeIf { (t.durationMs ?: 0L) > 0L }
+    val slow = "Going slower to stay cool".takeIf { t.thermal == TranscriptThermalBanner.REDUCED }
+    // Without a measured number the reason matters more than the wait, so it stands alone.
+    return if (slow != null && t.estimatedRemainingMs == null) slow
+    else listOfNotNull(left, slow).joinToString(" · ").ifEmpty { null }
+}
+
 /** Audio fetched so it can be transcribed: "23 MB of 54 MB · 42%", or "23 MB downloaded" when the size is unknown. */
 fun Fmt.audioDownload(downloaded: Long, total: Long, fraction: Float?): String = when {
     total > 0L && downloaded > 0L ->

@@ -1025,6 +1025,12 @@ class PodsControllerImpl(
                 totalDownloadBytes = dlPatch?.totalBytes ?: base.episodeFileSizeBytes,
                 lastError = meta?.lastError,
                 autoBlocked = meta?.autoBlocked ?: false,
+                estimatedRemainingMs = if (effectiveStatus == TranscriptStatus.RUNNING) {
+                    transient.estimatedRemainingMs
+                } else null,
+                realtimeFactor = if (effectiveStatus == TranscriptStatus.RUNNING) {
+                    transient.realtimeFactor
+                } else null,
             )
         }.distinctUntilChanged()
     }
@@ -2265,36 +2271,18 @@ class PodsControllerImpl(
     ) {
         val pb = playbackState.value
         val isCurrent = pb.episode?.feedId == feedId && pb.episode.id == episodeId
-        if (isCurrent) {
-            transcriptionCoordinator.startOrResume(
-                feedId = feedId,
-                epId = episodeId,
-                rawAnchorMs = pb.rawPositionMs.coerceAtLeast(0L),
-                preferredSourceUrl = preferredSourceUrl,
-                forceOnDevice = forceOnDevice,
-            )
-        } else {
-            scope.launch {
-                val ep = stateCache.getEpisode(feedId, episodeId) ?: repo.getEpisode(feedId, episodeId)
-                val progPos = ep?.positionMs?.coerceAtLeast(0L) ?: 0L
-                val rawAnchorMs = if (progPos > 0L) {
-                    val plan = AdCutPlan.fromEditMapJson(
-                        repo.getEditMapJson(feedId, episodeId),
-                        ep?.durationMs ?: 0L,
-                    )
-                    plan.programmeToRawMs(progPos)
-                } else {
-                    0L
-                }
-                transcriptionCoordinator.startOrResume(
-                    feedId = feedId,
-                    epId = episodeId,
-                    rawAnchorMs = rawAnchorMs,
-                    preferredSourceUrl = preferredSourceUrl,
-                    forceOnDevice = forceOnDevice,
-                )
-            }
-        }
+        val rawAnchorMs = selectTranscriptionAnchorMs(
+            isCurrent = isCurrent,
+            isPlaying = pb.isPlaying,
+            rawPositionMs = pb.rawPositionMs,
+        )
+        transcriptionCoordinator.startOrResume(
+            feedId = feedId,
+            epId = episodeId,
+            rawAnchorMs = rawAnchorMs,
+            preferredSourceUrl = preferredSourceUrl,
+            forceOnDevice = forceOnDevice,
+        )
     }
 
     override fun pauseTranscription(feedId: String, episodeId: String) {
@@ -2831,5 +2819,23 @@ class PodsControllerImpl(
 
         /** Always promote PodsPlaybackService to foreground on play/resume so screen-off audio is never muted or stopped. */
         internal fun defaultPreferForegroundForPlayback(): Boolean = true
+
+        /** Minimum raw playhead position (45s) required before anchoring transcription mid-episode. */
+        internal const val MIN_MID_EPISODE_ANCHOR_MS = 45_000L
+
+        /**
+         * Only anchors mid-episode when this episode is actively playing right now and meaningfully
+         * past the intro (`>= 45s`). Paused, non-current, or near-start episodes transcribe from
+         * `0:00` so no confusing `0:00–0:14` gap appears at the top of the transcript.
+         */
+        internal fun selectTranscriptionAnchorMs(
+            isCurrent: Boolean,
+            isPlaying: Boolean,
+            rawPositionMs: Long,
+        ): Long = if (isCurrent && isPlaying && rawPositionMs >= MIN_MID_EPISODE_ANCHOR_MS) {
+            rawPositionMs
+        } else {
+            0L
+        }
     }
 }

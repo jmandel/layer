@@ -12,7 +12,7 @@ class ThermalGovernorTest {
     @Test
     fun escalatesImmediatelyAndRequiresHysteresisToRecover() {
         var now = 1_000L
-        val gov = ThermalGovernor(clockMs = { now })
+        val gov = ThermalGovernor(clockMs = { now }, availableProcessors = 6)
 
         assertEquals(TranscriptionThermalState.NORMAL, gov.currentState)
         assertEquals(4, gov.recommendedThreads(TranscriptionPriority.INTERACTIVE))
@@ -86,5 +86,34 @@ class ThermalGovernorTest {
             assertEquals(0, g.recommendedThreads(TranscriptionPriority.INTERACTIVE))
         }
         assertEquals(TranscriptionThermalState.NORMAL, gov.currentState)
+    }
+
+    @Test
+    fun interactiveScalesUpToSixThreadsOnEightPlusCoresWhileBackgroundStaysFour() {
+        val cases = listOf(
+            4 to 4,
+            6 to 4,
+            7 to 5,
+            8 to 6,
+            12 to 6,
+        )
+        for ((cores, expectedInteractive) in cases) {
+            val gov = ThermalGovernor(clockMs = { 0L }, availableProcessors = cores)
+            assertEquals(
+                "Expected $expectedInteractive interactive threads on $cores cores",
+                expectedInteractive,
+                gov.recommendedThreads(TranscriptionPriority.INTERACTIVE),
+            )
+            assertEquals(
+                "Background threads must stay at 4 on $cores cores",
+                ThermalGovernor.NORMAL_THREADS,
+                gov.recommendedThreads(TranscriptionPriority.BACKGROUND),
+            )
+
+            // Under MODERATE thermal load, both drop to REDUCED_THREADS (2).
+            gov.onRawStatus(ThermalGovernor.RAW_MODERATE)
+            assertEquals(ThermalGovernor.REDUCED_THREADS, gov.recommendedThreads(TranscriptionPriority.INTERACTIVE))
+            assertEquals(ThermalGovernor.REDUCED_THREADS, gov.recommendedThreads(TranscriptionPriority.BACKGROUND))
+        }
     }
 }

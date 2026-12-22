@@ -851,6 +851,8 @@ data class EpisodeTranscriptUi(
     val totalDownloadBytes: Long = 0L,
     val lastError: String? = null,
     val autoBlocked: Boolean = false,
+    val estimatedRemainingMs: Long? = null,
+    val realtimeFactor: Float? = null,
 ) {
     val hasPublisherSources: Boolean get() = sources.isNotEmpty()
     val hasContent: Boolean get() = items.any { it is TranscriptTimelineItem.Paragraph } || previewCues.isNotEmpty()

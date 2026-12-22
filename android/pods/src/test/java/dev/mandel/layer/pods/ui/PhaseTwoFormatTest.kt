@@ -17,6 +17,7 @@ import dev.mandel.layer.pods.model.TranscriptThermalBanner
 import dev.mandel.layer.pods.model.TranscriptTimelineItem
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -86,6 +87,62 @@ class PhaseTwoFormatTest {
         assertEquals("12:30 of 58:10 · 21%", Fmt.transcriptCoverage(750_000L, 3_490_000L, null))
         assertEquals("12:30 transcribed", Fmt.transcriptCoverage(750_000L, null, null))
         assertEquals("Starting…", Fmt.transcriptCoverage(0L, null, null))
+    }
+
+    @Test fun etaUnderAMinuteRoundsToFiveSeconds() {
+        assertEquals("Finishing…", Fmt.eta(-1L))
+        assertEquals("Finishing…", Fmt.eta(0L))
+        assertEquals("<10 sec left", Fmt.eta(1L))
+        assertEquals("<10 sec left", Fmt.eta(9_999L))
+        assertEquals("~10 sec left", Fmt.eta(10_000L))
+        assertEquals("~10 sec left", Fmt.eta(12_499L))
+        assertEquals("~15 sec left", Fmt.eta(12_500L))
+        assertEquals("~45 sec left", Fmt.eta(45_000L))
+        assertEquals("~55 sec left", Fmt.eta(57_499L))
+    }
+
+    @Test fun etaCarriesIntoMinutesNeverSixtySeconds() {
+        assertEquals("~1 min left", Fmt.eta(57_500L))
+        assertEquals("~1 min left", Fmt.eta(59_999L))
+        assertEquals("~1 min left", Fmt.eta(60_000L))
+        assertEquals("~1 min left", Fmt.eta(89_999L))
+        assertEquals("~2 min left", Fmt.eta(90_000L))
+        assertEquals("~2 min left", Fmt.eta(120_000L))
+        assertEquals("~59 min left", Fmt.eta(59 * 60_000L + 29_999L))
+    }
+
+    @Test fun etaCarriesIntoHoursNeverSixtyMinutes() {
+        val min = 60_000L
+        assertEquals("~1 h left", Fmt.eta(59 * min + 30_000L))
+        assertEquals("~1 h left", Fmt.eta(60 * min))
+        assertEquals("~1 h left", Fmt.eta(62 * min))
+        assertEquals("~1 h 5 min left", Fmt.eta(63 * min))
+        assertEquals("~1 h 55 min left", Fmt.eta(117 * min))
+        assertEquals("~2 h left", Fmt.eta(118 * min))
+        assertEquals("~10 h 30 min left", Fmt.eta(630 * min))
+    }
+
+    @Test fun runningNoteGivesTimeLeftOnlyOnceMeasured() {
+        val running = t(status = TranscriptStatus.RUNNING).copy(durationMs = 1_820_000L)
+        assertEquals("Estimating time left…", Fmt.transcriptRunningNote(running))
+        assertEquals("~2 min left", Fmt.transcriptRunningNote(running.copy(coveredMs = 60_000L, estimatedRemainingMs = 125_000L)))
+        assertEquals("Finishing…", Fmt.transcriptRunningNote(running.copy(coveredMs = 1_820_000L, estimatedRemainingMs = 0L)))
+    }
+
+    @Test fun runningNotePromisesNoEstimateWhenLengthIsUnknown() {
+        val running = t(status = TranscriptStatus.RUNNING)
+        assertNull(Fmt.transcriptRunningNote(running))
+        assertNull(Fmt.transcriptRunningNote(running.copy(durationMs = 0L, realtimeFactor = 8.5f)))
+    }
+
+    @Test fun runningNoteExplainsAWarmPhoneAndKeepsTheEta() {
+        val warm = t(status = TranscriptStatus.RUNNING, thermal = TranscriptThermalBanner.REDUCED)
+        assertEquals("Going slower to stay cool", Fmt.transcriptRunningNote(warm))
+        assertEquals("Going slower to stay cool", Fmt.transcriptRunningNote(warm.copy(durationMs = 1_820_000L)))
+        assertEquals(
+            "~4 min left · Going slower to stay cool",
+            Fmt.transcriptRunningNote(warm.copy(durationMs = 1_820_000L, estimatedRemainingMs = 240_000L)),
+        )
     }
 
     @Test fun audioDownloadFigures() {

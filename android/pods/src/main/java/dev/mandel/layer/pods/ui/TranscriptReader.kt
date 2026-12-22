@@ -90,7 +90,6 @@ import dev.mandel.layer.pods.model.TranscriptLayerReadiness
 import dev.mandel.layer.pods.model.TranscriptParagraph
 import dev.mandel.layer.pods.model.TranscriptProvenance
 import dev.mandel.layer.pods.model.TranscriptStatus
-import dev.mandel.layer.pods.model.TranscriptThermalBanner
 import dev.mandel.layer.pods.model.TranscriptTimelineItem
 import dev.mandel.layer.pods.transcript.TranscriptSearchMatch
 import dev.mandel.layer.pods.transcript.TranscriptTimeline
@@ -216,10 +215,7 @@ private fun StatusCard(m: TranscriptModel) {
             title = "Transcribing on this phone",
             detail = Fmt.transcriptCoverage(t.coveredMs, t.durationMs, t.progressFraction),
             fraction = Fmt.transcriptFraction(t),
-            note = when {
-                t.thermal == TranscriptThermalBanner.REDUCED -> "Going slower to keep your phone cool."
-                else -> "Starts where you're listening. Text appears as it's ready."
-            },
+            note = Fmt.transcriptRunningNote(t),
         ) {
             Action("Pause") { m.a.tick(); m.a.c.pauseTranscription(m.ep.feedId, m.ep.id) }
             Action("Cancel") { m.a.tick(); m.a.c.cancelTranscription(m.ep.feedId, m.ep.id) }

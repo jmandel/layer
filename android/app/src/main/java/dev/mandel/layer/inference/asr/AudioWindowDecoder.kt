@@ -258,6 +258,7 @@ class AudioWindowDecoder(
                 }
             }
         } catch (ce: CancellationException) {
+            hasPositioned = false
             throw ce
         } catch (ue: UnsupportedAudioException) {
             throw ue
