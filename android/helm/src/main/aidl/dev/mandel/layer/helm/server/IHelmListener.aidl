@@ -1,0 +1,6 @@
+package dev.mandel.layer.helm.server;
+
+oneway interface IHelmListener {
+    /** The owner opened an app Helm is using; it was moved back to this screen. */
+    void onOpenedByOwner(int screen);
+}

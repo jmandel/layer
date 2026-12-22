@@ -17,4 +17,4 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "layer"
-include(":app", ":client", ":design", ":vault", ":totp", ":pass", ":adcut", ":adcut-media3", ":pods", ":reed")
+include(":app", ":client", ":design", ":vault", ":totp", ":pass", ":adcut", ":adcut-media3", ":pods", ":reed", ":helm")

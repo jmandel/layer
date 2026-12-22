@@ -1,0 +1,811 @@
+package dev.mandel.layer.helm.server;
+
+import android.annotation.SuppressLint;
+import android.app.UiAutomation;
+import android.content.AttributionSource;
+import android.content.Context;
+import android.content.ContextWrapper;
+import android.graphics.Bitmap;
+import android.graphics.PixelFormat;
+import android.graphics.Rect;
+import android.hardware.display.DisplayManager;
+import android.hardware.display.VirtualDisplay;
+import android.media.Image;
+import android.media.ImageReader;
+import android.os.Binder;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.HandlerThread;
+import android.os.IBinder;
+import android.os.Looper;
+import android.os.ParcelFileDescriptor;
+import android.os.SystemClock;
+import android.util.SparseArray;
+import android.view.InputDevice;
+import android.view.InputEvent;
+import android.view.MotionEvent;
+import android.view.Surface;
+import android.view.accessibility.AccessibilityNodeInfo;
+import android.view.accessibility.AccessibilityWindowInfo;
+
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.InputStream;
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Method;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.TimeUnit;
+
+/**
+ * Runs as the shell user (uid 2000), from Helm's own APK:
+ *
+ *   CLASSPATH=<base.apk> app_process /system/bin dev.mandel.layer.helm.server.HelmServer
+ *
+ * It makes hidden displays, opens apps on them, reads them as text, taps and
+ * types, and runs commands. It hands its binder to Helm through Helm's
+ * provider and to nobody else; Helm pokes {@link #PORT} when it needs it again
+ * (after its process restarts). When Helm dies, every hidden screen closes and
+ * its apps go back to the owner.
+ */
+@SuppressLint({"PrivateApi", "SoonBlockedPrivateApi", "BlockedPrivateApi"})
+public final class HelmServer extends IHelmServer.Stub {
+    public static final int VERSION = 3;
+    public static final int PORT = 28417;
+    static final String PKG = "dev.mandel.layer.helm";
+    static final String AUTHORITY = PKG + ".server";
+
+    // DisplayManager flags: public, presentation, own content only, touch, rotates with content,
+    // trusted, own display group, always unlocked, own focus. Without "destroy content on
+    // removal", apps move to the back of the main display when the screen closes.
+    private static final int FLAGS = 1 | 2 | 8 | 1 << 6 | 1 << 7 | 1 << 10 | 1 << 11 | 1 << 12 | 1 << 14;
+    private static final int FLAGS_BASIC = 1 | 2 | 8 | 1 << 6 | 1 << 7 | 1 << 10;
+
+    private static final int IME_FALLBACK = 1; // keyboard on the owner's screen, typing here
+    private static final int IME_HIDE = 2;
+
+    private final Context ctx;
+    private final DisplayManager displays;
+    private final Handler frames;
+    private final SparseArray<Screen> screens = new SparseArray<>();
+    private final SparseArray<VirtualDisplay> mirrors = new SparseArray<>();
+    private int nextMirror = 1;
+    private int helmUid = -1;
+    private IHelmListener listener;
+    private UiAutomation ui;
+
+    private final Object input;
+    private final Method inject;
+    private final Method setDisplayId;
+    private final Object tasks; // IActivityTaskManager
+    private final Object windows; // IWindowManager
+    private final Object power; // IPowerManager
+
+    /** One hidden display, its latest frame, and the controls the model last saw. */
+    private static final class Screen {
+        int id, width, height;
+        VirtualDisplay display;
+        ImageReader reader;
+        Image last;
+        long lastFrameAt;
+        List<AccessibilityNodeInfo> items = new ArrayList<>();
+        final List<Integer> taskIds = new ArrayList<>();
+    }
+
+    private HelmServer(Context ctx) throws Exception {
+        this.ctx = ctx;
+        Constructor<DisplayManager> c = DisplayManager.class.getDeclaredConstructor(Context.class);
+        c.setAccessible(true);
+        displays = c.newInstance(ctx);
+        HandlerThread t = new HandlerThread("frames");
+        t.start();
+        frames = new Handler(t.getLooper());
+        Class<?> im = Class.forName("android.hardware.input.InputManagerGlobal");
+        input = im.getMethod("getInstance").invoke(null);
+        inject = im.getMethod("injectInputEvent", InputEvent.class, int.class);
+        setDisplayId = InputEvent.class.getMethod("setDisplayId", int.class);
+        tasks = service("activity_task", "android.app.IActivityTaskManager");
+        windows = service("window", "android.view.IWindowManager");
+        power = service("power", "android.os.IPowerManager");
+    }
+
+    private static Object service(String name, String type) throws Exception {
+        Object binder = Class.forName("android.os.ServiceManager").getMethod("getService", String.class).invoke(null, name);
+        return Class.forName(type + "$Stub").getMethod("asInterface", IBinder.class).invoke(null, binder);
+    }
+
+    public static void main(String[] args) throws Exception {
+        Looper.prepareMainLooper();
+        Class<?> at = Class.forName("android.app.ActivityThread");
+        Context system = (Context) at.getMethod("getSystemContext").invoke(at.getMethod("systemMain").invoke(null));
+        Context shell = new ContextWrapper(system) {
+            @Override public String getPackageName() { return "com.android.shell"; }
+            @Override public String getOpPackageName() { return "com.android.shell"; }
+            @Override public Context getApplicationContext() { return this; }
+            @Override public AttributionSource getAttributionSource() {
+                return new AttributionSource.Builder(android.os.Process.myUid()).setPackageName("com.android.shell").build();
+            }
+        };
+        ServerSocket poke;
+        try {
+            poke = new ServerSocket(PORT, 4, InetAddress.getByName("127.0.0.1"));
+        } catch (java.io.IOException e) {
+            // One is running already; have it introduce itself again.
+            new Socket("127.0.0.1", PORT).close();
+            System.out.println("already running");
+            System.exit(0);
+            return;
+        }
+        HelmServer server = new HelmServer(shell);
+        server.introduce();
+        Thread t = new Thread(() -> {
+            while (true) {
+                try (Socket s = poke.accept()) {
+                    server.introduce();
+                } catch (Exception e) {
+                    System.err.println("introduce: " + e);
+                }
+            }
+        }, "poke");
+        t.start();
+        Thread watch = new Thread(server::watchOwner, "watch");
+        watch.setDaemon(true);
+        watch.start();
+        System.out.println("helm server " + VERSION + " ready");
+        Looper.loop();
+    }
+
+    /** Gives Helm our binder by calling its provider, as `content call` would. */
+    private void introduce() throws Exception {
+        helmUid = system().getPackageManager().getPackageUid(PKG, 0);
+        Object am = Class.forName("android.app.ActivityManager").getMethod("getService").invoke(null);
+        IBinder token = new Binder();
+        Object holder = am.getClass().getMethod("getContentProviderExternal", String.class, int.class, IBinder.class, String.class)
+                .invoke(am, AUTHORITY, 0, token, "helm");
+        if (holder == null) throw new IllegalStateException("Helm isn't installed");
+        try {
+            Object info = holder.getClass().getField("info").get(holder);
+            String pkg = ((android.content.pm.ProviderInfo) info).packageName;
+            if (!PKG.equals(pkg)) throw new SecurityException("provider belongs to " + pkg);
+            Object provider = holder.getClass().getField("provider").get(holder);
+            Bundle b = new Bundle();
+            b.putBinder("server", this);
+            provider.getClass().getMethod("call", AttributionSource.class, String.class, String.class, String.class, Bundle.class)
+                    .invoke(provider, ctx.getAttributionSource(), AUTHORITY, "server", null, b);
+        } finally {
+            am.getClass().getMethod("removeContentProviderExternalAsUser", String.class, IBinder.class, int.class).invoke(am, AUTHORITY, token, 0);
+        }
+    }
+
+    private Context system() { return ((ContextWrapper) ctx).getBaseContext(); }
+
+    private void checkCaller() {
+        int uid = Binder.getCallingUid();
+        if (uid != helmUid && uid != android.os.Process.myUid()) throw new SecurityException("only Helm may call");
+    }
+
+    private Screen screen(int id) {
+        checkCaller();
+        synchronized (screens) {
+            Screen s = screens.get(id);
+            if (s == null) throw new IllegalArgumentException("no such screen");
+            return s;
+        }
+    }
+
+    // ---- screens ----
+
+    @Override public int version() { return VERSION; }
+
+    @Override public void setListener(IHelmListener l) {
+        checkCaller();
+        listener = l;
+        try {
+            l.asBinder().linkToDeath(() -> { if (listener == l) { listener = null; releaseAll(); } }, 0);
+        } catch (Exception e) {
+            releaseAll();
+        }
+    }
+
+    @Override public int createScreen(int width, int height, int dpi) {
+        checkCaller();
+        long me = Binder.clearCallingIdentity();
+        try {
+            Screen s = new Screen();
+            s.width = width;
+            s.height = height;
+            s.reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 3);
+            s.reader.setOnImageAvailableListener(r -> {
+                synchronized (s) {
+                    Image i;
+                    try { i = r.acquireLatestImage(); } catch (IllegalStateException e) { return; }
+                    if (i == null) return;
+                    if (s.last != null) s.last.close();
+                    s.last = i;
+                    s.lastFrameAt = SystemClock.uptimeMillis();
+                }
+            }, frames);
+            try {
+                s.display = displays.createVirtualDisplay("helm", width, height, dpi, s.reader.getSurface(), FLAGS);
+            } catch (SecurityException e) {
+                s.display = displays.createVirtualDisplay("helm", width, height, dpi, s.reader.getSurface(), FLAGS_BASIC);
+            }
+            s.id = s.display.getDisplay().getDisplayId();
+            synchronized (screens) { screens.put(s.id, s); }
+            imePolicy(s.id, IME_HIDE);
+            return s.id;
+        } finally {
+            Binder.restoreCallingIdentity(me);
+        }
+    }
+
+    @Override public void releaseScreen(int id) {
+        checkCaller();
+        Screen s;
+        synchronized (screens) {
+            s = screens.get(id);
+            screens.remove(id);
+        }
+        if (s != null) close(s);
+    }
+
+    private void close(Screen s) {
+        long me = Binder.clearCallingIdentity();
+        try {
+            s.display.release();
+            synchronized (s) {
+                if (s.last != null) s.last.close();
+                s.last = null;
+                s.reader.close();
+            }
+        } finally {
+            Binder.restoreCallingIdentity(me);
+        }
+    }
+
+    private void releaseAll() {
+        List<Screen> all = new ArrayList<>();
+        synchronized (screens) {
+            for (int i = 0; i < screens.size(); i++) all.add(screens.valueAt(i));
+            screens.clear();
+        }
+        synchronized (mirrors) {
+            for (int i = 0; i < mirrors.size(); i++) mirrors.valueAt(i).release();
+            mirrors.clear();
+        }
+        for (Screen s : all) close(s);
+    }
+
+    @Override public int mirror(int id, Surface surface, int width, int height) {
+        screen(id);
+        long me = Binder.clearCallingIdentity();
+        try {
+            VirtualDisplay v = (VirtualDisplay) DisplayManager.class
+                    .getMethod("createVirtualDisplay", String.class, int.class, int.class, int.class, Surface.class)
+                    .invoke(null, "helm-view", width, height, id, surface);
+            synchronized (mirrors) {
+                mirrors.put(nextMirror, v);
+                return nextMirror++;
+            }
+        } catch (Exception e) {
+            throw new IllegalStateException("mirror: " + e);
+        } finally {
+            Binder.restoreCallingIdentity(me);
+        }
+    }
+
+    @Override public void unmirror(int token) {
+        checkCaller();
+        synchronized (mirrors) {
+            VirtualDisplay v = mirrors.get(token);
+            mirrors.remove(token);
+            if (v != null) v.release();
+        }
+    }
+
+    // ---- apps ----
+
+    @Override public String open(int id, String component, String uri) {
+        Screen s = screen(id);
+        long me = Binder.clearCallingIdentity();
+        try {
+            String pkg = component == null ? null : component.substring(0, component.indexOf('/'));
+            if (PKG.equals(pkg)) return "error: that's Helm itself";
+            if (pkg != null && pkg.equals(ownerApp())) return "error: the owner is using that app right now; do something else or ask";
+            List<String> cmd = new ArrayList<>(List.of("am", "start", "-W", "--display", "" + id));
+            if (component != null) cmd.addAll(List.of("-n", component));
+            if (uri != null) cmd.addAll(List.of("-a", "android.intent.action.VIEW", "-d", uri));
+            else cmd.addAll(List.of("-a", "android.intent.action.MAIN", "-c", "android.intent.category.LAUNCHER"));
+            String out = exec(cmd, null, 15_000);
+            if (out.contains("Error") || out.contains("Exception")) return "error: " + clip(out, 400);
+            settle(s, 4000);
+            trackTasks(s);
+            return "opened";
+        } catch (Exception e) {
+            return "error: " + e;
+        } finally {
+            Binder.restoreCallingIdentity(me);
+        }
+    }
+
+    private List<?> rootTasks(int display) throws Exception {
+        return (List<?>) tasks.getClass().getMethod("getAllRootTaskInfosOnDisplay", int.class).invoke(tasks, display);
+    }
+
+    private static Object field(Object o, String name) throws Exception { return o.getClass().getField(name).get(o); }
+
+    private void trackTasks(Screen s) throws Exception {
+        for (Object t : rootTasks(s.id)) {
+            int task = (Integer) field(t, "taskId");
+            synchronized (s.taskIds) { if (!s.taskIds.contains(task)) s.taskIds.add(task); }
+        }
+    }
+
+    /** Package in front on the owner's own screen, looking past Helm's sheet, or null. */
+    private String ownerApp() throws Exception {
+        for (Object t : rootTasks(0)) {
+            if (!(Boolean) field(t, "visible")) continue;
+            android.content.ComponentName top = (android.content.ComponentName) field(t, "topActivity");
+            if (top != null && !PKG.equals(top.getPackageName())) return top.getPackageName();
+        }
+        return null;
+    }
+
+    /**
+     * If the owner opens an app Helm is using, Android moves its one window to
+     * the main display. Take it back and show it inside Helm instead.
+     */
+    private void watchOwner() {
+        while (true) {
+            SystemClock.sleep(400);
+            List<Screen> all = new ArrayList<>();
+            synchronized (screens) { for (int i = 0; i < screens.size(); i++) all.add(screens.valueAt(i)); }
+            if (all.isEmpty()) continue;
+            if (SystemClock.uptimeMillis() - keptAwakeAt > 4_000) {
+                keptAwakeAt = SystemClock.uptimeMillis();
+                for (Screen s : all) keepAwake(s.id);
+            }
+            try {
+                for (Screen s : all) trackTasks(s);
+                for (Object t : rootTasks(0)) {
+                    if (!(Boolean) field(t, "visible")) continue;
+                    int task = (Integer) field(t, "taskId");
+                    for (Screen s : all) {
+                        boolean ours;
+                        synchronized (s.taskIds) { ours = s.taskIds.contains(task); }
+                        if (!ours) continue;
+                        tasks.getClass().getMethod("moveRootTaskToDisplay", int.class, int.class).invoke(tasks, task, s.id);
+                        exec(List.of("am", "start", "-n", PKG + "/.MainActivity", "--ei", "screen", "" + s.id), null, 5000);
+                        IHelmListener l = listener;
+                        if (l != null) l.onOpenedByOwner(s.id);
+                    }
+                }
+            } catch (Exception e) {
+                System.err.println("watch: " + e);
+            }
+        }
+    }
+
+    private long keptAwakeAt;
+
+    /**
+     * Hidden screens sleep on the phone's own timeout, and an app on a
+     * sleeping screen stops. Counting as use keeps just that screen on; the
+     * owner's screen can be off and locked meanwhile.
+     */
+    private void keepAwake(int id) {
+        try {
+            power.getClass().getMethod("userActivity", int.class, long.class, int.class, int.class).invoke(power, id, SystemClock.uptimeMillis(), 0, 0);
+            android.view.Display d = displays.getDisplay(id);
+            if (d != null && d.getState() == android.view.Display.STATE_OFF) {
+                exec(List.of("input", "-d", "" + id, "keyevent", "KEYCODE_WAKEUP"), null, 5000);
+            }
+        } catch (Exception e) {
+            System.err.println("keep awake: " + e);
+        }
+    }
+
+    // ---- reading ----
+
+    private synchronized UiAutomation ui() throws Exception {
+        if (ui != null) return ui;
+        HandlerThread t = new HandlerThread("ui");
+        t.start();
+        Object conn = Class.forName("android.app.UiAutomationConnection").getDeclaredConstructor().newInstance();
+        Constructor<?> k = UiAutomation.class.getDeclaredConstructor(Looper.class, Class.forName("android.app.IUiAutomationConnection"));
+        k.setAccessible(true);
+        UiAutomation u = (UiAutomation) k.newInstance(t.getLooper(), conn);
+        Method m = UiAutomation.class.getDeclaredMethod("connect", int.class);
+        m.setAccessible(true);
+        m.invoke(u, UiAutomation.FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES);
+        android.accessibilityservice.AccessibilityServiceInfo i = u.getServiceInfo();
+        i.flags |= android.accessibilityservice.AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
+                | android.accessibilityservice.AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS;
+        u.setServiceInfo(i);
+        SystemClock.sleep(500);
+        ui = u;
+        return u;
+    }
+
+    @Override public String see(int id) {
+        Screen s = screen(id);
+        long me = Binder.clearCallingIdentity();
+        try {
+            settle(s, 2500);
+            List<AccessibilityNodeInfo> items = new ArrayList<>();
+            String text = read(id, items);
+            s.items = items;
+            return text.isEmpty() ? "(nothing readable; use look)" : text;
+        } catch (Exception e) {
+            return "error: " + e;
+        } finally {
+            Binder.restoreCallingIdentity(me);
+        }
+    }
+
+    @Override public String seeOwner() {
+        checkCaller();
+        long me = Binder.clearCallingIdentity();
+        try {
+            String app = ownerApp();
+            return (app == null ? "" : "App: " + app + "\n") + read(0, new ArrayList<>());
+        } catch (Exception e) {
+            return "error: " + e;
+        } finally {
+            Binder.restoreCallingIdentity(me);
+        }
+    }
+
+    private String read(int display, List<AccessibilityNodeInfo> items) throws Exception {
+        List<AccessibilityWindowInfo> ws = ui().getWindowsOnAllDisplays().get(display);
+        StringBuilder out = new StringBuilder();
+        if (ws == null) return "";
+        for (AccessibilityWindowInfo w : ws) {
+            if (display == 0 && w.getType() != AccessibilityWindowInfo.TYPE_APPLICATION) continue;
+            AccessibilityNodeInfo root = w.getRoot();
+            if (root == null || PKG.contentEquals(String.valueOf(root.getPackageName()))) continue;
+            walk(root, items, out);
+            if (out.length() > 14_000) return out.substring(0, 14_000) + "\n(more below; scroll)";
+        }
+        return out.toString();
+    }
+
+    private static CharSequence label(AccessibilityNodeInfo n) {
+        if (n.getText() != null && n.getText().length() > 0) return n.getText();
+        if (n.getContentDescription() != null && n.getContentDescription().length() > 0) return n.getContentDescription();
+        return null;
+    }
+
+    private static void gather(AccessibilityNodeInfo n, StringBuilder into) {
+        for (int i = 0; i < n.getChildCount() && into.length() < 200; i++) {
+            AccessibilityNodeInfo c = n.getChild(i);
+            if (c == null || !c.isVisibleToUser() || c.isClickable() || c.isEditable()) continue;
+            CharSequence l = label(c);
+            if (l != null) into.append(into.length() > 0 ? " · " : "").append(l);
+            else gather(c, into);
+        }
+    }
+
+    private static boolean hasControls(AccessibilityNodeInfo n) {
+        for (int i = 0; i < n.getChildCount(); i++) {
+            AccessibilityNodeInfo c = n.getChild(i);
+            if (c != null && c.isVisibleToUser() && (c.isClickable() || c.isEditable() || c.isScrollable() || hasControls(c))) return true;
+        }
+        return false;
+    }
+
+    private void walk(AccessibilityNodeInfo n, List<AccessibilityNodeInfo> items, StringBuilder out) {
+        if (n == null || !n.isVisibleToUser()) return;
+        CharSequence own = label(n);
+        boolean control = n.isClickable() || n.isEditable() || n.isCheckable() || n.isLongClickable();
+        boolean deeper = true;
+        if (control || n.isScrollable()) {
+            StringBuilder l = new StringBuilder(own == null ? "" : own);
+            if (own == null && control) gather(n, l);
+            items.add(n);
+            String kind = n.isEditable() ? "field" : n.isCheckable() ? (n.isChecked() ? "on" : "off") : control ? "button" : "list";
+            out.append('[').append(items.size()).append("] ").append(kind);
+            if (n.isEditable() && n.isPassword()) out.append(" (password)");
+            else if (n.isEditable() && n.isShowingHintText()) out.append(" (empty) hint: ").append(clip(l.toString(), 80));
+            else if (l.length() > 0) out.append(' ').append(clip(l.toString().replace('\n', ' '), 220));
+            else if (n.getViewIdResourceName() != null) out.append(" id:").append(n.getViewIdResourceName().replaceAll(".*/", ""));
+            if (n.isSelected()) out.append(" (selected)");
+            if (n.isFocused()) out.append(" (focused)");
+            if (!n.isEnabled()) out.append(" (disabled)");
+            out.append('\n');
+            deeper = !control || hasControls(n);
+        } else if (own != null) {
+            out.append(clip(own.toString().replace('\n', ' '), 600)).append('\n');
+        }
+        if (!deeper) return;
+        for (int i = 0; i < n.getChildCount() && out.length() < 15_000; i++) {
+            AccessibilityNodeInfo c = n.getChild(i);
+            // Texts already folded into an unlabelled control above aren't repeated.
+            if (control && own == null && c != null && !c.isClickable() && !c.isEditable() && !hasControls(c)) continue;
+            walk(c, items, out);
+        }
+    }
+
+    @Override public Bitmap picture(int id, int maxSide) {
+        Screen s = screen(id);
+        synchronized (s) {
+            if (s.last == null) return null;
+            Image.Plane p = s.last.getPlanes()[0];
+            Bitmap b = Bitmap.createBitmap(p.getRowStride() / p.getPixelStride(), s.height, Bitmap.Config.ARGB_8888);
+            p.getBuffer().rewind();
+            b.copyPixelsFromBuffer(p.getBuffer());
+            float k = Math.min(1f, (float) maxSide / Math.max(s.width, s.height));
+            android.graphics.Matrix m = new android.graphics.Matrix();
+            m.setScale(k, k);
+            return Bitmap.createBitmap(b, 0, 0, s.width, s.height, m, true);
+        }
+    }
+
+    /** Waits until the picture has been still for a moment. */
+    private static void settle(Screen s, long maxMs) {
+        long end = SystemClock.uptimeMillis() + maxMs;
+        SystemClock.sleep(150);
+        while (SystemClock.uptimeMillis() < end) {
+            long still;
+            synchronized (s) { still = SystemClock.uptimeMillis() - s.lastFrameAt; }
+            if (still > 350) return;
+            SystemClock.sleep(60);
+        }
+    }
+
+    // ---- acting ----
+
+    private Rect find(Screen s, int item) {
+        if (item < 1 || item > s.items.size()) throw new IllegalArgumentException("no item [" + item + "]; see the screen again");
+        AccessibilityNodeInfo n = s.items.get(item - 1);
+        if (!n.refresh() || !n.isVisibleToUser()) throw new IllegalArgumentException("[" + item + "] is gone; see the screen again");
+        Rect r = new Rect();
+        n.getBoundsInScreen(r);
+        if (!r.intersect(0, 0, s.width, s.height)) throw new IllegalArgumentException("[" + item + "] is off screen; scroll to it");
+        return r;
+    }
+
+    private void send(int display, MotionEvent e, int mode) throws Exception {
+        setDisplayId.invoke(e, display);
+        inject.invoke(input, e, mode);
+    }
+
+    private void gesture(int display, float x1, float y1, float x2, float y2, long ms) throws Exception {
+        long down = SystemClock.uptimeMillis();
+        int steps = (int) Math.max(1, ms / 12);
+        for (int i = 0; i <= steps + 1; i++) {
+            float k = Math.min(1f, (float) i / steps);
+            int action = i == 0 ? MotionEvent.ACTION_DOWN : i > steps ? MotionEvent.ACTION_UP : MotionEvent.ACTION_MOVE;
+            MotionEvent e = MotionEvent.obtain(down, SystemClock.uptimeMillis(), action, x1 + (x2 - x1) * k, y1 + (y2 - y1) * k, 0);
+            e.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+            send(display, e, i > steps ? 2 : 0);
+            e.recycle();
+            if (i <= steps) SystemClock.sleep(ms / steps);
+        }
+    }
+
+    private interface Act { String run() throws Exception; }
+
+    private String act(Screen s, Act a) {
+        long me = Binder.clearCallingIdentity();
+        try {
+            return a.run();
+        } catch (IllegalArgumentException e) {
+            return "error: " + e.getMessage();
+        } catch (Exception e) {
+            return "error: " + e;
+        } finally {
+            Binder.restoreCallingIdentity(me);
+        }
+    }
+
+    @Override public String tap(int id, int item, boolean longPress) {
+        Screen s = screen(id);
+        return act(s, () -> {
+            Rect r = find(s, item);
+            gesture(id, r.exactCenterX(), r.exactCenterY(), r.exactCenterX(), r.exactCenterY(), longPress ? 700 : 40);
+            return "ok";
+        });
+    }
+
+    @Override public String type(int id, int item, String text, boolean enter) {
+        Screen s = screen(id);
+        return act(s, () -> {
+            AccessibilityNodeInfo field = null;
+            if (item > 0) {
+                Rect r = find(s, item);
+                gesture(id, r.exactCenterX(), r.exactCenterY(), r.exactCenterX(), r.exactCenterY(), 40);
+                settle(s, 1500);
+                field = s.items.get(item - 1);
+                if (!field.refresh() || !field.isEditable()) field = null;
+            }
+            if (field == null) field = focusedField(id); // e.g. a search box that opens a new page
+            boolean ok = false;
+            if (field != null) {
+                Bundle b = new Bundle();
+                b.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text);
+                ok = field.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, b);
+            }
+            if (!ok) {
+                if (field == null) return "error: no text field has focus";
+                exec(List.of("input", "-d", "" + id, "text", text.replace(" ", "%s")), null, 10_000);
+            }
+            if (enter) {
+                SystemClock.sleep(150);
+                if (!field.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.getId())) {
+                    exec(List.of("input", "-d", "" + id, "keyevent", "66"), null, 5000);
+                }
+            }
+            return "ok";
+        });
+    }
+
+    private AccessibilityNodeInfo focusedField(int display) throws Exception {
+        List<AccessibilityWindowInfo> ws = ui().getWindowsOnAllDisplays().get(display);
+        if (ws == null) return null;
+        for (AccessibilityWindowInfo w : ws) {
+            AccessibilityNodeInfo root = w.getRoot();
+            AccessibilityNodeInfo f = root == null ? null : root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
+            if (f != null && f.isEditable()) return f;
+        }
+        return null;
+    }
+
+    @Override public String scroll(int id, int item, String direction) {
+        Screen s = screen(id);
+        return act(s, () -> {
+            Rect r = item > 0 ? find(s, item) : new Rect(0, s.height / 6, s.width, s.height * 5 / 6);
+            float cx = r.exactCenterX(), cy = r.exactCenterY(), dx = r.width() * 0.35f, dy = r.height() * 0.35f;
+            switch (direction) {
+                case "up": gesture(id, cx, cy - dy, cx, cy + dy, 260); break;
+                case "left": gesture(id, cx - dx, cy, cx + dx, cy, 260); break;
+                case "right": gesture(id, cx + dx, cy, cx - dx, cy, 260); break;
+                default: gesture(id, cx, cy + dy, cx, cy - dy, 260);
+            }
+            return "ok";
+        });
+    }
+
+    @Override public String key(int id, int code) {
+        Screen s = screen(id);
+        return act(s, () -> { exec(List.of("input", "-d", "" + id, "keyevent", "" + code), null, 5000); return "ok"; });
+    }
+
+    @Override public void touch(int id, MotionEvent e) {
+        screen(id);
+        long me = Binder.clearCallingIdentity();
+        try {
+            e.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+            send(id, e, 0);
+        } catch (Exception x) {
+            System.err.println("touch: " + x);
+        } finally {
+            Binder.restoreCallingIdentity(me);
+        }
+    }
+
+    @Override public void setDriving(int id, boolean driving) {
+        screen(id);
+        long me = Binder.clearCallingIdentity();
+        try { imePolicy(id, driving ? IME_FALLBACK : IME_HIDE); } finally { Binder.restoreCallingIdentity(me); }
+    }
+
+    private void imePolicy(int id, int policy) {
+        try {
+            windows.getClass().getMethod("setDisplayImePolicy", int.class, int.class).invoke(windows, id, policy);
+        } catch (Exception e) {
+            System.err.println("ime policy: " + e);
+        }
+    }
+
+    // ---- shell ----
+
+    @Override public String shell(String run, String command, int timeoutMs) {
+        checkCaller();
+        long me = Binder.clearCallingIdentity();
+        try {
+            return exec(List.of("sh", "-c", command), run, timeoutMs);
+        } catch (Exception e) {
+            return "error: " + e;
+        } finally {
+            Binder.restoreCallingIdentity(me);
+        }
+    }
+
+    private static Process spawn(List<String> cmd, String run) throws Exception {
+        ProcessBuilder pb = new ProcessBuilder(cmd).redirectErrorStream(true);
+        pb.environment().remove("CLASSPATH");
+        if (run != null) {
+            pb.environment().put("HELM_RUN", run);
+            HOME.mkdirs();
+            pb.directory(HOME);
+        }
+        Process p = pb.start();
+        p.getOutputStream().close();
+        return p;
+    }
+
+    private static final File HOME = new File("/data/local/tmp/helm");
+
+    @Override public ParcelFileDescriptor shellStream(String run, String command, int timeoutMs) {
+        checkCaller();
+        long me = Binder.clearCallingIdentity();
+        try {
+            ParcelFileDescriptor[] pipe = ParcelFileDescriptor.createPipe();
+            Process p = spawn(List.of("sh", "-c", command), run);
+            Thread t = new Thread(() -> {
+                try (InputStream in = p.getInputStream(); java.io.OutputStream out = new ParcelFileDescriptor.AutoCloseOutputStream(pipe[1])) {
+                    in.transferTo(out);
+                } catch (Exception ignored) {} // reader gone, or killed
+            });
+            t.start();
+            frames.postDelayed(p::destroyForcibly, timeoutMs);
+            return pipe[0];
+        } catch (Exception e) {
+            throw new IllegalStateException(e.toString());
+        } finally {
+            Binder.restoreCallingIdentity(me);
+        }
+    }
+
+    @Override public String writeFile(String path, ParcelFileDescriptor data) {
+        checkCaller();
+        File f = path.startsWith("/") ? new File(path) : new File(HOME, path);
+        if (f.getParentFile() != null) f.getParentFile().mkdirs();
+        try (InputStream in = new ParcelFileDescriptor.AutoCloseInputStream(data); java.io.FileOutputStream out = new java.io.FileOutputStream(f)) {
+            in.transferTo(out);
+            return "ok";
+        } catch (Exception e) {
+            return "error: " + e.getMessage();
+        }
+    }
+
+    private static final int OUT_MAX = 12_000;
+
+    private static String exec(List<String> cmd, String run, long timeoutMs) throws Exception {
+        Process p = spawn(cmd, run);
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        Thread t = new Thread(() -> {
+            byte[] buf = new byte[8192];
+            try (InputStream in = p.getInputStream()) {
+                for (int n; (n = in.read(buf)) > 0; ) synchronized (out) { if (out.size() < 1 << 20) out.write(buf, 0, n); }
+            } catch (Exception ignored) {}
+        });
+        t.setDaemon(true);
+        t.start();
+        boolean done = p.waitFor(timeoutMs, TimeUnit.MILLISECONDS);
+        if (done) t.join(500); // a background child may keep the pipe open
+        String s;
+        synchronized (out) { s = new String(out.toByteArray(), StandardCharsets.UTF_8).trim(); }
+        if (s.length() > OUT_MAX) s = s.substring(0, OUT_MAX / 2) + "\n… " + (s.length() - OUT_MAX) + " characters left out …\n" + s.substring(s.length() - OUT_MAX / 2);
+        if (!done) return s + "\n(still running after " + timeoutMs / 1000 + " s)";
+        return p.exitValue() == 0 ? s : s + "\n(exit " + p.exitValue() + ")";
+    }
+
+    /** Finds a run's processes by the variable they inherit, so detached ones are caught too. */
+    @Override public void stopRun(String run) {
+        checkCaller();
+        byte[] want = ("HELM_RUN=" + run + "\0").getBytes(StandardCharsets.UTF_8);
+        File[] procs = new File("/proc").listFiles((d, n) -> n.matches("\\d+"));
+        if (procs == null) return;
+        for (File d : procs) {
+            try (FileInputStream in = new FileInputStream(new File(d, "environ"))) {
+                String env = "\0" + new String(in.readAllBytes(), StandardCharsets.ISO_8859_1) + "\0";
+                if (env.contains("\0" + new String(want, StandardCharsets.ISO_8859_1))) android.os.Process.killProcess(Integer.parseInt(d.getName()));
+            } catch (Exception ignored) {} // not ours to read, or gone
+        }
+    }
+
+    @Override public void quit() {
+        checkCaller();
+        releaseAll();
+        System.exit(0);
+    }
+
+    private static String clip(String s, int max) { return s.length() <= max ? s : s.substring(0, max) + "…"; }
+}

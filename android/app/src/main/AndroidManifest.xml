@@ -14,6 +14,7 @@
         <package android:name="dev.mandel.layer.pass" />
         <package android:name="dev.mandel.layer.pods" />
         <package android:name="dev.mandel.layer.reed" />
+        <package android:name="dev.mandel.layer.helm" />
         <package android:name="dev.mandel.antennapod" />
         <package android:name="dev.mandel.voice" />
         <package android:name="com.tailscale.ipn" />
@@ -178,6 +179,19 @@
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="Explicit user-controlled remote agent access tunnel over Tailscale" />
         </service>
+
+        <!-- Lends the shell helper to Helm once the owner has allowed it. -->
+        <service
+            android:name=".remote.ShellService"
+            android:exported="true"
+            android:permission="dev.mandel.layer.ACCESS" />
+
+        <activity
+            android:name=".remote.ShellAccessActivity"
+            android:exported="true"
+            android:excludeFromRecents="true"
+            android:permission="dev.mandel.layer.ACCESS"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
 
         <service
             android:name=".remote.RemoteDoorTileService"

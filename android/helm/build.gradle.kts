@@ -1,0 +1,61 @@
+plugins {
+    id("com.android.application")
+    id("dev.mandel.layer-signing")
+    kotlin("android")
+    id("org.jetbrains.kotlin.plugin.compose")
+}
+
+// Helm: an agent that works in its own hidden screens on the phone (docs/proposals/agent-chat.md).
+// Models come from Layer's shared inference; the HelmServer class runs as the shell user.
+android {
+    namespace = "dev.mandel.layer.helm"
+    compileSdk = 36
+    buildToolsVersion = "36.0.0"
+
+    defaultConfig {
+        applicationId = "dev.mandel.layer.helm"
+        minSdk = 34
+        targetSdk = 35
+        versionCode = 1
+        versionName = "0.1"
+    }
+
+    buildFeatures {
+        compose = true
+        buildConfig = true
+        aidl = true
+    }
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+
+    testOptions {
+        unitTests.isReturnDefaultValues = true
+    }
+}
+
+kotlin {
+    compilerOptions {
+        jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)
+    }
+}
+
+dependencies {
+    implementation(project(":client"))
+    implementation(project(":design"))
+
+    val compose = platform("androidx.compose:compose-bom:2024.09.03")
+    implementation(compose)
+    implementation("androidx.compose.ui:ui")
+    implementation("androidx.compose.foundation:foundation")
+    implementation("androidx.compose.material3:material3")
+    implementation("androidx.activity:activity-compose:1.9.2")
+    implementation("androidx.core:core-ktx:1.13.1")
+    implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.6")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
+
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")
+}
