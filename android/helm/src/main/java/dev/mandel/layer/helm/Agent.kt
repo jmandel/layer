@@ -391,7 +391,7 @@ class Agent(private val app: Context) {
                             }
                             val same = t.name in Tools.ACTS && !bad && now == before
                             change(id) { it.copy(read = now) }
-                            (if (r.isEmpty()) "" else "$r\n\n") + (if (same) "(Nothing on the screen changed.)\n" else "") + now
+                            (if (r.isEmpty()) "" else "$r\n\n") + (if (same) "(The list reads the same as before.)\n" else "") + now
                         }
                         else r.ifEmpty { "Done." },
                     )
@@ -689,7 +689,7 @@ class Agent(private val app: Context) {
                     if (if (text.isEmpty()) now != before else now.contains(text, ignoreCase = true)) return ""
                     delay(500)
                 }
-                if (s == null) none else if (text.isEmpty()) "Nothing changed in that time." else "It didn't come up in that time."
+                if (s == null) none else if (text.isEmpty()) "The list reads the same as when you started waiting." else "It didn't come up in that time."
             }
             "look" -> existing()?.let { s ->
                 delay(400)
@@ -699,7 +699,7 @@ class Agent(private val app: Context) {
                 change(id) { it.copy(picture = now, pictureScale = it.shape.height.toFloat() / b.height) }
                 chats.savePicture(e.id, b)
                 tool(id, e.id) { it.copy(picture = true) }
-                "The picture follows. It's ${b.width} by ${b.height}." + if (before?.sameAs(now) == true) " Nothing has changed since the last one, so what you did in between had no effect." else ""
+                "The picture follows. It's ${b.width} by ${b.height}." + if (before?.sameAs(now) == true) " It looks the same as the last one." else ""
             } ?: none
             "linux" -> {
                 handOverToLinux(id)

@@ -55,7 +55,7 @@ import java.util.concurrent.TimeUnit;
  */
 @SuppressLint({"PrivateApi", "SoonBlockedPrivateApi", "BlockedPrivateApi"})
 public final class HelmServer extends IHelmServer.Stub {
-    public static final int VERSION = 6;
+    public static final int VERSION = 7;
     public static final int PORT = 28417;
     static final String PKG = "dev.mandel.layer.helm";
     static final String AUTHORITY = PKG + ".server";
@@ -497,26 +497,21 @@ public final class HelmServer extends IHelmServer.Stub {
         try {
             settle(s, 1500);
             List<AccessibilityNodeInfo> items = new ArrayList<>();
-            long start = SystemClock.uptimeMillis(), changed = start;
             String text = "";
-            boolean loading;
-            // A page that's still loading can look finished: nothing moves, and only its frame is there. So wait
-            // until what it says has stopped changing, and give one that says little, or shows a spinner, longer.
+            // Loaded means: it says something, and has stopped changing. Up to a limit, since some things never stop.
+            long start = SystemClock.uptimeMillis(), changed = start;
             while (true) {
                 List<AccessibilityNodeInfo> found = new ArrayList<>();
-                busy = web = false;
                 String now = read(id, found);
                 long at = SystemClock.uptimeMillis();
-                if (!now.equals(text)) changed = at;
+                if (!now.equals(text) || now.isEmpty()) changed = at;
                 text = now;
                 items = found;
-                loading = busy;
-                boolean thin = text.isEmpty() || (web && text.length() < THIN);
-                if (at - changed >= 500 && at - start >= (loading ? 6_000 : thin ? 4_000 : 500) || at - start >= 8_000) break;
+                if (at - changed >= STILL_MS || at - start >= LOAD_MS) break;
                 SystemClock.sleep(200);
             }
             s.items = items;
-            return text.isEmpty() ? "(nothing readable; use look)" : loading ? text + "\n(something is still loading)" : text;
+            return text.isEmpty() ? "(nothing readable; use look)" : text;
         } catch (Exception e) {
             return "error: " + e;
         } finally {
@@ -553,20 +548,7 @@ public final class HelmServer extends IHelmServer.Stub {
         return out + "\nFurther down the page, not on your screen yet (tapping one scrolls to it):\n" + more;
     }
 
-    /** What the last reading came across: a spinner, and a web page. */
-    private boolean busy, web;
-    private static final int THIN = 900;
-
-    private void note(AccessibilityNodeInfo n) {
-        String c = String.valueOf(n.getClassName());
-        if (c.equals("android.webkit.WebView")) web = true;
-        // Chrome before it has passed on what's in the page.
-        if (n.getChildCount() == 0 && "Web View".contentEquals(String.valueOf(label(n)))) busy = true;
-        if (!c.equals("android.widget.ProgressBar")) return;
-        AccessibilityNodeInfo.RangeInfo r = n.getRangeInfo();
-        if (r == null || (r.getCurrent() > r.getMin() && r.getCurrent() < r.getMax())) busy = true;
-    }
-
+    private static final long STILL_MS = 1_000, LOAD_MS = 8_000;
     private static final int ON_MAX = 14_000, BELOW_MAX = 4_000;
 
     /** Web pages list everything in them. 0: on the screen; -1: scrolled past; 1: further down. */
@@ -611,7 +593,6 @@ public final class HelmServer extends IHelmServer.Stub {
 
     private void walk(AccessibilityNodeInfo n, List<AccessibilityNodeInfo> items, StringBuilder on, StringBuilder below) {
         if (n == null || !n.isVisibleToUser()) return;
-        note(n);
         int place = place(n);
         if (place < 0 && n.getChildCount() == 0) return;
         StringBuilder out = place == 0 ? on : below;
@@ -727,32 +708,11 @@ public final class HelmServer extends IHelmServer.Stub {
         });
     }
 
-    /** Whether something else, like a bar along the bottom, lies over the middle of an item. */
-    private boolean covered(Screen s, int item, Rect r) {
-        Rect o = new Rect();
-        for (int i = 0; i < s.items.size(); i++) {
-            if (i == item - 1) continue;
-            s.items.get(i).getBoundsInScreen(o);
-            // One inside the other is a part of it, or what it's part of.
-            if (o.contains(r.centerX(), r.centerY()) && !o.contains(r) && !r.contains(o)) return true;
-        }
-        return false;
-    }
-
     @Override public String tap(int id, int item, boolean longPress) {
         Screen s = screen(id);
         return act(s, () -> {
             show(s, item);
             Rect r = find(s, item);
-            if (covered(s, item, r)) {
-                AccessibilityNodeInfo n = s.items.get(item - 1);
-                if (n.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SHOW_ON_SCREEN.getId())) {
-                    settle(s, 1500);
-                    r = find(s, item);
-                }
-                // Still under it: press the control itself, wherever it is.
-                if (covered(s, item, r) && n.performAction(longPress ? AccessibilityNodeInfo.ACTION_LONG_CLICK : AccessibilityNodeInfo.ACTION_CLICK)) return "ok";
-            }
             gesture(id, r.exactCenterX(), r.exactCenterY(), r.exactCenterX(), r.exactCenterY(), longPress ? 700 : 40);
             return "ok";
         });
