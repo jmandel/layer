@@ -148,31 +148,70 @@ public final class AdSkipController {
         pendingResumeBaseOrigMs = C.TIME_UNSET;
     }
 
-    private void maybeAlignPendingResume(@Nullable String mediaUrl, @NonNull EditMap map, boolean settled) {
+    private void maybeAlignPendingResume(
+            @Nullable String mediaUrl,
+            @NonNull EditMap prevMap,
+            @NonNull EditMap map,
+            boolean settled,
+            long analyzedThroughMs) {
         if (mediaUrl == null || !mediaUrl.equals(pendingResumeUrl) || pendingResumeVirtualMs <= 0) {
             return;
         }
-        if (map.isEmpty()) {
-            if (settled) {
-                clearPendingResume();
-            }
-            return;
-        }
         long curOrigMs = Math.max(0, engine.getCurrentPositionMs());
-        long elapsedMs = pendingResumeBaseOrigMs >= 0 && curOrigMs >= pendingResumeBaseOrigMs
-                ? curOrigMs - pendingResumeBaseOrigMs : 0;
-        long targetOrigMs = map.virtualToOrigMs(pendingResumeVirtualMs + elapsedMs);
-        clearPendingResume();
-        if (Math.abs(targetOrigMs - curOrigMs) > 500) {
+        long elapsedProgrammeMs = 0L;
+        if (pendingResumeBaseOrigMs >= 0 && curOrigMs >= pendingResumeBaseOrigMs) {
+            long prevBaseVirtualMs = prevMap.isEmpty()
+                    ? pendingResumeBaseOrigMs
+                    : prevMap.origToVirtualMs(pendingResumeBaseOrigMs);
+            long curVirtualUnderPrev = prevMap.isEmpty()
+                    ? curOrigMs
+                    : prevMap.origToVirtualMs(curOrigMs);
+            elapsedProgrammeMs = Math.max(0L, curVirtualUnderPrev - prevBaseVirtualMs);
+        }
+        long desiredVirtualMs = pendingResumeVirtualMs + elapsedProgrammeMs;
+        long targetOrigMs = map.isEmpty() ? desiredVirtualMs : map.virtualToOrigMs(desiredVirtualMs);
+
+        if (!map.isEmpty() && Math.abs(targetOrigMs - curOrigMs) > 500) {
             internalSkipInFlight = true;
             Log.i(TAG, "stream: aligning resume position to " + targetOrigMs + " ms (programme)");
             engine.seekTo(targetOrigMs);
+            pendingResumeVirtualMs = desiredVirtualMs;
+            pendingResumeBaseOrigMs = targetOrigMs;
+        } else {
+            pendingResumeVirtualMs = desiredVirtualMs;
+            pendingResumeBaseOrigMs = curOrigMs;
         }
+
+        boolean analysisPassedTarget =
+                (analyzedThroughMs != C.TIME_UNSET && analyzedThroughMs > targetOrigMs)
+                        || hasSpanAfterMs(map, targetOrigMs);
+        if (settled || analysisPassedTarget) {
+            clearPendingResume();
+        }
+    }
+
+    private static boolean hasSpanAfterMs(@NonNull EditMap map, long targetOrigMs) {
+        for (int i = map.allSpans.size() - 1; i >= 0; i--) {
+            if (map.allSpans.get(i).startMs() > targetOrigMs) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /** Binds a new episode (or clears state when {@code mediaUrl} is null). Main thread. */
     public void bindEpisode(@Nullable String mediaId, @Nullable String mediaUrl,
                             @NonNull EditMap initialMap, boolean settled,
+                            @Nullable BypassCallback callback) {
+        bindEpisode(mediaId, mediaUrl, initialMap, settled, C.TIME_UNSET, callback);
+    }
+
+    /**
+     * Binds a new episode with an optional sequential analysis horizon ({@code analyzedThroughMs},
+     * or {@link C#TIME_UNSET} if unknown). Main thread.
+     */
+    public void bindEpisode(@Nullable String mediaId, @Nullable String mediaUrl,
+                            @NonNull EditMap initialMap, boolean settled, long analyzedThroughMs,
                             @Nullable BypassCallback callback) {
         if (mediaUrl != null) {
             MediaItem current = engine.getCurrentMediaItem();
@@ -198,7 +237,7 @@ public final class AdSkipController {
         if (crossfade != null) {
             crossfade.cancelFade();
         }
-        maybeAlignPendingResume(mediaUrl, initialMap, settled);
+        maybeAlignPendingResume(mediaUrl, EditMap.EMPTY, initialMap, settled, analyzedThroughMs);
         reschedule(true);
         if (!initialMap.equals(prev)) {
             notifyEditMapChanged(initialMap);
@@ -212,6 +251,15 @@ public final class AdSkipController {
 
     /** Updates the live {@link EditMap} for {@code mediaUrl} without reloading the player. Main thread. */
     public void updateEditMap(@Nullable String mediaUrl, @NonNull EditMap nextMap, boolean settled) {
+        updateEditMap(mediaUrl, nextMap, settled, C.TIME_UNSET);
+    }
+
+    /**
+     * Updates the live {@link EditMap} for {@code mediaUrl} with an optional sequential analysis
+     * horizon ({@code analyzedThroughMs}, or {@link C#TIME_UNSET} if unknown). Main thread.
+     */
+    public void updateEditMap(@Nullable String mediaUrl, @NonNull EditMap nextMap, boolean settled,
+                              long analyzedThroughMs) {
         if (mediaUrl == null || !mediaUrl.equals(activeMediaUrl)) {
             // Auto-bind if the player is already on this URL
             MediaItem current = engine.getCurrentMediaItem();
@@ -226,7 +274,7 @@ public final class AdSkipController {
         EditMap prev = editMap;
         editMap = nextMap;
         durationSettled = settled;
-        maybeAlignPendingResume(mediaUrl, nextMap, settled);
+        maybeAlignPendingResume(mediaUrl, prev, nextMap, settled, analyzedThroughMs);
         reschedule(true);
         if (!nextMap.equals(prev)) {
             notifyEditMapChanged(nextMap);

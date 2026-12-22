@@ -17,4 +17,6 @@ interface ILayerInference {
     );
 
     oneway void cancel(in String requestId);
+
+    oneway void reprioritize(in String requestId, long anchorMs);
 }

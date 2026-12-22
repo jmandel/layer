@@ -7,8 +7,11 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.os.Build
 import dev.mandel.layer.client.LayerClient
+import dev.mandel.layer.client.inference.LayerInference
 import dev.mandel.layer.pods.db.PodsLocalPrefs
 import dev.mandel.layer.pods.db.PodsRepository
+import dev.mandel.layer.pods.db.TasteRepository
+import dev.mandel.layer.pods.db.TranscriptRepository
 import dev.mandel.layer.pods.download.EpisodeDownloader
 import dev.mandel.layer.pods.download.PredictiveCacheManager
 import dev.mandel.layer.pods.model.PodsController
@@ -19,6 +22,9 @@ import dev.mandel.layer.pods.playback.PodsPlaybackService
 import dev.mandel.layer.pods.playback.PodsUserAgentInterceptor
 import dev.mandel.layer.pods.refresh.RefreshEngine
 import dev.mandel.layer.pods.sync.PodsLayerSync
+import dev.mandel.layer.pods.taste.TasteInference
+import dev.mandel.layer.pods.transcript.TranscriptResolver
+import dev.mandel.layer.pods.transcript.TranscriptionCoordinator
 import dev.mandel.layer.pods.widget.PodsWidgets
 import okhttp3.OkHttpClient
 import java.util.concurrent.TimeUnit
@@ -28,10 +34,28 @@ class PodsApp : Application(), PodsController.Provider {
     lateinit var repo: PodsRepository
         private set
 
+    lateinit var transcriptRepo: TranscriptRepository
+        private set
+
+    lateinit var tasteRepo: TasteRepository
+        private set
+
     lateinit var localPrefs: PodsLocalPrefs
         private set
 
     lateinit var httpClient: OkHttpClient
+        private set
+
+    lateinit var layerInference: LayerInference
+        private set
+
+    lateinit var transcriptResolver: TranscriptResolver
+        private set
+
+    lateinit var transcriptionCoordinator: TranscriptionCoordinator
+        private set
+
+    lateinit var tasteInference: TasteInference
         private set
 
     @Volatile
@@ -59,7 +83,10 @@ class PodsApp : Application(), PodsController.Provider {
         super.onCreate()
 
         repo = PodsRepository(this)
+        transcriptRepo = TranscriptRepository(repo.dbHelper)
+        tasteRepo = TasteRepository(repo.dbHelper)
         localPrefs = PodsLocalPrefs(this)
+        layerInference = LayerInference(this)
         httpClient = OkHttpClient.Builder()
             .addInterceptor(PodsUserAgentInterceptor())
             .addNetworkInterceptor(PodsUserAgentInterceptor.Apply())
@@ -68,6 +95,9 @@ class PodsApp : Application(), PodsController.Provider {
             .followRedirects(true)
             .followSslRedirects(true)
             .build()
+
+        transcriptResolver = TranscriptResolver(transcriptRepo, httpClient)
+        tasteInference = TasteInference(layerInference)
 
         adCutEngine = AdCutPlaybackEngine(
             context = this,
@@ -94,7 +124,30 @@ class PodsApp : Application(), PodsController.Provider {
                         )
                     }
                 }
+                if (::transcriptionCoordinator.isInitialized) {
+                    transcriptionCoordinator.onDownloadCompleted(feedId, epId, file)
+                }
+                if (::controllerImpl.isInitialized) {
+                    controllerImpl.scheduleAutoTranscribeIfNeeded()
+                }
             },
+            protectedMediaIds = {
+                buildSet {
+                    PodsPlaybackService.instance?.currentLoadedMediaId()?.let(::add)
+                    if (::controllerImpl.isInitialized) {
+                        controllerImpl.playbackState.value.episode?.mediaId?.let(::add)
+                    }
+                }
+            },
+        )
+
+        transcriptionCoordinator = TranscriptionCoordinator(
+            context = this,
+            repo = repo,
+            transcriptRepo = transcriptRepo,
+            resolver = transcriptResolver,
+            downloader = downloader,
+            layerInference = layerInference,
         )
 
         predictiveCache = PredictiveCacheManager(
@@ -116,11 +169,28 @@ class PodsApp : Application(), PodsController.Provider {
             repo = repo,
             localPrefs = localPrefs,
             currentlyPlayingMediaId = {
-                PodsPlaybackService.instance?.currentLoadedMediaId()
-                    ?: if (::controllerImpl.isInitialized) controllerImpl.playbackState.value.episode?.mediaId else null
+                val svc = PodsPlaybackService.instance
+                if (svc != null) {
+                    svc.currentActivelyPlayingMediaId()
+                } else if (::controllerImpl.isInitialized) {
+                    val st = controllerImpl.playbackState.value
+                    if (st.isPlaying || controllerImpl.playbackCoordinator.isDesiredPlaying()) {
+                        st.episode?.mediaId
+                    } else {
+                        null
+                    }
+                } else {
+                    null
+                }
             },
             onNewSubscriptionsFromLayer = { newFeedIds ->
                 controllerImpl.refreshFeedIds(newFeedIds)
+            },
+            tasteRepo = tasteRepo,
+            onRemoteEpisodeProgressApplied = { feedId, updates ->
+                if (::controllerImpl.isInitialized) {
+                    controllerImpl.onRemoteEpisodeProgressApplied(feedId, updates)
+                }
             },
         )
 
@@ -133,6 +203,11 @@ class PodsApp : Application(), PodsController.Provider {
             downloader = downloader,
             predictiveCache = predictiveCache,
             http = httpClient,
+            transcriptRepo = transcriptRepo,
+            tasteRepo = tasteRepo,
+            transcriptionCoordinator = transcriptionCoordinator,
+            tasteInference = tasteInference,
+            layerInference = layerInference,
         )
 
         // All SQLite, WorkManager, and Layer Binder startup runs off-main inside controllerImpl's

@@ -1,5 +1,6 @@
 package dev.mandel.layer.inference
 
+import android.app.ActivityManager
 import android.app.Service
 import android.content.Intent
 import android.os.Binder
@@ -26,6 +27,13 @@ import dev.mandel.layer.client.inference.Profile
 import dev.mandel.layer.client.inference.Provider
 import dev.mandel.layer.client.inference.Target
 import dev.mandel.layer.client.inference.Tier
+import dev.mandel.layer.client.inference.TranscriptionCapability
+import dev.mandel.layer.client.inference.TranscriptionEvent
+import dev.mandel.layer.client.inference.TranscriptionWire
+import dev.mandel.layer.inference.asr.ActiveTranscriptionHandle
+import dev.mandel.layer.inference.asr.ParakeetRecognizer
+import dev.mandel.layer.inference.asr.ThermalGovernor
+import dev.mandel.layer.inference.asr.TranscriptionEngine
 import dev.mandel.layer.inference.providers.ChatGptAuth
 import dev.mandel.layer.inference.providers.GemmaEngine
 import dev.mandel.layer.inference.providers.OpenAiResponsesEngine
@@ -59,38 +67,63 @@ import java.util.concurrent.atomic.AtomicReference
  * - Enforces single-package UID verification, per-app grants (`localAllowed`, `cloudAllowed`),
  *   and hard-coded cloud prohibition for Pass (`dev.mandel.layer.pass`) and Codes (`dev.mandel.layer.totp`).
  * - Gates cloud account reads & `SMART_CLOUD` defaults strictly behind `canUseCloud`.
- * - Materializes FD parts off the Binder thread with bounded size & timeout limits and single-owner FD cleanup.
- * - Serializes local Gemma 4 execution (`Semaphore(1)`) while allowing up to 2 concurrent cloud calls.
- * - Coalesces streaming deltas (~40 ms) to minimize Binder overhead.
- * - Immediately cancels work on `cancel(requestId)` or client death (`linkToDeath`).
- * - Auto-unloads idle local Gemma engines after 90 seconds and on `onTrimMemory` / `onLowMemory` / `onDestroy`.
+ * - Dispatches Protocol v2 `task = "transcribe"` BEFORE `materializeParts()` so multi-hour podcast
+ *   audio streams directly from a seekable read-only `ParcelFileDescriptor` (strictly `LOCAL_ONLY`).
+ * - Coordinates Gemma 4 and Parakeet ASR through [LocalInferenceScheduler] so they never hold
+ *   resident native sessions concurrently, while allowing up to 2 concurrent cloud calls.
+ * - Immediately cancels work on `cancel(requestId)` or client death (`linkToDeath`) without
+ *   cross-cancelling unrelated local runtimes, and supports UID-authorized `reprioritize()`.
+ * - Auto-unloads idle local models after 90 seconds and on `onTrimMemory` / `onLowMemory` / `onDestroy`.
  */
 class InferenceService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private lateinit var store: InferenceStore
     private lateinit var gemma: GemmaEngine
+    private lateinit var parakeet: ParakeetRecognizer
+    private lateinit var thermalGovernor: ThermalGovernor
+    private lateinit var localScheduler: LocalInferenceScheduler
+    private lateinit var transcriptionEngine: TranscriptionEngine
     private lateinit var openRouter: OpenRouterEngine
     private lateinit var chatGptAuth: ChatGptAuth
     private lateinit var openAi: OpenAiResponsesEngine
 
-    private val localGate = Semaphore(1)
     private val cloudGate = Semaphore(2)
     private val activeJobs = ConcurrentHashMap<String, Job>()
-    private val activeLocals = ConcurrentHashMap<String, Boolean>()
+    private val activeGemmaJobs = ConcurrentHashMap<String, Boolean>()
+    private val activeTranscriptions = ConcurrentHashMap<String, ActiveTranscriptionHandle>()
 
     override fun onCreate() {
         super.onCreate()
         store = InferenceStore(this)
         gemma = GemmaEngine(this)
+        parakeet = ParakeetRecognizer(this)
+        thermalGovernor = ThermalGovernor()
+        localScheduler = LocalInferenceScheduler(
+            unloadGemma = { gemma.unloadNow() },
+            unloadAsr = { parakeet.unloadNow() },
+            canAdmit = ::hasSafeMemoryHeadroom,
+        )
+        transcriptionEngine = TranscriptionEngine(
+            context = this,
+            scheduler = localScheduler,
+            thermalGovernor = thermalGovernor,
+            recognizer = parakeet,
+        )
         openRouter = OpenRouterEngine()
         chatGptAuth = ChatGptAuth(store)
         openAi = OpenAiResponsesEngine(chatGptAuth)
 
-        // Periodic idle unload for local Gemma weights (returns multi-GB RAM when unused).
+        // Periodic idle unload for local Gemma & Parakeet weights (returns multi-GB RAM when unused).
         scope.launch {
             while (isActive) {
                 delay(30_000L)
-                runCatching { gemma.unloadIfIdle(90_000L) }
+                runCatching {
+                    gemma.unloadIfIdle(90_000L)
+                    if (!gemma.isLoaded) localScheduler.markUnloaded(LocalModelSlot.GEMMA)
+                }
+                runCatching {
+                    transcriptionEngine.unloadIfIdle(90_000L)
+                }
             }
         }
     }
@@ -101,23 +134,30 @@ class InferenceService : Service() {
             level == TRIM_MEMORY_UI_HIDDEN ||
             level >= TRIM_MEMORY_BACKGROUND
         ) {
-            scope.launch { runCatching { gemma.unloadIfIdle(idleMs = 0L) } }
+            scope.launch {
+                runCatching { localScheduler.unloadAllNow() }
+            }
         }
     }
 
     override fun onLowMemory() {
         super.onLowMemory()
-        scope.launch { runCatching { gemma.unloadIfIdle(idleMs = 0L) } }
+        scope.launch {
+            runCatching { localScheduler.unloadAllNow() }
+        }
     }
 
     override fun onDestroy() {
+        for ((_, handle) in activeTranscriptions) handle.cancel()
+        activeTranscriptions.clear()
         for ((_, job) in activeJobs) job.cancel()
         activeJobs.clear()
-        activeLocals.clear()
+        activeGemmaJobs.clear()
         gemma.cancelActive()
         runBlocking {
             withTimeoutOrNull(3_000L) {
                 runCatching { gemma.unloadNow() }
+                runCatching { transcriptionEngine.unloadNow() }
             }
         }
         scope.cancel()
@@ -145,20 +185,38 @@ class InferenceService : Service() {
         ) {
             val uid = Binder.getCallingUid()
             val callerPkg = resolveCallerPackage(uid)
+            val isTranscribe = runCatching { TranscriptionWire.isTranscribeRequest(request) }.getOrDefault(false)
+
             if (callerPkg == null) {
                 closeAll(fds)
-                sendEvent(
-                    callback,
-                    InferenceEvent.Failed(InferenceError(InferenceErrorCode.ACCESS_REQUIRED, "Caller identity couldn't be verified.")),
+                failUnknownTask(
+                    callback = callback,
+                    isTranscribe = isTranscribe,
+                    error = InferenceError(InferenceErrorCode.ACCESS_REQUIRED, "Caller identity couldn't be verified."),
                 )
                 return
             }
 
             if (requestId.isBlank() || requestId.length > MAX_REQUEST_ID_LEN) {
                 closeAll(fds)
-                sendEvent(
-                    callback,
-                    InferenceEvent.Failed(InferenceError(InferenceErrorCode.UNSUPPORTED_INPUT, "Invalid request ID.")),
+                failUnknownTask(
+                    callback = callback,
+                    isTranscribe = isTranscribe,
+                    error = InferenceError(InferenceErrorCode.UNSUPPORTED_INPUT, "Invalid request ID."),
+                )
+                return
+            }
+
+            // Protocol v2: dispatch transcription BEFORE generation decodeRequest() and materializeParts()
+            // so multi-hour podcast files stream directly from their seekable read-only FD.
+            if (isTranscribe) {
+                submitTranscription(
+                    uid = uid,
+                    callerPkg = callerPkg,
+                    requestId = requestId,
+                    request = request,
+                    fds = fds,
+                    callback = callback,
                 )
                 return
             }
@@ -227,7 +285,7 @@ class InferenceService : Service() {
             job.invokeOnCompletion {
                 closeAll(fds)
                 jobRef.get()?.let { activeJobs.remove(scopedId, it) }
-                activeLocals.remove(scopedId)
+                activeGemmaJobs.remove(scopedId)
                 runCatching { cbBinder.unlinkToDeath(deathRecipient, 0) }
             }
             job.start()
@@ -237,10 +295,162 @@ class InferenceService : Service() {
             val scopedId = "${Binder.getCallingUid()}:$requestId"
             cancelScoped(scopedId)
         }
+
+        override fun reprioritize(requestId: String, anchorMs: Long) {
+            val scopedId = "${Binder.getCallingUid()}:$requestId"
+            activeTranscriptions[scopedId]?.reprioritize(anchorMs)
+        }
+    }
+
+    private fun submitTranscription(
+        uid: Int,
+        callerPkg: String,
+        requestId: String,
+        request: Bundle,
+        fds: Array<ParcelFileDescriptor>?,
+        callback: IInferenceCallback,
+    ) {
+        val (wireReq, audioFd) = try {
+            TranscriptionWire.decodeRequest(request, fds)
+        } catch (t: Throwable) {
+            closeAll(fds)
+            val code = if (t.message?.contains("local_only") == true) {
+                InferenceErrorCode.LOCAL_ONLY
+            } else {
+                InferenceErrorCode.UNSUPPORTED_INPUT
+            }
+            sendTranscriptionEvent(
+                callback,
+                TranscriptionEvent.Failed(
+                    error = InferenceError(code, t.message ?: "Malformed transcription request."),
+                    resumable = false,
+                ),
+            )
+            return
+        }
+
+        // Strict privacy invariant: transcription has NO cloud route.
+        if (wireReq.privacy != Privacy.LOCAL_ONLY) {
+            closeAll(fds)
+            sendTranscriptionEvent(
+                callback,
+                TranscriptionEvent.Failed(
+                    error = InferenceError(InferenceErrorCode.LOCAL_ONLY, "Transcription runs strictly on device."),
+                    resumable = false,
+                ),
+            )
+            return
+        }
+
+        val scopedId = "$uid:$requestId"
+        val deathRecipient = IBinder.DeathRecipient {
+            cancelScoped(scopedId)
+        }
+        val cbBinder = callback.asBinder()
+        try {
+            cbBinder.linkToDeath(deathRecipient, 0)
+        } catch (_: RemoteException) {
+            closeAll(fds)
+            return
+        }
+
+        val handle = ActiveTranscriptionHandle()
+        val jobRef = AtomicReference<Job?>(null)
+        val job = scope.launch(start = CoroutineStart.LAZY) {
+            executeTranscription(
+                callerPkg = callerPkg,
+                req = wireReq,
+                audioFd = audioFd,
+                handle = handle,
+                callback = callback,
+            )
+        }
+        jobRef.set(job)
+
+        if (activeJobs.putIfAbsent(scopedId, job) != null) {
+            runCatching { cbBinder.unlinkToDeath(deathRecipient, 0) }
+            closeAll(fds)
+            sendTranscriptionEvent(
+                callback,
+                TranscriptionEvent.Failed(
+                    error = InferenceError(InferenceErrorCode.BUSY, "Duplicate active request ID."),
+                    resumable = false,
+                ),
+            )
+            return
+        }
+        activeTranscriptions[scopedId] = handle
+
+        job.invokeOnCompletion {
+            closeAll(fds)
+            activeTranscriptions.remove(scopedId, handle)
+            jobRef.get()?.let { activeJobs.remove(scopedId, it) }
+            runCatching { cbBinder.unlinkToDeath(deathRecipient, 0) }
+        }
+        job.start()
+    }
+
+    private suspend fun executeTranscription(
+        callerPkg: String,
+        req: TranscriptionWire.WireRequest,
+        audioFd: ParcelFileDescriptor,
+        handle: ActiveTranscriptionHandle,
+        callback: IInferenceCallback,
+    ) {
+        val grant = store.getGrant(callerPkg)
+        if (!grant.localAllowed) {
+            sendTranscriptionEvent(
+                callback,
+                TranscriptionEvent.Failed(
+                    error = InferenceError(
+                        InferenceErrorCode.ACCESS_REQUIRED,
+                        "Allow on-device AI access in Layer → AI & Models.",
+                    ),
+                    resumable = true,
+                ),
+            )
+            return
+        }
+
+        var terminalSent = false
+        try {
+            transcriptionEngine.transcribe(
+                req = req,
+                fd = audioFd,
+                handle = handle,
+                closeFdOnFinish = false,
+            ).collect { ev ->
+                if (ev is TranscriptionEvent.Completed ||
+                    ev is TranscriptionEvent.Failed ||
+                    ev is TranscriptionEvent.Cancelled
+                ) {
+                    terminalSent = true
+                }
+                sendTranscriptionEvent(callback, ev)
+            }
+        } catch (ce: CancellationException) {
+            if (!terminalSent) {
+                sendTranscriptionEvent(callback, TranscriptionEvent.Cancelled)
+            }
+            throw ce
+        } catch (t: Throwable) {
+            Log.w(TAG, "Transcription execution failed", t)
+            if (!terminalSent) {
+                sendTranscriptionEvent(
+                    callback,
+                    TranscriptionEvent.Failed(
+                        error = InferenceError(InferenceErrorCode.ENGINE_FAILED, "On-device transcription failed."),
+                        resumable = true,
+                    ),
+                )
+            }
+        }
     }
 
     private fun cancelScoped(scopedId: String) {
-        if (activeLocals.remove(scopedId) == true) {
+        // ASR cancellation NEVER touches gemma.cancelActive(), and vice versa.
+        activeTranscriptions.remove(scopedId)?.cancel()
+        if (activeGemmaJobs.remove(scopedId) == true) {
             gemma.cancelActive()
         }
         activeJobs.remove(scopedId)?.cancel()
@@ -333,74 +543,95 @@ class InferenceService : Service() {
             closeAll(fds)
         }
 
-        val gate = if (targetLocal) localGate else cloudGate
-        if (gate.availablePermits == 0) {
-            sendEvent(callback, InferenceEvent.Queued(ahead = 1))
-        }
-
         var outcome = "ok"
         var finalIn: Long? = null
         var finalOut: Long? = null
         var finalCost: Long? = null
         var finalCostSrc = if (targetLocal) CostSource.LOCAL else CostSource.UNKNOWN
 
-        try {
-            gate.withPermit {
-                if (targetLocal) activeLocals[scopedId] = true
+        suspend fun runGenerationFlow() {
+            val flow = when (provider) {
+                Provider.GEMMA -> gemma.generate(modelId, parts, req.temperature, req.maxOutputTokens)
+                Provider.OPENROUTER -> openRouter.generate(account!!, modelId, parts, req.temperature, req.maxOutputTokens)
+                Provider.OPENAI_API, Provider.CHATGPT -> openAi.generate(account!!, modelId, parts, req.temperature, req.maxOutputTokens)
+                else -> {
+                    sendEvent(
+                        callback,
+                        InferenceEvent.Failed(InferenceError(InferenceErrorCode.MODEL_MISSING, "Provider $provider isn't handled here.")),
+                    )
+                    return
+                }
+            }
 
-                val flow = when (provider) {
-                    Provider.GEMMA -> gemma.generate(modelId, parts, req.temperature, req.maxOutputTokens)
-                    Provider.OPENROUTER -> openRouter.generate(account!!, modelId, parts, req.temperature, req.maxOutputTokens)
-                    Provider.OPENAI_API, Provider.CHATGPT -> openAi.generate(account!!, modelId, parts, req.temperature, req.maxOutputTokens)
+            // Coalesce tiny streaming deltas (~40ms) to keep Binder IPC smooth.
+            val deltaBuf = StringBuilder()
+            var lastFlushMs = System.currentTimeMillis()
+            fun flushDeltas() {
+                if (deltaBuf.isNotEmpty()) {
+                    sendEvent(callback, InferenceEvent.Delta(deltaBuf.toString()))
+                    deltaBuf.setLength(0)
+                    lastFlushMs = System.currentTimeMillis()
+                }
+            }
+
+            flow.collect { ev ->
+                when (ev) {
+                    is InferenceEvent.Delta -> {
+                        deltaBuf.append(ev.text)
+                        val now = System.currentTimeMillis()
+                        if (now - lastFlushMs >= 40L || deltaBuf.length >= 64) {
+                            flushDeltas()
+                        }
+                    }
+                    is InferenceEvent.Completed -> {
+                        flushDeltas()
+                        finalIn = ev.usage.inputTokens
+                        finalOut = ev.usage.outputTokens
+                        finalCost = ev.usage.costMicrosUsd
+                        finalCostSrc = ev.usage.costSource
+                        sendEvent(callback, ev)
+                    }
+                    is InferenceEvent.Failed -> {
+                        flushDeltas()
+                        outcome = ev.error.code.wire
+                        sendEvent(callback, ev)
+                    }
                     else -> {
-                        sendEvent(
-                            callback,
-                            InferenceEvent.Failed(InferenceError(InferenceErrorCode.MODEL_MISSING, "Provider $provider isn't handled here.")),
-                        )
-                        return
-                    }
-                }
-
-                // Coalesce tiny streaming deltas (~40ms) to keep Binder IPC smooth.
-                val deltaBuf = StringBuilder()
-                var lastFlushMs = System.currentTimeMillis()
-                fun flushDeltas() {
-                    if (deltaBuf.isNotEmpty()) {
-                        sendEvent(callback, InferenceEvent.Delta(deltaBuf.toString()))
-                        deltaBuf.setLength(0)
-                        lastFlushMs = System.currentTimeMillis()
-                    }
-                }
-
-                flow.collect { ev ->
-                    when (ev) {
-                        is InferenceEvent.Delta -> {
-                            deltaBuf.append(ev.text)
-                            val now = System.currentTimeMillis()
-                            if (now - lastFlushMs >= 40L || deltaBuf.length >= 64) {
-                                flushDeltas()
-                            }
-                        }
-                        is InferenceEvent.Completed -> {
-                            flushDeltas()
-                            finalIn = ev.usage.inputTokens
-                            finalOut = ev.usage.outputTokens
-                            finalCost = ev.usage.costMicrosUsd
-                            finalCostSrc = ev.usage.costSource
-                            sendEvent(callback, ev)
-                        }
-                        is InferenceEvent.Failed -> {
-                            flushDeltas()
-                            outcome = ev.error.code.wire
-                            sendEvent(callback, ev)
-                        }
-                        else -> {
-                            flushDeltas()
-                            sendEvent(callback, ev)
-                        }
+                        flushDeltas()
+                        sendEvent(callback, ev)
                     }
                 }
             }
+        }
+
+        try {
+            if (targetLocal) {
+                val ahead = localScheduler.queuedAhead(LocalWorkPriority.INTERACTIVE)
+                if (ahead > 0) {
+                    sendEvent(callback, InferenceEvent.Queued(ahead = ahead))
+                }
+                localScheduler.withSlot(LocalModelSlot.GEMMA, LocalWorkPriority.INTERACTIVE) {
+                    activeGemmaJobs[scopedId] = true
+                    try {
+                        runGenerationFlow()
+                    } finally {
+                        activeGemmaJobs.remove(scopedId)
+                    }
+                }
+            } else {
+                if (cloudGate.availablePermits == 0) {
+                    sendEvent(callback, InferenceEvent.Queued(ahead = 1))
+                }
+                cloudGate.withPermit {
+                    runGenerationFlow()
+                }
+            }
+        } catch (oom: LocalInferenceScheduler.InsufficientMemoryException) {
+            outcome = InferenceErrorCode.BUSY.wire
+            sendEvent(
+                callback,
+                InferenceEvent.Failed(InferenceError(InferenceErrorCode.BUSY, oom.message ?: "Not enough memory for on-device inference.")),
+            )
         } catch (ce: CancellationException) {
             outcome = "cancelled"
             sendEvent(callback, InferenceEvent.Cancelled)
@@ -463,18 +694,16 @@ class InferenceService : Service() {
         }
 
         fun resolveLocalModelId(modelId: String): ResolvedRoute {
-            val spec = ModelCatalog.byId(modelId)
+            val spec = ModelCatalog.gemmaById(modelId)
                 ?: return ResolvedRoute(error = InferenceError(InferenceErrorCode.MODEL_MISSING, "Local model '$modelId' isn't available."))
             val installed = ModelCatalog.isInstalled(this, spec.id)
             return if (installed) {
                 ResolvedRoute(local = true, provider = Provider.GEMMA, modelId = spec.id)
             } else {
-                val downloading = dlStates[spec.id]?.status == ModelDownloader.STATUS_DOWNLOADING
                 ResolvedRoute(
                     error = InferenceError(
                         InferenceErrorCode.MODEL_MISSING,
-                        if (downloading) "${spec.label} is still downloading in Layer."
-                        else "${spec.label} isn't downloaded yet in Layer → AI & Models.",
+                        localModelMissingMessage(spec.label, dlStates[spec.id]),
                     ),
                 )
             }
@@ -491,7 +720,7 @@ class InferenceService : Service() {
         }
 
         fun resolveProfileId(profileId: String): ResolvedRoute {
-            if (ModelCatalog.byId(profileId) != null) {
+            if (ModelCatalog.gemmaById(profileId) != null) {
                 return resolveLocalModelId(profileId)
             }
             if (!canUseCloud) {
@@ -517,7 +746,7 @@ class InferenceService : Service() {
             is Target.TierTarget -> when (t.tier) {
                 Tier.FAST_LOCAL, Tier.VISION_LOCAL -> {
                     val preferred = store.getDefaultProfile(t.tier)
-                    if (!preferred.isNullOrBlank() && ModelCatalog.byId(preferred) != null && ModelCatalog.isInstalled(this, preferred)) {
+                    if (!preferred.isNullOrBlank() && ModelCatalog.gemmaById(preferred) != null && ModelCatalog.isInstalled(this, preferred)) {
                         ResolvedRoute(local = true, provider = Provider.GEMMA, modelId = preferred)
                     } else if (installedGemma.isNotEmpty()) {
                         ResolvedRoute(local = true, provider = Provider.GEMMA, modelId = installedGemma.first().id)
@@ -562,12 +791,15 @@ class InferenceService : Service() {
         val models = ArrayList<ModelInfo>()
         val profiles = ArrayList<Profile>()
         val defaults = LinkedHashMap<Tier, String>()
+        val transcriptionCaps = ArrayList<TranscriptionCapability>()
+
+        val nowMs = System.currentTimeMillis()
 
         for (spec in ModelCatalog.LOCAL_MODELS) {
             val installed = ModelCatalog.isInstalled(this, spec.id)
             val avail = when {
                 installed -> Availability.READY
-                dlStates[spec.id]?.status == ModelDownloader.STATUS_DOWNLOADING -> Availability.DOWNLOADING
+                isActivelyDownloading(dlStates[spec.id], nowMs) -> Availability.DOWNLOADING
                 else -> Availability.DOWNLOADABLE
             }
             models += ModelInfo(
@@ -594,6 +826,26 @@ class InferenceService : Service() {
                     availability = Availability.READY,
                 )
             }
+        }
+
+        // Advertise shared on-device ASR capabilities separately from generation models.
+        for (spec in ModelCatalog.ASR_MODELS) {
+            val installed = ModelCatalog.isInstalled(this, spec.id)
+            val avail = when {
+                installed -> Availability.READY
+                isActivelyDownloading(dlStates[spec.id], nowMs) -> Availability.DOWNLOADING
+                else -> Availability.DOWNLOADABLE
+            }
+            transcriptionCaps += TranscriptionCapability(
+                modelId = spec.id,
+                revision = spec.revision,
+                label = spec.label,
+                languages = spec.languages,
+                availability = avail,
+                estimatedDownloadBytes = spec.expectedBytes,
+                segmentTimestamps = spec.segmentTimestamps,
+                wordTimestamps = spec.wordTimestamps,
+            )
         }
 
         // Only expose cloud accounts, profiles, and SMART_CLOUD default if caller is NOT prohibited and has cloud access.
@@ -654,7 +906,21 @@ class InferenceService : Service() {
             defaults = defaults,
             localGranted = grant.localAllowed,
             cloudGranted = canSeeCloud && grant.cloudAllowed,
+            transcription = transcriptionCaps,
         )
+    }
+
+    private fun hasSafeMemoryHeadroom(slot: LocalModelSlot): Boolean {
+        val am = getSystemService(ActivityManager::class.java) ?: return true
+        val info = ActivityManager.MemoryInfo()
+        am.getMemoryInfo(info)
+        if (info.lowMemory) return false
+        val requiredHeadroom = when (slot) {
+            LocalModelSlot.ASR -> MIN_ASR_HEADROOM_BYTES
+            LocalModelSlot.GEMMA -> MIN_GEMMA_HEADROOM_BYTES
+            LocalModelSlot.EMPTY -> 0L
+        }
+        return info.availMem >= info.threshold + requiredHeadroom
     }
 
     private suspend fun materializeParts(parts: List<Part>): List<ResolvedInputPart> {
@@ -695,16 +961,20 @@ class InferenceService : Service() {
     private suspend fun readBounded(fd: ParcelFileDescriptor, maxBytes: Int, label: String): ByteArray {
         val buf = ByteArrayOutputStream()
         val tmp = ByteArray(64 * 1024)
-        val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
-            if (cause != null) runCatching { fd.close() }
-        }
-        try {
+        withImmediateCancelHook(onCancel = { runCatching { fd.close() } }) {
             // Single-owner AutoCloseInputStream closes the ParcelFileDescriptor itself (no raw FD double-close).
             ParcelFileDescriptor.AutoCloseInputStream(fd).use { input ->
                 var total = 0
                 while (true) {
                     currentCoroutineContext().ensureActive()
-                    val n = input.read(tmp)
+                    val n = try {
+                        input.read(tmp)
+                    } catch (io: java.io.IOException) {
+                        if (!currentCoroutineContext().isActive) {
+                            throw CancellationException("Input read cancelled", io)
+                        }
+                        throw io
+                    }
                     if (n < 0) break
                     total += n
                     if (total > maxBytes) {
@@ -713,8 +983,6 @@ class InferenceService : Service() {
                     buf.write(tmp, 0, n)
                 }
             }
-        } finally {
-            cancelHandle?.dispose()
         }
         return buf.toByteArray()
     }
@@ -724,8 +992,20 @@ class InferenceService : Service() {
         return resolveSingleCallerPackage(pkgs)
     }
 
+    private fun failUnknownTask(callback: IInferenceCallback, isTranscribe: Boolean, error: InferenceError) {
+        if (isTranscribe) {
+            sendTranscriptionEvent(callback, TranscriptionEvent.Failed(error = error, resumable = false))
+        } else {
+            sendEvent(callback, InferenceEvent.Failed(error))
+        }
+    }
+
     private fun sendEvent(cb: IInferenceCallback, event: InferenceEvent) {
         runCatching { cb.onEvent(InferenceWire.encodeEvent(event)) }
+    }
+
+    private fun sendTranscriptionEvent(cb: IInferenceCallback, event: TranscriptionEvent) {
+        runCatching { cb.onEvent(TranscriptionWire.encodeEvent(event)) }
     }
 
     private fun closeAll(fds: Array<ParcelFileDescriptor>?) {
@@ -743,11 +1023,41 @@ class InferenceService : Service() {
         private const val MAX_TEXT_FILE_BYTES = 2 * 1024 * 1024
         const val MAX_TOTAL_BYTES = 24L * 1024L * 1024L
         private const val PART_READ_TIMEOUT_MS = 10_000L
+        private const val MIN_ASR_HEADROOM_BYTES = 768L * 1024L * 1024L
+        private const val MIN_GEMMA_HEADROOM_BYTES = 512L * 1024L * 1024L
 
         /** Fail closed unless the calling UID resolves to exactly one package. */
         internal fun resolveSingleCallerPackage(pkgs: Array<String>?): String? {
             if (pkgs == null || pkgs.size != 1) return null
             return pkgs[0].takeIf { it.isNotBlank() }
+        }
+
+        internal const val DOWNLOAD_STALE_MS = 120_000L
+
+        /**
+         * Returns true only when [rec] reports an in-progress download or verification whose
+         * heartbeat timestamp is fresh within [DOWNLOAD_STALE_MS]. Prevents dead/killed downloads
+         * from wedging capabilities or local model resolution as `DOWNLOADING`.
+         */
+        internal fun isActivelyDownloading(
+            rec: ModelDownloadRecord?,
+            nowMs: Long = System.currentTimeMillis(),
+        ): Boolean {
+            if (rec == null) return false
+            val inProgress = rec.status == ModelDownloader.STATUS_DOWNLOADING ||
+                rec.status == ModelDownloader.STATUS_VERIFYING
+            if (!inProgress) return false
+            return rec.updatedAtMs > 0L && (nowMs - rec.updatedAtMs) <= DOWNLOAD_STALE_MS
+        }
+
+        internal fun localModelMissingMessage(
+            label: String,
+            rec: ModelDownloadRecord?,
+            nowMs: Long = System.currentTimeMillis(),
+        ): String = if (isActivelyDownloading(rec, nowMs)) {
+            "$label is still downloading in Layer."
+        } else {
+            "$label isn't downloaded yet in Layer → AI & Models."
         }
 
         internal fun validateRequestMetadata(req: InferenceRequest): InferenceError? {

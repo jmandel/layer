@@ -20,7 +20,19 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
+import dev.mandel.layer.pods.model.EpisodeTranscriptUi
+import dev.mandel.layer.pods.model.TranscriptTimelineItem
+import dev.mandel.layer.pods.transcript.TranscriptTimeline
+import kotlinx.coroutines.launch
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -103,18 +115,28 @@ fun EpisodeScreen(a: Actions, feedId: String, episodeId: String, bottom: Padding
     }.collectAsState(initial)
     // Play state comes from the same flow as the bottom bar, so the page and the bar flip in the same frame.
     val playback by a.c.playbackState.collectAsState()
+    val listState = rememberLazyListState()
+    val showBar = beside !is Screen.Show
+    // The show bar scrolls away with the page (§13) and comes back on the way up.
+    val chrome = rememberScrollAwayChrome(pinned = false, list = listState.scrollPosition())
 
     Column(Modifier.fillMaxSize().statusBarsPadding()) {
         val ready = load as? Load.Ready
-        if (beside !is Screen.Show) TopBar(a, feedId, episodeId, ready?.s, showBack = beside == null)
-        when (val l = load) {
-            Load.Loading -> PaneState("Loading episode…", "", Modifier.fillMaxWidth().weight(1f), spinner = true)
-            Load.Missing -> PaneState(
-                "Episode not found", "It may have left the feed or the show was removed.", Modifier.fillMaxWidth().weight(1f),
-                // Unfolded there's no page worth keeping on the right, so the show itself takes its place.
-                action = "Go to show", onAction = { if (beside == null) a.openShowFromEpisode(feedId, episodeId) else a.openShow(feedId) },
-            )
-            is Load.Ready -> key(l.s.episode.mediaId) { Body(a, l.s, playback, bottom) }
+        ScrollAwayLayout(
+            chrome, Modifier.fillMaxWidth().weight(1f),
+            header = { if (showBar) TopBar(a, feedId, episodeId, ready?.s, showBack = beside == null) },
+        ) { top ->
+            when (val l = load) {
+                Load.Loading -> PaneState("Loading episode…", "", Modifier.fillMaxSize().padding(top = top), spinner = true)
+                Load.Missing -> PaneState(
+                    "Episode not found", "It may have left the feed or the show was removed.", Modifier.fillMaxSize().padding(top = top),
+                    // Unfolded there's no page worth keeping on the right, so the show itself takes its place.
+                    action = "Go to show", onAction = { if (beside == null) a.openShowFromEpisode(feedId, episodeId) else a.openShow(feedId) },
+                )
+                is Load.Ready -> key(l.s.episode.mediaId) {
+                    Body(a, l.s, playback, PaddingValues(top = top, bottom = bottom.calculateBottomPadding()), listState)
+                }
+            }
         }
     }
 }
@@ -146,28 +168,129 @@ private fun TopBar(a: Actions, feedId: String, episodeId: String, s: EpisodeDeta
     }
 }
 
+/**
+ * Header, progress, actions, then Notes · Chapters · Transcript. The transcript reader lives
+ * in the same list, so the whole page scrolls as one canvas; its state ([TranscriptReaderState])
+ * and the chosen tab belong to this episode.
+ */
 @Composable
-private fun Body(a: Actions, s: EpisodeDetailState, playback: PlaybackStateUi, bottom: PaddingValues) {
+private fun Body(a: Actions, s: EpisodeDetailState, playback: PlaybackStateUi, padding: PaddingValues, listState: LazyListState) {
     val ep = s.episode
     val current = playback.episode?.let { it.id == ep.id && it.feedId == ep.feedId } == true
     // ⏸ from the moment Play is tapped (connecting counts), ▶ from the moment Pause is.
     val playing = current && (playback.isPlaying || playback.isLoading)
     val onPlayPause = { a.play(ep) }
-    val listState = rememberLazyListState()
-    LazyColumn(state = listState, contentPadding = bottom, modifier = Modifier.fillMaxSize()) {
-        item(key = "head") { Header(s, current, playing, onPlayPause) }
-        item(key = "progress") { Progress(ep, current, playback) }
-        item(key = "actions") { ActionRow(a, ep, current, playing, onPlayPause) }
-        if (s.chapters.isNotEmpty()) {
-            item(key = "ch-label") { SectionTitle("Chapters", "${s.chapters.size}") }
-            // Feeds repeat chapter titles and times; the index is the only unique key.
-            itemsIndexed(s.chapters, key = { i, _ -> "ch-$i" }) { _, ch ->
-                val here = current && playback.chapters.isNotEmpty() && s.chapters.lastOrNull { it.startMs <= playback.positionMs } == ch
-                ChapterRow(ch, here) { playChapter(a, ep, ch, current, playing) }
+    val scope = rememberCoroutineScope()
+    val ctx = LocalContext.current
+    val clipboard = LocalClipboardManager.current
+
+    // Transcript state is its own narrow flow; null until the first emission (never assert absence early, §2).
+    val transcript by remember(ep.mediaId) { a.c.observeEpisodeTranscript(ep.feedId, ep.id) }
+        .collectAsState(initial = null as EpisodeTranscriptUi?)
+    val tabs = remember(s.chapters.isNotEmpty()) {
+        if (s.chapters.isNotEmpty()) DetailTab.entries.toList() else listOf(DetailTab.NOTES, DetailTab.TRANSCRIPT)
+    }
+    var tabName by rememberSaveable(ep.mediaId) { mutableStateOf(DetailTab.NOTES.name) }
+    val tab = DetailTab.valueOf(tabName).takeIf { it in tabs } ?: DetailTab.NOTES
+    val reader = remember(ep.mediaId) { TranscriptReaderState() }
+
+    val t = transcript
+    val items = t?.items.orEmpty()
+    val index = remember(items) { timelineIndex(items) }
+    val paragraphs = remember(items) { items.mapNotNull { (it as? TranscriptTimelineItem.Paragraph)?.paragraph } }
+    val timed = t != null && t.timed && t.timingReliable
+    val rawPos = if (current) playback.rawPositionMs else -1L
+    val active = remember(paragraphs, rawPos, timed) {
+        if (!timed || rawPos < 0) null else TranscriptTimeline.findActiveCue(paragraphs, rawPos)
+    }
+    val matches by produceState(emptyList<dev.mandel.layer.pods.transcript.TranscriptSearchMatch>(), paragraphs, reader.query) {
+        val q = reader.query
+        value = if (q.isBlank()) emptyList() else withContext(Dispatchers.Default) { searchTranscript(paragraphs, q) }
+    }
+
+    fun revealItem(i: Int) {
+        // Timeline items are the last ones before the footer, so their page index follows from the total.
+        val total = listState.layoutInfo.totalItemsCount
+        val target = total - TRANSCRIPT_TRAILING_ITEMS - items.size + i
+        if (target in 0 until total) scope.launch { listState.animateScrollToItem(target) }
+    }
+    // A new query lands on its first match.
+    LaunchedEffect(matches) { matches.firstOrNull()?.let { if (reader.matchIndex == 0) revealItem(index.second[it.paragraphIndex]) } }
+
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        // From ~480 dp (open Fold, landscape) timestamps move into a left gutter; one comfortable text column either way.
+        val wide = maxWidth >= 480.dp
+        LazyColumn(state = listState, contentPadding = padding, modifier = Modifier.fillMaxSize()) {
+            item(key = "head") { Header(s, current, playing, onPlayPause) }
+            item(key = "progress") { Progress(ep, current, playback) }
+            item(key = "actions") { ActionRow(a, ep, current, playing, onPlayPause) }
+            item(key = "tabs") {
+                DetailTabs(
+                    tabs, tab, transcribing = t?.status?.isActive == true, chapterCount = s.chapters.size,
+                ) { if (it != tab) { a.tick(); tabName = it.name } }
+            }
+            when (tab) {
+                DetailTab.NOTES -> item(key = "notes") { ShowNotes(a, s, current, playing) }
+                DetailTab.CHAPTERS -> itemsIndexed(s.chapters, key = { i, _ -> "ch-$i" }) { _, ch ->
+                    // Feeds repeat chapter titles and times; the index is the only unique key.
+                    val here = current && playback.chapters.isNotEmpty() && s.chapters.lastOrNull { it.startMs <= playback.positionMs } == ch
+                    ChapterRow(ch, here) { playChapter(a, ep, ch, current, playing) }
+                }
+                DetailTab.TRANSCRIPT -> if (t == null) item(key = "t-loading") { NotesLoading(wait = true, label = "Loading transcript…") }
+                else transcriptItems(
+                    TranscriptModel(
+                        a = a, ep = ep, showTitle = s.feed.title.ifBlank { ep.showTitle }, t = t, reader = reader,
+                        paragraphs = paragraphs, paragraphOfItem = index.first, itemOfParagraph = index.second,
+                        active = active, matches = matches, wide = wide, current = current, playing = playing,
+                        onSeek = { ms -> seekOrPlay(a, ep, ms, current, playing) },
+                        onSaveQuote = { body, span ->
+                            a.tick()
+                            scope.launch {
+                                // The write happens off the main thread (§1); Undo removes exactly this quote (§4).
+                                val q = withContext(Dispatchers.IO) {
+                                    runCatching { a.c.saveQuote(ep.feedId, ep.id, body, span.startMs, span.endMs, span.displayMs) }.getOrNull()
+                                }
+                                if (q != null) a.snack("Quote saved", "Undo") { a.c.deleteQuote(q.quoteId) }
+                                else a.snack("Couldn't save that quote")
+                            }
+                        },
+                        onCopyQuote = { body, displayMs ->
+                            a.tick()
+                            clipboard.setText(
+                                AnnotatedString(
+                                    TranscriptTimeline.formatQuoteForClipboard(body, s.feed.title.ifBlank { ep.showTitle }, ep.title, displayMs),
+                                ),
+                            )
+                            a.c.recordQuoteCopy(ep.feedId, ep.id)
+                            a.snack("Quote copied")
+                        },
+                        onDeleteQuote = { q ->
+                            a.tick()
+                            a.c.deleteQuote(q.quoteId)
+                            a.snack("Quote deleted", "Undo") { a.c.restoreQuote(q.quoteId) }
+                        },
+                        onRevealItem = ::revealItem,
+                        onOpenLayerAi = {
+                            runCatching { ctx.startActivity(a.c.openLayerAiSettingsIntent()) }
+                                .onFailure { a.snack("Couldn't open Layer") }
+                        },
+                    ),
+                )
             }
         }
-        item(key = "notes-label") { SectionTitle("Show notes") }
-        item(key = "notes") { ShowNotes(a, s, current, playing) }
+        // The reader never follows the playhead by itself (§3); this brings it into view on request.
+        val activeItem = active?.let { index.second.getOrNull(it.first) }
+        val activeKey = activeItem?.let { items.getOrNull(it)?.stableKey }
+        val offScreen by remember(activeKey) {
+            derivedStateOf { activeKey != null && listState.layoutInfo.visibleItemsInfo.none { it.key == activeKey } }
+        }
+        androidx.compose.animation.AnimatedVisibility(
+            visible = tab == DetailTab.TRANSCRIPT && current && offScreen && !reader.searchOpen,
+            enter = fadeIn(), exit = fadeOut(),
+            modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = padding.calculateBottomPadding() + 12.dp),
+        ) {
+            JumpToNowPill { if (activeItem != null) { a.tick(); revealItem(activeItem) } }
+        }
     }
 }
 
@@ -363,15 +486,6 @@ private fun ActionTile(
 }
 
 @Composable
-private fun SectionTitle(title: String, detail: String? = null) {
-    HorizontalDivider(Modifier.padding(top = 8.dp))
-    Row(Modifier.padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 4.dp).semantics(mergeDescendants = true) { heading() }) {
-        Text(title, style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary)
-        if (detail != null) Text(" · $detail", style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-    }
-}
-
-@Composable
 private fun ChapterRow(ch: Chapter, here: Boolean, onClick: () -> Unit) {
     Row(
         Modifier.fillMaxWidth().heightIn(min = 48.dp)
@@ -394,7 +508,7 @@ private fun ChapterRow(ch: Chapter, here: Boolean, onClick: () -> Unit) {
 /** Chapters and note timestamps: jump there, playing (this episode, or start it there). */
 private fun playChapter(a: Actions, ep: Episode, ch: Chapter, current: Boolean, playing: Boolean) = seekOrPlay(a, ep, ch.startMs, current, playing)
 
-private fun seekOrPlay(a: Actions, ep: Episode, ms: Long, current: Boolean, playing: Boolean) {
+internal fun seekOrPlay(a: Actions, ep: Episode, ms: Long, current: Boolean, playing: Boolean) {
     a.tick()
     if (current) {
         a.c.seekTo(ms)
@@ -468,7 +582,7 @@ private fun ShowNotes(a: Actions, s: EpisodeDetailState, current: Boolean, playi
 
 /** [wait]: hold back 120 ms so a fast local WAL read never flashes. The height is reserved either way. */
 @Composable
-private fun NotesLoading(wait: Boolean) {
+private fun NotesLoading(wait: Boolean, label: String = "Loading show notes…") {
     var elapsed by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) { delay(120); elapsed = true }
     Row(
@@ -479,7 +593,7 @@ private fun NotesLoading(wait: Boolean) {
         if (!wait || elapsed) {
             CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = MaterialTheme.colorScheme.onSurfaceVariant)
             Spacer(Modifier.width(12.dp))
-            Text("Loading show notes…", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(label, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
 }

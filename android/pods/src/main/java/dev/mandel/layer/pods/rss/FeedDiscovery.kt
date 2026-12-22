@@ -502,7 +502,7 @@ class FeedValidator(
                 }
 
                 val parsed = try {
-                    source.inputStream().use { RssParser.parse(it) }
+                    source.inputStream().use { RssParser.parse(it, baseUrl = finalUrl) }
                 } catch (ce: CancellationException) {
                     throw ce
                 } catch (_: Throwable) {

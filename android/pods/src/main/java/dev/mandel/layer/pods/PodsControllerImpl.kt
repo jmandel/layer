@@ -8,11 +8,15 @@ import android.os.Looper
 import androidx.core.content.ContextCompat
 import dev.mandel.layer.client.LayerClient
 import dev.mandel.layer.client.LayerSession
+import dev.mandel.layer.client.inference.LayerInference
 import dev.mandel.layer.pods.art.ArtworkCache
 import dev.mandel.layer.pods.backup.PodsBackup
 import dev.mandel.layer.pods.db.FeedShellInput
+import dev.mandel.layer.pods.db.LayerEpisodeStateUpdate
 import dev.mandel.layer.pods.db.PodsLocalPrefs
 import dev.mandel.layer.pods.db.PodsRepository
+import dev.mandel.layer.pods.db.TasteRepository
+import dev.mandel.layer.pods.db.TranscriptRepository
 import dev.mandel.layer.pods.download.DownloadQueueTracker
 import dev.mandel.layer.pods.download.EpisodeDownloadPatch
 import dev.mandel.layer.pods.download.EpisodeDownloader
@@ -26,8 +30,11 @@ import dev.mandel.layer.pods.model.DownloadQueueItem
 import dev.mandel.layer.pods.model.DownloadState
 import dev.mandel.layer.pods.model.DownloadsActivityState
 import dev.mandel.layer.pods.model.Episode
+import dev.mandel.layer.pods.model.EpisodeAiScore
 import dev.mandel.layer.pods.model.EpisodeDetailState
 import dev.mandel.layer.pods.model.EpisodeDisplayPrefs
+import dev.mandel.layer.pods.model.EpisodeQuote
+import dev.mandel.layer.pods.model.EpisodeTranscriptUi
 import dev.mandel.layer.pods.model.Feed
 import dev.mandel.layer.pods.model.FeedPrefs
 import dev.mandel.layer.pods.model.FeedSortMode
@@ -56,6 +63,12 @@ import dev.mandel.layer.pods.model.ShowDefaults
 import dev.mandel.layer.pods.model.ShowDefaultsSummary
 import dev.mandel.layer.pods.model.ShowDetailState
 import dev.mandel.layer.pods.model.SleepTimerPresets
+import dev.mandel.layer.pods.model.TastePayloadPreview
+import dev.mandel.layer.pods.model.TasteProfile
+import dev.mandel.layer.pods.model.TasteProfileUi
+import dev.mandel.layer.pods.model.TranscriptLayerReadiness
+import dev.mandel.layer.pods.model.TranscriptStatus
+import dev.mandel.layer.pods.playback.AdCutPlan
 import dev.mandel.layer.pods.playback.PlaybackLoadStage
 import dev.mandel.layer.pods.playback.PlaybackSessionCoordinator
 import dev.mandel.layer.pods.playback.PodsPlaybackService
@@ -70,6 +83,18 @@ import dev.mandel.layer.pods.rss.PodcastSearchClient
 import okhttp3.OkHttpClient
 import dev.mandel.layer.pods.sync.Keys
 import dev.mandel.layer.pods.sync.PodsLayerSync
+import dev.mandel.layer.pods.taste.BatchScoringResult
+import dev.mandel.layer.pods.taste.EpisodeDigestBuilder
+import dev.mandel.layer.pods.taste.ProfileGenerationResult
+import dev.mandel.layer.pods.taste.RecommendationBlend
+import dev.mandel.layer.pods.taste.ScoreCandidateInput
+import dev.mandel.layer.pods.taste.TasteEvidenceBuilder
+import dev.mandel.layer.pods.taste.TasteInference
+import dev.mandel.layer.pods.taste.TasteScoringMode
+import dev.mandel.layer.pods.transcript.AutoTranscribeScheduler
+import dev.mandel.layer.pods.transcript.TranscriptResolver
+import dev.mandel.layer.pods.transcript.TranscriptTimeline
+import dev.mandel.layer.pods.transcript.TranscriptionCoordinator
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -107,6 +132,18 @@ class PodsControllerImpl(
     private val downloader: EpisodeDownloader,
     private val predictiveCache: PredictiveCacheManager,
     private val http: OkHttpClient = OkHttpClient(),
+    private val transcriptRepo: TranscriptRepository = TranscriptRepository(repo.dbHelper),
+    private val tasteRepo: TasteRepository = TasteRepository(repo.dbHelper),
+    private val layerInference: LayerInference = LayerInference(context),
+    private val transcriptionCoordinator: TranscriptionCoordinator = TranscriptionCoordinator(
+        context = context,
+        repo = repo,
+        transcriptRepo = transcriptRepo,
+        resolver = TranscriptResolver(transcriptRepo, http),
+        downloader = downloader,
+        layerInference = layerInference,
+    ),
+    private val tasteInference: TasteInference = TasteInference(layerInference),
 ) : PodsController {
 
     private val addShowBackend = object : AddShowBackend {
@@ -226,6 +263,32 @@ class PodsControllerImpl(
     private val _showDefaultsSummary = MutableStateFlow(ShowDefaultsSummary())
     override val showDefaultsSummary: StateFlow<ShowDefaultsSummary> = _showDefaultsSummary.asStateFlow()
 
+    private val _tasteProfileState = MutableStateFlow(
+        TasteProfileUi(
+            cloudEnabled = localPrefs.tasteCloudEnabled,
+            includeTranscriptExcerpts = localPrefs.tasteIncludeExcerpts,
+            lastRefreshAt = localPrefs.tasteLastRefreshAtMs,
+            lastProviderLabel = localPrefs.tasteLastProviderLabel,
+            lastCostLabel = localPrefs.tasteLastCostLabel,
+        ),
+    )
+    override val tasteProfileState: StateFlow<TasteProfileUi> = _tasteProfileState.asStateFlow()
+
+    private val _episodeAiScores = MutableStateFlow<Map<String, EpisodeAiScore>>(emptyMap())
+    override val episodeAiScores: StateFlow<Map<String, EpisodeAiScore>> = _episodeAiScores.asStateFlow()
+
+    private val _autoTranscribeBlockedReason = MutableStateFlow(localPrefs.autoTranscribeBlockedReason)
+    override val autoTranscribeBlockedReason: StateFlow<String?> = _autoTranscribeBlockedReason.asStateFlow()
+
+    @Volatile
+    private var lastBaselinePredictions: List<PredictedEpisode> = emptyList()
+    @Volatile
+    private var freezeForYouRanking: Boolean = false
+    @Volatile
+    private var tasteGenerateJob: Job? = null
+    @Volatile
+    private var tasteScoreJob: Job? = null
+
     // Lock-free synchronous cache for zero-frame push/Back (M12), H4 download patching, and C5 Undo
     internal val stateCache = PodsStateCache()
     private val showCollectorJobs = ConcurrentHashMap<String, Job>()
@@ -256,12 +319,16 @@ class PodsControllerImpl(
 
             delay(PHASE2_STARTUP_DELAY_MS)
             yield()
+            runCatching { transcriptRepo.recoverInterruptedJobs() }
+            runCatching { tasteRepo.hydrate() }
             reloadPredictions(preloadedFeeds = activeFeeds)
             prewarmLikelyShows(activeFeeds)
             runCatching { predictiveCache.refreshStatus() }
             yield()
             runCatching { refreshEngine.scheduleNextWake() }
             runCatching { predictiveCache.syncSchedule() }
+            runCatching { scheduleAutoTranscribeIfNeeded() }
+            refreshTasteRouteInfo()
 
             val unfetched = repo.getUnfetchedFeedIds()
             if (unfetched.isNotEmpty() && !refreshEngine.progress.value.active) {
@@ -341,7 +408,24 @@ class PodsControllerImpl(
                 patchRecentDownload(patch)
                 patchPredictionsDownload(patch)
                 downloadTracker.onPatch(patch, ::resolveDownloadQueueMetaIo)
+                if (patch.state == DownloadState.FAILED || patch.state == DownloadState.NONE) {
+                    transcriptionCoordinator.onDownloadAborted(patch.feedId, patch.episodeId, patch.error)
+                }
             }
+        }
+        scope.launch {
+            combine(tasteRepo.profile, tasteRepo.scores) { p, rawScores -> p to rawScores }
+                .collect { (profile, rawScores) ->
+                    val effectiveScores = filterVisibleAiScores(profile, rawScores)
+                    _episodeAiScores.value = effectiveScores
+                    _tasteProfileState.update { cur ->
+                        cur.copy(
+                            profile = profile,
+                            scoredCount = effectiveScores.size,
+                        )
+                    }
+                    reapplyTasteBlendToPredictions(annotateOnly = freezeForYouRanking)
+                }
         }
         scope.launch {
             predictiveCache.status.collect { cs ->
@@ -483,15 +567,50 @@ class PodsControllerImpl(
     private suspend fun reloadPredictions(preloadedFeeds: List<Feed>? = null) {
         val predictions = repo.computeUnstartedPredictions(maxResults = 80, preloadedFeeds = preloadedFeeds)
         currentCoroutineContext().ensureActive()
-        stateCache.putEpisodes(predictions.map { it.episode })
-        _predictionsState.update { cur ->
-            cur.copy(
-                // A cancel patch may have arrived during the SQLite scan.
-                predictions = predictions.filterNot {
-                    !it.episode.isReadyOffline && downloader.cancelRegistry.isCancelled(it.episode.mediaId)
-                },
-            )
+        val filtered = predictions.filterNot {
+            !it.episode.isReadyOffline && downloader.cancelRegistry.isCancelled(it.episode.mediaId)
         }
+        lastBaselinePredictions = filtered
+        val visibleScores = _episodeAiScores.value
+        val blended = RecommendationBlend.blend(
+            baseline = filtered,
+            scoresByMediaId = visibleScores,
+            enabled = visibleScores.isNotEmpty(),
+            annotateOnly = false,
+        )
+        freezeForYouRanking = false
+        _tasteProfileState.update { it.copy(hasPendingRankingUpdate = false) }
+        stateCache.putEpisodes(blended.map { it.episode })
+        _predictionsState.update { cur ->
+            cur.copy(predictions = blended)
+        }
+    }
+
+    private fun filterVisibleAiScores(
+        profile: TasteProfile,
+        rawScores: Map<String, EpisodeAiScore>,
+    ): Map<String, EpisodeAiScore> {
+        if (profile.isEmpty || rawScores.isEmpty()) return emptyMap()
+        val allowCloud = localPrefs.tasteCloudEnabled
+        val now = System.currentTimeMillis()
+        return rawScores.filterValues { score ->
+            score.expiresAt > now &&
+                score.profileRevision == profile.revision &&
+                (score.source == EpisodeAiScore.SOURCE_LOCAL || allowCloud)
+        }
+    }
+
+    private fun reapplyTasteBlendToPredictions(annotateOnly: Boolean) {
+        val baseline = lastBaselinePredictions
+        if (baseline.isEmpty()) return
+        val visibleScores = _episodeAiScores.value
+        val blended = RecommendationBlend.blend(
+            baseline = baseline,
+            scoresByMediaId = visibleScores,
+            enabled = visibleScores.isNotEmpty(),
+            annotateOnly = annotateOnly,
+        )
+        _predictionsState.update { cur -> cur.copy(predictions = blended) }
     }
 
     /**
@@ -567,6 +686,35 @@ class PodsControllerImpl(
             }
         }
         return out
+    }
+
+    /**
+     * Applies newer remote Layer progress to paused UI state AND ExoPlayer when another device
+     * advances the episode currently parked in the player (P2).
+     */
+    internal fun onRemoteEpisodeProgressApplied(
+        feedId: String,
+        updates: List<LayerEpisodeStateUpdate>,
+    ) {
+        if (updates.isEmpty()) return
+        val loadedMediaId = PodsPlaybackService.instance?.currentLoadedMediaId()
+            ?: playbackState.value.episode?.mediaId
+            ?: return
+        val match = updates.firstOrNull { Keys.queueId(feedId, it.episodeId) == loadedMediaId } ?: return
+        playbackCoordinator.applyRemoteProgressIfPaused(
+            mediaId = loadedMediaId,
+            positionMs = match.positionMs,
+            played = match.played,
+            playedAt = match.playedAt,
+            programmeDurationMs = match.programmeDurationMs,
+        )
+        PodsPlaybackService.instance?.applyRemoteProgressIfPaused(
+            mediaId = loadedMediaId,
+            positionMs = match.positionMs,
+            played = match.played,
+            playedAt = match.playedAt,
+            programmeDurationMs = match.programmeDurationMs,
+        )
     }
 
     // -------------------------------------------------------------------------
@@ -689,6 +837,7 @@ class PodsControllerImpl(
         val chapters: List<Chapter>,
         val showNotesHtml: String,
         val autoRefresh: Boolean,
+        val adCutPlan: AdCutPlan = AdCutPlan.EMPTY,
     )
 
     override fun observeEpisode(feedId: String, episodeId: String): Flow<EpisodeDetailState?> =
@@ -721,7 +870,11 @@ class PodsControllerImpl(
                         ) {
                             scope.launch { refreshEngine.ensureFeedLoaded(feedId) }
                         }
-                        EpisodeDbSnapshot(row.episode, mergedFeed, row.chapters, row.showNotesHtml, row.autoRefresh)
+                        val adCutPlan = AdCutPlan.fromEditMapJson(
+                            repo.getEditMapJson(feedId, episodeId),
+                            row.episode.durationMs,
+                        )
+                        EpisodeDbSnapshot(row.episode, mergedFeed, row.chapters, row.showNotesHtml, row.autoRefresh, adCutPlan)
                     }
                 },
             downloader.episodePatches
@@ -752,12 +905,122 @@ class PodsControllerImpl(
                 showNotesLoaded = true,
                 isFeedRefreshing = isFeedRefreshing,
                 canAutoRefresh = canAutoRefresh,
+                adCutPlan = snap.adCutPlan,
             )
         }.distinctUntilChanged()
 
     override fun getEpisodeChapters(feedId: String, episodeId: String): List<Chapter> {
         val cached = stateCache.getChapters(feedId, episodeId)
         return if (cached.isNotEmpty()) cached else repo.getChapters(feedId, episodeId)
+    }
+
+    private data class TranscriptBaseSnapshot(
+        val meta: dev.mandel.layer.pods.model.EpisodeTranscriptMeta?,
+        val sources: List<dev.mandel.layer.pods.model.TranscriptSource>,
+        val quotes: List<EpisodeQuote>,
+        val rawDur: Long?,
+        val timeline: dev.mandel.layer.pods.transcript.TranscriptTimelineResult,
+        val asrReadiness: dev.mandel.layer.pods.transcript.LayerAsrReadiness,
+        val episodeDownloadProgress: Float?,
+        val episodeFileSizeBytes: Long,
+    )
+
+    override fun observeEpisodeTranscript(feedId: String, episodeId: String): Flow<EpisodeTranscriptUi> {
+        var lastProbedStatus: TranscriptStatus? = null
+        var cachedReadiness: dev.mandel.layer.pods.transcript.LayerAsrReadiness? = null
+
+        val baseFlow = combine(
+            transcriptRepo.observeEpisodeUpdates(feedId, episodeId).onStart { emit(Unit) }.conflate(),
+            playbackState
+                .map { pb ->
+                    if (pb.episode?.feedId == feedId && pb.episode.id == episodeId) pb.adCutSegments else null
+                }
+                .distinctUntilChanged(),
+        ) { _, liveAdCuts ->
+            withContext(Dispatchers.IO) {
+                val sources = transcriptRepo.getTranscriptSources(feedId, episodeId)
+                val (meta, cues) = transcriptRepo.getTranscriptSnapshot(feedId, episodeId)
+                val quotes = transcriptRepo.getQuotes(feedId, episodeId)
+                val ep = stateCache.getEpisode(feedId, episodeId) ?: repo.getEpisode(feedId, episodeId)
+                val rawDur = meta?.durationMs ?: ep?.durationMs?.takeIf { it > 0L }
+                val adCutPlan = when {
+                    liveAdCuts != null && liveAdCuts.isNotEmpty() ->
+                        AdCutPlan(cuts = liveAdCuts, rawDurationMs = rawDur ?: 0L)
+                    else -> AdCutPlan.fromEditMapJson(repo.getEditMapJson(feedId, episodeId), rawDur ?: 0L)
+                }
+                val timeline = TranscriptTimeline.build(
+                    cues = cues,
+                    coverage = meta?.coverage.orEmpty(),
+                    timed = meta?.timed ?: true,
+                    adCutPlan = adCutPlan,
+                    rawDurationMs = rawDur,
+                    provenance = meta?.source ?: dev.mandel.layer.pods.model.TranscriptProvenance.ON_DEVICE,
+                )
+                val dbStatus = meta?.status ?: TranscriptStatus.NONE
+                val asrReadiness = if (cachedReadiness == null || dbStatus != lastProbedStatus) {
+                    transcriptionCoordinator.probeLayerReadiness().also {
+                        cachedReadiness = it
+                        lastProbedStatus = dbStatus
+                    }
+                } else {
+                    cachedReadiness!!
+                }
+                TranscriptBaseSnapshot(
+                    meta = meta,
+                    sources = sources,
+                    quotes = quotes,
+                    rawDur = rawDur,
+                    timeline = timeline,
+                    asrReadiness = asrReadiness,
+                    episodeDownloadProgress = ep?.downloadProgress,
+                    episodeFileSizeBytes = ep?.fileSizeBytes ?: 0L,
+                )
+            }
+        }
+
+        return combine(
+            baseFlow,
+            transcriptionCoordinator.observeTransient(feedId, episodeId).distinctUntilChanged(),
+            downloader.episodePatches
+                .filter { it.feedId == feedId && it.episodeId == episodeId }
+                .map<EpisodeDownloadPatch, EpisodeDownloadPatch?> { it }
+                .onStart { emit(null) },
+        ) { base, transient, dlPatch ->
+            val meta = base.meta
+            val effectiveStatus = when {
+                transient.waitingForDownload -> TranscriptStatus.WAITING_AUDIO
+                else -> meta?.status ?: TranscriptStatus.NONE
+            }
+            EpisodeTranscriptUi(
+                feedId = feedId,
+                epId = episodeId,
+                status = effectiveStatus,
+                provenance = meta?.source,
+                sourceKey = meta?.sourceKey,
+                language = meta?.language,
+                timed = meta?.timed ?: true,
+                timingReliable = base.timeline.timingReliable,
+                durationMs = base.rawDur,
+                coveredMs = meta?.coveredMs ?: 0L,
+                progressFraction = meta?.progressFraction,
+                coverage = meta?.coverage.orEmpty(),
+                sources = base.sources,
+                items = base.timeline.items,
+                previewCues = transient.previewCues,
+                quotes = base.quotes,
+                layerReadiness = base.asrReadiness.readiness,
+                modelDownloadBytes = base.asrReadiness.estimatedDownloadBytes,
+                thermal = transient.thermal,
+                queuedAhead = transient.queuedAhead,
+                downloadProgress = if (effectiveStatus == TranscriptStatus.WAITING_AUDIO) {
+                    dlPatch?.progress ?: base.episodeDownloadProgress
+                } else null,
+                downloadedBytes = dlPatch?.bytesDownloaded ?: 0L,
+                totalDownloadBytes = dlPatch?.totalBytes ?: base.episodeFileSizeBytes,
+                lastError = meta?.lastError,
+                autoBlocked = meta?.autoBlocked ?: false,
+            )
+        }.distinctUntilChanged()
     }
 
     override fun observeSearch(
@@ -1097,6 +1360,7 @@ class PodsControllerImpl(
         } else {
             persistPositionWhenServiceDead(clamped)
         }
+        reprioritizeActiveTranscriptionForProgrammePosition(clamped)
     }
 
     override fun skipForward(deltaMs: Long) {
@@ -1111,6 +1375,7 @@ class PodsControllerImpl(
         } else {
             persistPositionWhenServiceDead(next)
         }
+        reprioritizeActiveTranscriptionForProgrammePosition(next)
     }
 
     override fun skipBackward(deltaMs: Long) {
@@ -1121,6 +1386,16 @@ class PodsControllerImpl(
             svc.skipBackward(deltaMs)
         } else {
             persistPositionWhenServiceDead(next)
+        }
+        reprioritizeActiveTranscriptionForProgrammePosition(next)
+    }
+
+    private fun reprioritizeActiveTranscriptionForProgrammePosition(programmePositionMs: Long) {
+        val cur = playbackState.value
+        val curEp = cur.episode
+        if (curEp != null && transcriptionCoordinator.isActive(curEp.feedId, curEp.id)) {
+            val plan = AdCutPlan(cuts = cur.adCutSegments, rawDurationMs = curEp.durationMs)
+            transcriptionCoordinator.reprioritize(curEp.feedId, curEp.id, plan.programmeToRawMs(programmePositionMs))
         }
     }
 
@@ -1678,6 +1953,7 @@ class PodsControllerImpl(
             }
             layerSync.pushFeedPrefs(prev, prefs, updatedAt = now)
             refreshEngine.scheduleNextWake()
+            scheduleAutoTranscribeIfNeeded()
             repo.sweepAutoDeleteDownloads(
                 excludeMediaIds = protectedAutoDeleteMediaIds(),
                 globalImmediateSinceMs = localPrefs.globalImmediateDeleteSinceMs,
@@ -1718,6 +1994,7 @@ class PodsControllerImpl(
             val saved = repo.upsertShowDefaults(clamped)
             layerSync.pushShowDefaults(dbBefore, saved.defaults, saved.timestamps)
             refreshEngine.scheduleNextWake()
+            scheduleAutoTranscribeIfNeeded()
             if (!clamped.autoRefresh) {
                 val customPrefs = repo.getAllFeedPrefs()
                 for (fid in repo.getAllFeedIds(includeArchived = false)) {
@@ -1837,6 +2114,7 @@ class PodsControllerImpl(
                         val exportedEpCount = touchedByFeed.entries
                             .filter { it.key in validFeedIds }
                             .sumOf { it.value.size }
+                        val savedQuotes = transcriptRepo.getAllQuotes(includeDeleted = false)
                         val json = PodsBackup.exportJson(
                             feeds = allFeeds,
                             showDefaults = defaults,
@@ -1845,6 +2123,7 @@ class PodsControllerImpl(
                             touchedEpisodesByFeedId = touchedByFeed,
                             includePlaybackHistory = options.includePlaybackHistory,
                             nowMs = now,
+                            quotes = savedQuotes,
                         )
                         LibraryExportResult(
                             format = LibraryExportFormat.PODS_JSON,
@@ -1929,6 +2208,13 @@ class PodsControllerImpl(
                     0
                 }
 
+                // 4b. Saved episode quotes (lossless LWW import, P10)
+                val quotesImported = if (parsed.quotes.isNotEmpty()) {
+                    transcriptRepo.importQuotesBatch(parsed.quotes.map { it.toEpisodeQuote() })
+                } else {
+                    0
+                }
+
                 // 5. Refresh UI summaries, Layer sync (no-op if Layer isn't installed), and background RSS
                 reloadShowDefaultsSummaryFast()
                 layerSync.schedulePass(delayMs = 0L)
@@ -1954,10 +2240,469 @@ class PodsControllerImpl(
                     episodesUpdated = episodesUpdated,
                     feedPrefsUpdated = feedPrefsUpdated,
                     defaultsUpdated = defaultsUpdated,
+                    quotesImported = quotesImported,
                 )
             }
             main.post { onResult(res) }
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // Transcripts, Quotes & Overnight Auto-Transcribe (Phase 2)
+    // -------------------------------------------------------------------------
+
+    override fun startTranscription(
+        feedId: String,
+        episodeId: String,
+        preferredSourceUrl: String?,
+        forceOnDevice: Boolean,
+    ) {
+        val pb = playbackState.value
+        val isCurrent = pb.episode?.feedId == feedId && pb.episode.id == episodeId
+        if (isCurrent) {
+            transcriptionCoordinator.startOrResume(
+                feedId = feedId,
+                epId = episodeId,
+                rawAnchorMs = pb.rawPositionMs.coerceAtLeast(0L),
+                preferredSourceUrl = preferredSourceUrl,
+                forceOnDevice = forceOnDevice,
+            )
+        } else {
+            scope.launch {
+                val ep = stateCache.getEpisode(feedId, episodeId) ?: repo.getEpisode(feedId, episodeId)
+                val progPos = ep?.positionMs?.coerceAtLeast(0L) ?: 0L
+                val rawAnchorMs = if (progPos > 0L) {
+                    val plan = AdCutPlan.fromEditMapJson(
+                        repo.getEditMapJson(feedId, episodeId),
+                        ep?.durationMs ?: 0L,
+                    )
+                    plan.programmeToRawMs(progPos)
+                } else {
+                    0L
+                }
+                transcriptionCoordinator.startOrResume(
+                    feedId = feedId,
+                    epId = episodeId,
+                    rawAnchorMs = rawAnchorMs,
+                    preferredSourceUrl = preferredSourceUrl,
+                    forceOnDevice = forceOnDevice,
+                )
+            }
+        }
+    }
+
+    override fun pauseTranscription(feedId: String, episodeId: String) {
+        transcriptionCoordinator.pause(feedId, episodeId)
+    }
+
+    override fun cancelTranscription(feedId: String, episodeId: String) {
+        transcriptionCoordinator.cancel(feedId, episodeId)
+    }
+
+    override fun deleteTranscript(feedId: String, episodeId: String) {
+        transcriptionCoordinator.pause(feedId, episodeId)
+        scope.launch {
+            transcriptRepo.deleteTranscript(feedId, episodeId)
+        }
+    }
+
+    override fun reprioritizeTranscription(feedId: String, episodeId: String, rawAnchorMs: Long) {
+        transcriptionCoordinator.reprioritize(feedId, episodeId, rawAnchorMs)
+    }
+
+    override fun saveQuote(
+        feedId: String,
+        episodeId: String,
+        body: String,
+        startMs: Long?,
+        endMs: Long?,
+        displayMs: Long?,
+    ): EpisodeQuote? {
+        val cleaned = body.trim()
+        if (cleaned.isEmpty()) return null
+        val ep = stateCache.getEpisode(feedId, episodeId) ?: repo.getEpisode(feedId, episodeId)
+        val feed = stateCache.getFeed(feedId) ?: repo.getFeed(feedId)
+        val meta = transcriptRepo.getTranscriptMeta(feedId, episodeId)
+        return transcriptRepo.saveQuote(
+            feedId = feedId,
+            epId = episodeId,
+            body = cleaned,
+            episodeTitle = ep?.title.orEmpty(),
+            showTitle = feed?.title ?: ep?.showTitle.orEmpty(),
+            startMs = startMs,
+            endMs = endMs,
+            displayMs = displayMs,
+            sourceKey = meta?.sourceKey,
+        )
+    }
+
+    override fun deleteQuote(quoteId: String) {
+        scope.launch { transcriptRepo.deleteQuote(quoteId) }
+    }
+
+    override fun restoreQuote(quoteId: String) {
+        scope.launch { transcriptRepo.restoreQuote(quoteId) }
+    }
+
+    override fun recordQuoteCopy(feedId: String, episodeId: String) {
+        scope.launch { transcriptRepo.recordQuoteCopy(feedId, episodeId) }
+    }
+
+    override fun setGlobalAutoTranscribe(enabled: Boolean) {
+        updateShowDefaults(_showDefaults.value.copy(autoTranscribe = enabled))
+    }
+
+    override fun setFeedAutoTranscribe(feedId: String, enabled: Boolean?) {
+        val current = stateCache.getFeedPrefs(feedId) ?: repo.getFeedPrefs(feedId)
+        updateFeedPrefs(current.copy(autoTranscribe = enabled))
+    }
+
+    override fun openLayerAiSettingsIntent(): Intent = layerInference.settingsIntent()
+
+    internal fun scheduleAutoTranscribeIfNeeded() {
+        scope.launch {
+            val defaults = repo.getShowDefaults()
+            val feeds = repo.getAllFeeds(includeArchived = false)
+            val allPrefs = repo.getAllFeedPrefs()
+            val anyEnabled = feeds.any { f ->
+                (allPrefs[f.id] ?: FeedPrefs(f.id)).resolve(defaults).autoTranscribe
+            }
+            AutoTranscribeScheduler.syncSchedule(context, anyFeedEnabled = anyEnabled)
+            _autoTranscribeBlockedReason.value = localPrefs.autoTranscribeBlockedReason
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Inspectable Taste Memory & Optional Batched Recommendations (Phase 2)
+    // -------------------------------------------------------------------------
+
+    override fun saveTasteProfile(manualText: String, learnedText: String) {
+        scope.launch {
+            val saved = tasteRepo.saveProfile(manualText, learnedText)
+            _tasteProfileState.update { it.copy(profile = saved, lastError = null) }
+            layerSync.pushTasteProfile(saved)
+        }
+    }
+
+    override fun acceptTasteProposal(editedLearnedText: String?) {
+        val prop = _tasteProfileState.value.proposal ?: return
+        val text = (editedLearnedText ?: prop.proposedLearnedText).trim()
+        scope.launch {
+            val applied = tasteRepo.applyLearnedProposal(text, expectedBaseRevision = prop.baseRevision)
+            if (applied != null) {
+                _tasteProfileState.update { it.copy(profile = applied, proposal = null, lastError = null) }
+                layerSync.pushTasteProfile(applied)
+            } else {
+                _tasteProfileState.update {
+                    it.copy(
+                        proposal = null,
+                        lastError = "Your taste profile changed while generating updates. Please try again.",
+                    )
+                }
+            }
+        }
+    }
+
+    override fun discardTasteProposal() {
+        _tasteProfileState.update { it.copy(proposal = null) }
+    }
+
+    override fun resetLearnedTaste() {
+        scope.launch {
+            val saved = tasteRepo.resetLearned()
+            _tasteProfileState.update { it.copy(profile = saved, proposal = null, lastError = null) }
+            layerSync.pushTasteProfile(saved)
+        }
+    }
+
+    override fun resetAllTaste(): TasteProfile {
+        val snapshot = tasteRepo.getProfile()
+        val cleared = tasteRepo.resetAll()
+        _tasteProfileState.update { it.copy(profile = cleared, proposal = null, lastError = null) }
+        layerSync.pushTasteProfile(cleared)
+        return snapshot
+    }
+
+    override fun restoreTasteProfile(snapshot: TasteProfile) {
+        scope.launch {
+            val now = System.currentTimeMillis()
+            val restored = tasteRepo.upsertSyncedProfile(
+                snapshot.copy(
+                    updatedAt = now,
+                    manualUpdatedAt = now,
+                    learnedUpdatedAt = now,
+                ),
+            )
+            _tasteProfileState.update { it.copy(profile = restored, lastError = null) }
+            layerSync.pushTasteProfile(restored)
+        }
+    }
+
+    override fun setCloudRecommendationsEnabled(enabled: Boolean) {
+        localPrefs.tasteCloudEnabled = enabled
+        _tasteProfileState.update { it.copy(cloudEnabled = enabled, lastError = null) }
+        val filtered = filterVisibleAiScores(tasteRepo.profile.value, tasteRepo.scores.value)
+        _episodeAiScores.value = filtered
+        reapplyTasteBlendToPredictions(annotateOnly = false)
+        if (enabled) refreshTasteRouteInfo()
+    }
+
+    override fun setIncludeTranscriptExcerpts(enabled: Boolean) {
+        localPrefs.tasteIncludeExcerpts = enabled
+        _tasteProfileState.update { it.copy(includeTranscriptExcerpts = enabled) }
+    }
+
+    override fun approveCloudRoute(routeKey: String) {
+        localPrefs.tasteApprovedRouteKey = routeKey
+    }
+
+    override fun isCurrentCloudRouteApproved(): Boolean {
+        val r = _tasteProfileState.value.route
+        val key = "${r.providerLabel.orEmpty()}:${r.modelId.orEmpty()}"
+        return key.length > 1 && localPrefs.tasteApprovedRouteKey == key
+    }
+
+    override fun refreshTasteRouteInfo() {
+        scope.launch {
+            val route = tasteInference.probeRouteInfo()
+            _tasteProfileState.update { it.copy(route = route) }
+        }
+    }
+
+    override suspend fun previewTasteProfileUpdate(useLocalOnly: Boolean): TastePayloadPreview? =
+        withContext(Dispatchers.IO) {
+            val profile = tasteRepo.getProfile()
+            val evidence = buildEvidenceDigests(includeExcerpts = localPrefs.tasteIncludeExcerpts)
+            if (evidence.isEmpty()) return@withContext null
+            val route = tasteInference.probeRouteInfo()
+            _tasteProfileState.update { it.copy(route = route) }
+            tasteInference.buildProfileUpdatePreview(
+                profile = profile,
+                evidenceItems = evidence,
+                route = route,
+                includeExcerpts = localPrefs.tasteIncludeExcerpts,
+                isLocal = useLocalOnly,
+            )
+        }
+
+    override suspend fun previewTasteRecommendations(useLocalOnly: Boolean): TastePayloadPreview? =
+        withContext(Dispatchers.IO) {
+            val profile = tasteRepo.getProfile()
+            if (profile.isEmpty) return@withContext null
+            val candidates = buildTop20ScoreCandidates(includeExcerpts = localPrefs.tasteIncludeExcerpts)
+            if (candidates.isEmpty()) return@withContext null
+            val route = tasteInference.probeRouteInfo()
+            _tasteProfileState.update { it.copy(route = route) }
+            tasteInference.buildScoreBatchPreview(
+                profile = profile,
+                candidates = candidates,
+                route = route,
+                includeExcerpts = localPrefs.tasteIncludeExcerpts,
+                isLocal = useLocalOnly,
+            )
+        }
+
+    private suspend fun verifyCloudTasteApproved(): String? {
+        if (!localPrefs.tasteCloudEnabled) {
+            return "Enable cloud AI recommendations before sending listening digests."
+        }
+        val probedRoute = tasteInference.probeRouteInfo()
+        _tasteProfileState.update { it.copy(route = probedRoute) }
+        val routeKey = "${probedRoute.providerLabel.orEmpty()}:${probedRoute.modelId.orEmpty()}"
+        if (routeKey.length <= 1 || localPrefs.tasteApprovedRouteKey != routeKey) {
+            return "Review and approve the active cloud model route before sending listening digests."
+        }
+        return null
+    }
+
+    override fun generateTasteUpdate(useLocalOnly: Boolean) {
+        if (tasteGenerateJob?.isActive == true) return
+        tasteGenerateJob = scope.launch {
+            _tasteProfileState.update { it.copy(isGeneratingProfile = true, lastError = null) }
+            try {
+                if (!useLocalOnly) {
+                    val deniedReason = verifyCloudTasteApproved()
+                    if (deniedReason != null) {
+                        _tasteProfileState.update { it.copy(isGeneratingProfile = false, lastError = deniedReason) }
+                        return@launch
+                    }
+                }
+                val profile = tasteRepo.getProfile()
+                val evidence = buildEvidenceDigests(includeExcerpts = localPrefs.tasteIncludeExcerpts)
+                when (
+                    val res = tasteInference.generateProfileProposal(
+                        profile = profile,
+                        evidenceItems = evidence,
+                        useLocalOnly = useLocalOnly,
+                    )
+                ) {
+                    is ProfileGenerationResult.Success -> {
+                        _tasteProfileState.update {
+                            it.copy(
+                                isGeneratingProfile = false,
+                                proposal = res.proposal,
+                                lastProviderLabel = res.proposal.providerLabel,
+                                lastCostLabel = res.proposal.costDescription,
+                                lastError = null,
+                            )
+                        }
+                    }
+                    is ProfileGenerationResult.Failure -> {
+                        _tasteProfileState.update {
+                            it.copy(isGeneratingProfile = false, lastError = res.message)
+                        }
+                    }
+                }
+            } finally {
+                _tasteProfileState.update { it.copy(isGeneratingProfile = false) }
+            }
+        }
+    }
+
+    override fun refreshTasteRecommendations(useLocalOnly: Boolean) {
+        if (tasteScoreJob?.isActive == true) return
+        tasteScoreJob = scope.launch {
+            _tasteProfileState.update { it.copy(isRefreshingScores = true, lastError = null) }
+            try {
+                if (!useLocalOnly) {
+                    val deniedReason = verifyCloudTasteApproved()
+                    if (deniedReason != null) {
+                        _tasteProfileState.update { it.copy(isRefreshingScores = false, lastError = deniedReason) }
+                        return@launch
+                    }
+                }
+                val profile = tasteRepo.getProfile()
+                if (profile.isEmpty) {
+                    _tasteProfileState.update {
+                        it.copy(
+                            isRefreshingScores = false,
+                            lastError = "Add a rule or update preferences before refreshing recommendations.",
+                        )
+                    }
+                    return@launch
+                }
+                val candidates = buildTop20ScoreCandidates(includeExcerpts = localPrefs.tasteIncludeExcerpts)
+                val mode = if (useLocalOnly) TasteScoringMode.LOCAL_OVERNIGHT else TasteScoringMode.CLOUD_BATCH
+                when (val res = tasteInference.scoreEpisodes(profile = profile, candidates = candidates, mode = mode)) {
+                    is BatchScoringResult.Success -> {
+                        val now = System.currentTimeMillis()
+                        val providerLabel = res.route?.displayName?.ifBlank { res.route.provider.label }
+                            ?: if (useLocalOnly) "On device" else "Cloud"
+                        localPrefs.tasteLastRefreshAtMs = now
+                        localPrefs.tasteLastProviderLabel = providerLabel
+                        localPrefs.tasteLastCostLabel = res.costLabel
+                        // Freeze visible For You ordering during active reading session (§3); update rationales in place!
+                        freezeForYouRanking = true
+                        tasteRepo.upsertScores(res.scores, now = now)
+                        _tasteProfileState.update {
+                            it.copy(
+                                isRefreshingScores = false,
+                                lastRefreshAt = now,
+                                lastProviderLabel = providerLabel,
+                                lastCostLabel = res.costLabel,
+                                lastError = null,
+                                hasPendingRankingUpdate = true,
+                            )
+                        }
+                    }
+                    is BatchScoringResult.Failure -> {
+                        _tasteProfileState.update {
+                            it.copy(isRefreshingScores = false, lastError = res.message)
+                        }
+                    }
+                }
+            } finally {
+                _tasteProfileState.update { it.copy(isRefreshingScores = false) }
+            }
+        }
+    }
+
+    override fun applyPendingTasteRanking() {
+        freezeForYouRanking = false
+        _tasteProfileState.update { it.copy(hasPendingRankingUpdate = false) }
+        reapplyTasteBlendToPredictions(annotateOnly = false)
+    }
+
+    private fun buildEvidenceDigests(
+        includeExcerpts: Boolean,
+        nowMs: Long = System.currentTimeMillis(),
+    ): List<Pair<dev.mandel.layer.pods.taste.TasteEvidenceItem, dev.mandel.layer.pods.taste.EpisodeDigest>> {
+        val windowStart = nowMs - TasteEvidenceBuilder.OBSERVATION_WINDOW_DAYS * 86_400_000L
+        val feeds = repo.getAllFeeds(includeArchived = false)
+        val episodesByFeed = repo.getEpisodesForTasteEvidence(windowStart)
+        val addedAtByFeed = repo.getActiveFeedAddedAtMap()
+        val quoteSignals = transcriptRepo.getQuoteSignals(windowStart)
+        val activeMediaId = playbackState.value.episode?.mediaId
+
+        val items = TasteEvidenceBuilder.build(
+            feeds = feeds,
+            episodesByFeed = episodesByFeed,
+            feedAddedAtByFeedId = addedAtByFeed,
+            quoteSignalsByMediaId = quoteSignals,
+            activeSessionMediaId = activeMediaId,
+            nowMs = nowMs,
+        )
+        return items.mapIndexed { idx, item ->
+            val ep = item.episode
+            val excerpt = if (includeExcerpts && item.signal != dev.mandel.layer.pods.taste.TasteSignal.PASSED_OVER) {
+                extractOptionalExcerpt(ep, item.signal)
+            } else null
+            val digest = EpisodeDigestBuilder.build(
+                ephemeralId = "e%02d".format(idx + 1),
+                showTitle = item.feed.title,
+                episode = ep,
+                rawShowNotesHtml = repo.getShowNotesHtml(ep.feedId, ep.id),
+                excerpt = excerpt,
+            )
+            item to digest
+        }
+    }
+
+    private fun buildTop20ScoreCandidates(includeExcerpts: Boolean): List<ScoreCandidateInput> {
+        val baseline = lastBaselinePredictions.ifEmpty {
+            repo.computeUnstartedPredictions(maxResults = RecommendationBlend.TOP_N)
+        }
+        return baseline.take(RecommendationBlend.TOP_N).mapIndexed { idx, pred ->
+            val ep = pred.episode
+            val excerpt = if (includeExcerpts) extractOptionalExcerpt(ep, signal = null) else null
+            val digest = EpisodeDigestBuilder.build(
+                ephemeralId = "e%02d".format(idx + 1),
+                showTitle = pred.feed.title,
+                episode = ep,
+                rawShowNotesHtml = repo.getShowNotesHtml(ep.feedId, ep.id),
+                notesMaxChars = EpisodeDigestBuilder.SCORING_TARGET_NOTES_CHARS,
+                excerpt = excerpt,
+            )
+            ScoreCandidateInput(
+                episode = ep,
+                feed = pred.feed,
+                digest = digest,
+                digestHash = EpisodeDigestBuilder.computeDigestHash(digest),
+            )
+        }
+    }
+
+    private fun extractOptionalExcerpt(
+        ep: Episode,
+        signal: dev.mandel.layer.pods.taste.TasteSignal?,
+    ): String? {
+        val (meta, cues) = transcriptRepo.getTranscriptSnapshot(ep.feedId, ep.id)
+        if (meta == null || cues.isEmpty()) return null
+        val plan = AdCutPlan.fromEditMapJson(repo.getEditMapJson(ep.feedId, ep.id), ep.durationMs)
+        val timeline = TranscriptTimeline.build(
+            cues = cues,
+            coverage = meta.coverage,
+            timed = meta.timed,
+            adCutPlan = plan,
+            rawDurationMs = meta.durationMs ?: ep.durationMs.takeIf { it > 0L },
+            provenance = meta.source,
+        )
+        val stopRaw = if (ep.positionMs > 0L) plan.programmeToRawMs(ep.positionMs) else null
+        return EpisodeDigestBuilder.selectTranscriptExcerpt(
+            paragraphs = timeline.paragraphs,
+            signal = signal,
+            stoppingRawMs = stopRaw,
+        )
     }
 
     // -------------------------------------------------------------------------
@@ -1992,7 +2737,7 @@ class PodsControllerImpl(
     override fun attachSession(activity: Activity): LayerSession =
         LayerSession(
             activity = activity,
-            colls = listOf(Keys.COLL_FEED, Keys.COLL_USAGE, Keys.COLL_FEEDPREF, Keys.COLL_DEFAULTS),
+            colls = listOf(Keys.COLL_FEED, Keys.COLL_USAGE, Keys.COLL_FEEDPREF, Keys.COLL_DEFAULTS, Keys.COLL_TASTE),
             onStatus = { _ -> layerSync.schedulePass(delayMs = 300L) },
             onChange = { layerSync.schedulePass(delayMs = 300L) },
         )
@@ -2049,11 +2794,13 @@ class PodsControllerImpl(
             showNotesLoaded: Boolean = true,
             isFeedRefreshing: Boolean = false,
             canAutoRefresh: Boolean = true,
+            adCutPlan: AdCutPlan = AdCutPlan.EMPTY,
         ): EpisodeDetailState {
             val isCurrent = playback.episode?.feedId == episode.feedId && playback.episode.id == episode.id
             val chapters = if (isCurrent && playback.chapters.isNotEmpty()) playback.chapters else storedChapters
             val duration = if (isCurrent && playback.durationMs > 0L) playback.durationMs else episode.effectiveDurationMs
             val position = if (isCurrent) playback.positionMs else episode.positionMs
+            val rawPos = if (isCurrent) playback.rawPositionMs else adCutPlan.programmeToRawMs(position)
             return EpisodeDetailState(
                 episode = episode,
                 feed = feed,
@@ -2064,6 +2811,7 @@ class PodsControllerImpl(
                 isLoading = isCurrent && playback.isLoading,
                 statusText = if (isCurrent) playback.statusText else null,
                 positionMs = position,
+                rawPositionMs = rawPos,
                 durationMs = duration,
                 showNotesLoaded = showNotesLoaded,
                 isFeedRefreshing = isFeedRefreshing,

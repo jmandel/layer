@@ -50,6 +50,8 @@ sealed interface Overlay {
     data object ExportLibrary : SettingsPage
     /** Find a show to add. [initialQuery]: what was typed on Home, or the address from a podcast:// link. */
     data class AddShow(val initialQuery: String = "") : Overlay
+    /** The inspectable taste profile behind For You (from its header). */
+    data object TasteProfile : Overlay
     data class ConfirmDownload(val feedId: String, val episodes: List<Pair<String, String>>, val all: Boolean) : Overlay
 }
 

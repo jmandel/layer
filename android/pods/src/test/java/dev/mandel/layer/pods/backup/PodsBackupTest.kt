@@ -3,6 +3,7 @@ package dev.mandel.layer.pods.backup
 import dev.mandel.layer.pods.model.AutoDeletePolicy
 import dev.mandel.layer.pods.model.Episode
 import dev.mandel.layer.pods.model.EpisodeDisplayPrefs
+import dev.mandel.layer.pods.model.EpisodeQuote
 import dev.mandel.layer.pods.model.Feed
 import dev.mandel.layer.pods.model.FeedPrefs
 import dev.mandel.layer.pods.model.LibraryExportFormat
@@ -319,5 +320,91 @@ class PodsBackupTest {
             "pods-backup-2026-12-18.pods.json",
             PodsBackup.suggestedFileName(LibraryExportFormat.PODS_JSON, dec18, ZoneOffset.UTC),
         )
+    }
+
+    @Test
+    fun savedQuotesRoundTripInBackupJsonExcludingSoftDeletedAndMergingLww() {
+        val ufId = Keys.feed(upFirstUrl)
+        val rrId = Keys.feed(readingRainbowUrl)
+        val q1 = EpisodeQuote(
+            quoteId = "q-1",
+            feedId = ufId,
+            epId = "ep-1",
+            startMs = 120_000L,
+            endMs = 135_000L,
+            displayMs = 115_000L,
+            body = "Systems fail at the seams where ownership is unclear.",
+            episodeTitle = "Monday News",
+            showTitle = "Up First",
+            sourceKey = "manual_on_device",
+            createdAt = 1_765_100_000_000L,
+            updatedAt = 1_765_100_000_000L,
+            deletedAt = null,
+        )
+        val q2 = EpisodeQuote(
+            quoteId = "q-2",
+            feedId = rrId,
+            epId = "ep-2",
+            startMs = null,
+            endMs = null,
+            displayMs = 45_000L,
+            body = "But you don't have to take my word for it.",
+            episodeTitle = "LeVar Reads",
+            showTitle = "Reading Rainbow & Friends",
+            sourceKey = "https://example.com/transcript.vtt",
+            createdAt = 1_765_200_000_000L,
+            updatedAt = 1_765_200_500_000L,
+            deletedAt = null,
+        )
+        val deletedQuote = EpisodeQuote(
+            quoteId = "q-deleted",
+            feedId = ufId,
+            epId = "ep-1",
+            body = "Deleted quote should not export",
+            episodeTitle = "Monday News",
+            showTitle = "Up First",
+            createdAt = 1_765_000_000_000L,
+            updatedAt = 1_765_050_000_000L,
+            deletedAt = 1_765_050_000_000L,
+        )
+
+        // Export even with includePlaybackHistory = false -> saved quotes are still preserved!
+        val json = PodsBackup.exportJson(
+            feeds = sampleFeeds,
+            showDefaults = ShowDefaults.DEFAULT,
+            episodeDisplayPrefs = EpisodeDisplayPrefs(),
+            feedPrefsByFeedId = emptyMap(),
+            touchedEpisodesByFeedId = emptyMap(),
+            includePlaybackHistory = false,
+            nowMs = 1_766_000_000_000L,
+            quotes = listOf(q1, q2, deletedQuote),
+        )
+        assertFalse(json.contains("q-deleted"))
+
+        val parsed = PodsBackup.parseAny(json)
+        assertEquals(2, parsed.quotes.size)
+        // Ordered newest createdAt first
+        assertEquals("q-2", parsed.quotes[0].quoteId)
+        assertEquals(rrId, parsed.quotes[0].resolveFeedId())
+        assertEquals(readingRainbowUrl, parsed.quotes[0].feedUrl)
+        assertEquals(null, parsed.quotes[0].startMs)
+        assertEquals(45_000L, parsed.quotes[0].displayMs)
+        assertEquals(q2.body, parsed.quotes[0].body)
+        assertEquals(q2, parsed.quotes[0].toEpisodeQuote())
+
+        assertEquals("q-1", parsed.quotes[1].quoteId)
+        assertEquals(ufId, parsed.quotes[1].resolveFeedId())
+        assertEquals(upFirstUrl, parsed.quotes[1].feedUrl)
+        assertEquals(120_000L, parsed.quotes[1].startMs)
+        assertEquals(135_000L, parsed.quotes[1].endMs)
+        assertEquals(115_000L, parsed.quotes[1].displayMs)
+        assertEquals(q1, parsed.quotes[1].toEpisodeQuote())
+
+        // LWW merge: missing adopts, identical/older returns null, newer adopts
+        assertEquals(q1, PodsBackup.mergeQuote(local = null, imported = q1))
+        assertNull(PodsBackup.mergeQuote(local = q1, imported = q1))
+        assertNull(PodsBackup.mergeQuote(local = q1.copy(updatedAt = q1.updatedAt + 1000L), imported = q1))
+        val newerQ1 = q1.copy(body = "Edited quote body", updatedAt = q1.updatedAt + 5000L)
+        assertEquals(newerQ1, PodsBackup.mergeQuote(local = q1, imported = newerQ1))
     }
 }

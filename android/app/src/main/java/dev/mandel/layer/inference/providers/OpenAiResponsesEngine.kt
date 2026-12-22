@@ -11,9 +11,10 @@ import dev.mandel.layer.client.inference.Provider
 import dev.mandel.layer.client.inference.Route
 import dev.mandel.layer.client.inference.Usage
 import dev.mandel.layer.inference.CloudAccount
+import dev.mandel.layer.inference.awaitResponse
+import dev.mandel.layer.inference.withImmediateCancelHook
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
@@ -42,6 +43,7 @@ import java.util.concurrent.TimeUnit
 class OpenAiResponsesEngine(
     private val chatGptAuth: ChatGptAuth,
     private val http: OkHttpClient = sharedHttp,
+    private val responsesUrl: String = RESPONSES_URL,
 ) {
     fun generate(
         account: CloudAccount,
@@ -65,14 +67,8 @@ class OpenAiResponsesEngine(
         val isChatGptPlan = account.provider == Provider.CHATGPT
         val bearer = if (isChatGptPlan) {
             chatGptAuth.getValidAccessToken().getOrElse { e ->
-                send(
-                    InferenceEvent.Failed(
-                        InferenceError(
-                            InferenceErrorCode.SIGN_IN_REQUIRED,
-                            e.message ?: "Sign in to ChatGPT again in Layer.",
-                        ),
-                    ),
-                )
+                if (e is CancellationException) throw e
+                send(InferenceEvent.Failed(classifyChatGptAuthError(e)))
                 return@channelFlow
             }
         } else {
@@ -131,16 +127,13 @@ class OpenAiResponsesEngine(
         }
 
         val req = Request.Builder()
-            .url(RESPONSES_URL)
+            .url(responsesUrl)
             .header("Authorization", "Bearer $bearer")
             .header("Accept", "text/event-stream")
             .post(payload.toString().toRequestBody(JSON_MEDIA))
             .build()
 
         val call = http.newCall(req)
-        val cancelHandle = coroutineContext[Job]?.invokeOnCompletion { cause ->
-            if (cause != null) call.cancel()
-        }
 
         var inTokens: Long? = null
         var outTokens: Long? = null
@@ -149,81 +142,90 @@ class OpenAiResponsesEngine(
 
         try {
             currentCoroutineContext().ensureActive()
-            call.execute().use { res ->
-                currentCoroutineContext().ensureActive()
-                if (!res.isSuccessful) {
-                    val errBody = runCatching { res.body?.string().orEmpty() }.getOrDefault("")
-                    send(InferenceEvent.Failed(classifyHttpError(res.code, errBody, isChatGptPlan)))
-                    return@channelFlow
-                }
-
-                val stream = res.body?.byteStream() ?: run {
-                    send(InferenceEvent.Failed(InferenceError(InferenceErrorCode.PROVIDER_ERROR, "Empty response from OpenAI.")))
-                    return@channelFlow
-                }
-
-                var streamFailed = false
-                BufferedReader(InputStreamReader(stream, Charsets.UTF_8)).use { reader ->
-                    SseReader.read(
-                        reader = reader,
-                        checkActive = { currentCoroutineContext().ensureActive() },
-                    ) { ev ->
-                        val data = ev.data.trim()
-                        if (data.isEmpty()) return@read true
-                        if (data == "[DONE]") return@read false
-                        val obj = runCatching { JSONObject(data) }.getOrNull() ?: return@read true
-                        val type = obj.optString("type").ifBlank { ev.event }
-
-                        when (type) {
-                            "response.output_text.delta" -> {
-                                val delta = obj.optString("delta")
-                                if (delta.isNotEmpty()) send(InferenceEvent.Delta(delta))
-                            }
-                            "response.completed" -> {
-                                val u = obj.optJSONObject("response")?.optJSONObject("usage")
-                                if (u != null) {
-                                    if (u.has("input_tokens")) inTokens = u.optLong("input_tokens")
-                                    if (u.has("output_tokens")) outTokens = u.optLong("output_tokens")
-                                }
-                                finish = FinishReason.STOP
-                                sawTerminal = true
-                            }
-                            "response.incomplete" -> {
-                                val u = obj.optJSONObject("response")?.optJSONObject("usage")
-                                if (u != null) {
-                                    if (u.has("input_tokens")) inTokens = u.optLong("input_tokens")
-                                    if (u.has("output_tokens")) outTokens = u.optLong("output_tokens")
-                                }
-                                finish = FinishReason.LENGTH
-                                sawTerminal = true
-                            }
-                            "response.failed", "error" -> {
-                                val errObj = obj.optJSONObject("error")
-                                    ?: obj.optJSONObject("response")?.optJSONObject("error")
-                                val errCodeStr = errObj?.optString("code").orEmpty()
-                                val errTypeStr = errObj?.optString("type").orEmpty()
-                                val errCode = if (
-                                    errCodeStr.contains("quota", true) ||
-                                    errTypeStr.contains("quota", true) ||
-                                    errCodeStr.contains("limit", true)
-                                ) {
-                                    InferenceErrorCode.QUOTA_EXCEEDED
-                                } else {
-                                    InferenceErrorCode.PROVIDER_ERROR
-                                }
-                                val msg = errObj?.optString("message").orEmpty().ifBlank {
-                                    if (isChatGptPlan) "ChatGPT plan request failed." else "OpenAI request failed."
-                                }
-                                send(InferenceEvent.Failed(InferenceError(errCode, msg)))
-                                streamFailed = true
-                                return@read false
-                            }
-                        }
-                        true
+            var earlyExit = false
+            call.awaitResponse().use { res ->
+                withImmediateCancelHook(onCancel = {
+                    call.cancel()
+                    runCatching { res.close() }
+                }) {
+                    currentCoroutineContext().ensureActive()
+                    if (!res.isSuccessful) {
+                        val errBody = runCatching { res.body?.string().orEmpty() }.getOrDefault("")
+                        send(InferenceEvent.Failed(classifyHttpError(res.code, errBody, isChatGptPlan)))
+                        earlyExit = true
+                        return@withImmediateCancelHook
                     }
+
+                    val stream = res.body?.byteStream() ?: run {
+                        send(InferenceEvent.Failed(InferenceError(InferenceErrorCode.PROVIDER_ERROR, "Empty response from OpenAI.")))
+                        earlyExit = true
+                        return@withImmediateCancelHook
+                    }
+
+                    var streamFailed = false
+                    BufferedReader(InputStreamReader(stream, Charsets.UTF_8)).use { reader ->
+                        SseReader.read(
+                            reader = reader,
+                            checkActive = { currentCoroutineContext().ensureActive() },
+                        ) { ev ->
+                            val data = ev.data.trim()
+                            if (data.isEmpty()) return@read true
+                            if (data == "[DONE]") return@read false
+                            val obj = runCatching { JSONObject(data) }.getOrNull() ?: return@read true
+                            val type = obj.optString("type").ifBlank { ev.event }
+
+                            when (type) {
+                                "response.output_text.delta" -> {
+                                    val delta = obj.optString("delta")
+                                    if (delta.isNotEmpty()) send(InferenceEvent.Delta(delta))
+                                }
+                                "response.completed" -> {
+                                    val u = obj.optJSONObject("response")?.optJSONObject("usage")
+                                    if (u != null) {
+                                        if (u.has("input_tokens")) inTokens = u.optLong("input_tokens")
+                                        if (u.has("output_tokens")) outTokens = u.optLong("output_tokens")
+                                    }
+                                    finish = FinishReason.STOP
+                                    sawTerminal = true
+                                }
+                                "response.incomplete" -> {
+                                    val u = obj.optJSONObject("response")?.optJSONObject("usage")
+                                    if (u != null) {
+                                        if (u.has("input_tokens")) inTokens = u.optLong("input_tokens")
+                                        if (u.has("output_tokens")) outTokens = u.optLong("output_tokens")
+                                    }
+                                    finish = FinishReason.LENGTH
+                                    sawTerminal = true
+                                }
+                                "response.failed", "error" -> {
+                                    val errObj = obj.optJSONObject("error")
+                                        ?: obj.optJSONObject("response")?.optJSONObject("error")
+                                    val errCodeStr = errObj?.optString("code").orEmpty()
+                                    val errTypeStr = errObj?.optString("type").orEmpty()
+                                    val errCode = if (
+                                        errCodeStr.contains("quota", true) ||
+                                        errTypeStr.contains("quota", true) ||
+                                        errCodeStr.contains("limit", true)
+                                    ) {
+                                        InferenceErrorCode.QUOTA_EXCEEDED
+                                    } else {
+                                        InferenceErrorCode.PROVIDER_ERROR
+                                    }
+                                    val msg = errObj?.optString("message").orEmpty().ifBlank {
+                                        if (isChatGptPlan) "ChatGPT plan request failed." else "OpenAI request failed."
+                                    }
+                                    send(InferenceEvent.Failed(InferenceError(errCode, msg)))
+                                    streamFailed = true
+                                    return@read false
+                                }
+                            }
+                            true
+                        }
+                    }
+                    if (streamFailed) earlyExit = true
                 }
-                if (streamFailed) return@channelFlow
             }
+            if (earlyExit) return@channelFlow
 
             currentCoroutineContext().ensureActive()
             if (!sawTerminal) {
@@ -261,8 +263,6 @@ class OpenAiResponsesEngine(
         } catch (t: Throwable) {
             Log.w(TAG, "OpenAI Responses request failed", t)
             send(InferenceEvent.Failed(InferenceError(InferenceErrorCode.PROVIDER_ERROR, "Couldn't reach OpenAI.")))
-        } finally {
-            cancelHandle?.dispose()
         }
     }.flowOn(Dispatchers.IO)
 
@@ -295,6 +295,35 @@ class OpenAiResponsesEngine(
                     m == "o4" || m.startsWith("o4-") ||
                     m == "gpt-5" || m.startsWith("gpt-5-") || m.startsWith("gpt-5.")
                 )
+        }
+
+        internal fun classifyChatGptAuthError(t: Throwable): InferenceError = when (t) {
+            is ChatGptAuthException -> when {
+                t.requiresReauth -> InferenceError(
+                    InferenceErrorCode.SIGN_IN_REQUIRED,
+                    t.message ?: "Sign in to ChatGPT again in Layer.",
+                )
+                t.isNetworkError -> InferenceError(
+                    InferenceErrorCode.NETWORK,
+                    t.message ?: "Couldn't reach ChatGPT — check your internet connection.",
+                )
+                t.httpCode == 429 -> InferenceError(
+                    InferenceErrorCode.RATE_LIMITED,
+                    t.message ?: "ChatGPT authentication is rate-limited — try again shortly.",
+                )
+                else -> InferenceError(
+                    InferenceErrorCode.PROVIDER_ERROR,
+                    t.message ?: "ChatGPT authentication service is temporarily unavailable.",
+                )
+            }
+            is IOException -> InferenceError(
+                InferenceErrorCode.NETWORK,
+                "Couldn't reach ChatGPT — check your internet connection.",
+            )
+            else -> InferenceError(
+                InferenceErrorCode.PROVIDER_ERROR,
+                t.message?.takeIf { it.isNotBlank() } ?: "Couldn't refresh ChatGPT session.",
+            )
         }
 
         internal fun classifyHttpError(httpCode: Int, errorBody: String, isChatGptPlan: Boolean): InferenceError {

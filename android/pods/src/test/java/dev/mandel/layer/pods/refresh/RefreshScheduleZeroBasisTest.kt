@@ -117,4 +117,49 @@ class RefreshScheduleZeroBasisTest {
         PodsShortcuts.cancelLegacyPeriodicWork { name -> cancelled += name }
         assertEquals(listOf("pods-shortcuts"), cancelled)
     }
+
+    @Test
+    fun applyWakeScheduleWhileWorkerActiveUsesAppendOrReplaceAndNeverCancelsActiveWorker() {
+        val now = 1_700_000_000_000L
+        val inputs = listOf(
+            RefreshPlanner.FeedScheduleInput(
+                feedId = "up-first",
+                archived = false,
+                lastRefreshAt = now,
+                newestReleaseAt = now - 86_400_000L,
+                nextCheckAt = now + 3_600_000L,
+                consecutiveMisses = 0,
+                medianGapHours = 24.0,
+                pubHist = DoubleArray(168),
+                pinnedExactWake = false,
+                autoRefresh = true,
+            ),
+        )
+
+        var nextPolicy: ExistingWorkPolicy? = null
+        var cancelledWhileActive = false
+        RefreshEngine.applyWakeSchedule(
+            inputs = inputs,
+            now = now,
+            cancelLegacyExactAlarm = {},
+            enqueueNextWake = { _, policy, _ -> nextPolicy = policy },
+            cancelNextWake = { cancelledWhileActive = true },
+            enqueueDailySweep = { _, _, _ -> },
+            workerActive = true,
+        )
+        assertEquals(ExistingWorkPolicy.APPEND_OR_REPLACE, nextPolicy)
+        assertTrue(!cancelledWhileActive)
+
+        // Empty feeds while worker is active must NOT cancel the currently running worker!
+        RefreshEngine.applyWakeSchedule(
+            inputs = emptyList(),
+            now = now,
+            cancelLegacyExactAlarm = {},
+            enqueueNextWake = { _, _, _ -> },
+            cancelNextWake = { cancelledWhileActive = true },
+            enqueueDailySweep = { _, _, _ -> },
+            workerActive = true,
+        )
+        assertTrue("Active RefreshWorker must not be cancelled via cancelUniqueWork", !cancelledWhileActive)
+    }
 }

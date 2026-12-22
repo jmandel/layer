@@ -266,7 +266,7 @@ private fun rememberShow(a: Actions, feedId: String): ShowDetailState? {
 }
 
 /**
- * One show: the five settings it can take from the defaults or set for itself
+ * One show: the six settings it can take from the defaults or set for itself
  * (custom ones carry a rail and a reset), its own actions, then the way to the
  * defaults themselves.
  */
@@ -374,7 +374,20 @@ private fun ThisShowContent(a: Actions, s: ShowDetailState, prefs: FeedPrefs, de
             adsScope, onReset = { set(prefs.copy(removeAds = null)) },
         )
     }
-    // 5. Playback speed: shown here, changed while listening
+    // 5. Auto-transcribe while charging (overnight, on this phone)
+    val blocked by a.c.autoTranscribeBlockedReason.collectAsState()
+    val transcribeScope = scopeOf(prefs.isAutoTranscribeCustom)
+    SettingBlock(transcribeScope) {
+        SwitchRow(
+            "Auto-transcribe while charging",
+            if (prefs.isAutoTranscribeCustom) "Custom · ${if (effective.autoTranscribe) "On" else "Off"} · Default is ${if (defaults.autoTranscribe) "On" else "Off"}"
+            else "Default · ${if (effective.autoTranscribe) "On" else "Off"}",
+            effective.autoTranscribe, { v -> set(prefs.copy(autoTranscribe = if (v == defaults.autoTranscribe) null else v)) },
+            transcribeScope, onReset = { set(prefs.copy(autoTranscribe = null)) },
+            hint = Fmt.autoTranscribeHint(effective.autoTranscribe, blocked),
+        )
+    }
+    // 6. Playback speed: shown here, changed while listening
     val speedScope = scopeOf(prefs.isPlaybackSpeedCustom)
     SettingBlock(speedScope) {
         val adjust = "Adjust from the player speed button"
@@ -485,10 +498,18 @@ private fun EpisodeDisplaySection(a: Actions, sample: Episode?, feedArt: String?
     Column(Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 8.dp)) {
         Text("Description", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
         Spacer(Modifier.height(4.dp))
+        // Same selected/unselected treatment as "Delete after playing" above, so the two
+        // segmented rows in this sheet read as one control family in light and dark.
+        val segColors = SegmentedButtonDefaults.colors(
+            activeContainerColor = MaterialTheme.colorScheme.primaryContainer,
+            activeContentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+            inactiveContainerColor = Color.Transparent,
+            inactiveContentColor = MaterialTheme.colorScheme.onSurface,
+        )
         SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
             for (n in 0..3) SegmentedButton(
                 selected = d.descriptionLines.coerceIn(0, 3) == n, onClick = { set(d.copy(descriptionLines = n)) },
-                shape = SegmentedButtonDefaults.itemShape(n, 4), icon = {},
+                shape = SegmentedButtonDefaults.itemShape(n, 4), icon = {}, colors = segColors,
             ) { Text(Fmt.descriptionLines(n), maxLines = 1, style = MaterialTheme.typography.labelMedium) }
         }
         Spacer(Modifier.height(12.dp))
@@ -557,8 +578,8 @@ private fun SettingHeader(
 @Composable
 private fun SwitchRow(
     title: String, detail: String, checked: Boolean, onChange: (Boolean) -> Unit,
-    scope: Scope = Scope.PLAIN, onReset: (() -> Unit)? = null,
-) = SettingHeader(title, detail, scope, Modifier.toggleable(value = checked, role = Role.Switch, onValueChange = onChange)) {
+    scope: Scope = Scope.PLAIN, onReset: (() -> Unit)? = null, hint: String? = null,
+) = SettingHeader(title, detail, scope, Modifier.toggleable(value = checked, role = Role.Switch, onValueChange = onChange), hint = hint) {
     if (scope == Scope.CUSTOM && onReset != null) ResetButton(title, onReset)
     Spacer(Modifier.width(4.dp))
     val scheme = MaterialTheme.colorScheme
@@ -701,6 +722,12 @@ private fun AllShowsDefaultsContent(a: Actions, sample: Episode? = null, feedArt
         SwitchRow(
             "Remove ads", Fmt.defaultsReach(reach.removeAdsFollowCount, reach.removeAdsCustomCount), defaults.removeAds,
             { on -> set { it.copy(removeAds = on) } },
+        )
+        val blocked by a.c.autoTranscribeBlockedReason.collectAsState()
+        SwitchRow(
+            "Auto-transcribe while charging", Fmt.defaultsReach(reach.autoTranscribeFollowCount, reach.autoTranscribeCustomCount),
+            defaults.autoTranscribe, { on -> a.tick(); a.c.setGlobalAutoTranscribe(on) },
+            hint = Fmt.autoTranscribeHint(defaults.autoTranscribe, blocked),
         )
         SettingHeader(
             "Playback speed", Fmt.speedReach(defaults.playbackSpeed, reach.playbackSpeedFollowCount, reach.playbackSpeedCustomCount), Scope.PLAIN,

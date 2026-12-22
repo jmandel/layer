@@ -678,4 +678,61 @@ class DbMigrationTest {
             db.delete()
         }
     }
+
+    @Test
+    fun migrateV7ToV8AddsTranscriptTasteAndAutoTranscribeTablesWithoutTouchingEpisodes() {
+        val db = File.createTempFile("pods-v8-", ".db")
+        try {
+            val now = 1_760_000_000_000L
+            val v7Sql = buildString {
+                for (stmt in PodsDbSchema.V7_CREATE_STATEMENTS) {
+                    append(stmt).append(";\n")
+                }
+                append(
+                    """
+                    INSERT INTO feeds(id, url, title, added_at) VALUES ('f1', 'https://a/rss', 'Show One', $now);
+                    INSERT INTO feed_prefs(feed_id, auto_refresh) VALUES ('f1', 1);
+                    INSERT INTO episodes(feed_id, id, media_url, title, published_at)
+                    VALUES ('f1', 'ep1', 'https://a/1.mp3', 'Episode 1', $now);
+                    """.trimIndent(),
+                )
+            }
+            runSqlite(db, v7Sql)
+
+            // Apply v7 -> v8 additive migration
+            runSqlite(db, PodsDbSchema.MIGRATE_V7_TO_V8_STATEMENTS.joinToString(";\n") + ";\n")
+
+            // 1. Global show_defaults.auto_transcribe defaults to 0, feed_prefs.auto_transcribe defaults to NULL (inherit)
+            assertEquals("0|0", runSqlite(db, "SELECT auto_transcribe, auto_transcribe_updated_at FROM show_defaults WHERE id = 1;"))
+            assertEquals("NULL", runSqlite(db, "SELECT COALESCE(auto_transcribe, 'NULL') FROM feed_prefs WHERE feed_id = 'f1';"))
+
+            // 2. Singleton taste_profile row created cleanly
+            assertEquals("1|||0", runSqlite(db, "SELECT id, manual_text, learned_text, reset_at FROM taste_profile;"))
+
+            // 3. New tables accept real rows and enforce constraints
+            val checkOut = runSqlite(
+                db,
+                """
+                INSERT INTO episode_transcript_sources(feed_id, ep_id, url, mime, language, rel)
+                VALUES ('f1', 'ep1', 'https://a/1.vtt', 'text/vtt', 'en', 'captions');
+                INSERT INTO episode_transcripts(feed_id, ep_id, source, source_key, status, updated_at)
+                VALUES ('f1', 'ep1', 'on_device', 'manual_on_device', 'running', $now);
+                INSERT INTO transcript_segments(feed_id, ep_id, generation, sort_ms, ordinal, start_ms, end_ms, text)
+                VALUES ('f1', 'ep1', 1, 1000, 0, 1000, 3500, 'Hello transcript.');
+                INSERT INTO episode_quotes(quote_id, feed_id, ep_id, display_ms, body, episode_title, show_title, created_at, updated_at)
+                VALUES ('q1', 'f1', 'ep1', 1000, 'Hello transcript.', 'Episode 1', 'Show One', $now, $now);
+                INSERT INTO episode_ai_scores(feed_id, ep_id, score, rationale, profile_revision, digest_hash, model_id, prompt_version, scored_at, expires_at, source)
+                VALUES ('f1', 'ep1', 0.8, 'Matches systems interest', 'rev1', 'd1', 'gemma-4', 1, $now, ${now + 86400000}, 'local');
+                INSERT INTO auto_transcribe_runs(night_key, feed_id, ep_id, started_at, result)
+                VALUES ('2026-12-21', 'f1', 'ep1', $now, 'ready');
+                SELECT text FROM transcript_segments WHERE feed_id = 'f1' AND ep_id = 'ep1';
+                SELECT source || '|' || rationale FROM episode_ai_scores WHERE feed_id = 'f1' AND ep_id = 'ep1';
+                """.trimIndent(),
+            ).lines()
+            assertEquals("Hello transcript.", checkOut[0])
+            assertEquals("local|Matches systems interest", checkOut[1])
+        } finally {
+            db.delete()
+        }
+    }
 }

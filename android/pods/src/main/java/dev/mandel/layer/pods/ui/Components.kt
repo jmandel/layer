@@ -432,7 +432,8 @@ fun PodsPullToRefresh(
         PullToRefreshDefaults.Indicator(
             state = state,
             isRefreshing = false,
-            modifier = Modifier.align(Alignment.TopCenter),
+            // Under a scroll-away header the circle comes out from beneath it, never behind it (§13).
+            modifier = Modifier.align(Alignment.TopCenter).padding(top = LocalScrollAwayTop.current),
         )
     }
 }

@@ -108,4 +108,48 @@ class AdCutPlanAndPlayTargetTest {
         assertFalse(PodsPlaybackService.shouldCancelPreviousStream(null, "https://cdn.example/b.mp3"))
         assertFalse(PodsPlaybackService.shouldCancelPreviousStream("", "https://cdn.example/b.mp3"))
     }
+
+    @Test
+    fun localEditMapBindingPrefersVerifiedSidecarAndRejectsUntiedStreamOrStaleMaps() {
+        val dir = java.nio.file.Files.createTempDirectory("pods-adcut-local-bind").toFile()
+        try {
+            val audioFile = java.io.File(dir, "f1_ep1.audio")
+            audioFile.writeBytes(ByteArray(4096) { 0x11 })
+            val sidecar = AdCutPlaybackEngine.sidecarFor(audioFile)
+
+            val streamMap = EditMap.of(listOf(EditMap.Span(0L, 45_000_000L, "R1", false)))
+            val localMap = EditMap.of(listOf(EditMap.Span(0L, 90_000_000L, "R1", false)))
+            val partialMap = EditMap.of(listOf(EditMap.Span(0L, 30_000_000L, "R1", true)), emptyList(), false)
+
+            // 1. Untied raw stream JSON in DB MUST be rejected for a local file
+            val rawStreamJson = streamMap.toJson()
+            assertEquals(null, AdCutPlan.extractVerifiedLocalEditMap(rawStreamJson, audioFile))
+            assertEquals(null, AdCutPlaybackEngine.resolveVerifiedLocalEditMap(audioFile, cachedEditMapJson = rawStreamJson))
+
+            // 2. Partial (isFinal=false) bound JSON MUST be rejected
+            val partialBoundJson = AdCutPlan.bindEditMapJsonToFile(partialMap.toJson(), audioFile)
+            assertEquals(null, AdCutPlan.extractVerifiedLocalEditMap(partialBoundJson, audioFile))
+
+            // 3. Verified local-bound DB JSON is accepted AND fromEditMapJson reads it transparently
+            val localBoundJson = AdCutPlan.bindEditMapJsonToFile(localMap.toJson(), audioFile)
+            assertTrue(AdCutPlan.isLocalBoundEditMapJson(localBoundJson))
+            assertFalse(AdCutPlan.isLocalBoundEditMapJson(rawStreamJson))
+            assertEquals(localMap, AdCutPlaybackEngine.resolveVerifiedLocalEditMap(audioFile, cachedEditMapJson = localBoundJson))
+            val parsedPlan = AdCutPlan.fromEditMapJson(localBoundJson, rawDurationMs = 1_000_000L)
+            assertEquals(1, parsedPlan.cuts.size)
+            assertEquals(90_000L, parsedPlan.totalCutMs)
+            assertEquals(910_000L, parsedPlan.programmeDurationMs)
+
+            // 4. Verified .adcut.json sidecar takes priority over cached DB JSON
+            val sidecarMap = EditMap.of(listOf(EditMap.Span(10_000_000L, 70_000_000L, "R2", false)))
+            sidecar.writeText(AdCutPlan.bindEditMapJsonToFile(sidecarMap.toJson(), audioFile))
+            assertEquals(sidecarMap, AdCutPlaybackEngine.resolveVerifiedLocalEditMap(audioFile, cachedEditMapJson = localBoundJson))
+
+            // 5. Replacing audio bytes (different size/mtime) invalidates BOTH old sidecar and old DB cache
+            audioFile.writeBytes(ByteArray(8192) { 0x22 })
+            assertEquals(null, AdCutPlaybackEngine.resolveVerifiedLocalEditMap(audioFile, cachedEditMapJson = localBoundJson))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
 }

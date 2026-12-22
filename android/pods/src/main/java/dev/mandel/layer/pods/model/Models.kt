@@ -36,11 +36,13 @@ enum class DownloadState(val code: Int) {
 enum class DownloadOrigin(val wire: String) {
     NONE("NONE"),
     AUTO_CACHE("AUTO_CACHE"),
+    AUTO("AUTO"),
     MANUAL("MANUAL");
 
     companion object {
         fun fromWire(v: String?): DownloadOrigin = when (v?.uppercase()) {
             "AUTO_CACHE" -> AUTO_CACHE
+            "AUTO" -> AUTO
             "MANUAL" -> MANUAL
             else -> NONE
         }
@@ -105,6 +107,7 @@ data class ShowDefaults(
     val autoDeletePolicy: AutoDeletePolicy = DEFAULT_AUTO_DELETE_POLICY,
     val removeAds: Boolean = DEFAULT_REMOVE_ADS,
     val playbackSpeed: Float = DEFAULT_PLAYBACK_SPEED,
+    val autoTranscribe: Boolean = DEFAULT_AUTO_TRANSCRIBE,
 ) {
     companion object {
         const val DEFAULT_AUTO_REFRESH = true
@@ -113,6 +116,7 @@ data class ShowDefaults(
         val DEFAULT_AUTO_DELETE_POLICY = AutoDeletePolicy.AFTER_24H
         const val DEFAULT_REMOVE_ADS = true
         const val DEFAULT_PLAYBACK_SPEED = 1.2f
+        const val DEFAULT_AUTO_TRANSCRIBE = false
         val DEFAULT = ShowDefaults()
 
         fun clampSpeed(speed: Float): Float =
@@ -130,6 +134,7 @@ data class EffectiveFeedPrefs(
     val playbackSpeed: Float,
     val userAgent: UserAgentMode,
     val pinnedExactWake: Boolean,
+    val autoTranscribe: Boolean = ShowDefaults.DEFAULT_AUTO_TRANSCRIBE,
 )
 
 data class ShowDefaultsSummary(
@@ -139,6 +144,7 @@ data class ShowDefaultsSummary(
     val autoDeleteCustomCount: Int = 0,
     val removeAdsCustomCount: Int = 0,
     val playbackSpeedCustomCount: Int = 0,
+    val autoTranscribeCustomCount: Int = 0,
     val anyCustomShowCount: Int = 0,
 ) {
     val autoRefreshFollowCount: Int get() = (totalActiveShows - autoRefreshCustomCount).coerceAtLeast(0)
@@ -146,6 +152,7 @@ data class ShowDefaultsSummary(
     val autoDeleteFollowCount: Int get() = (totalActiveShows - autoDeleteCustomCount).coerceAtLeast(0)
     val removeAdsFollowCount: Int get() = (totalActiveShows - removeAdsCustomCount).coerceAtLeast(0)
     val playbackSpeedFollowCount: Int get() = (totalActiveShows - playbackSpeedCustomCount).coerceAtLeast(0)
+    val autoTranscribeFollowCount: Int get() = (totalActiveShows - autoTranscribeCustomCount).coerceAtLeast(0)
     val fullyFollowingShowCount: Int get() = (totalActiveShows - anyCustomShowCount).coerceAtLeast(0)
 }
 
@@ -168,19 +175,22 @@ data class FeedPrefs(
     val pinnedExactWake: Boolean = false,
     val autoRefresh: Boolean? = null,
     val playbackSpeed: Float? = null,
+    val autoTranscribe: Boolean? = null,
 ) {
     val isAutoRefreshCustom: Boolean get() = autoRefresh != null
     val isAutoDownloadCustom: Boolean get() = autoDownload != null || keepCount != null
     val isAutoDeleteCustom: Boolean get() = autoDeletePolicy != null
     val isRemoveAdsCustom: Boolean get() = removeAds != null
     val isPlaybackSpeedCustom: Boolean get() = playbackSpeed != null
+    val isAutoTranscribeCustom: Boolean get() = autoTranscribe != null
 
     val customCount: Int
         get() = (if (isAutoRefreshCustom) 1 else 0) +
             (if (isAutoDownloadCustom) 1 else 0) +
             (if (isAutoDeleteCustom) 1 else 0) +
             (if (isRemoveAdsCustom) 1 else 0) +
-            (if (isPlaybackSpeedCustom) 1 else 0)
+            (if (isPlaybackSpeedCustom) 1 else 0) +
+            (if (isAutoTranscribeCustom) 1 else 0)
 
     fun resolve(defaults: ShowDefaults = ShowDefaults.DEFAULT): EffectiveFeedPrefs = EffectiveFeedPrefs(
         feedId = feedId,
@@ -192,6 +202,7 @@ data class FeedPrefs(
         playbackSpeed = ShowDefaults.clampSpeed(playbackSpeed ?: defaults.playbackSpeed),
         userAgent = userAgent,
         pinnedExactWake = pinnedExactWake,
+        autoTranscribe = autoTranscribe ?: defaults.autoTranscribe,
     )
 }
 
@@ -284,6 +295,9 @@ data class Episode(
     val isAutoCached: Boolean
         get() = downloadState == DownloadState.DOWNLOADED && downloadOrigin == DownloadOrigin.AUTO_CACHE
 
+    val isAutoDownload: Boolean
+        get() = downloadState == DownloadState.DOWNLOADED && downloadOrigin == DownloadOrigin.AUTO
+
     val isPinnedDownload: Boolean
         get() = downloadState == DownloadState.DOWNLOADED && downloadOrigin == DownloadOrigin.MANUAL
 }
@@ -295,6 +309,9 @@ data class PredictedEpisode(
     val reason: String,
     val downloadOrigin: DownloadOrigin = episode.downloadOrigin,
     val estimatedBytes: Long = 0L,
+    val aiScore: Float? = null,
+    val aiRationale: String? = null,
+    val aiSource: String? = null,
 )
 
 data class PredictiveCacheStatus(
@@ -356,6 +373,7 @@ data class PlaybackStateUi(
     val isLoading: Boolean = false,
     val statusText: String? = null,
     val positionMs: Long = 0L,
+    val rawPositionMs: Long = positionMs,
     val durationMs: Long = 0L,
     val speed: Float = ShowDefaults.DEFAULT_PLAYBACK_SPEED,
     val isSpeedCustomForShow: Boolean = false,
@@ -542,6 +560,7 @@ data class EpisodeDetailState(
     val isLoading: Boolean = false,
     val statusText: String? = null,
     val positionMs: Long = episode.positionMs,
+    val rawPositionMs: Long = positionMs,
     val durationMs: Long = episode.effectiveDurationMs,
     val showNotesLoaded: Boolean = true,
     val isFeedRefreshing: Boolean = false,
@@ -600,6 +619,7 @@ data class LibraryImportResult(
     val episodesUpdated: Int,
     val feedPrefsUpdated: Int,
     val defaultsUpdated: Boolean,
+    val quotesImported: Int = 0,
 )
 
 /** One podcast returned by the Apple Podcasts / iTunes directory search. */
@@ -635,3 +655,305 @@ sealed interface AddShowResult {
         val suggestedSearchQuery: String? = null,
     ) : AddShowResult
 }
+
+// -----------------------------------------------------------------------------
+// Transcripts, Quotes & Shared AI Taste Memory Models (Phase 2)
+// -----------------------------------------------------------------------------
+
+/** Podcasting 2.0 `<podcast:transcript>` source metadata discovered from RSS. */
+data class TranscriptSource(
+    val url: String,
+    val mime: String,
+    val language: String? = null,
+    val rel: String? = null,
+    val etag: String? = null,
+    val lastModified: String? = null,
+)
+
+/** Half-open raw-media interval `[startMs, endMs)` in milliseconds. */
+data class AudioTimeRange(
+    val startMs: Long,
+    val endMs: Long,
+) {
+    val durationMs: Long get() = (endMs - startMs).coerceAtLeast(0L)
+}
+
+enum class TranscriptStatus(val wire: String) {
+    NONE("none"),
+    FETCHING("fetching"),
+    WAITING_AUDIO("waiting_audio"),
+    QUEUED("queued"),
+    RUNNING("running"),
+    PAUSED("paused"),
+    CANCELLED("cancelled"),
+    FAILED("failed"),
+    READY("ready"),
+    ;
+
+    val isActive: Boolean
+        get() = this == FETCHING || this == WAITING_AUDIO || this == QUEUED || this == RUNNING
+
+    companion object {
+        fun fromWire(v: String?): TranscriptStatus =
+            entries.firstOrNull { it.wire == v?.lowercase() } ?: NONE
+    }
+}
+
+enum class TranscriptProvenance(val wire: String) {
+    PUBLISHER("publisher"),
+    ON_DEVICE("on_device"),
+    ;
+
+    companion object {
+        fun fromWire(v: String?): TranscriptProvenance =
+            entries.firstOrNull { it.wire == v?.lowercase() } ?: PUBLISHER
+    }
+}
+
+/** Single stored cue in raw media time (`sortMs` = raw start or paragraph index when untimed). */
+data class TranscriptCue(
+    val sortMs: Long,
+    val ordinal: Int = 0,
+    val startMs: Long? = null,
+    val endMs: Long? = null,
+    val speaker: String? = null,
+    val text: String,
+)
+
+/** Per-episode transcript header persisted in `episode_transcripts`. */
+data class EpisodeTranscriptMeta(
+    val feedId: String,
+    val epId: String,
+    val source: TranscriptProvenance,
+    val sourceKey: String,
+    val language: String? = null,
+    val modelId: String? = null,
+    val modelRevision: String? = null,
+    val mediaFingerprint: String? = null,
+    val status: TranscriptStatus = TranscriptStatus.NONE,
+    val timed: Boolean = true,
+    val durationMs: Long? = null,
+    val coveredMs: Long = 0L,
+    val coverage: List<AudioTimeRange> = emptyList(),
+    val generation: Int = 1,
+    val autoBlocked: Boolean = false,
+    val lastError: String? = null,
+    val updatedAt: Long = 0L,
+) {
+    val progressFraction: Float?
+        get() {
+            val dur = durationMs ?: return null
+            if (dur <= 0L) return null
+            return (coveredMs.toDouble() / dur.toDouble()).toFloat().coerceIn(0f, 1f)
+        }
+}
+
+/** Locally saved quote with self-contained attribution snapshot. */
+data class EpisodeQuote(
+    val quoteId: String,
+    val feedId: String,
+    val epId: String,
+    val startMs: Long? = null,
+    val endMs: Long? = null,
+    val displayMs: Long? = null,
+    val body: String,
+    val episodeTitle: String,
+    val showTitle: String,
+    val sourceKey: String? = null,
+    val createdAt: Long,
+    val updatedAt: Long,
+    val deletedAt: Long? = null,
+)
+
+/** One cue mapped into programme display coordinates within a grouped paragraph. */
+data class TranscriptDisplayCue(
+    val sortMs: Long,
+    val ordinal: Int,
+    val rawStartMs: Long?,
+    val rawEndMs: Long?,
+    val displayStartMs: Long?,
+    val text: String,
+    val startCharInParagraph: Int,
+    val endCharInParagraph: Int,
+)
+
+/** Grouped reader paragraph preserving individual cue spans for live highlight and timestamp seeks. */
+data class TranscriptParagraph(
+    val id: String,
+    val rawStartMs: Long?,
+    val rawEndMs: Long?,
+    val displayStartMs: Long?,
+    val speaker: String?,
+    val cues: List<TranscriptDisplayCue>,
+    val text: String,
+)
+
+/** Uncovered interval marker between completed non-contiguous ASR ranges. */
+data class TranscriptGap(
+    val rawStartMs: Long,
+    val rawEndMs: Long,
+    val displayStartMs: Long,
+    val displayEndMs: Long,
+)
+
+sealed interface TranscriptTimelineItem {
+    val stableKey: String
+
+    data class Paragraph(val paragraph: TranscriptParagraph) : TranscriptTimelineItem {
+        override val stableKey: String get() = "p:${paragraph.id}"
+    }
+
+    data class Gap(val gap: TranscriptGap) : TranscriptTimelineItem {
+        override val stableKey: String get() = "g:${gap.rawStartMs}:${gap.rawEndMs}"
+    }
+}
+
+enum class TranscriptLayerReadiness {
+    READY,
+    LAYER_MISSING,
+    ACCESS_REQUIRED,
+    MODEL_MISSING,
+    MODEL_DOWNLOADING,
+    UNSUPPORTED,
+}
+
+enum class TranscriptThermalBanner {
+    NONE,
+    REDUCED,
+    PAUSED,
+    CRITICAL,
+}
+
+/** Narrowly scoped per-episode reactive reader state (never stored in global Home state). */
+data class EpisodeTranscriptUi(
+    val feedId: String,
+    val epId: String,
+    val status: TranscriptStatus = TranscriptStatus.NONE,
+    val provenance: TranscriptProvenance? = null,
+    val sourceKey: String? = null,
+    val language: String? = null,
+    val timed: Boolean = true,
+    val timingReliable: Boolean = true,
+    val durationMs: Long? = null,
+    val coveredMs: Long = 0L,
+    val progressFraction: Float? = null,
+    val coverage: List<AudioTimeRange> = emptyList(),
+    val sources: List<TranscriptSource> = emptyList(),
+    val items: List<TranscriptTimelineItem> = emptyList(),
+    val previewCues: List<TranscriptCue> = emptyList(),
+    val quotes: List<EpisodeQuote> = emptyList(),
+    val layerReadiness: TranscriptLayerReadiness = TranscriptLayerReadiness.LAYER_MISSING,
+    val modelDownloadBytes: Long? = null,
+    val thermal: TranscriptThermalBanner = TranscriptThermalBanner.NONE,
+    val queuedAhead: Int? = null,
+    val downloadProgress: Float? = null,
+    val downloadedBytes: Long = 0L,
+    val totalDownloadBytes: Long = 0L,
+    val lastError: String? = null,
+    val autoBlocked: Boolean = false,
+) {
+    val hasPublisherSources: Boolean get() = sources.isNotEmpty()
+    val hasContent: Boolean get() = items.any { it is TranscriptTimelineItem.Paragraph } || previewCues.isNotEmpty()
+}
+
+/** Human-readable inspectable Taste Profile (`<= 2048` UTF-8 bytes combined). */
+data class TasteProfile(
+    val manualText: String = "",
+    val learnedText: String = "",
+    val updatedAt: Long = 0L,
+    val revision: String = "",
+    val resetAt: Long = 0L,
+    val manualUpdatedAt: Long = 0L,
+    val learnedUpdatedAt: Long = 0L,
+    val learnedFromRevision: String? = null,
+) {
+    val isEmpty: Boolean get() = manualText.isBlank() && learnedText.isBlank()
+
+    fun toMarkdown(): String = buildString {
+        append("## My rules\n\n")
+        append(manualText.trim())
+        append("\n\n## Learned preferences\n\n")
+        append(learnedText.trim())
+    }.trim()
+
+    companion object {
+        const val MAX_UTF8_BYTES = 2048
+    }
+}
+
+/** Cached episode recommendation score & rationale produced by cloud or local overnight scoring. */
+data class EpisodeAiScore(
+    val feedId: String,
+    val epId: String,
+    val score: Float,
+    val rationale: String,
+    val profileRevision: String,
+    val digestHash: String,
+    val modelId: String,
+    val promptVersion: Int,
+    val scoredAt: Long,
+    val expiresAt: Long,
+    val source: String = SOURCE_CLOUD,
+) {
+    val mediaId: String get() = "$feedId.$epId"
+
+    companion object {
+        const val SOURCE_CLOUD = "cloud"
+        const val SOURCE_LOCAL = "local"
+    }
+}
+
+data class TasteRouteInfo(
+    val layerAvailable: Boolean = false,
+    val localAvailable: Boolean = false,
+    val localGranted: Boolean = false,
+    val cloudAvailable: Boolean = false,
+    val cloudGranted: Boolean = false,
+    val providerLabel: String? = null,
+    val modelId: String? = null,
+    val displayName: String? = null,
+    val includedInPlan: Boolean = false,
+)
+
+enum class TastePreviewKind {
+    PROFILE_UPDATE,
+    SCORE_RECOMMENDATIONS,
+}
+
+data class TastePayloadPreview(
+    val kind: TastePreviewKind,
+    val prompt: String,
+    val providerLabel: String,
+    val modelId: String,
+    val episodeCount: Int,
+    val includeExcerpts: Boolean,
+    val estimatedInputTokens: Int,
+    val estimatedOutputTokens: Int,
+    val costDescription: String,
+    val isLocal: Boolean = false,
+)
+
+data class TasteProfileProposal(
+    val proposedLearnedText: String,
+    val baseRevision: String,
+    val generatedAt: Long,
+    val modelId: String,
+    val providerLabel: String,
+    val costDescription: String?,
+)
+
+data class TasteProfileUi(
+    val profile: TasteProfile = TasteProfile(),
+    val cloudEnabled: Boolean = false,
+    val includeTranscriptExcerpts: Boolean = false,
+    val route: TasteRouteInfo = TasteRouteInfo(),
+    val isGeneratingProfile: Boolean = false,
+    val isRefreshingScores: Boolean = false,
+    val proposal: TasteProfileProposal? = null,
+    val lastRefreshAt: Long = 0L,
+    val lastProviderLabel: String? = null,
+    val lastCostLabel: String? = null,
+    val lastError: String? = null,
+    val scoredCount: Int = 0,
+    val hasPendingRankingUpdate: Boolean = false,
+)

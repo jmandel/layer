@@ -101,6 +101,47 @@ class PodsLocalPrefs(context: Context) {
                 .apply()
         }
 
+    // Device-local AI / Taste preferences (never synced via Layer KV per privacy policy)
+    var tasteCloudEnabled: Boolean
+        get() = sp.getBoolean(KEY_TASTE_CLOUD_ENABLED, false)
+        set(value) { sp.edit().putBoolean(KEY_TASTE_CLOUD_ENABLED, value).apply() }
+
+    var tasteIncludeExcerpts: Boolean
+        get() = sp.getBoolean(KEY_TASTE_INCLUDE_EXCERPTS, false)
+        set(value) { sp.edit().putBoolean(KEY_TASTE_INCLUDE_EXCERPTS, value).apply() }
+
+    var tasteApprovedRouteKey: String?
+        get() = sp.getString(KEY_TASTE_APPROVED_ROUTE, null)?.takeIf { it.isNotBlank() }
+        set(value) {
+            if (value.isNullOrBlank()) sp.edit().remove(KEY_TASTE_APPROVED_ROUTE).apply()
+            else sp.edit().putString(KEY_TASTE_APPROVED_ROUTE, value).apply()
+        }
+
+    var tasteLastRefreshAtMs: Long
+        get() = sp.getLong(KEY_TASTE_LAST_REFRESH_AT, 0L)
+        set(value) { sp.edit().putLong(KEY_TASTE_LAST_REFRESH_AT, value.coerceAtLeast(0L)).apply() }
+
+    var tasteLastProviderLabel: String?
+        get() = sp.getString(KEY_TASTE_LAST_PROVIDER, null)?.takeIf { it.isNotBlank() }
+        set(value) {
+            if (value.isNullOrBlank()) sp.edit().remove(KEY_TASTE_LAST_PROVIDER).apply()
+            else sp.edit().putString(KEY_TASTE_LAST_PROVIDER, value).apply()
+        }
+
+    var tasteLastCostLabel: String?
+        get() = sp.getString(KEY_TASTE_LAST_COST, null)?.takeIf { it.isNotBlank() }
+        set(value) {
+            if (value.isNullOrBlank()) sp.edit().remove(KEY_TASTE_LAST_COST).apply()
+            else sp.edit().putString(KEY_TASTE_LAST_COST, value).apply()
+        }
+
+    var autoTranscribeBlockedReason: String?
+        get() = sp.getString(KEY_AUTO_TRANSCRIBE_BLOCKED, null)?.takeIf { it.isNotBlank() }
+        set(value) {
+            if (value.isNullOrBlank()) sp.edit().remove(KEY_AUTO_TRANSCRIBE_BLOCKED).apply()
+            else sp.edit().putString(KEY_AUTO_TRANSCRIBE_BLOCKED, value).apply()
+        }
+
     companion object {
         private const val PREFS_NAME = "pods_local_prefs"
         private const val KEY_FEED_SORT = "feed_sort_mode"
@@ -121,6 +162,13 @@ class PodsLocalPrefs(context: Context) {
         private const val KEY_EP_SHOW_NUMBER = "ep_display_show_number"
         private const val KEY_EP_SHOW_FILE_SIZE = "ep_display_show_file_size"
         private const val KEY_EP_SHOW_AD_CUTS = "ep_display_show_ad_cuts"
+        private const val KEY_TASTE_CLOUD_ENABLED = "taste_cloud_enabled"
+        private const val KEY_TASTE_INCLUDE_EXCERPTS = "taste_include_excerpts"
+        private const val KEY_TASTE_APPROVED_ROUTE = "taste_approved_route"
+        private const val KEY_TASTE_LAST_REFRESH_AT = "taste_last_refresh_at"
+        private const val KEY_TASTE_LAST_PROVIDER = "taste_last_provider"
+        private const val KEY_TASTE_LAST_COST = "taste_last_cost"
+        private const val KEY_AUTO_TRANSCRIBE_BLOCKED = "auto_transcribe_blocked"
         const val MIN_BUDGET_BYTES: Long = 256L * 1024L * 1024L // 256 MiB floor
     }
 }

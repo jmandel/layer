@@ -12,10 +12,13 @@ import java.util.concurrent.TimeUnit
  * content://dev.mandel.layer.provider. Only apps signed with the same key hold
  * the dev.mandel.layer.ACCESS permission. Methods (arg = "coll/id" or "coll"):
  *
- *   get     arg coll/id          → "json": record as JSON object, absent if none
- *   ids     arg coll             → "json": JSON array of record IDs
- *   list    arg coll             → "json": JSON object {id: record} for the collection
- *   set     arg coll/id, "json"  → write fields (JSON object); pushed ~5 s later
+ *   get       arg coll/id          → "json": record as JSON object, absent if none
+ *   ids       arg coll             → "json": JSON array of record IDs
+ *   list      arg coll             → "json": JSON object {id: record} for the collection
+ *   list_page arg coll, extras "afterId" (optional), "maxBytes" (optional, default 256 KiB)
+ *                                  → "json": JSON object {id: record} sorted by id,
+ *                                     "hasMore": boolean, "nextAfterId": last id when hasMore
+ *   set       arg coll/id, "json"  → write fields (JSON object); pushed ~5 s later
  *   delete  arg coll/id
  *   batch   extras "json"        → JSON array of {coll, id, fields} or {coll, id, delete: true},
  *                                   applied as one change (one segment, one push)
@@ -92,6 +95,24 @@ class LayerProvider : ContentProvider() {
                     }
                     out.putString("json", all.toString())
                     acl.record(who, coll, "read", all.length().toLong(), false)
+                }
+                "list_page" -> {
+                    val coll = visible(who, arg)
+                    val afterId = extras?.getString("afterId")?.takeIf { it.isNotEmpty() }
+                    val requestedMax = extras?.getInt("maxBytes", DEFAULT_LIST_PAGE_BYTES) ?: DEFAULT_LIST_PAGE_BYTES
+                    val maxBytes = requestedMax.coerceIn(1, MAX_LIST_PAGE_BYTES)
+                    val ids = org.json.JSONArray(acl.filterIDs(who, coll, node.iDs(coll)))
+                    val idList = ArrayList<String>(ids.length()).apply {
+                        for (i in 0 until ids.length()) add(ids.getString(i))
+                    }
+                    val page = buildListPage(idList, afterId, maxBytes) { id ->
+                        node.get(coll, id).takeIf { it.isNotEmpty() }
+                            ?.let { acl.filterRecord(who, coll, id, it) }?.takeIf { it.isNotEmpty() }
+                    }
+                    out.putString("json", page.records.toString())
+                    out.putBoolean("hasMore", page.hasMore)
+                    page.nextAfterId?.let { out.putString("nextAfterId", it) }
+                    acl.record(who, coll, "read", page.records.length().toLong(), false)
                 }
                 "set" -> {
                     val (cleanArg, querySyncHint) = SyncFlushPolicy.stripSyncQuery(arg)
@@ -209,4 +230,45 @@ class LayerProvider : ContentProvider() {
     override fun insert(uri: Uri, values: ContentValues?): Uri? = null
     override fun delete(uri: Uri, s: String?, a: Array<out String>?) = 0
     override fun update(uri: Uri, v: ContentValues?, s: String?, a: Array<out String>?) = 0
+
+    internal data class PagedListResult(
+        val records: org.json.JSONObject,
+        val hasMore: Boolean,
+        val nextAfterId: String?,
+    )
+
+    companion object {
+        internal const val DEFAULT_LIST_PAGE_BYTES = 256 * 1024
+        internal const val MAX_LIST_PAGE_BYTES = 384 * 1024
+
+        internal fun buildListPage(
+            ids: List<String>,
+            afterId: String?,
+            maxBytes: Int,
+            readFilteredJson: (String) -> String?,
+        ): PagedListResult {
+            val sorted = ids.sorted()
+            val records = org.json.JSONObject()
+            var approxBytes = 2 // "{}"
+            var lastId: String? = null
+            var hasMore = false
+            for (id in sorted) {
+                if (afterId != null && id <= afterId) continue
+                val recJson = readFilteredJson(id) ?: continue
+                val entryBytes = id.toByteArray(Charsets.UTF_8).size + recJson.toByteArray(Charsets.UTF_8).size + 6
+                if (records.length() > 0 && approxBytes + entryBytes > maxBytes) {
+                    hasMore = true
+                    break
+                }
+                records.put(id, org.json.JSONObject(recJson))
+                approxBytes += entryBytes
+                lastId = id
+            }
+            return PagedListResult(
+                records = records,
+                hasMore = hasMore,
+                nextAfterId = if (hasMore) lastId else null,
+            )
+        }
+    }
 }

@@ -7,6 +7,16 @@ import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.semantics.Role
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
@@ -116,6 +126,15 @@ fun ShowScreen(a: Actions, feedId: String, bottom: PaddingValues, showBack: Bool
     }
     var searchOpen by rememberSaveable(feedId) { mutableStateOf(false) }
     var searchQuery by rememberSaveable(feedId) { mutableStateOf("") }
+    var searchFocused by remember(feedId) { mutableStateOf(false) }
+    // Combinable status filters (Unplayed · In progress · Played) narrowed by Downloaded; kept per show.
+    var filterNames by rememberSaveable(feedId) { mutableStateOf(listOf<String>()) }
+    val filters = remember(filterNames) { filterNames.mapNotNull { n -> EpisodeFilter.entries.firstOrNull { it.name == n } }.toSet() }
+    val toggleFilter = { f: EpisodeFilter ->
+        a.tick()
+        filterNames = if (f.name in filterNames) filterNames - f.name else filterNames + f.name
+    }
+    val clearFilters = { a.tick(); filterNames = emptyList() }
     val searchFocusRequester = remember { FocusRequester() }
     val focusManager = LocalFocusManager.current
     val closeSearch = {
@@ -166,62 +185,91 @@ fun ShowScreen(a: Actions, feedId: String, bottom: PaddingValues, showBack: Bool
     // Off-main real-time filtering across ALL episodes in this feed (zero main-thread jank, and zero
     // 1-frame produceState lag when searchQuery is blank).
     val allEpisodes = s?.episodes.orEmpty()
-    val searchMatches by produceState(initialValue = allEpisodes, allEpisodes, searchQuery, minute) {
-        if (searchQuery.isNotBlank()) {
+    val narrowing = searchQuery.isNotBlank() || filters.isNotEmpty()
+    val searchMatches by produceState(initialValue = allEpisodes, allEpisodes, searchQuery, filters, minute) {
+        if (narrowing) {
             value = withContext(Dispatchers.Default) {
-                Fmt.filterShowEpisodes(allEpisodes, searchQuery, now = minute)
+                val byStatus = Fmt.filterEpisodes(allEpisodes, filters)
+                if (searchQuery.isBlank()) byStatus else Fmt.filterShowEpisodes(byStatus, searchQuery, now = minute)
             }
         }
     }
-    val filteredEpisodes = if (searchQuery.isBlank()) allEpisodes else searchMatches
+    val filteredEpisodes = if (!narrowing) allEpisodes else searchMatches
 
-    Column(Modifier.fillMaxSize()) {
-        ShowHeader(
-            a = a,
-            s = s,
-            feedId = feedId,
-            searchOpen = searchOpen,
-            showBack = showBack,
-            onToggleSearch = {
-                if (searchOpen) closeSearch() else searchOpen = true
-            },
-        )
-        AnimatedVisibility(
-            visible = searchOpen && s != null,
-            enter = expandVertically() + fadeIn(),
-            exit = shrinkVertically() + fadeOut(),
-        ) {
-            ShowSearchBar(
-                showTitle = s?.feed?.title.orEmpty(),
-                query = searchQuery,
-                matchCount = filteredEpisodes.size,
-                totalCount = if (s?.episodesLoaded == true) allEpisodes.size else 0,
-                focusRequester = searchFocusRequester,
-                onChange = { searchQuery = it },
-                onClearOrClose = {
-                    if (searchQuery.isNotEmpty()) searchQuery = "" else closeSearch()
+    val listState = rememberLazyListState()
+    val chrome = rememberScrollAwayChrome(
+        // Typing or holding a query keeps the search in place (§13); filters alone scroll away with the header.
+        pinned = searchOpen && (searchFocused || searchQuery.isNotEmpty()),
+        list = listState.scrollPosition(),
+    )
+    val bannerError = if (s == null || !s.effectivePrefs.autoRefresh || s.episodes.isEmpty() || s.isRefreshing) {
+        null
+    } else {
+        Fmt.showError(s.lastFetchError)
+    }
+    var lastBanner by remember(feedId) { mutableStateOf<ShowErrorUi?>(null) }
+    if (bannerError != null) lastBanner = bannerError
+
+    // The status bar keeps its own band; header, search, filters and banner slide away beneath it.
+    Column(Modifier.fillMaxSize().statusBarsPadding()) { ScrollAwayLayout(
+        chrome, Modifier.fillMaxWidth().weight(1f),
+        header = { Column(Modifier.fillMaxWidth()) {
+            ShowHeader(
+                a = a,
+                s = s,
+                feedId = feedId,
+                searchOpen = searchOpen,
+                filtering = filters.isNotEmpty(),
+                showBack = showBack,
+                onToggleSearch = {
+                    if (searchOpen) closeSearch() else searchOpen = true
                 },
             )
-        }
+            AnimatedVisibility(
+                visible = searchOpen && s != null,
+                enter = expandVertically() + fadeIn(),
+                exit = shrinkVertically() + fadeOut(),
+            ) {
+                ShowSearchBar(
+                    showTitle = s?.feed?.title.orEmpty(),
+                    query = searchQuery,
+                    matchCount = filteredEpisodes.size,
+                    totalCount = if (s?.episodesLoaded == true) allEpisodes.size else 0,
+                    focusRequester = searchFocusRequester,
+                    filters = filters,
+                    onToggleFilter = toggleFilter,
+                    onFocus = { searchFocused = it },
+                    onChange = { searchQuery = it },
+                    onClearOrClose = {
+                        if (searchQuery.isNotEmpty()) searchQuery = "" else closeSearch()
+                    },
+                )
+            }
+            // Search closed but a filter still on: one quiet pill says so, with a 1-tap Clear. Nothing at rest otherwise.
+            AnimatedVisibility(
+                visible = !searchOpen && filters.isNotEmpty() && s != null,
+                enter = expandVertically() + fadeIn(),
+                exit = shrinkVertically() + fadeOut(),
+            ) {
+                ActiveFilterPill(
+                    text = Fmt.filterSummary(filters, filteredEpisodes.size),
+                    onOpen = { searchOpen = true },
+                    onClear = clearFilters,
+                )
+            }
+            AnimatedVisibility(bannerError != null, enter = expandVertically() + fadeIn(), exit = shrinkVertically() + fadeOut()) {
+                lastBanner?.let { ErrorBanner(it, onRetry = refresh, onPause = pauseUpdates) }
+            }
+        } },
         // One indicator per fact: show the 2 dp hairline while refreshing OR while hydrating full
         // SQLite episodes over a partial peekShow stub (never mistake 1-3 cached episodes for a complete feed!).
-        Hairline(active = (s?.isRefreshing == true || s?.episodesLoaded == false) && body == ShowBody.LIST, fraction = null)
+        edge = { Hairline(active = (s?.isRefreshing == true || s?.episodesLoaded == false) && body == ShowBody.LIST, fraction = null) },
+    ) { top ->
         if (s == null) {
-            PaneState("Loading show…", "", Modifier.fillMaxWidth().weight(1f), spinner = true)
-            return@Column
-        }
-        val bannerError = if (!s.effectivePrefs.autoRefresh || s.episodes.isEmpty() || s.isRefreshing) {
-            null
-        } else {
-            Fmt.showError(s.lastFetchError)
-        }
-        var lastBanner by remember(feedId) { mutableStateOf<ShowErrorUi?>(null) }
-        if (bannerError != null) lastBanner = bannerError
-        AnimatedVisibility(bannerError != null, enter = expandVertically() + fadeIn(), exit = shrinkVertically() + fadeOut()) {
-            lastBanner?.let { ErrorBanner(it, onRetry = refresh, onPause = pauseUpdates) }
+            PaneState("Loading show…", "", Modifier.fillMaxSize().padding(top = top), spinner = true)
+            return@ScrollAwayLayout
         }
         val selecting = vm.selecting && vm.selectionFeed == feedId
-        val listState = rememberLazyListState()
         // Keep the top anchored when hydrating full SQLite episodes around a partial peekShow stub.
         val firstEpisodeId = filteredEpisodes.firstOrNull()?.id
         DisposableEffect(firstEpisodeId) {
@@ -230,20 +278,28 @@ fun ShowScreen(a: Actions, feedId: String, bottom: PaddingValues, showBack: Bool
             }
             onDispose {}
         }
-        LaunchedEffect(searchQuery) {
-            if (searchOpen) listState.scrollToItem(0)
+        // A changed query or filter starts from the top; coming back to the page keeps its place (§3).
+        var narrowedBy by remember(feedId) { mutableStateOf(searchQuery to filters) }
+        LaunchedEffect(searchQuery, filters) {
+            if (narrowedBy != (searchQuery to filters)) { narrowedBy = searchQuery to filters; listState.scrollToItem(0) }
         }
+        val padding = PaddingValues(top = top, bottom = bottom.calculateBottomPadding())
         PodsPullToRefresh(refreshing = s.isRefreshing, onRefresh = refresh) {
-            val isFiltering = searchOpen && searchQuery.isNotBlank()
-            LazyColumn(state = listState, contentPadding = bottom, modifier = Modifier.fillMaxSize()) {
+            val isFiltering = (searchOpen && searchQuery.isNotBlank()) || filters.isNotEmpty()
+            LazyColumn(state = listState, contentPadding = padding, modifier = Modifier.fillMaxSize()) {
                 when {
-                    isFiltering && s.episodesLoaded && filteredEpisodes.isEmpty() -> item(key = "no-match", contentType = "state") {
+                    isFiltering && s.episodesLoaded && filteredEpisodes.isEmpty() && allEpisodes.isNotEmpty() -> item(key = "no-match", contentType = "state") {
+                        val q = searchQuery.trim().takeIf { searchOpen && it.isNotEmpty() }
                         PaneState(
                             title = "No matching episodes",
-                            subtitle = "Nothing in ${s.feed.title} matches \"${searchQuery.trim()}\"",
+                            subtitle = when {
+                                q != null && filters.isNotEmpty() -> "No ${Fmt.filterPhrase(filters)} episodes match \"$q\""
+                                q != null -> "Nothing in ${s.feed.title} matches \"$q\""
+                                else -> "No ${Fmt.filterPhrase(filters)} episodes in ${s.feed.title}"
+                            },
                             modifier = Modifier.fillMaxWidth().fillParentMaxHeight(0.55f),
-                            action = "Clear search",
-                            onAction = { searchQuery = "" },
+                            action = if (filters.isNotEmpty()) "Clear filters" else "Clear search",
+                            onAction = { if (filters.isNotEmpty()) clearFilters() else searchQuery = "" },
                         )
                     }
                     body == ShowBody.LIST || body == null -> {}
@@ -293,7 +349,7 @@ fun ShowScreen(a: Actions, feedId: String, bottom: PaddingValues, showBack: Bool
                 }
             }
         }
-    }
+    } }
 }
 
 @Composable
@@ -303,15 +359,18 @@ private fun ShowSearchBar(
     matchCount: Int,
     totalCount: Int,
     focusRequester: FocusRequester,
+    filters: Set<EpisodeFilter>,
+    onToggleFilter: (EpisodeFilter) -> Unit,
+    onFocus: (Boolean) -> Unit,
     onChange: (String) -> Unit,
     onClearOrClose: () -> Unit,
 ) {
     val focusManager = LocalFocusManager.current
-    Column(Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, bottom = 6.dp)) {
+    Column(Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, bottom = 2.dp)) {
         TextField(
             value = query,
             onValueChange = onChange,
-            modifier = Modifier.fillMaxWidth().focusRequester(focusRequester),
+            modifier = Modifier.fillMaxWidth().focusRequester(focusRequester).onFocusChanged { onFocus(it.isFocused) },
             placeholder = {
                 Text(
                     text = if (showTitle.isNotBlank()) "Search $showTitle" else "Search episodes",
@@ -338,14 +397,57 @@ private fun ShowSearchBar(
             ),
             keyboardActions = KeyboardActions(onSearch = { focusManager.clearFocus() }),
         )
-        if (query.isNotBlank() && totalCount > 0) {
+        // Status filters live with search (no permanent row at rest); each chip has a 48 dp target.
+        Row(
+            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            for (f in EpisodeFilter.entries) {
+                val on = f in filters
+                FilterChip(
+                    selected = on, onClick = { onToggleFilter(f) }, label = { Text(f.label) },
+                    leadingIcon = if (on) ({ PodsIcon(PodsIcons.Check, null, Modifier.size(FilterChipDefaults.IconSize)) }) else null,
+                    modifier = Modifier.minimumInteractiveComponentSize(),
+                )
+            }
+        }
+        if ((query.isNotBlank() || filters.isNotEmpty()) && totalCount > 0) {
             Text(
                 text = "${Fmt.count(matchCount)} of ${Fmt.count(totalCount)}",
                 style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(start = 16.dp, top = 4.dp),
+                modifier = Modifier.padding(start = 16.dp, bottom = 4.dp),
             )
         }
+    }
+}
+
+/** The one trace of an active filter while search is closed: what's on and how many, tap to edit, ✕ to clear. */
+@Composable
+private fun ActiveFilterPill(text: String, onOpen: () -> Unit, onClear: () -> Unit) = Row(
+    Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp, bottom = 4.dp),
+    verticalAlignment = Alignment.CenterVertically,
+) {
+    Row(
+        Modifier.weight(1f, fill = false).heightIn(min = 48.dp).clip(RoundedCornerShape(24.dp))
+            .clickable(role = Role.Button, onClickLabel = "Change filters", onClick = onOpen),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Row(
+            Modifier.height(36.dp).clip(RoundedCornerShape(18.dp)).background(MaterialTheme.colorScheme.secondaryContainer)
+                .padding(start = 10.dp, end = 14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            PodsIcon(PodsIcons.Filter, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSecondaryContainer)
+            Spacer(Modifier.width(6.dp))
+            Text(
+                text, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSecondaryContainer,
+                maxLines = 1, overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+    IconButton(onClick = onClear, modifier = Modifier.size(48.dp)) {
+        PodsIcon(PodsIcons.Clear, "Clear filters", tint = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
 
@@ -421,6 +523,7 @@ private fun ShowHeader(
     s: ShowDetailState?,
     feedId: String,
     searchOpen: Boolean,
+    filtering: Boolean,
     showBack: Boolean,
     onToggleSearch: () -> Unit,
 ) = BoxWithConstraints(Modifier.fillMaxWidth()) {
@@ -434,7 +537,7 @@ private fun ShowHeader(
         else -> 56.dp
     }
     Row(
-        Modifier.fillMaxWidth().statusBarsPadding().padding(start = if (showBack) 4.dp else 16.dp, end = 4.dp, top = 4.dp, bottom = 8.dp),
+        Modifier.fillMaxWidth().padding(start = if (showBack) 4.dp else 16.dp, end = 4.dp, top = 4.dp, bottom = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         if (showBack) IconButton(onClick = { if (searchOpen && !selecting) onToggleSearch() else vm.back() }) {
@@ -468,8 +571,8 @@ private fun ShowHeader(
             IconButton(onClick = onToggleSearch) {
                 PodsIcon(
                     icon = PodsIcons.Search,
-                    contentDescription = if (searchOpen) "Close episode search" else "Search episodes",
-                    tint = if (searchOpen) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                    contentDescription = if (searchOpen) "Close search and filters" else "Search and filter episodes",
+                    tint = if (searchOpen || filtering) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
                 )
             }
             IconButton(onClick = { a.showSettings(feedId) }) { PodsIcon(PodsIcons.Tune, "Show and episode display settings") }

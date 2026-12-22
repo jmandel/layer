@@ -70,6 +70,15 @@ internal object PodsIcons {
     @DrawableRes val Tune = R.drawable.ic_pods_tune
     @DrawableRes val Unarchive = R.drawable.ic_pods_unarchive
     @DrawableRes val ViewList = R.drawable.ic_pods_view_list
+
+    // Phase 2: transcripts, quotes, filters and the taste profile.
+    @DrawableRes val Copy = LayerIcons.Copy
+    @DrawableRes val Edit = LayerIcons.Edit
+    @DrawableRes val Filter = LayerIcons.Filter
+    @DrawableRes val More = LayerIcons.More
+    @DrawableRes val Quote = R.drawable.ic_pods_quote
+    @DrawableRes val Taste = R.drawable.ic_pods_taste
+    @DrawableRes val Transcript = R.drawable.ic_pods_transcript
 }
 
 @Composable

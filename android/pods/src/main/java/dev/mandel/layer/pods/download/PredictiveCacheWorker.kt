@@ -218,9 +218,15 @@ class PredictiveCacheManager(
                 val currentBudget = prefs.predictiveCacheBudgetBytes
                 if (currentAutoBytes >= currentBudget) break
 
-                // Re-verify episode wasn't manually downloaded/pinned or played concurrently
+                // Re-verify episode wasn't manually/auto downloaded or played concurrently
                 val fresh = repo.getEpisode(pred.feed.id, pred.episode.id) ?: continue
-                if (fresh.played || fresh.downloadOrigin == DownloadOrigin.MANUAL || fresh.downloadState == DownloadState.DOWNLOADED) {
+                if (fresh.played ||
+                    fresh.downloadOrigin == DownloadOrigin.MANUAL ||
+                    fresh.downloadOrigin == DownloadOrigin.AUTO ||
+                    fresh.downloadState == DownloadState.DOWNLOADED ||
+                    fresh.downloadState == DownloadState.DOWNLOADING ||
+                    fresh.downloadState == DownloadState.QUEUED
+                ) {
                     continue
                 }
 
@@ -260,9 +266,9 @@ class PredictiveCacheManager(
     private fun evictSingleAutoEntry(entry: CachePlanner.CachedEntry) {
         // Never evict the episode actively loaded by ExoPlayer (M10)
         if (PodsPlaybackService.instance?.currentLoadedMediaId() == Keys.queueId(entry.feedId, entry.episodeId)) return
-        // Double-check origin in SQLite right before deleting so a concurrent pinDownload() is never overwritten
+        // Double-check origin in SQLite right before deleting so a concurrent manual/auto download is never evicted
         val fresh = repo.getEpisode(entry.feedId, entry.episodeId)
-        if (fresh != null && fresh.downloadOrigin == DownloadOrigin.MANUAL) return
+        if (fresh != null && fresh.downloadOrigin != DownloadOrigin.AUTO_CACHE) return
         downloader.deleteFilesFor(entry.feedId, entry.episodeId, entry.localPath)
         repo.updateDownloadState(
             feedId = entry.feedId,

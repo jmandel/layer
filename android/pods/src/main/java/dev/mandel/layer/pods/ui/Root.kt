@@ -284,6 +284,7 @@ fun PodsRoot(act: MainActivity) {
         is Overlay.SettingsPage -> SettingsSheets(a)
         is Overlay.AddShow -> AddShowSheet(a, o)
         is Overlay.ConfirmDownload -> ConfirmDownloadDialog(a, o)
+        Overlay.TasteProfile -> TasteProfileSheet(a)
     }
 }
 

@@ -6,9 +6,10 @@ import android.util.Log
 import dev.mandel.layer.client.inference.Provider
 import dev.mandel.layer.inference.CloudAccount
 import dev.mandel.layer.inference.InferenceStore
+import dev.mandel.layer.inference.awaitResponse
+import dev.mandel.layer.inference.withImmediateCancelHook
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
@@ -44,6 +45,19 @@ data class ChatGptSessionData(
 )
 
 /**
+ * Typed error from [ChatGptAuth] distinguishing genuine OAuth rejection / missing credentials
+ * ([requiresReauth] == true) from transient network, rate-limit, or 5xx auth-server errors.
+ */
+class ChatGptAuthException(
+    val requiresReauth: Boolean,
+    message: String,
+    val httpCode: Int? = null,
+    val oauthError: String? = null,
+    val isNetworkError: Boolean = false,
+    cause: Throwable? = null,
+) : IllegalStateException(message, cause)
+
+/**
  * Official OpenAI "Sign in with ChatGPT" (SIWC) OAuth PKCE flow for open-source / local personal tools
  * (`developers.openai.com/siwc/token-sharing-open-source`):
  * - Uses dynamic client registration (`client_id=dynamic_agent_client`) + persistent `ext_agent_host_id`.
@@ -58,6 +72,7 @@ class ChatGptAuth(
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(25, TimeUnit.SECONDS)
         .build(),
+    private val tokenUrl: String = TOKEN_URL,
 ) {
     private val refreshLock = Mutex()
 
@@ -88,9 +103,6 @@ class ChatGptAuth(
         } catch (t: Throwable) {
             return@withContext Result.failure(t)
         }
-        val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
-            if (cause != null) runCatching { server.close() }
-        }
 
         try {
             val port = server.localPort
@@ -111,7 +123,9 @@ class ChatGptAuth(
                 .build()
 
             onLaunchBrowser(authUri)
-            val callbackParams = acceptLoopbackCallback(server, expectedState = state)
+            val callbackParams = withImmediateCancelHook(onCancel = { runCatching { server.close() } }) {
+                acceptLoopbackCallback(server, expectedState = state)
+            }
             val error = callbackParams["error"]
             if (!error.isNullOrBlank()) {
                 val desc = callbackParams["error_description"].orEmpty()
@@ -144,7 +158,6 @@ class ChatGptAuth(
         } catch (t: Throwable) {
             Result.failure(t)
         } finally {
-            cancelHandle?.dispose()
             runCatching { server.close() }
         }
     }
@@ -158,14 +171,20 @@ class ChatGptAuth(
             try {
                 val token = withCrossProcessRefreshLock {
                     val acc = store.getAccount(InferenceStore.ACCOUNT_CHATGPT)
-                        ?: throw IllegalStateException("Not signed in to ChatGPT.")
+                        ?: throw ChatGptAuthException(
+                            requiresReauth = true,
+                            message = "Not signed in to ChatGPT.",
+                        )
                     val session = decodeSession(acc.secret)
                     val now = System.currentTimeMillis()
                     if (session.accessToken.isNotBlank() && now < session.expiresAtMs - 120_000L) {
                         return@withCrossProcessRefreshLock session.accessToken
                     }
                     if (session.refreshToken.isBlank()) {
-                        throw IllegalStateException("ChatGPT session expired — sign in again in Layer.")
+                        throw ChatGptAuthException(
+                            requiresReauth = true,
+                            message = "ChatGPT session expired — sign in again in Layer.",
+                        )
                     }
                     val refreshed = refreshToken(session)
                     persistRefreshedSession(acc, session, refreshed).accessToken
@@ -207,74 +226,87 @@ class ChatGptAuth(
             .add("redirect_uri", redirectUri)
             .add("resource", RESOURCE_API)
             .build()
-        val req = Request.Builder().url(TOKEN_URL).post(form).build()
+        val req = Request.Builder().url(tokenUrl).post(form).build()
         val call = http.newCall(req)
-        val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
-            if (cause != null) call.cancel()
-        }
         try {
             currentCoroutineContext().ensureActive()
-            call.execute().use { res ->
-                val raw = res.body?.string().orEmpty()
-                if (!res.isSuccessful) {
-                    Log.w(TAG, "ChatGPT token exchange HTTP ${res.code}")
-                    throw IllegalStateException("ChatGPT sign-in failed (HTTP ${res.code}).")
+            return call.awaitResponse().use { res ->
+                withImmediateCancelHook(onCancel = {
+                    call.cancel()
+                    runCatching { res.close() }
+                }) {
+                    val raw = res.body?.string().orEmpty()
+                    if (!res.isSuccessful) {
+                        Log.w(TAG, "ChatGPT token exchange HTTP ${res.code}")
+                        throw IllegalStateException("ChatGPT sign-in failed (HTTP ${res.code}).")
+                    }
+                    parseTokenResponse(
+                        o = JSONObject(raw),
+                        fallbackClientId = clientId,
+                        fallbackRefresh = "",
+                        fallbackEmail = null,
+                        fallbackScopes = "",
+                        expectedNonce = expectedNonce,
+                    )
                 }
-                return parseTokenResponse(
-                    o = JSONObject(raw),
-                    fallbackClientId = clientId,
-                    fallbackRefresh = "",
-                    fallbackEmail = null,
-                    fallbackScopes = "",
-                    expectedNonce = expectedNonce,
-                )
             }
+        } catch (ce: CancellationException) {
+            call.cancel()
+            throw ce
         } catch (io: IOException) {
             if (call.isCanceled() || !currentCoroutineContext().isActive) {
                 throw CancellationException("ChatGPT token exchange cancelled", io)
             }
             throw io
-        } finally {
-            cancelHandle?.dispose()
         }
     }
 
-    private suspend fun refreshToken(cur: ChatGptSessionData): ChatGptSessionData {
+    internal suspend fun refreshToken(cur: ChatGptSessionData): ChatGptSessionData {
         val form = FormBody.Builder()
             .add("grant_type", "refresh_token")
             .add("client_id", cur.clientId)
             .add("refresh_token", cur.refreshToken)
             .add("resource", RESOURCE_API)
             .build()
-        val req = Request.Builder().url(TOKEN_URL).post(form).build()
+        val req = Request.Builder().url(tokenUrl).post(form).build()
         val call = http.newCall(req)
-        val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
-            if (cause != null) call.cancel()
-        }
         try {
             currentCoroutineContext().ensureActive()
-            call.execute().use { res ->
-                val raw = res.body?.string().orEmpty()
-                if (!res.isSuccessful) {
-                    Log.w(TAG, "ChatGPT token refresh HTTP ${res.code}")
-                    throw IllegalStateException("ChatGPT session expired — sign in again in Layer.")
+            return call.awaitResponse().use { res ->
+                withImmediateCancelHook(onCancel = {
+                    call.cancel()
+                    runCatching { res.close() }
+                }) {
+                    val raw = res.body?.string().orEmpty()
+                    if (!res.isSuccessful) {
+                        Log.w(TAG, "ChatGPT token refresh HTTP ${res.code}")
+                        throw classifyRefreshHttpError(res.code, raw)
+                    }
+                    parseTokenResponse(
+                        o = JSONObject(raw),
+                        fallbackClientId = cur.clientId,
+                        fallbackRefresh = cur.refreshToken,
+                        fallbackEmail = cur.email,
+                        fallbackScopes = cur.scopes,
+                        expectedNonce = null,
+                    )
                 }
-                return parseTokenResponse(
-                    o = JSONObject(raw),
-                    fallbackClientId = cur.clientId,
-                    fallbackRefresh = cur.refreshToken,
-                    fallbackEmail = cur.email,
-                    fallbackScopes = cur.scopes,
-                    expectedNonce = null,
-                )
             }
+        } catch (ce: CancellationException) {
+            call.cancel()
+            throw ce
+        } catch (auth: ChatGptAuthException) {
+            throw auth
         } catch (io: IOException) {
             if (call.isCanceled() || !currentCoroutineContext().isActive) {
                 throw CancellationException("ChatGPT token refresh cancelled", io)
             }
-            throw io
-        } finally {
-            cancelHandle?.dispose()
+            throw ChatGptAuthException(
+                requiresReauth = false,
+                message = "Couldn't reach ChatGPT to refresh session — check your connection.",
+                isNetworkError = true,
+                cause = io,
+            )
         }
     }
 
@@ -323,7 +355,7 @@ class ChatGptAuth(
 
         // Row changed or was deleted while refresh HTTP call was in flight.
         val latest = store.getAccount(InferenceStore.ACCOUNT_CHATGPT)
-            ?: throw IllegalStateException("Signed out of ChatGPT.")
+            ?: throw ChatGptAuthException(requiresReauth = true, message = "Signed out of ChatGPT.")
         val latestSession = decodeSession(latest.secret)
         if (latestSession.refreshToken != prevSession.refreshToken) {
             // A fresh sign-in replaced the account — keep the new session.
@@ -340,7 +372,10 @@ class ChatGptAuth(
         ) {
             return refreshed
         }
-        throw IllegalStateException("ChatGPT account state changed during token refresh.")
+        throw ChatGptAuthException(
+            requiresReauth = false,
+            message = "ChatGPT account state changed during token refresh.",
+        )
     }
 
     private fun encodeSession(session: ChatGptSessionData): String = JSONObject()
@@ -519,6 +554,80 @@ class ChatGptAuth(
         private const val MAX_HEADER_LINES = 64
         private const val MAX_HEADER_BYTES = 16 * 1024
 
+        private val REAUTH_OAUTH_ERRORS = setOf(
+            "invalid_grant",
+            "invalid_token",
+            "invalid_client",
+            "unauthorized_client",
+            "access_denied",
+            "token_revoked",
+            "refresh_token_reused",
+            "refresh_token_expired",
+            "invalid_refresh_token",
+        )
+
+        /**
+         * Classifies a non-2xx HTTP response from the OAuth token refresh endpoint.
+         * Only genuine token/grant rejection (HTTP 401, or HTTP 400/403 carrying `invalid_grant` /
+         * revoked / expired token errors) sets `requiresReauth = true`. Transient 5xx, 429, or
+         * proxy/gateway errors set `requiresReauth = false` so credentials stay intact.
+         */
+        internal fun classifyRefreshHttpError(httpCode: Int, responseBody: String): ChatGptAuthException {
+            val obj = runCatching { JSONObject(responseBody) }.getOrNull()
+            val nestedErr = obj?.optJSONObject("error")
+            val oauthError = (
+                nestedErr?.optString("code")?.takeIf { it.isNotBlank() }
+                    ?: nestedErr?.optString("type")?.takeIf { it.isNotBlank() }
+                    ?: obj?.optString("error")?.takeIf { it.isNotBlank() && !it.startsWith("{") }
+                    ?: ""
+                ).trim().lowercase()
+            val errorDesc = (
+                obj?.optString("error_description")?.takeIf { it.isNotBlank() }
+                    ?: nestedErr?.optString("message")?.takeIf { it.isNotBlank() }
+                    ?: ""
+                ).trim().lowercase()
+
+            val indicatesRevokedOrInvalidGrant = oauthError in REAUTH_OAUTH_ERRORS ||
+                oauthError.contains("revoked") ||
+                oauthError.contains("expired") ||
+                errorDesc.contains("invalid_grant") ||
+                errorDesc.contains("revoked") ||
+                errorDesc.contains("refresh token") && (errorDesc.contains("invalid") || errorDesc.contains("expired"))
+
+            return when {
+                httpCode == 401 -> ChatGptAuthException(
+                    requiresReauth = true,
+                    message = "ChatGPT session expired — sign in again in Layer.",
+                    httpCode = httpCode,
+                    oauthError = oauthError.ifBlank { null },
+                )
+                (httpCode == 400 || httpCode == 403) && indicatesRevokedOrInvalidGrant -> ChatGptAuthException(
+                    requiresReauth = true,
+                    message = "ChatGPT session expired — sign in again in Layer.",
+                    httpCode = httpCode,
+                    oauthError = oauthError.ifBlank { null },
+                )
+                httpCode == 429 -> ChatGptAuthException(
+                    requiresReauth = false,
+                    message = "ChatGPT authentication is rate-limited — try again shortly.",
+                    httpCode = httpCode,
+                    oauthError = oauthError.ifBlank { null },
+                )
+                httpCode in 500..599 -> ChatGptAuthException(
+                    requiresReauth = false,
+                    message = "ChatGPT authentication service is temporarily unavailable (HTTP $httpCode).",
+                    httpCode = httpCode,
+                    oauthError = oauthError.ifBlank { null },
+                )
+                else -> ChatGptAuthException(
+                    requiresReauth = false,
+                    message = "ChatGPT authentication failed (HTTP $httpCode) — try again shortly.",
+                    httpCode = httpCode,
+                    oauthError = oauthError.ifBlank { null },
+                )
+            }
+        }
+
         internal fun parseQueryParams(query: String): Map<String, String> {
             val params = LinkedHashMap<String, String>()
             if (query.isEmpty()) return params
@@ -598,8 +707,9 @@ class ChatGptAuth(
                 rawScopes.isNotBlank() -> {
                     val tokens = rawScopes.split(Regex("\\s+"))
                     if (SCOPE_DIRECT_PLAN !in tokens) {
-                        throw IllegalStateException(
-                            "ChatGPT plan token sharing ($SCOPE_DIRECT_PLAN) wasn't granted for this account.",
+                        throw ChatGptAuthException(
+                            requiresReauth = true,
+                            message = "ChatGPT plan token sharing ($SCOPE_DIRECT_PLAN) wasn't granted for this account.",
                         )
                     }
                     rawScopes
@@ -608,12 +718,14 @@ class ChatGptAuth(
                     val jwtScopes = extractScopeTokensFromJwt(access)
                     when {
                         SCOPE_DIRECT_PLAN in jwtScopes -> jwtScopes.joinToString(" ")
-                        jwtScopes.isNotEmpty() -> throw IllegalStateException(
-                            "ChatGPT plan token sharing ($SCOPE_DIRECT_PLAN) wasn't granted for this account.",
+                        jwtScopes.isNotEmpty() -> throw ChatGptAuthException(
+                            requiresReauth = true,
+                            message = "ChatGPT plan token sharing ($SCOPE_DIRECT_PLAN) wasn't granted for this account.",
                         )
                         fallbackScopes.split(Regex("\\s+")).contains(SCOPE_DIRECT_PLAN) -> fallbackScopes
-                        else -> throw IllegalStateException(
-                            "ChatGPT plan token sharing ($SCOPE_DIRECT_PLAN) wasn't confirmed in the token response.",
+                        else -> throw ChatGptAuthException(
+                            requiresReauth = true,
+                            message = "ChatGPT plan token sharing ($SCOPE_DIRECT_PLAN) wasn't confirmed in the token response.",
                         )
                     }
                 }

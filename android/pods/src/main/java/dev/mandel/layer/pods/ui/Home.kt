@@ -49,6 +49,8 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -120,7 +122,8 @@ fun HomeScreen(a: Actions, bottom: PaddingValues, detail: Screen? = null) {
     val predictions by a.c.predictionsState.collectAsState()
     val now = rememberMinute()
 
-    Column(Modifier.fillMaxSize()) {
+    // The status bar keeps its own opaque band; the header slides away beneath it (§13).
+    Column(Modifier.fillMaxSize().statusBarsPadding()) {
         var userTriggeredRefresh by remember { mutableStateOf(false) }
         var lastHandledRunSeq by remember { mutableStateOf(home.refresh.runSeq) }
         LaunchedEffect(home.refresh.active, home.refresh.runSeq) {
@@ -145,68 +148,85 @@ fun HomeScreen(a: Actions, bottom: PaddingValues, detail: Screen? = null) {
             }
         }
         val status = Fmt.homeStatus(home, now)
-        // One Indicator Per Fact: the 2 dp hairline owns refresh progress (no duplicate spinning ⟳ icon).
-        Row(
-            Modifier
-                .fillMaxWidth()
-                .statusBarsPadding()
-                .padding(start = 12.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            PillSearch(
-                query = vm.query, count = home.totalFeedCount.takeIf { it > 0 } ?: home.feeds.size,
-                refreshing = false, modifier = Modifier.weight(1f),
-                onFocus = { vm.searchFocused = it }, onRefresh = refreshHome,
-                onChange = vm::updateQuery,
-            )
-            Spacer(Modifier.width(4.dp))
-            IconButton(
-                onClick = { a.tick(); a.appSettings() },
-                modifier = Modifier.size(48.dp),
-            ) {
-                PodsIcon(
-                    PodsIcons.Settings,
-                    contentDescription = "Settings and feeds",
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
+        val shownTab = if (home.feeds.isEmpty()) HomeTab.FEEDS else vm.tab
+        // Whichever list is under the header right now, so the header reopens at its top.
+        val position = when {
+            vm.searching -> vm.searchList.scrollPosition()
+            shownTab == HomeTab.FEEDS && home.viewMode == FeedViewMode.TILES -> vm.feedGrid.scrollPosition()
+            shownTab == HomeTab.FEEDS -> vm.feedList.scrollPosition()
+            shownTab == HomeTab.RECENT -> vm.recentList.scrollPosition()
+            else -> vm.forYouList.scrollPosition()
         }
-        ActivityHairline(home)
-        HomeStatusLine(status)
-        if (vm.searchFocused || vm.searching) FilterChips(vm)
-        else if (home.feeds.isNotEmpty()) ControlsRow(a, home, predictions)
-
-        if (vm.searching) {
-            val results by remember { a.c.observeSearch(vm.queryFlow.debounce(120), vm.filterFlow) }.collectAsState(SearchResults())
-            SearchList(a, results, home, now, bottom, detail)
-            return@Column
-        }
-
-        AnimatedContent(
-            targetState = if (home.feeds.isEmpty()) HomeTab.FEEDS else vm.tab,
-            transitionSpec = { EnterTransition.None togetherWith ExitTransition.None },
-            label = "tab",
-        ) { tab ->
-            when (tab) {
-                HomeTab.FEEDS -> FeedsPane(
-                    a, home, now, bottom,
-                    onRefresh = refreshHome,
-                    activeFeed = when (detail) {
-                        is Screen.Show -> detail.feedId
-                        is Screen.EpisodeDetail -> detail.feedId
-                        else -> null
-                    },
-                )
-                HomeTab.RECENT -> RecentPane(
-                    a, recent, now, bottom,
-                    onRefresh = refreshHome,
-                    detail = detail,
-                )
-                HomeTab.FOR_YOU -> ForYouPane(
-                    a, predictions, home.refresh.active || predictions.isRefreshing, now, bottom,
-                    onRefresh = refreshHome,
-                    detail = detail,
-                )
+        val chrome = rememberScrollAwayChrome(
+            // Typing, or holding a query or filter: the search stays put (§13).
+            pinned = vm.searchFocused || vm.searching,
+            resetKey = if (vm.searching) "search" else shownTab to home.viewMode,
+            list = position,
+        )
+        ScrollAwayLayout(
+            chrome, Modifier.fillMaxWidth().weight(1f),
+            header = {
+                Column(Modifier.fillMaxWidth()) {
+                    Row(
+                        Modifier.fillMaxWidth().padding(start = 12.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        PillSearch(
+                            query = vm.query, count = home.totalFeedCount.takeIf { it > 0 } ?: home.feeds.size,
+                            refreshing = false, modifier = Modifier.weight(1f),
+                            onFocus = { vm.searchFocused = it }, onRefresh = refreshHome,
+                            onChange = vm::updateQuery,
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        IconButton(
+                            onClick = { a.tick(); a.appSettings() },
+                            modifier = Modifier.size(48.dp),
+                        ) {
+                            PodsIcon(
+                                PodsIcons.Settings,
+                                contentDescription = "Settings and feeds",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                    HomeStatusLine(status)
+                    if (vm.searchFocused || vm.searching) FilterChips(vm)
+                    else if (home.feeds.isNotEmpty()) ControlsRow(a, home, predictions)
+                }
+            },
+            // One Indicator Per Fact: the 2 dp hairline owns refresh progress, and stays in view as the header leaves.
+            edge = { ActivityHairline(home) },
+        ) { top ->
+            val pad = PaddingValues(top = top, bottom = bottom.calculateBottomPadding())
+            if (vm.searching) {
+                val results by remember { a.c.observeSearch(vm.queryFlow.debounce(120), vm.filterFlow) }.collectAsState(SearchResults())
+                SearchList(a, results, home, now, pad, detail)
+            } else AnimatedContent(
+                targetState = shownTab,
+                transitionSpec = { EnterTransition.None togetherWith ExitTransition.None },
+                label = "tab",
+            ) { tab ->
+                when (tab) {
+                    HomeTab.FEEDS -> FeedsPane(
+                        a, home, now, pad,
+                        onRefresh = refreshHome,
+                        activeFeed = when (detail) {
+                            is Screen.Show -> detail.feedId
+                            is Screen.EpisodeDetail -> detail.feedId
+                            else -> null
+                        },
+                    )
+                    HomeTab.RECENT -> RecentPane(
+                        a, recent, now, pad,
+                        onRefresh = refreshHome,
+                        detail = detail,
+                    )
+                    HomeTab.FOR_YOU -> ForYouPane(
+                        a, predictions, home.refresh.active || predictions.isRefreshing, now, pad,
+                        onRefresh = refreshHome,
+                        detail = detail,
+                    )
+                }
             }
         }
     }
@@ -223,9 +243,15 @@ private fun ActivityHairline(home: HomeState) {
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun FilterChips(vm: UiModel) {
-    FlowRow(Modifier.fillMaxWidth().padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        for ((f, label) in listOf(SearchFilter.DOWNLOADED to "Downloaded", SearchFilter.IN_PROGRESS to "In progress", SearchFilter.PLAYED to "Played")) {
-            FilterChip(selected = f in vm.filters, onClick = { vm.toggleFilter(f) }, label = { Text(label) })
+    FlowRow(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 2.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        for ((f, label) in listOf(SearchFilter.IN_PROGRESS to "In progress", SearchFilter.PLAYED to "Played", SearchFilter.DOWNLOADED to "Downloaded")) {
+            val on = f in vm.filters
+            // 32 dp chip, 48 dp target (§5).
+            FilterChip(
+                selected = on, onClick = { vm.toggleFilter(f) }, label = { Text(label) },
+                leadingIcon = if (on) ({ PodsIcon(PodsIcons.Check, null, Modifier.size(FilterChipDefaults.IconSize)) }) else null,
+                modifier = Modifier.minimumInteractiveComponentSize(),
+            )
         }
     }
 }
@@ -296,7 +322,10 @@ private fun RowScope.TabControls(a: Actions, home: HomeState, p: PredictionsStat
             }
         }
         HomeTab.RECENT -> {}
-        HomeTab.FOR_YOU -> CachePill(p) { a.tick(); a.appSettings(focusSmartCache = true) }
+        HomeTab.FOR_YOU -> {
+            TasteProfileButton { a.tick(); a.vm.openOverlay(Overlay.TasteProfile) }
+            CachePill(p, Modifier.weight(1f, fill = false)) { a.tick(); a.appSettings(focusSmartCache = true) }
+        }
     }
 }
 
@@ -431,7 +460,7 @@ private fun FeedsPane(a: Actions, home: HomeState, now: Long, bottom: PaddingVal
                 val gap = Fmt.tileGap(maxWidth.value).dp
                 LazyVerticalGrid(
                     columns = GridCells.Fixed(cols), state = vm.feedGrid, modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 6.dp, bottom = bottom.calculateBottomPadding()),
+                    contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 6.dp + bottom.calculateTopPadding(), bottom = bottom.calculateBottomPadding()),
                     horizontalArrangement = Arrangement.spacedBy(gap), verticalArrangement = Arrangement.spacedBy(gap + 2.dp),
                 ) {
                     if (showAccess) item(key = "access", span = { GridItemSpan(maxLineSpan) }, contentType = "access") { AccessCard(a, Modifier) }

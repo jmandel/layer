@@ -12,9 +12,10 @@ import dev.mandel.layer.client.inference.Provider
 import dev.mandel.layer.client.inference.Route
 import dev.mandel.layer.client.inference.Usage
 import dev.mandel.layer.inference.CloudAccount
+import dev.mandel.layer.inference.awaitResponse
+import dev.mandel.layer.inference.withImmediateCancelHook
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
@@ -71,6 +72,7 @@ sealed interface PkceValidationResult {
  */
 class OpenRouterEngine(
     private val http: OkHttpClient = sharedHttp,
+    private val chatUrl: String = CHAT_URL,
 ) {
     fun generate(
         account: CloudAccount,
@@ -154,7 +156,7 @@ class OpenRouterEngine(
         }
 
         val req = Request.Builder()
-            .url(CHAT_URL)
+            .url(chatUrl)
             .header("Authorization", "Bearer $apiKey")
             .header("HTTP-Referer", "https://layer.mandel.dev")
             .header("X-Title", "Personal Layer")
@@ -162,9 +164,6 @@ class OpenRouterEngine(
             .build()
 
         val call = http.newCall(req)
-        val cancelHandle = coroutineContext[Job]?.invokeOnCompletion { cause ->
-            if (cause != null) call.cancel()
-        }
 
         var inTokens: Long? = null
         var outTokens: Long? = null
@@ -176,88 +175,97 @@ class OpenRouterEngine(
 
         try {
             currentCoroutineContext().ensureActive()
-            call.execute().use { res ->
-                currentCoroutineContext().ensureActive()
-                if (!res.isSuccessful) {
-                    val code = when (res.code) {
-                        401, 403 -> InferenceErrorCode.SIGN_IN_REQUIRED
-                        402 -> InferenceErrorCode.QUOTA_EXCEEDED
-                        429 -> InferenceErrorCode.RATE_LIMITED
-                        else -> InferenceErrorCode.PROVIDER_ERROR
+            var earlyExit = false
+            call.awaitResponse().use { res ->
+                withImmediateCancelHook(onCancel = {
+                    call.cancel()
+                    runCatching { res.close() }
+                }) {
+                    currentCoroutineContext().ensureActive()
+                    if (!res.isSuccessful) {
+                        val code = when (res.code) {
+                            401, 403 -> InferenceErrorCode.SIGN_IN_REQUIRED
+                            402 -> InferenceErrorCode.QUOTA_EXCEEDED
+                            429 -> InferenceErrorCode.RATE_LIMITED
+                            else -> InferenceErrorCode.PROVIDER_ERROR
+                        }
+                        val msg = when (res.code) {
+                            401, 403 -> "OpenRouter rejected the saved key — reconnect in Layer."
+                            402 -> "OpenRouter credits exhausted."
+                            429 -> "OpenRouter rate-limited this request — try again shortly."
+                            else -> "OpenRouter returned HTTP ${res.code}."
+                        }
+                        send(InferenceEvent.Failed(InferenceError(code, msg)))
+                        earlyExit = true
+                        return@withImmediateCancelHook
                     }
-                    val msg = when (res.code) {
-                        401, 403 -> "OpenRouter rejected the saved key — reconnect in Layer."
-                        402 -> "OpenRouter credits exhausted."
-                        429 -> "OpenRouter rate-limited this request — try again shortly."
-                        else -> "OpenRouter returned HTTP ${res.code}."
+
+                    val stream = res.body?.byteStream() ?: run {
+                        send(InferenceEvent.Failed(InferenceError(InferenceErrorCode.PROVIDER_ERROR, "Empty response from OpenRouter.")))
+                        earlyExit = true
+                        return@withImmediateCancelHook
                     }
-                    send(InferenceEvent.Failed(InferenceError(code, msg)))
-                    return@channelFlow
-                }
 
-                val stream = res.body?.byteStream() ?: run {
-                    send(InferenceEvent.Failed(InferenceError(InferenceErrorCode.PROVIDER_ERROR, "Empty response from OpenRouter.")))
-                    return@channelFlow
-                }
-
-                var streamFailed = false
-                BufferedReader(InputStreamReader(stream, Charsets.UTF_8)).use { reader ->
-                    SseReader.read(
-                        reader = reader,
-                        checkActive = { currentCoroutineContext().ensureActive() },
-                    ) { ev ->
-                        val data = ev.data.trim()
-                        if (data.isEmpty()) return@read true
-                        if (data == "[DONE]") {
-                            sawTerminal = true
-                            return@read false
-                        }
-                        val obj = runCatching { JSONObject(data) }.getOrNull() ?: return@read true
-
-                        obj.optJSONObject("error")?.let { err ->
-                            val msg = err.optString("message").ifBlank { "OpenRouter stream error." }
-                            send(InferenceEvent.Failed(InferenceError(InferenceErrorCode.PROVIDER_ERROR, msg)))
-                            streamFailed = true
-                            return@read false
-                        }
-
-                        if (upstreamProvider == null) {
-                            upstreamProvider = obj.optString("provider").takeIf { it.isNotBlank() }
-                        }
-                        if (!startedSent) {
-                            startedSent = true
-                            send(InferenceEvent.Started(baseRoute.copy(upstream = upstreamProvider)))
-                        }
-
-                        obj.optJSONObject("usage")?.let { u ->
-                            if (u.has("prompt_tokens")) inTokens = u.optLong("prompt_tokens")
-                            if (u.has("completion_tokens")) outTokens = u.optLong("completion_tokens")
-                            if (u.has("cost") && !u.isNull("cost")) {
-                                costMicros = (u.optDouble("cost") * 1_000_000.0).roundToLong()
+                    var streamFailed = false
+                    BufferedReader(InputStreamReader(stream, Charsets.UTF_8)).use { reader ->
+                        SseReader.read(
+                            reader = reader,
+                            checkActive = { currentCoroutineContext().ensureActive() },
+                        ) { ev ->
+                            val data = ev.data.trim()
+                            if (data.isEmpty()) return@read true
+                            if (data == "[DONE]") {
+                                sawTerminal = true
+                                return@read false
                             }
-                        }
+                            val obj = runCatching { JSONObject(data) }.getOrNull() ?: return@read true
 
-                        val choices = obj.optJSONArray("choices") ?: return@read true
-                        if (choices.length() == 0) return@read true
-                        val c0 = choices.optJSONObject(0) ?: return@read true
-                        val delta = c0.optJSONObject("delta")
-                        val content = delta?.optString("content").orEmpty()
-                        if (content.isNotEmpty()) {
-                            send(InferenceEvent.Delta(content))
-                        }
-                        val fr = c0.optString("finish_reason")
-                        if (fr.isNotBlank() && fr != "null") {
-                            sawTerminal = true
-                            finish = when (fr) {
-                                "length" -> FinishReason.LENGTH
-                                else -> FinishReason.STOP
+                            obj.optJSONObject("error")?.let { err ->
+                                val msg = err.optString("message").ifBlank { "OpenRouter stream error." }
+                                send(InferenceEvent.Failed(InferenceError(InferenceErrorCode.PROVIDER_ERROR, msg)))
+                                streamFailed = true
+                                return@read false
                             }
+
+                            if (upstreamProvider == null) {
+                                upstreamProvider = obj.optString("provider").takeIf { it.isNotBlank() }
+                            }
+                            if (!startedSent) {
+                                startedSent = true
+                                send(InferenceEvent.Started(baseRoute.copy(upstream = upstreamProvider)))
+                            }
+
+                            obj.optJSONObject("usage")?.let { u ->
+                                if (u.has("prompt_tokens")) inTokens = u.optLong("prompt_tokens")
+                                if (u.has("completion_tokens")) outTokens = u.optLong("completion_tokens")
+                                if (u.has("cost") && !u.isNull("cost")) {
+                                    costMicros = (u.optDouble("cost") * 1_000_000.0).roundToLong()
+                                }
+                            }
+
+                            val choices = obj.optJSONArray("choices") ?: return@read true
+                            if (choices.length() == 0) return@read true
+                            val c0 = choices.optJSONObject(0) ?: return@read true
+                            val delta = c0.optJSONObject("delta")
+                            val content = delta?.optString("content").orEmpty()
+                            if (content.isNotEmpty()) {
+                                send(InferenceEvent.Delta(content))
+                            }
+                            val fr = c0.optString("finish_reason")
+                            if (fr.isNotBlank() && fr != "null") {
+                                sawTerminal = true
+                                finish = when (fr) {
+                                    "length" -> FinishReason.LENGTH
+                                    else -> FinishReason.STOP
+                                }
+                            }
+                            true
                         }
-                        true
                     }
+                    if (streamFailed) earlyExit = true
                 }
-                if (streamFailed) return@channelFlow
             }
+            if (earlyExit) return@channelFlow
 
             currentCoroutineContext().ensureActive()
             if (!sawTerminal) {
@@ -298,8 +306,6 @@ class OpenRouterEngine(
         } catch (t: Throwable) {
             Log.w(TAG, "OpenRouter request failed", t)
             send(InferenceEvent.Failed(InferenceError(InferenceErrorCode.PROVIDER_ERROR, "Couldn't reach OpenRouter.")))
-        } finally {
-            cancelHandle?.dispose()
         }
     }.flowOn(Dispatchers.IO)
 
@@ -416,19 +422,25 @@ class OpenRouterEngine(
                 .toRequestBody(JSON_MEDIA)
             val req = Request.Builder().url(AUTH_KEYS_URL).post(body).build()
             val call = client.newCall(req)
-            val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
-                if (cause != null) call.cancel()
-            }
             try {
                 currentCoroutineContext().ensureActive()
-                call.execute().use { res ->
-                    val raw = res.body?.string().orEmpty()
-                    if (!res.isSuccessful) {
-                        return@withContext Result.failure(IllegalStateException("OpenRouter sign-in failed (HTTP ${res.code})"))
+                call.awaitResponse().use { res ->
+                    withImmediateCancelHook(onCancel = {
+                        call.cancel()
+                        runCatching { res.close() }
+                    }) {
+                        val raw = res.body?.string().orEmpty()
+                        if (!res.isSuccessful) {
+                            Result.failure(IllegalStateException("OpenRouter sign-in failed (HTTP ${res.code})"))
+                        } else {
+                            val key = sanitizeApiKey(JSONObject(raw).optString("key"))
+                            if (key == null) {
+                                Result.failure(IllegalStateException("OpenRouter didn't return a valid API key"))
+                            } else {
+                                Result.success(key)
+                            }
+                        }
                     }
-                    val key = sanitizeApiKey(JSONObject(raw).optString("key"))
-                        ?: return@withContext Result.failure(IllegalStateException("OpenRouter didn't return a valid API key"))
-                    Result.success(key)
                 }
             } catch (ce: CancellationException) {
                 call.cancel()
@@ -440,8 +452,6 @@ class OpenRouterEngine(
                 Result.failure(io)
             } catch (t: Throwable) {
                 Result.failure(t)
-            } finally {
-                cancelHandle?.dispose()
             }
         }
 
@@ -457,33 +467,35 @@ class OpenRouterEngine(
                 .get()
                 .build()
             val call = client.newCall(req)
-            val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
-                if (cause != null) call.cancel()
-            }
             try {
                 currentCoroutineContext().ensureActive()
-                call.execute().use { res ->
-                    if (!res.isSuccessful) return@withContext CURATED_MODELS
-                    val arr = JSONObject(res.body?.string().orEmpty()).optJSONArray("data")
-                        ?: return@withContext CURATED_MODELS
-                    val live = ArrayList<OpenRouterModelOption>()
-                    for (i in 0 until arr.length()) {
-                        val o = arr.optJSONObject(i) ?: continue
-                        val id = o.optString("id")
-                        val name = o.optString("name").ifBlank { id }
-                        val arch = o.optJSONObject("architecture")
-                        val mods = arch?.optJSONArray("input_modalities")
-                        var hasImg = false
-                        if (mods != null) {
-                            for (j in 0 until mods.length()) {
-                                if (mods.optString(j) == "image") hasImg = true
+                call.awaitResponse().use { res ->
+                    withImmediateCancelHook(onCancel = {
+                        call.cancel()
+                        runCatching { res.close() }
+                    }) {
+                        if (!res.isSuccessful) return@withImmediateCancelHook CURATED_MODELS
+                        val arr = JSONObject(res.body?.string().orEmpty()).optJSONArray("data")
+                            ?: return@withImmediateCancelHook CURATED_MODELS
+                        val live = ArrayList<OpenRouterModelOption>()
+                        for (i in 0 until arr.length()) {
+                            val o = arr.optJSONObject(i) ?: continue
+                            val id = o.optString("id")
+                            val name = o.optString("name").ifBlank { id }
+                            val arch = o.optJSONObject("architecture")
+                            val mods = arch?.optJSONArray("input_modalities")
+                            var hasImg = false
+                            if (mods != null) {
+                                for (j in 0 until mods.length()) {
+                                    if (mods.optString(j) == "image") hasImg = true
+                                }
+                            }
+                            if (id.isNotBlank() && hasImg) {
+                                live += OpenRouterModelOption(id, name, true)
                             }
                         }
-                        if (id.isNotBlank() && hasImg) {
-                            live += OpenRouterModelOption(id, name, true)
-                        }
+                        if (live.isEmpty()) CURATED_MODELS else live
                     }
-                    if (live.isEmpty()) CURATED_MODELS else live
                 }
             } catch (ce: CancellationException) {
                 call.cancel()
@@ -495,8 +507,6 @@ class OpenRouterEngine(
                 CURATED_MODELS
             } catch (_: Throwable) {
                 CURATED_MODELS
-            } finally {
-                cancelHandle?.dispose()
             }
         }
 

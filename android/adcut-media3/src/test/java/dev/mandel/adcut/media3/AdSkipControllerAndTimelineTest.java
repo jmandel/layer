@@ -329,4 +329,77 @@ public class AdSkipControllerAndTimelineTest {
         assertTrue(ctrl.isDurationSettled());
         assertTrue(eng.seeks.isEmpty());
     }
+
+    @Test
+    public void pendingResumeKeepsRealigningAcrossMultipleDiscoveredAdBreaksUntilSettled() {
+        FakeEngine eng = new FakeEngine();
+        eng.item = new MediaItem.Builder().setMediaId("10").setUri("https://x/multi.mp3").build();
+        eng.durationMs = 3_600_000L;
+        eng.positionMs = 1_500_000L; // saved virtual 25:00
+
+        AdSkipController ctrl = new AdSkipController(eng, null);
+        ctrl.setPendingResumePositionMs("https://x/multi.mp3", 1_500_000L);
+
+        // Initial bind before any ads are discovered
+        ctrl.bindEpisode("10", "https://x/multi.mp3", EditMap.EMPTY, false, null);
+        assertEquals(1_500_000L, eng.positionMs);
+        assertTrue(eng.seeks.isEmpty());
+
+        // 1. Pre-roll [0, 60s) discovered after 2 s of playback -> must align to raw 1562s (virtual 1502s)
+        eng.positionMs = 1_502_000L;
+        EditMap.Span preRoll = new EditMap.Span(0, 60 * S, "r1", true);
+        ctrl.updateEditMap("https://x/multi.mp3", EditMap.of(Collections.singletonList(preRoll), Collections.emptyList(), false), false);
+        assertEquals(1_562_000L, eng.positionMs);
+        assertEquals(1_502_000L, ctrl.projectPositionMs(eng.positionMs));
+
+        // 2. Mid-roll 1 [600s, 720s) discovered after 3 s more playback -> must align to raw 1685s (virtual 1505s)
+        eng.positionMs = 1_565_000L;
+        EditMap.Span mid1 = new EditMap.Span(600 * S, 720 * S, "r1", true);
+        ctrl.updateEditMap("https://x/multi.mp3", EditMap.of(Arrays.asList(preRoll, mid1), Collections.emptyList(), false), false);
+        assertEquals(1_685_000L, eng.positionMs);
+        assertEquals(1_505_000L, ctrl.projectPositionMs(eng.positionMs));
+
+        // 3. Mid-roll 2 [1200s, 1320s) discovered after 1 s more playback -> must align to raw 1806s (virtual 1506s)
+        eng.positionMs = 1_686_000L;
+        EditMap.Span mid2 = new EditMap.Span(1200 * S, 1320 * S, "r1", true);
+        ctrl.updateEditMap("https://x/multi.mp3", EditMap.of(Arrays.asList(preRoll, mid1, mid2), Collections.emptyList(), false), false);
+        assertEquals(1_806_000L, eng.positionMs);
+        assertEquals(1_506_000L, ctrl.projectPositionMs(eng.positionMs));
+
+        // 4. Post-roll [3000s, 3060s) + settled -> no further seek; pending resume cleared
+        eng.positionMs = 1_811_000L;
+        EditMap.Span post = new EditMap.Span(3000 * S, 3060 * S, "r1", false);
+        ctrl.updateEditMap("https://x/multi.mp3", EditMap.of(Arrays.asList(preRoll, mid1, mid2, post), Collections.emptyList(), true), true);
+        assertEquals(1_811_000L, eng.positionMs);
+        assertEquals(3, eng.seeks.size());
+        assertEquals(1_511_000L, ctrl.projectPositionMs(eng.positionMs));
+    }
+
+    @Test
+    public void pendingResumeClearsOnceAnalysisPassesTargetRawPosition() {
+        FakeEngine eng = new FakeEngine();
+        eng.item = new MediaItem.Builder().setMediaId("11").setUri("https://x/horizon.mp3").build();
+        eng.durationMs = 3_600_000L;
+        eng.positionMs = 300_000L; // saved virtual 5:00
+
+        AdSkipController ctrl = new AdSkipController(eng, null);
+        ctrl.setPendingResumePositionMs("https://x/horizon.mp3", 300_000L);
+
+        // Pre-roll [0, 30s) discovered while analysis horizon is 400s (> target 330s) -> aligns & clears
+        EditMap.Span preRoll = new EditMap.Span(0, 30 * S, "r1", true);
+        ctrl.bindEpisode("11", "https://x/horizon.mp3",
+                EditMap.of(Collections.singletonList(preRoll), Collections.emptyList(), false),
+                false, 400_000L, null);
+        assertEquals(330_000L, eng.positionMs);
+        assertEquals(1, eng.seeks.size());
+
+        // Subsequent unsettled map update after user plays forward must NOT re-seek
+        eng.positionMs = 340_000L;
+        EditMap.Span laterMid = new EditMap.Span(900 * S, 960 * S, "r1", true);
+        ctrl.updateEditMap("https://x/horizon.mp3",
+                EditMap.of(Arrays.asList(preRoll, laterMid), Collections.emptyList(), false),
+                false, 1_000_000L);
+        assertEquals(340_000L, eng.positionMs);
+        assertEquals(1, eng.seeks.size());
+    }
 }

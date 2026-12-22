@@ -66,6 +66,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
@@ -74,6 +75,7 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.LineBreak
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
@@ -87,6 +89,7 @@ import dev.mandel.layer.inference.LocalModelSpec
 import dev.mandel.layer.inference.ModelCatalog
 import dev.mandel.layer.inference.ModelDownloadRecord
 import dev.mandel.layer.inference.ModelDownloader
+import dev.mandel.layer.inference.ModelKind
 import dev.mandel.layer.inference.UsageRecord
 import dev.mandel.layer.inference.providers.ChatGptAuth
 import dev.mandel.layer.inference.providers.OpenAiResponsesEngine
@@ -151,12 +154,18 @@ private data class AccessRequest(
 /** Optimistic download status shown on the very next frame after a tap (§1). */
 private data class PendingOp(val status: String, val atMs: Long)
 
+/** Disk measurements taken together on IO so the header and per-model sizes never disagree. */
+private data class StorageSnapshot(val usedBytes: Long, val perModel: Map<String, Long>, val freeBytes: Long)
+
 private data class AiUiState(
     val loaded: Boolean = false,
     val accounts: Map<String, AccountUi> = emptyMap(),
     val grants: List<AppGrantRow> = emptyList(),
     val usage: List<UsageRecord> = emptyList(),
+    /** [ModelCatalog.totalDiskUsageBytes]: installed Gemma + ASR files plus any partial / staged downloads. */
     val usedModelBytes: Long = 0L,
+    /** Measured per-model footprint ([ModelCatalog.diskUsageBytes]), keyed by model id. */
+    val modelDiskBytes: Map<String, Long> = emptyMap(),
     val freeStorageBytes: Long = -1L,
     val authBusy: AuthBusy? = null,
     val notice: Notice? = null,
@@ -165,7 +174,8 @@ private data class AiUiState(
 
 /**
  * Layer's "AI & Models" control surface:
- * - On-device Gemma 4 E2B / E4B download manager (real byte progress, pause/resume/cancel/remove)
+ * - On-device model manager, grouped by role: Gemma 4 E2B / E4B (language & vision) and
+ *   Parakeet TDT 0.6B v2 (English transcription). Real byte progress, pause/resume/cancel/remove.
  * - Cloud accounts: OpenRouter (OAuth PKCE or API key + ZDR), ChatGPT subscription (official SIWC
  *   loopback PKCE), and OpenAI API key
  * - Per-app inference grants (On-device & Cloud switches; Pass & Codes locked to local-only)
@@ -205,6 +215,10 @@ class AiModelsActivity : ComponentActivity() {
             val dl by downloader.collectAsState()
             val downloads: Map<String, ModelDownloadRecord> = dl?.states?.collectAsState()?.value ?: emptyMap()
             val pending by pendingOps.collectAsState()
+            // Re-measure disk whenever any model changes state (finished, removed, discarded, paused),
+            // so the "On this device" footprint stays honest without polling the filesystem.
+            val statusKey = remember(downloads) { downloads.mapValues { it.value.status } }
+            LaunchedEffect(statusKey) { if (statusKey.isNotEmpty()) refreshStorage() }
             LayerTheme(dark = isSystemInDarkTheme()) {
                 AiModelsScreen(
                     state = state,
@@ -328,22 +342,16 @@ class AiModelsActivity : ComponentActivity() {
                     )
                 }
 
-                val usedBytes = ModelCatalog.LOCAL_MODELS.sumOf { spec ->
-                    val f = ModelCatalog.installedFile(this@AiModelsActivity, spec.id)
-                    val part = ModelCatalog.partFile(this@AiModelsActivity, spec.id)
-                    (if (f.exists()) f.length() else 0L) + (if (part.exists()) part.length() else 0L)
-                }
-                val freeBytes = runCatching {
-                    StatFs(ModelCatalog.modelsRoot(this@AiModelsActivity).absolutePath).availableBytes
-                }.getOrDefault(-1L)
+                val storage = readStorageSnapshot()
 
                 AiUiState(
                     loaded = true,
                     accounts = accounts,
                     grants = grantRows,
                     usage = store.recentUsage(USAGE_LOAD_LIMIT),
-                    usedModelBytes = usedBytes,
-                    freeStorageBytes = freeBytes,
+                    usedModelBytes = storage.usedBytes,
+                    modelDiskBytes = storage.perModel,
+                    freeStorageBytes = storage.freeBytes,
                     request = request,
                 )
             }
@@ -353,6 +361,23 @@ class AiModelsActivity : ComponentActivity() {
                     notice = cur.notice,
                     request = if (requestDismissed) null else snap.request,
                 )
+            }
+        }
+    }
+
+    /** Must run on IO: walks model directories and calls StatFs. */
+    private fun readStorageSnapshot(): StorageSnapshot {
+        val ctx = this@AiModelsActivity
+        val perModel = ModelCatalog.ALL_MODELS.associate { it.id to ModelCatalog.diskUsageBytes(ctx, it.id) }
+        val free = runCatching { StatFs(ModelCatalog.modelsRoot(ctx).absolutePath).availableBytes }.getOrDefault(-1L)
+        return StorageSnapshot(ModelCatalog.totalDiskUsageBytes(ctx), perModel, free)
+    }
+
+    private fun refreshStorage() {
+        lifecycleScope.launch {
+            val snap = withContext(Dispatchers.IO) { readStorageSnapshot() }
+            uiState.update {
+                it.copy(usedModelBytes = snap.usedBytes, modelDiskBytes = snap.perModel, freeStorageBytes = snap.freeBytes)
             }
         }
     }
@@ -657,7 +682,7 @@ private object ModelDownloaderHolder {
 // ---------------------------------------------------------------------------------------------
 
 private sealed interface PendingConfirm {
-    data class RemoveModel(val spec: LocalModelSpec) : PendingConfirm
+    data class RemoveModel(val spec: LocalModelSpec, val bytes: Long) : PendingConfirm
     data class DiscardDownload(val spec: LocalModelSpec, val bytes: Long) : PendingConfirm
     data class Disconnect(val accountId: String, val title: String) : PendingConfirm
 }
@@ -706,8 +731,13 @@ private fun AiModelsScreen(
         }
     }
 
-    val anyLocalReady = ModelCatalog.LOCAL_MODELS.any { downloads[it.id]?.status == ModelDownloader.STATUS_READY }
-    val firstRun = ready && !anyLocalReady && state.accounts.isEmpty() &&
+    fun isReady(spec: LocalModelSpec) = downloads[spec.id]?.status == ModelDownloader.STATUS_READY
+    // "Recommended" stays about general-purpose language & vision: installing transcription alone
+    // must not hide the E2B hint, because Reed and other text/image apps still can't run anything.
+    val anyGenerationReady = ModelCatalog.LOCAL_MODELS.any(::isReady)
+    // Any installed on-device capability (Gemma or ASR) means an approved app can do *something* locally.
+    val anyOnDeviceReady = ModelCatalog.ALL_MODELS.any(::isReady)
+    val firstRun = ready && !anyOnDeviceReady && state.accounts.isEmpty() &&
         downloads.values.none { it.status != ModelDownloader.STATUS_NONE }
 
     Surface(Modifier.fillMaxSize(), color = scheme.background) {
@@ -756,7 +786,7 @@ private fun AiModelsScreen(
                                 AccessRequestCard(
                                     request = request,
                                     grant = requesterRow?.grant,
-                                    canServeOnDevice = anyLocalReady,
+                                    canServeOnDevice = anyOnDeviceReady,
                                     canServeCloud = state.accounts.isNotEmpty(),
                                     onGrant = onGrantRequest,
                                     onDismiss = onDismissRequest,
@@ -765,8 +795,9 @@ private fun AiModelsScreen(
                             } else if (firstRun) {
                                 Text(
                                     text = "Layer runs AI for your apps in one place. Download a model to keep " +
-                                        "everything on this phone, or connect a cloud account for larger models. " +
-                                        "Apps can use AI only after you allow them.",
+                                        "everything on this phone — language & vision for text and images, English " +
+                                        "transcription for podcasts and audio — or connect a cloud account for larger " +
+                                        "models. Apps can use AI only after you allow them.",
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = scheme.onSurfaceVariant,
                                 )
@@ -775,17 +806,18 @@ private fun AiModelsScreen(
                             val left: @Composable ColumnScope.() -> Unit = {
                                 LocalModelsSection(
                                     usedBytes = state.usedModelBytes,
+                                    modelDiskBytes = state.modelDiskBytes,
                                     freeBytes = state.freeStorageBytes,
                                     downloads = downloads,
                                     pending = pending,
-                                    recommendFirst = !anyLocalReady,
+                                    recommendFirst = !anyGenerationReady,
                                     onDownload = onDownload,
                                     onPause = onPauseDownload,
                                     onDiscard = { spec, bytes ->
                                         if (bytes > 0L) confirm = PendingConfirm.DiscardDownload(spec, bytes)
                                         else onDiscardDownload(spec.id)
                                     },
-                                    onRemove = { spec -> confirm = PendingConfirm.RemoveModel(spec) },
+                                    onRemove = { spec, bytes -> confirm = PendingConfirm.RemoveModel(spec, bytes) },
                                 )
                                 Spacer(Modifier.height(24.dp))
                                 CloudAccountsSection(
@@ -877,8 +909,13 @@ private fun AiModelsScreen(
     when (val c = confirm) {
         is PendingConfirm.RemoveModel -> ConfirmDialog(
             title = "Remove ${c.spec.label}?",
-            body = "Frees ${formatBytes(c.spec.expectedBytes)}. Apps that use it will stop until you download it again " +
-                "(${formatBytes(c.spec.expectedBytes)}).",
+            body = if (c.spec.kind == ModelKind.TRANSCRIPTION) {
+                "Frees ${formatBytes(c.bytes)}. Transcripts your apps already saved are kept. New transcription " +
+                    "stops until you download it again (${formatBytes(c.spec.expectedBytes)})."
+            } else {
+                "Frees ${formatBytes(c.bytes)}. Apps that use it will stop until you download it again " +
+                    "(${formatBytes(c.spec.expectedBytes)})."
+            },
             confirmLabel = "Remove",
             onConfirm = {
                 confirm = null
@@ -1019,6 +1056,7 @@ private fun NoticeBanner(notice: Notice, onDismiss: () -> Unit) {
 @Composable
 private fun LocalModelsSection(
     usedBytes: Long,
+    modelDiskBytes: Map<String, Long>,
     freeBytes: Long,
     downloads: Map<String, ModelDownloadRecord>,
     pending: Map<String, PendingOp>,
@@ -1026,35 +1064,66 @@ private fun LocalModelsSection(
     onDownload: (String) -> Unit,
     onPause: (String) -> Unit,
     onDiscard: (LocalModelSpec, Long) -> Unit,
-    onRemove: (LocalModelSpec) -> Unit,
+    onRemove: (LocalModelSpec, Long) -> Unit,
 ) {
     val scheme = MaterialTheme.colorScheme
+    // Disk is re-measured on every status change; between measurements, bytes still streaming in are
+    // added from the downloader's live counter so "use" and "free" move with the progress bar (§8).
+    val streaming = ModelCatalog.ALL_MODELS.sumOf { spec ->
+        val rec = downloads[spec.id]
+        if (rec?.status == ModelDownloader.STATUS_DOWNLOADING) {
+            (rec.bytesDownloaded - (modelDiskBytes[spec.id] ?: 0L)).coerceAtLeast(0L)
+        } else 0L
+    }
+    val liveUsed = usedBytes + streaming
+    val liveFree = if (freeBytes >= 0L) (freeBytes - streaming).coerceAtLeast(0L) else -1L
+
     SectionTitle("On this device", Modifier.padding(bottom = 4.dp))
     Text(
         text = buildString {
-            append(if (usedBytes > 0L) "Models use ${formatBytes(usedBytes)}" else "Private models that run on this phone")
-            if (freeBytes >= 0L) append(" · ${formatBytes(freeBytes)} free")
+            append(if (liveUsed > 0L) "Models use ${formatBytes(liveUsed)}" else "Private models that run on this phone")
+            if (liveFree >= 0L) append(" · ${formatBytes(liveFree)} free")
         },
         style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
         color = scheme.onSurfaceVariant,
         modifier = Modifier.padding(bottom = 8.dp),
     )
 
-    Surface(color = scheme.surfaceContainer, shape = TileShape, modifier = Modifier.fillMaxWidth()) {
-        Column {
-            ModelCatalog.LOCAL_MODELS.forEachIndexed { idx, spec ->
-                if (idx > 0) RowDivider()
-                LocalModelRow(
-                    spec = spec,
-                    record = downloads[spec.id],
-                    pending = pending[spec.id],
-                    freeBytes = freeBytes,
-                    recommended = recommendFirst && idx == 0,
-                    onDownload = { onDownload(spec.id) },
-                    onPause = { onPause(spec.id) },
-                    onDiscard = { bytes -> onDiscard(spec, bytes) },
-                    onRemove = { onRemove(spec) },
+    val groups = listOf(
+        "Language & vision" to ModelCatalog.LOCAL_MODELS,
+        "English transcription" to ModelCatalog.ASR_MODELS,
+    ).filter { it.second.isNotEmpty() }
+
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        groups.forEach { (caption, specs) ->
+            Column {
+                Text(
+                    text = caption,
+                    style = MaterialTheme.typography.labelLarge,
+                    color = scheme.onSurfaceVariant,
+                    // Sits on the same left rail as the section title and the cards below (§10).
+                    modifier = Modifier.padding(bottom = 6.dp),
                 )
+                Surface(color = scheme.surfaceContainer, shape = TileShape, modifier = Modifier.fillMaxWidth()) {
+                    Column {
+                        specs.forEachIndexed { idx, spec ->
+                            if (idx > 0) RowDivider()
+                            val onDisk = modelDiskBytes[spec.id] ?: 0L
+                            LocalModelRow(
+                                spec = spec,
+                                record = downloads[spec.id],
+                                pending = pending[spec.id],
+                                diskBytes = onDisk,
+                                freeBytes = liveFree,
+                                recommended = recommendFirst && spec.kind == ModelKind.GENERATION && idx == 0,
+                                onDownload = { onDownload(spec.id) },
+                                onPause = { onPause(spec.id) },
+                                onDiscard = { bytes -> onDiscard(spec, bytes) },
+                                onRemove = { onRemove(spec, onDisk.takeIf { it > 0L } ?: spec.expectedBytes) },
+                            )
+                        }
+                    }
+                }
             }
         }
     }
@@ -1066,6 +1135,7 @@ private fun LocalModelRow(
     spec: LocalModelSpec,
     record: ModelDownloadRecord?,
     pending: PendingOp?,
+    diskBytes: Long,
     freeBytes: Long,
     recommended: Boolean,
     onDownload: () -> Unit,
@@ -1084,7 +1154,12 @@ private fun LocalModelRow(
     }
     val pct = (bytes.toDouble() / total.coerceAtLeast(1L).toDouble()).coerceIn(0.0, 1.0)
     val pctLabel = "${(pct * 100).toInt()}%"
-    val description = spec.subtitle.substringBefore(" · ")
+    val description = modelDescription(spec)
+    var showDetails by rememberSaveable(spec.id) { mutableStateOf(false) }
+
+    // Same headroom the downloader enforces, so the pre-warning matches the real refusal.
+    val needed = (spec.expectedBytes - bytes).coerceAtLeast(0L) + headroomFor(spec)
+    val lowSpace = freeBytes in 0 until needed
 
     // Honest stall detection while bytes should be flowing (§8): tick once per second only while downloading.
     val nowMs by produceState(System.currentTimeMillis(), status) {
@@ -1099,9 +1174,31 @@ private fun LocalModelRow(
 
     Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-            Column(Modifier.weight(1f)) {
-                Text(spec.label, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium)
-                Text(description, style = MaterialTheme.typography.bodyMedium, color = scheme.onSurfaceVariant)
+            // Tapping the model's name inspects it (§4): reveals provenance, licence and capabilities.
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = 48.dp)
+                    .clip(MaterialTheme.shapes.small)
+                    .toggleable(value = showDetails, role = Role.Button, onValueChange = { showDetails = it }),
+            ) {
+                Column(Modifier.weight(1f)) {
+                    // Balanced breaks: in the narrower unfolded pane a long name splits evenly
+                    // ("Parakeet TDT / 0.6B v2") instead of orphaning its last token (§10).
+                    Text(
+                        spec.label,
+                        style = MaterialTheme.typography.bodyLarge.copy(lineBreak = LineBreak.Heading),
+                        fontWeight = FontWeight.Medium,
+                    )
+                    Text(description, style = MaterialTheme.typography.bodyMedium, color = scheme.onSurfaceVariant)
+                }
+                Icon(
+                    painterResource(R.drawable.pl_chevron_right),
+                    contentDescription = if (showDetails) "Hide model details" else "Show model details",
+                    tint = scheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 4.dp).size(20.dp).rotate(if (showDetails) 90f else 0f),
+                )
             }
             Spacer(Modifier.width(8.dp))
             when (status) {
@@ -1113,25 +1210,20 @@ private fun LocalModelRow(
             }
         }
 
+        if (showDetails) ModelDetails(spec)
+
         when (status) {
             ModelDownloader.STATUS_READY -> {
-                StatusLine(lead = "Ready", leadColor = scheme.primary, rest = "${formatBytes(spec.expectedBytes)} · SHA-256 verified")
+                val footprint = diskBytes.takeIf { it > 0L } ?: spec.expectedBytes
+                StatusLine(lead = "Ready", leadColor = scheme.primary, rest = "${formatBytes(footprint)} · SHA-256 verified")
             }
             ModelDownloader.STATUS_NONE -> {
-                val needed = spec.expectedBytes + LOCAL_HEADROOM_BYTES
-                val lowSpace = freeBytes in 0 until needed
                 StatusLine(
                     lead = if (recommended) "Recommended" else null,
                     leadColor = scheme.primary,
                     rest = "${formatBytes(spec.expectedBytes)} download",
                 )
-                if (lowSpace) {
-                    Text(
-                        text = "Needs about ${formatBytes(needed)} free — ${formatBytes(freeBytes)} available.",
-                        style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
-                        color = scheme.error,
-                    )
-                }
+                if (lowSpace) LowSpaceWarning(needed, freeBytes)
                 friendlyDownloadError(record?.error)?.let { msg ->
                     Text(msg, style = MaterialTheme.typography.bodySmall, color = scheme.error)
                 }
@@ -1150,7 +1242,8 @@ private fun LocalModelRow(
             }
             ModelDownloader.STATUS_VERIFYING -> {
                 ProgressBlock(
-                    text = "Verifying file · ${formatBytes(bytes)} / ${formatBytes(total)} · $pctLabel",
+                    text = "${if (spec.isMultiFile) "Verifying files" else "Verifying file"} · " +
+                        "${formatBytes(bytes)} / ${formatBytes(total)} · $pctLabel",
                     progress = pct.toFloat(),
                     active = true,
                 )
@@ -1171,6 +1264,10 @@ private fun LocalModelRow(
                         active = false,
                     )
                 }
+                // The storage error already states the numbers; avoid saying it twice.
+                if (lowSpace && record?.error?.lowercase(Locale.ROOT)?.startsWith("not enough free storage") != true) {
+                    LowSpaceWarning(needed, freeBytes)
+                }
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     FilledTonalButton(onClick = onDownload, modifier = Modifier.heightIn(min = 48.dp)) {
                         Text(if (bytes > 0L) "Resume" else "Try again")
@@ -1183,6 +1280,66 @@ private fun LocalModelRow(
         }
     }
 }
+
+@Composable
+private fun LowSpaceWarning(needed: Long, freeBytes: Long) {
+    Text(
+        text = "Needs about ${formatBytes(needed)} free — ${formatBytes(freeBytes)} available.",
+        style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
+        color = MaterialTheme.colorScheme.error,
+    )
+}
+
+/** Quiet provenance block: capabilities, packaging and licence attribution (CC BY 4.0 for Parakeet). */
+@Composable
+private fun ModelDetails(spec: LocalModelSpec) {
+    val scheme = MaterialTheme.colorScheme
+    val lines = buildList {
+        if (spec.kind == ModelKind.TRANSCRIPTION) {
+            add("Works offline on speech audio. Transcripts stay with the app that asked for them.")
+            if (spec.isMultiFile) add("${spec.assets.size} files, each SHA-256 pinned · Revision ${spec.revision}")
+        } else {
+            add("Reads text and images · ${String.format(Locale.US, "%,d", spec.contextTokens)}-token context")
+            add("Single file, SHA-256 pinned · Revision ${spec.revision}")
+        }
+        add("Shared by every app you allow below. Nothing leaves this phone.")
+    }
+    Surface(color = scheme.surfaceContainerHigh, shape = MaterialTheme.shapes.small, modifier = Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(horizontal = 12.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            lines.forEach { Text(it, style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant) }
+            spec.attribution?.let {
+                Text(
+                    text = it,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = scheme.onSurfaceVariant,
+                    modifier = Modifier.padding(top = 2.dp),
+                )
+            }
+        }
+    }
+}
+
+/** Role-first one-liner; the size lives on the status line so it's never stated twice. */
+private fun modelDescription(spec: LocalModelSpec): String = when (spec.kind) {
+    ModelKind.TRANSCRIPTION -> {
+        val lang = when {
+            spec.languages == setOf("en") -> "English"
+            spec.languages.isEmpty() -> "Multilingual"
+            else -> spec.languages.joinToString(", ") { Locale.forLanguageTag(it).getDisplayLanguage(Locale.US) }
+        }
+        val timing = when {
+            spec.wordTimestamps -> " with word timestamps"
+            spec.segmentTimestamps -> " with sentence timestamps"
+            else -> ""
+        }
+        "$lang speech to text$timing"
+    }
+    ModelKind.GENERATION -> spec.subtitle.substringBefore(" · ")
+}
+
+/** Mirrors ModelDownloader's safety margin (multi-file installs stage before publishing). */
+private fun headroomFor(spec: LocalModelSpec): Long =
+    if (spec.isMultiFile) 256L * 1024L * 1024L else 128L * 1024L * 1024L
 
 @Composable
 private fun ProgressBlock(text: String, progress: Float, active: Boolean) {
@@ -1764,12 +1921,12 @@ private fun ConfirmDialog(
 
 private const val USAGE_COLLAPSED = 8
 private const val STALL_AFTER_SEC = 15L
-private const val LOCAL_HEADROOM_BYTES = 128L * 1024L * 1024L
 
 private fun formatBytes(bytes: Long): String {
+    // Decimal units, matching Android's Storage settings and the catalog's published sizes (662 MB, 2.48 GB).
     if (bytes <= 0L) return "0 MB"
-    val mb = bytes / (1024.0 * 1024.0)
-    val gb = mb / 1024.0
+    val mb = bytes / 1_000_000.0
+    val gb = bytes / 1_000_000_000.0
     return when {
         gb >= 1.0 -> String.format(Locale.US, "%.2f GB", gb)
         mb >= 10.0 -> String.format(Locale.US, "%.0f MB", mb)

@@ -3,6 +3,7 @@ package dev.mandel.layer.pods.backup
 import dev.mandel.layer.pods.model.AutoDeletePolicy
 import dev.mandel.layer.pods.model.Episode
 import dev.mandel.layer.pods.model.EpisodeDisplayPrefs
+import dev.mandel.layer.pods.model.EpisodeQuote
 import dev.mandel.layer.pods.model.Feed
 import dev.mandel.layer.pods.model.FeedPrefs
 import dev.mandel.layer.pods.model.FeedSortMode
@@ -32,6 +33,7 @@ data class BackupShowDefaultsPatch(
     val autoDeletePolicy: AutoDeletePolicy? = null,
     val removeAds: Boolean? = null,
     val playbackSpeed: Float? = null,
+    val autoTranscribe: Boolean? = null,
 )
 
 data class BackupEpisodeDisplayPatch(
@@ -60,6 +62,43 @@ data class BackupEpisode(
     fun resolveId(): String? = Keys.episode(guid, mediaUrl) ?: id?.trim()?.takeIf { it.isNotEmpty() }
 }
 
+data class BackupQuote(
+    val quoteId: String,
+    val feedId: String,
+    val feedUrl: String? = null,
+    val epId: String,
+    val startMs: Long? = null,
+    val endMs: Long? = null,
+    val displayMs: Long? = null,
+    val body: String,
+    val episodeTitle: String = "",
+    val showTitle: String = "",
+    val sourceKey: String? = null,
+    val createdAt: Long = 0L,
+    val updatedAt: Long = 0L,
+) {
+    fun resolveFeedId(): String =
+        feedUrl?.trim()?.takeIf { it.startsWith("http://", ignoreCase = true) || it.startsWith("https://", ignoreCase = true) }
+            ?.let(Keys::feed)
+            ?: feedId
+
+    fun toEpisodeQuote(): EpisodeQuote = EpisodeQuote(
+        quoteId = quoteId,
+        feedId = resolveFeedId(),
+        epId = epId,
+        startMs = startMs,
+        endMs = endMs,
+        displayMs = displayMs,
+        body = body,
+        episodeTitle = episodeTitle,
+        showTitle = showTitle,
+        sourceKey = sourceKey,
+        createdAt = createdAt,
+        updatedAt = updatedAt,
+        deletedAt = null,
+    )
+}
+
 data class ParsedLibraryBackup(
     val format: LibraryExportFormat,
     val version: Int = PodsBackup.BACKUP_VERSION,
@@ -70,6 +109,8 @@ data class ParsedLibraryBackup(
     val feedPrefsByFeedId: Map<String, FeedPrefs> = emptyMap(),
     /** Keyed by feedId (`Keys.feed(url)` or fallback feedId key). */
     val episodesByFeedId: Map<String, List<BackupEpisode>> = emptyMap(),
+    /** Saved episode quotes (`episode_quotes`, P10). */
+    val quotes: List<BackupQuote> = emptyList(),
 )
 
 data class LocalEpisodeState(
@@ -170,6 +211,7 @@ object PodsBackup {
         touchedEpisodesByFeedId: Map<String, List<Episode>>,
         includePlaybackHistory: Boolean = true,
         nowMs: Long = System.currentTimeMillis(),
+        quotes: List<EpisodeQuote> = emptyList(),
     ): String {
         val validFeeds = FeedSortMode.sortFeeds(feeds.filter { it.url.isNotBlank() }, FeedSortMode.ALPHABETICAL)
         val urlByFeedId = validFeeds.associate { it.id to it.url.trim() }
@@ -209,6 +251,7 @@ object PodsBackup {
             put("autoDeletePolicy", showDefaults.autoDeletePolicy.wire)
             put("removeAds", showDefaults.removeAds)
             put("playbackSpeed", ShowDefaults.clampSpeed(showDefaults.playbackSpeed).toDouble())
+            put("autoTranscribe", showDefaults.autoTranscribe)
             put("episodeDisplay", displayObj)
         }
         root.put("defaults", defaultsObj)
@@ -226,6 +269,7 @@ object PodsBackup {
                     if (p.autoDeletePolicy != null) put("autoDeletePolicy", p.autoDeletePolicy.wire)
                     if (p.removeAds != null) put("removeAds", p.removeAds)
                     if (p.playbackSpeed != null) put("playbackSpeed", ShowDefaults.clampSpeed(p.playbackSpeed).toDouble())
+                    if (p.autoTranscribe != null) put("autoTranscribe", p.autoTranscribe)
                     if (p.userAgent != UserAgentMode.AUTO) put("userAgent", p.userAgent.wire)
                     if (p.pinnedExactWake) put("pinnedExactWake", true)
                 },
@@ -263,6 +307,33 @@ object PodsBackup {
                 epsObj.put(key, arr)
             }
             root.put("episodes", epsObj)
+        }
+
+        val liveQuotes = quotes
+            .filter { it.deletedAt == null && it.quoteId.isNotBlank() && it.epId.isNotBlank() && it.body.isNotBlank() }
+            .sortedWith(compareByDescending<EpisodeQuote> { it.createdAt }.thenBy { it.quoteId })
+        if (liveQuotes.isNotEmpty()) {
+            val quotesArr = JSONArray()
+            for (q in liveQuotes) {
+                quotesArr.put(
+                    JSONObject().apply {
+                        put("quoteId", q.quoteId)
+                        put("feedId", q.feedId)
+                        urlByFeedId[q.feedId]?.let { put("feedUrl", it) }
+                        put("epId", q.epId)
+                        if (q.startMs != null) put("startMs", q.startMs)
+                        if (q.endMs != null) put("endMs", q.endMs)
+                        if (q.displayMs != null) put("displayMs", q.displayMs)
+                        put("body", q.body)
+                        if (q.episodeTitle.isNotBlank()) put("episodeTitle", q.episodeTitle)
+                        if (q.showTitle.isNotBlank()) put("showTitle", q.showTitle)
+                        if (!q.sourceKey.isNullOrBlank()) put("sourceKey", q.sourceKey)
+                        put("createdAt", q.createdAt)
+                        put("updatedAt", q.updatedAt)
+                    },
+                )
+            }
+            root.put("quotes", quotesArr)
         }
 
         return root.toString(2)
@@ -372,11 +443,46 @@ object PodsBackup {
             }
         }
 
+        val quotesList = mutableListOf<BackupQuote>()
+        val seenQuoteIds = LinkedHashSet<String>()
+        val quotesArr = root.optJSONArray("quotes")
+        if (quotesArr != null) {
+            for (i in 0 until quotesArr.length()) {
+                val qo = quotesArr.optJSONObject(i) ?: continue
+                val quoteId = qo.optString("quoteId", "").trim()
+                val feedUrl = qo.optString("feedUrl", "").trim().takeIf { it.isNotEmpty() }
+                val rawFeedId = qo.optString("feedId", "").trim()
+                val resolvedFeedId = feedUrl?.let(::resolveFeedKeyToId) ?: rawFeedId
+                val epId = qo.optString("epId", "").trim()
+                val body = qo.optString("body", "").trim()
+                if (quoteId.isEmpty() || resolvedFeedId.isEmpty() || epId.isEmpty() || body.isEmpty()) continue
+                if (!seenQuoteIds.add(quoteId)) continue
+                val createdAt = qo.optLong("createdAt", 0L).coerceAtLeast(0L)
+                val updatedAt = qo.optLong("updatedAt", createdAt).coerceAtLeast(createdAt)
+                quotesList += BackupQuote(
+                    quoteId = quoteId,
+                    feedId = resolvedFeedId,
+                    feedUrl = feedUrl,
+                    epId = epId,
+                    startMs = if (qo.has("startMs") && !qo.isNull("startMs")) qo.optLong("startMs").coerceAtLeast(0L) else null,
+                    endMs = if (qo.has("endMs") && !qo.isNull("endMs")) qo.optLong("endMs").coerceAtLeast(0L) else null,
+                    displayMs = if (qo.has("displayMs") && !qo.isNull("displayMs")) qo.optLong("displayMs").coerceAtLeast(0L) else null,
+                    body = body,
+                    episodeTitle = qo.optString("episodeTitle", "").trim(),
+                    showTitle = qo.optString("showTitle", "").trim(),
+                    sourceKey = qo.optString("sourceKey", "").trim().takeIf { it.isNotEmpty() },
+                    createdAt = createdAt,
+                    updatedAt = updatedAt,
+                )
+            }
+        }
+
         val recognized = root.optString("format") == FORMAT_ID ||
             feedsArr != null ||
             defaultsObj != null ||
             prefsObj != null ||
-            epsObj != null
+            epsObj != null ||
+            quotesArr != null
         if (!recognized) {
             throw IllegalArgumentException("That JSON file isn't a Pods backup")
         }
@@ -389,7 +495,24 @@ object PodsBackup {
             episodeDisplay = episodeDisplayPatch,
             feedPrefsByFeedId = feedPrefsMap,
             episodesByFeedId = episodesMap,
+            quotes = quotesList,
         )
+    }
+
+    /**
+     * Lossless LWW merge for an imported [EpisodeQuote]:
+     * - Absent locally -> adopts [imported].
+     * - Present locally -> adopts [imported] only if `imported.updatedAt > local.updatedAt`;
+     *   otherwise returns `null` (keep local unchanged, idempotent on re-import).
+     */
+    fun mergeQuote(local: EpisodeQuote?, imported: EpisodeQuote): EpisodeQuote? {
+        if (imported.quoteId.isBlank() || imported.body.isBlank()) return null
+        if (local == null) return imported.copy(deletedAt = null)
+        return if (imported.updatedAt > local.updatedAt) {
+            imported.copy(deletedAt = null)
+        } else {
+            null
+        }
     }
 
     /** Merges an imported [BackupShowDefaultsPatch] onto [local], keeping any omitted fields unchanged. */
@@ -402,6 +525,7 @@ object PodsBackup {
             autoDeletePolicy = patch.autoDeletePolicy ?: local.autoDeletePolicy,
             removeAds = patch.removeAds ?: local.removeAds,
             playbackSpeed = ShowDefaults.clampSpeed(patch.playbackSpeed ?: local.playbackSpeed),
+            autoTranscribe = patch.autoTranscribe ?: local.autoTranscribe,
         )
     }
 
@@ -437,6 +561,7 @@ object PodsBackup {
             pinnedExactWake = local.pinnedExactWake || imported.pinnedExactWake,
             autoRefresh = imported.autoRefresh ?: local.autoRefresh,
             playbackSpeed = (imported.playbackSpeed ?: local.playbackSpeed)?.let(ShowDefaults::clampSpeed),
+            autoTranscribe = imported.autoTranscribe ?: local.autoTranscribe,
         )
     }
 
@@ -540,8 +665,9 @@ object PodsBackup {
         val playbackSpeed = if (o.has("playbackSpeed") && !o.isNull("playbackSpeed")) {
             ShowDefaults.clampSpeed(o.optDouble("playbackSpeed", ShowDefaults.DEFAULT_PLAYBACK_SPEED.toDouble()).toFloat())
         } else null
+        val autoTranscribe = if (o.has("autoTranscribe") && !o.isNull("autoTranscribe")) o.optBoolean("autoTranscribe") else null
         if (autoRefresh == null && autoDownload == null && autoDownloadKeep == null &&
-            autoDeletePolicy == null && removeAds == null && playbackSpeed == null
+            autoDeletePolicy == null && removeAds == null && playbackSpeed == null && autoTranscribe == null
         ) {
             return null
         }
@@ -552,6 +678,7 @@ object PodsBackup {
             autoDeletePolicy = autoDeletePolicy,
             removeAds = removeAds,
             playbackSpeed = playbackSpeed,
+            autoTranscribe = autoTranscribe,
         )
     }
 
@@ -602,6 +729,7 @@ object PodsBackup {
             playbackSpeed = if (o.has("playbackSpeed") && !o.isNull("playbackSpeed")) {
                 ShowDefaults.clampSpeed(o.optDouble("playbackSpeed", ShowDefaults.DEFAULT_PLAYBACK_SPEED.toDouble()).toFloat())
             } else null,
+            autoTranscribe = if (o.has("autoTranscribe") && !o.isNull("autoTranscribe")) o.optBoolean("autoTranscribe") else null,
         )
     }
 

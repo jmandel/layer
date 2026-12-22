@@ -28,6 +28,69 @@ class LayerClient(ctx: Context) {
     /** Every live record of a collection: {id: {field: value}}. */
     fun list(coll: String): JSONObject = JSONObject(call("list", coll).getString("json") ?: "{}")
 
+    /** One sorted, byte-bounded page returned by [listPage]. */
+    data class ListPage(
+        val records: JSONObject,
+        val nextAfterId: String?,
+        val hasMore: Boolean,
+    )
+
+    /**
+     * Fetch one deterministic, size-bounded page of live records in [coll] strictly after [afterId].
+     * Keeps each Binder IPC well under Android's 1 MB transaction limit.
+     */
+    fun listPage(
+        coll: String,
+        afterId: String? = null,
+        maxBytes: Int = DEFAULT_LIST_PAGE_BYTES,
+    ): ListPage {
+        val b = call(
+            "list_page",
+            coll,
+            Bundle().apply {
+                if (!afterId.isNullOrEmpty()) putString("afterId", afterId)
+                putInt("maxBytes", maxBytes)
+            },
+        )
+        val records = JSONObject(b.getString("json") ?: "{}")
+        val hasMore = b.getBoolean("hasMore", false)
+        val nextAfterId = b.getString("nextAfterId")?.takeIf { it.isNotEmpty() }
+        return ListPage(
+            records = records,
+            nextAfterId = if (hasMore) nextAfterId else null,
+            hasMore = hasMore,
+        )
+    }
+
+    /**
+     * Fetch every live record of [coll] across size-bounded Binder pages, merging them into one
+     * `{id: {field: value}}` [JSONObject]. Falls back to legacy [list] on an older Layer app that
+     * does not yet support `list_page`.
+     */
+    fun listAllPaged(coll: String, maxBytes: Int = DEFAULT_LIST_PAGE_BYTES): JSONObject {
+        val all = JSONObject()
+        var cursor: String? = null
+        while (true) {
+            val page = try {
+                listPage(coll, afterId = cursor, maxBytes = maxBytes)
+            } catch (e: LayerError) {
+                if (cursor == null && e.message?.contains("unknown method") == true) {
+                    return list(coll)
+                }
+                throw e
+            }
+            val keys = page.records.keys()
+            while (keys.hasNext()) {
+                val id = keys.next()
+                all.put(id, page.records.get(id))
+            }
+            val next = page.nextAfterId
+            if (!page.hasMore || next == null || next == cursor) break
+            cursor = next
+        }
+        return all
+    }
+
     /**
      * Write fields of a record (others are left as they are).
      * When [lazy] is true, writes locally immediately without triggering an immediate radio sync.
@@ -180,6 +243,8 @@ class LayerClient(ctx: Context) {
 
         /** Writes per batch call; keeps each IPC well under Binder's 1 MB limit. */
         const val BATCH_MAX = 200
+        /** Default JSON byte budget per [listPage] IPC (well under Binder's 1 MB limit). */
+        const val DEFAULT_LIST_PAGE_BYTES = 256 * 1024
         const val AUTHORITY = "dev.mandel.layer.provider"
         val PROVIDER: Uri = Uri.parse("content://$AUTHORITY")
         fun uri(coll: String): Uri = Uri.parse("content://$AUTHORITY/$coll")

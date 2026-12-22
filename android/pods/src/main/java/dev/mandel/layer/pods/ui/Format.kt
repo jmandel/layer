@@ -467,8 +467,12 @@ object Fmt {
         return "${(done.toDouble() / unit).roundToInt()} / ${(total.toDouble() / unit).roundToInt()} $name"
     }
 
-    /** Who asked for this download: you, or Smart Cache. */
-    fun downloadOriginTag(origin: DownloadOrigin): String = if (origin == DownloadOrigin.AUTO_CACHE) "Smart cache" else "Manual"
+    /** Who asked for this download: you, show auto-download, or Smart Cache. */
+    fun downloadOriginTag(origin: DownloadOrigin): String = when (origin) {
+        DownloadOrigin.AUTO_CACHE -> "Smart cache"
+        DownloadOrigin.AUTO -> "Auto"
+        else -> "Manual"
+    }
 
     /** A bare web address in plain-text notes, as [start, end) plus the URL to open. */
     data class Link(val start: Int, val end: Int, val url: String)

@@ -13,12 +13,14 @@ import dev.mandel.layer.pods.db.FeedShellInput
 import dev.mandel.layer.pods.db.LayerEpisodeStateUpdate
 import dev.mandel.layer.pods.db.PodsLocalPrefs
 import dev.mandel.layer.pods.db.PodsRepository
+import dev.mandel.layer.pods.db.TasteRepository
 import dev.mandel.layer.pods.db.UsageRecord
 import dev.mandel.layer.pods.model.Episode
 import dev.mandel.layer.pods.model.Feed
 import dev.mandel.layer.pods.model.FeedPrefs
 import dev.mandel.layer.pods.model.LayerSyncState
 import dev.mandel.layer.pods.model.ShowDefaults
+import dev.mandel.layer.pods.model.TasteProfile
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -122,11 +124,14 @@ internal interface PodsSyncLocalStore {
     fun upsertShowDefaults(defaults: ShowDefaults, timestamps: ShowDefaultsTimestamps)
     fun getAllFeedPrefsRecords(): Map<String, FeedPrefsRecord>
     fun upsertFeedPrefs(prefs: FeedPrefs, now: Long)
+    fun getTasteProfile(): TasteProfile? = null
+    fun upsertSyncedTasteProfile(profile: TasteProfile) {}
 }
 
 internal class RepoPodsSyncLocalStore(
     private val repo: PodsRepository,
     private val localPrefs: PodsLocalPrefs,
+    private val tasteRepo: TasteRepository? = null,
 ) : PodsSyncLocalStore {
     override var layerGranted: Boolean
         get() = localPrefs.layerGranted
@@ -168,6 +173,12 @@ internal class RepoPodsSyncLocalStore(
     override fun getAllFeedPrefsRecords(): Map<String, FeedPrefsRecord> = repo.getAllFeedPrefsRecords()
 
     override fun upsertFeedPrefs(prefs: FeedPrefs, now: Long) = repo.upsertFeedPrefs(prefs, now = now)
+
+    override fun getTasteProfile(): TasteProfile? = tasteRepo?.getProfile()
+
+    override fun upsertSyncedTasteProfile(profile: TasteProfile) {
+        tasteRepo?.upsertSyncedProfile(profile)
+    }
 }
 
 /**
@@ -191,6 +202,7 @@ class PodsLayerSync internal constructor(
     private val execute: (() -> Unit) -> Unit,
     private val postDelayed: (Long, () -> Unit) -> Unit,
     private val nowMs: () -> Long = { System.currentTimeMillis() },
+    private val onRemoteEpisodeProgressApplied: (feedId: String, updates: List<LayerEpisodeStateUpdate>) -> Unit = { _, _ -> },
 ) {
     constructor(
         context: Context,
@@ -198,15 +210,18 @@ class PodsLayerSync internal constructor(
         localPrefs: PodsLocalPrefs,
         currentlyPlayingMediaId: () -> String?,
         onNewSubscriptionsFromLayer: (List<String>) -> Unit,
+        tasteRepo: TasteRepository? = null,
+        onRemoteEpisodeProgressApplied: (feedId: String, updates: List<LayerEpisodeStateUpdate>) -> Unit = { _, _ -> },
     ) : this(
         transport = AndroidLayerSyncTransport(context),
-        localStore = RepoPodsSyncLocalStore(repo, localPrefs),
+        localStore = RepoPodsSyncLocalStore(repo, localPrefs, tasteRepo),
         baseDir = File(context.applicationContext.filesDir, "layer"),
         deviceTagProvider = defaultDeviceTagProvider(context),
         currentlyPlayingMediaId = currentlyPlayingMediaId,
         onNewSubscriptionsFromLayer = onNewSubscriptionsFromLayer,
         execute = defaultExecutor(),
         postDelayed = defaultMainPoster(),
+        onRemoteEpisodeProgressApplied = onRemoteEpisodeProgressApplied,
     )
 
     private val base: BaseStore by lazy { BaseStore(baseDir) }
@@ -320,7 +335,7 @@ class PodsLayerSync internal constructor(
     private fun ensureObserversRegisteredLocked() {
         if (!observing) {
             observing = true
-            for (coll in listOf(Keys.COLL_FEED, Keys.COLL_USAGE, Keys.COLL_FEEDPREF, Keys.COLL_DEFAULTS)) {
+            for (coll in listOf(Keys.COLL_FEED, Keys.COLL_USAGE, Keys.COLL_FEEDPREF, Keys.COLL_DEFAULTS, Keys.COLL_TASTE)) {
                 runCatching { transport.registerObserver(coll) { onObservedCollectionChanged(coll) } }
             }
         }
@@ -432,6 +447,8 @@ class PodsLayerSync internal constructor(
         if (providerConfirmedAbsent) return
         val fields = episodeToLayerFields(episode)
         if (fields.isEmpty()) return
+        // Explicitly send played=false on replay progress so remote devices clear prior played=true immediately.
+        val wireFields = if (!episode.played && episode.positionMs > 0L) fields + ("played" to false) else fields
         val coll = Keys.epColl(episode.feedId)
         execute {
             if (!safeIsProviderInstalled()) {
@@ -441,7 +458,7 @@ class PodsLayerSync internal constructor(
             if (!_state.value.granted && !localStore.layerGranted) return@execute
             markSelfWrite(coll)
             val ok = runCatching {
-                transport.set(coll, episode.id, LayerJson.obj(fields))
+                transport.set(coll, episode.id, LayerJson.obj(wireFields))
             }.isSuccess
             if (ok) {
                 runCatching { base.patchSingle(coll, episode.id, fields) }
@@ -504,6 +521,21 @@ class PodsLayerSync internal constructor(
         }
     }
 
+    fun pushTasteProfile(profile: TasteProfile) {
+        if (providerConfirmedAbsent) return
+        val payload = PrefsSyncMerge.tasteProfileToJson(profile)
+        execute {
+            if (!safeIsProviderInstalled()) {
+                handleProviderAbsentLocked()
+                return@execute
+            }
+            markSelfWrite(Keys.COLL_TASTE)
+            runCatching {
+                transport.set(Keys.COLL_TASTE, Keys.ID_TASTE_PROFILE, payload)
+            }
+        }
+    }
+
     private fun runPassLocked() {
         if (!safeIsProviderInstalled()) {
             handleProviderAbsentLocked()
@@ -521,10 +553,12 @@ class PodsLayerSync internal constructor(
             runCatching {
                 transport.describe(Keys.COLL_DEFAULTS, "Pods", listOf("id"), listOf("autoDeletePolicy"))
                 transport.describe(Keys.COLL_FEEDPREF, "Pods", listOf("feedId"), listOf("autoDeletePolicy"))
+                transport.describe(Keys.COLL_TASTE, "Pods", listOf("manualText"), listOf("learnedText"))
             }
             syncUsageLocked()
             syncShowDefaultsLocked()
             syncFeedPrefsLocked()
+            syncTasteProfileLocked()
 
             // Now attempt antennapod.* (requires one-time owner grant)
             val remoteFeedsObj = try {
@@ -695,7 +729,7 @@ class PodsLayerSync internal constructor(
         val allIds = localTouched.keys + baseRecs.orEmpty().keys + remoteRecs.keys
         if (allIds.isEmpty()) return
 
-        val loadedMediaId = currentlyPlayingMediaId()
+        val activelyPlayingMediaId = currentlyPlayingMediaId()
         val writes = mutableListOf<LayerClient.Write>()
         val newBase = mutableMapOf<String, Fields>()
         val epUpdates = mutableListOf<LayerEpisodeStateUpdate>()
@@ -709,7 +743,7 @@ class PodsLayerSync internal constructor(
 
             val localPlayedAt = (localFields["playedAt"] as? Long) ?: 0L
             val remotePlayedAt = (remote?.get("playedAt") as? Long) ?: 0L
-            val keepLocal = keepLocalFieldsForEpisode(loadedMediaId, feedId, epId)
+            val keepLocal = keepLocalFieldsForEpisode(activelyPlayingMediaId, feedId, epId)
 
             val outcome = Merge.fields(
                 local = localFields,
@@ -758,6 +792,7 @@ class PodsLayerSync internal constructor(
 
         if (epUpdates.isNotEmpty()) {
             localStore.upsertLayerEpisodeStatesBatch(feedId, epUpdates)
+            runCatching { onRemoteEpisodeProgressApplied(feedId, epUpdates) }
         }
         if (writes.isNotEmpty()) transport.batch(writes)
         base.save(coll, newBase, baseRecs)
@@ -832,6 +867,20 @@ class PodsLayerSync internal constructor(
             runCatching { transport.batch(writes) }
         }
         feedPrefsBase.save(newBase, baseRecs)
+    }
+
+    private fun syncTasteProfileLocked() {
+        val local = localStore.getTasteProfile() ?: return
+        val remoteAll = runCatching { transport.list(Keys.COLL_TASTE) }.getOrNull() ?: return
+        val remoteObj = remoteAll.optJSONObject(Keys.ID_TASTE_PROFILE)
+        val outcome = PrefsSyncMerge.mergeTasteProfile(local = local, remoteJson = remoteObj)
+        if (outcome.writeLocal) {
+            localStore.upsertSyncedTasteProfile(outcome.merged)
+        }
+        outcome.toLayer?.let { payload ->
+            markSelfWrite(Keys.COLL_TASTE)
+            runCatching { transport.set(Keys.COLL_TASTE, Keys.ID_TASTE_PROFILE, payload) }
+        }
     }
 
     private fun refreshStatusLocked(grantedOverride: Boolean?) {
@@ -912,15 +961,17 @@ class PodsLayerSync internal constructor(
         }
 
         /**
-         * Protects the currently loaded episode's position (whether playing OR paused!)
-         * from being overwritten by a concurrent Layer sync pass (M15).
+         * Protects the episode's local position ONLY while it is actively playing
+         * (`playWhenReady` / playing). When paused, newer remote progress from another device
+         * is allowed to win and update local SQLite, UI state, and ExoPlayer (P2).
          */
         internal fun keepLocalFieldsForEpisode(
-            loadedMediaId: String?,
+            activeMediaId: String?,
             feedId: String,
             episodeId: String,
+            isPlaying: Boolean = true,
         ): Set<String> =
-            if (loadedMediaId != null && loadedMediaId == Keys.queueId(feedId, episodeId)) {
+            if (isPlaying && activeMediaId != null && activeMediaId == Keys.queueId(feedId, episodeId)) {
                 setOf("pos")
             } else {
                 emptySet()

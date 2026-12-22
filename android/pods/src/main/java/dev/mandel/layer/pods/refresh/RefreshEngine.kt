@@ -20,6 +20,7 @@ import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.OutOfQuotaPolicy
 import androidx.work.PeriodicWorkRequest
 import androidx.work.PeriodicWorkRequestBuilder
+import androidx.work.WorkInfo
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
@@ -35,6 +36,7 @@ import dev.mandel.layer.pods.model.UserAgentMode
 import dev.mandel.layer.pods.rss.RssParser
 import dev.mandel.layer.pods.widget.PodsShortcuts
 import dev.mandel.layer.pods.widget.PodsWidgets
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.StateFlow
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -44,6 +46,8 @@ import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import java.util.Locale
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Fetches RSS feeds with conditional `ETag` / `If-Modified-Since`, per-show User-Agent,
@@ -58,6 +62,20 @@ class RefreshEngine(
     private val onAutoDownloadCandidates: (List<Pair<String, String>>) -> Unit,
     onArtworkUrlsDiscovered: ((feedImageUrls: List<String>, episodeImageUrls: List<String>) -> Unit)? = null,
 ) {
+    private val activeWorkerCount = AtomicInteger(0)
+    private val deferredWakeReschedule = AtomicBoolean(false)
+
+    val isRefreshWorkerActive: Boolean get() = activeWorkerCount.get() > 0
+
+    internal fun beginWorkerRun() {
+        activeWorkerCount.incrementAndGet()
+    }
+
+    internal fun endWorkerRun(): Boolean {
+        val remaining = activeWorkerCount.decrementAndGet().coerceAtLeast(0)
+        return remaining == 0 && deferredWakeReschedule.getAndSet(false)
+    }
+
     private val coordinator = FeedRefreshCoordinator(
         backend = object : FeedRefreshBackend {
             override fun getAllActiveFeeds(): List<Feed> = repo.getAllFeeds(includeArchived = false)
@@ -221,7 +239,9 @@ class RefreshEngine(
                                 errorKind = RefreshErrorKind.PERSISTENT_FEED_ERROR,
                             )
                         }
-                        val parsed = source.inputStream().use { RssParser.parse(it) }
+                        val parsed = source.inputStream().use {
+                            RssParser.parse(it, baseUrl = resp.request.url.toString())
+                        }
                         val newEps = repo.applyParsedFeed(
                             feedId = feed.id,
                             feedUrl = feed.url,
@@ -268,12 +288,29 @@ class RefreshEngine(
     /**
      * Schedules Doze-friendly WorkManager jobs only (zero AlarmManager exact alarms):
      * 1. Cancels any legacy exact alarm left behind by older installs.
-     * 2. Single unique `OneTimeWork(REPLACE)` waking at `min(nextCheckAt)` with
-     *    `CONNECTED` + `batteryNotLow` so Android batches it into Doze maintenance windows.
+     * 2. Single unique `OneTimeWork` waking at `min(nextCheckAt)` with `CONNECTED` + `batteryNotLow`
+     *    so Android batches it into Doze maintenance windows. Never replaces/cancels an actively
+     *    running `RefreshWorker` (P9): defers while in-process worker is active, and uses
+     *    `APPEND_OR_REPLACE` when `WORK_NEXT_WAKE` is currently `RUNNING`.
      * 3. Daily full sweep (`CHARGING + UNMETERED + batteryNotLow`, `UPDATE`).
      */
     fun scheduleNextWake() {
+        if (isRefreshWorkerActive) {
+            deferredWakeReschedule.set(true)
+            return
+        }
         val wm = WorkManager.getInstance(context)
+        val running = isNextWakeWorkRunning(wm)
+        scheduleNextWakeInternal(wm, workerActive = running)
+    }
+
+    /** Called once cleanly at the end of [RefreshWorker.doWork] so the worker never self-cancels (P9). */
+    internal fun scheduleNextWakeAtWorkerEnd() {
+        val wm = WorkManager.getInstance(context)
+        scheduleNextWakeInternal(wm, workerActive = true)
+    }
+
+    private fun scheduleNextWakeInternal(wm: WorkManager, workerActive: Boolean) {
         val now = System.currentTimeMillis()
         val inputs = repo.getFeedScheduleInputs()
         applyWakeSchedule(
@@ -283,8 +320,15 @@ class RefreshEngine(
             enqueueNextWake = { name, policy, req -> wm.enqueueUniqueWork(name, policy, req) },
             cancelNextWake = { name -> wm.cancelUniqueWork(name) },
             enqueueDailySweep = { name, policy, req -> wm.enqueueUniquePeriodicWork(name, policy, req) },
+            workerActive = workerActive,
         )
     }
+
+    private fun isNextWakeWorkRunning(wm: WorkManager): Boolean = runCatching {
+        wm.getWorkInfosForUniqueWork(WORK_NEXT_WAKE)
+            .get(150L, TimeUnit.MILLISECONDS)
+            .any { it.state == WorkInfo.State.RUNNING }
+    }.getOrDefault(false)
 
     fun enqueueExpeditedManualRefresh(feedId: String? = null) {
         val wm = WorkManager.getInstance(context)
@@ -348,6 +392,9 @@ class RefreshEngine(
                 .setInputData(workDataOf(RefreshWorker.KEY_MODE to RefreshWorker.MODE_ALL))
                 .build()
 
+        internal fun nextWakePolicy(workerActive: Boolean): ExistingWorkPolicy =
+            if (workerActive) ExistingWorkPolicy.APPEND_OR_REPLACE else NEXT_WAKE_POLICY
+
         internal fun applyWakeSchedule(
             inputs: List<RefreshPlanner.FeedScheduleInput>,
             now: Long,
@@ -355,14 +402,15 @@ class RefreshEngine(
             enqueueNextWake: (String, ExistingWorkPolicy, OneTimeWorkRequest) -> Unit,
             cancelNextWake: (String) -> Unit,
             enqueueDailySweep: (String, ExistingPeriodicWorkPolicy, PeriodicWorkRequest) -> Unit,
+            workerActive: Boolean = false,
         ) {
             cancelLegacyExactAlarm()
 
             val nextWake = RefreshPlanner.nextWakeAt(inputs, now)
             if (nextWake != null) {
                 val delayMs = (nextWake - now).coerceAtLeast(60_000L)
-                enqueueNextWake(WORK_NEXT_WAKE, NEXT_WAKE_POLICY, buildNextWakeRequest(delayMs))
-            } else {
+                enqueueNextWake(WORK_NEXT_WAKE, nextWakePolicy(workerActive), buildNextWakeRequest(delayMs))
+            } else if (!workerActive) {
                 cancelNextWake(WORK_NEXT_WAKE)
             }
 
@@ -507,6 +555,8 @@ class RefreshWorker(
         val app = applicationContext as? PodsApp ?: return Result.failure()
         val mode = inputData.getString(KEY_MODE) ?: MODE_DUE
         val feedId = inputData.getString(KEY_FEED_ID)
+        app.refreshEngine.beginWorkerRun()
+        var completedOk = false
         return try {
             when (mode) {
                 MODE_SINGLE -> if (feedId != null) app.refreshEngine.refreshSingleFeed(feedId)
@@ -516,10 +566,18 @@ class RefreshWorker(
             // Event-driven shortcut & tile refresh after feed refreshes (no periodic ShortcutWorker).
             runCatching { PodsShortcuts.refresh(applicationContext) }
             runCatching { PodsWidgets.updateTiles(applicationContext) }
+            completedOk = true
             Result.success()
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (t: Throwable) {
             Log.w("RefreshWorker", "worker failed", t)
             Result.retry()
+        } finally {
+            val hadDeferred = app.refreshEngine.endWorkerRun()
+            if (completedOk || hadDeferred) {
+                runCatching { app.refreshEngine.scheduleNextWakeAtWorkerEnd() }
+            }
         }
     }
 

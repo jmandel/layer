@@ -10,7 +10,7 @@ import android.database.sqlite.SQLiteOpenHelper
  */
 object PodsDbSchema {
     const val DB_NAME = "pods.db"
-    const val DB_VERSION = 7
+    const val DB_VERSION = 8
 
     val V1_STATEMENTS: List<String> = listOf(
         """
@@ -260,6 +260,140 @@ object PodsDbSchema {
     val V7_CREATE_STATEMENTS: List<String> = V6_CREATE_STATEMENTS + MIGRATE_V6_TO_V7_STATEMENTS
 
     /**
+     * Clean v7 -> v8 additive migration:
+     * - Adds inheritable `auto_transcribe` on `show_defaults` (global default 0) and `feed_prefs` (nullable = inherit).
+     * - Adds lean transcript discovery, transcript metadata/segments, local quotes, quote copy activity,
+     *   human-readable taste profile (with per-section sync timestamps), cached AI scores (`cloud`/`local`),
+     *   and nightly auto-transcribe ledger.
+     * - Keeps `episodes` and `episodes_fts` completely unchanged.
+     */
+    val MIGRATE_V7_TO_V8_STATEMENTS: List<String> = listOf(
+        "ALTER TABLE show_defaults ADD COLUMN auto_transcribe INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE show_defaults ADD COLUMN auto_transcribe_updated_at INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE feed_prefs ADD COLUMN auto_transcribe INTEGER",
+        """
+        CREATE TABLE IF NOT EXISTS episode_transcript_sources (
+            feed_id TEXT NOT NULL,
+            ep_id TEXT NOT NULL,
+            url TEXT NOT NULL,
+            mime TEXT NOT NULL,
+            language TEXT,
+            rel TEXT,
+            etag TEXT,
+            last_modified TEXT,
+            PRIMARY KEY (feed_id, ep_id, url)
+        ) WITHOUT ROWID
+        """.trimIndent(),
+        """
+        CREATE TABLE IF NOT EXISTS episode_transcripts (
+            feed_id TEXT NOT NULL,
+            ep_id TEXT NOT NULL,
+            source TEXT NOT NULL,
+            source_key TEXT NOT NULL,
+            language TEXT,
+            model_id TEXT,
+            model_revision TEXT,
+            media_fingerprint TEXT,
+            status TEXT NOT NULL,
+            timed INTEGER NOT NULL DEFAULT 1,
+            duration_ms INTEGER,
+            covered_ms INTEGER NOT NULL DEFAULT 0,
+            coverage_json TEXT NOT NULL DEFAULT '[]',
+            generation INTEGER NOT NULL DEFAULT 1,
+            auto_blocked INTEGER NOT NULL DEFAULT 0,
+            last_error TEXT,
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY (feed_id, ep_id)
+        ) WITHOUT ROWID
+        """.trimIndent(),
+        """
+        CREATE TABLE IF NOT EXISTS transcript_segments (
+            feed_id TEXT NOT NULL,
+            ep_id TEXT NOT NULL,
+            generation INTEGER NOT NULL,
+            sort_ms INTEGER NOT NULL,
+            ordinal INTEGER NOT NULL,
+            start_ms INTEGER,
+            end_ms INTEGER,
+            speaker TEXT,
+            text TEXT NOT NULL,
+            PRIMARY KEY (feed_id, ep_id, generation, sort_ms, ordinal)
+        ) WITHOUT ROWID
+        """.trimIndent(),
+        """
+        CREATE TABLE IF NOT EXISTS episode_quotes (
+            quote_id TEXT PRIMARY KEY,
+            feed_id TEXT NOT NULL,
+            ep_id TEXT NOT NULL,
+            start_ms INTEGER,
+            end_ms INTEGER,
+            display_ms INTEGER,
+            body TEXT NOT NULL,
+            episode_title TEXT NOT NULL,
+            show_title TEXT NOT NULL,
+            source_key TEXT,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            deleted_at INTEGER
+        )
+        """.trimIndent(),
+        "CREATE INDEX IF NOT EXISTS idx_quotes_episode ON episode_quotes(feed_id, ep_id, created_at DESC)",
+        """
+        CREATE TABLE IF NOT EXISTS episode_quote_activity (
+            feed_id TEXT NOT NULL,
+            ep_id TEXT NOT NULL,
+            copy_count INTEGER NOT NULL DEFAULT 0,
+            last_copy_at INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (feed_id, ep_id)
+        ) WITHOUT ROWID
+        """.trimIndent(),
+        """
+        CREATE TABLE IF NOT EXISTS taste_profile (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            manual_text TEXT NOT NULL DEFAULT '',
+            learned_text TEXT NOT NULL DEFAULT '',
+            updated_at INTEGER NOT NULL DEFAULT 0,
+            revision TEXT NOT NULL DEFAULT '',
+            reset_at INTEGER NOT NULL DEFAULT 0,
+            manual_updated_at INTEGER NOT NULL DEFAULT 0,
+            learned_updated_at INTEGER NOT NULL DEFAULT 0,
+            learned_from_revision TEXT
+        )
+        """.trimIndent(),
+        "INSERT OR IGNORE INTO taste_profile(id) VALUES (1)",
+        """
+        CREATE TABLE IF NOT EXISTS episode_ai_scores (
+            feed_id TEXT NOT NULL,
+            ep_id TEXT NOT NULL,
+            score REAL NOT NULL CHECK(score BETWEEN -1 AND 1),
+            rationale TEXT NOT NULL,
+            profile_revision TEXT NOT NULL,
+            digest_hash TEXT NOT NULL,
+            model_id TEXT NOT NULL,
+            prompt_version INTEGER NOT NULL,
+            scored_at INTEGER NOT NULL,
+            expires_at INTEGER NOT NULL,
+            source TEXT NOT NULL DEFAULT 'cloud',
+            PRIMARY KEY (feed_id, ep_id)
+        ) WITHOUT ROWID
+        """.trimIndent(),
+        "CREATE INDEX IF NOT EXISTS idx_ai_scores_expiry ON episode_ai_scores(expires_at)",
+        """
+        CREATE TABLE IF NOT EXISTS auto_transcribe_runs (
+            night_key TEXT NOT NULL,
+            feed_id TEXT NOT NULL,
+            ep_id TEXT NOT NULL,
+            started_at INTEGER NOT NULL,
+            finished_at INTEGER,
+            result TEXT,
+            PRIMARY KEY (night_key, feed_id, ep_id)
+        ) WITHOUT ROWID
+        """.trimIndent(),
+    )
+
+    val V8_CREATE_STATEMENTS: List<String> = V7_CREATE_STATEMENTS + MIGRATE_V7_TO_V8_STATEMENTS
+
+    /**
      * Single-row primary-key episode detail lookup (episode + raw HTML show notes + chapters +
      * feed header + effective autoRefresh) in ONE indexed query (~0.3 ms even on 30k+ episode DBs),
      * avoiding the 7-subquery feed summary scan when opening EpisodePage.
@@ -384,10 +518,11 @@ class PodsDbHelper(context: Context, name: String? = DB_NAME) :
         super.onConfigure(db)
         db.enableWriteAheadLogging()
         db.setForeignKeyConstraintsEnabled(false)
+        db.rawQuery("PRAGMA busy_timeout = 5000", null).use { it.moveToFirst() }
     }
 
     override fun onCreate(db: SQLiteDatabase) {
-        for (sql in PodsDbSchema.V7_CREATE_STATEMENTS) {
+        for (sql in PodsDbSchema.V8_CREATE_STATEMENTS) {
             db.execSQL(sql)
         }
     }
@@ -420,6 +555,11 @@ class PodsDbHelper(context: Context, name: String? = DB_NAME) :
         }
         if (oldVersion < 7) {
             for (sql in PodsDbSchema.MIGRATE_V6_TO_V7_STATEMENTS) {
+                db.execSQL(sql)
+            }
+        }
+        if (oldVersion < 8) {
+            for (sql in PodsDbSchema.MIGRATE_V7_TO_V8_STATEMENTS) {
                 db.execSQL(sql)
             }
         }

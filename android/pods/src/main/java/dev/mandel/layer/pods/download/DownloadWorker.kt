@@ -7,6 +7,8 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.os.Build
 import android.util.Log
 import androidx.core.app.NotificationCompat
@@ -18,6 +20,7 @@ import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
+import androidx.work.workDataOf
 import dev.mandel.layer.pods.PodsApp
 import dev.mandel.layer.pods.db.PodsRepository
 import dev.mandel.layer.pods.model.DownloadOrigin
@@ -133,6 +136,73 @@ class DownloadCancelRegistry {
     fun unregisterCall(mediaId: String, call: Call) {
         activeCalls.remove(mediaId, call)
     }
+
+    /** Aborts the in-flight OkHttp call for [mediaId] WITHOUT marking it user-cancelled (for OS preemption). */
+    fun abortCallOnly(mediaId: String) {
+        activeCalls.remove(mediaId)?.cancel()
+    }
+}
+
+/**
+ * Per-episode ownership gate (`mediaId -> workerToken`) guaranteeing that two concurrent workers
+ * (or `PredictiveCacheWorker`) can NEVER download or write the same `.part` file simultaneously (P4).
+ */
+internal class DownloadOwnershipGate {
+    private val owners = ConcurrentHashMap<String, String>()
+
+    fun tryAcquire(mediaId: String, ownerToken: String): Boolean {
+        val existing = owners.putIfAbsent(mediaId, ownerToken)
+        return existing == null || existing == ownerToken
+    }
+
+    fun release(mediaId: String, ownerToken: String) {
+        owners.remove(mediaId, ownerToken)
+    }
+
+    fun isOwnedBy(mediaId: String, ownerToken: String): Boolean = owners[mediaId] == ownerToken
+
+    fun activeMediaIds(): Set<String> = owners.keys.toSet()
+
+    fun mediaIdsOwnedBy(ownerToken: String): List<String> =
+        owners.entries.filter { it.value == ownerToken }.map { it.key }
+}
+
+/**
+ * Pure, testable keep-count trim policy (P3):
+ * Selects excess episodes ONLY from [DownloadOrigin.AUTO] downloads, NEVER deleting
+ * [DownloadOrigin.MANUAL] downloads or any episode in [protectedMediaIds] (e.g. currently loaded).
+ */
+internal fun selectAutoTrimCandidates(
+    downloaded: List<Episode>,
+    keepCount: Int,
+    protectedMediaIds: Set<String> = emptySet(),
+): List<Episode> {
+    val safeKeep = keepCount.coerceAtLeast(1)
+    val autoOnly = downloaded.filter { it.downloadOrigin == DownloadOrigin.AUTO }
+    if (autoOnly.size <= safeKeep) return emptyList()
+    return autoOnly.drop(safeKeep).filter { it.mediaId !in protectedMediaIds }
+}
+
+/**
+ * Runs [setForegroundBlock] safely inside a WorkManager `CoroutineWorker` (P5):
+ * catches `ForegroundServiceStartNotAllowedException` / `IllegalStateException` / `SecurityException`
+ * when Android 12+ refuses background FGS promotion so background downloads continue cleanly instead
+ * of aborting and stranding `QUEUED` rows. Always rethrows [CancellationException].
+ */
+internal suspend fun runWithSafeForeground(
+    setForegroundBlock: suspend () -> Unit,
+    onForegroundRefused: (Throwable) -> Unit = {},
+): Boolean = try {
+    setForegroundBlock()
+    true
+} catch (ce: CancellationException) {
+    throw ce
+} catch (e: IllegalStateException) {
+    onForegroundRefused(e)
+    false
+} catch (e: SecurityException) {
+    onForegroundRefused(e)
+    false
 }
 
 internal fun formatDownloadError(error: Throwable): String = when (error) {
@@ -251,9 +321,11 @@ class EpisodeDownloader(
     private val repo: PodsRepository,
     private val http: OkHttpClient,
     private val onDownloadComplete: (feedId: String, episodeId: String, file: File) -> Unit = { _, _, _ -> },
+    private val protectedMediaIds: () -> Set<String> = { emptySet() },
 ) {
     private val dir: File by lazy { File(context.filesDir, "episodes").apply { mkdirs() } }
     internal val cancelRegistry = DownloadCancelRegistry()
+    internal val ownershipGate = DownloadOwnershipGate()
 
     private val _progress = MutableStateFlow(DownloadProgress())
     val progress: StateFlow<DownloadProgress> = _progress.asStateFlow()
@@ -400,14 +472,16 @@ class EpisodeDownloader(
 
     fun enqueue(episodes: List<Pair<String, String>>, requireUnmetered: Boolean = false) {
         if (episodes.isEmpty()) return
-        var queuedAny = false
+        val targetOrigin = if (requireUnmetered) DownloadOrigin.AUTO else DownloadOrigin.MANUAL
+        var queuedManual = false
+        var queuedAuto = false
         for ((feedId, epId) in episodes) {
             cancelRegistry.clearCancelled("$feedId.$epId")
             val ep = repo.getEpisode(feedId, epId) ?: continue
             if (ep.mediaUrl.isBlank()) continue
             if (ep.downloadState == DownloadState.DOWNLOADED && ep.localPath != null && File(ep.localPath).exists()) {
-                // Promote AUTO_CACHE -> MANUAL if the user explicitly requested Download!
-                if (!requireUnmetered && ep.downloadOrigin != DownloadOrigin.MANUAL) {
+                // Promote AUTO / AUTO_CACHE -> MANUAL if the user explicitly requested Download!
+                if (targetOrigin == DownloadOrigin.MANUAL && ep.downloadOrigin != DownloadOrigin.MANUAL) {
                     repo.pinDownload(feedId, epId)
                     emitPatch(
                         feedId = feedId,
@@ -423,12 +497,35 @@ class EpisodeDownloader(
                 }
                 continue
             }
+            if (ep.downloadState == DownloadState.QUEUED || ep.downloadState == DownloadState.DOWNLOADING) {
+                if (targetOrigin == DownloadOrigin.AUTO) {
+                    // Never downgrade an existing MANUAL queued/active download to Wi-Fi-only AUTO.
+                    if (ep.downloadOrigin == DownloadOrigin.AUTO && ep.downloadState == DownloadState.QUEUED) {
+                        queuedAuto = true
+                    }
+                    continue
+                }
+                // User explicitly tapped Download on a queued/active AUTO or AUTO_CACHE row: promote to MANUAL!
+                if (ep.downloadOrigin != DownloadOrigin.MANUAL) {
+                    repo.pinDownload(feedId, epId)
+                    emitPatch(
+                        feedId = feedId,
+                        episodeId = epId,
+                        state = ep.downloadState,
+                        progress = ep.downloadProgress,
+                        origin = DownloadOrigin.MANUAL,
+                        totalBytes = ep.fileSizeBytes,
+                    )
+                }
+                if (ep.downloadState == DownloadState.QUEUED) queuedManual = true
+                continue
+            }
             repo.updateDownloadState(
                 feedId = feedId,
                 episodeId = epId,
                 state = DownloadState.QUEUED,
                 progress = 0f,
-                origin = DownloadOrigin.MANUAL,
+                origin = targetOrigin,
             )
             val estTotal = ep.fileSizeBytes.takeIf { it > 0L }
                 ?: DownloadQueueTracker.estimateBytesFromDuration(ep.effectiveDurationMs)
@@ -437,24 +534,35 @@ class EpisodeDownloader(
                 episodeId = epId,
                 state = DownloadState.QUEUED,
                 progress = 0f,
-                origin = DownloadOrigin.MANUAL,
+                origin = targetOrigin,
                 totalBytes = estTotal,
             )
-            queuedAny = true
+            if (targetOrigin == DownloadOrigin.AUTO) queuedAuto = true else queuedManual = true
         }
-        if (queuedAny) {
-            val networkType = requiredNetworkTypeForDownload(requireUnmetered)
-            val workName = if (requireUnmetered) WORK_NAME_AUTO else WORK_NAME
-            val constraints = Constraints.Builder()
-                .setRequiredNetworkType(networkType)
-                .apply { if (requireUnmetered) setRequiresBatteryNotLow(true) }
-                .build()
-            val req = OneTimeWorkRequestBuilder<DownloadWorker>()
-                .setConstraints(constraints)
-                .build()
-            WorkManager.getInstance(context)
-                .enqueueUniqueWork(workName, ExistingWorkPolicy.APPEND_OR_REPLACE, req)
+        if (queuedManual) {
+            scheduleDownloadWorker(requireUnmetered = false, policy = ExistingWorkPolicy.APPEND_OR_REPLACE)
         }
+        if (queuedAuto) {
+            scheduleDownloadWorker(requireUnmetered = true, policy = ExistingWorkPolicy.KEEP)
+        }
+    }
+
+    internal fun scheduleDownloadWorker(
+        requireUnmetered: Boolean,
+        policy: ExistingWorkPolicy = if (requireUnmetered) ExistingWorkPolicy.KEEP else ExistingWorkPolicy.APPEND_OR_REPLACE,
+    ) {
+        val networkType = requiredNetworkTypeForDownload(requireUnmetered)
+        val workName = if (requireUnmetered) WORK_NAME_AUTO else WORK_NAME
+        val constraints = Constraints.Builder()
+            .setRequiredNetworkType(networkType)
+            .apply { if (requireUnmetered) setRequiresBatteryNotLow(true) }
+            .build()
+        val req = OneTimeWorkRequestBuilder<DownloadWorker>()
+            .setConstraints(constraints)
+            .setInputData(workDataOf(DownloadWorker.KEY_WORK_NAME to workName))
+            .build()
+        WorkManager.getInstance(context)
+            .enqueueUniqueWork(workName, policy, req)
     }
 
     fun cancelDownload(feedId: String, episodeId: String) {
@@ -497,208 +605,291 @@ class EpisodeDownloader(
     suspend fun downloadSingleEpisode(
         ep: Episode,
         origin: DownloadOrigin,
+        workerToken: String = "single-${System.nanoTime()}",
         onProgress: (Float) -> Unit = {},
     ): File? = withContext(Dispatchers.IO) {
         if (ep.mediaUrl.isBlank()) return@withContext null
         val mediaId = ep.mediaId
-        if (cancelRegistry.isCancelled(mediaId)) {
-            runCatching { partFileFor(ep.feedId, ep.id).delete() }
-            repo.updateDownloadState(ep.feedId, ep.id, DownloadState.NONE, localPath = null, progress = 0f)
-            emitPatch(ep.feedId, ep.id, DownloadState.NONE, 0f, localPath = null, origin = DownloadOrigin.NONE)
+        if (!ownershipGate.tryAcquire(mediaId, workerToken)) {
+            Log.d(TAG, "Skipping ${ep.title}: already owned by another download worker")
             return@withContext null
         }
+        try {
+            if (cancelRegistry.isCancelled(mediaId)) {
+                runCatching { partFileFor(ep.feedId, ep.id).delete() }
+                repo.updateDownloadState(ep.feedId, ep.id, DownloadState.NONE, localPath = null, progress = 0f)
+                emitPatch(ep.feedId, ep.id, DownloadState.NONE, 0f, localPath = null, origin = DownloadOrigin.NONE)
+                return@withContext null
+            }
 
-        val prefs = repo.getEffectiveFeedPrefs(ep.feedId)
-        val target = fileFor(ep.feedId, ep.id)
-        val part = partFileFor(ep.feedId, ep.id)
-        val initialTotal = ep.fileSizeBytes.takeIf { it > 0L }
-            ?: DownloadQueueTracker.estimateBytesFromDuration(ep.effectiveDurationMs)
+            // Re-check origin in case user promoted AUTO/AUTO_CACHE -> MANUAL concurrently
+            val latestOrigin = repo.getEpisode(ep.feedId, ep.id)?.downloadOrigin
+            val effectiveOrigin = if (latestOrigin == DownloadOrigin.MANUAL) DownloadOrigin.MANUAL else origin
 
-        repo.updateDownloadState(
-            feedId = ep.feedId,
-            episodeId = ep.id,
-            state = DownloadState.DOWNLOADING,
-            progress = 0f,
-            origin = origin,
-        )
-        emitPatch(
-            feedId = ep.feedId,
-            episodeId = ep.id,
-            state = DownloadState.DOWNLOADING,
-            progress = 0f,
-            origin = origin,
-            bytesDownloaded = 0L,
-            totalBytes = initialTotal,
-        )
+            val prefs = repo.getEffectiveFeedPrefs(ep.feedId)
+            val target = fileFor(ep.feedId, ep.id)
+            val part = partFileFor(ep.feedId, ep.id)
+            val initialTotal = ep.fileSizeBytes.takeIf { it > 0L }
+                ?: DownloadQueueTracker.estimateBytesFromDuration(ep.effectiveDurationMs)
 
-        val req = Request.Builder()
-            .url(ep.mediaUrl)
-            .tag(UserAgentMode::class.java, prefs.userAgent)
-            .build()
+            repo.updateDownloadState(
+                feedId = ep.feedId,
+                episodeId = ep.id,
+                state = DownloadState.DOWNLOADING,
+                progress = 0f,
+                origin = effectiveOrigin,
+            )
+            emitPatch(
+                feedId = ep.feedId,
+                episodeId = ep.id,
+                state = DownloadState.DOWNLOADING,
+                progress = 0f,
+                origin = effectiveOrigin,
+                bytesDownloaded = 0L,
+                totalBytes = initialTotal,
+            )
 
-        when (
-            val outcome = executeCancellableDownload(
-                mediaId = mediaId,
-                request = req,
-                callFactory = http,
-                part = part,
-                target = target,
-                expectedSizeBytes = ep.fileSizeBytes,
-                cancelRegistry = cancelRegistry,
-                onProgressBytes = { bytesDown, totalBytes, frac ->
-                    if (!cancelRegistry.isCancelled(mediaId)) {
-                        val effectiveTotal = if (totalBytes > 0L) totalBytes else initialTotal
-                        if (bytesDown > 0L || frac > 0f) {
-                            repo.updateDownloadState(
+            val req = Request.Builder()
+                .url(ep.mediaUrl)
+                .tag(UserAgentMode::class.java, prefs.userAgent)
+                .build()
+
+            when (
+                val outcome = executeCancellableDownload(
+                    mediaId = mediaId,
+                    request = req,
+                    callFactory = http,
+                    part = part,
+                    target = target,
+                    expectedSizeBytes = ep.fileSizeBytes,
+                    cancelRegistry = cancelRegistry,
+                    onProgressBytes = { bytesDown, totalBytes, frac ->
+                        if (!cancelRegistry.isCancelled(mediaId)) {
+                            val effectiveTotal = if (totalBytes > 0L) totalBytes else initialTotal
+                            val liveOrigin = if (repo.getEpisode(ep.feedId, ep.id)?.downloadOrigin == DownloadOrigin.MANUAL) {
+                                DownloadOrigin.MANUAL
+                            } else {
+                                effectiveOrigin
+                            }
+                            if (bytesDown > 0L || frac > 0f) {
+                                repo.updateDownloadState(
+                                    feedId = ep.feedId,
+                                    episodeId = ep.id,
+                                    state = DownloadState.DOWNLOADING,
+                                    progress = frac,
+                                    origin = liveOrigin,
+                                )
+                            }
+                            emitPatch(
                                 feedId = ep.feedId,
                                 episodeId = ep.id,
                                 state = DownloadState.DOWNLOADING,
                                 progress = frac,
-                                origin = origin,
+                                origin = liveOrigin,
+                                bytesDownloaded = bytesDown,
+                                totalBytes = effectiveTotal,
                             )
+                            onProgress(frac)
                         }
-                        emitPatch(
-                            feedId = ep.feedId,
-                            episodeId = ep.id,
-                            state = DownloadState.DOWNLOADING,
-                            progress = frac,
-                            origin = origin,
-                            bytesDownloaded = bytesDown,
-                            totalBytes = effectiveTotal,
-                        )
-                        onProgress(frac)
+                    },
+                )
+            ) {
+                is CancellableDownloadResult.Completed -> {
+                    val finalOrigin = if (repo.getEpisode(ep.feedId, ep.id)?.downloadOrigin == DownloadOrigin.MANUAL) {
+                        DownloadOrigin.MANUAL
+                    } else {
+                        effectiveOrigin
                     }
-                },
-            )
-        ) {
-            is CancellableDownloadResult.Completed -> {
-                repo.updateDownloadState(
-                    feedId = ep.feedId,
-                    episodeId = ep.id,
-                    state = DownloadState.DOWNLOADED,
-                    localPath = outcome.file.absolutePath,
-                    progress = 1f,
-                    fileSizeBytes = outcome.bytes,
-                    origin = origin,
-                )
-                emitPatch(
-                    feedId = ep.feedId,
-                    episodeId = ep.id,
-                    state = DownloadState.DOWNLOADED,
-                    progress = 1f,
-                    localPath = outcome.file.absolutePath,
-                    origin = origin,
-                    fileSizeBytes = outcome.bytes,
-                    bytesDownloaded = outcome.bytes,
-                    totalBytes = outcome.bytes,
-                )
-                onDownloadComplete(ep.feedId, ep.id, outcome.file)
-                outcome.file
-            }
-            CancellableDownloadResult.Cancelled -> {
-                Log.i(TAG, "download ($origin) cancelled for ${ep.title}")
-                runCatching { part.delete() }
-                repo.updateDownloadState(ep.feedId, ep.id, DownloadState.NONE, localPath = null, progress = 0f)
-                emitPatch(ep.feedId, ep.id, DownloadState.NONE, 0f, localPath = null, origin = DownloadOrigin.NONE)
-                null
-            }
-            is CancellableDownloadResult.Failed -> {
-                val errMsg = formatDownloadError(outcome.error)
-                Log.w(TAG, "download ($origin) failed for ${ep.title}: $errMsg")
-                runCatching { part.delete() }
-                if (origin == DownloadOrigin.AUTO_CACHE) {
-                    // Don't leave failed error badges on speculative background auto-cache items
-                    repo.updateDownloadState(ep.feedId, ep.id, DownloadState.NONE, localPath = null, progress = 0f)
-                    emitPatch(ep.feedId, ep.id, DownloadState.NONE, 0f, localPath = null, origin = DownloadOrigin.NONE)
-                } else {
-                    repo.updateDownloadState(ep.feedId, ep.id, DownloadState.FAILED, progress = 0f, origin = origin)
+                    repo.updateDownloadState(
+                        feedId = ep.feedId,
+                        episodeId = ep.id,
+                        state = DownloadState.DOWNLOADED,
+                        localPath = outcome.file.absolutePath,
+                        progress = 1f,
+                        fileSizeBytes = outcome.bytes,
+                        origin = finalOrigin,
+                    )
                     emitPatch(
                         feedId = ep.feedId,
                         episodeId = ep.id,
-                        state = DownloadState.FAILED,
-                        progress = 0f,
-                        origin = origin,
-                        error = errMsg,
+                        state = DownloadState.DOWNLOADED,
+                        progress = 1f,
+                        localPath = outcome.file.absolutePath,
+                        origin = finalOrigin,
+                        fileSizeBytes = outcome.bytes,
+                        bytesDownloaded = outcome.bytes,
+                        totalBytes = outcome.bytes,
+                    )
+                    onDownloadComplete(ep.feedId, ep.id, outcome.file)
+                    outcome.file
+                }
+                CancellableDownloadResult.Cancelled -> {
+                    Log.i(TAG, "download ($effectiveOrigin) cancelled for ${ep.title}")
+                    runCatching { part.delete() }
+                    if (cancelRegistry.isCancelled(mediaId)) {
+                        repo.updateDownloadState(ep.feedId, ep.id, DownloadState.NONE, localPath = null, progress = 0f)
+                        emitPatch(ep.feedId, ep.id, DownloadState.NONE, 0f, localPath = null, origin = DownloadOrigin.NONE)
+                    } else if (effectiveOrigin != DownloadOrigin.AUTO_CACHE) {
+                        // Preempted by OS/WorkManager rather than user cancel: keep row QUEUED for retry.
+                        repo.requeueDownloadIfDownloading(ep.feedId, ep.id)
+                        emitPatch(ep.feedId, ep.id, DownloadState.QUEUED, 0f, origin = effectiveOrigin, totalBytes = initialTotal)
+                    }
+                    null
+                }
+                is CancellableDownloadResult.Failed -> {
+                    val errMsg = formatDownloadError(outcome.error)
+                    Log.w(TAG, "download ($effectiveOrigin) failed for ${ep.title}: $errMsg")
+                    runCatching { part.delete() }
+                    if (effectiveOrigin == DownloadOrigin.AUTO_CACHE) {
+                        // Don't leave failed error badges on speculative background auto-cache items
+                        repo.updateDownloadState(ep.feedId, ep.id, DownloadState.NONE, localPath = null, progress = 0f)
+                        emitPatch(ep.feedId, ep.id, DownloadState.NONE, 0f, localPath = null, origin = DownloadOrigin.NONE)
+                    } else {
+                        repo.updateDownloadState(ep.feedId, ep.id, DownloadState.FAILED, progress = 0f, origin = effectiveOrigin)
+                        emitPatch(
+                            feedId = ep.feedId,
+                            episodeId = ep.id,
+                            state = DownloadState.FAILED,
+                            progress = 0f,
+                            origin = effectiveOrigin,
+                            error = errMsg,
+                        )
+                    }
+                    null
+                }
+            }
+        } finally {
+            ownershipGate.release(mediaId, workerToken)
+        }
+    }
+
+    suspend fun processQueued(
+        workerToken: String = "worker-${System.nanoTime()}",
+        isUnmeteredNetwork: () -> Boolean = { isUnmeteredNetworkAvailable(context) },
+        onNotificationUpdate: suspend (title: String, pct: Int) -> Unit,
+    ) = withContext(Dispatchers.IO) {
+        try {
+            // Recover any rows orphaned in DOWNLOADING across process death (skipping live in-process owners).
+            repo.recoverOrphanedDownloadingRows(ownershipGate.activeMediaIds())
+
+            var completedInPass = 0
+            while (true) {
+                val allowAuto = isUnmeteredNetwork()
+                val claimed = repo.claimNextQueuedDownload(
+                    allowAuto = allowAuto,
+                    excludedMediaIds = ownershipGate.activeMediaIds(),
+                ) ?: break
+
+                if (cancelRegistry.isCancelled(claimed.mediaId)) {
+                    runCatching { partFileFor(claimed.feedId, claimed.id).delete() }
+                    repo.updateDownloadState(claimed.feedId, claimed.id, DownloadState.NONE, localPath = null, progress = 0f)
+                    emitPatch(claimed.feedId, claimed.id, DownloadState.NONE, 0f, localPath = null, origin = DownloadOrigin.NONE)
+                    continue
+                }
+
+                val (manualLeft, autoLeft) = repo.countQueuedDownloadsByOrigin()
+                val remaining = 1 + manualLeft + if (allowAuto) autoLeft else 0
+                val total = (completedInPass + remaining).coerceAtLeast(1)
+                val effectiveOrigin = if (claimed.downloadOrigin == DownloadOrigin.AUTO) {
+                    DownloadOrigin.AUTO
+                } else {
+                    DownloadOrigin.MANUAL
+                }
+                val prefs = repo.getEffectiveFeedPrefs(claimed.feedId)
+
+                _progress.value = DownloadProgress(
+                    activeCount = remaining,
+                    overallFraction = completedInPass.toFloat() / total.toFloat(),
+                    currentTitle = claimed.title,
+                )
+                onNotificationUpdate(claimed.title, (completedInPass * 100) / total)
+
+                val file = downloadSingleEpisode(
+                    ep = claimed,
+                    origin = effectiveOrigin,
+                    workerToken = workerToken,
+                ) { frac ->
+                    _progress.value = DownloadProgress(
+                        activeCount = remaining,
+                        overallFraction = ((completedInPass + frac) / total).coerceIn(0f, 1f),
+                        currentTitle = claimed.title,
                     )
                 }
-                null
+                completedInPass++
+                if (file != null && effectiveOrigin == DownloadOrigin.AUTO) {
+                    trimKeepCount(claimed.feedId, prefs.keepCount)
+                }
+            }
+        } finally {
+            _progress.value = DownloadProgress()
+        }
+    }
+
+    /**
+     * Aborts only the in-flight HTTP calls owned by [workerToken] when WorkManager preempts a worker,
+     * requeueing any non-user-cancelled rows back to `QUEUED` so they are never stranded.
+     */
+    internal fun onWorkerPreempted(workerToken: String) {
+        val owned = ownershipGate.mediaIdsOwnedBy(workerToken)
+        for (mediaId in owned) {
+            cancelRegistry.abortCallOnly(mediaId)
+            val parsed = Keys.parseQueueId(mediaId) ?: continue
+            if (!cancelRegistry.isCancelled(mediaId)) {
+                runCatching { partFileFor(parsed.first, parsed.second).delete() }
+                repo.requeueDownloadIfDownloading(parsed.first, parsed.second)
             }
         }
     }
 
-    suspend fun processQueued(onNotificationUpdate: suspend (title: String, pct: Int) -> Unit) =
-        withContext(Dispatchers.IO) {
-            try {
-                while (true) {
-                    val queued = findQueuedManualEpisodes()
-                    if (queued.isEmpty()) break
-
-                    val total = queued.size
-                    for ((idx, ep) in queued.withIndex()) {
-                        // Re-read DB state AND check cancel registry right before dequeuing each item (C4)
-                        val fresh = repo.getEpisode(ep.feedId, ep.id)
-                        if (
-                            fresh == null ||
-                            cancelRegistry.isCancelled(ep.mediaId) ||
-                            (fresh.downloadState != DownloadState.QUEUED && fresh.downloadState != DownloadState.DOWNLOADING)
-                        ) {
-                            if (cancelRegistry.isCancelled(ep.mediaId)) {
-                                runCatching { partFileFor(ep.feedId, ep.id).delete() }
-                                if (fresh != null && fresh.downloadState != DownloadState.NONE) {
-                                    repo.updateDownloadState(ep.feedId, ep.id, DownloadState.NONE, localPath = null, progress = 0f)
-                                    emitPatch(ep.feedId, ep.id, DownloadState.NONE, 0f, localPath = null, origin = DownloadOrigin.NONE)
-                                }
-                            }
-                            continue
-                        }
-
-                        val prefs = repo.getEffectiveFeedPrefs(fresh.feedId)
-                        _progress.value = DownloadProgress(
-                            activeCount = total - idx,
-                            overallFraction = idx.toFloat() / total.toFloat(),
-                            currentTitle = fresh.title,
-                        )
-                        onNotificationUpdate(fresh.title, (idx * 100) / total)
-
-                        val file = downloadSingleEpisode(fresh, origin = DownloadOrigin.MANUAL) { frac ->
-                            _progress.value = DownloadProgress(
-                                activeCount = total - idx,
-                                overallFraction = ((idx + frac) / total).coerceIn(0f, 1f),
-                                currentTitle = fresh.title,
-                            )
-                        }
-                        if (file != null) {
-                            trimKeepCount(fresh.feedId, prefs.keepCount)
-                        }
-                    }
-                }
-            } finally {
-                _progress.value = DownloadProgress()
-            }
+    /**
+     * Inspects SQLite for leftover `QUEUED` rows after a worker pass finishes (P4/P5):
+     * - Schedules the complementary unique worker (`WORK_NAME` or `WORK_NAME_AUTO`) if needed.
+     * - Returns `true` if [currentWorkName] itself still has eligible/deferred rows and should
+     *   return `ListenableWorker.Result.retry()`.
+     */
+    internal fun reconcileLeftoverWork(currentWorkName: String?): Boolean {
+        val (manualQueued, autoQueued) = repo.countQueuedDownloadsByOrigin()
+        if (manualQueued > 0 && currentWorkName != WORK_NAME) {
+            scheduleDownloadWorker(requireUnmetered = false, policy = ExistingWorkPolicy.APPEND_OR_REPLACE)
         }
+        if (autoQueued > 0 && currentWorkName != WORK_NAME_AUTO) {
+            scheduleDownloadWorker(requireUnmetered = true, policy = ExistingWorkPolicy.KEEP)
+        }
+        return when (currentWorkName) {
+            WORK_NAME -> manualQueued > 0
+            WORK_NAME_AUTO -> autoQueued > 0
+            else -> manualQueued > 0 || autoQueued > 0
+        }
+    }
 
     private fun trimKeepCount(feedId: String, keepCount: Int) {
         val prefs = repo.getEffectiveFeedPrefs(feedId)
         if (!prefs.autoDownload) return
-        val downloaded = repo.getDownloadedEpisodesForFeed(feedId, origin = DownloadOrigin.MANUAL)
-        if (downloaded.size > keepCount) {
-            val excess = downloaded.drop(keepCount)
+        val downloadedAuto = repo.getDownloadedEpisodesForFeed(feedId, origin = DownloadOrigin.AUTO)
+        val excess = selectAutoTrimCandidates(
+            downloaded = downloadedAuto,
+            keepCount = keepCount,
+            protectedMediaIds = protectedMediaIds(),
+        )
+        if (excess.isNotEmpty()) {
             deleteDownloads(excess.map { it.feedId to it.id })
         }
     }
 
-    private fun findQueuedManualEpisodes() = repo.getEpisodesByDownloadStates(
-        states = listOf(DownloadState.QUEUED, DownloadState.DOWNLOADING),
-        excludeOrigin = DownloadOrigin.AUTO_CACHE,
-    )
-
     companion object {
         private const val TAG = "EpisodeDownloader"
-        private const val WORK_NAME = "pods_episode_downloads"
-        private const val WORK_NAME_AUTO = "pods_episode_downloads_auto"
+        internal const val WORK_NAME = "pods_episode_downloads"
+        internal const val WORK_NAME_AUTO = "pods_episode_downloads_auto"
 
         internal fun requiredNetworkTypeForDownload(requireUnmetered: Boolean): NetworkType =
             if (requireUnmetered) NetworkType.UNMETERED else NetworkType.CONNECTED
+
+        internal fun isUnmeteredNetworkAvailable(context: Context): Boolean = runCatching {
+            val cm = context.getSystemService(ConnectivityManager::class.java) ?: return false
+            val caps = cm.getNetworkCapabilities(cm.activeNetwork) ?: return false
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+        }.getOrDefault(false)
     }
 }
 
@@ -718,15 +909,37 @@ class DownloadWorker(
 
     override suspend fun doWork(): Result {
         val app = applicationContext as? PodsApp ?: return Result.failure()
+        val workName = inputData.getString(KEY_WORK_NAME)
+        val workerToken = id.toString()
         ensureChannel()
-        setForeground(createForegroundInfo("Downloading episodes…", 0))
+        var foregroundAllowed = runWithSafeForeground(
+            setForegroundBlock = { setForeground(createForegroundInfo("Downloading episodes…", 0)) },
+            onForegroundRefused = { err ->
+                Log.i(TAG, "Background foreground-service promotion refused; continuing in WorkManager: ${err.message}")
+            },
+        )
         return try {
-            app.downloader.processQueued { title, pct ->
-                setForeground(createForegroundInfo(title, pct))
+            app.downloader.processQueued(
+                workerToken = workerToken,
+                isUnmeteredNetwork = { EpisodeDownloader.isUnmeteredNetworkAvailable(applicationContext) },
+            ) { title, pct ->
+                if (foregroundAllowed) {
+                    foregroundAllowed = runWithSafeForeground(
+                        setForegroundBlock = { setForeground(createForegroundInfo(title, pct)) },
+                        onForegroundRefused = { err ->
+                            Log.i(TAG, "Foreground update refused; continuing without FGS: ${err.message}")
+                        },
+                    )
+                }
             }
-            Result.success()
+            if (app.downloader.reconcileLeftoverWork(workName)) {
+                Result.retry()
+            } else {
+                Result.success()
+            }
         } catch (ce: CancellationException) {
-            app.downloader.cancelRegistry.cancelAllActive()
+            app.downloader.onWorkerPreempted(workerToken)
+            runCatching { app.downloader.reconcileLeftoverWork(workName) }
             throw ce
         }
     }
@@ -770,7 +983,9 @@ class DownloadWorker(
     }
 
     companion object {
+        private const val TAG = "DownloadWorker"
         const val ACTION_CANCEL_ALL = "dev.mandel.layer.pods.ACTION_CANCEL_ALL_DOWNLOADS"
+        internal const val KEY_WORK_NAME = "work_name"
         private const val CHANNEL_ID = "pods_downloads"
         private const val NOTIF_ID = 4202
     }

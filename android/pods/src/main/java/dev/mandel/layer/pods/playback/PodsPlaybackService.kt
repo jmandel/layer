@@ -278,6 +278,7 @@ class PodsPlaybackService : MediaLibraryService() {
                     activePlaySeq = coordinator.onExternalPause()
                     loadStage = PlaybackLoadStage.IDLE
                     playingMediaIdSnapshot = null
+                    activelyPlayingMediaIdSnapshot = null
                     forwardingPlayer.probingPreRoll = false
                     if (!episodeReachedReady) {
                         exoPlayer.stop()
@@ -487,6 +488,7 @@ class PodsPlaybackService : MediaLibraryService() {
         persistCurrentPosition(force = true)
         main.removeCallbacksAndMessages(null)
         playingMediaIdSnapshot = null
+        activelyPlayingMediaIdSnapshot = null
         loadedMediaIdSnapshot = null
         playingLocalPathSnapshot = null
         app.adCutEngine.cancelActiveProbe(null)
@@ -542,6 +544,7 @@ class PodsPlaybackService : MediaLibraryService() {
         pendingExternalWantsPlay = false
         loadStage = PlaybackLoadStage.IDLE
         playingMediaIdSnapshot = null
+        activelyPlayingMediaIdSnapshot = null
         if (::forwardingPlayer.isInitialized) {
             forwardingPlayer.probingPreRoll = false
         }
@@ -573,6 +576,7 @@ class PodsPlaybackService : MediaLibraryService() {
                 forwardingPlayer.seekTo(seekPositionMs)
             }
             ensureForegroundForPlayback()
+            activelyPlayingMediaIdSnapshot = currentEpisode?.mediaId
             exoPlayer.playWhenReady = true
             exoPlayer.play()
             publishUiState()
@@ -760,6 +764,7 @@ class PodsPlaybackService : MediaLibraryService() {
             lastSkippedCut = null
             activePlaySeq = coordinator.onExternalPlay()
             ensureForegroundForPlayback()
+            activelyPlayingMediaIdSnapshot = currentEpisode?.mediaId
             exoPlayer.playWhenReady = true
             exoPlayer.play()
             updateMediaButtonPreferencesIfChanged()
@@ -813,10 +818,61 @@ class PodsPlaybackService : MediaLibraryService() {
     fun currentPlayingMediaId(): String? = playingMediaIdSnapshot
 
     /**
+     * Media id of the episode actively playing (`playWhenReady` or `isPlaying`), or null when paused.
+     * Used by `PodsLayerSync` so newer remote progress can update a paused episode (P2).
+     */
+    fun currentActivelyPlayingMediaId(): String? = activelyPlayingMediaIdSnapshot
+
+    /**
      * Media id of the episode currently loaded in the player (even while paused!), or null.
-     * Used by `PodsLayerSync` (M15) and download-delete guard (M10).
+     * Used by download-delete and trim guards.
      */
     fun currentLoadedMediaId(): String? = loadedMediaIdSnapshot
+
+    /**
+     * Applies newer remote Layer progress to the paused episode (updating `currentEpisode`,
+     * seeking ExoPlayer when loaded, and publishing UI state). No-op if actively playing (P2).
+     */
+    fun applyRemoteProgressIfPaused(
+        mediaId: String,
+        positionMs: Long,
+        played: Boolean,
+        playedAt: Long,
+        programmeDurationMs: Long = 0L,
+    ) {
+        main.post {
+            if (destroyed) return@post
+            val ep = currentEpisode ?: return@post
+            if (ep.mediaId != mediaId) return@post
+            if (coordinator.isDesiredPlaying()) return@post
+            if (::exoPlayer.isInitialized && (exoPlayer.isPlaying || exoPlayer.playWhenReady)) return@post
+            if (playedAt > 0L && ep.playedAt > playedAt) return@post
+
+            val targetPos = if (played) 0L else positionMs.coerceAtLeast(0L)
+            val updatedEp = ep.copy(
+                positionMs = targetPos,
+                played = played,
+                playedAt = maxOf(ep.playedAt, playedAt),
+                completedAt = if (played) maxOf(ep.completedAt, playedAt) else 0L,
+                programmeDurationMs = if (programmeDurationMs > 0L) programmeDurationMs else ep.programmeDurationMs,
+            )
+            currentEpisode = updatedEp
+            persistenceTracker.recordSyncedState(updatedEp)
+
+            val playerLoaded = ::exoPlayer.isInitialized &&
+                ::forwardingPlayer.isInitialized &&
+                PlaybackPersistenceTracker.hasLoadedEpisodeInPlayer(
+                    updatedEp,
+                    exoPlayer.currentMediaItem?.mediaId,
+                    exoPlayer.mediaItemCount,
+                )
+            if (playerLoaded) {
+                undoBypassCut = null
+                forwardingPlayer.seekTo(targetPos)
+            }
+            publishUiState()
+        }
+    }
 
     /** True when ExoPlayer currently has a local downloaded file open for [mediaId] (M10). */
     fun isUsingLocalFile(mediaId: String): Boolean =
@@ -854,6 +910,7 @@ class PodsPlaybackService : MediaLibraryService() {
         pendingExternalWantsPlay = false
         loadStage = PlaybackLoadStage.IDLE
         playingMediaIdSnapshot = null
+        activelyPlayingMediaIdSnapshot = null
         loadedMediaIdSnapshot = null
         playingLocalPathSnapshot = null
         currentEpisode = null
@@ -881,6 +938,7 @@ class PodsPlaybackService : MediaLibraryService() {
     }
 
     @Volatile private var playingMediaIdSnapshot: String? = null
+    @Volatile private var activelyPlayingMediaIdSnapshot: String? = null
     @Volatile private var loadedMediaIdSnapshot: String? = null
     @Volatile private var playingLocalPathSnapshot: String? = null
 
@@ -1016,6 +1074,7 @@ class PodsPlaybackService : MediaLibraryService() {
 
         if (autoPlay) {
             ensureForegroundForPlayback()
+            activelyPlayingMediaIdSnapshot = ep.mediaId
             // Set playWhenReady = true BEFORE prepare() so synchronous STATE_BUFFERING callbacks
             // during cold-start prepare() already see playWhenReady == true and never cancel startup.
             exoPlayer.playWhenReady = true
@@ -1027,6 +1086,7 @@ class PodsPlaybackService : MediaLibraryService() {
             scheduleTick()
         } else {
             // Prepare-only hydration (e.g. prepareFromMediaId): NEVER start audio automatically.
+            activelyPlayingMediaIdSnapshot = null
             exoPlayer.playWhenReady = false
             exoPlayer.prepare()
             coordinator.onMetadataHydrated(ep, feed, chapters, startPositionOverrideMs)
@@ -1044,19 +1104,33 @@ class PodsPlaybackService : MediaLibraryService() {
 
     private fun applyAdCutPlan(ep: Episode, plan: AdCutPlan) {
         if (destroyed || currentEpisode?.mediaId != ep.mediaId) return
-        currentPlan = plan
-        forwardingPlayer.adCutPlan = plan
-        if (plan.programmeDurationMs > 0L) {
-            forwardingPlayer.fallbackDurationMs = plan.programmeDurationMs
+        val localFile = playingLocalPathSnapshot?.let(::File)?.takeIf { it.exists() && it.length() > 0L }
+        val effectivePlan = if (localFile != null && plan.editMapJson != null && !AdCutPlan.isLocalBoundEditMapJson(plan.editMapJson)) {
+            plan.copy(editMapJson = AdCutPlan.bindEditMapJsonToFile(plan.editMapJson, localFile))
+        } else {
+            plan
+        }
+        currentPlan = effectivePlan
+        forwardingPlayer.adCutPlan = effectivePlan
+        if (effectivePlan.programmeDurationMs > 0L) {
+            forwardingPlayer.fallbackDurationMs = effectivePlan.programmeDurationMs
         }
         runOnIo {
+            // Never let an untied stream map overwrite an existing local-file-bound map in SQLite (P7).
+            val jsonToPersist = if (localFile == null &&
+                AdCutPlan.isLocalBoundEditMapJson(app.repo.getEditMapJson(ep.feedId, ep.id))
+            ) {
+                null
+            } else {
+                effectivePlan.editMapJson
+            }
             app.repo.updateAdCutInfo(
                 feedId = ep.feedId,
                 episodeId = ep.id,
-                adCutCount = plan.cuts.size,
-                adCutTotalMs = plan.totalCutMs,
-                programmeDurationMs = plan.programmeDurationMs,
-                editMapJson = plan.editMapJson,
+                adCutCount = effectivePlan.cuts.size,
+                adCutTotalMs = effectivePlan.totalCutMs,
+                programmeDurationMs = effectivePlan.programmeDurationMs,
+                editMapJson = jsonToPersist,
             )
         }
         publishUiState()
@@ -1184,6 +1258,7 @@ class PodsPlaybackService : MediaLibraryService() {
         exoPlayer.pause()
         loadStage = PlaybackLoadStage.IDLE
         playingMediaIdSnapshot = null
+        activelyPlayingMediaIdSnapshot = null
         playingLocalPathSnapshot = null
         val now = System.currentTimeMillis()
         val completedEp = ep.copy(positionMs = 0L, programmeDurationMs = dur, played = true, playedAt = now)
@@ -1248,9 +1323,15 @@ class PodsPlaybackService : MediaLibraryService() {
             updateMediaButtonPreferencesIfChanged()
         }
 
-        // Persist programme-time progress to local SQLite every 20 s while playing (zero Layer IPC during playback)
+        // Persist programme-time progress to local SQLite every 20 s while playing (zero Layer IPC during playback).
+        // When replaying a finished episode, immediately clear `played` once playback passes 5 s (P6).
         if (exoPlayer.isPlaying) {
-            persistCurrentPosition(force = false, pushToLayer = false)
+            val ep = currentEpisode
+            val pos = forwardingPlayer.currentPosition.coerceAtLeast(0L)
+            val dur = forwardingPlayer.duration.takeIf { it != C.TIME_UNSET && it > 0L } ?: (ep?.effectiveDurationMs ?: 0L)
+            val crossedReplayThreshold = ep != null &&
+                PlaybackPersistenceTracker.shouldClearPlayedOnReplay(ep, pos, dur)
+            persistCurrentPosition(force = crossedReplayThreshold, pushToLayer = false)
         }
 
         publishUiState()
@@ -1297,12 +1378,30 @@ class PodsPlaybackService : MediaLibraryService() {
     private fun persistCurrentPosition(force: Boolean, pushToLayer: Boolean = force, finishNearEnd: Boolean = true) {
         val ep = currentEpisode ?: return
         if (!::forwardingPlayer.isInitialized || !::exoPlayer.isInitialized) return
+        // P1: Never save position unless ExoPlayer actually holds this episode's MediaItem
+        // (guards against metadata-only onPlaybackResumption(isForPlayback=false) cards saving pos=0 on onDestroy).
+        if (!PlaybackPersistenceTracker.hasLoadedEpisodeInPlayer(
+                currentEpisode = ep,
+                playerMediaId = exoPlayer.currentMediaItem?.mediaId,
+                playerMediaItemCount = exoPlayer.mediaItemCount,
+            )
+        ) {
+            return
+        }
         val now = System.currentTimeMillis()
         val pos = forwardingPlayer.currentPosition.coerceAtLeast(0L)
         val dur = forwardingPlayer.duration.takeIf { it != C.TIME_UNSET && it > 0L } ?: ep.effectiveDurationMs
         if (pos <= 0L && dur <= 0L) return
 
-        val candidateEp = ep.copy(positionMs = pos, programmeDurationMs = dur, playedAt = now)
+        // P6: Replaying a finished episode past 5 s (outside tail) clears `played` so progress resumes cleanly.
+        val clearPlayed = PlaybackPersistenceTracker.shouldClearPlayedOnReplay(ep, pos, dur)
+        val candidateEp = ep.copy(
+            positionMs = pos,
+            programmeDurationMs = dur,
+            played = if (clearPlayed) false else ep.played,
+            completedAt = if (clearPlayed) 0L else ep.completedAt,
+            playedAt = now,
+        )
         // Paused/stopped in the last 30 s (credits, outro): finish it rather than strand it between
         // "in progress" and "played". Only on deliberate stops (force, not ticking), never while it wants to play.
         if (force && !exoPlayer.playWhenReady) {
@@ -1315,7 +1414,7 @@ class PodsPlaybackService : MediaLibraryService() {
             if (ep.played && candidateEp.copy(played = false).isNearEnd) return
         }
         val updatedEp = candidateEp
-        val decision = persistenceTracker.evaluate(updatedEp, nowMs = now, force = force, pushToLayer = pushToLayer)
+        val decision = persistenceTracker.evaluate(updatedEp, nowMs = now, force = force || clearPlayed, pushToLayer = pushToLayer)
         if (!decision.saveLocal) return
 
         val crossedIntoInProgress = ep.positionMs <= 10_000L && pos > 10_000L
@@ -1326,12 +1425,13 @@ class PodsPlaybackService : MediaLibraryService() {
                 episodeId = ep.id,
                 positionMs = pos,
                 programmeDurationMs = dur,
+                played = if (clearPlayed) false else null,
                 now = now,
             )
             if (decision.pushLayer) {
                 app.layerSync.pushEpisodeProgress(updatedEp)
             }
-            if (force || crossedIntoInProgress) {
+            if (force || crossedIntoInProgress || clearPlayed) {
                 notifyBrowseTreeChanged(feedId = ep.feedId)
             }
         }
@@ -1340,12 +1440,22 @@ class PodsPlaybackService : MediaLibraryService() {
     private fun publishUiState(errorMsg: String? = null) {
         val ep = currentEpisode
         val feed = currentFeed
-        val dur = if (::forwardingPlayer.isInitialized) {
+        val playerHasEpisode = ::exoPlayer.isInitialized && PlaybackPersistenceTracker.hasLoadedEpisodeInPlayer(
+            currentEpisode = ep,
+            playerMediaId = exoPlayer.currentMediaItem?.mediaId,
+            playerMediaItemCount = exoPlayer.mediaItemCount,
+        )
+        val dur = if (playerHasEpisode && ::forwardingPlayer.isInitialized) {
             forwardingPlayer.duration.takeIf { it != C.TIME_UNSET && it > 0L } ?: (ep?.effectiveDurationMs ?: 0L)
         } else ep?.effectiveDurationMs ?: 0L
-        val pos = if (::forwardingPlayer.isInitialized) {
+        val pos = if (playerHasEpisode && ::forwardingPlayer.isInitialized) {
             forwardingPlayer.currentPosition.coerceAtLeast(0L)
         } else ep?.positionMs ?: 0L
+        val rawPos = if (playerHasEpisode && ::exoPlayer.isInitialized) {
+            exoPlayer.currentPosition.coerceAtLeast(0L)
+        } else {
+            currentPlan.programmeToRawMs(pos)
+        }
         val sleepRem = sleepEndAtMs?.let { (it - System.currentTimeMillis()).coerceAtLeast(0L) }
 
         val playerPlayWhenReady = ::exoPlayer.isInitialized && exoPlayer.playWhenReady
@@ -1354,6 +1464,7 @@ class PodsPlaybackService : MediaLibraryService() {
         val probing = ::forwardingPlayer.isInitialized && forwardingPlayer.probingPreRoll
 
         playingMediaIdSnapshot = if (playerIsPlaying) ep?.mediaId else null
+        activelyPlayingMediaIdSnapshot = if (playerPlayWhenReady || playerIsPlaying) ep?.mediaId else null
 
         val undoActive = isRecentAdSkipActive()
         if (!undoActive && lastSkippedCut != null) {
@@ -1369,6 +1480,7 @@ class PodsPlaybackService : MediaLibraryService() {
             isLoading = loadStage != PlaybackLoadStage.IDLE,
             statusText = loadStage.statusText,
             positionMs = pos,
+            rawPositionMs = rawPos,
             durationMs = dur,
             speed = if (::exoPlayer.isInitialized) exoPlayer.playbackParameters.speed else app.localPrefs.playbackSpeed,
             isSpeedCustomForShow = currentSpeedCustomForShow,

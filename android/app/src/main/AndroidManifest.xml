@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
 
     <!-- Apps signed with the same key (our forks) may call the layer. -->
     <permission
@@ -26,6 +27,7 @@
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <!-- Android 17+: finding Wireless debugging over mDNS. -->
     <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
@@ -120,6 +122,11 @@
             android:name=".BtSyncService"
             android:exported="false"
             android:foregroundServiceType="connectedDevice" />
+
+        <service
+            android:name="androidx.work.impl.foreground.SystemForegroundService"
+            android:foregroundServiceType="dataSync|connectedDevice"
+            tools:node="merge" />
 
         <!-- Remote agent access (remote/): the screen, the tunnel it keeps open
              while the owner allows it, its Quick Settings tile, and the

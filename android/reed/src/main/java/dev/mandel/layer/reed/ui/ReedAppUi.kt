@@ -58,6 +58,7 @@ import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
 import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.collectAsState
@@ -67,6 +68,7 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
@@ -108,6 +110,11 @@ import dev.mandel.layer.design.TileShape
 import dev.mandel.layer.design.TouchMin
 import dev.mandel.layer.design.TwoPaneMin
 import dev.mandel.layer.design.screenGutter
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import dev.mandel.layer.reed.FeedGap
+import dev.mandel.layer.reed.ReadingAnchor
 import dev.mandel.layer.reed.ReedController
 import dev.mandel.layer.reed.ai.OcrReflow
 import dev.mandel.layer.reed.model.Author
@@ -124,6 +131,7 @@ import dev.mandel.layer.reed.net.XWebViewBridge
 import dev.mandel.layer.reed.sync.LayerSyncMode
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -179,6 +187,9 @@ fun ReedAppUi(
         val layerAiCaps by controller.layerAiCaps.collectAsState()
         val selectedAiProfileId by controller.selectedAiProfileId.collectAsState()
         val readerFontStep by controller.readerFontStep.collectAsState()
+        val feedGaps by controller.feedGaps.collectAsState()
+        val fillingGapIds by controller.fillingGapIds.collectAsState()
+        val readingAnchors by controller.savedReadingAnchors.collectAsState()
 
         var tab by rememberSaveable { mutableStateOf(ReedTab.FEED) }
         var filter by rememberSaveable { mutableStateOf(FeedFilter.ALL) }
@@ -198,6 +209,9 @@ fun ReedAppUi(
             FeedFilter.BLUESKY -> feedBskyState
             FeedFilter.X -> feedXState
         }
+        // R3: each filter tab restores its saved reading anchor exactly once per UI lifetime (cold start), and never
+        // again while the user browses or refreshes (§3). Saveable so Fold/rotation don't re-jump either.
+        var restoredFeedTabs by rememberSaveable { mutableStateOf("") }
         val savedListState = rememberLazyListState()
         val threadListState = remember(thread?.focusKey) { LazyListState() }
         val profileListState = remember(profile?.actorKey) { LazyListState() }
@@ -288,6 +302,22 @@ fun ReedAppUi(
                 savedSnippets = snippets
             }
         }
+
+        // R2: only show gaps this filter can display and the controller can actually fill (Bluesky, signed in).
+        val visibleGaps = remember(feedGaps, filter, bskySession != null) {
+            if (bskySession == null || filter == FeedFilter.X) {
+                emptyMap()
+            } else {
+                feedGaps
+                    .filter { it.source == Network.BLUESKY && it.cursor.isNotBlank() }
+                    .associateBy { it.afterPostId }
+            }
+        }
+        val feedTabKey = filter.name
+        val feedAnchor = readingAnchors[feedTabKey]
+        // "Caught up" reflects what was read in this tab; fall back to the global (Layer-synced) mark.
+        val feedCaughtUpMs = feedAnchor?.caughtUpMs?.takeIf { it > 0L } ?: caughtUpMs
+        val restorePending = loaded && feedTabKey !in restoredFeedTabs.split(',')
 
         val isInitialEmptyLoading = tab == ReedTab.FEED && visiblePosts.isEmpty() &&
             (bskyRefreshing || (!xOverlayOpen && xState == XBridgeState.SYNCING))
@@ -427,8 +457,23 @@ fun ReedAppUi(
                                         listState = feedListState,
                                         posts = visiblePosts,
                                         savedKeys = savedKeys,
-                                        caughtUpMs = caughtUpMs,
+                                        caughtUpMs = feedCaughtUpMs,
                                         loaded = loaded,
+                                        tabKey = feedTabKey,
+                                        gapsByAfterPostId = visibleGaps,
+                                        fillingGapIds = fillingGapIds,
+                                        onFillGap = { controller.fillGap(it) },
+                                        restorePending = restorePending,
+                                        // Read straight from the flow: hydration publishes anchors before `loaded`.
+                                        restoreAnchor = { controller.savedReadingAnchors.value[feedTabKey] },
+                                        onAnchorRestored = { key ->
+                                            if (key !in restoredFeedTabs.split(',')) {
+                                                restoredFeedTabs = if (restoredFeedTabs.isEmpty()) key else "$restoredFeedTabs,$key"
+                                            }
+                                        },
+                                        onRecordReadingPosition = { key, postId, offsetPx, atMs ->
+                                            controller.recordReadingPosition(key, postId, offsetPx, atMs)
+                                        },
                                         initialLoading = isInitialEmptyLoading,
                                         hasAnyAccount = bskyConnected || xConnected,
                                         xDrift = xDrift,
@@ -1025,6 +1070,14 @@ private fun FeedList(
     savedKeys: Set<String>,
     caughtUpMs: Long,
     loaded: Boolean,
+    tabKey: String,
+    gapsByAfterPostId: Map<String, FeedGap>,
+    fillingGapIds: Set<String>,
+    onFillGap: (FeedGap) -> Unit,
+    restorePending: Boolean,
+    restoreAnchor: () -> ReadingAnchor?,
+    onAnchorRestored: (tabKey: String) -> Unit,
+    onRecordReadingPosition: (tabKey: String, topPostId: String, offsetPx: Int, topPostAtMs: Long) -> Unit,
     initialLoading: Boolean,
     hasAnyAccount: Boolean,
     xDrift: Boolean,
@@ -1073,6 +1126,7 @@ private fun FeedList(
                 text = if (hasAnyAccount) "No posts here yet" else "Your calm reading room",
                 style = MaterialTheme.typography.titleMedium,
                 color = MaterialTheme.colorScheme.onSurface,
+                textAlign = TextAlign.Center,
             )
             Spacer(Modifier.height(Space.sm))
             Text(
@@ -1132,10 +1186,90 @@ private fun FeedList(
         }
     }
 
-    val caughtUpIndex = remember(displayedPosts, caughtUpMs) {
-        if (caughtUpMs <= 0L) -1
+    // LazyColumn row index of every post, accounting for the drift banner and interleaved gap rows (R2/R3).
+    val rowIndexByPostKey = remember(displayedPosts, gapsByAfterPostId, xDrift) {
+        val out = HashMap<String, Int>(displayedPosts.size * 2)
+        var row = if (xDrift) 1 else 0
+        for (p in displayedPosts) {
+            out[p.postKey] = row++
+            if (p.postKey in gapsByAfterPostId) row++
+        }
+        out
+    }
+    val postsByKey = remember(displayedPosts) { displayedPosts.associateBy { it.postKey } }
+
+    // R3 restore: once per tab, after the cold-start paint, put the user back on their saved anchor. If they
+    // already started scrolling, their gesture wins and we never jump (§3).
+    LaunchedEffect(listState, tabKey, restorePending, displayedPosts.isNotEmpty()) {
+        if (!restorePending || displayedPosts.isEmpty()) return@LaunchedEffect
+        val anchor = restoreAnchor()
+        val untouched = !listState.isScrollInProgress &&
+            listState.firstVisibleItemIndex == 0 &&
+            listState.firstVisibleItemScrollOffset == 0
+        if (anchor != null && untouched) {
+            val exact = rowIndexByPostKey[anchor.topPostId]
+            val target = exact
+                // Anchor post aged out of the cache: land on the newest post the user had already read.
+                ?: displayedPosts.firstOrNull { it.sortAtMs <= anchor.caughtUpMs }?.let { rowIndexByPostKey[it.postKey] }
+            if (target != null && (target > 0 || (exact != null && anchor.offsetPx > 0))) {
+                listState.scrollToItem(target, if (exact != null) anchor.offsetPx.coerceAtLeast(0) else 0)
+            }
+        }
+        onAnchorRestored(tabKey)
+    }
+
+    // R3 record: when a user-driven scroll settles, persist the first visible *post* (never the banner/gap rows)
+    // so position survives process death and "Caught up" advances only as far as the user actually read.
+    val latestPostsByKey by rememberUpdatedState(postsByKey)
+    val latestRecord by rememberUpdatedState(onRecordReadingPosition)
+    val latestRestorePending by rememberUpdatedState(restorePending)
+    var unsavedScroll by remember(listState) { mutableStateOf(false) }
+    val recordNow: () -> Unit = remember(listState, tabKey) {
+        {
+            val firstIdx = listState.firstVisibleItemIndex
+            val top = listState.layoutInfo.visibleItemsInfo.firstNotNullOfOrNull { info ->
+                (info.key as? String)?.let { latestPostsByKey[it] }?.let { info to it }
+            }
+            if (top != null && !latestRestorePending) {
+                val (info, post) = top
+                val offset = if (info.index == firstIdx) listState.firstVisibleItemScrollOffset else 0
+                latestRecord(tabKey, post.postKey, offset, post.sortAtMs)
+                unsavedScroll = false
+            }
+        }
+    }
+    LaunchedEffect(listState, recordNow) {
+        snapshotFlow { listState.isScrollInProgress }.collectLatest { scrolling ->
+            if (scrolling) {
+                unsavedScroll = true
+            } else if (unsavedScroll) {
+                delay(400L)
+                recordNow()
+            }
+        }
+    }
+    // Flush immediately if Reed is backgrounded or swiped away mid-debounce.
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner, recordNow) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP && unsavedScroll) recordNow()
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            if (unsavedScroll) recordNow()
+        }
+    }
+
+    // The "Caught up" divider is a snapshot: it moves only when newer posts arrive at the head (refresh), never
+    // while the user reads, so recording progress can't insert/move a divider under their thumb (§3).
+    val headKey = displayedPosts.firstOrNull()?.postKey
+    val dividerSnapshotMs = remember(listState, headKey) { caughtUpMs }
+    val dividerMs = if (dividerSnapshotMs > 0L) dividerSnapshotMs else caughtUpMs
+    val caughtUpIndex = remember(displayedPosts, dividerMs) {
+        if (dividerMs <= 0L) -1
         else {
-            val idx = displayedPosts.indexOfFirst { it.sortAtMs <= caughtUpMs }
+            val idx = displayedPosts.indexOfFirst { it.sortAtMs <= dividerMs }
             if (idx > 0) idx else -1
         }
     }
@@ -1155,28 +1289,41 @@ private fun FeedList(
                 )
             }
         }
-        itemsIndexed(displayedPosts, key = { _, p -> p.postKey }) { index, post ->
-            if (index == caughtUpIndex) {
-                CaughtUpDivider(gutter)
+        displayedPosts.forEachIndexed { index, post ->
+            item(key = post.postKey, contentType = "post") {
+                if (index == caughtUpIndex) {
+                    CaughtUpDivider(gutter)
+                }
+                PostRow(
+                    post = post,
+                    saved = post.postKey in savedKeys,
+                    images = images,
+                    gutter = gutter,
+                    nowMs = nowMs,
+                    onOpenPost = onOpenPost,
+                    onOpenAuthor = onOpenAuthor,
+                    onOpenMention = onOpenMention,
+                    onOpenUrl = onOpenUrl,
+                    onOpenMedia = onOpenMedia,
+                    onReply = onReply,
+                    onToggleRepost = onToggleRepost,
+                    onToggleLike = onToggleLike,
+                    onToggleSaved = onToggleSaved,
+                    onShare = onShare,
+                    onOpenInX = onOpenInX,
+                )
             }
-            PostRow(
-                post = post,
-                saved = post.postKey in savedKeys,
-                images = images,
-                gutter = gutter,
-                nowMs = nowMs,
-                onOpenPost = onOpenPost,
-                onOpenAuthor = onOpenAuthor,
-                onOpenMention = onOpenMention,
-                onOpenUrl = onOpenUrl,
-                onOpenMedia = onOpenMedia,
-                onReply = onReply,
-                onToggleRepost = onToggleRepost,
-                onToggleLike = onToggleLike,
-                onToggleSaved = onToggleSaved,
-                onShare = onShare,
-                onOpenInX = onOpenInX,
-            )
+            val gap = gapsByAfterPostId[post.postKey]
+            if (gap != null) {
+                // Stable per-gap key: loaded posts insert below this row without moving what's above it (§3).
+                item(key = "gap:${gap.afterPostId}", contentType = "gap") {
+                    GapRow(
+                        filling = gap.afterPostId in fillingGapIds,
+                        gutter = gutter,
+                        onClick = { onFillGap(gap) },
+                    )
+                }
+            }
         }
         if (canLoadMoreBsky || canLoadMoreX) {
             item(key = "load_more") {
@@ -1211,6 +1358,56 @@ private fun FeedList(
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+/** R2 "Load missed posts" marker: calm, full-width, 48 dp, fixed height in both states so nothing shifts (§3/§5). */
+@Composable
+private fun GapRow(filling: Boolean, gutter: Dp, onClick: () -> Unit) {
+    val scheme = MaterialTheme.colorScheme
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(scheme.surfaceContainerLowest)
+            .padding(horizontal = gutter, vertical = Space.sm),
+    ) {
+        Surface(
+            onClick = onClick,
+            enabled = !filling,
+            shape = PillShape,
+            color = scheme.surfaceContainerHigh,
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = TouchMin)
+                .semantics {
+                    contentDescription = if (filling) "Loading missed posts" else "Load missed posts"
+                },
+        ) {
+            Row(
+                modifier = Modifier.heightIn(min = TouchMin).padding(horizontal = Space.lg),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(Space.sm, Alignment.CenterHorizontally),
+            ) {
+                // Same 18 dp slot in both states: the glyph swaps for the single inline spinner (§8).
+                Box(Modifier.size(18.dp), contentAlignment = Alignment.Center) {
+                    if (filling) {
+                        CircularProgressIndicator(strokeWidth = 2.dp, modifier = Modifier.size(16.dp))
+                    } else {
+                        ReedIcon(
+                            icon = ReedIcons.Refresh,
+                            contentDescription = null,
+                            tint = scheme.primary,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                }
+                Text(
+                    text = if (filling) "Loading missed posts…" else "Load missed posts",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = if (filling) scheme.onSurfaceVariant else scheme.primary,
+                )
             }
         }
     }
@@ -1377,13 +1574,20 @@ private fun ThreadPane(
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(bottom = Space.xxl),
         ) {
-            itemsIndexed(state.parents, key = { _, p -> "parent:${p.postKey}" }) { _, p ->
+            // Ancestors are one conversation: no dividers between them, a quiet 2 dp rail in the
+            // gutter links each avatar down to the focus post, and "Replying to" is implied.
+            val hasFocus = state.focus != null
+            itemsIndexed(state.parents, key = { _, p -> "parent:${p.postKey}" }) { idx, p ->
                 PostRow(
                     post = p,
                     saved = p.postKey in savedKeys,
                     images = images,
                     gutter = gutter,
                     nowMs = nowMs,
+                    showDivider = false,
+                    railAbove = idx > 0,
+                    railBelow = idx < state.parents.lastIndex || hasFocus,
+                    showReplyContext = idx == 0,
                     onOpenPost = onOpenPost,
                     onOpenAuthor = onOpenAuthor,
                     onOpenMention = onOpenMention,
@@ -1407,6 +1611,8 @@ private fun ThreadPane(
                         gutter = gutter,
                         nowMs = nowMs,
                         focused = true,
+                        railAbove = state.parents.isNotEmpty(),
+                        showReplyContext = state.parents.isEmpty(),
                         onOpenPost = {},
                         onOpenAuthor = onOpenAuthor,
                         onOpenMention = onOpenMention,
@@ -1428,6 +1634,7 @@ private fun ThreadPane(
                         modifier = Modifier.padding(horizontal = gutter, vertical = Space.md),
                     )
                 }
+                val focusHandle = focus?.author?.handle?.removePrefix("@")
                 itemsIndexed(state.replies, key = { _, p -> "reply:${p.postKey}" }) { _, p ->
                     PostRow(
                         post = p,
@@ -1435,6 +1642,9 @@ private fun ThreadPane(
                         images = images,
                         gutter = gutter,
                         nowMs = nowMs,
+                        // Direct replies to the focus need no "Replying to"; nested ones keep it.
+                        showReplyContext = !p.replyToHandle.orEmpty().removePrefix("@")
+                            .equals(focusHandle, ignoreCase = true),
                         onOpenPost = onOpenPost,
                         onOpenAuthor = onOpenAuthor,
                         onOpenMention = onOpenMention,

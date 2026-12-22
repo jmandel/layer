@@ -22,10 +22,22 @@ import java.time.Instant
  * Supports custom PDS hosts, automatic Mutex-guarded token refresh, timeline
  * pagination, threads, and optimistic Like/Repost/Reply writes.
  */
-class BlueskyClient(
+class BlueskyClient internal constructor(
     private val http: OkHttpClient,
-    private val store: SessionStore,
+    private val loadSession: () -> BlueskySession?,
+    private val saveSession: (BlueskySession) -> Unit,
+    private val clearSession: () -> Unit,
 ) {
+    constructor(
+        http: OkHttpClient,
+        store: SessionStore,
+    ) : this(
+        http = http,
+        loadSession = store::load,
+        saveSession = store::save,
+        clearSession = store::clear,
+    )
+
     private val refreshMutex = Mutex()
     @Volatile
     private var cachedSession: BlueskySession? = null
@@ -33,7 +45,7 @@ class BlueskyClient(
     fun currentSession(): BlueskySession? = cachedSession
 
     suspend fun hydrateSession(): BlueskySession? = withContext(Dispatchers.IO) {
-        val loaded = store.load()
+        val loaded = loadSession()
         cachedSession = loaded
         loaded
     }
@@ -58,14 +70,14 @@ class BlueskyClient(
                 accessJwt = obj.getString("accessJwt"),
                 refreshJwt = obj.getString("refreshJwt"),
             )
-            store.save(session)
+            saveSession(session)
             cachedSession = session
             session
         }
 
     fun logout() {
         cachedSession = null
-        store.clear()
+        clearSession()
     }
 
     suspend fun getTimeline(cursor: String? = null, limit: Int = 50): TimelinePage {
@@ -216,17 +228,15 @@ class BlueskyClient(
 
     private suspend fun withAuthRetry(buildRequest: (BlueskySession) -> Request): String = withContext(Dispatchers.IO) {
         val first = requireSession()
-        val res = http.newCall(buildRequest(first)).execute()
-        val code = res.code
-        val body = res.body?.string().orEmpty()
-        res.close()
+        val (code, body) = http.newCall(buildRequest(first)).execute().use { res ->
+            res.code to res.body?.string().orEmpty()
+        }
         if (code in 200..299) return@withContext body
         if (isExpiredAuth(code, body)) {
             val refreshed = refreshSessionLocked(first)
-            val retry = http.newCall(buildRequest(refreshed)).execute()
-            val retryCode = retry.code
-            val retryBody = retry.body?.string().orEmpty()
-            retry.close()
+            val (retryCode, retryBody) = http.newCall(buildRequest(refreshed)).execute().use { retry ->
+                retry.code to retry.body?.string().orEmpty()
+            }
             if (retryCode in 200..299) return@withContext retryBody
             throw IOException(extractErrorMessage(retryCode, retryBody))
         }
@@ -241,19 +251,21 @@ class BlueskyClient(
             .header("Authorization", "Bearer ${stale.refreshJwt}")
             .post(ByteArray(0).toRequestBody(null))
             .build()
-        val res = http.newCall(req).execute()
-        val code = res.code
-        val body = res.body?.string().orEmpty()
-        res.close()
+        val (code, body) = http.newCall(req).execute().use { res ->
+            res.code to res.body?.string().orEmpty()
+        }
         if (cachedSession == null) throw IOException("Signed out")
         if (code !in 200..299) {
-            if (code == 400 || code == 401) {
+            if (isRefreshAuthRejection(code)) {
                 cachedSession = null
-                store.clear()
+                clearSession()
+                throw IOException("Bluesky session expired — please sign in again")
             }
-            throw IOException("Bluesky session expired — please sign in again")
+            throw IOException(extractErrorMessage(code, body))
         }
-        val obj = JSONObject(body)
+        val obj = runCatching { JSONObject(body) }.getOrElse {
+            throw IOException("Invalid response from Bluesky")
+        }
         val next = BlueskySession(
             did = obj.optString("did").ifBlank { stale.did },
             handle = obj.optString("handle").ifBlank { stale.handle },
@@ -263,7 +275,7 @@ class BlueskyClient(
         )
         // Re-check logout after network call before persisting.
         if (cachedSession == null) throw IOException("Signed out")
-        store.save(next)
+        saveSession(next)
         cachedSession = next
         next
     }
@@ -283,6 +295,8 @@ class BlueskyClient(
         if (code == 401) return true
         return code == 400 && (body.contains("ExpiredToken", ignoreCase = true) || body.contains("InvalidToken", ignoreCase = true))
     }
+
+    private fun isRefreshAuthRejection(code: Int): Boolean = code == 400 || code == 401
 
     private fun extractErrorMessage(code: Int, body: String): String {
         val msg = runCatching { JSONObject(body).optString("message") }.getOrDefault("")

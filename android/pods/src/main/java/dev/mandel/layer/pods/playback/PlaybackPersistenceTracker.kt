@@ -35,6 +35,11 @@ internal class PlaybackPersistenceTracker(
         lastLocalSaveAtMs = nowMs
     }
 
+    /** Records remotely synced state so a later idle/teardown persist does not echo it back to Layer. */
+    fun recordSyncedState(episode: Episode) {
+        lastPushedKey = PushedKey(episode.feedId, episode.id, episode.positionMs, episode.played)
+    }
+
     /**
      * Evaluates whether this tick or boundary event should write local SQLite and/or
      * push the single episode to Layer.
@@ -68,6 +73,42 @@ internal class PlaybackPersistenceTracker(
         private const val UNSET = Long.MIN_VALUE
         const val DEFAULT_LOCAL_SAVE_INTERVAL_MS = 45_000L
         const val IDLE_STOP_DELAY_MS = 15 * 60_000L
+        const val REPLAY_CLEAR_PLAYED_THRESHOLD_MS = 5_000L
+
+        /**
+         * True only when ExoPlayer currently holds a loaded `MediaItem` matching [currentEpisode].
+         * Prevents metadata-only resumption cards (`onPlaybackResumption(isForPlayback = false)`)
+         * from overwriting saved progress with `0` on service teardown (P1).
+         */
+        fun hasLoadedEpisodeInPlayer(
+            currentEpisode: Episode?,
+            playerMediaId: String?,
+            playerMediaItemCount: Int,
+        ): Boolean {
+            val ep = currentEpisode ?: return false
+            if (playerMediaItemCount <= 0 || playerMediaId.isNullOrBlank()) return false
+            return playerMediaId == ep.mediaId || playerMediaId == ep.id
+        }
+
+        /**
+         * True when replaying a previously finished episode has advanced past
+         * [REPLAY_CLEAR_PLAYED_THRESHOLD_MS] and is not parked in the tail (`isNearEnd`),
+         * so `played` should be cleared to `false` and replay progress persisted/resumed (P6).
+         */
+        fun shouldClearPlayedOnReplay(
+            episode: Episode,
+            positionMs: Long,
+            durationMs: Long,
+        ): Boolean {
+            if (!episode.played) return false
+            if (positionMs < REPLAY_CLEAR_PLAYED_THRESHOLD_MS) return false
+            val probe = episode.copy(
+                played = false,
+                positionMs = positionMs,
+                programmeDurationMs = if (durationMs > 0L) durationMs else episode.programmeDurationMs,
+            )
+            return !probe.isNearEnd
+        }
 
         /**
          * Local downloaded files only need a CPU wake lock (`WAKE_MODE_LOCAL`), never a

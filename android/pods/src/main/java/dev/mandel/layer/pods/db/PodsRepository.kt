@@ -90,6 +90,8 @@ data class LayerEpisodeStateUpdate(
 class PodsRepository(private val helper: PodsDbHelper) {
     constructor(context: Context) : this(PodsDbHelper(context.applicationContext))
 
+    internal val dbHelper: PodsDbHelper get() = helper
+
     private val _changes = MutableSharedFlow<Set<String>>(extraBufferCapacity = 64)
     val changes: SharedFlow<Set<String>> = _changes.asSharedFlow()
 
@@ -391,6 +393,19 @@ class PodsRepository(private val helper: PodsDbHelper) {
                                 effectiveTitle,
                             )
                         }
+                    }
+
+                    // Persist Podcasting 2.0 <podcast:transcript> sources discovered in RSS
+                    // (preserving existing ETag / Last-Modified headers without fetching bodies,
+                    // and pruning sources removed by the publisher).
+                    if (ep.transcriptSources.isNotEmpty()) {
+                        upsertTranscriptSourcesLocked(d, feedId, ep.id, ep.transcriptSources)
+                    } else {
+                        d.delete(
+                            "episode_transcript_sources",
+                            "feed_id = ? AND ep_id = ?",
+                            arrayOf(feedId, ep.id),
+                        )
                     }
                 }
 
@@ -724,8 +739,9 @@ class PodsRepository(private val helper: PodsDbHelper) {
         rdb().rawQuery(
             """
             SELECT auto_refresh, auto_download, auto_download_keep, auto_delete_policy, remove_ads, playback_speed,
+                   auto_transcribe,
                    auto_refresh_updated_at, auto_download_updated_at, auto_delete_policy_updated_at,
-                   remove_ads_updated_at, playback_speed_updated_at
+                   remove_ads_updated_at, playback_speed_updated_at, auto_transcribe_updated_at
             FROM show_defaults WHERE id = 1
             """.trimIndent(),
             null,
@@ -739,13 +755,15 @@ class PodsRepository(private val helper: PodsDbHelper) {
                     autoDeletePolicy = AutoDeletePolicy.fromWire(c.getString(3)),
                     removeAds = c.getInt(4) != 0,
                     playbackSpeed = ShowDefaults.clampSpeed(c.getDouble(5).toFloat()),
+                    autoTranscribe = c.getInt(6) != 0,
                 ),
                 timestamps = ShowDefaultsTimestamps(
-                    autoRefreshUpdatedAt = c.getLong(6),
-                    autoDownloadUpdatedAt = c.getLong(7),
-                    autoDeletePolicyUpdatedAt = c.getLong(8),
-                    removeAdsUpdatedAt = c.getLong(9),
-                    playbackSpeedUpdatedAt = c.getLong(10),
+                    autoRefreshUpdatedAt = c.getLong(7),
+                    autoDownloadUpdatedAt = c.getLong(8),
+                    autoDeletePolicyUpdatedAt = c.getLong(9),
+                    removeAdsUpdatedAt = c.getLong(10),
+                    playbackSpeedUpdatedAt = c.getLong(11),
+                    autoTranscribeUpdatedAt = c.getLong(12),
                 ),
             )
         }
@@ -770,6 +788,7 @@ class PodsRepository(private val helper: PodsDbHelper) {
                 autoDeletePolicyUpdatedAt = if (defaults.autoDeletePolicy != cur.defaults.autoDeletePolicy) now else cur.timestamps.autoDeletePolicyUpdatedAt,
                 removeAdsUpdatedAt = if (defaults.removeAds != cur.defaults.removeAds) now else cur.timestamps.removeAdsUpdatedAt,
                 playbackSpeedUpdatedAt = if (kotlin.math.abs(defaults.playbackSpeed - cur.defaults.playbackSpeed) >= 0.005f) now else cur.timestamps.playbackSpeedUpdatedAt,
+                autoTranscribeUpdatedAt = if (defaults.autoTranscribe != cur.defaults.autoTranscribe) now else cur.timestamps.autoTranscribeUpdatedAt,
             )
             val clamped = defaults.copy(
                 autoDownloadKeep = defaults.autoDownloadKeep.coerceIn(1, 50),
@@ -783,11 +802,13 @@ class PodsRepository(private val helper: PodsDbHelper) {
                 put("auto_delete_policy", clamped.autoDeletePolicy.wire)
                 put("remove_ads", if (clamped.removeAds) 1 else 0)
                 put("playback_speed", clamped.playbackSpeed.toDouble())
+                put("auto_transcribe", if (clamped.autoTranscribe) 1 else 0)
                 put("auto_refresh_updated_at", ts.autoRefreshUpdatedAt)
                 put("auto_download_updated_at", ts.autoDownloadUpdatedAt)
                 put("auto_delete_policy_updated_at", ts.autoDeletePolicyUpdatedAt)
                 put("remove_ads_updated_at", ts.removeAdsUpdatedAt)
                 put("playback_speed_updated_at", ts.playbackSpeedUpdatedAt)
+                put("auto_transcribe_updated_at", ts.autoTranscribeUpdatedAt)
             }
             d.insertWithOnConflict("show_defaults", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
             if (!clamped.autoRefresh) {
@@ -822,8 +843,10 @@ class PodsRepository(private val helper: PodsDbHelper) {
                 SUM(CASE WHEN p.auto_delete_policy IS NOT NULL THEN 1 ELSE 0 END) AS c_del,
                 SUM(CASE WHEN p.remove_ads IS NOT NULL THEN 1 ELSE 0 END) AS c_ads,
                 SUM(CASE WHEN p.playback_speed IS NOT NULL THEN 1 ELSE 0 END) AS c_speed,
+                SUM(CASE WHEN p.auto_transcribe IS NOT NULL THEN 1 ELSE 0 END) AS c_transcribe,
                 SUM(CASE WHEN p.auto_refresh IS NOT NULL OR p.auto_download IS NOT NULL OR p.keep_count IS NOT NULL
                               OR p.auto_delete_policy IS NOT NULL OR p.remove_ads IS NOT NULL OR p.playback_speed IS NOT NULL
+                              OR p.auto_transcribe IS NOT NULL
                          THEN 1 ELSE 0 END) AS c_any
             FROM feeds f
             LEFT JOIN feed_prefs p ON p.feed_id = f.id
@@ -839,14 +862,15 @@ class PodsRepository(private val helper: PodsDbHelper) {
                 autoDeleteCustomCount = c.getInt(3),
                 removeAdsCustomCount = c.getInt(4),
                 playbackSpeedCustomCount = c.getInt(5),
-                anyCustomShowCount = c.getInt(6),
+                autoTranscribeCustomCount = c.getInt(6),
+                anyCustomShowCount = c.getInt(7),
             )
         }
 
     fun getFeedPrefs(feedId: String): FeedPrefs =
         rdb().rawQuery(
             """
-            SELECT auto_download, keep_count, auto_delete_policy, remove_ads, user_agent, pinned_exact_wake, auto_refresh, playback_speed
+            SELECT auto_download, keep_count, auto_delete_policy, remove_ads, user_agent, pinned_exact_wake, auto_refresh, playback_speed, auto_transcribe
             FROM feed_prefs WHERE feed_id = ?
             """.trimIndent(),
             arrayOf(feedId),
@@ -870,7 +894,7 @@ class PodsRepository(private val helper: PodsDbHelper) {
         val out = mutableMapOf<String, FeedPrefsRecord>()
         rdb().rawQuery(
             """
-            SELECT feed_id, auto_download, keep_count, auto_delete_policy, remove_ads, user_agent, pinned_exact_wake, auto_refresh, playback_speed, updated_at
+            SELECT feed_id, auto_download, keep_count, auto_delete_policy, remove_ads, user_agent, pinned_exact_wake, auto_refresh, playback_speed, auto_transcribe, updated_at
             FROM feed_prefs
             """.trimIndent(),
             null,
@@ -879,7 +903,7 @@ class PodsRepository(private val helper: PodsDbHelper) {
                 val fid = c.getString(0)
                 out[fid] = FeedPrefsRecord(
                     prefs = cursorToFeedPrefs(fid, c, offset = 1),
-                    updatedAt = c.getLong(9),
+                    updatedAt = c.getLong(10),
                 )
             }
         }
@@ -895,6 +919,7 @@ class PodsRepository(private val helper: PodsDbHelper) {
         val exactWake = c.getInt(offset + 5) != 0
         val autoRefresh = if (c.isNull(offset + 6)) null else c.getInt(offset + 6) != 0
         val speed = if (c.isNull(offset + 7)) null else ShowDefaults.clampSpeed(c.getDouble(offset + 7).toFloat())
+        val autoTranscribe = if (c.isNull(offset + 8)) null else c.getInt(offset + 8) != 0
         return FeedPrefs(
             feedId = feedId,
             autoDownload = autoDl,
@@ -905,6 +930,7 @@ class PodsRepository(private val helper: PodsDbHelper) {
             pinnedExactWake = exactWake,
             autoRefresh = autoRefresh,
             playbackSpeed = speed,
+            autoTranscribe = autoTranscribe,
         )
     }
 
@@ -922,6 +948,7 @@ class PodsRepository(private val helper: PodsDbHelper) {
                 put("pinned_exact_wake", if (prefs.pinnedExactWake) 1 else 0)
                 if (prefs.autoRefresh == null) putNull("auto_refresh") else put("auto_refresh", if (prefs.autoRefresh) 1 else 0)
                 if (prefs.playbackSpeed == null) putNull("playback_speed") else put("playback_speed", ShowDefaults.clampSpeed(prefs.playbackSpeed).toDouble())
+                if (prefs.autoTranscribe == null) putNull("auto_transcribe") else put("auto_transcribe", if (prefs.autoTranscribe) 1 else 0)
                 put("updated_at", now)
             }
             d.insertWithOnConflict("feed_prefs", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
@@ -1168,6 +1195,7 @@ class PodsRepository(private val helper: PodsDbHelper) {
             WHERE f.deleted = 0
               AND (p.auto_refresh IS NOT NULL OR p.auto_download IS NOT NULL OR p.keep_count IS NOT NULL
                    OR p.auto_delete_policy IS NOT NULL OR p.remove_ads IS NOT NULL OR p.playback_speed IS NOT NULL
+                   OR p.auto_transcribe IS NOT NULL
                    OR (p.user_agent IS NOT NULL AND p.user_agent != 'auto') OR p.pinned_exact_wake != 0)
             """.trimIndent(),
             null,
@@ -1671,7 +1699,7 @@ class PodsRepository(private val helper: PodsDbHelper) {
         return updated
     }
 
-    /** Promotes an AUTO_CACHE download to MANUAL so the predictive cache manager will never evict it. */
+    /** Promotes an AUTO_CACHE or AUTO download to MANUAL so keep-count trim and predictive cache never evict it. */
     fun pinDownload(feedId: String, episodeId: String): Boolean {
         val updated = synchronized(writeLock) {
             val cv = ContentValues().apply {
@@ -1686,6 +1714,152 @@ class PodsRepository(private val helper: PodsDbHelper) {
         }
         if (updated) notifyTables(TABLE_EPISODES)
         return updated
+    }
+
+    /**
+     * Atomically claims the next eligible `QUEUED` episode (`QUEUED -> DOWNLOADING`) inside
+     * SQLite `writeLock` so two workers can never dequeue or write the same episode concurrently (P4).
+     *
+     * Network policy is enforced per-row via `download_origin`:
+     * - When [allowAuto] is `false` (metered / cellular), ONLY `MANUAL` rows are eligible; Wi-Fi-only
+     *   `AUTO` rows stay `QUEUED` untouched.
+     * - When [allowAuto] is `true` (unmetered Wi-Fi), `MANUAL` rows are prioritized first, followed by `AUTO`.
+     * - `AUTO_CACHE` rows are never claimed here (owned exclusively by `PredictiveCacheWorker`).
+     */
+    fun claimNextQueuedDownload(
+        allowAuto: Boolean,
+        excludedMediaIds: Set<String> = emptySet(),
+    ): Episode? {
+        val claimed: Episode? = synchronized(writeLock) {
+            val d = db()
+            d.beginTransactionNonExclusive()
+            try {
+                val (originFilter, originArgs) = if (allowAuto) {
+                    "e.download_origin != ?" to arrayOf(DownloadOrigin.AUTO_CACHE.wire)
+                } else {
+                    "e.download_origin NOT IN (?, ?)" to arrayOf(DownloadOrigin.AUTO.wire, DownloadOrigin.AUTO_CACHE.wire)
+                }
+                val candidates = queryEpisodesLocked(
+                    where = "e.download_state = ? AND $originFilter",
+                    args = arrayOf(DownloadState.QUEUED.code.toString(), *originArgs),
+                    orderBy = "CASE WHEN e.download_origin = 'AUTO' THEN 1 ELSE 0 END ASC, e.published_at DESC, e.id DESC",
+                    limit = 32,
+                )
+                val next = candidates.firstOrNull { it.mediaId !in excludedMediaIds }
+                if (next != null) {
+                    val cv = ContentValues().apply {
+                        put("download_state", DownloadState.DOWNLOADING.code)
+                        put("download_progress", 0f)
+                    }
+                    val updated = d.update(
+                        "episodes",
+                        cv,
+                        "feed_id = ? AND id = ? AND download_state = ?",
+                        arrayOf(next.feedId, next.id, DownloadState.QUEUED.code.toString()),
+                    )
+                    if (updated > 0) {
+                        d.setTransactionSuccessful()
+                        next.copy(downloadState = DownloadState.DOWNLOADING, downloadProgress = 0f)
+                    } else {
+                        null
+                    }
+                } else {
+                    null
+                }
+            } finally {
+                d.endTransaction()
+            }
+        }
+        if (claimed != null) notifyTables(TABLE_EPISODES)
+        return claimed
+    }
+
+    /**
+     * Reverts orphaned `DOWNLOADING` rows (left behind by process death or OS worker preemption)
+     * back to `QUEUED`, excluding any episode actively owned in-process by [activeMediaIds].
+     */
+    fun recoverOrphanedDownloadingRows(activeMediaIds: Set<String> = emptySet()): Int {
+        var recovered = 0
+        synchronized(writeLock) {
+            val d = db()
+            d.beginTransactionNonExclusive()
+            try {
+                val stale = mutableListOf<Pair<String, String>>()
+                d.rawQuery(
+                    "SELECT feed_id, id FROM episodes WHERE download_state = ? AND download_origin != ?",
+                    arrayOf(DownloadState.DOWNLOADING.code.toString(), DownloadOrigin.AUTO_CACHE.wire),
+                ).use { c ->
+                    while (c.moveToNext()) {
+                        val fid = c.getString(0)
+                        val eid = c.getString(1)
+                        if (Keys.queueId(fid, eid) !in activeMediaIds) {
+                            stale += fid to eid
+                        }
+                    }
+                }
+                if (stale.isNotEmpty()) {
+                    val cv = ContentValues().apply {
+                        put("download_state", DownloadState.QUEUED.code)
+                        put("download_progress", 0f)
+                    }
+                    for ((fid, eid) in stale) {
+                        recovered += d.update(
+                            "episodes",
+                            cv,
+                            "feed_id = ? AND id = ? AND download_state = ?",
+                            arrayOf(fid, eid, DownloadState.DOWNLOADING.code.toString()),
+                        )
+                    }
+                }
+                d.setTransactionSuccessful()
+            } finally {
+                d.endTransaction()
+            }
+        }
+        if (recovered > 0) notifyTables(TABLE_EPISODES)
+        return recovered
+    }
+
+    /** Reverts a single `DOWNLOADING` row back to `QUEUED` when a worker is preempted (not user-cancelled). */
+    fun requeueDownloadIfDownloading(feedId: String, episodeId: String): Boolean {
+        val updated = synchronized(writeLock) {
+            val cv = ContentValues().apply {
+                put("download_state", DownloadState.QUEUED.code)
+                put("download_progress", 0f)
+            }
+            db().update(
+                "episodes",
+                cv,
+                "feed_id = ? AND id = ? AND download_state = ?",
+                arrayOf(feedId, episodeId, DownloadState.DOWNLOADING.code.toString()),
+            ) > 0
+        }
+        if (updated) notifyTables(TABLE_EPISODES)
+        return updated
+    }
+
+    /** Returns `(manualQueuedCount, autoQueuedCount)` of pending `QUEUED` rows (excluding `AUTO_CACHE`). */
+    fun countQueuedDownloadsByOrigin(): Pair<Int, Int> {
+        var manual = 0
+        var auto = 0
+        rdb().rawQuery(
+            """
+            SELECT download_origin, COUNT(*)
+            FROM episodes
+            WHERE download_state = ? AND download_origin != ?
+            GROUP BY download_origin
+            """.trimIndent(),
+            arrayOf(DownloadState.QUEUED.code.toString(), DownloadOrigin.AUTO_CACHE.wire),
+        ).use { c ->
+            while (c.moveToNext()) {
+                when (DownloadOrigin.fromWire(c.getString(0))) {
+                    DownloadOrigin.AUTO -> auto += c.getInt(1)
+                    DownloadOrigin.AUTO_CACHE -> Unit
+                    else -> manual += c.getInt(1)
+                }
+            }
+        }
+        return manual to auto
     }
 
     fun getCacheUsageSummary(): CacheUsageSummary {
@@ -1788,6 +1962,87 @@ class PodsRepository(private val helper: PodsDbHelper) {
             "SELECT edit_map_json FROM episodes WHERE feed_id = ? AND id = ?",
             arrayOf(feedId, episodeId),
         ).use { if (it.moveToFirst()) it.getString(0) else null }
+
+    /** Returns `feedId -> added_at` for active (non-deleted, non-archived) feeds. */
+    fun getActiveFeedAddedAtMap(): Map<String, Long> {
+        val out = HashMap<String, Long>()
+        rdb().rawQuery(
+            "SELECT id, added_at FROM feeds WHERE deleted = 0 AND archived = 0",
+            null,
+        ).use { c ->
+            while (c.moveToNext()) out[c.getString(0)] = c.getLong(1)
+        }
+        return out
+    }
+
+    /**
+     * Bounded query for [dev.mandel.layer.pods.transcript.AutoTranscribePlanner]:
+     * returns recent unplayed downloaded episodes published since [publishedSinceMs] across active feeds.
+     */
+    fun getRecentDownloadedUnplayedEpisodes(publishedSinceMs: Long): List<Episode> =
+        queryEpisodesLocked(
+            where = "f.deleted = 0 AND f.archived = 0 AND e.media_url != '' AND e.played = 0 AND e.download_state = ? AND e.published_at >= ?",
+            args = arrayOf(DownloadState.DOWNLOADED.code.toString(), publishedSinceMs.toString()),
+            orderBy = "e.published_at DESC, e.id DESC",
+            limit = 500,
+        )
+
+    /**
+     * Bounded query for [dev.mandel.layer.pods.taste.TasteEvidenceBuilder]:
+     * returns playable episodes from active subscribed feeds that were either touched or published
+     * within the 90-day observation window (never scans multi-year untouched backlogs).
+     */
+    fun getEpisodesForTasteEvidence(windowStartMs: Long): Map<String, List<Episode>> {
+        val eps = queryEpisodesLocked(
+            where = "f.deleted = 0 AND f.archived = 0 AND e.media_url != '' AND (e.played_at >= ? OR e.completed_at >= ? OR e.published_at >= ?)",
+            args = arrayOf(windowStartMs.toString(), windowStartMs.toString(), windowStartMs.toString()),
+            orderBy = "MAX(e.played_at, e.completed_at, e.published_at) DESC, e.published_at DESC",
+            limit = 4000,
+        )
+        return eps.groupBy { it.feedId }
+    }
+
+    private fun upsertTranscriptSourcesLocked(
+        d: SQLiteDatabase,
+        feedId: String,
+        epId: String,
+        sources: List<dev.mandel.layer.pods.model.TranscriptSource>,
+    ) {
+        val existingCache = HashMap<String, Pair<String?, String?>>()
+        d.rawQuery(
+            "SELECT url, etag, last_modified FROM episode_transcript_sources WHERE feed_id = ? AND ep_id = ?",
+            arrayOf(feedId, epId),
+        ).use { c ->
+            while (c.moveToNext()) {
+                existingCache[c.getString(0)] = c.getString(1) to c.getString(2)
+            }
+        }
+        val keepUrls = HashSet<String>(sources.size)
+        for (src in sources) {
+            keepUrls += src.url
+            val cached = existingCache[src.url]
+            val cv = ContentValues().apply {
+                put("feed_id", feedId)
+                put("ep_id", epId)
+                put("url", src.url)
+                put("mime", src.mime)
+                if (src.language != null) put("language", src.language) else putNull("language")
+                if (src.rel != null) put("rel", src.rel) else putNull("rel")
+                if (cached?.first != null) put("etag", cached.first) else putNull("etag")
+                if (cached?.second != null) put("last_modified", cached.second) else putNull("last_modified")
+            }
+            d.insertWithOnConflict("episode_transcript_sources", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+        }
+        for (oldUrl in existingCache.keys) {
+            if (oldUrl !in keepUrls) {
+                d.delete(
+                    "episode_transcript_sources",
+                    "feed_id = ? AND ep_id = ? AND url = ?",
+                    arrayOf(feedId, epId, oldUrl),
+                )
+            }
+        }
+    }
 
     fun getChapters(feedId: String, episodeId: String): List<Chapter> {
         val raw = rdb().rawQuery(

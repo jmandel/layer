@@ -1,0 +1,202 @@
+package dev.mandel.layer.pods.ui
+
+import dev.mandel.layer.pods.model.DownloadState
+import dev.mandel.layer.pods.model.Episode
+import dev.mandel.layer.pods.model.EpisodeAiScore
+import dev.mandel.layer.pods.model.EpisodeTranscriptUi
+import dev.mandel.layer.pods.model.Feed
+import dev.mandel.layer.pods.model.PredictedEpisode
+import dev.mandel.layer.pods.model.TranscriptDisplayCue
+import dev.mandel.layer.pods.model.TranscriptGap
+import dev.mandel.layer.pods.model.TranscriptLayerReadiness
+import dev.mandel.layer.pods.model.TranscriptParagraph
+import dev.mandel.layer.pods.model.TranscriptProvenance
+import dev.mandel.layer.pods.model.TranscriptSource
+import dev.mandel.layer.pods.model.TranscriptStatus
+import dev.mandel.layer.pods.model.TranscriptThermalBanner
+import dev.mandel.layer.pods.model.TranscriptTimelineItem
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class PhaseTwoFormatTest {
+    private fun t(
+        status: TranscriptStatus = TranscriptStatus.NONE,
+        readiness: TranscriptLayerReadiness = TranscriptLayerReadiness.LAYER_MISSING,
+        sources: List<TranscriptSource> = emptyList(),
+        thermal: TranscriptThermalBanner = TranscriptThermalBanner.NONE,
+        provenance: TranscriptProvenance? = null,
+        timed: Boolean = true,
+    ) = EpisodeTranscriptUi(
+        feedId = "f", epId = "e", status = status, layerReadiness = readiness, sources = sources,
+        thermal = thermal, provenance = provenance, timed = timed,
+    )
+
+    private val publisher = listOf(TranscriptSource(url = "https://example.com/t.vtt", mime = "text/vtt"))
+
+    // ---- transcript phases ----
+
+    @Test fun standaloneWithoutPublisherIsQuietlyUnavailable() {
+        assertEquals(TranscriptPhase.UNAVAILABLE, Fmt.transcriptPhase(t(), audioOnPhone = true))
+    }
+
+    @Test fun publisherTranscriptIsOfferedEvenWithoutLayer() {
+        assertEquals(TranscriptPhase.OFFER_PUBLISHER, Fmt.transcriptPhase(t(sources = publisher), audioOnPhone = false))
+    }
+
+    @Test fun readyModelOffersOnDeviceOrDownloadByAudioPresence() {
+        val ready = t(readiness = TranscriptLayerReadiness.READY)
+        assertEquals(TranscriptPhase.OFFER_ON_DEVICE, Fmt.transcriptPhase(ready, audioOnPhone = true))
+        assertEquals(TranscriptPhase.OFFER_DOWNLOAD, Fmt.transcriptPhase(ready, audioOnPhone = false))
+    }
+
+    @Test fun layerReadinessStatesMapOneToOne() {
+        assertEquals(TranscriptPhase.ACCESS_REQUIRED, Fmt.transcriptPhase(t(readiness = TranscriptLayerReadiness.ACCESS_REQUIRED), true))
+        assertEquals(TranscriptPhase.MODEL_MISSING, Fmt.transcriptPhase(t(readiness = TranscriptLayerReadiness.MODEL_MISSING), true))
+        assertEquals(TranscriptPhase.MODEL_DOWNLOADING, Fmt.transcriptPhase(t(readiness = TranscriptLayerReadiness.MODEL_DOWNLOADING), true))
+        assertEquals(TranscriptPhase.UNSUPPORTED, Fmt.transcriptPhase(t(readiness = TranscriptLayerReadiness.UNSUPPORTED), true))
+    }
+
+    @Test fun cancelledFallsBackToTheOffer() {
+        assertEquals(TranscriptPhase.OFFER_PUBLISHER, Fmt.transcriptPhase(t(status = TranscriptStatus.CANCELLED, sources = publisher), true))
+    }
+
+    @Test fun activeStatesAndThermalPause() {
+        assertEquals(TranscriptPhase.RUNNING, Fmt.transcriptPhase(t(status = TranscriptStatus.RUNNING), true))
+        assertEquals(TranscriptPhase.RUNNING, Fmt.transcriptPhase(t(status = TranscriptStatus.RUNNING, thermal = TranscriptThermalBanner.REDUCED), true))
+        assertEquals(TranscriptPhase.THERMAL_PAUSED, Fmt.transcriptPhase(t(status = TranscriptStatus.RUNNING, thermal = TranscriptThermalBanner.PAUSED), true))
+        assertEquals(TranscriptPhase.THERMAL_PAUSED, Fmt.transcriptPhase(t(status = TranscriptStatus.QUEUED, thermal = TranscriptThermalBanner.CRITICAL), true))
+        assertEquals(TranscriptPhase.DOWNLOADING_AUDIO, Fmt.transcriptPhase(t(status = TranscriptStatus.WAITING_AUDIO), true))
+        assertEquals(TranscriptPhase.FETCHING, Fmt.transcriptPhase(t(status = TranscriptStatus.FETCHING), true))
+        assertEquals(TranscriptPhase.PAUSED, Fmt.transcriptPhase(t(status = TranscriptStatus.PAUSED), true))
+        assertEquals(TranscriptPhase.FAILED, Fmt.transcriptPhase(t(status = TranscriptStatus.FAILED), true))
+        assertEquals(TranscriptPhase.READY, Fmt.transcriptPhase(t(status = TranscriptStatus.READY), true))
+    }
+
+    @Test fun provenanceLabels() {
+        assertEquals("On-device · Parakeet", Fmt.transcriptProvenance(t(provenance = TranscriptProvenance.ON_DEVICE)))
+        assertEquals("Publisher transcript", Fmt.transcriptProvenance(t(provenance = TranscriptProvenance.PUBLISHER)))
+        assertEquals("Publisher · Text only", Fmt.transcriptProvenance(t(provenance = TranscriptProvenance.PUBLISHER, timed = false)))
+    }
+
+    // ---- measured progress ----
+
+    @Test fun coverageIsMeasuredNeverFaked() {
+        assertEquals("12:30 of 58:10 · 21%", Fmt.transcriptCoverage(750_000L, 3_490_000L, null))
+        assertEquals("12:30 transcribed", Fmt.transcriptCoverage(750_000L, null, null))
+        assertEquals("Starting…", Fmt.transcriptCoverage(0L, null, null))
+    }
+
+    @Test fun audioDownloadFigures() {
+        assertEquals("23 MB of 54 MB · 43%", Fmt.audioDownload(23L * 1024 * 1024, 54L * 1024 * 1024, null))
+        assertEquals("23 MB downloaded", Fmt.audioDownload(23L * 1024 * 1024, 0L, null))
+        assertEquals("Starting · 54 MB", Fmt.audioDownload(0L, 54L * 1024 * 1024, null))
+    }
+
+    @Test fun gapAndQueueWords() {
+        assertEquals("Not transcribed yet · 12:30–18:45", Fmt.gapLabel(TranscriptGap(0, 0, 750_000L, 1_125_000L)))
+        assertEquals("Queued · 2 episodes ahead", Fmt.queued(2))
+        assertEquals("Queued · starting soon", Fmt.queued(null))
+    }
+
+    // ---- plain-English errors (§6) ----
+
+    @Test fun rawErrorsNeverReachTheScreen() {
+        val fallback = "Transcription stopped unexpectedly. What's already transcribed is kept."
+        assertEquals(fallback, Fmt.transcriptError("java.io.IOException: ENOSPC (No space left on device)"))
+        assertEquals(fallback, Fmt.transcriptError("android.os.DeadObjectException\n\tat android.os.BinderProxy.transact"))
+        assertEquals(fallback, Fmt.transcriptError(null))
+        assertEquals("Couldn't open downloaded audio file.", Fmt.transcriptError("Couldn't open downloaded audio file."))
+    }
+
+    @Test fun autoTranscribeHintExplainsBlockingCalmly() {
+        assertTrue(Fmt.autoTranscribeHint(false, "Layer is missing").startsWith("Prepare transcripts"))
+        assertEquals("Download English transcription in Layer.", Fmt.autoTranscribeHint(true, "Download English transcription in Layer."))
+        assertFalse(Fmt.autoTranscribeHint(true, "kotlin.IllegalStateException: boom").contains("Exception"))
+    }
+
+    // ---- quotes ----
+
+    @Test fun quoteSpanCoversOnlyTheSelectedCues() {
+        val p = TranscriptParagraph(
+            id = "p", rawStartMs = 1_000, rawEndMs = 9_000, displayStartMs = 500, speaker = null,
+            cues = listOf(
+                TranscriptDisplayCue(1_000, 0, 1_000, 3_000, 500, "Hello there.", 0, 12),
+                TranscriptDisplayCue(3_000, 1, 3_000, 6_000, 2_500, "General idea.", 13, 26),
+                TranscriptDisplayCue(6_000, 2, 6_000, 9_000, 5_500, "Last bit.", 27, 36),
+            ),
+            text = "Hello there. General idea. Last bit.",
+        )
+        assertEquals(QuoteSpan(3_000, 6_000, 2_500), Fmt.quoteSpan(p, "idea"))
+        assertEquals(QuoteSpan(3_000, 9_000, 2_500), Fmt.quoteSpan(p, " General idea. Last "))
+        assertEquals(QuoteSpan(1_000, 9_000, 500), Fmt.quoteSpan(p, "not in here"))
+    }
+
+    @Test fun timelineIndexSkipsGaps() {
+        val para = { id: String -> TranscriptTimelineItem.Paragraph(TranscriptParagraph(id, 0, 0, 0, null, emptyList(), id)) }
+        val items = listOf(para("a"), TranscriptTimelineItem.Gap(TranscriptGap(0, 10_000, 0, 10_000)), para("b"))
+        val (pOfItem, itemOfP) = timelineIndex(items)
+        assertEquals(listOf(0, -1, 1), pOfItem.toList())
+        assertEquals(listOf(0, 2), itemOfP.toList())
+    }
+
+    // ---- show filters ----
+
+    private fun ep(id: String, played: Boolean = false, pos: Long = 0L, dl: DownloadState = DownloadState.NONE) =
+        Episode(id = id, feedId = "f", mediaUrl = "u", title = id, durationMs = 3_600_000L, positionMs = pos, played = played, downloadState = dl)
+
+    private val eps = listOf(
+        ep("new"),
+        ep("newDl", dl = DownloadState.DOWNLOADED),
+        ep("started", pos = 600_000L),
+        ep("startedDl", pos = 600_000L, dl = DownloadState.DOWNLOADED),
+        ep("credits", pos = 3_590_000L),
+        ep("done", played = true),
+        ep("doneDl", played = true, dl = DownloadState.DOWNLOADED),
+    )
+
+    private fun ids(f: Set<EpisodeFilter>) = Fmt.filterEpisodes(eps, f).map { it.id }
+
+    @Test fun statusFiltersWidenEachOther() {
+        assertEquals(eps.map { it.id }, ids(emptySet()))
+        assertEquals(listOf("new", "newDl"), ids(setOf(EpisodeFilter.UNPLAYED)))
+        assertEquals(listOf("started", "startedDl", "credits"), ids(setOf(EpisodeFilter.IN_PROGRESS)))
+        assertEquals(listOf("new", "newDl", "done", "doneDl"), ids(setOf(EpisodeFilter.UNPLAYED, EpisodeFilter.PLAYED)))
+    }
+
+    @Test fun downloadedNarrowsAnyStatus() {
+        assertEquals(listOf("newDl", "startedDl", "doneDl"), ids(setOf(EpisodeFilter.DOWNLOADED)))
+        assertEquals(listOf("newDl"), ids(setOf(EpisodeFilter.UNPLAYED, EpisodeFilter.DOWNLOADED)))
+        assertEquals(listOf("startedDl"), ids(setOf(EpisodeFilter.IN_PROGRESS, EpisodeFilter.DOWNLOADED)))
+    }
+
+    @Test fun filterWords() {
+        assertEquals("Unplayed · Downloaded · 1 episode", Fmt.filterSummary(setOf(EpisodeFilter.DOWNLOADED, EpisodeFilter.UNPLAYED), 1))
+        assertEquals("In progress · 12 episodes", Fmt.filterSummary(setOf(EpisodeFilter.IN_PROGRESS), 12))
+        assertEquals("downloaded unplayed or played", Fmt.filterPhrase(setOf(EpisodeFilter.PLAYED, EpisodeFilter.DOWNLOADED, EpisodeFilter.UNPLAYED)))
+    }
+
+    // ---- For You & taste ----
+
+    private val feed = Feed(id = "f", url = "u", title = "Systems Show")
+
+    @Test fun predictionReasonPrefersAiRationaleInOneLine() {
+        val base = PredictedEpisode(episode = ep("x"), feed = feed, score = 1f, reason = "You finish most episodes")
+        assertEquals(PredictionReason("You finish most episodes", "Systems Show"), Fmt.predictionReason(base))
+        val cloud = base.copy(aiRationale = "Matches your systems interests.", aiSource = EpisodeAiScore.SOURCE_CLOUD)
+        assertEquals("AI · Matches your systems interests · Systems Show", Fmt.predictionReason(cloud).plain)
+        val local = base.copy(aiRationale = "Deep dive on databases", aiSource = EpisodeAiScore.SOURCE_LOCAL)
+        assertEquals("On device", Fmt.predictionReason(local).lead)
+        val blank = base.copy(reason = "")
+        assertEquals("Systems Show", Fmt.predictionReason(blank).plain)
+    }
+
+    @Test fun tasteBudgetAndUpdatedWords() {
+        assertEquals(5, Fmt.utf8Bytes("ab", "é!"))
+        val now = 1_000_000_000_000L
+        assertEquals("Not set up yet", Fmt.tasteUpdated(0L, now))
+        assertEquals("Updated just now", Fmt.tasteUpdated(now - 5_000L, now))
+        assertEquals("Updated 3 h ago", Fmt.tasteUpdated(now - 3 * 3_600_000L, now))
+    }
+}

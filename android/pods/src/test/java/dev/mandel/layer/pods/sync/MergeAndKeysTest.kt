@@ -84,25 +84,89 @@ class MergeAndKeysTest {
     }
 
     @Test
-    fun loadedEpisodePositionIsProtectedFromSyncOverwriteEvenWhenPaused() {
+    fun activePlayingEpisodeKeepsLocalPositionWhilePausedEpisodeAdoptsNewerRemote() {
         val loadedMediaId = Keys.queueId("feed1", "ep1")
-        val keepLoaded = PodsLayerSync.keepLocalFieldsForEpisode(loadedMediaId, "feed1", "ep1")
-        val keepOther = PodsLayerSync.keepLocalFieldsForEpisode(loadedMediaId, "feed1", "ep2")
 
-        assertEquals(setOf("pos"), keepLoaded)
+        // Actively playing episode protects local "pos" from concurrent sync overwrites
+        val keepPlaying = PodsLayerSync.keepLocalFieldsForEpisode(loadedMediaId, "feed1", "ep1", isPlaying = true)
+        val keepOther = PodsLayerSync.keepLocalFieldsForEpisode(loadedMediaId, "feed1", "ep2", isPlaying = true)
+        assertEquals(setOf("pos"), keepPlaying)
         assertEquals(emptySet<String>(), keepOther)
 
-        // Even when remote has a slightly newer playedAt right after local Pause, loaded episode keeps local position!
-        val outcome = Merge.fields(
+        val playingOutcome = Merge.fields(
             local = mapOf("pos" to 420_000L, "played" to false, "playedAt" to 1_000L),
             base = mapOf("pos" to 400_000L, "played" to false, "playedAt" to 900L),
-            remote = mapOf("pos" to 380_000L, "played" to false, "playedAt" to 1_100L),
+            remote = mapOf("pos" to 780_000L, "played" to false, "playedAt" to 2_000L),
             defaults = mapOf("pos" to 0L, "played" to false, "playedAt" to 0L),
             first = false,
-            keepLocal = keepLoaded,
+            keepLocal = keepPlaying,
             remoteNewer = true,
         )
-        assertEquals(420_000L, outcome.result["pos"])
-        assertTrue(!outcome.toLocal.containsKey("pos"))
+        assertEquals(420_000L, playingOutcome.result["pos"])
+        assertTrue(!playingOutcome.toLocal.containsKey("pos"))
+
+        // Paused episode does NOT keep local "pos": newer remote progress from another phone wins!
+        val keepPaused = PodsLayerSync.keepLocalFieldsForEpisode(loadedMediaId, "feed1", "ep1", isPlaying = false)
+        assertEquals(emptySet<String>(), keepPaused)
+        assertEquals(emptySet<String>(), PodsLayerSync.keepLocalFieldsForEpisode(null, "feed1", "ep1"))
+
+        val pausedConflictOutcome = Merge.fields(
+            local = mapOf("pos" to 420_000L, "played" to false, "playedAt" to 1_000L),
+            base = mapOf("pos" to 400_000L, "played" to false, "playedAt" to 900L),
+            remote = mapOf("pos" to 780_000L, "played" to false, "playedAt" to 2_000L),
+            defaults = mapOf("pos" to 0L, "played" to false, "playedAt" to 0L),
+            first = false,
+            keepLocal = keepPaused,
+            remoteNewer = true,
+        )
+        assertEquals(780_000L, pausedConflictOutcome.result["pos"])
+        assertEquals(780_000L, pausedConflictOutcome.toLocal["pos"])
+        assertTrue(!pausedConflictOutcome.toLayer.containsKey("pos"))
+
+        // Also verify PlaybackSessionCoordinator adopts newer remote progress when paused and ignores it when playing
+        val coord = dev.mandel.layer.pods.playback.PlaybackSessionCoordinator()
+        val pausedEp = dev.mandel.layer.pods.model.Episode(
+            id = "ep1",
+            feedId = "feed1",
+            mediaUrl = "https://example.com/ep1.mp3",
+            title = "Episode 1",
+            durationMs = 1_800_000L,
+            positionMs = 420_000L,
+            playedAt = 1_000L,
+        )
+        coord.onMetadataHydrated(pausedEp, feed = null)
+        assertEquals(420_000L, coord.state.value.positionMs)
+
+        // Stale remote progress is ignored
+        val staleApplied = coord.applyRemoteProgressIfPaused(
+            mediaId = loadedMediaId,
+            positionMs = 300_000L,
+            played = false,
+            playedAt = 500L,
+        )
+        assertTrue(!staleApplied)
+        assertEquals(420_000L, coord.state.value.positionMs)
+
+        // Newer remote progress updates paused UI state cleanly
+        val newerApplied = coord.applyRemoteProgressIfPaused(
+            mediaId = loadedMediaId,
+            positionMs = 780_000L,
+            played = false,
+            playedAt = 2_000L,
+        )
+        assertTrue(newerApplied)
+        assertEquals(780_000L, coord.state.value.positionMs)
+        assertEquals(780_000L, coord.state.value.episode?.positionMs)
+
+        // Once actively playing, remote progress must NOT jump the playhead
+        coord.beginPlayRequest(coord.state.value.episode, feed = null, alreadyReady = true)
+        val whilePlayingApplied = coord.applyRemoteProgressIfPaused(
+            mediaId = loadedMediaId,
+            positionMs = 990_000L,
+            played = false,
+            playedAt = 3_000L,
+        )
+        assertTrue(!whilePlayingApplied)
+        assertEquals(780_000L, coord.state.value.positionMs)
     }
 }

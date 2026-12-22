@@ -4,6 +4,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
+import android.os.Build
 import android.os.Bundle
 import android.os.DeadObjectException
 import android.os.IBinder
@@ -23,6 +24,8 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Thin consumer SDK for Personal Layer's shared inference service (`:inference` process).
@@ -47,7 +50,7 @@ class LayerInference(context: Context) {
             if (t is DeadObjectException) clearDeadService(svc)
             return@withContext null
         }
-        if (protoVersion < InferenceWire.PROTOCOL_VERSION) return@withContext null
+        if (protoVersion < InferenceWire.MIN_PROTOCOL_VERSION) return@withContext null
 
         val result = CompletableDeferred<Capabilities?>()
         val deathRecipient = IBinder.DeathRecipient {
@@ -127,7 +130,7 @@ class LayerInference(context: Context) {
                 if (t is DeadObjectException) clearDeadService(svc)
                 -1
             }
-            if (protoVersion < InferenceWire.PROTOCOL_VERSION) {
+            if (protoVersion < InferenceWire.MIN_PROTOCOL_VERSION) {
                 closeInputFdsOnce()
                 trySend(
                     InferenceEvent.Failed(
@@ -236,6 +239,301 @@ class LayerInference(context: Context) {
         }
     }.buffer(Channel.UNLIMITED)
 
+    /**
+     * Opens a Protocol v2 shared on-device transcription session backed by a read-only seekable
+     * [ParcelFileDescriptor].
+     *
+     * Returns immediately; service binding and submission happen off the main thread when [TranscriptionSession.events]
+     * is collected. Guarantees [request.audio] is closed on all paths when [closeAudioFdAfterSubmit] is true.
+     * Supports live [TranscriptionSession.reprioritize] and [TranscriptionSession.cancel].
+     */
+    fun transcribe(
+        request: TranscriptionRequest,
+        closeAudioFdAfterSubmit: Boolean = true,
+    ): TranscriptionSession {
+        val requestId = UUID.randomUUID().toString()
+        val fdLock = Any()
+        val fdClosed = AtomicBoolean(false)
+        val cancelled = AtomicBoolean(false)
+        val terminalSeen = AtomicBoolean(false)
+        val consumed = AtomicBoolean(false)
+        val activeService = AtomicReference<ILayerInference?>(null)
+        val pendingAnchorMs = AtomicLong(Long.MIN_VALUE)
+        val closeChannelFn = AtomicReference<(() -> Unit)?>(null)
+
+        fun closeAudioFdOnce() {
+            synchronized(fdLock) {
+                if (closeAudioFdAfterSubmit && fdClosed.compareAndSet(false, true)) {
+                    runCatching { request.audio.close() }
+                }
+            }
+        }
+
+        val flow: Flow<TranscriptionEvent> = callbackFlow {
+            closeChannelFn.set {
+                if (terminalSeen.compareAndSet(false, true)) {
+                    trySend(TranscriptionEvent.Cancelled)
+                    close()
+                }
+            }
+
+            val claimedConsumer = synchronized(fdLock) {
+                consumed.compareAndSet(false, true)
+            }
+            if (!claimedConsumer) {
+                trySend(
+                    TranscriptionEvent.Failed(
+                        InferenceError(InferenceErrorCode.BUSY, "TranscriptionSession is single-consumer."),
+                        resumable = false,
+                    ),
+                )
+                close()
+                return@callbackFlow
+            }
+
+            try {
+                if (cancelled.get()) {
+                    closeAudioFdOnce()
+                    if (terminalSeen.compareAndSet(false, true)) {
+                        trySend(TranscriptionEvent.Cancelled)
+                        close()
+                    }
+                    return@callbackFlow
+                }
+
+                if (!isAvailable(appContext)) {
+                    closeAudioFdOnce()
+                    if (terminalSeen.compareAndSet(false, true)) {
+                        trySend(
+                            TranscriptionEvent.Failed(
+                                InferenceError(InferenceErrorCode.LAYER_UNAVAILABLE, "Layer inference service isn't installed."),
+                                resumable = true,
+                            ),
+                        )
+                        close()
+                    }
+                    return@callbackFlow
+                }
+
+                val svc = bindOrNull(6_000L)
+                if (svc == null) {
+                    closeAudioFdOnce()
+                    if (terminalSeen.compareAndSet(false, true)) {
+                        trySend(
+                            TranscriptionEvent.Failed(
+                                InferenceError(InferenceErrorCode.LAYER_UNAVAILABLE, "Couldn't connect to Layer inference service."),
+                                resumable = true,
+                            ),
+                        )
+                        close()
+                    }
+                    return@callbackFlow
+                }
+
+                if (cancelled.get()) {
+                    closeAudioFdOnce()
+                    if (terminalSeen.compareAndSet(false, true)) {
+                        trySend(TranscriptionEvent.Cancelled)
+                        close()
+                    }
+                    return@callbackFlow
+                }
+
+                val protoVersion = runCatching { svc.protocolVersion }.getOrElse { t ->
+                    if (t is DeadObjectException) clearDeadService(svc)
+                    -1
+                }
+                if (protoVersion < InferenceWire.TRANSCRIPTION_PROTOCOL_VERSION) {
+                    closeAudioFdOnce()
+                    if (terminalSeen.compareAndSet(false, true)) {
+                        trySend(
+                            TranscriptionEvent.Failed(
+                                InferenceError(
+                                    if (protoVersion < 0) InferenceErrorCode.INTERRUPTED else InferenceErrorCode.VERSION_UNSUPPORTED,
+                                    if (protoVersion < 0) "Layer inference service disconnected."
+                                    else "Update Layer to support on-device transcription (protocol v$protoVersion).",
+                                ),
+                                resumable = protoVersion < 0,
+                            ),
+                        )
+                        close()
+                    }
+                    return@callbackFlow
+                }
+
+                val deathRecipient = IBinder.DeathRecipient {
+                    clearDeadService(svc)
+                    activeService.compareAndSet(svc, null)
+                    if (terminalSeen.compareAndSet(false, true)) {
+                        trySend(
+                            TranscriptionEvent.Failed(
+                                InferenceError(InferenceErrorCode.INTERRUPTED, "Layer inference process restarted."),
+                                resumable = true,
+                            ),
+                        )
+                        close()
+                    }
+                }
+
+                val binder = svc.asBinder()
+                try {
+                    binder.linkToDeath(deathRecipient, 0)
+                } catch (_: RemoteException) {
+                    clearDeadService(svc)
+                    closeAudioFdOnce()
+                    if (terminalSeen.compareAndSet(false, true)) {
+                        trySend(
+                            TranscriptionEvent.Failed(
+                                InferenceError(InferenceErrorCode.INTERRUPTED, "Layer inference service disconnected."),
+                                resumable = true,
+                            ),
+                        )
+                        close()
+                    }
+                    return@callbackFlow
+                }
+
+                val cb = object : IInferenceCallback.Stub() {
+                    override fun onEvent(event: Bundle) {
+                        val decoded = runCatching { TranscriptionWire.decodeEvent(event) }.getOrNull() ?: return
+                        val isTerminal = decoded is TranscriptionEvent.Completed ||
+                            decoded is TranscriptionEvent.Failed ||
+                            decoded is TranscriptionEvent.Cancelled
+                        if (isTerminal) {
+                            activeService.compareAndSet(svc, null)
+                            if (terminalSeen.compareAndSet(false, true)) {
+                                trySend(decoded)
+                                close()
+                            }
+                        } else if (!terminalSeen.get()) {
+                            trySend(decoded)
+                        }
+                    }
+                }
+
+                val effectiveAnchor = pendingAnchorMs.getAndSet(Long.MIN_VALUE)
+                    .let { if (it >= 0L) it else request.priorityAnchorMs }
+                val effectiveReq = if (effectiveAnchor != request.priorityAnchorMs) {
+                    request.copy(priorityAnchorMs = effectiveAnchor)
+                } else {
+                    request
+                }
+
+                val (wireBundle, fds) = try {
+                    TranscriptionWire.encodeRequest(effectiveReq)
+                } catch (t: Throwable) {
+                    closeAudioFdOnce()
+                    runCatching { binder.unlinkToDeath(deathRecipient, 0) }
+                    if (terminalSeen.compareAndSet(false, true)) {
+                        trySend(
+                            TranscriptionEvent.Failed(
+                                InferenceError(
+                                    InferenceErrorCode.UNSUPPORTED_INPUT,
+                                    t.message ?: "Couldn't encode transcription request.",
+                                ),
+                                resumable = false,
+                            ),
+                        )
+                        close()
+                    }
+                    return@callbackFlow
+                }
+
+                activeService.set(svc)
+                try {
+                    synchronized(fdLock) {
+                        if (cancelled.get() || fdClosed.get()) {
+                            activeService.compareAndSet(svc, null)
+                            runCatching { binder.unlinkToDeath(deathRecipient, 0) }
+                            if (terminalSeen.compareAndSet(false, true)) {
+                                trySend(TranscriptionEvent.Cancelled)
+                                close()
+                            }
+                            return@callbackFlow
+                        }
+                        svc.submit(requestId, wireBundle, fds, cb)
+                    }
+                } catch (t: Throwable) {
+                    activeService.compareAndSet(svc, null)
+                    if (t is DeadObjectException) clearDeadService(svc)
+                    runCatching { binder.unlinkToDeath(deathRecipient, 0) }
+                    if (terminalSeen.compareAndSet(false, true)) {
+                        trySend(
+                            TranscriptionEvent.Failed(
+                                InferenceError(InferenceErrorCode.INTERRUPTED, "Couldn't submit transcription request."),
+                                resumable = true,
+                            ),
+                        )
+                        close()
+                    }
+                    return@callbackFlow
+                } finally {
+                    closeAudioFdOnce()
+                }
+
+                // Flush any reprioritize() call that raced with submit().
+                val lateAnchor = pendingAnchorMs.getAndSet(Long.MIN_VALUE)
+                if (lateAnchor >= 0L && !cancelled.get() && !terminalSeen.get()) {
+                    runCatching { svc.reprioritize(requestId, lateAnchor) }
+                }
+
+                if (cancelled.get() && !terminalSeen.get()) {
+                    runCatching { svc.cancel(requestId) }
+                    if (terminalSeen.compareAndSet(false, true)) {
+                        trySend(TranscriptionEvent.Cancelled)
+                        close()
+                    }
+                    runCatching { binder.unlinkToDeath(deathRecipient, 0) }
+                    return@callbackFlow
+                }
+
+                awaitClose {
+                    activeService.compareAndSet(svc, null)
+                    closeAudioFdOnce()
+                    runCatching { binder.unlinkToDeath(deathRecipient, 0) }
+                    if (!terminalSeen.get()) {
+                        runCatching { svc.cancel(requestId) }
+                    }
+                }
+            } finally {
+                closeAudioFdOnce()
+            }
+        }.buffer(Channel.UNLIMITED)
+
+        return object : TranscriptionSession {
+            override val events: Flow<TranscriptionEvent> = flow
+
+            override suspend fun reprioritize(anchorMs: Long) {
+                val clamped = anchorMs.coerceAtLeast(0L)
+                if (cancelled.get() || terminalSeen.get()) return
+                val svc = activeService.get()
+                if (svc != null) {
+                    withContext(Dispatchers.IO) {
+                        runCatching { svc.reprioritize(requestId, clamped) }
+                    }
+                } else {
+                    pendingAnchorMs.set(clamped)
+                }
+            }
+
+            override fun cancel() {
+                if (!cancelled.compareAndSet(false, true)) return
+                if (!consumed.get()) {
+                    synchronized(fdLock) {
+                        if (!consumed.get()) {
+                            closeAudioFdOnce()
+                        }
+                    }
+                }
+                val svc = activeService.getAndSet(null)
+                if (svc != null && !terminalSeen.get()) {
+                    runCatching { svc.cancel(requestId) }
+                }
+                closeChannelFn.get()?.invoke()
+            }
+        }
+    }
+
     fun settingsIntent(): Intent = Intent()
         .setClassName(LayerClient.LAYER_PACKAGE, AI_SETTINGS_ACTIVITY)
 
@@ -303,8 +601,13 @@ class LayerInference(context: Context) {
 
         activeConn = conn
         val intent = Intent().setClassName(LayerClient.LAYER_PACKAGE, SERVICE_CLASS)
+        val bindFlags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            Context.BIND_AUTO_CREATE or Context.BIND_INCLUDE_CAPABILITIES
+        } else {
+            Context.BIND_AUTO_CREATE
+        }
         val ok = runCatching {
-            appContext.bindService(intent, conn, Context.BIND_AUTO_CREATE)
+            appContext.bindService(intent, conn, bindFlags)
         }.getOrDefault(false)
         if (!ok) {
             if (activeConn === conn) activeConn = null

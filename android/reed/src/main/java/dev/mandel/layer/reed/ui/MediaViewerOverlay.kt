@@ -65,6 +65,7 @@ import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
@@ -864,17 +865,19 @@ private fun SplitReaderColumn(
                     }
                 }
 
-                ExplanationCard(
-                    cachedDescription = insights[activeItem.url]?.aiDescription,
-                    state = aiStates[activeItem.url],
-                    layerAi = layerAi,
-                    selectedAiProfileId = selectedAiProfileId,
-                    onDownloadNano = { onTriggerAi(activeItem.url, true, true, ReedController.GEMINI_NANO_PROFILE_ID) },
-                    onRetry = { onTriggerAi(activeItem.url, true, true, selectedAiProfileId) },
-                    onPickProfile = { pid -> onTriggerAi(activeItem.url, false, true, pid) },
-                    onOpenLayer = { requestAccess -> onOpenLayer(activeItem.url, requestAccess) },
-                    onCancel = { onCancelAi(activeItem.url) },
-                )
+                key(activeItem.url) {
+                    ExplanationCard(
+                        cachedDescription = insights[activeItem.url]?.aiDescription,
+                        state = aiStates[activeItem.url],
+                        layerAi = layerAi,
+                        selectedAiProfileId = selectedAiProfileId,
+                        onDownloadNano = { onTriggerAi(activeItem.url, true, true, ReedController.GEMINI_NANO_PROFILE_ID) },
+                        onRetry = { onTriggerAi(activeItem.url, true, true, selectedAiProfileId) },
+                        onPickProfile = { pid -> onTriggerAi(activeItem.url, false, true, pid) },
+                        onOpenLayer = { requestAccess -> onOpenLayer(activeItem.url, requestAccess) },
+                        onCancel = { onCancelAi(activeItem.url) },
+                    )
+                }
 
                 OcrSection(
                     text = pageTexts[activeIndex.coerceIn(0, pageTexts.lastIndex)],
@@ -1169,6 +1172,24 @@ private fun ExplanationCard(
     }
     val provenance = provenanceFor(state, !cachedDescription.isNullOrBlank(), layerAi, selectedAiProfileId)
 
+    // A6: any in-flight explanation (Layer or Gemini Nano) gets an explicit, instant Stop (§4). The top BusyLine
+    // stays the single ambient progress indicator, so Stop is a plain text button with no spinner (§8).
+    val aiActive = state is AiDescribeState.Checking ||
+        state is AiDescribeState.Streaming ||
+        state is AiDescribeState.Downloading
+    // After Stop the controller clears this image's state; remember that the user stopped it so the card reads
+    // "Stopped" (with a way to restart) rather than a stale "Analyzing image…" that nothing is driving.
+    var stoppedByUser by remember { mutableStateOf(false) }
+    LaunchedEffect(state) { if (state != null) stoppedByUser = false }
+    val stop: () -> Unit = {
+        stoppedByUser = true
+        onCancel()
+    }
+    val restart: () -> Unit = {
+        stoppedByUser = false
+        onRetry()
+    }
+
     // Which chip reads as "current": explicit choice first, else whatever produced the text on screen.
     val currentId = selectedAiProfileId ?: when (state) {
         is AiDescribeState.Ready, is AiDescribeState.Streaming -> {
@@ -1223,13 +1244,23 @@ private fun ExplanationCard(
                     ) {
                         Text(if (pickerOpen) "Done" else "Switch")
                     }
-                } else if (displayText != null && state !is AiDescribeState.Streaming) {
+                } else if (displayText != null && !aiActive) {
                     LayerIconButton(
                         icon = ReedIcons.Refresh,
                         description = "Regenerate explanation",
                         tint = scheme.onSurfaceVariant,
-                        onClick = onRetry,
+                        onClick = restart,
                     )
+                }
+                if (aiActive) {
+                    TextButton(
+                        onClick = stop,
+                        modifier = Modifier
+                            .heightIn(min = TouchMin)
+                            .semantics { contentDescription = "Stop explaining this image" },
+                    ) {
+                        Text("Stop")
+                    }
                 }
             }
 
@@ -1314,7 +1345,7 @@ private fun ExplanationCard(
                 }
 
                 state is AiDescribeState.Downloading -> DisableSelection {
-                    NanoDownloadProgress(state = state, onCancel = onCancel)
+                    NanoDownloadProgress(state = state)
                 }
 
                 state is AiDescribeState.Error -> DisableSelection {
@@ -1330,7 +1361,7 @@ private fun ExplanationCard(
                                     Text(layerActionLabel(layerAi))
                                 }
                             }
-                            TextButton(onClick = onRetry, modifier = Modifier.heightIn(min = TouchMin)) { Text("Try again") }
+                            TextButton(onClick = restart, modifier = Modifier.heightIn(min = TouchMin)) { Text("Try again") }
                             if (currentId != nanoId) {
                                 TextButton(onClick = { onPickProfile(nanoId) }, modifier = Modifier.heightIn(min = TouchMin)) {
                                     Text("Use Gemini Nano")
@@ -1362,6 +1393,19 @@ private fun ExplanationCard(
                     }
                 }
 
+                state == null && stoppedByUser -> DisableSelection {
+                    Column(verticalArrangement = Arrangement.spacedBy(Space.xs)) {
+                        Text(
+                            text = "Stopped.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = scheme.onSurfaceVariant,
+                        )
+                        TextButton(onClick = restart, modifier = Modifier.heightIn(min = TouchMin)) {
+                            Text("Explain again")
+                        }
+                    }
+                }
+
                 else -> DisableSelection {
                     // The viewer's top BusyLine owns the single progress indicator; the card stays text-only (§8).
                     Text(
@@ -1377,7 +1421,7 @@ private fun ExplanationCard(
 
 /** Real, measured Gemini Nano download progress — never an indeterminate loop (§8). */
 @Composable
-private fun NanoDownloadProgress(state: AiDescribeState.Downloading, onCancel: () -> Unit) {
+private fun NanoDownloadProgress(state: AiDescribeState.Downloading) {
     val scheme = MaterialTheme.colorScheme
     var nowMs by remember(state.startedAtMs) { mutableLongStateOf(System.currentTimeMillis()) }
     LaunchedEffect(state.startedAtMs) {
@@ -1431,9 +1475,7 @@ private fun NanoDownloadProgress(state: AiDescribeState.Downloading, onCancel: (
                 )
             }
         }
-        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-            TextButton(onClick = onCancel, modifier = Modifier.heightIn(min = TouchMin)) { Text("Cancel") }
-        }
+        // Cancel lives in the card header as the single Stop control for every in-flight state (§4, A6).
     }
 }
 

@@ -3,6 +3,7 @@ package dev.mandel.layer.pods.sync
 import dev.mandel.layer.pods.model.AutoDeletePolicy
 import dev.mandel.layer.pods.model.FeedPrefs
 import dev.mandel.layer.pods.model.ShowDefaults
+import dev.mandel.layer.pods.model.TasteProfile
 import dev.mandel.layer.pods.model.UserAgentMode
 import org.json.JSONObject
 import java.io.File
@@ -14,6 +15,7 @@ data class ShowDefaultsTimestamps(
     val autoDeletePolicyUpdatedAt: Long = 0L,
     val removeAdsUpdatedAt: Long = 0L,
     val playbackSpeedUpdatedAt: Long = 0L,
+    val autoTranscribeUpdatedAt: Long = 0L,
 )
 
 data class ShowDefaultsRecord(
@@ -79,6 +81,10 @@ object PrefsSyncMerge {
         if (abs(next.playbackSpeed - previous.playbackSpeed) >= 0.005f) {
             o.put("playbackSpeed", ShowDefaults.clampSpeed(next.playbackSpeed).toDouble())
             o.put("playbackSpeedUpdatedAt", timestamps.playbackSpeedUpdatedAt)
+        }
+        if (next.autoTranscribe != previous.autoTranscribe) {
+            o.put("autoTranscribe", next.autoTranscribe)
+            o.put("autoTranscribeUpdatedAt", timestamps.autoTranscribeUpdatedAt)
         }
         if (o.length() == 0) return null
         o.put("id", Keys.ID_GLOBAL_DEFAULTS)
@@ -203,6 +209,33 @@ object PrefsSyncMerge {
             else -> local.defaults.playbackSpeed to localSpeedTs
         }
 
+        // 6. autoTranscribe
+        val hasRemoteTranscribe = r != null && r.has("autoTranscribe") && !r.isNull("autoTranscribe")
+        val remoteTranscribe = if (hasRemoteTranscribe) {
+            r.optBoolean("autoTranscribe", ShowDefaults.DEFAULT_AUTO_TRANSCRIBE)
+        } else {
+            local.defaults.autoTranscribe
+        }
+        val remoteTranscribeTs = if (hasRemoteTranscribe) r.optLong("autoTranscribeUpdatedAt", 0L) else 0L
+        val localTranscribeTs = local.timestamps.autoTranscribeUpdatedAt
+        val (mergedTranscribe, mergedTranscribeTs) = when {
+            hasRemoteTranscribe && (
+                remoteTranscribeTs > localTranscribeTs ||
+                    (remoteTranscribeTs == localTranscribeTs && localTranscribeTs == 0L && remoteTranscribe != local.defaults.autoTranscribe)
+                ) -> {
+                if (remoteTranscribe != local.defaults.autoTranscribe || remoteTranscribeTs != localTranscribeTs) {
+                    writeLocal = true
+                }
+                remoteTranscribe to remoteTranscribeTs
+            }
+            localTranscribeTs > remoteTranscribeTs || (!hasRemoteTranscribe && localTranscribeTs > 0L) -> {
+                toLayer.put("autoTranscribe", local.defaults.autoTranscribe)
+                toLayer.put("autoTranscribeUpdatedAt", localTranscribeTs)
+                local.defaults.autoTranscribe to localTranscribeTs
+            }
+            else -> local.defaults.autoTranscribe to localTranscribeTs
+        }
+
         val merged = ShowDefaultsRecord(
             defaults = ShowDefaults(
                 autoRefresh = mergedRefresh,
@@ -211,6 +244,7 @@ object PrefsSyncMerge {
                 autoDeletePolicy = mergedDel,
                 removeAds = mergedAds,
                 playbackSpeed = mergedSpeed,
+                autoTranscribe = mergedTranscribe,
             ),
             timestamps = ShowDefaultsTimestamps(
                 autoRefreshUpdatedAt = mergedRefreshTs,
@@ -218,6 +252,7 @@ object PrefsSyncMerge {
                 autoDeletePolicyUpdatedAt = mergedDelTs,
                 removeAdsUpdatedAt = mergedAdsTs,
                 playbackSpeedUpdatedAt = mergedSpeedTs,
+                autoTranscribeUpdatedAt = mergedTranscribeTs,
             ),
         )
         val outLayer = if (toLayer.length() > 0) toLayer.put("id", Keys.ID_GLOBAL_DEFAULTS) else null
@@ -237,6 +272,7 @@ object PrefsSyncMerge {
         put("autoDeletePolicy", p.autoDeletePolicy?.wire ?: JSONObject.NULL)
         put("removeAds", p.removeAds ?: JSONObject.NULL)
         put("playbackSpeed", p.playbackSpeed?.let { ShowDefaults.clampSpeed(it).toDouble() } ?: JSONObject.NULL)
+        put("autoTranscribe", p.autoTranscribe ?: JSONObject.NULL)
         put("userAgent", p.userAgent.wire)
         put("pinnedExactWake", p.pinnedExactWake)
         if (updatedAt > 0L) put("updatedAt", updatedAt)
@@ -268,6 +304,9 @@ object PrefsSyncMerge {
         }
         if (!speedsEqual(next.playbackSpeed, previous.playbackSpeed)) {
             o.put("playbackSpeed", next.playbackSpeed?.let { ShowDefaults.clampSpeed(it).toDouble() } ?: JSONObject.NULL)
+        }
+        if (next.autoTranscribe != previous.autoTranscribe) {
+            o.put("autoTranscribe", next.autoTranscribe ?: JSONObject.NULL)
         }
         if (next.userAgent != previous.userAgent) {
             o.put("userAgent", next.userAgent.wire)
@@ -312,6 +351,7 @@ object PrefsSyncMerge {
                 playbackSpeed = if (o.has("playbackSpeed") && !o.isNull("playbackSpeed")) {
                     ShowDefaults.clampSpeed(o.optDouble("playbackSpeed", ShowDefaults.DEFAULT_PLAYBACK_SPEED.toDouble()).toFloat())
                 } else null,
+                autoTranscribe = if (o.has("autoTranscribe") && !o.isNull("autoTranscribe")) o.optBoolean("autoTranscribe") else null,
             )
         } else {
             val autoDlRaw = o.optBoolean("autoDownload", false)
@@ -408,6 +448,7 @@ object PrefsSyncMerge {
             rv = r?.playbackSpeed?.let(ShowDefaults::clampSpeed),
             key = "playbackSpeed",
         )
+        val mergedTranscribe = mergeNullable(l.autoTranscribe, b.autoTranscribe, r?.autoTranscribe, "autoTranscribe")
         val mergedUa = mergeNonNull(l.userAgent, b.userAgent, r?.userAgent, UserAgentMode.AUTO)
         val mergedWake = mergeNonNull(l.pinnedExactWake, b.pinnedExactWake, r?.pinnedExactWake, false)
 
@@ -421,6 +462,7 @@ object PrefsSyncMerge {
             pinnedExactWake = mergedWake,
             autoRefresh = mergedRefresh,
             playbackSpeed = mergedSpeed,
+            autoTranscribe = mergedTranscribe,
         )
 
         val mergedTs = maxOf(localTs, remoteTs).let { if (it > 0L) it else now }
@@ -446,6 +488,115 @@ object PrefsSyncMerge {
         a == null && b == null -> true
         a == null || b == null -> false
         else -> abs(a - b) < 0.005f
+    }
+
+    // -------------------------------------------------------------------------
+    // Taste Profile (`pods.taste/profile`) — Per-section LWW + resetAt tombstone
+    // -------------------------------------------------------------------------
+
+    data class TasteProfileMergeOutcome(
+        val merged: TasteProfile,
+        val writeLocal: Boolean,
+        val toLayer: JSONObject?,
+    )
+
+    fun tasteProfileToJson(p: TasteProfile): JSONObject = JSONObject().apply {
+        put("schema", 1)
+        put("manualText", p.manualText)
+        put("learnedText", p.learnedText)
+        put("manualUpdatedAt", p.manualUpdatedAt)
+        put("learnedUpdatedAt", p.learnedUpdatedAt)
+        if (!p.learnedFromRevision.isNullOrBlank()) put("learnedFromRevision", p.learnedFromRevision)
+        put("resetAt", p.resetAt)
+    }
+
+    fun jsonToTasteProfile(o: JSONObject): TasteProfile {
+        val manual = o.optString("manualText", "")
+        val learned = o.optString("learnedText", "")
+        val manualTs = o.optLong("manualUpdatedAt", 0L).coerceAtLeast(0L)
+        val learnedTs = o.optLong("learnedUpdatedAt", 0L).coerceAtLeast(0L)
+        val resetAt = o.optLong("resetAt", 0L).coerceAtLeast(0L)
+        val fromRev = o.optString("learnedFromRevision", "").takeIf { it.isNotBlank() }
+        return TasteProfile(
+            manualText = manual,
+            learnedText = learned,
+            updatedAt = maxOf(manualTs, learnedTs, resetAt),
+            revision = dev.mandel.layer.pods.db.TasteRepository.computeRevision(manual, learned),
+            resetAt = resetAt,
+            manualUpdatedAt = manualTs,
+            learnedUpdatedAt = learnedTs,
+            learnedFromRevision = fromRev,
+        )
+    }
+
+    fun mergeTasteProfile(local: TasteProfile, remoteJson: JSONObject?): TasteProfileMergeOutcome {
+        if (remoteJson == null) {
+            val hasLocal = !local.isEmpty || local.resetAt > 0L || local.manualUpdatedAt > 0L || local.learnedUpdatedAt > 0L
+            return TasteProfileMergeOutcome(
+                merged = local,
+                writeLocal = false,
+                toLayer = if (hasLocal) tasteProfileToJson(local) else null,
+            )
+        }
+        val r = jsonToTasteProfile(remoteJson)
+        val effectiveReset = maxOf(local.resetAt, r.resetAt)
+
+        // Apply reset tombstone: any section timestamp strictly older than effectiveReset is wiped.
+        val locManualEff = if (local.manualUpdatedAt < effectiveReset) "" else local.manualText
+        val locManualTs = if (local.manualUpdatedAt < effectiveReset) effectiveReset else local.manualUpdatedAt
+        val remManualEff = if (r.manualUpdatedAt < effectiveReset) "" else r.manualText
+        val remManualTs = if (r.manualUpdatedAt < effectiveReset) effectiveReset else r.manualUpdatedAt
+
+        val locLearnedEff = if (local.learnedUpdatedAt < effectiveReset) "" else local.learnedText
+        val locLearnedTs = if (local.learnedUpdatedAt < effectiveReset) effectiveReset else local.learnedUpdatedAt
+        val remLearnedEff = if (r.learnedUpdatedAt < effectiveReset) "" else r.learnedText
+        val remLearnedTs = if (r.learnedUpdatedAt < effectiveReset) effectiveReset else r.learnedUpdatedAt
+
+        val (mergedManual, mergedManualTs) = when {
+            remManualTs > locManualTs -> remManualEff to remManualTs
+            locManualTs > remManualTs -> locManualEff to locManualTs
+            remManualEff.length > locManualEff.length -> remManualEff to remManualTs
+            else -> locManualEff to locManualTs
+        }
+        val (mergedLearned, mergedLearnedTs, mergedFromRev) = when {
+            remLearnedTs > locLearnedTs -> Triple(remLearnedEff, remLearnedTs, r.learnedFromRevision)
+            locLearnedTs > remLearnedTs -> Triple(locLearnedEff, locLearnedTs, local.learnedFromRevision)
+            remLearnedEff.length > locLearnedEff.length -> Triple(remLearnedEff, remLearnedTs, r.learnedFromRevision)
+            else -> Triple(locLearnedEff, locLearnedTs, local.learnedFromRevision)
+        }
+
+        val (boundedManual, boundedLearned) = dev.mandel.layer.pods.db.TasteRepository.enforceSizeBudget(
+            mergedManual,
+            mergedLearned,
+        )
+        val merged = TasteProfile(
+            manualText = boundedManual,
+            learnedText = boundedLearned,
+            updatedAt = maxOf(mergedManualTs, mergedLearnedTs, effectiveReset),
+            revision = dev.mandel.layer.pods.db.TasteRepository.computeRevision(boundedManual, boundedLearned),
+            resetAt = effectiveReset,
+            manualUpdatedAt = mergedManualTs,
+            learnedUpdatedAt = mergedLearnedTs,
+            learnedFromRevision = mergedFromRev,
+        )
+
+        val writeLocal = merged.manualText != local.manualText ||
+            merged.learnedText != local.learnedText ||
+            merged.resetAt != local.resetAt ||
+            merged.manualUpdatedAt != local.manualUpdatedAt ||
+            merged.learnedUpdatedAt != local.learnedUpdatedAt
+
+        val pushRemote = merged.manualText != r.manualText ||
+            merged.learnedText != r.learnedText ||
+            merged.resetAt != r.resetAt ||
+            merged.manualUpdatedAt != r.manualUpdatedAt ||
+            merged.learnedUpdatedAt != r.learnedUpdatedAt
+
+        return TasteProfileMergeOutcome(
+            merged = merged,
+            writeLocal = writeLocal,
+            toLayer = if (pushRemote) tasteProfileToJson(merged) else null,
+        )
     }
 }
 

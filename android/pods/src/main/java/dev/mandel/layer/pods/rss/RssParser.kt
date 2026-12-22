@@ -1,12 +1,14 @@
 package dev.mandel.layer.pods.rss
 
 import dev.mandel.layer.pods.model.Chapter
+import dev.mandel.layer.pods.model.TranscriptSource
 import dev.mandel.layer.pods.sync.Keys
 import org.xmlpull.v1.XmlPullParser
 import org.xmlpull.v1.XmlPullParserFactory
 import java.io.InputStream
 import java.io.Reader
 import java.io.StringReader
+import java.net.URI
 import java.time.Instant
 import java.time.OffsetDateTime
 import java.time.ZonedDateTime
@@ -19,6 +21,7 @@ data class ParsedFeed(
     val description: String,
     val imageUrl: String,
     val episodes: List<ParsedEpisode>,
+    val language: String? = null,
 )
 
 data class ParsedEpisode(
@@ -35,6 +38,7 @@ data class ParsedEpisode(
     val chapters: List<Chapter>,
     val season: Int? = null,
     val episodeNumber: Int? = null,
+    val transcriptSources: List<TranscriptSource> = emptyList(),
 )
 
 /**
@@ -60,9 +64,14 @@ object RssParser {
         DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss", Locale.US),
     )
 
-    fun parse(input: InputStream): ParsedFeed = parse(input.bufferedReader(Charsets.UTF_8))
+    private const val PODCAST_NS = "https://podcastindex.org/namespace/1.0"
+    private const val PODCAST_NS_HTTP = "http://podcastindex.org/namespace/1.0"
 
-    fun parse(xml: String): ParsedFeed = parse(StringReader(xml))
+    fun parse(input: InputStream, baseUrl: String? = null): ParsedFeed =
+        parse(input.bufferedReader(Charsets.UTF_8), baseUrl = baseUrl)
+
+    fun parse(xml: String, baseUrl: String? = null): ParsedFeed =
+        parse(StringReader(xml), baseUrl = baseUrl)
 
     internal fun newPullParser(namespaceAware: Boolean): XmlPullParser {
         val factory = runCatching { XmlPullParserFactory.newInstance() }.getOrNull()
@@ -75,7 +84,7 @@ object RssParser {
         return kxml
     }
 
-    fun parse(reader: Reader): ParsedFeed {
+    fun parse(reader: Reader, baseUrl: String? = null): ParsedFeed {
         val parser = newPullParser(namespaceAware = true)
         parser.setInput(reader)
 
@@ -83,6 +92,7 @@ object RssParser {
         var feedAuthor = ""
         var feedDescription = ""
         var feedImageUrl = ""
+        var feedLanguage: String? = null
         val episodes = mutableListOf<ParsedEpisode>()
 
         var inItem = false
@@ -105,6 +115,7 @@ object RssParser {
         var itemSeason: Int? = null
         var itemEpisodeNumber: Int? = null
         var itemChapters = mutableListOf<Chapter>()
+        var itemTranscripts = LinkedHashMap<String, TranscriptSource>()
 
         var event = parser.eventType
         while (event != XmlPullParser.END_DOCUMENT) {
@@ -113,6 +124,7 @@ object RssParser {
                     depth++
                     val local = parser.name?.lowercase(Locale.ROOT).orEmpty()
                     val prefix = parser.prefix?.lowercase(Locale.ROOT).orEmpty()
+                    val ns = parser.namespace?.trim()?.lowercase(Locale.ROOT).orEmpty()
 
                     if (local == "item" || local == "entry") {
                         inItem = true
@@ -131,6 +143,7 @@ object RssParser {
                         itemSeason = null
                         itemEpisodeNumber = null
                         itemChapters = mutableListOf()
+                        itemTranscripts = LinkedHashMap()
                     } else if (!inItem) {
                         when {
                             local == "image" && prefix == "itunes" -> {
@@ -150,6 +163,10 @@ object RssParser {
                             local == "author" && (prefix == "itunes" || feedAuthor.isEmpty()) -> {
                                 val a = safeNextText(parser).trim()
                                 if (a.isNotEmpty()) feedAuthor = a
+                                depth--
+                            }
+                            local == "language" && feedLanguage == null -> {
+                                feedLanguage = normalizeLanguage(safeNextText(parser))
                                 depth--
                             }
                             (local == "description" || (local == "summary" && prefix == "itunes")) && feedDescription.isEmpty() -> {
@@ -255,6 +272,26 @@ object RssParser {
                                     itemChapters.add(Chapter(title = title, startMs = start, url = href))
                                 }
                             }
+                            local == "transcript" && (ns == PODCAST_NS || ns == PODCAST_NS_HTTP || prefix == "podcast") -> {
+                                val rawUrl = parser.getAttributeValue(null, "url")?.trim().orEmpty()
+                                val rawType = parser.getAttributeValue(null, "type")?.trim().orEmpty()
+                                val rawLang = parser.getAttributeValue(null, "language")?.trim()
+                                val rawRel = parser.getAttributeValue(null, "rel")?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() }
+                                val resolvedUrl = resolveHttpUrl(rawUrl, baseUrl)
+                                val normMime = normalizeMime(rawType)
+                                if (resolvedUrl != null && normMime.isNotEmpty()) {
+                                    val lang = normalizeLanguage(rawLang) ?: feedLanguage
+                                    itemTranscripts.putIfAbsent(
+                                        resolvedUrl,
+                                        TranscriptSource(
+                                            url = resolvedUrl,
+                                            mime = normMime,
+                                            language = lang,
+                                            rel = rawRel,
+                                        ),
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -270,6 +307,9 @@ object RssParser {
                                 val rawShowNotes = itemContentEncodedRaw
                                     .ifEmpty { itemDescriptionRaw }
                                     .ifEmpty { itemSummaryRaw }
+                                val finalizedTranscripts = itemTranscripts.values.map { src ->
+                                    if (src.language == null && feedLanguage != null) src.copy(language = feedLanguage) else src
+                                }
                                 episodes.add(
                                     ParsedEpisode(
                                         id = epId,
@@ -285,6 +325,7 @@ object RssParser {
                                         chapters = finalChapters,
                                         season = itemSeason,
                                         episodeNumber = itemEpisodeNumber,
+                                        transcriptSources = finalizedTranscripts,
                                     ),
                                 )
                             }
@@ -296,13 +337,56 @@ object RssParser {
             event = parser.next()
         }
 
+        val finalEpisodes = if (feedLanguage != null) {
+            episodes.map { ep ->
+                if (ep.transcriptSources.any { it.language == null }) {
+                    ep.copy(transcriptSources = ep.transcriptSources.map { s -> if (s.language == null) s.copy(language = feedLanguage) else s })
+                } else ep
+            }
+        } else {
+            episodes
+        }
+
         return ParsedFeed(
             title = feedTitle,
             author = feedAuthor,
             description = feedDescription.take(1200),
             imageUrl = feedImageUrl,
-            episodes = episodes,
+            episodes = finalEpisodes,
+            language = feedLanguage,
         )
+    }
+
+    internal fun normalizeMime(raw: String): String {
+        val base = raw.substringBefore(';').trim().lowercase(Locale.ROOT)
+        return when (base) {
+            "application/srt", "text/srt" -> "application/x-subrip"
+            else -> base
+        }
+    }
+
+    internal fun normalizeLanguage(raw: String?): String? {
+        val cleaned = raw?.trim()?.replace('_', '-')?.lowercase(Locale.ROOT).orEmpty()
+        return cleaned.takeIf { it.isNotEmpty() }
+    }
+
+    internal fun resolveHttpUrl(rawUrl: String, baseUrl: String?): String? {
+        val trimmed = rawUrl.trim()
+        if (trimmed.isEmpty()) return null
+        val uri = runCatching {
+            val parsed = URI(trimmed)
+            if (parsed.isAbsolute) {
+                parsed
+            } else if (!baseUrl.isNullOrBlank()) {
+                URI(baseUrl.trim()).resolve(parsed)
+            } else {
+                null
+            }
+        }.getOrNull() ?: return null
+        val scheme = uri.scheme?.lowercase(Locale.ROOT) ?: return null
+        if (scheme != "http" && scheme != "https") return null
+        if (uri.host.isNullOrBlank()) return null
+        return uri.toString()
     }
 
     private fun finalizeChapters(raw: List<Chapter>, durationMs: Long): List<Chapter> {

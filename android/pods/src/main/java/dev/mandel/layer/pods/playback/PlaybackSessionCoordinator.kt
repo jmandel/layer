@@ -231,6 +231,39 @@ class PlaybackSessionCoordinator {
         }
     }
 
+    /**
+     * Applies newer remote Layer progress to the paused UI state when this device is NOT actively
+     * playing [mediaId] (P2). Never moves the playhead while playback is active or requested.
+     */
+    fun applyRemoteProgressIfPaused(
+        mediaId: String,
+        positionMs: Long,
+        played: Boolean,
+        playedAt: Long,
+        programmeDurationMs: Long = 0L,
+    ): Boolean = synchronized(lock) {
+        if (desiredPlaying) return false
+        val cur = _state.value
+        val ep = cur.episode ?: return false
+        if (ep.mediaId != mediaId || cur.isPlaying) return false
+        if (playedAt > 0L && ep.playedAt > playedAt) return false
+        val effectivePos = if (played) 0L else positionMs.coerceAtLeast(0L)
+        val effectiveDur = if (programmeDurationMs > 0L) programmeDurationMs else cur.durationMs
+        _state.value = cur.copy(
+            episode = ep.copy(
+                positionMs = effectivePos,
+                played = played,
+                playedAt = maxOf(ep.playedAt, playedAt),
+                completedAt = if (played) maxOf(ep.completedAt, playedAt) else 0L,
+                programmeDurationMs = if (programmeDurationMs > 0L) programmeDurationMs else ep.programmeDurationMs,
+            ),
+            positionMs = effectivePos,
+            rawPositionMs = effectivePos,
+            durationMs = effectiveDur,
+        )
+        true
+    }
+
     /** Advances live loading status text if [seq] is still active (or updates SEEKING even when paused). */
     fun onLoadStage(seq: Long, stage: PlaybackLoadStage) = synchronized(lock) {
         if (stage == PlaybackLoadStage.SEEKING) {
@@ -363,8 +396,15 @@ class PlaybackSessionCoordinator {
         _state.update { cur ->
             val dur = cur.durationMs
             val target = if (dur > 0L) clamped.coerceAtMost(dur) else clamped
+            val rawTarget = if (cur.adCutSegments.isNotEmpty()) {
+                AdCutPlan(cuts = cur.adCutSegments, rawDurationMs = cur.episode?.durationMs ?: 0L)
+                    .programmeToRawMs(target)
+            } else {
+                target
+            }
             cur.copy(
                 positionMs = target,
+                rawPositionMs = rawTarget,
                 episode = cur.episode?.copy(positionMs = target),
             )
         }

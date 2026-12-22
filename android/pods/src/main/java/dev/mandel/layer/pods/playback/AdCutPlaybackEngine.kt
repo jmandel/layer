@@ -80,8 +80,9 @@ class AdCutPlaybackEngine(
             KEEP_STREAM_FILES,
             { line -> Log.i(TAG, line) },
             { stream, editMap, settled ->
+                val analyzedThroughMs = stream.frameIndex()?.durationUs()?.takeIf { it > 0L }?.div(1000L) ?: C.TIME_UNSET
                 main.post {
-                    skipController?.updateEditMap(stream.url, editMap, settled)
+                    skipController?.updateEditMap(stream.url, editMap, settled, analyzedThroughMs)
                     val estUs = stream.estimatedTotalDurationUs()
                     activePlanCallback?.invoke(stream.url, editMapToPlan(editMap, estUs / 1000L))
                 }
@@ -174,19 +175,18 @@ class AdCutPlaybackEngine(
     ): MediaSource {
         val uri = Uri.fromFile(file)
         val uriStr = uri.toString()
-        val effectiveJson = cachedEditMapJson?.takeIf { it.isNotBlank() }
-            ?: runCatching { sidecarFor(file).takeIf { it.exists() }?.readText() }.getOrNull()
-        val initialEditMap = effectiveJson?.let { runCatching { EditMap.fromJson(it) }.getOrNull() }
+        val verifiedInitialMap = resolveVerifiedLocalEditMap(file, cachedEditMapJson)
         val localIndexRef = arrayOfNulls<Mp3FrameIndex>(1)
         val estDurUsRef = longArrayOf(episode.durationMs * 1000L)
 
-        // Bind cached EditMap immediately if available; otherwise analyze raw bytes off-thread
-        if (initialEditMap != null) {
+        // Bind verified local-file EditMap immediately if available; otherwise analyze raw bytes off-thread
+        // (never apply an untied stream/partial DB map to a local downloaded file).
+        if (verifiedInitialMap != null) {
             onStageChanged(PlaybackLoadStage.BUFFERING)
             main.post {
                 if (isCancelled()) return@post
-                skipController?.bindEpisode(episode.mediaId, uriStr, initialEditMap, true, null)
-                onPlanUpdated(editMapToPlan(initialEditMap, episode.durationMs))
+                skipController?.bindEpisode(episode.mediaId, uriStr, verifiedInitialMap, true, null)
+                onPlanUpdated(editMapToLocalPlan(verifiedInitialMap, episode.durationMs, file))
             }
         } else {
             onStageChanged(PlaybackLoadStage.SCANNING_ADS)
@@ -197,11 +197,17 @@ class AdCutPlaybackEngine(
             if (isCancelled()) return@Thread
             localIndexRef[0] = res.frameIndex
             if (res.rawDurationUs > 0L) estDurUsRef[0] = res.rawDurationUs
-            val finalMap = initialEditMap ?: res.editMap
+            val finalMap = verifiedInitialMap ?: res.editMap
+            val localPlan = editMapToLocalPlan(finalMap, res.rawDurationUs / 1000L, file)
+            if (verifiedInitialMap == null) {
+                localPlan.editMapJson?.let { boundJson ->
+                    writeSidecarAtomic(sidecarFor(file), boundJson)
+                }
+            }
             main.post {
                 if (isCancelled()) return@post
                 skipController?.bindEpisode(episode.mediaId, uriStr, finalMap, true, null)
-                onPlanUpdated(editMapToPlan(finalMap, res.rawDurationUs / 1000L))
+                onPlanUpdated(localPlan)
             }
         }, "pods-local-adcut").start()
 
@@ -269,6 +275,7 @@ class AdCutPlaybackEngine(
                 onStageChanged = onStageChanged,
                 onProbingChanged = onProbingChanged,
                 onBound = { bound ->
+                    val analyzedThroughMs = bound.frameIndex()?.durationUs()?.takeIf { it > 0L }?.div(1000L) ?: C.TIME_UNSET
                     main.post {
                         if (isCancelled()) return@post
                         skipController?.bindEpisode(
@@ -276,6 +283,7 @@ class AdCutPlaybackEngine(
                             url,
                             bound.editMap(),
                             bound.isDurationSettled(),
+                            analyzedThroughMs,
                             bound::bypassSpan,
                         )
                         onPlanUpdated(editMapToPlan(bound.editMap(), bound.estimatedTotalDurationUs() / 1000L))
@@ -321,7 +329,7 @@ class AdCutPlaybackEngine(
         if (!prefs.removeAds || !file.exists() || file.length() <= 0L) return AdCutPlan.EMPTY
         return runCatching {
             val res = analyzeFileInternal(file, episode.durationMs)
-            val plan = editMapToPlan(res.editMap, res.rawDurationUs / 1000L)
+            val plan = editMapToLocalPlan(res.editMap, res.rawDurationUs / 1000L, file)
             plan.editMapJson?.let { json ->
                 writeSidecarAtomic(sidecarFor(file), json)
             }
@@ -654,6 +662,28 @@ class AdCutPlaybackEngine(
         /** Sidecar `.adcut.json` path storing the settled [EditMap] next to a downloaded audio file. */
         fun sidecarFor(audioFile: File): File =
             File(audioFile.parentFile, "${audioFile.nameWithoutExtension}.adcut.json")
+
+        /**
+         * Resolves a verified local [EditMap] for [file], preferring `.adcut.json` sidecar first
+         * and falling back to [cachedEditMapJson] ONLY if it carries an exact `(fileLength, fileMtime)`
+         * binding for [file] and `isFinal == true`. Untied stream/partial maps always return `null`
+         * so fresh local analysis runs instead.
+         */
+        internal fun resolveVerifiedLocalEditMap(
+            file: File,
+            cachedEditMapJson: String?,
+        ): EditMap? {
+            if (!file.exists() || file.length() <= 0L) return null
+            val sidecarJson = runCatching { sidecarFor(file).takeIf { it.exists() }?.readText() }.getOrNull()
+            AdCutPlan.extractVerifiedLocalEditMap(sidecarJson, file)?.let { return it }
+            return AdCutPlan.extractVerifiedLocalEditMap(cachedEditMapJson, file)
+        }
+
+        fun editMapToLocalPlan(editMap: EditMap, rawDurationMs: Long, file: File): AdCutPlan {
+            val base = editMapToPlan(editMap, rawDurationMs)
+            val boundJson = base.editMapJson?.let { AdCutPlan.bindEditMapJsonToFile(it, file) }
+            return base.copy(editMapJson = boundJson)
+        }
 
         fun editMapToPlan(editMap: EditMap, rawDurationMs: Long): AdCutPlan {
             val cuts = editMap.activeSpans.map { span ->

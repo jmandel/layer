@@ -1,5 +1,6 @@
 package dev.mandel.layer.reed
 
+import androidx.compose.runtime.Immutable
 import dev.mandel.layer.client.inference.Capabilities
 import dev.mandel.layer.client.inference.Profile
 import dev.mandel.layer.reed.ai.AiDescribeState
@@ -9,6 +10,7 @@ import dev.mandel.layer.reed.model.Author
 import dev.mandel.layer.reed.model.AuthorProfile
 import dev.mandel.layer.reed.model.BlueskySession
 import dev.mandel.layer.reed.model.Counts
+import dev.mandel.layer.reed.model.FeedFilter
 import dev.mandel.layer.reed.model.ImageInsight
 import dev.mandel.layer.reed.model.Network
 import dev.mandel.layer.reed.model.Post
@@ -22,37 +24,125 @@ import dev.mandel.layer.reed.net.XDomParser
 import dev.mandel.layer.reed.sync.LayerSyncMode
 import dev.mandel.layer.reed.sync.ReedLayerSync
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.util.Collections
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
+
+/** Persisted gap boundary when a refresh hit the page cap before bridging to a known post (R2). */
+@Immutable
+data class FeedGap(
+    val afterPostId: String,
+    val cursor: String,
+    val source: Network = Network.BLUESKY,
+)
+
+/** Persisted per-tab reading position and high-water "Caught up" timestamp (R3). */
+@Immutable
+data class ReadingAnchor(
+    val tabKey: String,
+    val topPostId: String,
+    val offsetPx: Int,
+    val caughtUpMs: Long,
+)
+
+internal interface AiReaderBackend {
+    suspend fun transcribeUrl(imageUrl: String): Result<String>
+    suspend fun probeLayerCapabilities(): Capabilities?
+    fun describeViaLayer(
+        imageUrl: String,
+        profile: Profile,
+        ocrText: String?,
+        postContext: String?,
+        allowCloud: Boolean,
+    ): Flow<AiDescribeState>
+    fun describeUrl(
+        imageUrl: String,
+        ocrText: String?,
+        postContext: String?,
+        allowDownload: Boolean,
+    ): Flow<AiDescribeState>
+}
+
+private class EngineAiReaderBackend(private val engine: ImageReaderEngine) : AiReaderBackend {
+    override suspend fun transcribeUrl(imageUrl: String): Result<String> = engine.transcribeUrl(imageUrl)
+    override suspend fun probeLayerCapabilities(): Capabilities? = engine.probeLayerCapabilities()
+    override fun describeViaLayer(
+        imageUrl: String,
+        profile: Profile,
+        ocrText: String?,
+        postContext: String?,
+        allowCloud: Boolean,
+    ): Flow<AiDescribeState> = engine.describeViaLayer(imageUrl, profile, ocrText, postContext, allowCloud)
+
+    override fun describeUrl(
+        imageUrl: String,
+        ocrText: String?,
+        postContext: String?,
+        allowDownload: Boolean,
+    ): Flow<AiDescribeState> = engine.describeUrl(imageUrl, ocrText, postContext, allowDownload)
+}
 
 /**
  * Coordinates Reed's unified timeline across Bluesky (official ATProto API) and
  * X (dual passive WebView DOM observer: home timeline + route thread/profile),
  * local SQLite WAL cache, on-device OCR + Gemini Nano image understanding, and optional Layer sync.
  */
-class ReedController(
+class ReedController internal constructor(
     val repo: ReedRepository,
     private val bsky: BlueskyClient,
     private val layerSync: ReedLayerSync,
-    private val imageReader: ImageReaderEngine? = null,
+    private val imageReader: AiReaderBackend?,
+    private val ioDispatcher: CoroutineDispatcher,
+    private val parseDispatcher: CoroutineDispatcher = Dispatchers.Default,
 ) {
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    constructor(
+        repo: ReedRepository,
+        bsky: BlueskyClient,
+        layerSync: ReedLayerSync,
+        imageReader: ImageReaderEngine? = null,
+    ) : this(
+        repo = repo,
+        bsky = bsky,
+        layerSync = layerSync,
+        imageReader = imageReader?.let(::EngineAiReaderBackend),
+        ioDispatcher = Dispatchers.IO,
+    )
+
+    private sealed interface XRouteTarget {
+        data class Profile(val handle: String) : XRouteTarget
+        data class Thread(val statusId: String, val url: String) : XRouteTarget
+    }
+
+    private val scope = CoroutineScope(SupervisorJob() + ioDispatcher)
     private val hydrated = CompletableDeferred<Unit>()
+    private val readingPosMutex = Mutex()
+    private val readingPosSeqByTab = ConcurrentHashMap<String, AtomicLong>()
 
     private var bskyRefreshJob: Job? = null
     private var bskyLoadMoreJob: Job? = null
     private var profileJob: Job? = null
+    private val gapFillJobs = ConcurrentHashMap<String, Job>()
+    private val gapFillLock = Any()
+
     @Volatile
     private var activeXRouteGen = 0
+    @Volatile
+    private var activeXRouteTarget: XRouteTarget? = null
 
     private val inFlightLikes = Collections.synchronizedSet(HashSet<String>())
     private val inFlightReposts = Collections.synchronizedSet(HashSet<String>())
@@ -69,6 +159,9 @@ class ReedController(
 
     private val _bskyCursor = MutableStateFlow<String?>(null)
     val bskyCursor: StateFlow<String?> = _bskyCursor.asStateFlow()
+
+    private val _fillingGapIds = MutableStateFlow<Set<String>>(emptySet())
+    val fillingGapIds: StateFlow<Set<String>> = _fillingGapIds.asStateFlow()
 
     private val _xState = MutableStateFlow(XBridgeState.SIGNED_OUT)
     val xState: StateFlow<XBridgeState> = _xState.asStateFlow()
@@ -115,8 +208,9 @@ class ReedController(
     private val _readerFontStep = MutableStateFlow(1)
     val readerFontStep: StateFlow<Int> = _readerFontStep.asStateFlow()
 
-    private val ocrJobs = Collections.synchronizedMap(HashMap<String, Job>())
-    private val aiJobs = Collections.synchronizedMap(HashMap<String, Job>())
+    private val ocrJobs = ConcurrentHashMap<String, Job>()
+    private val aiJobs = ConcurrentHashMap<String, Job>()
+    private val aiJobsLock = Any()
 
     val posts: StateFlow<List<Post>> = repo.posts
     val saved: StateFlow<List<Post>> = repo.saved
@@ -124,6 +218,8 @@ class ReedController(
     val caughtUpMs: StateFlow<Long> = repo.caughtUpMs
     val loaded: StateFlow<Boolean> = repo.loaded
     val imageInsights: StateFlow<Map<String, ImageInsight>> = repo.imageInsights
+    val feedGaps: StateFlow<List<FeedGap>> = repo.feedGaps
+    val savedReadingAnchors: StateFlow<Map<String, ReadingAnchor>> = repo.savedReadingAnchors
     val layerMode: StateFlow<LayerSyncMode> = layerSync.mode
 
     fun start() {
@@ -141,12 +237,48 @@ class ReedController(
         }
     }
 
+    internal suspend fun awaitHydrated() {
+        hydrated.await()
+    }
+
     fun cycleReaderFontStep() {
         val next = (_readerFontStep.value + 1) % 4
         _readerFontStep.value = next
         scope.launch {
             hydrated.await()
             repo.setMeta("reader_font_step", next.toString())
+        }
+    }
+
+    /**
+     * Persists the user's current reading anchor for [tabKey] (`topPostId`, `offsetPx`, and monotonic `caughtUpMs`)
+     * so scroll position survives process death and "Caught up" advances only as the user actually reads (R3).
+     */
+    fun recordReadingPosition(
+        tabKey: String,
+        topPostId: String,
+        offsetPx: Int,
+        topPostCreatedAtMs: Long,
+    ) {
+        if (tabKey.isBlank() || topPostId.isBlank()) return
+        val seq = readingPosSeqByTab.computeIfAbsent(tabKey) { AtomicLong(0L) }.incrementAndGet()
+        scope.launch {
+            hydrated.await()
+            readingPosMutex.withLock {
+                val isLatest = seq == readingPosSeqByTab[tabKey]?.get()
+                val prevGlobal = repo.caughtUpMs.value
+                repo.saveReadingAnchor(
+                    tabKey = tabKey,
+                    topPostId = topPostId,
+                    offsetPx = offsetPx,
+                    topPostCreatedAtMs = topPostCreatedAtMs,
+                    updatePosition = isLatest,
+                )
+                if (topPostCreatedAtMs > prevGlobal) {
+                    repo.setCaughtUpMs(topPostCreatedAtMs)
+                    layerSync.pushCaughtUp(topPostCreatedAtMs)
+                }
+            }
         }
     }
 
@@ -159,7 +291,8 @@ class ReedController(
             for (url in targets) {
                 if (!force && repo.getImageInsight(url)?.ocrText != null) continue
                 if (ocrJobs[url]?.isActive == true) continue
-                val job = scope.launch {
+                val job = scope.launch(start = CoroutineStart.LAZY) {
+                    val self = coroutineContext[Job]!!
                     _ocrInFlight.update { it + url }
                     _ocrErrors.update { it - url }
                     try {
@@ -172,11 +305,13 @@ class ReedController(
                             _ocrErrors.update { it + (url to msg) }
                         }
                     } finally {
-                        _ocrInFlight.update { it - url }
-                        ocrJobs.remove(url)
+                        if (ocrJobs.remove(url, self)) {
+                            _ocrInFlight.update { it - url }
+                        }
                     }
                 }
                 ocrJobs[url] = job
+                job.start()
                 job.join()
             }
         }
@@ -211,12 +346,9 @@ class ReedController(
         val engine = imageReader ?: return
         if (url.isBlank()) return
         if (!force && explicitProfileId == null && !repo.getImageInsight(url)?.aiDescription.isNullOrBlank()) return
-        if (force || explicitProfileId != null) {
-            aiJobs.remove(url)?.cancel()
-        } else if (aiJobs[url]?.isActive == true) {
-            return
-        }
-        val job = scope.launch {
+
+        val job = scope.launch(start = CoroutineStart.LAZY) {
+            val self = coroutineContext[Job]!!
             hydrated.await()
             try {
                 // If OCR is already running for this image, wait briefly so the vision model receives extracted text.
@@ -254,20 +386,40 @@ class ReedController(
                 }
 
                 flow.collect { state ->
-                    _aiDescribeStates.update { it + (url to state) }
+                    if (aiJobs[url] !== self) return@collect
                     if (state is AiDescribeState.Ready) {
                         repo.saveImageInsight(url = url, aiDescription = state.text)
                     }
+                    if (aiJobs[url] !== self) return@collect
+                    _aiDescribeStates.update { it + (url to state) }
                 }
             } finally {
-                aiJobs.remove(url)
+                // A6: Only remove if this exact Job instance is still the active job for [url].
+                aiJobs.remove(url, self)
             }
         }
-        aiJobs[url] = job
+
+        synchronized(aiJobsLock) {
+            val existing = aiJobs[url]
+            if (force || explicitProfileId != null) {
+                if (existing != null) {
+                    aiJobs.remove(url, existing)
+                    existing.cancel()
+                }
+            } else if (existing?.isActive == true) {
+                job.cancel()
+                return
+            }
+            aiJobs[url] = job
+        }
+        job.start()
     }
 
     fun cancelAiDescription(url: String) {
-        aiJobs.remove(url)?.cancel()
+        val cancelled = synchronized(aiJobsLock) {
+            aiJobs.remove(url)
+        }
+        cancelled?.cancel()
         val prev = _aiDescribeStates.value[url]
         when {
             prev is AiDescribeState.Downloading && prev.backend != dev.mandel.layer.reed.ai.AiBackend.LAYER -> {
@@ -289,6 +441,31 @@ class ReedController(
 
     companion object {
         const val GEMINI_NANO_PROFILE_ID = "builtin:gemini-nano"
+        const val MAX_REFRESH_PAGES = 5
+        const val BSKY_PAGE_LIMIT = 50
+        private val X_STATUS_ID_REGEX = Regex("""/status/(\d+)""")
+        private val X_RESERVED_ROOTS = setOf(
+            "home",
+            "explore",
+            "notifications",
+            "messages",
+            "search",
+            "settings",
+            "compose",
+            "i",
+            "login",
+            "account",
+        )
+
+        internal fun extractXStatusId(path: String): String? =
+            X_STATUS_ID_REGEX.find(path)?.groupValues?.getOrNull(1)
+
+        internal fun extractXProfileHandle(path: String): String? {
+            if (X_STATUS_ID_REGEX.containsMatchIn(path)) return null
+            val first = path.trim().removePrefix("/").substringBefore('/').substringBefore('?')
+            if (first.isBlank() || first.lowercase() in X_RESERVED_ROOTS) return null
+            return first
+        }
 
         /**
          * Resolves the AI profile for an image explanation request.
@@ -367,6 +544,11 @@ class ReedController(
         bskyLoadMoreJob?.cancel()
         bskyRefreshJob = null
         bskyLoadMoreJob = null
+        synchronized(gapFillLock) {
+            gapFillJobs.values.forEach { it.cancel() }
+            gapFillJobs.clear()
+        }
+        _fillingGapIds.value = emptySet()
         _bskyRefreshing.value = false
         _bskyLoadingMore.value = false
         bsky.logout()
@@ -378,6 +560,8 @@ class ReedController(
         scope.launch {
             hydrated.await()
             repo.setMeta("bsky_cursor", null)
+            repo.clearFeedGaps(Network.BLUESKY)
+            repo.clearReadingAnchor(FeedFilter.BLUESKY.name)
             repo.clearNetworkPosts(Network.BLUESKY)
         }
     }
@@ -386,27 +570,176 @@ class ReedController(
         if (_bskySession.value == null || _bskyRefreshing.value) return
         _bskyRefreshing.value = true
         bskyRefreshJob = scope.launch {
+            val fetchedPosts = ArrayList<Post>()
+            var lastCursor: String? = null
+            var reachedKnown = false
+            var reachedEnd = false
+            var isInitialLoad = true
             try {
                 hydrated.await()
                 if (_bskySession.value == null) return@launch
-                val prevTop = repo.posts.value.firstOrNull()?.sortAtMs ?: 0L
-                val page = bsky.getTimeline(cursor = null, limit = 50)
-                if (_bskySession.value == null) return@launch
-                val inserted = repo.upsertPosts(page.posts)
-                _bskyCursor.value = page.cursor
-                repo.setMeta("bsky_cursor", page.cursor)
-                if (prevTop > 0L && inserted > 0) {
-                    repo.setCaughtUpMs(prevTop)
-                    layerSync.pushCaughtUp(prevTop)
+                val knownBskyKeys = repo.posts.value
+                    .asSequence()
+                    .filter { it.network == Network.BLUESKY }
+                    .mapTo(HashSet()) { it.postKey }
+                isInitialLoad = knownBskyKeys.isEmpty()
+                val maxPages = if (isInitialLoad) 1 else MAX_REFRESH_PAGES
+
+                var nextCursor: String? = null
+                for (pageIdx in 0 until maxPages) {
+                    val page = bsky.getTimeline(cursor = nextCursor, limit = BSKY_PAGE_LIMIT)
+                    if (_bskySession.value == null) return@launch
+                    fetchedPosts += page.posts
+                    lastCursor = page.cursor
+                    if (!isInitialLoad && page.posts.any { it.postKey in knownBskyKeys }) {
+                        reachedKnown = true
+                        break
+                    }
+                    if (page.posts.isEmpty() || page.cursor.isNullOrBlank() || page.cursor == nextCursor) {
+                        reachedEnd = true
+                        break
+                    }
+                    nextCursor = page.cursor
+                }
+
+                if (fetchedPosts.isNotEmpty()) {
+                    repo.upsertPosts(fetchedPosts)
+                }
+                if (isInitialLoad || _bskyCursor.value == null) {
+                    _bskyCursor.value = lastCursor
+                    repo.setMeta("bsky_cursor", lastCursor)
+                }
+                if (!isInitialLoad && !reachedKnown && !reachedEnd && !lastCursor.isNullOrBlank() && fetchedPosts.isNotEmpty()) {
+                    val afterPostId = fetchedPosts.minByOrNull { it.sortAtMs }?.postKey ?: fetchedPosts.last().postKey
+                    repo.addFeedGap(
+                        FeedGap(
+                            afterPostId = afterPostId,
+                            cursor = lastCursor,
+                            source = Network.BLUESKY,
+                        ),
+                    )
                 }
             } catch (e: Exception) {
                 if (e is kotlinx.coroutines.CancellationException) throw e
+                // Preserve any pages already fetched before a mid-pagination failure.
+                if (_bskySession.value != null && fetchedPosts.isNotEmpty()) {
+                    repo.upsertPosts(fetchedPosts)
+                    if (isInitialLoad || _bskyCursor.value == null) {
+                        _bskyCursor.value = lastCursor
+                        repo.setMeta("bsky_cursor", lastCursor)
+                    }
+                    if (!isInitialLoad && !reachedKnown && !lastCursor.isNullOrBlank()) {
+                        val afterPostId = fetchedPosts.minByOrNull { it.sortAtMs }?.postKey ?: fetchedPosts.last().postKey
+                        repo.addFeedGap(
+                            FeedGap(
+                                afterPostId = afterPostId,
+                                cursor = lastCursor,
+                                source = Network.BLUESKY,
+                            ),
+                        )
+                    }
+                }
                 _bskySession.value = bsky.currentSession()
                 _statusMessage.value = e.message ?: "Bluesky refresh failed"
             } finally {
                 _bskyRefreshing.value = false
             }
         }
+    }
+
+    /**
+     * Pages through [gap.cursor] (up to [MAX_REFRESH_PAGES]) to bridge a persisted timeline gap (R2).
+     * Removes [gap] once a known older post or end-of-feed is reached; otherwise advances [gap] to the new cursor.
+     */
+    fun fillGap(gap: FeedGap) {
+        if (gap.source != Network.BLUESKY || _bskySession.value == null || gap.cursor.isBlank()) return
+        val gapKey = gap.afterPostId
+        val job = scope.launch(start = CoroutineStart.LAZY) {
+            val self = coroutineContext[Job]!!
+            val fetchedPosts = ArrayList<Post>()
+            var lastCursor: String? = null
+            var reachedKnown = false
+            var reachedEnd = false
+            try {
+                hydrated.await()
+                if (_bskySession.value == null) return@launch
+                val anchorSortAtMs = repo.posts.value.firstOrNull { it.postKey == gap.afterPostId }?.sortAtMs
+                val knownOlderKeys = repo.posts.value
+                    .asSequence()
+                    .filter {
+                        it.network == Network.BLUESKY &&
+                            it.postKey != gap.afterPostId &&
+                            (anchorSortAtMs == null || it.sortAtMs <= anchorSortAtMs)
+                    }
+                    .mapTo(HashSet()) { it.postKey }
+
+                var nextCursor: String? = gap.cursor
+                for (pageIdx in 0 until MAX_REFRESH_PAGES) {
+                    val page = bsky.getTimeline(cursor = nextCursor, limit = BSKY_PAGE_LIMIT)
+                    if (_bskySession.value == null) return@launch
+                    fetchedPosts += page.posts
+                    lastCursor = page.cursor
+                    if (page.posts.any { it.postKey in knownOlderKeys }) {
+                        reachedKnown = true
+                        break
+                    }
+                    if (page.posts.isEmpty() || page.cursor.isNullOrBlank() || page.cursor == nextCursor) {
+                        reachedEnd = true
+                        break
+                    }
+                    nextCursor = page.cursor
+                }
+
+                if (fetchedPosts.isNotEmpty()) {
+                    repo.upsertPosts(fetchedPosts)
+                }
+                if (reachedKnown || reachedEnd || lastCursor.isNullOrBlank()) {
+                    repo.replaceFeedGap(gap.afterPostId, replacement = null)
+                } else if (fetchedPosts.isNotEmpty()) {
+                    val nextAfter = fetchedPosts.minByOrNull { it.sortAtMs }?.postKey ?: fetchedPosts.last().postKey
+                    repo.replaceFeedGap(
+                        gap.afterPostId,
+                        replacement = FeedGap(
+                            afterPostId = nextAfter,
+                            cursor = lastCursor,
+                            source = gap.source,
+                        ),
+                    )
+                }
+            } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                if (_bskySession.value != null && fetchedPosts.isNotEmpty()) {
+                    repo.upsertPosts(fetchedPosts)
+                    if (!lastCursor.isNullOrBlank()) {
+                        val nextAfter = fetchedPosts.minByOrNull { it.sortAtMs }?.postKey ?: fetchedPosts.last().postKey
+                        repo.replaceFeedGap(
+                            gap.afterPostId,
+                            replacement = FeedGap(
+                                afterPostId = nextAfter,
+                                cursor = lastCursor,
+                                source = gap.source,
+                            ),
+                        )
+                    }
+                }
+                _bskySession.value = bsky.currentSession()
+                _statusMessage.value = e.message ?: "Couldn't load missed posts"
+            } finally {
+                if (gapFillJobs.remove(gapKey, self)) {
+                    _fillingGapIds.update { it - gapKey }
+                }
+            }
+        }
+
+        synchronized(gapFillLock) {
+            if (gapFillJobs[gapKey]?.isActive == true) {
+                job.cancel()
+                return
+            }
+            gapFillJobs[gapKey] = job
+            _fillingGapIds.update { it + gapKey }
+        }
+        job.start()
     }
 
     fun loadMoreBluesky() {
@@ -417,7 +750,7 @@ class ReedController(
             try {
                 hydrated.await()
                 if (_bskySession.value == null) return@launch
-                val page = bsky.getTimeline(cursor = cursor, limit = 50)
+                val page = bsky.getTimeline(cursor = cursor, limit = BSKY_PAGE_LIMIT)
                 if (_bskySession.value == null) return@launch
                 repo.upsertPosts(page.posts)
                 _bskyCursor.value = page.cursor
@@ -471,7 +804,7 @@ class ReedController(
 
     /** Parses home timeline DOM batches off the main thread before merging into the repository. */
     fun onXHomeRawBatch(raw: String, onNewPosts: (Int) -> Unit = {}) {
-        scope.launch(Dispatchers.Default) {
+        scope.launch(parseDispatcher) {
             val batch = XDomParser.parseBatch(raw)
             handleXHomeBatch(batch, onNewPosts)
         }
@@ -479,15 +812,16 @@ class ReedController(
 
     /** Parses route (thread/profile) DOM batches off the main thread — never touches the home DB. */
     fun onXRouteRawBatch(gen: Int, raw: String) {
+        val target = activeXRouteTarget ?: return
         if (gen != activeXRouteGen) return
-        scope.launch(Dispatchers.Default) {
+        scope.launch(parseDispatcher) {
             val batch = XDomParser.parseBatch(raw)
-            if (gen != activeXRouteGen) return@launch
+            if (gen != activeXRouteGen || activeXRouteTarget != target) return@launch
             if (batch.loggedOut) {
                 _xState.value = XBridgeState.SIGNED_OUT
                 return@launch
             }
-            applyXRouteBatch(batch)
+            applyXRouteBatch(batch, target)
         }
     }
 
@@ -504,69 +838,89 @@ class ReedController(
             _xState.value = XBridgeState.READY
             scope.launch {
                 hydrated.await()
-                val prevTop = repo.posts.value.firstOrNull()?.sortAtMs ?: 0L
                 val inserted = repo.upsertPosts(batch.posts)
                 if (inserted > 0) onNewPosts(inserted)
-                if (prevTop > 0L && inserted > 0 && repo.caughtUpMs.value == 0L) {
-                    repo.setCaughtUpMs(prevTop)
-                    layerSync.pushCaughtUp(prevTop)
-                }
             }
         }
     }
 
-    private fun applyXRouteBatch(batch: XDomBatch) {
-        val curProfile = _profile.value
-        if (curProfile != null && curProfile.profile.network == Network.X) {
-            val nextProf = batch.profile?.takeIf {
-                it.handle.equals(curProfile.profile.handle, ignoreCase = true) || curProfile.profile.handle.isBlank()
-            } ?: curProfile.profile
-            val mergedPosts = if (batch.posts.isNotEmpty()) {
-                val map = LinkedHashMap<String, Post>()
-                for (p in curProfile.posts) map[p.postKey] = p
-                for (p in batch.posts) map[p.postKey] = p
-                map.values.sortedByDescending { it.sortAtMs }
-            } else curProfile.posts
-            _profile.value = curProfile.copy(
-                profile = nextProf,
-                posts = mergedPosts,
-                loading = false,
-                loadingMore = false,
-            )
-            return
-        }
-
-        val curThread = _thread.value
-        if (curThread != null && curThread.focus?.network == Network.X && batch.posts.isNotEmpty()) {
-            val focusId = curThread.focus.nativeId
-            val focusIdx = batch.posts.indexOfFirst { it.nativeId == focusId }
-            val existingParents = curThread.parents.associateBy { it.postKey }.toMutableMap()
-            val existingReplies = curThread.replies.associateBy { it.postKey }.toMutableMap()
-            var nextFocus = curThread.focus
-
-            if (focusIdx >= 0) {
-                for (i in 0 until focusIdx) existingParents[batch.posts[i].postKey] = batch.posts[i]
-                nextFocus = batch.posts[focusIdx]
-                for (i in (focusIdx + 1) until batch.posts.size) {
-                    val r = batch.posts[i]
-                    if (r.postKey != curThread.focusKey && !existingParents.containsKey(r.postKey)) {
-                        existingReplies[r.postKey] = r
+    private fun applyXRouteBatch(batch: XDomBatch, target: XRouteTarget) {
+        when (target) {
+            is XRouteTarget.Profile -> {
+                val curProfile = _profile.value ?: return
+                if (curProfile.profile.network != Network.X) return
+                if (curProfile.profile.handle.isNotBlank() &&
+                    !curProfile.profile.handle.equals(target.handle, ignoreCase = true)
+                ) {
+                    return
+                }
+                if (batch.path.isNotBlank()) {
+                    val pathHandle = extractXProfileHandle(batch.path) ?: return
+                    if (target.handle.isNotBlank() && !pathHandle.equals(target.handle, ignoreCase = true)) {
+                        return
                     }
                 }
-            } else {
-                // Subsequent scrolled batch on a status page: treat new articles as additional replies.
-                for (p in batch.posts) {
-                    if (p.postKey != curThread.focusKey && !existingParents.containsKey(p.postKey)) {
-                        existingReplies[p.postKey] = p
-                    }
-                }
+                val nextProf = batch.profile?.takeIf {
+                    it.handle.equals(curProfile.profile.handle, ignoreCase = true) || curProfile.profile.handle.isBlank()
+                } ?: curProfile.profile
+                val mergedPosts = if (batch.posts.isNotEmpty()) {
+                    val map = LinkedHashMap<String, Post>()
+                    for (p in curProfile.posts) map[p.postKey] = p
+                    for (p in batch.posts) map[p.postKey] = p
+                    map.values.sortedByDescending { it.sortAtMs }
+                } else curProfile.posts
+                _profile.value = curProfile.copy(
+                    profile = nextProf,
+                    posts = mergedPosts,
+                    loading = false,
+                    loadingMore = false,
+                )
             }
-            _thread.value = curThread.copy(
-                parents = existingParents.values.toList(),
-                focus = nextFocus,
-                replies = existingReplies.values.toList(),
-                loading = false,
-            )
+
+            is XRouteTarget.Thread -> {
+                val curThread = _thread.value ?: return
+                val focus = curThread.focus ?: return
+                if (focus.network != Network.X || focus.nativeId != target.statusId) return
+                if (batch.profile != null || batch.posts.isEmpty()) return
+
+                // R4: Bind thread batches strictly to the open status route so profile/other-thread posts can never leak in.
+                if (batch.path.isNotBlank()) {
+                    val pathStatusId = extractXStatusId(batch.path)
+                    if (pathStatusId != target.statusId) return
+                } else if (batch.posts.none { it.nativeId == target.statusId }) {
+                    return
+                }
+
+                val focusId = focus.nativeId
+                val focusIdx = batch.posts.indexOfFirst { it.nativeId == focusId }
+                val existingParents = curThread.parents.associateBy { it.postKey }.toMutableMap()
+                val existingReplies = curThread.replies.associateBy { it.postKey }.toMutableMap()
+                var nextFocus = focus
+
+                if (focusIdx >= 0) {
+                    for (i in 0 until focusIdx) existingParents[batch.posts[i].postKey] = batch.posts[i]
+                    nextFocus = batch.posts[focusIdx]
+                    for (i in (focusIdx + 1) until batch.posts.size) {
+                        val r = batch.posts[i]
+                        if (r.postKey != curThread.focusKey && !existingParents.containsKey(r.postKey)) {
+                            existingReplies[r.postKey] = r
+                        }
+                    }
+                } else {
+                    // Subsequent scrolled batch on the verified status page: treat new articles as additional replies.
+                    for (p in batch.posts) {
+                        if (p.postKey != curThread.focusKey && !existingParents.containsKey(p.postKey)) {
+                            existingReplies[p.postKey] = p
+                        }
+                    }
+                }
+                _thread.value = curThread.copy(
+                    parents = existingParents.values.toList(),
+                    focus = nextFocus,
+                    replies = existingReplies.values.toList(),
+                    loading = false,
+                )
+            }
         }
     }
 
@@ -575,10 +929,13 @@ class ReedController(
         _xDriftWarning.value = false
         _xOverlayOpen.value = false
         activeXRouteGen++
+        activeXRouteTarget = null
         if (_thread.value?.focus?.network == Network.X) _thread.value = null
         if (_profile.value?.profile?.network == Network.X) _profile.value = null
         scope.launch {
             hydrated.await()
+            repo.clearFeedGaps(Network.X)
+            repo.clearReadingAnchor(FeedFilter.X.name)
             repo.clearNetworkPosts(Network.X)
         }
     }
@@ -594,8 +951,11 @@ class ReedController(
             },
         )
         if (post.network == Network.X) {
+            activeXRouteTarget = XRouteTarget.Thread(statusId = post.nativeId, url = post.url)
             if (openXRoute != null && post.url.isNotBlank()) {
                 activeXRouteGen = openXRoute(post.url)
+            } else {
+                activeXRouteGen++
             }
             return
         }
@@ -630,6 +990,7 @@ class ReedController(
         _thread.value = null
         if (wasX && _profile.value?.profile?.network != Network.X) {
             activeXRouteGen++
+            activeXRouteTarget = null
             onCloseXRoute?.invoke()
         }
     }
@@ -663,8 +1024,11 @@ class ReedController(
             isSelf = author.network == Network.BLUESKY && !selfDid.isNullOrBlank() && author.id == selfDid,
         )
         if (author.network == Network.X) {
+            activeXRouteTarget = XRouteTarget.Profile(handle = handle)
             if (openXRoute != null && handle.isNotBlank()) {
                 activeXRouteGen = openXRoute("https://x.com/$handle")
+            } else {
+                activeXRouteGen++
             }
             return
         }
@@ -712,13 +1076,27 @@ class ReedController(
         )
     }
 
-    fun closeProfile(onCloseXRoute: (() -> Unit)? = null) {
+    fun closeProfile(
+        openXRoute: ((String) -> Int)? = null,
+        onCloseXRoute: (() -> Unit)? = null,
+    ) {
         profileJob?.cancel()
         val wasX = _profile.value?.profile?.network == Network.X
         _profile.value = null
-        if (wasX && _thread.value?.focus?.network != Network.X) {
+        if (wasX) {
+            // R4: Always invalidate the previous X profile route generation & target on close.
             activeXRouteGen++
-            onCloseXRoute?.invoke()
+            activeXRouteTarget = null
+            val underlyingThread = _thread.value?.focus?.takeIf { it.network == Network.X }
+            if (underlyingThread != null && openXRoute != null && underlyingThread.url.isNotBlank()) {
+                activeXRouteTarget = XRouteTarget.Thread(
+                    statusId = underlyingThread.nativeId,
+                    url = underlyingThread.url,
+                )
+                activeXRouteGen = openXRoute(underlyingThread.url)
+            } else {
+                onCloseXRoute?.invoke()
+            }
         }
     }
 
@@ -812,8 +1190,9 @@ class ReedController(
     fun toggleSaved(post: Post) {
         scope.launch {
             hydrated.await()
-            val nowSaved = repo.toggleSaved(post)
-            layerSync.pushSaved(post, nowSaved)
+            val nowMs = System.currentTimeMillis()
+            val nowSaved = repo.toggleSaved(post, nowMs = nowMs)
+            layerSync.pushSaved(post, nowSaved, nowMs = nowMs)
             _statusMessage.value = if (nowSaved) "Saved to Reed" else "Removed from Saved"
             if (nowSaved) {
                 val stillUrls = post.media.filter { !it.isVideo }.map { it.url }

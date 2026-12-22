@@ -13,6 +13,8 @@ object Keys {
     const val COLL_FEEDPREF = "pods.feedpref"
     const val COLL_DEFAULTS = "pods.defaults"
     const val ID_GLOBAL_DEFAULTS = "global"
+    const val COLL_TASTE = "pods.taste"
+    const val ID_TASTE_PROFILE = "profile"
 
     fun epColl(feedId: String): String = "antennapod.ep.$feedId"
 

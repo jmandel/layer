@@ -224,6 +224,40 @@ class ShowDefaultsAndPrefsTest {
         assertNull(parsed.keepCount)
         assertNull(parsed.removeAds)
         assertNull(parsed.playbackSpeed)
+        assertNull(parsed.autoTranscribe)
         assertEquals(2, parsed.customCount)
+    }
+
+    @Test
+    fun autoTranscribeNullableOverrideSurvivesSyncAndTasteProfileResetTombstoneWins() {
+        // Explicit false override survives even when global autoTranscribe = true
+        val defaultsOn = ShowDefaults(autoTranscribe = true)
+        val explicitOff = FeedPrefs(feedId = "f1", autoTranscribe = false)
+        val inherited = FeedPrefs(feedId = "f2", autoTranscribe = null)
+        assertFalse(explicitOff.resolve(defaultsOn).autoTranscribe)
+        assertTrue(inherited.resolve(defaultsOn).autoTranscribe)
+        assertEquals(1, explicitOff.customCount)
+
+        // Reset tombstone on TasteProfile prevents older remote text from resurrecting deleted profile
+        val localReset = TasteProfile(
+            manualText = "",
+            learnedText = "",
+            updatedAt = 5000L,
+            resetAt = 5000L,
+            manualUpdatedAt = 5000L,
+            learnedUpdatedAt = 5000L,
+        )
+        val staleRemote = JSONObject()
+            .put("schema", 1)
+            .put("manualText", "Old rule")
+            .put("learnedText", "Old learned")
+            .put("manualUpdatedAt", 3000L)
+            .put("learnedUpdatedAt", 3000L)
+            .put("resetAt", 0L)
+        val merged = PrefsSyncMerge.mergeTasteProfile(localReset, staleRemote)
+        assertEquals("", merged.merged.manualText)
+        assertEquals("", merged.merged.learnedText)
+        assertEquals(5000L, merged.merged.resetAt)
+        assertNotNull(merged.toLayer)
     }
 }

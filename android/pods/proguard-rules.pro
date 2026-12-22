@@ -11,6 +11,9 @@
 -keep class dev.mandel.layer.pods.download.PredictiveCacheWorker {
     public <init>(android.content.Context, androidx.work.WorkerParameters);
 }
+-keep class dev.mandel.layer.pods.transcript.AutoTranscribeWorker {
+    public <init>(android.content.Context, androidx.work.WorkerParameters);
+}
 
 # Manifest components & widgets (explicit safeguard alongside AAPT2 generated rules).
 -keep class dev.mandel.layer.pods.PodsApp { *; }

@@ -160,6 +160,17 @@ data class Profile(
     val availability: Availability = Availability.READY,
 )
 
+data class TranscriptionCapability(
+    val modelId: String,
+    val revision: String,
+    val label: String,
+    val languages: Set<String>,
+    val availability: Availability,
+    val estimatedDownloadBytes: Long,
+    val segmentTimestamps: Boolean = true,
+    val wordTimestamps: Boolean = false,
+)
+
 data class Capabilities(
     val protocolVersion: Int,
     val models: List<ModelInfo>,
@@ -167,6 +178,7 @@ data class Capabilities(
     val defaults: Map<Tier, String>,
     val localGranted: Boolean,
     val cloudGranted: Boolean,
+    val transcription: List<TranscriptionCapability> = emptyList(),
 )
 
 data class Route(
@@ -210,7 +222,9 @@ sealed interface InferenceEvent {
  * Binary attachments travel out-of-band in the `ParcelFileDescriptor[]` array on AIDL `submit`.
  */
 object InferenceWire {
-    const val PROTOCOL_VERSION = 1
+    const val PROTOCOL_VERSION = 2
+    const val MIN_PROTOCOL_VERSION = 1
+    const val TRANSCRIPTION_PROTOCOL_VERSION = 2
 
     const val KEY_TYPE = "t"
     const val KEY_JSON = "j"
@@ -351,6 +365,21 @@ object InferenceWire {
         val defaults = JSONObject().apply {
             for ((tier, id) in caps.defaults) put(tier.wire, id)
         }
+        val transcription = JSONArray().apply {
+            for (t in caps.transcription) {
+                put(
+                    JSONObject()
+                        .put("modelId", t.modelId)
+                        .put("revision", t.revision)
+                        .put("label", t.label)
+                        .put("languages", JSONArray(t.languages.toList()))
+                        .put("availability", t.availability.wire)
+                        .put("estimatedDownloadBytes", t.estimatedDownloadBytes)
+                        .put("segmentTimestamps", t.segmentTimestamps)
+                        .put("wordTimestamps", t.wordTimestamps),
+                )
+            }
+        }
         return JSONObject()
             .put("protocolVersion", caps.protocolVersion)
             .put("models", models)
@@ -358,6 +387,7 @@ object InferenceWire {
             .put("defaults", defaults)
             .put("localGranted", caps.localGranted)
             .put("cloudGranted", caps.cloudGranted)
+            .put("transcription", transcription)
             .toString()
     }
 
@@ -411,13 +441,42 @@ object InferenceWire {
             val v = defObj.optString(tier.wire)
             if (v.isNotBlank()) defaults[tier] = v
         }
+        val transcriptionArr = root.optJSONArray("transcription") ?: JSONArray()
+        val transcription = buildList {
+            for (i in 0 until transcriptionArr.length()) {
+                val o = transcriptionArr.getJSONObject(i)
+                val langsArr = o.optJSONArray("languages")
+                val langs = LinkedHashSet<String>()
+                if (langsArr != null) {
+                    for (j in 0 until langsArr.length()) {
+                        val lang = langsArr.optString(j)
+                        if (lang.isNotBlank()) langs += lang
+                    }
+                }
+                val modelId = o.optString("modelId")
+                if (modelId.isBlank()) continue
+                add(
+                    TranscriptionCapability(
+                        modelId = modelId,
+                        revision = o.optString("revision", "r1"),
+                        label = o.optString("label").ifBlank { modelId },
+                        languages = if (langs.isEmpty()) setOf("en") else langs,
+                        availability = Availability.fromWire(o.optString("availability")),
+                        estimatedDownloadBytes = o.optLong("estimatedDownloadBytes", 0L).coerceAtLeast(0L),
+                        segmentTimestamps = o.optBoolean("segmentTimestamps", true),
+                        wordTimestamps = o.optBoolean("wordTimestamps", false),
+                    ),
+                )
+            }
+        }
         return Capabilities(
-            protocolVersion = root.optInt("protocolVersion", PROTOCOL_VERSION),
+            protocolVersion = root.optInt("protocolVersion", MIN_PROTOCOL_VERSION),
             models = models,
             profiles = profiles,
             defaults = defaults,
             localGranted = root.optBoolean("localGranted", false),
             cloudGranted = root.optBoolean("cloudGranted", false),
+            transcription = transcription,
         )
     }
 

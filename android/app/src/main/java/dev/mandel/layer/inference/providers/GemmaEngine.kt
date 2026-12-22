@@ -21,6 +21,7 @@ import dev.mandel.layer.client.inference.Provider
 import dev.mandel.layer.client.inference.Route
 import dev.mandel.layer.client.inference.Usage
 import dev.mandel.layer.inference.ModelCatalog
+import dev.mandel.layer.inference.withImmediateCancelHook
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -63,6 +64,9 @@ class GemmaEngine(context: Context) {
     @Volatile
     var lastUsedAtMs: Long = 0L
         private set
+
+    val isLoaded: Boolean
+        get() = engine != null
 
     fun generate(
         modelId: String,
@@ -180,30 +184,28 @@ class GemmaEngine(context: Context) {
                 }
             }
 
-            val cancelHandle = coroutineContext[Job]?.invokeOnCompletion { cause ->
-                if (cause != null) {
+            try {
+                withImmediateCancelHook(onCancel = {
                     synchronized(convLock) {
                         cancelConversationLocked(conv)
                     }
-                }
-            }
+                }) {
+                    conv.sendMessageStream(
+                        contents = Contents.of(contentList),
+                        callback = callback,
+                        maxOutputToken = maxOutputTokens.coerceAtLeast(1),
+                    )
+                    streamStarted = true
 
-            try {
-                conv.sendMessageStream(
-                    contents = Contents.of(contentList),
-                    callback = callback,
-                    maxOutputToken = maxOutputTokens.coerceAtLeast(1),
-                )
-                streamStarted = true
+                    for (chunk in deltaChannel) {
+                        emittedChars += chunk.length
+                        send(InferenceEvent.Delta(chunk))
+                    }
 
-                for (chunk in deltaChannel) {
-                    emittedChars += chunk.length
-                    send(InferenceEvent.Delta(chunk))
-                }
-
-                val err = terminal.await()
-                if (err != null) {
-                    throw err
+                    val err = terminal.await()
+                    if (err != null) {
+                        throw err
+                    }
                 }
 
                 lastUsedAtMs = System.currentTimeMillis()
@@ -230,7 +232,6 @@ class GemmaEngine(context: Context) {
                     ),
                 )
             } finally {
-                cancelHandle?.dispose()
                 if (streamStarted && !terminal.isCompleted) {
                     synchronized(convLock) {
                         cancelConversationLocked(conv)

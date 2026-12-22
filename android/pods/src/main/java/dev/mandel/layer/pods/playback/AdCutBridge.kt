@@ -9,6 +9,7 @@ import dev.mandel.layer.pods.model.AdCutSegment
 import dev.mandel.layer.pods.model.EffectiveFeedPrefs
 import dev.mandel.layer.pods.model.Episode
 import dev.mandel.layer.pods.model.Feed
+import org.json.JSONObject
 import java.io.File
 
 /**
@@ -20,15 +21,41 @@ data class AdCutPlan(
     val programmeDurationMs: Long = 0L,
     val editMapJson: String? = null,
 ) {
-    val totalCutMs: Long get() = cuts.sumOf { (it.endMs - it.startMs).coerceAtLeast(0L) }
+    /** Sorted, merged, non-empty `[startMs, endMs)` cut intervals (tolerant of unsorted/overlapping/inverted inputs). */
+    private val normalizedCuts: List<Pair<Long, Long>> by lazy {
+        if (cuts.isEmpty()) return@lazy emptyList()
+        val valid = cuts.mapNotNull { c ->
+            val s = c.startMs.coerceAtLeast(0L)
+            val e = c.endMs
+            if (e > s) s to e else null
+        }.sortedWith(compareBy<Pair<Long, Long>> { it.first }.thenBy { it.second })
+        if (valid.isEmpty()) return@lazy emptyList()
+        val merged = ArrayList<Pair<Long, Long>>(valid.size)
+        var curS = valid[0].first
+        var curE = valid[0].second
+        for (i in 1 until valid.size) {
+            val (s, e) = valid[i]
+            if (s <= curE) {
+                if (e > curE) curE = e
+            } else {
+                merged += curS to curE
+                curS = s
+                curE = e
+            }
+        }
+        merged += curS to curE
+        merged
+    }
+
+    val totalCutMs: Long get() = normalizedCuts.sumOf { it.second - it.first }
 
     /** Maps a raw file/stream position (ms) to programme-time position (ms). */
     fun rawToProgrammeMs(rawMs: Long): Long {
-        if (cuts.isEmpty() || rawMs <= 0L) return rawMs.coerceAtLeast(0L)
+        if (normalizedCuts.isEmpty() || rawMs <= 0L) return rawMs.coerceAtLeast(0L)
         var removed = 0L
-        for (c in cuts) {
-            if (rawMs <= c.startMs) break
-            removed += minOf(rawMs, c.endMs) - c.startMs
+        for ((s, e) in normalizedCuts) {
+            if (rawMs <= s) break
+            removed += minOf(rawMs, e) - s
         }
         return (rawMs - removed).coerceAtLeast(0L)
     }
@@ -40,10 +67,10 @@ data class AdCutPlan(
      */
     fun programmeToRawMs(programmeMs: Long): Long {
         var raw = programmeMs.coerceAtLeast(0L)
-        if (cuts.isEmpty()) return raw
-        for (c in cuts) {
-            val cutLen = (c.endMs - c.startMs).coerceAtLeast(0L)
-            if (raw >= c.startMs) {
+        if (normalizedCuts.isEmpty()) return raw
+        for ((s, e) in normalizedCuts) {
+            val cutLen = e - s
+            if (raw >= s) {
                 raw += cutLen
             } else {
                 break
@@ -54,10 +81,141 @@ data class AdCutPlan(
 
     /** Returns the cut segment containing [rawMs], or null if [rawMs] is inside programme audio. */
     fun cutAtRaw(rawMs: Long): AdCutSegment? =
-        cuts.firstOrNull { rawMs >= it.startMs && rawMs < it.endMs - 200L }
+        cuts.firstOrNull { it.endMs > it.startMs && rawMs >= it.startMs && rawMs < it.endMs - 200L }
+
+    /** True when the entire raw interval `[rawStartMs, rawEndMs)` lies inside active cuts. */
+    fun isWhollyCut(rawStartMs: Long, rawEndMs: Long): Boolean {
+        if (normalizedCuts.isEmpty()) return false
+        val end = maxOf(rawStartMs, rawEndMs)
+        if (end == rawStartMs) {
+            // Zero-length point cue: half-open [s, e) so a cue at c.endMs stays visible.
+            return normalizedCuts.any { (s, e) -> rawStartMs >= s && rawStartMs < e }
+        }
+        return normalizedCuts.any { (s, e) -> rawStartMs >= s && end <= e }
+    }
+
+    /** True when the raw interval `[rawStartMs, rawEndMs)` intersects any active cut. */
+    fun intersectsCut(rawStartMs: Long, rawEndMs: Long): Boolean {
+        if (normalizedCuts.isEmpty()) return false
+        val end = maxOf(rawStartMs + 1L, rawEndMs)
+        return normalizedCuts.any { (s, e) -> rawStartMs < e && end > s }
+    }
+
+    /**
+     * Subtracts active cuts from a raw interval `[rawStartMs, rawEndMs)`, returning 0..N
+     * non-empty surviving raw programme sub-intervals in ascending order.
+     */
+    fun clipRawInterval(rawStartMs: Long, rawEndMs: Long): List<Pair<Long, Long>> {
+        val end = maxOf(rawStartMs, rawEndMs)
+        if (end <= rawStartMs) {
+            return if (normalizedCuts.any { (s, e) -> rawStartMs >= s && rawStartMs < e }) emptyList() else listOf(rawStartMs to rawStartMs)
+        }
+        if (normalizedCuts.isEmpty()) return listOf(rawStartMs to end)
+        val out = mutableListOf<Pair<Long, Long>>()
+        var cursor = rawStartMs
+        for ((s, e) in normalizedCuts) {
+            if (e <= cursor) continue
+            if (s >= end) break
+            if (s > cursor) {
+                out += cursor to minOf(s, end)
+            }
+            cursor = maxOf(cursor, e)
+            if (cursor >= end) break
+        }
+        if (cursor < end) {
+            out += cursor to end
+        }
+        return out
+    }
 
     companion object {
         val EMPTY = AdCutPlan()
+
+        private const val LOCAL_ENVELOPE_SOURCE = "local"
+
+        /**
+         * Wraps a settled [EditMap] JSON string with the exact `(fileLength, fileMtime)` fingerprint
+         * of [file] so local playback never applies an untied stream map or a map from a different file.
+         */
+        fun bindEditMapJsonToFile(rawEditMapJson: String, file: File): String {
+            val inner = extractRawEditMapJson(rawEditMapJson) ?: rawEditMapJson
+            val obj = JSONObject()
+            obj.put("v", 2)
+            obj.put("source", LOCAL_ENVELOPE_SOURCE)
+            obj.put("fileLength", file.length())
+            obj.put("fileMtime", file.lastModified())
+            obj.put("editMap", JSONObject(inner))
+            return obj.toString()
+        }
+
+        /**
+         * Returns the inner raw `EditMap` JSON from either a raw `EditMap` payload or a local-file
+         * envelope (`{"v":2,"source":"local","fileLength":...,"fileMtime":...,"editMap":{...}}`).
+         */
+        fun extractRawEditMapJson(editMapJson: String?): String? {
+            if (editMapJson.isNullOrBlank()) return null
+            val trimmed = editMapJson.trim()
+            if (!trimmed.startsWith("{")) return null
+            return runCatching {
+                val obj = JSONObject(trimmed)
+                val nested = obj.optJSONObject("editMap")
+                if (nested != null) nested.toString() else trimmed
+            }.getOrElse { trimmed }
+        }
+
+        /**
+         * Extracts a final [dev.mandel.antennapod.adcut.EditMap] ONLY if [editMapJson] is explicitly
+         * bound to [file]'s exact `(length, lastModified)` and marked `isFinal == true`.
+         * Returns `null` for untied stream maps, partial maps, or maps belonging to a different file.
+         */
+        fun extractVerifiedLocalEditMap(
+            editMapJson: String?,
+            file: File,
+        ): dev.mandel.antennapod.adcut.EditMap? {
+            if (editMapJson.isNullOrBlank() || !file.exists() || file.length() <= 0L) return null
+            return runCatching {
+                val obj = JSONObject(editMapJson.trim())
+                if (obj.optString("source") != LOCAL_ENVELOPE_SOURCE) return null
+                val len = obj.optLong("fileLength", -1L)
+                val mtime = obj.optLong("fileMtime", Long.MIN_VALUE)
+                if (len != file.length() || mtime != file.lastModified()) return null
+                val nested = obj.optJSONObject("editMap") ?: return null
+                val map = dev.mandel.antennapod.adcut.EditMap.fromJson(nested.toString())
+                if (map.isFinal) map else null
+            }.getOrNull()
+        }
+
+        /** True when [editMapJson] is a local-file-bound envelope (vs an untied stream map). */
+        fun isLocalBoundEditMapJson(editMapJson: String?): Boolean {
+            if (editMapJson.isNullOrBlank()) return false
+            return runCatching {
+                val obj = JSONObject(editMapJson.trim())
+                obj.optString("source") == LOCAL_ENVELOPE_SOURCE && obj.has("editMap")
+            }.getOrDefault(false)
+        }
+
+        /** Parses a persisted `edit_map_json` string (raw or local-file-bound) into a pure [AdCutPlan]. */
+        fun fromEditMapJson(editMapJson: String?, rawDurationMs: Long = 0L): AdCutPlan {
+            val rawJson = extractRawEditMapJson(editMapJson) ?: return EMPTY
+            return runCatching {
+                val map = dev.mandel.antennapod.adcut.EditMap.fromJson(rawJson)
+                val cuts = map.activeSpans.map { span ->
+                    AdCutSegment(
+                        startMs = span.startMs(),
+                        endMs = span.endMs(),
+                        label = span.rule ?: "Ad",
+                        confidence = if (span.provisional) 0.7f else 1.0f,
+                    )
+                }
+                val progDur = if (rawDurationMs > 0L) map.virtualDurationMs(rawDurationMs) else 0L
+                AdCutPlan(
+                    cuts = cuts,
+                    rawDurationMs = rawDurationMs,
+                    programmeDurationMs = progDur,
+                    editMapJson = editMapJson,
+                )
+            }.getOrDefault(EMPTY)
+        }
     }
 }
 

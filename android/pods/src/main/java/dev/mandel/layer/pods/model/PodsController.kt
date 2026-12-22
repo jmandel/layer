@@ -24,6 +24,9 @@ interface PodsController {
     val sleepTimerPresets: StateFlow<List<Int>>
     val showDefaults: StateFlow<ShowDefaults>
     val showDefaultsSummary: StateFlow<ShowDefaultsSummary>
+    val tasteProfileState: StateFlow<TasteProfileUi>
+    val episodeAiScores: StateFlow<Map<String, EpisodeAiScore>>
+    val autoTranscribeBlockedReason: StateFlow<String?>
 
     /** Synchronous, lock-free Frame-0 peek for ShowPage (never touches SQLite). */
     fun peekShow(feedId: String): ShowDetailState?
@@ -31,6 +34,8 @@ interface PodsController {
     fun peekEpisode(feedId: String, episodeId: String): EpisodeDetailState?
     fun observeShow(feedId: String): Flow<ShowDetailState?>
     fun observeEpisode(feedId: String, episodeId: String): Flow<EpisodeDetailState?>
+    /** Per-episode reactive transcript & quote state (strictly isolated from Home/Show state). */
+    fun observeEpisodeTranscript(feedId: String, episodeId: String): Flow<EpisodeTranscriptUi>
     fun getEpisodeChapters(feedId: String, episodeId: String): List<Chapter>
     fun observeSearch(query: Flow<String>, filters: Flow<Set<SearchFilter>>): Flow<SearchResults>
 
@@ -154,6 +159,51 @@ interface PodsController {
     fun getLibraryExportStats(): LibraryExportStats = LibraryExportStats()
     fun exportLibrary(options: LibraryExportOptions, onResult: (Result<LibraryExportResult>) -> Unit) {}
     fun importLibrary(rawContent: String, onResult: (Result<LibraryImportResult>) -> Unit) {}
+
+    // Transcripts, Quotes & Overnight Charging Auto-Transcribe (Phase 2)
+    fun startTranscription(
+        feedId: String,
+        episodeId: String,
+        preferredSourceUrl: String? = null,
+        forceOnDevice: Boolean = false,
+    ) {}
+    fun pauseTranscription(feedId: String, episodeId: String) {}
+    fun cancelTranscription(feedId: String, episodeId: String) {}
+    fun deleteTranscript(feedId: String, episodeId: String) {}
+    fun reprioritizeTranscription(feedId: String, episodeId: String, rawAnchorMs: Long) {}
+    fun saveQuote(
+        feedId: String,
+        episodeId: String,
+        body: String,
+        startMs: Long? = null,
+        endMs: Long? = null,
+        displayMs: Long? = null,
+    ): EpisodeQuote? = null
+    fun deleteQuote(quoteId: String) {}
+    fun restoreQuote(quoteId: String) {}
+    fun recordQuoteCopy(feedId: String, episodeId: String) {}
+    fun setGlobalAutoTranscribe(enabled: Boolean) {}
+    fun setFeedAutoTranscribe(feedId: String, enabled: Boolean?) {}
+    fun openLayerAiSettingsIntent(): Intent = Intent()
+
+    // Inspectable Taste Memory & Optional Batched Recommendations (Phase 2)
+    fun saveTasteProfile(manualText: String, learnedText: String) {}
+    fun acceptTasteProposal(editedLearnedText: String? = null) {}
+    fun discardTasteProposal() {}
+    fun resetLearnedTaste() {}
+    /** Resets both manual and learned sections and returns the previous profile for Undo. */
+    fun resetAllTaste(): TasteProfile? = null
+    fun restoreTasteProfile(snapshot: TasteProfile) {}
+    fun setCloudRecommendationsEnabled(enabled: Boolean) {}
+    fun setIncludeTranscriptExcerpts(enabled: Boolean) {}
+    fun approveCloudRoute(routeKey: String) {}
+    fun isCurrentCloudRouteApproved(): Boolean = false
+    suspend fun previewTasteProfileUpdate(useLocalOnly: Boolean = false): TastePayloadPreview? = null
+    suspend fun previewTasteRecommendations(useLocalOnly: Boolean = false): TastePayloadPreview? = null
+    fun generateTasteUpdate(useLocalOnly: Boolean = false) {}
+    fun refreshTasteRecommendations(useLocalOnly: Boolean = false) {}
+    fun applyPendingTasteRanking() {}
+    fun refreshTasteRouteInfo() {}
 
     // Layer Sync & Trash
     fun requestLayerAccess()

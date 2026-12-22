@@ -4,6 +4,18 @@ import android.content.Context
 import dev.mandel.layer.client.inference.InputModality
 import java.io.File
 
+enum class ModelKind {
+    GENERATION,
+    TRANSCRIPTION,
+}
+
+data class ModelAsset(
+    val fileName: String,
+    val url: String,
+    val sizeBytes: Long,
+    val sha256: String,
+)
+
 data class LocalModelSpec(
     val id: String,
     val label: String,
@@ -13,15 +25,70 @@ data class LocalModelSpec(
     val sha256: String,
     val inputs: Set<InputModality>,
     val contextTokens: Int,
-)
+    val kind: ModelKind = ModelKind.GENERATION,
+    val revision: String = "r1",
+    val languages: Set<String> = emptySet(),
+    val assets: List<ModelAsset> = emptyList(),
+    val attribution: String? = null,
+    val segmentTimestamps: Boolean = false,
+    val wordTimestamps: Boolean = false,
+) {
+    val isMultiFile: Boolean
+        get() = assets.isNotEmpty()
+}
 
 /**
- * Pinned catalog of verified local Gemma 4 `.litertlm` models stored once in Layer's
+ * Pinned catalog of verified local on-device models stored once in Layer's
  * `noBackupFilesDir/inference/models/` directory and shared across all approved Layer apps.
+ *
+ * - [LOCAL_MODELS] lists local generation models (Gemma 4 `.litertlm`) for backward compatibility.
+ * - [ASR_MODELS] lists local speech transcription models (Parakeet TDT 0.6B v2 int8 + Silero VAD).
+ * - [ALL_MODELS] combines both for download management and storage accounting.
  */
 object ModelCatalog {
     const val GEMMA_4_E2B_ID = "gemma-4-e2b"
     const val GEMMA_4_E4B_ID = "gemma-4-e4b"
+    const val PARAKEET_TDT_V2_ID = "parakeet-tdt-0.6b-v2-int8"
+    const val PARAKEET_TDT_V2_REVISION = "r1"
+
+    const val ASSET_ENCODER = "encoder.int8.onnx"
+    const val ASSET_DECODER = "decoder.int8.onnx"
+    const val ASSET_JOINER = "joiner.int8.onnx"
+    const val ASSET_TOKENS = "tokens.txt"
+    const val ASSET_SILERO_VAD = "silero_vad.onnx"
+
+    private val PARAKEET_ASSETS: List<ModelAsset> = listOf(
+        ModelAsset(
+            fileName = ASSET_ENCODER,
+            url = "https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8/resolve/main/encoder.int8.onnx",
+            sizeBytes = 652_282_309L,
+            sha256 = "92a10bd9c23936ea0566c29f963bc57c2a5df4261b6a8921c39abea66557ca8b",
+        ),
+        ModelAsset(
+            fileName = ASSET_DECODER,
+            url = "https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8/resolve/main/decoder.int8.onnx",
+            sizeBytes = 7_257_753L,
+            sha256 = "4d097bae3bac5c96018d5293ba39f1b657296102b142affda40378f38b020f41",
+        ),
+        ModelAsset(
+            fileName = ASSET_JOINER,
+            url = "https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8/resolve/main/joiner.int8.onnx",
+            sizeBytes = 1_739_080L,
+            sha256 = "77a29f3e5ac7d37074e0af465391b80f314015d5b97f0f90c6c7767f1d56f428",
+        ),
+        ModelAsset(
+            fileName = ASSET_TOKENS,
+            url = "https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8/resolve/main/tokens.txt",
+            sizeBytes = 9_384L,
+            sha256 = "ec182b70dd42113aff6c5372c75cac58c952443eb22322f57bbd7f53977d497d",
+        ),
+        ModelAsset(
+            fileName = ASSET_SILERO_VAD,
+            url = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx",
+            sizeBytes = 643_854L,
+            sha256 = "9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6",
+        ),
+    )
 
     val LOCAL_MODELS: List<LocalModelSpec> = listOf(
         LocalModelSpec(
@@ -33,6 +100,7 @@ object ModelCatalog {
             sha256 = "3bbd6af6e175fec302cf1a0ebbbf13a0dd15a446215e20abec980042d9f27415",
             inputs = setOf(InputModality.TEXT, InputModality.IMAGE),
             contextTokens = 4096,
+            kind = ModelKind.GENERATION,
         ),
         LocalModelSpec(
             id = GEMMA_4_E4B_ID,
@@ -43,10 +111,39 @@ object ModelCatalog {
             sha256 = "5fe10535721076d52470ace26f54952b1648fbbaf5e56f707e5432a74dc5bd1d",
             inputs = setOf(InputModality.TEXT, InputModality.IMAGE),
             contextTokens = 4096,
+            kind = ModelKind.GENERATION,
         ),
     )
 
-    fun byId(id: String): LocalModelSpec? = LOCAL_MODELS.firstOrNull { it.id == id }
+    val ASR_MODELS: List<LocalModelSpec> = listOf(
+        LocalModelSpec(
+            id = PARAKEET_TDT_V2_ID,
+            label = "Parakeet TDT 0.6B v2",
+            subtitle = "On device · English · Timestamped text · 662 MB",
+            downloadUrl = PARAKEET_ASSETS.first().url,
+            expectedBytes = PARAKEET_ASSETS.sumOf { it.sizeBytes },
+            sha256 = PARAKEET_ASSETS.first().sha256,
+            inputs = setOf(InputModality.AUDIO),
+            contextTokens = 0,
+            kind = ModelKind.TRANSCRIPTION,
+            revision = PARAKEET_TDT_V2_REVISION,
+            languages = setOf("en"),
+            assets = PARAKEET_ASSETS,
+            attribution = "Weights: NVIDIA Parakeet TDT 0.6B v2 (CC BY 4.0). ONNX export & Silero VAD runtime: Sherpa-ONNX (Apache 2.0).",
+            segmentTimestamps = true,
+            wordTimestamps = true,
+        ),
+    )
+
+    val ALL_MODELS: List<LocalModelSpec> = LOCAL_MODELS + ASR_MODELS
+
+    fun byId(id: String): LocalModelSpec? = ALL_MODELS.firstOrNull { it.id == id }
+
+    fun gemmaById(id: String): LocalModelSpec? = LOCAL_MODELS.firstOrNull { it.id == id }
+
+    fun asrById(id: String): LocalModelSpec? = ASR_MODELS.firstOrNull { it.id == id }
+
+    fun isAsrModel(id: String): Boolean = asrById(id) != null
 
     fun modelsRoot(context: Context): File = File(context.noBackupFilesDir, "inference/models").apply { mkdirs() }
 
@@ -57,12 +154,60 @@ object ModelCatalog {
     fun installedFile(context: Context, modelId: String): File =
         File(File(modelsRoot(context), modelId), "model.litertlm")
 
+    fun installedDir(context: Context, modelId: String): File {
+        val spec = byId(modelId)
+        return if (spec != null && spec.isMultiFile) {
+            File(File(modelsRoot(context), modelId), spec.revision)
+        } else {
+            File(modelsRoot(context), modelId)
+        }
+    }
+
+    fun installedAssetFile(context: Context, modelId: String, fileName: String): File =
+        File(installedDir(context, modelId), fileName)
+
+    fun readyMarker(context: Context, modelId: String): File =
+        File(installedDir(context, modelId), "READY")
+
     fun partFile(context: Context, modelId: String): File =
         File(downloadsRoot(context), "$modelId.part")
 
+    fun stagingDir(context: Context, modelId: String): File =
+        File(downloadsRoot(context), "$modelId.staging")
+
     fun isInstalled(context: Context, modelId: String): Boolean {
         val spec = byId(modelId) ?: return false
-        val f = installedFile(context, modelId)
-        return f.exists() && f.length() == spec.expectedBytes
+        return if (spec.isMultiFile) {
+            val marker = readyMarker(context, modelId)
+            if (!marker.exists()) return false
+            spec.assets.all { asset ->
+                val f = installedAssetFile(context, modelId, asset.fileName)
+                f.exists() && f.length() == asset.sizeBytes
+            }
+        } else {
+            val f = installedFile(context, modelId)
+            f.exists() && f.length() == spec.expectedBytes
+        }
+    }
+
+    /** Total bytes on disk for [modelId], including installed files and any partial/staged download. */
+    fun diskUsageBytes(context: Context, modelId: String): Long {
+        val spec = byId(modelId) ?: return 0L
+        return if (spec.isMultiFile) {
+            dirSizeBytes(File(modelsRoot(context), modelId)) + dirSizeBytes(stagingDir(context, modelId))
+        } else {
+            val f = installedFile(context, modelId)
+            val part = partFile(context, modelId)
+            (if (f.exists()) f.length() else 0L) + (if (part.exists()) part.length() else 0L)
+        }
+    }
+
+    fun totalDiskUsageBytes(context: Context): Long =
+        ALL_MODELS.sumOf { diskUsageBytes(context, it.id) }
+
+    internal fun dirSizeBytes(dir: File): Long {
+        if (!dir.exists()) return 0L
+        if (dir.isFile) return dir.length()
+        return dir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
     }
 }
