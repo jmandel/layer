@@ -38,16 +38,15 @@ object Tools {
         ),
         def(
             "linux",
-            """Runs a bash script as root in this chat's own Debian machine, and returns its output. For real software: Python with pandas, ffmpeg, git,
-            compilers, a scriptable browser, anything apt or pip can install. Private to the chat and kept between calls. It can't see the phone or
-            its files; use linux_copy. Output is cut at 12,000 characters.""",
+            """Runs a bash script as root in Debian, and returns its output. For real software: Python with pandas, ffmpeg, git, compilers, a scriptable
+            browser, anything apt or pip can install. Starts in this chat's own folder; the machine is shared with your other chats, and what's
+            installed stays. It can't see the phone or its files; use linux_copy. Output is cut at 12,000 characters.""",
             ABOUT, P("command", "string", "The script."), P("seconds", "integer", "Time limit. 60 if left out, 3600 at most.", false),
         ),
         def(
-            "linux_copy", "Copies a file between the phone and Linux. Write the Linux side as linux:/path.",
-            P("from", "string", "The file. Like: /sdcard/Download/a.pdf"), P("to", "string", "Where to. Like: linux:/work/a.pdf"),
+            "linux_copy", "Copies a file between the phone and Linux. Write the Linux side as linux:name, or linux:/full/path.",
+            P("from", "string", "The file. Like: /sdcard/Download/a.pdf"), P("to", "string", "Where to. Like: linux:a.pdf"),
         ),
-        def("linux_keep", "Makes what you installed in Linux part of every later chat's. For tools worth having every time.", ABOUT),
         def(
             "open", """Opens an app or a link on your own hidden screen, and returns what's on it: numbered controls you can use, and plain text. Numbers
             change with every step, so use the latest. When you're sure of several steps, such as filling in a form, call them together.""",
@@ -78,7 +77,7 @@ object Tools {
     /** What the owner can turn off in a chat. */
     enum class Group(val label: String, val about: String, val tools: Set<String>) {
         COMMANDS("Commands", "Settings, files, data, scripts and web pages", setOf("shell", "js")),
-        LINUX("Linux", "Python, documents, media, code and a scriptable browser, on a private machine", setOf("linux", "linux_copy", "linux_keep")),
+        LINUX("Linux", "Python, documents, media, code and a scriptable browser", setOf("linux", "linux_copy")),
         SCREENS("App screens", "Opening and using apps on a hidden screen", setOf("open", "tap", "type", "scroll", "back", "see", "look", "wait")),
         MEMORY("Memory", "Saving facts about you and new skills", setOf("save_skill", "note")),
     }
@@ -123,8 +122,7 @@ object Tools {
             "look" -> "Look at the screen"
             "wait" -> "Wait ${number(a, "seconds") ?: ""} s"
             "linux" -> partial(a, "about").ifEmpty { "Working in Linux" }
-            "linux_copy" -> partial(a, "to").let { to -> "Copy ${partial(a, "from").substringAfterLast('/')} ${if (to.startsWith("linux:")) "into Linux" else "to the phone"}" }
-            "linux_keep" -> partial(a, "about").ifEmpty { "Keep this for later chats" }
+            "linux_copy" -> partial(a, "to").let { to -> "Copy ${partial(a, "from").substringAfterLast('/').removePrefix("linux:")} ${if (to.startsWith("linux:")) "into Linux" else "to the phone"}" }
             "apps" -> partial(a, "query").let { if (it.isEmpty()) "List the apps" else "Find the app “${it.take(40)}”" }
             "skill" -> "Read the ${partial(a, "name").replace('-', ' ')} guide"
             "save_skill" -> "Learn: ${partial(a, "name").replace('-', ' ')}"

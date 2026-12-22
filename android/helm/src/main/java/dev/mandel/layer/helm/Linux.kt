@@ -18,18 +18,27 @@ import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.io.IOException
 
-/** The phone's Linux, which Layer keeps. Each chat has a fork of its own, named after it. */
+/** The phone's Linux, which Layer keeps. Every chat works in the same one, in a folder of its own. */
 class Linux(ctx: Context) {
     private val app = ctx.applicationContext
     private val lock = Mutex()
     @Volatile private var service: ILayerLinux? = null
     @Volatile private var bound: ServiceConnection? = null
 
-    /** Whether there's a Linux to offer. */
-    val ready = MutableStateFlow(false)
+    enum class State { NONE, NOT_ALLOWED, SETTING_UP, READY }
+
+    val state = MutableStateFlow(State.NONE)
+    val ready get() = state.value == State.READY
 
     suspend fun refresh() {
-        ready.value = runCatching { connect().state() == ILayerLinux.READY }.getOrDefault(false)
+        state.value = when (runCatching { ask { it.state() } }.getOrNull()) {
+            ILayerLinux.READY -> State.READY
+            ILayerLinux.SETTING_UP -> State.SETTING_UP
+            ILayerLinux.NOT_ALLOWED -> State.NOT_ALLOWED
+            else -> State.NONE
+        }
+        // Its first start puts the tools in. Any command begins that.
+        if (state.value == State.SETTING_UP) runCatching { run("setup", "true", 1).close() }
     }
 
     private suspend fun connect(): ILayerLinux = lock.withLock {
@@ -51,22 +60,25 @@ class Linux(ctx: Context) {
     suspend fun run(chat: String, script: String, seconds: Int): ParcelFileDescriptor = ask { it.run(chat, chat, script, seconds) }
     suspend fun stop(chat: String) { runCatching { if (service != null) ask { it.stop(chat) } } }
 
-    suspend fun put(chat: String, from: File, path: String) {
-        val r = ask { s -> ParcelFileDescriptor.open(from, ParcelFileDescriptor.MODE_READ_ONLY).use { s.put(chat, path, it, from.length()) } }
-        if (r.isNotEmpty()) throw IOException(r)
-    }
+    /** [path] as given, or in the chat's folder. */
+    private fun at(chat: String, path: String) = if (path.startsWith("/")) path else "/work/$chat/$path"
+
+    suspend fun put(chat: String, from: File, path: String) = put(chat, ParcelFileDescriptor.open(from, ParcelFileDescriptor.MODE_READ_ONLY), from.length(), path)
 
     suspend fun put(chat: String, from: ParcelFileDescriptor, size: Long, path: String) {
-        val r = from.use { fd -> ask { it.put(chat, path, fd, size) } }
+        val r = from.use { fd -> ask { it.put(at(chat, path), fd, size) } }
         if (r.isNotEmpty()) throw IOException(r)
     }
 
-    suspend fun get(chat: String, path: String): ParcelFileDescriptor = ask { it.get(chat, path) } ?: throw IOException("there's no $path in Linux")
+    suspend fun get(chat: String, path: String): ParcelFileDescriptor = ask { it.get(at(chat, path)) } ?: throw IOException("there's no $path in Linux")
 
-    /** Makes what this chat installed part of every later chat's Linux. */
-    suspend fun keep(chat: String) = ask { it.save(chat) }
+    suspend fun reset(): String = runCatching { ask { it.reset() } }.getOrElse { it.message ?: "Layer didn't answer" }
 
-    /** Only when Linux is there: a chat that never used it shouldn't start it. */
-    suspend fun copy(chat: String, to: String) { runCatching { ask { it.copy(chat, to) } } }
-    suspend fun drop(chat: String) { runCatching { ask { it.drop(chat) } } }
+    /** A chat's folder goes with it, and a chat branched off gets a copy. */
+    suspend fun drop(chat: String) = quietly("rm -rf /work/$chat")
+    suspend fun copy(chat: String, to: String) = quietly("cp -a /work/$chat/. .", to)
+
+    private suspend fun quietly(script: String, folder: String = "") {
+        runCatching { ParcelFileDescriptor.AutoCloseInputStream(ask { it.run(folder, folder, script, 60) }).use { it.readBytes() } }
+    }
 }

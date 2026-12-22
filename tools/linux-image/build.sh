@@ -36,7 +36,6 @@ After=local-fs.target
 ExecStart=/opt/layer/agent.py
 Restart=always
 RestartSec=0.1
-# Forks outlive the agent only by accident; they go with it.
 KillMode=control-group
 OOMScoreAdjust=-900
 [Install]
@@ -74,8 +73,6 @@ write layer-setup.service /etc/systemd/system/layer-setup.service
 symlink $w/layer-agent.service /etc/systemd/system/layer-agent.service
 symlink $w/layer-setup.service /etc/systemd/system/layer-setup.service
 mkdir /layers
-mkdir /forks
-mkdir /shared
 rm $w/unattended-upgrades.service
 rm $w/grub-common.service
 rm $w/e2scrub_reap.service

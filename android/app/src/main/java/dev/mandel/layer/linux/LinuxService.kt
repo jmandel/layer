@@ -40,13 +40,11 @@ class LinuxService : Service() {
         }
 
         override fun status(): String = server().status()
-        override fun run(fork: String, run: String, script: String, seconds: Int): ParcelFileDescriptor = server().run(fork, run, script, seconds)
+        override fun run(folder: String, run: String, script: String, seconds: Int): ParcelFileDescriptor = server().run(folder, run, script, seconds)
         override fun stop(run: String) = server().stop(run)
-        override fun put(fork: String, path: String, data: ParcelFileDescriptor, size: Long): String = data.use { server().put(fork, path, it, size) }
-        override fun get(fork: String, path: String): ParcelFileDescriptor? = server().get(fork, path)
-        override fun copy(fork: String, to: String) = server().copy(fork, to)
-        override fun drop(fork: String) = server().drop(fork)
-        override fun save(fork: String): String = server().save(fork)
+        override fun put(path: String, data: ParcelFileDescriptor, size: Long): String = data.use { server().put(path, it, size) }
+        override fun get(path: String): ParcelFileDescriptor? = server().get(path)
+        override fun reset(): String = server().reset()
     }
 }
 

@@ -1,22 +1,19 @@
 #!/usr/bin/python3
-"""Runs inside Layer's Linux. Keeps the forks and does what LinuxServer asks.
+"""Runs inside Layer's Linux, and does what LinuxServer asks.
 
 Each connection on vsock port 7001 carries one request, a line of JSON, and
 then the data that goes with it. Answers to `run` are the command's output as
 it comes, then \\x1e and its exit code. Other answers are a line of JSON.
 
-/layers/<name>  read-only trees. "base" is Debian with the usual tools; saving
-                a fork adds a layer, so forks made earlier are unaffected.
-/forks/<name>   what one fork changed (up), and the layers under it (layers).
-/shared         one folder every fork sees.
+/layers/base  Debian with the usual tools. Never changed.
+/machine      what agents work in: the base, and whatever they changed (up).
+              Starting over is throwing "up" away, except for the chats' files.
 """
-import hashlib, json, os, re, shutil, signal, socket, subprocess, sys, threading, time
+import hashlib, json, os, shlex, shutil, signal, socket, subprocess, sys, threading, time
 
 PORT = 7001
 HERE, FILES = "/opt/layer", ("agent.py", "provision.sh", "web.js")
-LAYERS, FORKS, SHARED = "/layers", "/forks", "/shared"
-CURRENT = "/layers/current"  # the stack new forks start on, top first
-NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+BASE, MACHINE = "/layers/base", "/machine"
 ENV = {
     "HOME": "/root", "USER": "root", "SHELL": "/bin/bash", "LANG": "C.UTF-8", "TERM": "dumb",
     "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "DEBIAN_FRONTEND": "noninteractive",
@@ -24,47 +21,30 @@ ENV = {
 }
 
 lock = threading.RLock()
-inits = {}  # fork -> (Popen of its namespaces, pid of the process holding them)
-runs = {}  # run id -> Popen
+inside_pid = None  # (Popen of the namespaces, pid of the process holding them)
+runs = {}  # run id -> its Popens
 
 
-def check(name):
-    if not NAME.match(name or ""):
-        raise ValueError("bad fork name")
-    return name
-
-
-def stack():
-    with open(CURRENT) as f:
-        return f.read().split()
-
-
-def ensure(name):
-    """Makes the fork if it's new, and starts its namespaces if they aren't up. Returns the pid to enter."""
-    d = f"{FORKS}/{check(name)}"
+def ensure():
+    """Opens the machine if it isn't open. Returns the pid whose namespaces to enter."""
+    global inside_pid
     with lock:
-        if name in inits and inits[name][0].poll() is None:
-            return inits[name][1]
-        if not os.path.exists(d + "/layers"):
-            for x in ("up", "work", "root"):
-                os.makedirs(f"{d}/{x}", exist_ok=True)
-            with open(d + "/layers.new", "w") as f:
-                f.write(" ".join(stack()))
-            os.rename(d + "/layers.new", d + "/layers")
-        with open(d + "/layers") as f:
-            lower = ":".join(f"{LAYERS}/{x}" for x in f.read().split())
+        if inside_pid and inside_pid[0].poll() is None:
+            return inside_pid[1]
+        for x in ("up", "work", "root"):
+            os.makedirs(f"{MACHINE}/{x}", exist_ok=True)
         script = f"""set -e
-mount -t overlay overlay -o lowerdir={lower},upperdir={d}/up,workdir={d}/work {d}/root
-cd {d}/root
-mkdir -p proc sys dev run tmp shared work
+mount -t overlay overlay -o lowerdir={BASE},upperdir={MACHINE}/up,workdir={MACHINE}/work {MACHINE}/root
+cd {MACHINE}/root
+mkdir -p proc sys dev run tmp work etc/apt/apt.conf.d
 mount -t proc proc proc
 mount --rbind /sys sys
 mount --rbind /dev dev
 mount -t tmpfs -o mode=755 tmpfs run
 mount -t tmpfs -o mode=1777 tmpfs tmp
-mount --bind {SHARED} shared
 cp -L /etc/resolv.conf etc/resolv.conf 2>/dev/null || true
-hostname {name[:20]}
+echo 'DPkg::Lock::Timeout "300";' > etc/apt/apt.conf.d/90wait  # agents share it
+hostname linux
 echo ready
 exec chroot . /bin/sleep infinity"""
         p = subprocess.Popen(
@@ -76,24 +56,35 @@ exec chroot . /bin/sleep infinity"""
             if said[-1].strip() == "ready":
                 break
         else:
-            raise RuntimeError("couldn't start the fork: " + "".join(said)[-400:])
+            raise RuntimeError("couldn't open the machine: " + "".join(said)[-400:])
         with open(f"/proc/{p.pid}/task/{p.pid}/children") as f:
-            inits[name] = (p, int(f.read().split()[0]))
-        return inits[name][1]
+            inside_pid = (p, int(f.read().split()[0]))
+        return inside_pid[1]
 
 
-def halt(name):
+def halt():
+    global inside_pid
     with lock:
-        if name in inits:
-            p = inits.pop(name)[0]
-            p.kill()
-            p.wait()
+        if inside_pid:
+            inside_pid[0].kill()
+            inside_pid[0].wait()
+            inside_pid = None
+
+
+def enter(pid):
+    return ["nsenter", "-t", str(pid), "-m", "-p", "-u", "-i", "-r", "-w", "--", "/bin/bash"]
 
 
 def run(conn, req):
-    pid = ensure(req["fork"])
+    with lock:
+        pid = ensure()
+        if subprocess.run(enter(pid) + ["-c", ":"], capture_output=True, stdin=subprocess.DEVNULL, env=ENV).returncode != 0:
+            op_reset()
+            pid = ensure()
+            conn.sendall(b"(Linux was too broken to run anything, so it has been started over. Files in /work are still there; installed software isn't.)\n")
+    folder = shlex.quote("/work/" + req["folder"].strip("/"))
     p = subprocess.Popen(
-        ["nsenter", "-t", str(pid), "-m", "-p", "-u", "-i", "-r", "-w", "--", "/bin/bash", "-c", "cd /work\n" + req["command"]],
+        enter(pid) + ["-c", f"mkdir -p {folder}; cd {folder}\n" + req["command"]],
         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True, env=ENV)
     rid = req.get("run") or str(id(p))
     runs.setdefault(rid, set()).add(p)
@@ -139,12 +130,10 @@ def kill(p):
         pass
 
 
-def inside(name, path):
-    """A path in a fork, as seen from out here. Follows no links out of it."""
-    root = f"/proc/{ensure(name)}/root"
-    full = os.path.normpath(os.path.join("/work", path))
-    real = subprocess.run(["chroot", root, "realpath", "-m", full], capture_output=True, text=True, check=True).stdout.strip()
-    return root + real
+def inside(path):
+    """A path in the machine, as seen from out here, with its links followed as they lead in there."""
+    root = f"/proc/{ensure()}/root"
+    return root + subprocess.run(["chroot", root, "realpath", "-m", path], capture_output=True, text=True, check=True).stdout.strip()
 
 
 def recvall(conn, n, out):
@@ -187,7 +176,7 @@ def op_stop(conn, req):
 
 
 def op_put(conn, req):
-    path = inside(req["fork"], req["path"])
+    path = inside(req["path"])
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path + ".part", "wb") as f:
         recvall(conn, req["size"], f)
@@ -195,7 +184,7 @@ def op_put(conn, req):
 
 
 def op_get(conn, req):
-    path = inside(req["fork"], req["path"])
+    path = inside(req["path"])
     with open(path, "rb") as f:
         size = os.fstat(f.fileno()).st_size
         conn.sendall(json.dumps({"ok": True, "size": size}).encode() + b"\n")
@@ -204,73 +193,32 @@ def op_get(conn, req):
     raise BrokenPipeError  # answered already
 
 
-def op_copy(conn, req):
-    """A new fork that starts where another is now."""
-    a, b = f"{FORKS}/{check(req['fork'])}", f"{FORKS}/{check(req['to'])}"
-    if not os.path.exists(a + "/layers") or os.path.exists(b):
-        return
-    subprocess.run(["sync"])
-    for x in ("work", "root"):
-        os.makedirs(f"{b}/{x}")
-    subprocess.run(["cp", "-a", "--reflink=auto", a + "/up", b + "/up"], check=True)
-    shutil.copy(a + "/layers", b + "/layers")
+KEPT = ("work", "root/.web")  # the chats' files, and what the browser is signed in to
 
 
-def op_drop(conn, req):
-    halt(check(req["fork"]))
-    shutil.rmtree(f"{FORKS}/{req['fork']}", ignore_errors=True)
-    tidy()
-
-
-def op_save(conn, req):
-    """Makes what a fork changed part of what new forks start with."""
-    name = check(req["fork"])
-    d = f"{FORKS}/{name}"
-    halt(name)
-    layer = time.strftime("%Y%m%d-%H%M%S-") + name[:20]
-    subprocess.run(["cp", "-a", d + "/up", f"{LAYERS}/{layer}.new"], check=True)
-    for x in ("work", "in", "root/.cache", "var/cache/apt/archives"):  # one chat's own things
-        shutil.rmtree(f"{LAYERS}/{layer}.new/{x}", ignore_errors=True)
-    os.rename(f"{LAYERS}/{layer}.new", f"{LAYERS}/{layer}")
-    with open(d + "/layers") as f:
-        now = [layer] + f.read().split()
+def op_reset(conn=None, req=None):
+    """Back to plain Debian, but for what's KEPT."""
     with lock:
-        with open(CURRENT + ".new", "w") as f:
-            f.write(" ".join(now))
-        os.rename(CURRENT + ".new", CURRENT)
-    return {"layers": now}
-
-
-def op_reset(conn, req):
-    """New forks start from plain Debian again."""
-    with lock, open(CURRENT, "w") as f:
-        f.write("base")
-    tidy()
-
-
-def tidy():
-    """Removes layers nothing stands on."""
-    used = {"base", *stack()}
-    for f in os.listdir(FORKS):
-        try:
-            with open(f"{FORKS}/{f}/layers") as h:
-                used |= set(h.read().split())
-        except OSError:
-            pass
-    for x in os.listdir(LAYERS):
-        if x != "current" and x not in used:
-            shutil.rmtree(f"{LAYERS}/{x}", ignore_errors=True)
+        halt()
+        old = MACHINE + ".old"
+        shutil.rmtree(old, ignore_errors=True)
+        if os.path.exists(MACHINE):
+            os.rename(MACHINE, old)
+        for x in KEPT:
+            if os.path.isdir(f"{old}/up/{x}"):
+                os.makedirs(os.path.dirname(f"{MACHINE}/up/{x}"), exist_ok=True)
+                os.rename(f"{old}/up/{x}", f"{MACHINE}/up/{x}")
+        shutil.rmtree(old, ignore_errors=True)
 
 
 def jobs():
-    """Processes going on in forks, beside the one that holds each open."""
-    n = 0
-    with lock:
-        spaces = {os.readlink(f"/proc/{pid}/ns/pid"): pid for p, pid in inits.values() if p.poll() is None}
+    """Processes going on in the machine, beside the one that holds it open."""
+    if not inside_pid or inside_pid[0].poll() is not None:
+        return 0
+    space, n = os.readlink(f"/proc/{inside_pid[1]}/ns/pid"), 0
     for d in os.listdir("/proc"):
         try:
-            holder = spaces.get(os.readlink(f"/proc/{d}/ns/pid")) if d.isdigit() else None
-            n += holder is not None and int(d) != holder
+            n += d.isdigit() and int(d) != inside_pid[1] and os.readlink(f"/proc/{d}/ns/pid") == space
         except OSError:
             pass
     return n
@@ -278,13 +226,13 @@ def jobs():
 
 def op_status(conn, req):
     s = os.statvfs("/")
-    return {"forks": sorted(os.listdir(FORKS)), "layers": stack(), "running": sum(len(x) for x in runs.values()), "jobs": jobs(),
-            "ready": os.path.exists(LAYERS + "/base/.ready"), "used": (s.f_blocks - s.f_bfree) * s.f_frsize, "size": s.f_blocks * s.f_frsize}
+    return {"running": sum(len(x) for x in runs.values()), "jobs": jobs(),
+            "ready": os.path.exists(BASE + "/.ready"), "used": (s.f_blocks - s.f_bfree) * s.f_frsize, "size": s.f_blocks * s.f_frsize}
 
 
 def op_debug(conn, req):
-    """For working on the agent itself: a command outside every fork."""
-    r = subprocess.run(["bash", "-c", req["fork"]], capture_output=True, text=True, timeout=30)
+    """For working on the agent itself: a command outside the machine."""
+    r = subprocess.run(["bash", "-c", req["command"]], capture_output=True, text=True, timeout=30)
     raise RuntimeError(r.stdout + r.stderr)
 
 
@@ -312,9 +260,9 @@ def op_update(conn, req):
         os.chmod(f"{HERE}/{f}.new", 0o755)
     for f in FILES:
         os.rename(f"{HERE}/{f}.new", f"{HERE}/{f}")
-    if os.path.exists(LAYERS + "/base/.ready"):
-        shutil.copy(HERE + "/web.js", LAYERS + "/base/usr/local/bin/web")
-    threading.Timer(0.1, os._exit, [0]).start()  # systemd starts the new one; no fork is up yet
+    if os.path.exists(BASE + "/.ready"):
+        shutil.copy(HERE + "/web.js", BASE + "/usr/local/bin/web")
+    threading.Timer(0.1, os._exit, [0]).start()  # systemd starts the new one; the machine isn't open yet
 
 
 def op_off(conn, req):
@@ -329,11 +277,6 @@ VERSION = version()  # of the code that's running, whatever the files say by now
 
 def main():
     subprocess.run(["resize2fs", "/dev/vda"], capture_output=True)  # the image is small; its disk isn't
-    for d in (LAYERS, FORKS, SHARED):
-        os.makedirs(d, exist_ok=True)
-    if not os.path.exists(CURRENT):
-        with open(CURRENT, "w") as f:
-            f.write("base")
     s = socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM)
     s.bind((socket.VMADDR_CID_ANY, PORT))
     s.listen(64)

@@ -149,7 +149,7 @@ class Agent(private val app: Context) {
     // ---- tools ----
 
     /** What this phone hasn't got. */
-    private fun missing(): Set<Tools.Group> = if (linux.ready.value) emptySet() else setOf(Tools.Group.LINUX)
+    private fun missing(): Set<Tools.Group> = if (linux.ready) emptySet() else setOf(Tools.Group.LINUX)
 
     private fun without(id: String) = chat(id)?.off.orEmpty() + missing()
 
@@ -409,7 +409,7 @@ class Agent(private val app: Context) {
             else -> ". Shown here"
         }
         val text = if (a.isText && a.size <= INLINE_TEXT) runCatching { ":\n" + f.readText() }.getOrDefault("") else ""
-        val places = a.path + if (linux.ready.value) ", in Linux /${a.inShell}" else ""
+        val places = a.path + if (linux.ready) ", in Linux ${a.inShell}" else ""
         "\n\n(Attached: ${a.name}, ${a.mime}, ${Attached.sizeText(a.size)}, saved for your tools as $places$shown)$text"
     }
 
@@ -659,7 +659,6 @@ class Agent(private val app: Context) {
                 stream(id, e.id, linux.run(id, a.optString("command"), limit), limit)
             }
             "linux_copy" -> copyFile(id, server, a.optString("from").trim(), a.optString("to").trim())
-            "linux_keep" -> linux.keep(id).let { if (it.isEmpty()) "Kept. New chats start with it." else "error: $it" }
             "apps" -> Apps.find(app, a.optString("query")).joinToString("\n").ifEmpty { "No app matches." }
             "skill" -> skills.read(a.optString("name")) ?: "error: there's no guide called ${a.optString("name")}"
             "save_skill" -> skills.save(a.optString("name"), a.optString("text"))
@@ -680,7 +679,7 @@ class Agent(private val app: Context) {
         for (a in chat(id)?.path.orEmpty().flatMap { it.files }) {
             val f = chats.attachment(a.id)
             if ("$id ${a.id}" in inLinux || !f.exists()) continue
-            linux.put(id, f, "/" + a.inShell)
+            linux.put(id, f, a.inShell)
             inLinux += "$id ${a.id}"
         }
     }
@@ -690,7 +689,7 @@ class Agent(private val app: Context) {
         fun quoted(s: String) = "'" + s.replace("'", "'\\''") + "'"
         val source = from.inLinux()
         val target = to.inLinux()
-        if ((source == null) == (target == null)) return "error: write exactly one side as linux:/path"
+        if ((source == null) == (target == null)) return "error: write exactly one side as linux:path"
         if (target != null) {
             val size = server.shell(null, "stat -Lc %s " + quoted(from), 10_000).trim().toLongOrNull() ?: return "error: can't read $from"
             linux.put(id, server.shellStream(id, "cat " + quoted(from), 600_000), size, if (target.endsWith("/")) target + from.substringAfterLast('/') else target)

@@ -121,6 +121,8 @@ abstract class HelmActivity : ComponentActivity() {
                 runCatching { startActivity(LayerShell.settingsIntent().putExtra("off", true)) }
             },
             allowModels = { runCatching { startActivity(agent.accessIntent()) } },
+            allowLinux = { runCatching { startActivity(LayerShell.settingsIntent()) } },
+            startLinuxOver = { lifecycleScope.launch { toast(agent.linux.reset().ifEmpty { "Linux is fresh again" }) } },
             usePowerButton = ::takePowerButton,
             openApp = { app -> packageManager.getLaunchIntentForPackage(app)?.let { runCatching { startActivity(it) } } },
             dictate = { onText ->

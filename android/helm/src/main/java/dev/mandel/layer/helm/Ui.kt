@@ -102,6 +102,8 @@ class Host(
     val startControl: () -> Unit,
     val stopControl: () -> Unit,
     val allowModels: () -> Unit,
+    val allowLinux: () -> Unit,
+    val startLinuxOver: () -> Unit,
     val usePowerButton: () -> Unit,
     val openApp: (String) -> Unit,
     val dictate: ((String, Boolean) -> Unit) -> Unit,
@@ -339,11 +341,21 @@ private fun Home(
 @Composable
 private fun Menu(host: Host, control: Boolean, onKnows: () -> Unit) {
     var open by remember { mutableStateOf(false) }
+    var asking by remember { mutableStateOf(false) }
+    val linux by LocalContext.current.agent.linux.state.collectAsState()
+    if (asking) androidx.compose.material3.AlertDialog(
+        onDismissRequest = { asking = false },
+        title = { Text("Start Linux over?") },
+        text = { Text("Removes what Helm has installed in Linux and stops what's running there. Your chats' files and website sign-ins stay.") },
+        confirmButton = { TextButton({ asking = false; host.startLinuxOver() }) { Text("Start over") } },
+        dismissButton = { TextButton({ asking = false }) { Text("Cancel") } },
+    )
     Box {
         LayerIconButton(LayerIcons.More, "More", onClick = { open = true })
         DropdownMenu(open, { open = false }) {
                 DropdownMenuItem(text = { Text("What Helm knows") }, onClick = { open = false; onKnows() })
                 DropdownMenuItem(text = { Text("Open with the power button") }, onClick = { open = false; host.usePowerButton() })
+                if (linux == Linux.State.READY) DropdownMenuItem(text = { Text("Start Linux over") }, onClick = { open = false; asking = true })
                 if (control) DropdownMenuItem(text = { Text("Turn off phone control") }, onClick = { open = false; host.stopControl() })
         }
     }
@@ -809,7 +821,7 @@ fun Composer(
             }
         }
     }
-    if (allowing && onAllow != null) ToolSheet(off, { allowing = false }, onAllow)
+    if (allowing && onAllow != null) ToolSheet(off, { allowing = false }, { allowing = false; host.allowLinux() }, onAllow)
     if (adding) AddSheet({ adding = false }) { adding = false; host.pick(it) }
 }
 
@@ -831,18 +843,28 @@ private fun AddSheet(onDismiss: () -> Unit, onPick: (Pick) -> Unit) = androidx.c
 /** What Helm may use in this chat. */
 @OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
 @Composable
-private fun ToolSheet(off: Set<Tools.Group>, onDismiss: () -> Unit, onAllow: (Tools.Group, Boolean) -> Unit) = androidx.compose.material3.ModalBottomSheet(onDismiss) {
+private fun ToolSheet(off: Set<Tools.Group>, onDismiss: () -> Unit, onLinux: () -> Unit, onAllow: (Tools.Group, Boolean) -> Unit) = androidx.compose.material3.ModalBottomSheet(onDismiss) {
     Column(Modifier.navigationBarsPadding().padding(bottom = 8.dp)) {
-        val linux by LocalContext.current.agent.linux.ready.collectAsState()
-        for (g in Tools.Group.entries) if (g != Tools.Group.LINUX || linux) Row(
-            Modifier.fillMaxWidth().toggleable(g !in off, role = Role.Switch) { onAllow(g, it) }.heightIn(min = 64.dp).padding(horizontal = 24.dp, vertical = 8.dp),
+        val agent = LocalContext.current.agent
+        val linux by agent.linux.state.collectAsState()
+        LaunchedEffect(Unit) { agent.linux.refresh() }
+        for (g in Tools.Group.entries) if (g != Tools.Group.LINUX || linux != Linux.State.NONE) Row(
+            Modifier.fillMaxWidth()
+                .then(
+                    if (g == Tools.Group.LINUX && linux != Linux.State.READY) Modifier
+                    else Modifier.toggleable(g !in off, role = Role.Switch) { onAllow(g, it) },
+                ).heightIn(min = 64.dp).padding(horizontal = 24.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp),
         ) {
             Column(Modifier.weight(1f)) {
                 Text(g.label, style = MaterialTheme.typography.bodyLarge)
-                Text(g.about, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(
+                    if (g == Tools.Group.LINUX && linux == Linux.State.SETTING_UP) "Being set up. This takes some minutes, once." else g.about,
+                    style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
-            androidx.compose.material3.Switch(g !in off, null)
+            if (g == Tools.Group.LINUX && linux == Linux.State.NOT_ALLOWED) FilledTonalButton(onLinux, Modifier.heightIn(min = 48.dp)) { Text("Allow") }
+            else if (g != Tools.Group.LINUX || linux == Linux.State.READY) androidx.compose.material3.Switch(g !in off, null)
         }
     }
 }

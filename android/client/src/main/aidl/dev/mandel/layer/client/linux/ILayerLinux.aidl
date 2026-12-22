@@ -3,9 +3,9 @@ package dev.mandel.layer.client.linux;
 import android.os.ParcelFileDescriptor;
 
 /**
- * The phone's one Linux machine, kept by Layer. Work happens in forks: private
- * copies of the same Debian, made when first named. It starts when needed and
- * stops when it has been idle for a while.
+ * The phone's one Linux machine, kept by Layer and shared by the apps the owner
+ * allowed. What one installs, all have. It starts when needed and stops when it
+ * has been idle for a while.
  */
 interface ILayerLinux {
     const int READY = 0;
@@ -19,24 +19,21 @@ interface ILayerLinux {
     const int SETTING_UP = 4;
 
     int state();
-    /** JSON: {running, forks, layers, used, size, note}. Doesn't start anything. */
+    /** JSON: {installed, running, commands, jobs, used, size}. Doesn't start anything. */
     String status();
 
     /**
-     * Runs a bash script as root in a fork. Reads as the output while it comes,
+     * Runs a bash script as root in /work/<folder>, which is made if need be. Reads as the output while it comes,
      * then \u001e and the exit code, or "late" if it ran out of time. stop(run) ends it early.
      */
-    ParcelFileDescriptor run(String fork, String run, String script, int seconds);
+    ParcelFileDescriptor run(String folder, String run, String script, int seconds);
     oneway void stop(String run);
 
     /** Copies a file in. Returns "" or what went wrong. */
-    String put(String fork, String path, in ParcelFileDescriptor data, long size);
+    String put(String path, in ParcelFileDescriptor data, long size);
     /** Reads a file. Null if it isn't there. */
-    ParcelFileDescriptor get(String fork, String path);
+    ParcelFileDescriptor get(String path);
 
-    /** Makes a fork that starts where another is now. */
-    void copy(String fork, String to);
-    void drop(String fork);
-    /** Makes what a fork installed and changed part of what new forks start with. Returns "" or what went wrong. */
-    String save(String fork);
+    /** Back to plain Debian. Files in /work and browser sign-ins stay; whatever was installed is gone. Returns "" or what went wrong. */
+    String reset();
 }

@@ -1,10 +1,10 @@
 #!/bin/bash
-# Runs once inside Linux, on first start: makes the base layer that every fork stands on.
+# Runs once inside Linux, on first start: makes the base that the machine stands on.
 set -e
 [ -e /layers/base/.ready ] && exit 0
-rm -rf /layers/base; mkdir -p /layers/base /forks /shared
+rm -rf /layers/base; mkdir -p /layers/base
 echo "copying Debian"
-tar -C / --one-file-system --exclude=./layers --exclude=./forks --exclude=./shared --exclude=./boot --exclude=./lib/modules --exclude=./usr/lib/modules --exclude=./var/cache/apt/archives/*.deb -cf - . | tar -C /layers/base -xpf -
+tar -C / --one-file-system --exclude=./layers --exclude=./machine --exclude=./boot --exclude=./lib/modules --exclude=./usr/lib/modules --exclude=./var/cache/apt/archives/*.deb -cf - . | tar -C /layers/base -xpf -
 cd /layers/base
 rm -f etc/fstab etc/resolv.conf etc/systemd/system/multi-user.target.wants/layer-*; cp -L /etc/resolv.conf etc/resolv.conf
 for m in proc sys dev; do mount --rbind /$m $m; done
@@ -19,5 +19,5 @@ echo "installing the browser driver"
 chroot . env PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm install --global --silent --no-fund --no-audit playwright-core
 install -m 755 /opt/layer/web.js usr/local/bin/web
 chroot . apt-get clean; rm -rf tmp/* var/lib/apt/lists/* root/.npm
-mkdir -p work shared; touch .ready; sync
+mkdir -p work; touch .ready; sync
 echo "ready"

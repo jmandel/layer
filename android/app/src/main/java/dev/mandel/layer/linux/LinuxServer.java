@@ -38,7 +38,7 @@ import org.json.JSONObject;
  * also run this class as a command: see {@link #command}.
  */
 public final class LinuxServer extends ILayerLinux.Stub {
-    static final int VERSION = 1;
+    static final int VERSION = 2;
     static final String AUTHORITY = "dev.mandel.layer.linux";
     private static final String SOCKET = "layer-linux";
     private static final File HOME = new File("/data/local/tmp/layer-linux");
@@ -388,17 +388,17 @@ public final class LinuxServer extends ILayerLinux.Stub {
         return o;
     }
 
-    @Override public ParcelFileDescriptor run(String fork, String run, String script, int seconds) {
+    @Override public ParcelFileDescriptor run(String folder, String run, String script, int seconds) {
         long me = enter();
         try {
-            return start(fork, run, script, seconds);
+            return start(folder, run, script, seconds);
         } finally {
             Binder.restoreCallingIdentity(me);
         }
     }
 
     /** Returns at once; starting the machine, if need be, counts as the script's first silence. */
-    private ParcelFileDescriptor start(String fork, String run, String script, int seconds) {
+    private ParcelFileDescriptor start(String folder, String run, String script, int seconds) {
         ParcelFileDescriptor[] pipe;
         try {
             pipe = ParcelFileDescriptor.createPipe();
@@ -412,7 +412,7 @@ public final class LinuxServer extends ILayerLinux.Stub {
                         if (!provisioned()) throw new IOException("Linux is still being set up; this takes some minutes the first time");
                         try (ParcelFileDescriptor fd = dial()) {
                             send(new FileOutputStream(fd.getFileDescriptor()),
-                                    new JSONObject().put("op", "run").put("fork", fork).put("run", run).put("command", script).put("seconds", seconds));
+                                    new JSONObject().put("op", "run").put("folder", folder).put("run", run).put("command", script).put("seconds", seconds));
                             InputStream in = new java.io.FileInputStream(fd.getFileDescriptor());
                             byte[] b = new byte[65536];
                             boolean ended = false;
@@ -451,13 +451,13 @@ public final class LinuxServer extends ILayerLinux.Stub {
         }
     }
 
-    @Override public String put(String fork, String path, ParcelFileDescriptor data, long size) {
+    @Override public String put(String path, ParcelFileDescriptor data, long size) {
         long me = enter();
         try (InputStream in = new ParcelFileDescriptor.AutoCloseInputStream(data)) {
             return using(() -> {
                 try (ParcelFileDescriptor fd = dial()) {
                     OutputStream out = new FileOutputStream(fd.getFileDescriptor());
-                    send(out, new JSONObject().put("op", "put").put("fork", fork).put("path", path).put("size", size));
+                    send(out, new JSONObject().put("op", "put").put("path", path).put("size", size));
                     in.transferTo(out);
                     answer(new java.io.FileInputStream(fd.getFileDescriptor()));
                 }
@@ -470,13 +470,13 @@ public final class LinuxServer extends ILayerLinux.Stub {
         }
     }
 
-    @Override public ParcelFileDescriptor get(String fork, String path) {
+    @Override public ParcelFileDescriptor get(String path) {
         long me = enter();
         try {
             up();
             ParcelFileDescriptor fd = dial();
             InputStream in = new ParcelFileDescriptor.AutoCloseInputStream(fd);
-            send(new FileOutputStream(fd.getFileDescriptor()), new JSONObject().put("op", "get").put("fork", fork).put("path", path));
+            send(new FileOutputStream(fd.getFileDescriptor()), new JSONObject().put("op", "get").put("path", path));
             answer(in);
             ParcelFileDescriptor[] pipe = ParcelFileDescriptor.createPipe();
             synchronized (machine) { busy++; }
@@ -496,11 +496,11 @@ public final class LinuxServer extends ILayerLinux.Stub {
         }
     }
 
-    private String simply(String op, String fork, String to) {
+    @Override public String reset() {
         long me = enter();
         try {
             return using(() -> {
-                ask(new JSONObject().put("op", op).put("fork", fork).put("to", to));
+                ask(new JSONObject().put("op", "reset"));
                 return "";
             });
         } catch (Exception e) {
@@ -509,10 +509,6 @@ public final class LinuxServer extends ILayerLinux.Stub {
             Binder.restoreCallingIdentity(me);
         }
     }
-
-    @Override public void copy(String fork, String to) { simply("copy", fork, to); }
-    @Override public void drop(String fork) { simply("drop", fork, null); }
-    @Override public String save(String fork) { return simply("save", fork, null); }
 
     // ---- as a command, for the shell user ----
 
@@ -534,14 +530,15 @@ public final class LinuxServer extends ILayerLinux.Stub {
                                 case "quit" -> { off(); out.write("bye\n\u001e0".getBytes(StandardCharsets.UTF_8)); out.flush(); System.exit(0); }
                                 case "run" -> {
                                     try (InputStream in = new ParcelFileDescriptor.AutoCloseInputStream(
-                                            start(req.getString("fork"), "cli" + SystemClock.elapsedRealtimeNanos(), req.getString("command"), req.optInt("seconds", 600)))) {
+                                            start(req.getString("folder"), "cli" + SystemClock.elapsedRealtimeNanos(), req.getString("command"), req.optInt("seconds", 600)))) {
                                         in.transferTo(out);
                                     }
                                 }
-                                default -> {
-                                    String r = simply(req.getString("op"), req.optString("fork"), req.optString("to"));
+                                case "reset" -> {
+                                    String r = reset();
                                     out.write((r.isEmpty() ? "done\n\u001e0" : "error: " + r + "\n\u001e1").getBytes(StandardCharsets.UTF_8));
                                 }
+                                default -> throw new IOException("run <folder> <script> | status | reset | off | quit");
                             }
                         } catch (Exception e) {
                             out.write(("error: " + e.getMessage() + "\n\u001e1").getBytes(StandardCharsets.UTF_8));
@@ -560,11 +557,11 @@ public final class LinuxServer extends ILayerLinux.Stub {
         }
     }
 
-    /** run &lt;fork&gt; &lt;script&gt; | status | copy &lt;fork&gt; &lt;to&gt; | drop &lt;fork&gt; | save &lt;fork&gt; | off | quit */
+    /** run &lt;folder&gt; &lt;script&gt; | status | reset | off | quit */
     private static int command(String[] a) throws Exception {
         JSONObject req = new JSONObject().put("op", a[0]);
-        if (a.length > 1) req.put("fork", a[1]);
-        if (a.length > 2) req.put(a[0].equals("run") ? "command" : "to", String.join(" ", java.util.Arrays.copyOfRange(a, 2, a.length)));
+        if (a.length > 1) req.put("folder", a[1]);
+        if (a.length > 2) req.put("command", String.join(" ", java.util.Arrays.copyOfRange(a, 2, a.length)));
         try (LocalSocket s = new LocalSocket()) {
             s.connect(new LocalSocketAddress(SOCKET));
             new java.io.DataOutputStream(s.getOutputStream()).writeUTF(req.toString());
