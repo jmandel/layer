@@ -77,6 +77,22 @@ class PhaseTwoFormatTest {
 
     @Test fun provenanceLabels() {
         assertEquals("On-device · Parakeet", Fmt.transcriptProvenance(t(provenance = TranscriptProvenance.ON_DEVICE)))
+        assertEquals(
+            "On-device · Parakeet v3",
+            Fmt.transcriptProvenance(t(provenance = TranscriptProvenance.ON_DEVICE).copy(modelId = "parakeet-tdt-0.6b-v3-tpu")),
+        )
+        assertEquals(
+            "On-device · Parakeet 110M",
+            Fmt.transcriptProvenance(t(provenance = TranscriptProvenance.ON_DEVICE).copy(modelId = "parakeet-tdt-ctc-110m-en-int8")),
+        )
+        assertEquals(
+            "On-device · SenseVoice",
+            Fmt.transcriptProvenance(t(provenance = TranscriptProvenance.ON_DEVICE).copy(modelId = "sense-voice-small-int8")),
+        )
+        assertEquals(
+            "On-device · Parakeet 0.6B",
+            Fmt.transcriptProvenance(t(provenance = TranscriptProvenance.ON_DEVICE).copy(modelId = "parakeet-tdt-0.6b-v2-int8")),
+        )
         assertEquals("Publisher transcript", Fmt.transcriptProvenance(t(provenance = TranscriptProvenance.PUBLISHER)))
         assertEquals("Publisher · Text only", Fmt.transcriptProvenance(t(provenance = TranscriptProvenance.PUBLISHER, timed = false)))
     }

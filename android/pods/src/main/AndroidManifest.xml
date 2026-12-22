@@ -84,6 +84,11 @@
         </service>
 
         <service
+            android:name=".transcript.TranscriptionForegroundService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
+
+        <service
             android:name="androidx.work.impl.foreground.SystemForegroundService"
             android:foregroundServiceType="dataSync"
             tools:node="merge" />

@@ -209,4 +209,59 @@ class TranscriptionEtaAndAnchorTest {
         slowEst.reset()
         assertNull(slowEst.snapshot(1_000L, 11_000L).estimatedRemainingMs)
     }
+
+    @Test
+    fun briefProcessSuspendDoesNotPoisonEstablishedEma() {
+        val est = TranscriptionEtaEstimator()
+        val totalDur = 600_000L // 10 min episode
+
+        est.onStarted(nowWallMs = 1_000L)
+        // Chunk 1: 30s audio in 6s wall -> 5.0x realtime
+        val s1 = est.onFinalizedChunk(
+            chunkAudioMs = 30_000L,
+            totalCoveredMs = 30_000L,
+            totalDurationMs = totalDur,
+            nowWallMs = 7_000L,
+        )
+        assertEquals(5.0f, s1.realtimeFactor!!, 0.001f)
+
+        // Phone sleeps / freezes for 2 minutes before chunk 2 finishes (wallDelta = 126_000ms > 60s).
+        // Must NOT drag EMA down toward 0.24x or 0.05x!
+        val afterSleep = est.onFinalizedChunk(
+            chunkAudioMs = 30_000L,
+            totalCoveredMs = 60_000L,
+            totalDurationMs = totalDur,
+            nowWallMs = 133_000L,
+        )
+        assertEquals(5.0f, afterSleep.realtimeFactor!!, 0.001f)
+        assertEquals((540_000.0 / 5.0).toLong(), afterSleep.estimatedRemainingMs)
+
+        // Next chunk after wake runs normally (30s in 6s -> 5.0x) and keeps EMA healthy.
+        val postWake = est.onFinalizedChunk(
+            chunkAudioMs = 30_000L,
+            totalCoveredMs = 90_000L,
+            totalDurationMs = totalDur,
+            nowWallMs = 139_000L,
+        )
+        assertEquals(5.0f, postWake.realtimeFactor!!, 0.001f)
+        assertEquals((510_000.0 / 5.0).toLong(), postWake.estimatedRemainingMs)
+
+        // Two consecutive genuinely slow chunks (> 60s each) DO adapt the EMA so real stalls aren't masked forever.
+        est.onFinalizedChunk(
+            chunkAudioMs = 30_000L,
+            totalCoveredMs = 120_000L,
+            totalDurationMs = totalDur,
+            nowWallMs = 239_000L, // 100s wall (1st anomaly skipped)
+        )
+        val persistentSlow = est.onFinalizedChunk(
+            chunkAudioMs = 30_000L,
+            totalCoveredMs = 150_000L,
+            totalDurationMs = totalDur,
+            nowWallMs = 339_000L, // 100s wall (2nd consecutive -> accepted)
+        )
+        assertTrue(
+            "Sustained slowdown across two consecutive chunks should lower EMA",
+            persistentSlow.realtimeFactor!! < 5.0f,
+        )
+    }
 }

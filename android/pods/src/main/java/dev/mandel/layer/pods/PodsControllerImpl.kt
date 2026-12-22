@@ -1004,6 +1004,7 @@ class PodsControllerImpl(
                 provenance = meta?.source,
                 sourceKey = meta?.sourceKey,
                 language = meta?.language,
+                modelId = meta?.modelId,
                 timed = meta?.timed ?: true,
                 timingReliable = base.timeline.timingReliable,
                 durationMs = base.rawDur,

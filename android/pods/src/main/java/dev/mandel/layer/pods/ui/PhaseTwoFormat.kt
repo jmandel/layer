@@ -72,9 +72,19 @@ fun Fmt.transcriptPhase(t: EpisodeTranscriptUi, audioOnPhone: Boolean): Transcri
     }
 }
 
-/** Where the text came from: "Publisher transcript", "Publisher · Text only", "On-device · Parakeet". */
+/** Short human-readable label for an on-device ASR [modelId], falling back to "Parakeet" for legacy rows. */
+fun Fmt.onDeviceModelLabel(modelId: String?): String = when (modelId?.trim()) {
+    "parakeet-tdt-0.6b-v3-tpu" -> "Parakeet v3"
+    "parakeet-tdt-ctc-110m-en-int8" -> "Parakeet 110M"
+    "sense-voice-small-int8" -> "SenseVoice"
+    "parakeet-tdt-0.6b-v2-int8" -> "Parakeet 0.6B"
+    null, "" -> "Parakeet"
+    else -> modelId.trim()
+}
+
+/** Where the text came from: "Publisher transcript", "Publisher · Text only", "On-device · Parakeet 110M", etc. */
 fun Fmt.transcriptProvenance(t: EpisodeTranscriptUi): String = when (t.provenance) {
-    TranscriptProvenance.ON_DEVICE -> "On-device · Parakeet"
+    TranscriptProvenance.ON_DEVICE -> "On-device · ${onDeviceModelLabel(t.modelId)}"
     TranscriptProvenance.PUBLISHER -> if (t.timed) "Publisher transcript" else "Publisher · Text only"
     null -> "Transcript"
 }

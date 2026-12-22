@@ -832,6 +832,7 @@ data class EpisodeTranscriptUi(
     val provenance: TranscriptProvenance? = null,
     val sourceKey: String? = null,
     val language: String? = null,
+    val modelId: String? = null,
     val timed: Boolean = true,
     val timingReliable: Boolean = true,
     val durationMs: Long? = null,

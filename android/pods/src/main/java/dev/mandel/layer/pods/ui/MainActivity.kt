@@ -112,6 +112,14 @@ class MainActivity : ComponentActivity() {
                 val query = intent.getStringExtra(SearchManager.QUERY)?.trim().orEmpty()
                 controller.play(if (query.isEmpty()) PlayTarget.Resume else PlayTarget.Search(query))
             }
+            ACTION_OPEN_EPISODE -> {
+                val feedId = intent.getStringExtra(EXTRA_FEED_ID)?.takeIf { it.isNotBlank() }
+                val episodeId = intent.getStringExtra(EXTRA_EPISODE_ID)?.takeIf { it.isNotBlank() }
+                if (feedId != null && episodeId != null) {
+                    vm.overlay = null
+                    vm.openEpisode(feedId, episodeId)
+                }
+            }
             Intent.ACTION_VIEW -> intent.data?.let { openShowLink(it) }
         }
     }
@@ -264,5 +272,11 @@ class MainActivity : ComponentActivity() {
             out["ai_error"] = it
         }
         return out
+    }
+
+    companion object {
+        const val ACTION_OPEN_EPISODE = "dev.mandel.layer.pods.ACTION_OPEN_EPISODE"
+        const val EXTRA_FEED_ID = "feed_id"
+        const val EXTRA_EPISODE_ID = "episode_id"
     }
 }
