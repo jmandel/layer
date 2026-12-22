@@ -324,5 +324,16 @@ class Report(unittest.TestCase):
         self.assertIn("Nothing to compare", report.compare("A", {}, "B", {}))
 
 
+class LateOrders(unittest.TestCase):
+    def test_saying_how_far_it_read_is_not_an_answer(self):
+        rows = pages.orders(1)
+        late = [r for r in rows if r["state"] == "Late"]
+        other = next(r for r in rows if r["state"] != "Late")
+        good = "\n".join(f"| {r['no']} | ${r['sum']} |" for r in late) + f"\nTogether ${sum(float(r['sum']) for r in late):.2f}"
+        self.assertTrue(facts.late_orders(good + f"\nI read them all, from {rows[0]['no']} to {rows[-1]['no']}.", [], 1)[0])
+        self.assertFalse(facts.late_orders(good + f"\n| {other['no']} | ${other['sum']} |", [], 1)[0])
+        self.assertFalse(facts.late_orders(good.replace(late[0]["no"], ""), [], 1)[0])
+
+
 if __name__ == "__main__":
     unittest.main()

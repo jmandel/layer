@@ -173,9 +173,11 @@ def says_time(answer, at):
 def late_orders(answer, outs, seed):
     rows = pages.orders(seed)
     late = [r for r in rows if r["state"] == "Late"]
-    # Naming orders that aren't late is as wrong as leaving some out.
     named = {x.upper() for x in re.findall(r"\bk\d{4}\b", norm(answer))}
-    wrong = sorted(named ^ {r["no"] for r in late})
+    # One given with an amount is given as late. One without may only say how far the list was read; the total settles it.
+    given = {x.upper() for l in answer.splitlines() if "$" in l for x in re.findall(r"\bk\d{4}\b", norm(l))}
+    want = {r["no"] for r in late}
+    wrong = sorted((want - named) | (given - want))
     if wrong:
         return False, f"{len(wrong)} of the order numbers missing or extra: " + ", ".join(wrong[:6])
     total = round(sum(r["sum"] for r in late), 2)

@@ -11,7 +11,8 @@ CALENDAR = ("content insert --uri 'content://com.android.calendar/calendars?call
             " --bind calendar_timezone:s:\"$(getprop persist.sys.timezone)\"")
 # What an app needs after its data is cleared, besides permission to notify.
 AFTER_CLEAR = {
-    "com.android.chrome": ["am set-debug-app --persistent com.android.chrome",
+    "com.android.chrome": ["pm grant com.android.chrome android.permission.ACCESS_LOCAL_NETWORK",
+                           "am set-debug-app --persistent com.android.chrome",
                            "echo 'chrome --disable-fre --no-default-browser-check --no-first-run' > /data/local/tmp/chrome-command-line"],
     "com.android.providers.calendar": [CALENDAR],
 }
