@@ -70,15 +70,15 @@ private class SherpaWorkerSession(
 
 /**
  * Multi-architecture Sherpa-ONNX `OfflineRecognizer` pool supporting:
- * - NVIDIA Parakeet TDT-CTC 110M (`NEMO_CTC`, up to 2 parallel workers)
- * - FunAudioLLM SenseVoice Small (`SENSE_VOICE`, up to 2 parallel workers, multilingual + ITN)
+ * - NVIDIA Parakeet TDT-CTC 110M (`NEMO_CTC`, up to 3 parallel workers)
  * - NVIDIA Parakeet TDT 0.6B v2 (`NEMO_TRANSDUCER`, capped at 1 worker)
+ * - FunAudioLLM SenseVoice Small (`SENSE_VOICE`, up to 2 parallel workers, multilingual + ITN)
  *
  * Memory & concurrency invariants:
  * - Switching models, thread counts, or SenseVoice language ALWAYS releases all existing sessions
  *   BEFORE constructing replacements so memory never spikes.
- * - Shrinking from 2 workers -> 1 worker (e.g., `NORMAL` 2×2 -> `REDUCED` 1×2) releases worker #2
- *   immediately while keeping worker #1 warm without reloading.
+ * - Shrinking from 3 or 2 workers -> 1 worker (e.g., `NORMAL` 3×2 -> `REDUCED` 1×2) releases excess
+ *   workers (#2/#3) immediately while keeping worker #1 warm without reloading.
  * - [recognizeBatch] pins each coroutine to its own dedicated `OfflineRecognizer` worker instance,
  *   preserving exact original chunk order with zero JNI thread contention.
  */
@@ -92,7 +92,7 @@ class ParakeetRecognizer internal constructor(
     )
 
     private val lock = Mutex()
-    private val pool = ArrayList<AsrWorkerSession>(2)
+    private val pool = ArrayList<AsrWorkerSession>(MAX_WORKERS)
 
     @Volatile
     private var loadedModelId: String? = null
@@ -156,7 +156,7 @@ class ParakeetRecognizer internal constructor(
         if (chunks.isEmpty()) return@withLock emptyList()
 
         val spec = requireAsrSpec(modelId)
-        val clampedWorkers = workers.coerceIn(1, spec.parallelWorkersCap.coerceAtLeast(1))
+        val clampedWorkers = workers.coerceIn(1, spec.parallelWorkersCap.coerceIn(1, MAX_WORKERS))
         val clampedThreads = threadsPerWorker.coerceIn(1, MAX_THREADS_PER_WORKER)
         val sessionLang = sessionLanguageFor(spec, language)
 
@@ -223,7 +223,7 @@ class ParakeetRecognizer internal constructor(
     ) {
         lock.withLock {
             val spec = requireAsrSpec(modelId)
-            val clampedWorkers = workers.coerceIn(1, spec.parallelWorkersCap.coerceAtLeast(1))
+            val clampedWorkers = workers.coerceIn(1, spec.parallelWorkersCap.coerceIn(1, MAX_WORKERS))
             val clampedThreads = threadsPerWorker.coerceIn(1, MAX_THREADS_PER_WORKER)
             val sessionLang = sessionLanguageFor(spec, language)
             ensurePoolLoadedLocked(spec, clampedWorkers, clampedThreads, sessionLang)
@@ -320,6 +320,7 @@ class ParakeetRecognizer internal constructor(
 
     companion object {
         private const val TAG = "LayerParakeetAsr"
+        private const val MAX_WORKERS = 3
         private const val MAX_THREADS_PER_WORKER = ThermalGovernor.NORMAL_THREADS
         private val SENSE_VOICE_LANGUAGES = setOf("auto", "zh", "en", "ja", "ko", "yue")
         private val SENSE_VOICE_TAG_REGEX = Regex("<\\|[^|>]+\\|>")
@@ -436,9 +437,6 @@ class ParakeetRecognizer internal constructor(
                         provider = "cpu",
                         debug = false,
                     )
-                }
-                AsrArchitecture.LITERT_AUDIO_TRANSCRIBER -> {
-                    throw IllegalArgumentException("Model '${spec.id}' uses LiteRtAudioTranscriber, not Sherpa-ONNX.")
                 }
                 AsrArchitecture.NONE -> {
                     throw IllegalArgumentException("Model '${spec.id}' is not an ASR model.")

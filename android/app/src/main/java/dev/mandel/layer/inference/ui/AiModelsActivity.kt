@@ -1647,8 +1647,7 @@ internal fun activeAsrModelId(
 }
 
 /**
- * Row title. Transcription labels carry a qualifier ("(Fast)", "(Tensor TPU)", "(Multilingual)")
- * that [modelDescription] already states, so it is dropped to keep names short on the cover screen.
+ * Row title. Strips any parenthetical qualifier so names stay short on the cover screen.
  */
 internal fun modelRowTitle(spec: LocalModelSpec): String =
     if (spec.kind == ModelKind.TRANSCRIPTION) spec.label.substringBefore(" (") else spec.label
@@ -1657,9 +1656,6 @@ internal fun modelRowTitle(spec: LocalModelSpec): String =
 internal fun modelDescription(spec: LocalModelSpec): String = when (spec.kind) {
     ModelKind.TRANSCRIPTION -> {
         val trait = when (spec.architecture) {
-            // The catalog names the processor this phone's build runs on ("Tensor G6 TPU", "LiteRT CPU").
-            AsrArchitecture.LITERT_AUDIO_TRANSCRIBER ->
-                spec.subtitle.split(" · ").firstOrNull { it.endsWith("TPU") || it.endsWith("CPU") }
             AsrArchitecture.NEMO_CTC, AsrArchitecture.SENSE_VOICE -> "Fast"
             AsrArchitecture.NEMO_TRANSDUCER -> "Highest accuracy"
             AsrArchitecture.NONE -> null

@@ -31,7 +31,6 @@ import dev.mandel.layer.client.inference.TranscriptionCapability
 import dev.mandel.layer.client.inference.TranscriptionEvent
 import dev.mandel.layer.client.inference.TranscriptionWire
 import dev.mandel.layer.inference.asr.ActiveTranscriptionHandle
-import dev.mandel.layer.inference.asr.LiteRtAudioTranscriber
 import dev.mandel.layer.inference.asr.ParakeetRecognizer
 import dev.mandel.layer.inference.asr.ThermalGovernor
 import dev.mandel.layer.inference.asr.TranscriptionEngine
@@ -82,7 +81,6 @@ class InferenceService : Service() {
     private lateinit var store: InferenceStore
     private lateinit var gemma: GemmaEngine
     private lateinit var parakeet: ParakeetRecognizer
-    private lateinit var liteRtTranscriber: LiteRtAudioTranscriber
     private lateinit var thermalGovernor: ThermalGovernor
     private lateinit var localScheduler: LocalInferenceScheduler
     private lateinit var transcriptionEngine: TranscriptionEngine
@@ -100,14 +98,10 @@ class InferenceService : Service() {
         store = InferenceStore.shared(this)
         gemma = GemmaEngine(this)
         parakeet = ParakeetRecognizer(this)
-        liteRtTranscriber = LiteRtAudioTranscriber(this)
         thermalGovernor = ThermalGovernor()
         localScheduler = LocalInferenceScheduler(
             unloadGemma = { gemma.unloadNow() },
-            unloadAsr = {
-                parakeet.unloadNow()
-                liteRtTranscriber.unloadNow()
-            },
+            unloadAsr = { parakeet.unloadNow() },
             canAdmit = ::hasSafeMemoryHeadroom,
         )
         transcriptionEngine = TranscriptionEngine(
@@ -115,7 +109,6 @@ class InferenceService : Service() {
             scheduler = localScheduler,
             thermalGovernor = thermalGovernor,
             recognizer = parakeet,
-            liteRtTranscriber = liteRtTranscriber,
             preferredAsrModelIdProvider = { store.getPreferredAsrModelId() },
         )
         openRouter = OpenRouterEngine()

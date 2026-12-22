@@ -86,7 +86,6 @@ class TranscriptionEngine(
     private val scheduler: LocalInferenceScheduler,
     private val thermalGovernor: ThermalGovernor,
     val recognizer: ParakeetRecognizer = ParakeetRecognizer(context),
-    val liteRtTranscriber: LiteRtAudioTranscriber = LiteRtAudioTranscriber(context),
     private val preferredAsrModelIdProvider: () -> String? = { null },
 ) {
     private val appContext = context.applicationContext
@@ -139,8 +138,7 @@ class TranscriptionEngine(
 
         val reqLang = req.language.trim().lowercase().substringBefore('-').substringBefore('_')
         val langSupported = reqLang in modelSpec.languages ||
-            (modelSpec.architecture == AsrArchitecture.SENSE_VOICE && (reqLang.isEmpty() || reqLang == "auto")) ||
-            (modelSpec.architecture == AsrArchitecture.LITERT_AUDIO_TRANSCRIBER && (reqLang.isEmpty() || reqLang == "auto"))
+            (modelSpec.architecture == AsrArchitecture.SENSE_VOICE && (reqLang.isEmpty() || reqLang == "auto"))
         if (!langSupported) {
             val supportedDesc = if (modelSpec.languages == setOf("en")) {
                 "English transcription only"
@@ -212,14 +210,6 @@ class TranscriptionEngine(
                 return@channelFlow
             }
 
-            val isLiteRt = modelSpec.architecture == AsrArchitecture.LITERT_AUDIO_TRANSCRIBER
-            // Never allow two ASR engines (LiteRT TPU/CPU vs Sherpa-ONNX) to overlap in RAM.
-            if (isLiteRt) {
-                recognizer.unloadNow()
-            } else {
-                liteRtTranscriber.unloadNow()
-            }
-
             val activeDecoder = try {
                 AudioWindowDecoder(fd).also { decoder = it }
             } catch (ue: AudioWindowDecoder.UnsupportedAudioException) {
@@ -238,12 +228,8 @@ class TranscriptionEngine(
             ).also { prefetcher = it }
 
             val rawDurationMs = activeDecoder.durationMs ?: req.durationMs
-            val activeSegmenter = if (isLiteRt) {
-                null
-            } else {
-                val vadFile = File(ModelCatalog.installedDir(appContext, modelSpec.id), ModelCatalog.ASSET_SILERO_VAD)
-                SileroSegmenter(vadFile.absolutePath).also { segmenter = it }
-            }
+            val vadFile = File(ModelCatalog.installedDir(appContext, modelSpec.id), ModelCatalog.ASSET_SILERO_VAD)
+            val activeSegmenter = SileroSegmenter(vadFile.absolutePath).also { segmenter = it }
 
             val windowSizeMs = windowSizeFor(modelSpec)
             val planner = WindowPlanner(
@@ -440,23 +426,14 @@ class TranscriptionEngine(
                 val previewThreads = topology.threadsPerWorker.coerceAtLeast(1)
 
                 if (planned.isPreview) {
-                    val previewSegments = if (isLiteRt) {
-                        liteRtTranscriber.transcribeWindow(
-                            modelId = modelSpec.id,
-                            samples16k = decoded.samples16k,
-                            windowStartMs = effectiveRange.startMs,
-                            windowEndMs = effectiveRange.endMs,
-                        )
-                    } else {
-                        recognizePreview(
-                            modelId = modelSpec.id,
-                            samples16k = decoded.samples16k,
-                            range = effectiveRange,
-                            numThreads = previewThreads,
-                            language = req.language,
-                            segmenter = activeSegmenter!!,
-                        )
-                    }
+                    val previewSegments = recognizePreview(
+                        modelId = modelSpec.id,
+                        samples16k = decoded.samples16k,
+                        range = effectiveRange,
+                        numThreads = previewThreads,
+                        language = req.language,
+                        segmenter = activeSegmenter,
+                    )
                     if (previewSegments.isNotEmpty() && !handle.isCancelled && planner.currentEpoch == planned.epoch) {
                         val ev = TranscriptionEvent.Segments(
                             range = effectiveRange,
@@ -473,237 +450,155 @@ class TranscriptionEngine(
 
                 val allWindowSegments = ArrayList<TranscriptSegment>()
 
-                if (isLiteRt) {
-                    currentCoroutineContext().ensureActive()
-                    if (handle.isCancelled) {
-                        send(TranscriptionEvent.Cancelled)
-                        return@channelFlow
-                    }
-                    if (activeLease?.isPreempted == true) {
-                        send(
-                            TranscriptionEvent.Failed(
-                                error = InferenceError(InferenceErrorCode.BUSY, "Paused for an active on-device request."),
-                                resumable = true,
-                            ),
-                        )
-                        return@channelFlow
-                    }
+                // Durable finalized window: Silero VAD -> multi-worker/single-worker ONNX recognition -> overlap reconciliation.
+                val speechChunks = activeSegmenter.segment(decoded.samples16k, effectiveRange.startMs)
 
-                    val preThermal = thermalGovernor.evaluate()
-                    if (preThermal != lastThermal) {
-                        lastThermal = preThermal
-                        send(TranscriptionEvent.ThermalChanged(preThermal))
-                    }
-                    if (preThermal == TranscriptionThermalState.CRITICAL) {
-                        unloadBackendsNow()
-                        send(
-                            TranscriptionEvent.Failed(
-                                error = InferenceError(InferenceErrorCode.INTERRUPTED, "Stopped to protect your phone · Resume later."),
-                                resumable = true,
-                            ),
-                        )
-                        return@channelFlow
-                    }
-                    if (preThermal == TranscriptionThermalState.PAUSED) {
-                        if (req.priority == TranscriptionPriority.BACKGROUND) {
+                if (speechChunks.isNotEmpty()) {
+                    val chunkWordLists = ArrayList<Pair<SpeechChunk, List<TimedWord>>>(speechChunks.size)
+                    val curTopology = thermalGovernor.recommendedWorkerTopology(req.priority, modelSpec.parallelWorkersCap)
+                    if (curTopology.workers >= 2 && speechChunks.size >= 2) {
+                        currentCoroutineContext().ensureActive()
+                        if (handle.isCancelled) {
+                            send(TranscriptionEvent.Cancelled)
+                            return@channelFlow
+                        }
+                        if (activeLease?.isPreempted == true) {
                             send(
                                 TranscriptionEvent.Failed(
-                                    error = InferenceError(InferenceErrorCode.BUSY, "Deferred while your phone cools."),
+                                    error = InferenceError(InferenceErrorCode.BUSY, "Paused for an active on-device request."),
                                     resumable = true,
                                 ),
                             )
                             return@channelFlow
                         }
-                        activePrefetcher.discard()
-                        continue@windowLoop
-                    }
-
-                    allWindowSegments += liteRtTranscriber.transcribeWindow(
-                        modelId = modelSpec.id,
-                        samples16k = decoded.samples16k,
-                        windowStartMs = effectiveRange.startMs,
-                        windowEndMs = effectiveRange.endMs,
-                    )
-
-                    if (handle.isCancelled) {
-                        send(TranscriptionEvent.Cancelled)
-                        return@channelFlow
-                    }
-                    if (activeLease?.isPreempted == true) {
-                        send(
-                            TranscriptionEvent.Failed(
-                                error = InferenceError(InferenceErrorCode.BUSY, "Paused for an active on-device request."),
-                                resumable = true,
-                            ),
+                        val batchOutputs = recognizer.recognizeBatch(
+                            modelId = modelSpec.id,
+                            chunks = speechChunks.map { it.samples },
+                            workers = curTopology.workers,
+                            threadsPerWorker = curTopology.threadsPerWorker,
+                            language = req.language,
+                            shouldContinue = {
+                                !handle.isCancelled &&
+                                    activeLease?.isPreempted != true &&
+                                    thermalGovernor.evaluate() != TranscriptionThermalState.CRITICAL
+                            },
                         )
-                        return@channelFlow
-                    }
-                    val postThermal = thermalGovernor.evaluate()
-                    if (postThermal != lastThermal) {
-                        lastThermal = postThermal
-                        send(TranscriptionEvent.ThermalChanged(postThermal))
-                    }
-                    if (postThermal == TranscriptionThermalState.CRITICAL) {
-                        unloadBackendsNow()
-                        send(
-                            TranscriptionEvent.Failed(
-                                error = InferenceError(InferenceErrorCode.INTERRUPTED, "Stopped to protect your phone · Resume later."),
-                                resumable = true,
-                            ),
-                        )
-                        return@channelFlow
-                    }
-                } else {
-                    // Durable finalized window: Silero VAD -> multi-worker/single-worker ONNX recognition -> overlap reconciliation.
-                    val speechChunks = activeSegmenter!!.segment(decoded.samples16k, effectiveRange.startMs)
 
-                    if (speechChunks.isNotEmpty()) {
-                        val chunkWordLists = ArrayList<Pair<SpeechChunk, List<TimedWord>>>(speechChunks.size)
-                        val curTopology = thermalGovernor.recommendedWorkerTopology(req.priority, modelSpec.parallelWorkersCap)
-                        if (curTopology.workers >= 2 && speechChunks.size >= 2) {
-                            currentCoroutineContext().ensureActive()
-                            if (handle.isCancelled) {
-                                send(TranscriptionEvent.Cancelled)
-                                return@channelFlow
-                            }
-                            if (activeLease?.isPreempted == true) {
-                                send(
-                                    TranscriptionEvent.Failed(
-                                        error = InferenceError(InferenceErrorCode.BUSY, "Paused for an active on-device request."),
-                                        resumable = true,
-                                    ),
-                                )
-                                return@channelFlow
-                            }
-                            val batchOutputs = recognizer.recognizeBatch(
-                                modelId = modelSpec.id,
-                                chunks = speechChunks.map { it.samples },
-                                workers = curTopology.workers,
-                                threadsPerWorker = curTopology.threadsPerWorker,
-                                language = req.language,
-                                shouldContinue = {
-                                    !handle.isCancelled &&
-                                        activeLease?.isPreempted != true &&
-                                        thermalGovernor.evaluate() != TranscriptionThermalState.CRITICAL
-                                },
+                        // Re-check control & thermal state immediately after batch completes.
+                        if (handle.isCancelled) {
+                            send(TranscriptionEvent.Cancelled)
+                            return@channelFlow
+                        }
+                        if (activeLease?.isPreempted == true) {
+                            send(
+                                TranscriptionEvent.Failed(
+                                    error = InferenceError(InferenceErrorCode.BUSY, "Paused for an active on-device request."),
+                                    resumable = true,
+                                ),
                             )
-
-                            // Re-check control & thermal state immediately after batch completes.
-                            if (handle.isCancelled) {
-                                send(TranscriptionEvent.Cancelled)
-                                return@channelFlow
-                            }
-                            if (activeLease?.isPreempted == true) {
-                                send(
-                                    TranscriptionEvent.Failed(
-                                        error = InferenceError(InferenceErrorCode.BUSY, "Paused for an active on-device request."),
-                                        resumable = true,
-                                    ),
-                                )
-                                return@channelFlow
-                            }
-                            val postThermal = thermalGovernor.evaluate()
-                            if (postThermal != lastThermal) {
-                                lastThermal = postThermal
-                                if (postThermal == TranscriptionThermalState.REDUCED ||
-                                    postThermal == TranscriptionThermalState.PAUSED
-                                ) {
-                                    recognizer.shrinkPool(1)
-                                }
-                                send(TranscriptionEvent.ThermalChanged(postThermal))
-                            }
-                            if (postThermal == TranscriptionThermalState.CRITICAL) {
-                                unloadBackendsNow()
-                                send(
-                                    TranscriptionEvent.Failed(
-                                        error = InferenceError(InferenceErrorCode.INTERRUPTED, "Stopped to protect your phone · Resume later."),
-                                        resumable = true,
-                                    ),
-                                )
-                                return@channelFlow
-                            }
-
-                            for (idx in speechChunks.indices) {
-                                val chunk = speechChunks[idx]
-                                val recOut = batchOutputs.getOrNull(idx) ?: continue
-                                val words = TranscriptAssembler.tokensToWords(recOut.tokens, chunk.startMs, chunk.endMs)
-                                if (words.isNotEmpty()) {
-                                    chunkWordLists += chunk to words
-                                } else {
-                                    val fallback = recOut.text.trim().replace(Regex("\\s+"), " ")
-                                    if (fallback.isNotEmpty()) {
-                                        chunkWordLists += chunk to listOf(TimedWord(fallback, chunk.startMs, chunk.endMs))
-                                    }
-                                }
-                            }
-                        } else {
-                            if (curTopology.workers <= 1 && recognizer.loadedWorkerCount > 1) {
+                            return@channelFlow
+                        }
+                        val postThermal = thermalGovernor.evaluate()
+                        if (postThermal != lastThermal) {
+                            lastThermal = postThermal
+                            if (postThermal == TranscriptionThermalState.REDUCED ||
+                                postThermal == TranscriptionThermalState.PAUSED
+                            ) {
                                 recognizer.shrinkPool(1)
                             }
-                            when (
-                                val outcome = recognizeChunksSequentially(
-                                    speechChunks = speechChunks,
-                                    modelSpec = modelSpec,
-                                    priority = req.priority,
-                                    language = req.language,
-                                    thermalGovernor = thermalGovernor,
-                                    recognizer = recognizer,
-                                    handle = handle,
-                                    isPreempted = { activeLease?.isPreempted == true },
-                                    lastThermal = lastThermal,
-                                    onThermalChanged = { nextThermal ->
-                                        lastThermal = nextThermal
-                                        send(TranscriptionEvent.ThermalChanged(nextThermal))
-                                    },
-                                    onCriticalUnload = { unloadBackendsNow() },
-                                )
-                            ) {
-                                is ChunkLoopOutcome.Completed -> chunkWordLists += outcome.chunkWordLists
-                                ChunkLoopOutcome.Cancelled -> {
-                                    send(TranscriptionEvent.Cancelled)
-                                    return@channelFlow
-                                }
-                                ChunkLoopOutcome.PausedForCooldown -> {
-                                    activePrefetcher.discard()
-                                    continue@windowLoop
-                                }
-                                is ChunkLoopOutcome.Failed -> {
-                                    send(
-                                        TranscriptionEvent.Failed(
-                                            error = InferenceError(outcome.code, outcome.message),
-                                            resumable = true,
-                                        ),
-                                    )
-                                    return@channelFlow
+                            send(TranscriptionEvent.ThermalChanged(postThermal))
+                        }
+                        if (postThermal == TranscriptionThermalState.CRITICAL) {
+                            unloadBackendsNow()
+                            send(
+                                TranscriptionEvent.Failed(
+                                    error = InferenceError(InferenceErrorCode.INTERRUPTED, "Stopped to protect your phone · Resume later."),
+                                    resumable = true,
+                                ),
+                            )
+                            return@channelFlow
+                        }
+
+                        for (idx in speechChunks.indices) {
+                            val chunk = speechChunks[idx]
+                            val recOut = batchOutputs.getOrNull(idx) ?: continue
+                            val words = TranscriptAssembler.tokensToWords(recOut.tokens, chunk.startMs, chunk.endMs)
+                            if (words.isNotEmpty()) {
+                                chunkWordLists += chunk to words
+                            } else {
+                                val fallback = recOut.text.trim().replace(Regex("\\s+"), " ")
+                                if (fallback.isNotEmpty()) {
+                                    chunkWordLists += chunk to listOf(TimedWord(fallback, chunk.startMs, chunk.endMs))
                                 }
                             }
                         }
-
-                        // Reconcile any forced-split 1.5s overlaps between consecutive chunks inside this window.
-                        for (i in 1 until chunkWordLists.size) {
-                            val (curChunk, curWords) = chunkWordLists[i]
-                            val ovStart = curChunk.overlapStartMs
-                            val ovEnd = curChunk.overlapEndMs
-                            if (ovStart != null && ovEnd != null) {
-                                val (prevChunk, prevWords) = chunkWordLists[i - 1]
-                                val (fixedPrev, fixedCur) = TranscriptAssembler.reconcileOverlap(
-                                    previous = prevWords,
-                                    next = curWords,
-                                    overlapStartMs = ovStart,
-                                    overlapEndMs = ovEnd,
+                    } else {
+                        if (curTopology.workers <= 1 && recognizer.loadedWorkerCount > 1) {
+                            recognizer.shrinkPool(1)
+                        }
+                        when (
+                            val outcome = recognizeChunksSequentially(
+                                speechChunks = speechChunks,
+                                modelSpec = modelSpec,
+                                priority = req.priority,
+                                language = req.language,
+                                thermalGovernor = thermalGovernor,
+                                recognizer = recognizer,
+                                handle = handle,
+                                isPreempted = { activeLease?.isPreempted == true },
+                                lastThermal = lastThermal,
+                                onThermalChanged = { nextThermal ->
+                                    lastThermal = nextThermal
+                                    send(TranscriptionEvent.ThermalChanged(nextThermal))
+                                },
+                                onCriticalUnload = { unloadBackendsNow() },
+                            )
+                        ) {
+                            is ChunkLoopOutcome.Completed -> chunkWordLists += outcome.chunkWordLists
+                            ChunkLoopOutcome.Cancelled -> {
+                                send(TranscriptionEvent.Cancelled)
+                                return@channelFlow
+                            }
+                            ChunkLoopOutcome.PausedForCooldown -> {
+                                activePrefetcher.discard()
+                                continue@windowLoop
+                            }
+                            is ChunkLoopOutcome.Failed -> {
+                                send(
+                                    TranscriptionEvent.Failed(
+                                        error = InferenceError(outcome.code, outcome.message),
+                                        resumable = true,
+                                    ),
                                 )
-                                chunkWordLists[i - 1] = prevChunk to fixedPrev
-                                chunkWordLists[i] = curChunk to fixedCur
+                                return@channelFlow
                             }
                         }
-
-                        val mergedWords = chunkWordLists.flatMap { it.second }
-                        allWindowSegments += TranscriptAssembler.wordsToSegments(
-                            words = mergedWords,
-                            rangeStartMs = effectiveRange.startMs,
-                            rangeEndMs = effectiveRange.endMs,
-                        )
                     }
+
+                    // Reconcile any forced-split 1.5s overlaps between consecutive chunks inside this window.
+                    for (i in 1 until chunkWordLists.size) {
+                        val (curChunk, curWords) = chunkWordLists[i]
+                        val ovStart = curChunk.overlapStartMs
+                        val ovEnd = curChunk.overlapEndMs
+                        if (ovStart != null && ovEnd != null) {
+                            val (prevChunk, prevWords) = chunkWordLists[i - 1]
+                            val (fixedPrev, fixedCur) = TranscriptAssembler.reconcileOverlap(
+                                previous = prevWords,
+                                next = curWords,
+                                overlapStartMs = ovStart,
+                                overlapEndMs = ovEnd,
+                            )
+                            chunkWordLists[i - 1] = prevChunk to fixedPrev
+                            chunkWordLists[i] = curChunk to fixedCur
+                        }
+                    }
+
+                    val mergedWords = chunkWordLists.flatMap { it.second }
+                    allWindowSegments += TranscriptAssembler.wordsToSegments(
+                        words = mergedWords,
+                        rangeStartMs = effectiveRange.startMs,
+                        rangeEndMs = effectiveRange.endMs,
+                    )
                 }
 
                 // Emit finalized chunk atomically (even if silence-only with empty segments!).
@@ -777,13 +672,10 @@ class TranscriptionEngine(
 
     suspend fun unloadBackendsNow() {
         recognizer.unloadNow()
-        liteRtTranscriber.unloadNow()
     }
 
     suspend fun unloadIfIdle(idleMs: Long = 90_000L) {
-        val unloadedSherpa = recognizer.unloadIfIdle(idleMs)
-        val unloadedLiteRt = liteRtTranscriber.unloadIfIdle(idleMs)
-        if ((unloadedSherpa || unloadedLiteRt) && !recognizer.isLoaded && !liteRtTranscriber.isLoaded) {
+        if (recognizer.unloadIfIdle(idleMs) && !recognizer.isLoaded) {
             scheduler.markUnloaded(LocalModelSlot.ASR)
         }
     }

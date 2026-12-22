@@ -40,16 +40,16 @@ class FastAsrEngineTest {
         assertEquals(
             listOf(
                 ModelCatalog.PARAKEET_CTC_110M_ID,
-                ModelCatalog.PARAKEET_V3_TPU_ID,
-                ModelCatalog.SENSE_VOICE_SMALL_ID,
                 ModelCatalog.PARAKEET_TDT_V2_ID,
+                ModelCatalog.SENSE_VOICE_SMALL_ID,
             ),
             ModelCatalog.ASR_MODELS.map { it.id },
         )
 
         val p110 = ModelCatalog.asrById(ModelCatalog.PARAKEET_CTC_110M_ID)!!
+        assertEquals("Parakeet 110M", p110.label)
         assertEquals(AsrArchitecture.NEMO_CTC, p110.architecture)
-        assertEquals(2, p110.parallelWorkersCap)
+        assertEquals(3, p110.parallelWorkersCap)
         assertEquals(setOf("en"), p110.languages)
         assertEquals(104_337_827L + 643_854L, p110.expectedBytes)
         assertEquals("17f945007b52ccd8b7200ffc7c5652e9e8e961dfdf479cefcabd06cf5703630b", p110.assets[0].sha256)
@@ -64,7 +64,14 @@ class FastAsrEngineTest {
         assertEquals("450e56bd2f036fe5b6aa821865838cc5aa9d8b0106134ce9a9ba0664abe6cd10", p110.installedAssets[1].sha256)
         assertEquals(WindowPlanner.FAST_CTC_WINDOW_MS, TranscriptionEngine.windowSizeFor(p110))
 
+        val p06 = ModelCatalog.asrById(ModelCatalog.PARAKEET_TDT_V2_ID)!!
+        assertEquals("Parakeet TDT 0.6B v2", p06.label)
+        assertEquals(AsrArchitecture.NEMO_TRANSDUCER, p06.architecture)
+        assertEquals(1, p06.parallelWorkersCap)
+        assertEquals(WindowPlanner.DEFAULT_WINDOW_MS, TranscriptionEngine.windowSizeFor(p06))
+
         val sv = ModelCatalog.asrById(ModelCatalog.SENSE_VOICE_SMALL_ID)!!
+        assertEquals("SenseVoice Small", sv.label)
         assertEquals(AsrArchitecture.SENSE_VOICE, sv.architecture)
         assertEquals(2, sv.parallelWorkersCap)
         assertEquals(setOf("en", "zh", "ja", "ko", "yue"), sv.languages)
@@ -72,11 +79,6 @@ class FastAsrEngineTest {
         assertEquals("12ca1a2ae7ecf3e0019ef2822307ee0b5cadc9196569e379b4c4026f8205276d", sv.assets[0].sha256)
         assertEquals("f449eb28dc567533d7fa59be34e2abca8784f771850c78a47fb731a31429a1dc", sv.assets[1].sha256)
         assertEquals(WindowPlanner.FAST_CTC_WINDOW_MS, TranscriptionEngine.windowSizeFor(sv))
-
-        val p06 = ModelCatalog.asrById(ModelCatalog.PARAKEET_TDT_V2_ID)!!
-        assertEquals(AsrArchitecture.NEMO_TRANSDUCER, p06.architecture)
-        assertEquals(1, p06.parallelWorkersCap)
-        assertEquals(WindowPlanner.DEFAULT_WINDOW_MS, TranscriptionEngine.windowSizeFor(p06))
     }
 
     @Test
@@ -118,18 +120,17 @@ class FastAsrEngineTest {
             listOf(
                 ModelCatalog.PARAKEET_TDT_V2_ID,
                 ModelCatalog.PARAKEET_CTC_110M_ID,
-                ModelCatalog.PARAKEET_V3_TPU_ID,
                 ModelCatalog.SENSE_VOICE_SMALL_ID,
             ),
             ModelCatalog.orderedAsrModels(ModelCatalog.PARAKEET_TDT_V2_ID, bothInstalled).map { it.id },
         )
 
-        // 5. Both SenseVoice and 0.6B installed, no preference -> catalog order picks SenseVoice over 0.6B.
+        // 5. Both 0.6B and SenseVoice installed, no preference -> catalog order picks 0.6B (#2) over SenseVoice (#3).
         val svAnd06: (String) -> Boolean = {
             it == ModelCatalog.SENSE_VOICE_SMALL_ID || it == ModelCatalog.PARAKEET_TDT_V2_ID
         }
         assertEquals(
-            ModelCatalog.SENSE_VOICE_SMALL_ID,
+            ModelCatalog.PARAKEET_TDT_V2_ID,
             ModelCatalog.resolvePreferredAsr(null, svAnd06).id,
         )
 
@@ -140,6 +141,7 @@ class FastAsrEngineTest {
         )
         assertNull(InferenceStore.normalizePreferredAsrModelId(""))
         assertNull(InferenceStore.normalizePreferredAsrModelId(ModelCatalog.GEMMA_4_E2B_ID))
+        assertNull(InferenceStore.normalizePreferredAsrModelId("parakeet-tdt-0.6b-v3-tpu"))
         assertNull(InferenceStore.normalizePreferredAsrModelId("nonexistent-asr"))
     }
 
@@ -353,7 +355,7 @@ class FastAsrEngineTest {
     }
 
     @Test
-    fun parallelBatchRunsTwoWorkersConcurrentlyPreservesOrderAndManagesMemorySafely() = runBlocking {
+    fun parallelBatchRunsThreeWorkersConcurrentlyPreservesOrderAndManagesMemorySafely() = runBlocking {
         val activeSessions = AtomicInteger(0)
         val createdCount = AtomicInteger(0)
         val releasedBeforeRecreate = AtomicInteger(0)
@@ -361,7 +363,7 @@ class FastAsrEngineTest {
 
         val inFlight = AtomicInteger(0)
         val maxConcurrent = AtomicInteger(0)
-        val twoRunningLatch = CountDownLatch(2)
+        val threeRunningLatch = CountDownLatch(3)
 
         val recognizer = ParakeetRecognizer(
             workerFactory = { spec, threads, _ ->
@@ -375,11 +377,11 @@ class FastAsrEngineTest {
                     override fun decode(samples16k: FloatArray): RecognitionOutput {
                         val cur = inFlight.incrementAndGet()
                         maxConcurrent.accumulateAndGet(cur, ::maxOf)
-                        twoRunningLatch.countDown()
-                        // Slow down chunk 0 so worker 1 finishes chunks 1..3 first, proving order preservation!
+                        threeRunningLatch.countDown()
+                        // Slow down chunk 0 so workers 1 & 2 finish chunks 1..5 first, proving order preservation!
                         val chunkTag = samples16k[0].toInt()
                         if (chunkTag == 0) {
-                            twoRunningLatch.await(1, TimeUnit.SECONDS)
+                            threeRunningLatch.await(1, TimeUnit.SECONDS)
                             Thread.sleep(60L)
                         } else {
                             Thread.sleep(5L)
@@ -401,26 +403,27 @@ class FastAsrEngineTest {
             computeDispatcher = Dispatchers.Default,
         )
 
-        val chunks = List(4) { i -> floatArrayOf(i.toFloat()) }
+        val chunks = List(6) { i -> floatArrayOf(i.toFloat()) }
         val results = recognizer.recognizeBatch(
             modelId = ModelCatalog.PARAKEET_CTC_110M_ID,
             chunks = chunks,
-            workers = 2,
+            workers = 3,
             threadsPerWorker = 2,
             language = "en",
         )
 
-        assertEquals(4, results.size)
-        assertEquals(2, recognizer.loadedWorkerCount)
-        assertEquals(2, maxConcurrent.get())
+        assertEquals(6, results.size)
+        assertEquals(3, recognizer.loadedWorkerCount)
+        assertEquals(3, activeSessions.get())
+        assertEquals(3, maxConcurrent.get())
         assertEquals(0, overlapOnReload.get())
         // Strict input order preserved despite chunk 0 finishing last!
         assertEquals(
-            listOf("▁chunk0", "▁chunk1", "▁chunk2", "▁chunk3"),
+            listOf("▁chunk0", "▁chunk1", "▁chunk2", "▁chunk3", "▁chunk4", "▁chunk5"),
             results.map { it.tokens.first().text },
         )
 
-        // Thermal REDUCED (2x2 -> 1x2): immediately drops worker #2 WITHOUT reloading worker #1!
+        // Thermal REDUCED (3x2 -> 1x2): immediately drops workers #2 and #3 WITHOUT reloading worker #1!
         val createdBeforeShrink = createdCount.get()
         recognizer.recognizeBatch(
             modelId = ModelCatalog.PARAKEET_CTC_110M_ID,
@@ -431,13 +434,26 @@ class FastAsrEngineTest {
         )
         assertEquals(1, recognizer.loadedWorkerCount)
         assertEquals(1, activeSessions.get())
-        assertEquals("Shrinking 2x2 -> 1x2 must reuse worker #1 without reloading", createdBeforeShrink, createdCount.get())
+        assertEquals("Shrinking 3x2 -> 1x2 must reuse worker #1 without reloading", createdBeforeShrink, createdCount.get())
+
+        // Re-expand to 3x2 and verify explicit shrinkPool(1) drops workers #2 and #3 cleanly.
+        recognizer.ensurePoolLoaded(
+            modelId = ModelCatalog.PARAKEET_CTC_110M_ID,
+            workers = 3,
+            threadsPerWorker = 2,
+            language = "en",
+        )
+        assertEquals(3, recognizer.loadedWorkerCount)
+        assertEquals(3, activeSessions.get())
+        recognizer.shrinkPool(1)
+        assertEquals(1, recognizer.loadedWorkerCount)
+        assertEquals(1, activeSessions.get())
 
         // Switching to Parakeet 0.6B (parallelWorkersCap = 1): must unload old session FIRST and cap workers to 1!
         recognizer.recognizeBatch(
             modelId = ModelCatalog.PARAKEET_TDT_V2_ID,
             chunks = listOf(floatArrayOf(1f), floatArrayOf(2f)),
-            workers = 2, // should be clamped to 1!
+            workers = 3, // should be clamped to 1!
             threadsPerWorker = 4,
             language = "en",
         )
@@ -452,7 +468,7 @@ class FastAsrEngineTest {
     }
 
     @Test
-    fun singleChunkWindowPreservesWarmTwoByTwoTopologyWithoutSessionThrashing() = runBlocking {
+    fun singleChunkWindowPreservesWarmThreeByTwoTopologyWithoutSessionThrashing() = runBlocking {
         val createdThreads = ArrayList<Int>()
         val recognizer = ParakeetRecognizer(
             workerFactory = { _, threads, _ ->
@@ -471,23 +487,23 @@ class FastAsrEngineTest {
         )
 
         val ctcSpec = ModelCatalog.asrById(ModelCatalog.PARAKEET_CTC_110M_ID)!!
-        val thermal = ThermalGovernor(availableProcessors = 8)
+        val thermal = ThermalGovernor(availableProcessors = 7)
 
-        // Warm up 2x2 parallel worker pool (2 sessions x 2 threads).
+        // Warm up 3x2 parallel worker pool (3 sessions x 2 threads).
         recognizer.recognizeBatch(
             modelId = ctcSpec.id,
-            chunks = listOf(floatArrayOf(1f), floatArrayOf(2f)),
-            workers = 2,
+            chunks = listOf(floatArrayOf(1f), floatArrayOf(2f), floatArrayOf(3f)),
+            workers = 3,
             threadsPerWorker = 2,
             language = "en",
         )
-        assertEquals(listOf(2, 2), createdThreads)
-        assertEquals(2, recognizer.loadedWorkerCount)
+        assertEquals(listOf(2, 2, 2), createdThreads)
+        assertEquals(3, recognizer.loadedWorkerCount)
 
         // A 1-chunk window in NORMAL thermal state MUST keep threadsPerWorker=2 and reuse the warm pool!
         val singleChunk = listOf(
             SpeechChunk(
-                samples = floatArrayOf(3f),
+                samples = floatArrayOf(4f),
                 startMs = 60_000L,
                 endMs = 75_000L,
             ),
@@ -508,21 +524,21 @@ class FastAsrEngineTest {
 
         assertTrue(outcome is TranscriptionEngine.ChunkLoopOutcome.Completed)
         assertEquals(
-            "Single-chunk window must reuse warm 2x2 sessions without tearing down to load 1x4",
-            listOf(2, 2),
+            "Single-chunk window must reuse warm 3x2 sessions without tearing down to load 1x4",
+            listOf(2, 2, 2),
             createdThreads,
         )
-        assertEquals(2, recognizer.loadedWorkerCount)
+        assertEquals(3, recognizer.loadedWorkerCount)
 
-        // Subsequent 2-chunk window also reuses the exact same 2 warm sessions.
+        // Subsequent 3-chunk window also reuses the exact same 3 warm sessions.
         recognizer.recognizeBatch(
             modelId = ctcSpec.id,
-            chunks = listOf(floatArrayOf(4f), floatArrayOf(5f)),
-            workers = 2,
+            chunks = listOf(floatArrayOf(5f), floatArrayOf(6f), floatArrayOf(7f)),
+            workers = 3,
             threadsPerWorker = 2,
             language = "en",
         )
-        assertEquals(listOf(2, 2), createdThreads)
+        assertEquals(listOf(2, 2, 2), createdThreads)
         recognizer.unloadNow()
     }
 
@@ -533,7 +549,7 @@ class FastAsrEngineTest {
         // 1. INTERACTIVE: escalates to PAUSED after chunk 0 -> breaks to cooldown without decoding chunk 1 or loading 1-thread session.
         val interactiveCreatedThreads = ArrayList<Int>()
         val interactiveDecoded = AtomicInteger(0)
-        val interactiveThermal = ThermalGovernor(availableProcessors = 8)
+        val interactiveThermal = ThermalGovernor(availableProcessors = 7)
         val interactiveRecognizer = ParakeetRecognizer(
             workerFactory = { _, threads, _ ->
                 interactiveCreatedThreads += threads
@@ -550,9 +566,9 @@ class FastAsrEngineTest {
             },
             computeDispatcher = Dispatchers.Default,
         )
-        // Warm 2x2 pool before entering sequential chunk loop.
-        interactiveRecognizer.ensurePoolLoaded(ctcSpec.id, workers = 2, threadsPerWorker = 2, language = "en")
-        assertEquals(listOf(2, 2), interactiveCreatedThreads)
+        // Warm 3x2 pool before entering sequential chunk loop.
+        interactiveRecognizer.ensurePoolLoaded(ctcSpec.id, workers = 3, threadsPerWorker = 2, language = "en")
+        assertEquals(listOf(2, 2, 2), interactiveCreatedThreads)
 
         val observedInteractiveThermals = ArrayList<TranscriptionThermalState>()
         val chunks = listOf(
@@ -578,7 +594,7 @@ class FastAsrEngineTest {
         assertEquals(listOf(TranscriptionThermalState.PAUSED), observedInteractiveThermals)
         assertEquals(1, interactiveRecognizer.loadedWorkerCount)
         assertFalse("Must never load a 1-thread session while PAUSED", 1 in interactiveCreatedThreads)
-        assertEquals(listOf(2, 2), interactiveCreatedThreads)
+        assertEquals(listOf(2, 2, 2), interactiveCreatedThreads)
         interactiveRecognizer.unloadNow()
 
         // 2. BACKGROUND: enters PAUSED -> emits resumable BUSY failure immediately without loading a 1-thread session.

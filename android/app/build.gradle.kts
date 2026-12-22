@@ -26,14 +26,6 @@ android {
     }
     testOptions { unitTests.isReturnDefaultValues = true }
 
-    packaging {
-        jniLibs {
-            // Extract native .so libraries (including LiteRT Google Tensor NPU dispatch/compiler plugins)
-            // into context.applicationInfo.nativeLibraryDir.
-            useLegacyPackaging = true
-        }
-    }
-
     sourceSets {
         getByName("test") {
             java.srcDir("src/helper/java")
@@ -98,12 +90,6 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("com.google.ai.edge.litertlm:litertlm-android:0.21.0")
-    implementation("com.google.mediapipe:tasks-audio:1.5.0") {
-        // litertlm-android already brings litert-ynnpack:2.5.0 (drop-in replacement for litert
-        // providing the same org.tensorflow.lite.* classes and libLiteRt.so with YNNPACK enabled).
-        exclude(group = "com.google.ai.edge.litert", module = "litert")
-    }
-    implementation("com.google.ai.edge.litert:litert-npu-runtime-google-tensor:2.5.0")
     implementation(files("libs/sherpa-onnx-2.0.4.aar"))
     implementation("org.apache.commons:commons-compress:1.27.1")
     testImplementation("junit:junit:4.13.2")

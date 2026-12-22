@@ -1,7 +1,6 @@
 package dev.mandel.layer.inference
 
 import android.content.Context
-import android.os.Build
 import dev.mandel.layer.client.inference.InputModality
 import dev.mandel.layer.client.inference.Provider
 import dev.mandel.layer.inference.providers.ChatGptAuth
@@ -11,7 +10,6 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
-import java.util.Locale
 
 /**
  * Unified descriptor for a dynamically fetched cloud model across OpenRouter, ChatGPT SIWC,
@@ -121,81 +119,6 @@ enum class AsrArchitecture {
     NEMO_TRANSDUCER,
     NEMO_CTC,
     SENSE_VOICE,
-    LITERT_AUDIO_TRANSCRIBER,
-}
-
-/**
- * Detected Google Tensor SoC generation for selecting AOT-compiled LiteRT NPU/TPU bundles.
- */
-enum class TensorSoc {
-    TENSOR_G6,
-    TENSOR_G5,
-    OTHER,
-    ;
-
-    val isTensorTpu: Boolean
-        get() = this == TENSOR_G6 || this == TENSOR_G5
-}
-
-/**
- * Pure, unit-testable Google Tensor SoC detector using `Build.SOC_MANUFACTURER` + `Build.SOC_MODEL`
- * (API 31+) with fallback checks on `Build.HARDWARE` and `Build.BOARD`.
- */
-object DeviceSoc {
-    private val TENSOR_G6_REGEX = Regex("""(?i)(?:^|[^a-z0-9])tensor[\s_-]*g6(?:$|[^a-z0-9])""")
-    private val TENSOR_G5_REGEX = Regex("""(?i)(?:^|[^a-z0-9])tensor[\s_-]*g5(?:$|[^a-z0-9])""")
-    private val BARE_G6_REGEX = Regex("""(?i)(?:^|[^a-z0-9])g6(?:$|[^a-z0-9])""")
-    private val BARE_G5_REGEX = Regex("""(?i)(?:^|[^a-z0-9])g5(?:$|[^a-z0-9])""")
-
-    fun currentSocManufacturer(): String = runCatching {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) Build.SOC_MANUFACTURER.orEmpty() else ""
-    }.getOrDefault("")
-
-    fun currentSocModel(): String = runCatching {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) Build.SOC_MODEL.orEmpty() else ""
-    }.getOrDefault("")
-
-    fun currentHardware(): String = runCatching { Build.HARDWARE.orEmpty() }.getOrDefault("")
-
-    fun currentBoard(): String = runCatching { Build.BOARD.orEmpty() }.getOrDefault("")
-
-    fun detectTensorSoc(
-        socModel: String = currentSocModel(),
-        hardware: String = currentHardware(),
-        board: String = currentBoard(),
-        socManufacturer: String = currentSocManufacturer(),
-    ): TensorSoc {
-        val cleanManufacturer = socManufacturer.trim()
-        val isGoogleManufacturer = cleanManufacturer.contains("google", ignoreCase = true)
-        if (cleanManufacturer.isNotEmpty() && !isGoogleManufacturer) {
-            return TensorSoc.OTHER
-        }
-
-        val cleanSoc = socModel.trim().lowercase(Locale.ROOT)
-        if (cleanSoc.isNotEmpty()) {
-            if (TENSOR_G6_REGEX.containsMatchIn(cleanSoc)) return TensorSoc.TENSOR_G6
-            if (TENSOR_G5_REGEX.containsMatchIn(cleanSoc)) return TensorSoc.TENSOR_G5
-            if (isGoogleManufacturer) {
-                if (BARE_G6_REGEX.containsMatchIn(cleanSoc)) return TensorSoc.TENSOR_G6
-                if (BARE_G5_REGEX.containsMatchIn(cleanSoc)) return TensorSoc.TENSOR_G5
-            }
-        }
-        val fallback = "${hardware.trim()} ${board.trim()}".trim().lowercase(Locale.ROOT)
-        if (fallback.isNotEmpty()) {
-            if (TENSOR_G6_REGEX.containsMatchIn(fallback)) return TensorSoc.TENSOR_G6
-            if (TENSOR_G5_REGEX.containsMatchIn(fallback)) return TensorSoc.TENSOR_G5
-        }
-        return TensorSoc.OTHER
-    }
-
-    val current: TensorSoc
-        get() = detectTensorSoc()
-
-    fun tpuDisplayLabel(soc: TensorSoc = detectTensorSoc()): String? = when (soc) {
-        TensorSoc.TENSOR_G6 -> "Tensor G6 TPU"
-        TensorSoc.TENSOR_G5 -> "Tensor G5 TPU"
-        TensorSoc.OTHER -> null
-    }
 }
 
 data class ArchiveMember(
@@ -263,17 +186,12 @@ data class LocalModelSpec(
  *
  * - [LOCAL_MODELS] lists local generation models (Gemma 4 `.litertlm`) for backward compatibility.
  * - [ASR_MODELS] lists local speech transcription models ordered fastest-default first:
- *   Parakeet 110M CTC -> SenseVoice Small (Multilingual) -> Parakeet TDT 0.6B v2.
+ *   Parakeet 110M -> Parakeet TDT 0.6B v2 -> SenseVoice Small.
  * - [ALL_MODELS] combines both for download management and storage accounting.
  */
 object ModelCatalog {
     const val GEMMA_4_E2B_ID = "gemma-4-e2b"
     const val GEMMA_4_E4B_ID = "gemma-4-e4b"
-
-    const val PARAKEET_V3_TPU_ID = "parakeet-tdt-0.6b-v3-tpu"
-    const val PARAKEET_V3_G6_REVISION = "r1-g6"
-    const val PARAKEET_V3_G5_REVISION = "r1-g5"
-    const val PARAKEET_V3_CPU_REVISION = "r1-cpu"
 
     const val PARAKEET_CTC_110M_ID = "parakeet-tdt-ctc-110m-en-int8"
     const val PARAKEET_CTC_110M_REVISION = "r1"
@@ -282,41 +200,12 @@ object ModelCatalog {
     const val PARAKEET_TDT_V2_ID = "parakeet-tdt-0.6b-v2-int8"
     const val PARAKEET_TDT_V2_REVISION = "r1"
 
-    const val ASSET_LITERT_MODEL = "model.litertlm"
     const val ASSET_MODEL = "model.int8.onnx"
     const val ASSET_ENCODER = "encoder.int8.onnx"
     const val ASSET_DECODER = "decoder.int8.onnx"
     const val ASSET_JOINER = "joiner.int8.onnx"
     const val ASSET_TOKENS = "tokens.txt"
     const val ASSET_SILERO_VAD = "silero_vad.onnx"
-
-    /** All 25 European languages supported by NVIDIA Parakeet TDT 0.6B v3. */
-    val PARAKEET_V3_LANGUAGES: Set<String> = setOf(
-        "en", "bg", "hr", "cs", "da", "nl", "et", "fi", "fr", "de",
-        "el", "hu", "it", "lv", "lt", "mt", "pl", "pt", "ro", "sk",
-        "sl", "es", "sv", "ru", "uk",
-    )
-
-    private val PARAKEET_V3_G6_ASSET = ModelAsset(
-        fileName = ASSET_LITERT_MODEL,
-        url = "https://huggingface.co/litert-community/parakeet-tdt-0.6b-v3/resolve/main/parakeet_tdt_0.6b_v3_5s_i8_stateful_Google_Tensor_G6.litertlm",
-        sizeBytes = 761_676_464L,
-        sha256 = "eb2b1287c98b817c8dbe836a4148fea08b727887489edb753a693ba0e83d205f",
-    )
-
-    private val PARAKEET_V3_G5_ASSET = ModelAsset(
-        fileName = ASSET_LITERT_MODEL,
-        url = "https://huggingface.co/litert-community/parakeet-tdt-0.6b-v3/resolve/main/parakeet_tdt_0.6b_v3_5s_i8_stateful_Google_Tensor_G5.litertlm",
-        sizeBytes = 722_972_848L,
-        sha256 = "67af330fd9b012d45f0a5f8af853a66be54310f2381f9a7a6eef21488540e2be",
-    )
-
-    private val PARAKEET_V3_CPU_ASSET = ModelAsset(
-        fileName = ASSET_LITERT_MODEL,
-        url = "https://huggingface.co/litert-community/parakeet-tdt-0.6b-v3/resolve/main/parakeet_tdt_0.6b_v3_5s_i8_stateful.litertlm",
-        sizeBytes = 614_588_752L,
-        sha256 = "66c5a74cf6c2c1d2b990901f6cece5bb53e3214dbceafa0989900a6f0eeb3504",
-    )
 
     private val SILERO_VAD_ASSET = ModelAsset(
         fileName = ASSET_SILERO_VAD,
@@ -420,7 +309,7 @@ object ModelCatalog {
 
     private val PARAKEET_CTC_110M_SPEC = LocalModelSpec(
         id = PARAKEET_CTC_110M_ID,
-        label = "Parakeet 110M (Fast)",
+        label = "Parakeet 110M",
         subtitle = "Fast on-device English · Timestamped text · 105 MB",
         downloadUrl = PARAKEET_CTC_110M_ASSETS.first().url,
         expectedBytes = PARAKEET_CTC_110M_ASSETS.sumOf { it.sizeBytes },
@@ -435,27 +324,7 @@ object ModelCatalog {
         segmentTimestamps = true,
         wordTimestamps = true,
         architecture = AsrArchitecture.NEMO_CTC,
-        parallelWorkersCap = 2,
-    )
-
-    private val SENSE_VOICE_SMALL_SPEC = LocalModelSpec(
-        id = SENSE_VOICE_SMALL_ID,
-        label = "SenseVoice Small (Multilingual)",
-        subtitle = "Fast multilingual · EN, ZH, JA, KO, YUE · 238 MB",
-        downloadUrl = SENSE_VOICE_SMALL_ASSETS.first().url,
-        expectedBytes = SENSE_VOICE_SMALL_ASSETS.sumOf { it.sizeBytes },
-        sha256 = SENSE_VOICE_SMALL_ASSETS.first().sha256,
-        inputs = setOf(InputModality.AUDIO),
-        contextTokens = 0,
-        kind = ModelKind.TRANSCRIPTION,
-        revision = SENSE_VOICE_SMALL_REVISION,
-        languages = setOf("en", "zh", "ja", "ko", "yue"),
-        assets = SENSE_VOICE_SMALL_ASSETS,
-        attribution = "Weights: FunAudioLLM SenseVoice Small (Apache 2.0). ONNX export & Silero VAD runtime: Sherpa-ONNX (Apache 2.0).",
-        segmentTimestamps = true,
-        wordTimestamps = true,
-        architecture = AsrArchitecture.SENSE_VOICE,
-        parallelWorkersCap = 2,
+        parallelWorkersCap = 3,
     )
 
     private val PARAKEET_TDT_V2_SPEC = LocalModelSpec(
@@ -478,71 +347,31 @@ object ModelCatalog {
         parallelWorkersCap = 1,
     )
 
-    /**
-     * Builds the SoC-matched LiteRT `parakeet-tdt-0.6b-v3` bundle descriptor:
-     * AOT-compiled Tensor G6/G5 TPU bundle on Pixel 11/10, or generic INT8 LiteRT CPU bundle elsewhere.
-     */
-    fun parakeetV3SpecFor(soc: TensorSoc = DeviceSoc.detectTensorSoc()): LocalModelSpec {
-        val asset: ModelAsset
-        val revision: String
-        val label: String
-        val subtitle: String
-        when (soc) {
-            TensorSoc.TENSOR_G6 -> {
-                asset = PARAKEET_V3_G6_ASSET
-                revision = PARAKEET_V3_G6_REVISION
-                label = "Parakeet v3 (Tensor TPU)"
-                subtitle = "On device · Tensor G6 TPU · 25 languages · 762 MB"
-            }
-            TensorSoc.TENSOR_G5 -> {
-                asset = PARAKEET_V3_G5_ASSET
-                revision = PARAKEET_V3_G5_REVISION
-                label = "Parakeet v3 (Tensor TPU)"
-                subtitle = "On device · Tensor G5 TPU · 25 languages · 723 MB"
-            }
-            TensorSoc.OTHER -> {
-                asset = PARAKEET_V3_CPU_ASSET
-                revision = PARAKEET_V3_CPU_REVISION
-                label = "Parakeet v3 (LiteRT)"
-                subtitle = "On device · LiteRT CPU · 25 languages · 615 MB"
-            }
-        }
-        return LocalModelSpec(
-            id = PARAKEET_V3_TPU_ID,
-            label = label,
-            subtitle = subtitle,
-            downloadUrl = asset.url,
-            expectedBytes = asset.sizeBytes,
-            sha256 = asset.sha256,
-            inputs = setOf(InputModality.AUDIO),
-            contextTokens = 0,
-            kind = ModelKind.TRANSCRIPTION,
-            revision = revision,
-            languages = PARAKEET_V3_LANGUAGES,
-            assets = listOf(asset),
-            attribution = "Weights: NVIDIA Parakeet TDT 0.6B v3 (CC BY 4.0). LiteRT-LM & Google Tensor NPU runtime: Google AI Edge / MediaPipe (Apache 2.0).",
-            segmentTimestamps = true,
-            wordTimestamps = false,
-            architecture = AsrArchitecture.LITERT_AUDIO_TRANSCRIBER,
-            parallelWorkersCap = 1,
-        )
-    }
+    private val SENSE_VOICE_SMALL_SPEC = LocalModelSpec(
+        id = SENSE_VOICE_SMALL_ID,
+        label = "SenseVoice Small",
+        subtitle = "Fast multilingual · EN, ZH, JA, KO, YUE · 238 MB",
+        downloadUrl = SENSE_VOICE_SMALL_ASSETS.first().url,
+        expectedBytes = SENSE_VOICE_SMALL_ASSETS.sumOf { it.sizeBytes },
+        sha256 = SENSE_VOICE_SMALL_ASSETS.first().sha256,
+        inputs = setOf(InputModality.AUDIO),
+        contextTokens = 0,
+        kind = ModelKind.TRANSCRIPTION,
+        revision = SENSE_VOICE_SMALL_REVISION,
+        languages = setOf("en", "zh", "ja", "ko", "yue"),
+        assets = SENSE_VOICE_SMALL_ASSETS,
+        attribution = "Weights: FunAudioLLM SenseVoice Small (Apache 2.0). ONNX export & Silero VAD runtime: Sherpa-ONNX (Apache 2.0).",
+        segmentTimestamps = true,
+        wordTimestamps = true,
+        architecture = AsrArchitecture.SENSE_VOICE,
+        parallelWorkersCap = 2,
+    )
 
-    /**
-     * Pure SoC-aware ASR catalog ordering:
-     * - On Tensor G6 / G5: `[Parakeet v3 TPU, Parakeet 110M Fast, SenseVoice Small, Parakeet 0.6B]`
-     * - On other phones: `[Parakeet 110M Fast, Parakeet v3 LiteRT, SenseVoice Small, Parakeet 0.6B]`
-     */
-    fun asrModelsFor(soc: TensorSoc = DeviceSoc.detectTensorSoc()): List<LocalModelSpec> {
-        val parakeetV3 = parakeetV3SpecFor(soc)
-        return if (soc.isTensorTpu) {
-            listOf(parakeetV3, PARAKEET_CTC_110M_SPEC, SENSE_VOICE_SMALL_SPEC, PARAKEET_TDT_V2_SPEC)
-        } else {
-            listOf(PARAKEET_CTC_110M_SPEC, parakeetV3, SENSE_VOICE_SMALL_SPEC, PARAKEET_TDT_V2_SPEC)
-        }
-    }
-
-    val ASR_MODELS: List<LocalModelSpec> = asrModelsFor(DeviceSoc.detectTensorSoc())
+    val ASR_MODELS: List<LocalModelSpec> = listOf(
+        PARAKEET_CTC_110M_SPEC,
+        PARAKEET_TDT_V2_SPEC,
+        SENSE_VOICE_SMALL_SPEC,
+    )
 
     val ALL_MODELS: List<LocalModelSpec> = LOCAL_MODELS + ASR_MODELS
 
@@ -557,8 +386,7 @@ object ModelCatalog {
     /**
      * Resolves the active on-device ASR model:
      * 1. [preferredId] if it is a valid ASR model and currently installed.
-     * 2. Otherwise the first installed model in [catalog] order (on Tensor G6/G5: Parakeet v3 TPU first;
-     *    on other phones: Parakeet 110M first).
+     * 2. Otherwise the first installed model in [catalog] order (Parakeet 110M -> Parakeet TDT 0.6B v2 -> SenseVoice Small).
      * 3. Otherwise [preferredId] if it is a valid ASR spec, else `catalog.first()`.
      */
     fun resolvePreferredAsr(context: Context, preferredId: String?): LocalModelSpec =

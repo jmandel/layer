@@ -18,7 +18,7 @@ data class WorkerTopology(
  * Monitors Android `PowerManager.currentThermalStatus` with hysteresis for on-device ASR.
  *
  * Policy (Astra §1.5 + big.LITTLE core tuning):
- * - `NONE` / `LIGHT`     -> [TranscriptionThermalState.NORMAL] (4 threads single-session, or 2×2 workers for fast CTC models on ≥6 cores)
+ * - `NONE` / `LIGHT`     -> [TranscriptionThermalState.NORMAL] (4 threads single-session, or 3×2 / 2×2 workers for fast CTC models on ≥6 cores)
  * - `MODERATE`           -> [TranscriptionThermalState.REDUCED] (1 worker × 2 threads at next safe boundary)
  * - `SEVERE`             -> [TranscriptionThermalState.PAUSED] (interactive yields & pauses; background defers)
  * - `CRITICAL` / higher  -> [TranscriptionThermalState.CRITICAL] (abort, unload, resumable failure)
@@ -79,31 +79,35 @@ class ThermalGovernor(
 
     /**
      * Recommends parallel worker count and threads-per-worker for a model capped at [maxWorkers]:
+     * - Ultra-fast CTC models (`maxWorkers >= 3`) during interactive `NORMAL` thermal state on ≥6-core
+     *   SoCs run `3 × 2` (3 independent workers × 2 threads = 6 cores in parallel).
      * - Fast small models (`maxWorkers >= 2`) during interactive `NORMAL` thermal state on ≥6-core
      *   SoCs run `2 × 2` (2 independent workers × 2 threads = 4 big/mid cores in parallel).
-     * - All other active cases run a single worker with [recommendedThreads] (`4` for `NORMAL`,
-     *   `2` for `REDUCED`).
+     * - All other active cases run a single worker (`4` threads for `NORMAL`, `2` for `REDUCED`).
      * - `PAUSED` / `CRITICAL` return `WorkerTopology(0, 0)`.
      */
     fun recommendedWorkerTopology(
         priority: TranscriptionPriority,
         maxWorkers: Int,
-    ): WorkerTopology {
-        val thermal = evaluate()
-        if (thermal == TranscriptionThermalState.PAUSED || thermal == TranscriptionThermalState.CRITICAL) {
-            return WorkerTopology(workers = 0, threadsPerWorker = 0)
+    ): WorkerTopology = when (evaluate()) {
+        TranscriptionThermalState.PAUSED,
+        TranscriptionThermalState.CRITICAL,
+        -> WorkerTopology(workers = 0, threadsPerWorker = 0)
+        TranscriptionThermalState.REDUCED ->
+            WorkerTopology(workers = 1, threadsPerWorker = REDUCED_THREADS)
+        TranscriptionThermalState.NORMAL -> {
+            if (priority == TranscriptionPriority.INTERACTIVE &&
+                availableProcessors >= MIN_CORES_FOR_PARALLEL_WORKERS
+            ) {
+                when {
+                    maxWorkers >= 3 -> WorkerTopology(workers = 3, threadsPerWorker = PARALLEL_WORKER_THREADS)
+                    maxWorkers >= 2 -> WorkerTopology(workers = 2, threadsPerWorker = PARALLEL_WORKER_THREADS)
+                    else -> WorkerTopology(workers = 1, threadsPerWorker = NORMAL_THREADS)
+                }
+            } else {
+                WorkerTopology(workers = 1, threadsPerWorker = NORMAL_THREADS)
+            }
         }
-        if (maxWorkers >= 2 &&
-            priority == TranscriptionPriority.INTERACTIVE &&
-            thermal == TranscriptionThermalState.NORMAL &&
-            availableProcessors >= MIN_CORES_FOR_PARALLEL_WORKERS
-        ) {
-            return WorkerTopology(workers = 2, threadsPerWorker = PARALLEL_WORKER_THREADS)
-        }
-        return WorkerTopology(
-            workers = 1,
-            threadsPerWorker = recommendedThreads(priority),
-        )
     }
 
     fun shouldPause(priority: TranscriptionPriority): Boolean {

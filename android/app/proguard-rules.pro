@@ -47,13 +47,6 @@
 -dontwarn com.google.ai.edge.litert.**
 -dontwarn com.google.gson.**
 
-# MediaPipe Tasks Audio (AudioTranscriber) & Core (BaseOptions, Delegate, NpuOptions, CpuOptions, AutoValue).
-# libmediapipe_tasks_audio_jni.so looks up AudioTranscriberResult and Segment via FindClass/GetStaticMethodID.
--keep class com.google.mediapipe.tasks.audio.audiotranscriber.** { *; }
--keep class com.google.mediapipe.tasks.core.** { *; }
--keep class com.google.mediapipe.framework.** { *; }
--dontwarn com.google.mediapipe.**
-
 # OkHttp optional platform TLS providers not present on Android.
 -dontwarn org.conscrypt.**
 -dontwarn org.bouncycastle.**
