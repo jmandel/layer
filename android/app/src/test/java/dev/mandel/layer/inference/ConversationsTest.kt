@@ -1,0 +1,86 @@
+package dev.mandel.layer.inference
+
+import dev.mandel.layer.client.inference.ChatMessage
+import dev.mandel.layer.client.inference.Conversation
+import dev.mandel.layer.client.inference.InferenceEvent
+import dev.mandel.layer.client.inference.ToolDef
+import dev.mandel.layer.client.inference.ToolUse
+import dev.mandel.layer.inference.providers.CompletionsChat
+import dev.mandel.layer.inference.providers.ResolvedConversation
+import dev.mandel.layer.inference.providers.ResponsesChat
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Test
+
+class ConversationsTest {
+    private val chat = Conversation(
+        "Be brief.",
+        listOf(
+            ChatMessage.User("battery?"),
+            ChatMessage.Assistant("Checking.", listOf(ToolUse("c1", "shell", "{\"command\":\"dumpsys battery\"}")), "[{\"type\":\"reasoning.text\"}]"),
+            ChatMessage.ToolResult("c1", "shell", "level: 15"),
+        ),
+        listOf(ToolDef("shell", "Runs a command", "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"}}}")),
+    )
+    private val resolved = ResolvedConversation(chat, emptyList())
+
+    @Test fun survivesTheWire() = assertEquals(chat, Conversation.decode(chat.encode()))
+
+    /** developers.openai.com/siwc: these fields make a plan request fail. */
+    @Test fun planRequestsLeaveOutWhatPlansRefuse() {
+        val o = ResponsesChat.payload("gpt-6.1-sol", resolved, plan = true, maxOutputTokens = 9, reasons = true)
+        for (f in listOf("max_output_tokens", "temperature", "top_p", "user", "metadata", "truncation", "previous_response_id")) assertFalse(f, o.has(f))
+        assertEquals(false, o.getBoolean("store"))
+        assertEquals("Be brief.", o.getString("instructions"))
+        val group = o.getJSONArray("tools").getJSONObject(0)
+        assertEquals("namespace", group.getString("type"))
+        assertEquals("shell", group.getJSONArray("tools").getJSONObject(0).getString("name"))
+        val input = o.getJSONArray("input")
+        assertEquals(group.getString("name"), input.getJSONObject(2).getString("namespace"))
+        assertEquals("c1", input.getJSONObject(3).getString("call_id"))
+    }
+
+    @Test fun apiKeysGetPlainFunctions() {
+        val o = ResponsesChat.payload("gpt-6.1", resolved, plan = false, maxOutputTokens = 9, reasons = false)
+        assertEquals("function", o.getJSONArray("tools").getJSONObject(0).getString("type"))
+        assertEquals(9, o.getInt("max_output_tokens"))
+    }
+
+    @Test fun responsesStreamGivesToolCallsAsTheyForm() {
+        val r = ResponsesChat.Reader()
+        fun ev(t: String, j: String) = r.read(t, JSONObject(j))
+        assertEquals(InferenceEvent.ToolDelta("c9", "shell", ""), ev("response.output_item.added", """{"item":{"id":"fc","type":"function_call","call_id":"c9","name":"shell"}}"""))
+        assertEquals(InferenceEvent.ToolDelta("c9", "shell", "{\"co"), ev("response.function_call_arguments.delta", """{"item_id":"fc","delta":"{\"co"}"""))
+        assertEquals(
+            InferenceEvent.ToolCall(ToolUse("c9", "shell", "{\"command\":\"ls\"}")),
+            ev("response.output_item.done", """{"item":{"id":"fc","type":"function_call","call_id":"c9","name":"shell","arguments":"{\"command\":\"ls\"}"}}"""),
+        )
+        assertEquals(1, r.calls)
+        assertEquals(InferenceEvent.Thinking("Hm"), ev("response.reasoning_summary_text.delta", """{"delta":"Hm"}"""))
+    }
+
+    @Test fun completionsStreamJoinsPiecesByIndex() {
+        val r = CompletionsChat.Reader()
+        r.read(JSONObject("""{"tool_calls":[{"index":0,"id":"a","function":{"name":"shell","arguments":"{\"x\""}}]}"""))
+        r.read(JSONObject("""{"tool_calls":[{"index":1,"id":"b","function":{"name":"see","arguments":""}}]}"""))
+        r.read(JSONObject("""{"tool_calls":[{"index":0,"function":{"arguments":":1}"}}],"reasoning_details":[{"type":"reasoning.encrypted"}]}"""))
+        val end = r.finish()
+        assertEquals(InferenceEvent.ToolCall(ToolUse("a", "shell", "{\"x\":1}")), end[0])
+        assertEquals(InferenceEvent.ToolCall(ToolUse("b", "see", "")), end[1])
+        assertEquals(InferenceEvent.Carry("[{\"type\":\"reasoning.encrypted\"}]"), end[2])
+        val m = CompletionsChat.payload("anthropic/x", resolved, 5).getJSONArray("messages")
+        assertEquals("c1", m.getJSONObject(2).getJSONArray("tool_calls").getJSONObject(0).getString("id"))
+        assertEquals("reasoning.text", m.getJSONObject(2).getJSONArray("reasoning_details").getJSONObject(0).getString("type"))
+        assertEquals("tool", m.getJSONObject(3).getString("role"))
+    }
+
+    @Test fun dropsOnlyOptionsItCanDoWithout() {
+        val o = ResponsesChat.payload("m", resolved, plan = true, maxOutputTokens = 9, reasons = true)
+        fun refused(j: String) = dev.mandel.layer.inference.providers.OpenAiResponsesEngine.refusedOption(j, o)
+        assertEquals("reasoning", refused("""{"error":{"param":"reasoning.summary","message":"no"}}"""))
+        assertEquals("prompt_cache_key", refused("""{"error":{"message":"Unsupported parameter: prompt_cache_key"}}"""))
+        assertEquals(null, refused("""{"error":{"param":"tools","message":"bad tools"}}"""))
+        assertEquals(null, refused("""{"detail":"nope"}"""))
+    }
+}

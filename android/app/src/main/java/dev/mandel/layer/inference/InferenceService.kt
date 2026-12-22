@@ -39,6 +39,7 @@ import dev.mandel.layer.inference.providers.ChatGptAuth
 import dev.mandel.layer.inference.providers.GemmaEngine
 import dev.mandel.layer.inference.providers.OpenAiResponsesEngine
 import dev.mandel.layer.inference.providers.OpenRouterEngine
+import dev.mandel.layer.inference.providers.ResolvedConversation
 import dev.mandel.layer.inference.providers.ResolvedInputPart
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -559,10 +560,14 @@ class InferenceService : Service() {
         var finalCostSrc = if (targetLocal) CostSource.LOCAL else CostSource.UNKNOWN
 
         suspend fun runGenerationFlow() {
+            val chat = if (req.conversation) ResolvedConversation.from(parts) else null
             val flow = when (provider) {
-                Provider.GEMMA -> gemma.generate(modelId, parts, req.temperature, req.maxOutputTokens)
-                Provider.OPENROUTER -> openRouter.generate(account!!, modelId, parts, req.temperature, req.maxOutputTokens, displayLabel)
-                Provider.OPENAI_API, Provider.CHATGPT -> openAi.generate(account!!, modelId, parts, req.temperature, req.maxOutputTokens, displayLabel)
+                Provider.GEMMA -> if (chat != null) {
+                    sendEvent(callback, InferenceEvent.Failed(InferenceError(InferenceErrorCode.UNSUPPORTED_INPUT, "On-device models can't use tools yet. Pick a cloud model.")))
+                    return
+                } else gemma.generate(modelId, parts, req.temperature, req.maxOutputTokens)
+                Provider.OPENROUTER -> openRouter.generate(account!!, modelId, parts, req.temperature, req.maxOutputTokens, displayLabel, chat)
+                Provider.OPENAI_API, Provider.CHATGPT -> openAi.generate(account!!, modelId, parts, req.temperature, req.maxOutputTokens, displayLabel, chat)
                 else -> {
                     sendEvent(
                         callback,
@@ -573,6 +578,26 @@ class InferenceService : Service() {
             }
 
             // Coalesce tiny streaming deltas (~40ms) to keep Binder IPC smooth.
+            // Pieces of the same kind join up; anything else goes at once, in order.
+            var held: InferenceEvent? = null
+            var heldAt = 0L
+            fun flushHeld() {
+                held?.let { sendEvent(callback, it) }
+                held = null
+            }
+            fun hold(ev: InferenceEvent) {
+                val h = held
+                held = when {
+                    h is InferenceEvent.Thinking && ev is InferenceEvent.Thinking -> InferenceEvent.Thinking(h.text + ev.text)
+                    h is InferenceEvent.ToolDelta && ev is InferenceEvent.ToolDelta && h.id == ev.id -> h.copy(arguments = h.arguments + ev.arguments)
+                    else -> {
+                        flushHeld()
+                        heldAt = System.currentTimeMillis()
+                        ev
+                    }
+                }
+                if (System.currentTimeMillis() - heldAt >= 40L) flushHeld()
+            }
             val deltaBuf = StringBuilder()
             var lastFlushMs = System.currentTimeMillis()
             fun flushDeltas() {
@@ -584,6 +609,12 @@ class InferenceService : Service() {
             }
 
             flow.collect { ev ->
+                if (ev is InferenceEvent.Thinking || ev is InferenceEvent.ToolDelta) {
+                    flushDeltas()
+                    hold(ev)
+                    return@collect
+                }
+                flushHeld()
                 when (ev) {
                     is InferenceEvent.Delta -> {
                         deltaBuf.append(ev.text)
@@ -899,6 +930,29 @@ class InferenceService : Service() {
                     streaming = true,
                     availability = Availability.READY,
                 )
+                // Others on this account worth offering, so an app can switch models without a trip to Layer.
+                val offered = when (acc.provider) {
+                    Provider.OPENROUTER -> OpenRouterEngine.CURATED_MODELS.map { o ->
+                        cachedModels.firstOrNull { it.id == o.id } ?: CloudModelOption(o.id, o.label, vision = true, contextTokens = 1_000_000)
+                    }
+                    else -> cachedModels.take(OFFERED_MAX)
+                }
+                for (o in offered) if (o.id != modelId) models += ModelInfo(
+                    id = o.id,
+                    provider = acc.provider,
+                    accountId = acc.id,
+                    label = CloudModelCatalog.resolveLabel(o.id, listOf(o)) + when (acc.provider) {
+                        Provider.OPENROUTER -> " · OpenRouter"
+                        Provider.CHATGPT -> " · ChatGPT plan"
+                        else -> " · OpenAI API"
+                    },
+                    inputs = if (o.vision) setOf(InputModality.TEXT, InputModality.IMAGE) else setOf(InputModality.TEXT),
+                    maxImages = if (o.vision) 4 else 0,
+                    contextTokens = o.contextTokens ?: 128_000,
+                    maxOutputTokens = 4096,
+                    streaming = true,
+                    availability = Availability.READY,
+                )
                 profiles += Profile(
                     id = acc.id,
                     label = label,
@@ -1035,6 +1089,7 @@ class InferenceService : Service() {
         private const val TAG = "LayerInferenceService"
         private const val MAX_REQUEST_ID_LEN = 128
         const val MAX_PARTS = 12
+        private const val OFFERED_MAX = 10
         private const val MAX_INLINE_TEXT_CHARS = 200_000
         private const val MAX_IMAGE_BYTES = 12 * 1024 * 1024
         private const val MAX_AUDIO_BYTES = 20 * 1024 * 1024

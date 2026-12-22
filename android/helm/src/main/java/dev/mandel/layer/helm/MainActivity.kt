@@ -77,6 +77,7 @@ abstract class HelmActivity : ComponentActivity() {
                     askMic.launch(Manifest.permission.RECORD_AUDIO)
                 }
             },
+            copy = { getSystemService(android.content.ClipboardManager::class.java).setPrimaryClip(android.content.ClipData.newPlainText("Helm", it)) },
             voice = voice,
         )
     }

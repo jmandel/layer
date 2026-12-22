@@ -80,6 +80,7 @@ class OpenRouterEngine(
         temperature: Float,
         maxOutputTokens: Int,
         displayLabel: String? = null,
+        conversation: ResolvedConversation? = null,
     ): Flow<InferenceEvent> = channelFlow {
         if (parts.any { it.audioBytes != null && it.audioBytes.isNotEmpty() }) {
             send(
@@ -131,7 +132,7 @@ class OpenRouterEngine(
                 )
             }
         }
-        val payload = JSONObject()
+        val payload = conversation?.let { CompletionsChat.payload(modelId, it, maxOutputTokens) } ?: JSONObject()
             .put("model", modelId)
             .put("stream", true)
             .put("stream_options", JSONObject().put("include_usage", true))
@@ -145,6 +146,7 @@ class OpenRouterEngine(
                         .put("content", contentArr),
                 ),
             )
+        val toolCalls = CompletionsChat.Reader()
         if (zdrOnly) {
             payload.put(
                 "provider",
@@ -193,7 +195,11 @@ class OpenRouterEngine(
                             401, 403 -> "OpenRouter rejected the saved key — reconnect in Layer."
                             402 -> "OpenRouter credits exhausted."
                             429 -> "OpenRouter rate-limited this request — try again shortly."
-                            else -> "OpenRouter returned HTTP ${res.code}."
+                            else -> {
+                                val body = runCatching { res.body?.string() }.getOrNull().orEmpty()
+                                val why = runCatching { JSONObject(body).optJSONObject("error")?.optString("message") }.getOrNull().orEmpty()
+                                "OpenRouter returned HTTP ${res.code}. $why".trim().take(400)
+                            }
                         }
                         send(InferenceEvent.Failed(InferenceError(code, msg)))
                         earlyExit = true
@@ -247,7 +253,8 @@ class OpenRouterEngine(
                             if (choices.length() == 0) return@read true
                             val c0 = choices.optJSONObject(0) ?: return@read true
                             val delta = c0.optJSONObject("delta")
-                            val content = delta?.optString("content").orEmpty()
+                            if (delta != null) for (e in toolCalls.read(delta)) send(e)
+                            val content = if (delta == null || delta.isNull("content")) "" else delta.optString("content")
                             if (content.isNotEmpty()) {
                                 send(InferenceEvent.Delta(content))
                             }
@@ -283,6 +290,7 @@ class OpenRouterEngine(
             if (!startedSent) {
                 send(InferenceEvent.Started(baseRoute.copy(upstream = upstreamProvider)))
             }
+            for (e in toolCalls.finish()) send(e)
             send(
                 InferenceEvent.Completed(
                     usage = Usage(
@@ -291,7 +299,7 @@ class OpenRouterEngine(
                         costMicrosUsd = costMicros,
                         costSource = if (costMicros != null) CostSource.PROVIDER_REPORTED else CostSource.UNKNOWN,
                     ),
-                    finishReason = finish,
+                    finishReason = endOf(toolCalls.any, finish),
                 ),
             )
         } catch (ce: CancellationException) {
@@ -323,14 +331,13 @@ class OpenRouterEngine(
             .readTimeout(90, TimeUnit.SECONDS)
             .build()
 
-        const val DEFAULT_MODEL = "anthropic/claude-sonnet-4.6"
+        const val DEFAULT_MODEL = "anthropic/claude-sonnet-5.6"
 
         val CURATED_MODELS: List<OpenRouterModelOption> = listOf(
-            OpenRouterModelOption("anthropic/claude-sonnet-4.6", "Claude Sonnet 4.6", true),
-            OpenRouterModelOption("google/gemini-2.5-flash", "Gemini 2.5 Flash", true),
-            OpenRouterModelOption("openai/gpt-5.4-mini", "GPT-5.4 mini", true),
-            OpenRouterModelOption("anthropic/claude-haiku-4.5", "Claude Haiku 4.5", true),
-            OpenRouterModelOption("qwen/qwen2.5-vl-72b-instruct", "Qwen 2.5 VL 72B", true),
+            OpenRouterModelOption("anthropic/claude-sonnet-5.6", "Claude Sonnet 5.6", true),
+            OpenRouterModelOption("deepseek/deepseek-v4.1-flash-1214", "DeepSeek V4.1 Flash 1214", true),
+            OpenRouterModelOption("anthropic/claude-opus-5.6", "Claude Opus 5.6", true),
+            OpenRouterModelOption("anthropic/claude-haiku-5.5", "Claude Haiku 5.5", true),
         )
 
         /** Rejects CR/LF/control characters in pasted API keys before storing or sending in HTTP headers. */

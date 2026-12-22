@@ -106,12 +106,13 @@ class RunService : Service() {
 
         /** Tells the owner how a run ended, unless they're looking at it. */
         fun finished(ctx: Context, chat: Chat?) {
-            val last = chat?.entries?.lastOrNull() ?: return
-            if (MainActivity.showing == chat.id || last.text == "Stopped") return
+            val last = chat?.path?.lastOrNull() ?: return
+            if (MainActivity.showing == chat.id || last.text == Agent.STOPPED) return
+            val text = last.text.replace(Regex("[*#`]"), "")
             manager(ctx).notify(
                 chat.id, 2,
                 Notification.Builder(ctx, DONE).setSmallIcon(R.drawable.ic_helm_status).setContentTitle(chat.title)
-                    .setContentText(last.text).setStyle(Notification.BigTextStyle().bigText(last.text))
+                    .setContentText(text).setStyle(Notification.BigTextStyle().bigText(text))
                     .setAutoCancel(true).setContentIntent(open(ctx, chat.id)).build(),
             )
         }

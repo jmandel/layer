@@ -83,6 +83,7 @@ enum class FinishReason(val wire: String) {
     LENGTH("length"),
     CANCELLED("cancelled"),
     ERROR("error"),
+    TOOL_CALLS("tool_calls"),
     ;
 
     companion object {
@@ -134,6 +135,8 @@ data class InferenceRequest(
     val privacy: Privacy = Privacy.LOCAL_ONLY,
     val maxOutputTokens: Int = 512,
     val temperature: Float = 0.2f,
+    /** The first part is a [Conversation]; the images after it are what its messages refer to. Protocol 3. */
+    val conversation: Boolean = false,
 )
 
 data class ModelInfo(
@@ -212,6 +215,14 @@ sealed interface InferenceEvent {
         val unit: String? = null,
     ) : InferenceEvent
     data class Delta(val text: String) : InferenceEvent
+    /** The model's summary of its thinking, as it's written. */
+    data class Thinking(val text: String) : InferenceEvent
+    /** A tool call taking shape: [arguments] is the next piece of its JSON. */
+    data class ToolDelta(val id: String, val name: String, val arguments: String) : InferenceEvent
+    /** A finished tool call. */
+    data class ToolCall(val call: ToolUse) : InferenceEvent
+    /** To send back unchanged with this turn, to the same model. */
+    data class Carry(val json: String) : InferenceEvent
     data class Completed(val usage: Usage, val finishReason: FinishReason = FinishReason.STOP) : InferenceEvent
     data class Failed(val error: InferenceError, val usage: Usage? = null) : InferenceEvent
     data object Cancelled : InferenceEvent
@@ -222,7 +233,8 @@ sealed interface InferenceEvent {
  * Binary attachments travel out-of-band in the `ParcelFileDescriptor[]` array on AIDL `submit`.
  */
 object InferenceWire {
-    const val PROTOCOL_VERSION = 2
+    const val PROTOCOL_VERSION = 3
+    const val CONVERSATION_PROTOCOL_VERSION = 3
     const val MIN_PROTOCOL_VERSION = 1
     const val TRANSCRIPTION_PROTOCOL_VERSION = 2
 
@@ -234,6 +246,10 @@ object InferenceWire {
     const val TYPE_STARTED = "started"
     const val TYPE_PROGRESS = "progress"
     const val TYPE_DELTA = "delta"
+    const val TYPE_THINKING = "thinking"
+    const val TYPE_TOOL_DELTA = "tool_delta"
+    const val TYPE_TOOL_CALL = "tool_call"
+    const val TYPE_CARRY = "carry"
     const val TYPE_COMPLETED = "completed"
     const val TYPE_FAILED = "failed"
     const val TYPE_CANCELLED = "cancelled"
@@ -278,6 +294,7 @@ object InferenceWire {
             .put("maxOutputTokens", req.maxOutputTokens)
             .put("temperature", req.temperature.toDouble())
             .put("parts", partsArr)
+        if (req.conversation) root.put("conversation", true)
         return root.toString() to fds.toTypedArray()
     }
 
@@ -319,8 +336,9 @@ object InferenceWire {
             target = target,
             parts = parts,
             privacy = Privacy.fromWire(root.optString("privacy")),
-            maxOutputTokens = root.optInt("maxOutputTokens", 512).coerceIn(1, 8192),
+            maxOutputTokens = root.optInt("maxOutputTokens", 512).coerceIn(1, 32_000),
             temperature = root.optDouble("temperature", 0.2).toFloat().coerceIn(0f, 2f),
+            conversation = root.optBoolean("conversation"),
         )
     }
 
@@ -504,6 +522,10 @@ object InferenceWire {
             .put("unit", ev.unit ?: JSONObject.NULL)
             .toString()
         is InferenceEvent.Delta -> TYPE_DELTA to ev.text
+        is InferenceEvent.Thinking -> TYPE_THINKING to ev.text
+        is InferenceEvent.ToolDelta -> TYPE_TOOL_DELTA to JSONObject().put("id", ev.id).put("name", ev.name).put("args", ev.arguments).toString()
+        is InferenceEvent.ToolCall -> TYPE_TOOL_CALL to JSONObject().put("id", ev.call.id).put("name", ev.call.name).put("args", ev.call.arguments).toString()
+        is InferenceEvent.Carry -> TYPE_CARRY to ev.json
         is InferenceEvent.Completed -> TYPE_COMPLETED to JSONObject()
             .put("usage", encodeUsage(ev.usage))
             .put("finishReason", ev.finishReason.wire)
@@ -549,6 +571,10 @@ object InferenceWire {
                 )
             }
             TYPE_DELTA -> InferenceEvent.Delta(payload ?: "")
+            TYPE_THINKING -> InferenceEvent.Thinking(payload ?: "")
+            TYPE_TOOL_DELTA -> JSONObject(payload ?: "{}").let { InferenceEvent.ToolDelta(it.optString("id"), it.optString("name"), it.optString("args")) }
+            TYPE_TOOL_CALL -> JSONObject(payload ?: "{}").let { InferenceEvent.ToolCall(ToolUse(it.optString("id"), it.optString("name"), it.optString("args"))) }
+            TYPE_CARRY -> InferenceEvent.Carry(payload ?: "")
             TYPE_COMPLETED -> {
                 val o = JSONObject(payload ?: "{}")
                 InferenceEvent.Completed(

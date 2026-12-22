@@ -9,11 +9,11 @@ import java.security.MessageDigest
 /**
  * Keeps chats, notes and learned skills the same on the owner's phones.
  *
- *   helm.chat/<id>     {title, updatedAt, entries}   what was said, and each step's one line
+ *   helm.chat/<id>     {title, updatedAt, leaf, entries}   every branch: what was said and which tools ran
  *   helm.note/<hash>   {text, at}
  *   helm.skill/<name>  {text, at}
  *
- * What a step did and saw stays on the phone it ran on. Everything here is
+ * What tools returned stays on the phone it ran on. Everything here is
  * optional: without Layer, or when it's busy, Helm works from its own files.
  */
 class Sync(ctx: Context, private val chats: Chats, private val skills: Skills) {
@@ -52,7 +52,7 @@ class Sync(ctx: Context, private val chats: Chats, private val skills: Skills) {
             if (c.id in running) continue
             val r = remote.optJSONObject(c.id)
             if (r == null) {
-                if ((removed[c.id] ?: 0) > c.updatedAt) { chats.delete(c.id); changed = true } else push(c)
+                if ((removed[c.id] ?: 0) > c.updatedAt) { chats.delete(c); changed = true } else push(c)
                 continue
             }
             val merged = merge(c, r)
@@ -120,26 +120,29 @@ class Sync(ctx: Context, private val chats: Chats, private val skills: Skills) {
 
         fun hash(s: String) = MessageDigest.getInstance("SHA-256").digest(s.toByteArray()).take(8).joinToString("") { "%02x".format(it) }
 
-        private fun empty(id: String) = Chat(id, "", emptyList(), 0)
+        private fun empty(id: String) = Chat(id, "")
 
-        /** A chat as other phones see it. */
-        fun shared(c: Chat): String = JSONArray().apply {
-            for (e in c.entries.takeLast(ENTRIES_MAX)) put(JSONObject().put("k", e.kind.name).put("t", e.text).put("at", e.at))
-        }.let { JSONObject().put("title", c.title).put("updatedAt", c.updatedAt).put("entries", it).toString() }
+        /** A chat as other phones see it: every branch, without what tools returned. */
+        fun shared(c: Chat): String = JSONObject().put("title", c.title).put("updatedAt", c.updatedAt).put("leaf", c.leaf ?: "")
+            .put(
+                "entries",
+                JSONArray().apply {
+                    for (e in c.entries.takeLast(ENTRIES_MAX)) if (e.kind != Entry.Kind.THINKING || c.entries.any { it.parent == e.id }) {
+                        put(Chats.encode(e.copy(text = if (e.kind == Entry.Kind.THINKING) "" else e.text, carry = null, seen = "", tool = e.tool?.copy(output = "", picture = false))))
+                    }
+                },
+            ).toString()
 
-        /** Both phones' lines, in order. A line both have keeps this phone's details. */
+        /** Both phones' entries. One both have keeps this phone's details. */
         fun merge(local: Chat, remote: JSONObject): Chat {
             val a = remote.optJSONArray("entries") ?: JSONArray()
-            val theirs = List(a.length()) { i ->
-                val o = a.getJSONObject(i)
-                Entry(Entry.Kind.valueOf(o.getString("k")), o.optString("t"), at = o.optLong("at"))
-            }
-            val have = local.entries.map { Triple(it.kind, it.text, it.at) }.toSet()
-            val all = (local.entries + theirs.filter { Triple(it.kind, it.text, it.at) !in have }).sortedBy { it.at }
+            val have = local.entries.map { it.id }.toSet()
+            val theirs = List(a.length()) { Chats.entry(a.getJSONObject(it)) }.filter { it.id !in have }
             val newer = remote.optLong("updatedAt") > local.updatedAt
             return local.copy(
                 title = if (newer) remote.optString("title") else local.title,
-                entries = all,
+                entries = if (theirs.isEmpty()) local.entries else (local.entries + theirs).sortedBy { it.at },
+                leaf = if (newer) remote.optString("leaf").ifEmpty { local.leaf } else local.leaf,
                 updatedAt = maxOf(local.updatedAt, remote.optLong("updatedAt")),
             )
         }

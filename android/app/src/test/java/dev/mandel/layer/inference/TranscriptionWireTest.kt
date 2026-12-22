@@ -50,7 +50,7 @@ class TranscriptionWireTest {
             ),
         )
         val decoded = InferenceWire.decodeCapabilitiesJson(InferenceWire.encodeCapabilitiesJson(caps))
-        assertEquals(2, decoded.protocolVersion)
+        assertEquals(3, decoded.protocolVersion)
         assertEquals(caps, decoded)
 
         // Legacy v1 payload lacking protocolVersion & transcription fields defaults cleanly to v1 + empty list

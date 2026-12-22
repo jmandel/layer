@@ -11,5 +11,5 @@ Read first and keep the old value: settings get system|secure|global <key>. Find
 - Do not disturb: cmd notification set_dnd priority|off
 - App permissions: pm grant|revoke <package> android.permission.<NAME> ; cmd appops get|set <package> <OP> allow|ignore|foreground
 - Default apps: cmd role get-role-holders android.app.role.BROWSER (also DIALER, SMS, HOME, ASSISTANT)
-- Anything else: {"open":"com.android.settings"} and use its search.
+- Anything else: open(target "com.android.settings") and use its search.
 Read the value back afterwards. Tell the owner what changed, and from what.

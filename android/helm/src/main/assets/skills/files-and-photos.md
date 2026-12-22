@@ -6,6 +6,6 @@ Finding, sorting and changing files, photos and downloads.
 - Text in files: grep -ril "invoice" /sdcard/Download /sdcard/Documents
 - Unzip: unzip -l file.zip ; tar -tzf. Checksums: md5sum.
 - After you add, move or remove media, refresh the index: content call --uri content://media --method scan_file --arg /sdcard/<path>
-- To see what's in a photo or PDF, open it: {"open":"file:///sdcard/..."} may be refused; open Photos or Files and find it by date, then look.
+- To see what's in a photo or PDF, open it: open(target "file:///sdcard/...") may be refused; open Photos or Files and find it by date, then look.
 - Bursts and near-duplicates: group by time (under 3 s apart) and size, then look at each group before choosing.
 Move rather than delete, unless told to delete.

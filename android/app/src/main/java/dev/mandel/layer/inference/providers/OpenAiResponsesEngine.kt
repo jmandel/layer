@@ -55,6 +55,7 @@ class OpenAiResponsesEngine(
         temperature: Float,
         maxOutputTokens: Int,
         displayLabel: String? = null,
+        conversation: ResolvedConversation? = null,
     ): Flow<InferenceEvent> = channelFlow {
         if (parts.any { it.audioBytes != null && it.audioBytes.isNotEmpty() }) {
             send(
@@ -115,11 +116,10 @@ class OpenAiResponsesEngine(
             }
         }
 
-        val payload = JSONObject()
+        val single = JSONObject()
             .put("model", modelId)
             .put("stream", true)
             .put("store", false)
-            .put("max_output_tokens", maxOutputTokens)
             .put(
                 "input",
                 JSONArray().put(
@@ -128,18 +128,26 @@ class OpenAiResponsesEngine(
                         .put("content", contentArr),
                 ),
             )
-        if (supportsTemperature(modelId)) {
-            payload.put("temperature", temperature.toDouble())
+        if (!isChatGptPlan && supportsTemperature(modelId)) {
+            single.put("temperature", temperature.toDouble())
         }
 
-        val req = Request.Builder()
-            .url(responsesUrl)
-            .header("Authorization", "Bearer $bearer")
-            .header("Accept", "text/event-stream")
-            .post(payload.toString().toRequestBody(JSON_MEDIA))
-            .build()
+        // A ChatGPT plan refuses max_output_tokens and temperature outright.
+        if (!isChatGptPlan) single.put("max_output_tokens", maxOutputTokens)
+        val payload = conversation?.let {
+            ResponsesChat.payload(modelId, it, isChatGptPlan, maxOutputTokens, reasons = !supportsTemperature(modelId))
+        } ?: single
+        val toolCalls = ResponsesChat.Reader()
 
-        val call = http.newCall(req)
+        fun request() = http.newCall(
+            Request.Builder()
+                .url(responsesUrl)
+                .header("Authorization", "Bearer $bearer")
+                .header("Accept", "text/event-stream")
+                .post(payload.toString().toRequestBody(JSON_MEDIA))
+                .build(),
+        )
+        var call = request()
 
         var inTokens: Long? = null
         var outTokens: Long? = null
@@ -149,7 +157,17 @@ class OpenAiResponsesEngine(
         try {
             currentCoroutineContext().ensureActive()
             var earlyExit = false
-            call.awaitResponse().use { res ->
+            var answer = call.awaitResponse()
+            // Nice to have, but not every model or plan takes them: drop what's refused and ask again.
+            while (answer.code == 400) {
+                val refused = refusedOption(answer.peekBody(64 * 1024L).string(), payload) ?: break
+                Log.i(TAG, "$modelId refused $refused; asking without it")
+                answer.close()
+                payload.remove(refused)
+                call = request()
+                answer = call.awaitResponse()
+            }
+            answer.use { res ->
                 withImmediateCancelHook(onCancel = {
                     call.cancel()
                     runCatching { res.close() }
@@ -180,6 +198,7 @@ class OpenAiResponsesEngine(
                             val obj = runCatching { JSONObject(data) }.getOrNull() ?: return@read true
                             val type = obj.optString("type").ifBlank { ev.event }
 
+                            toolCalls.read(type, obj)?.let { send(it) }
                             when (type) {
                                 "response.output_text.delta" -> {
                                     val delta = obj.optString("delta")
@@ -254,7 +273,7 @@ class OpenAiResponsesEngine(
                         costMicrosUsd = null,
                         costSource = if (isChatGptPlan) CostSource.INCLUDED_IN_PLAN else CostSource.UNKNOWN,
                     ),
-                    finishReason = finish,
+                    finishReason = endOf(toolCalls.calls > 0, finish),
                 ),
             )
         } catch (ce: CancellationException) {
@@ -566,6 +585,13 @@ class OpenAiResponsesEngine(
         }
 
         /** Reasoning models (`o1`, `o3`, `o4`, `gpt-5*`) reject `temperature` on `/v1/responses`. */
+        /** The optional field an error 400 is about, if it's one we can do without. */
+        internal fun refusedOption(errorBody: String, payload: JSONObject): String? {
+            val e = runCatching { JSONObject(errorBody).optJSONObject("error") }.getOrNull()
+            val about = listOf(e?.optString("param").orEmpty(), e?.optString("message").orEmpty())
+            return listOf("prompt_cache_key", "reasoning", "temperature", "max_output_tokens").firstOrNull { f -> payload.has(f) && about.any { f in it } }
+        }
+
         internal fun supportsTemperature(modelId: String): Boolean {
             val m = modelId.trim().lowercase().substringAfterLast('/')
             return !(
@@ -630,7 +656,12 @@ class OpenAiResponsesEngine(
                     "ChatGPT plan usage limit reached — try again later or switch models."
                 httpCode == 429 ->
                     "OpenAI rate limit reached — try again shortly."
-                else -> "OpenAI returned HTTP $httpCode."
+                else -> listOfNotNull(
+                    "OpenAI returned HTTP $httpCode.",
+                    errObj?.optString("message")?.takeIf { it.isNotBlank() }
+                        ?: runCatching { JSONObject(errorBody).optString("detail") }.getOrNull()?.takeIf { it.isNotBlank() },
+                    errObj?.optString("param")?.takeIf { it.isNotBlank() && it != "null" }?.let { "($it)" },
+                ).joinToString(" ").take(400)
             }
             return InferenceError(code, msg)
         }

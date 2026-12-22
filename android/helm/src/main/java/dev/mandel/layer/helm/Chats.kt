@@ -6,51 +6,118 @@ import android.graphics.BitmapFactory
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.util.UUID
 
-/** One line of a chat. A step has what was asked of the phone and what came back. */
+/** A tool call: what the model asked, and what came back. */
+data class ToolRun(
+    val callId: String,
+    val name: String,
+    /** JSON; incomplete while the model is still writing it. */
+    val args: String,
+    val output: String = "",
+    val state: State = State.FORMING,
+    /** A picture was taken (kept beside the chat as <entry id>.webp). */
+    val picture: Boolean = false,
+) {
+    enum class State { FORMING, RUNNING, DONE, FAILED }
+}
+
+/**
+ * One piece of a chat. Pieces form a tree through [parent]: rerunning an
+ * answer or editing a message adds a sibling, and nothing is ever replaced.
+ */
 data class Entry(
+    val id: String = newId(),
+    val parent: String?,
     val kind: Kind,
-    val text: String,
-    val detail: String = "",
-    val result: String = "",
+    val text: String = "",
+    val tool: ToolRun? = null,
+    /** Pieces the model produced in one go share this. */
+    val turn: String = "",
+    /** Which model, as shown to the owner. */
+    val model: String = "",
+    /** Provider data that goes back with the turn; see InferenceEvent.Carry. */
+    val carry: String? = null,
+    /** What was on the owner's screen when they asked. */
+    val seen: String = "",
     val at: Long = System.currentTimeMillis(),
 ) {
-    enum class Kind { OWNER, STEP, REPLY, PROBLEM }
+    enum class Kind { OWNER, THINKING, SAY, TOOL, PROBLEM }
 }
+
+/** A model to use. Null [modelId]: whatever Layer has as the default cloud model. */
+data class ModelChoice(val label: String = "Auto", val accountId: String? = null, val modelId: String? = null)
 
 data class Chat(
     val id: String,
     val title: String,
-    val entries: List<Entry>,
-    val updatedAt: Long,
-    /** App left behind when the last run finished, and whether there's a picture of it. */
+    val entries: List<Entry> = emptyList(),
+    /** The end of the branch being shown. */
+    val leaf: String? = null,
+    val model: ModelChoice = ModelChoice(),
+    val updatedAt: Long = 0,
     val lastApp: String? = null,
-    val hasPicture: Boolean = false,
+    /** The answer after which an app was left behind; its picture is kept as left-<id>.webp. */
+    val pictureAt: String? = null,
 ) {
-    val summary: String
-        get() = entries.lastOrNull { it.kind != Entry.Kind.OWNER }?.text ?: entries.lastOrNull()?.text.orEmpty()
+    private val byId by lazy { entries.associateBy { it.id } }
+    private val children by lazy { entries.groupBy { it.parent } }
+
+    /** The branch being shown, oldest first. */
+    val path: List<Entry> by lazy { pathTo(leaf) }
+
+    fun pathTo(id: String?): List<Entry> = generateSequence(byId[id]) { byId[it.parent] }.toList().asReversed()
+
+    fun entry(id: String?): Entry? = byId[id]
+
+    /** This entry and its alternatives, in the order they were made. */
+    fun versions(e: Entry): List<Entry> = children[e.parent].orEmpty()
+
+    /** The end of the newest branch through [id]. */
+    fun newestLeaf(id: String): String {
+        var at = id
+        while (true) at = children[at]?.maxByOrNull { it.at }?.id ?: return at
+    }
+
+    /** The owner's message that [id] answers. */
+    fun question(id: String): Entry? = pathTo(id).lastOrNull { it.kind == Entry.Kind.OWNER }
+
+    val summary: String get() = path.lastOrNull { it.kind == Entry.Kind.SAY || it.kind == Entry.Kind.PROBLEM }?.text?.lineSequence()?.firstOrNull { it.isNotBlank() }?.replace(Regex("[*#`]"), "").orEmpty()
+
+    fun with(e: Entry): Chat = copy(entries = entries + e, leaf = e.id, updatedAt = maxOf(updatedAt, e.at))
+
+    fun update(id: String, f: (Entry) -> Entry): Chat = copy(entries = entries.map { if (it.id == id) f(it) else it })
+
+    /** A new chat holding this branch up to [id]. */
+    fun branch(id: String): Chat = Chat(newId(), title, pathTo(id), id, model, System.currentTimeMillis())
 }
+
+fun newId(): String = UUID.randomUUID().toString().take(13)
 
 /** Chats as one JSON file each, plus the notes the agent keeps about the owner. */
 class Chats(ctx: Context) {
-    private val dir = File(ctx.filesDir, "chats").apply { mkdirs() }
+    private val dir = File(ctx.filesDir, "chats2").apply { mkdirs() }
     private val notesFile = File(ctx.filesDir, "notes.json")
 
     fun all(): List<Chat> = dir.listFiles { f -> f.extension == "json" }.orEmpty()
         .mapNotNull { runCatching { decode(JSONObject(it.readText())) }.getOrNull() }
         .sortedByDescending { it.updatedAt }
 
+    @Synchronized
     fun save(c: Chat) = write(File(dir, "${c.id}.json"), encode(c).toString())
 
-    fun delete(id: String) {
-        File(dir, "$id.json").delete()
-        File(dir, "$id.webp").delete()
+    @Synchronized
+    fun delete(c: Chat) {
+        File(dir, "${c.id}.json").delete()
+        c.pictureAt?.let { File(dir, "left-$it.webp").delete() }
+        for (e in c.entries) if (e.tool?.picture == true) File(dir, "${e.id}.webp").delete()
     }
 
-    fun savePicture(id: String, b: Bitmap) =
-        File(dir, "$id.webp").outputStream().use { b.compress(Bitmap.CompressFormat.WEBP_LOSSY, 80, it) }
+    /** [id] is an entry's (what it looked at), or left-<entry> (how the app was left after it). */
+    fun savePicture(id: String, b: Bitmap) = File(dir, "$id.webp").outputStream().use { b.compress(Bitmap.CompressFormat.WEBP_LOSSY, 82, it) }
 
-    fun picture(id: String): Bitmap? = BitmapFactory.decodeFile(File(dir, "$id.webp").path)
+    fun pictureFile(id: String) = File(dir, "$id.webp")
+    fun picture(id: String): Bitmap? = BitmapFactory.decodeFile(pictureFile(id).path)
 
     @Synchronized
     fun notes(): List<String> = runCatching {
@@ -74,30 +141,52 @@ class Chats(ctx: Context) {
 
     companion object {
         const val NOTES_MAX = 100
+        private const val OUTPUT_KEPT = 20_000
 
         fun encode(c: Chat): JSONObject = JSONObject()
-            .put("id", c.id).put("title", c.title).put("updatedAt", c.updatedAt)
-            .put("lastApp", c.lastApp ?: "").put("hasPicture", c.hasPicture)
-            .put("entries", JSONArray().apply {
-                for (e in c.entries) put(
-                    JSONObject().put("kind", e.kind.name).put("text", e.text).put("detail", e.detail)
-                        .put("result", e.result.take(4_000)).put("at", e.at),
-                )
-            })
+            .put("id", c.id).put("title", c.title).put("updatedAt", c.updatedAt).put("leaf", c.leaf ?: "")
+            .put("model", JSONObject().put("label", c.model.label).put("account", c.model.accountId ?: "").put("id", c.model.modelId ?: ""))
+            .put("lastApp", c.lastApp ?: "").put("pictureAt", c.pictureAt ?: "")
+            .put("entries", JSONArray().apply { for (e in c.entries) put(encode(e)) })
+
+        fun encode(e: Entry): JSONObject = JSONObject()
+            .put("id", e.id).put("parent", e.parent ?: "").put("kind", e.kind.name).put("text", e.text).put("turn", e.turn)
+            .put("model", e.model).put("at", e.at).put("seen", e.seen).put("carry", e.carry ?: "")
+            .apply {
+                e.tool?.let {
+                    put(
+                        "tool",
+                        JSONObject().put("callId", it.callId).put("name", it.name).put("args", it.args)
+                            .put("output", it.output.take(OUTPUT_KEPT)).put("state", it.state.name).put("picture", it.picture),
+                    )
+                }
+            }
 
         fun decode(o: JSONObject): Chat {
             val a = o.getJSONArray("entries")
+            val m = o.optJSONObject("model") ?: JSONObject()
             return Chat(
-                id = o.getString("id"),
-                title = o.optString("title"),
-                updatedAt = o.optLong("updatedAt"),
-                lastApp = o.optString("lastApp").ifEmpty { null },
-                hasPicture = o.optBoolean("hasPicture"),
-                entries = List(a.length()) { i ->
-                    val e = a.getJSONObject(i)
-                    Entry(Entry.Kind.valueOf(e.getString("kind")), e.getString("text"), e.optString("detail"), e.optString("result"), e.optLong("at"))
-                },
+                id = o.getString("id"), title = o.optString("title"), updatedAt = o.optLong("updatedAt"),
+                leaf = o.optString("leaf").ifEmpty { null },
+                model = ModelChoice(m.optString("label").ifEmpty { "Auto" }, m.optString("account").ifEmpty { null }, m.optString("id").ifEmpty { null }),
+                lastApp = o.optString("lastApp").ifEmpty { null }, pictureAt = o.optString("pictureAt").ifEmpty { null },
+                entries = List(a.length()) { entry(a.getJSONObject(it)) },
             )
         }
+
+        fun entry(o: JSONObject): Entry = Entry(
+            id = o.getString("id"), parent = o.optString("parent").ifEmpty { null }, kind = Entry.Kind.valueOf(o.getString("kind")),
+            text = o.optString("text"), turn = o.optString("turn"), model = o.optString("model"), at = o.optLong("at"),
+            seen = o.optString("seen"), carry = o.optString("carry").ifEmpty { null },
+            tool = o.optJSONObject("tool")?.let {
+                val state = ToolRun.State.valueOf(it.getString("state"))
+                ToolRun(
+                    it.getString("callId"), it.getString("name"), it.optString("args"), it.optString("output"),
+                    // Cut off by the app closing.
+                    if (state == ToolRun.State.FORMING || state == ToolRun.State.RUNNING) ToolRun.State.FAILED else state,
+                    it.optBoolean("picture"),
+                )
+            },
+        )
     }
 }

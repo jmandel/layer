@@ -24,9 +24,12 @@ import kotlin.concurrent.thread
  */
 class JsRunner(private val ctx: Context, private val server: IHelmServer, private val run: String) {
     private val out = StringBuilder()
+    private var printed: (String) -> Unit = {}
+    private var shownAt = 0L
 
     @SuppressLint("SetJavaScriptEnabled")
-    suspend fun run(code: String, timeoutMs: Long): String = withContext(Dispatchers.Main) {
+    suspend fun run(code: String, timeoutMs: Long, onPrint: (String) -> Unit = {}): String = withContext(Dispatchers.Main) {
+        printed = onPrint
         val done = CompletableDeferred<String>()
         val web = WebView(ctx)
         try {
@@ -46,8 +49,8 @@ class JsRunner(private val ctx: Context, private val server: IHelmServer, privat
                 null -> "error: still running after ${timeoutMs / 1000} s, so it was stopped"
                 else -> runCatching { org.json.JSONArray("[$end]").optString(0) }.getOrDefault("")
             }
-            val printed = synchronized(out) { out.toString().trim() }
-            val shown = if (printed.length > SHOWN) printed.take(SHOWN) + "\n… ${printed.length - SHOWN} more characters" else printed
+            val text = synchronized(out) { out.toString().trim() }
+            val shown = if (text.length > SHOWN) text.take(SHOWN) + "\n… ${text.length - SHOWN} more characters" else text
             listOf(problem.takeIf { it != "null" }.orEmpty(), shown).filter { it.isNotEmpty() }.joinToString("\n").ifEmpty { "(printed nothing)" }
         } finally {
             withContext(NonCancellable) {
@@ -102,7 +105,15 @@ $code
             }
         }
 
-        @JavascriptInterface fun print(s: String) { synchronized(out) { if (out.length < 1_000_000) out.append(s).append('\n') } }
+        @JavascriptInterface fun print(s: String) {
+            val now = System.currentTimeMillis()
+            val soFar = synchronized(out) {
+                if (out.length < 1_000_000) out.append(s).append('\n')
+                if (now - shownAt > 80) out.takeLast(2_000).toString() else null
+            } ?: return
+            shownAt = now
+            printed(soFar)
+        }
     }
 
     private companion object {
