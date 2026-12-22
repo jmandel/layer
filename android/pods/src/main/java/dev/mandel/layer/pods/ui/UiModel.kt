@@ -86,6 +86,29 @@ class UiModel : ViewModel() {
         get() = overlayStack.lastOrNull()
         set(value) { if (value == null) dismissOverlays() else openOverlay(value) }
 
+    /** R8-safe human-readable label for the current screen or open overlay (for Shake-to-Feedback). */
+    val currentScreenName: String
+        get() = when (overlay) {
+            Overlay.Player -> "Player"
+            Overlay.SleepTimer -> "SleepTimer"
+            Overlay.SpeedPicker -> "SpeedPicker"
+            Overlay.Downloads -> "Downloads"
+            is Overlay.EpisodeActions -> "EpisodeActions"
+            is Overlay.ShowSettings -> "ShowSettings"
+            is Overlay.AppSettings -> "AppSettings"
+            is Overlay.GlobalDefaults -> "GlobalDefaults"
+            Overlay.ExportLibrary -> "ExportLibrary"
+            is Overlay.AddShow -> "AddShow"
+            Overlay.TasteProfile -> "TasteProfile"
+            is Overlay.ConfirmDownload -> "ConfirmDownload"
+            null -> when (top) {
+                Screen.Home -> tab.label
+                is Screen.Show -> "Show"
+                is Screen.EpisodeDetail -> "Episode"
+                Screen.Archived -> "Archived"
+            }
+        }
+
     /** Open [o] by itself, over nothing but the screen. */
     fun openOverlay(o: Overlay) {
         if (overlayStack.toList() != listOf(o)) { overlayStack.clear(); overlayStack.add(o) }

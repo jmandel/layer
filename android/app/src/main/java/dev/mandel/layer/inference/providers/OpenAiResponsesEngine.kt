@@ -11,6 +11,7 @@ import dev.mandel.layer.client.inference.Provider
 import dev.mandel.layer.client.inference.Route
 import dev.mandel.layer.client.inference.Usage
 import dev.mandel.layer.inference.CloudAccount
+import dev.mandel.layer.inference.CloudModelOption
 import dev.mandel.layer.inference.awaitResponse
 import dev.mandel.layer.inference.withImmediateCancelHook
 import kotlinx.coroutines.CancellationException
@@ -21,6 +22,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -30,6 +32,7 @@ import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.IOException
 import java.io.InputStreamReader
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 
 /**
@@ -51,6 +54,7 @@ class OpenAiResponsesEngine(
         parts: List<ResolvedInputPart>,
         temperature: Float,
         maxOutputTokens: Int,
+        displayLabel: String? = null,
     ): Flow<InferenceEvent> = channelFlow {
         if (parts.any { it.audioBytes != null && it.audioBytes.isNotEmpty() }) {
             send(
@@ -85,10 +89,12 @@ class OpenAiResponsesEngine(
             }
         }
 
+        val shortLabel = displayLabel?.takeIf { it.isNotBlank() }
+            ?: modelId.substringAfterLast('/').ifBlank { modelId }
         val route = Route(
             provider = account.provider,
             modelId = modelId,
-            displayName = if (isChatGptPlan) "$modelId · ChatGPT plan" else "$modelId · OpenAI",
+            displayName = if (isChatGptPlan) "$shortLabel · ChatGPT plan" else "$shortLabel · OpenAI",
             local = false,
         )
         send(InferenceEvent.Started(route))
@@ -269,6 +275,7 @@ class OpenAiResponsesEngine(
     companion object {
         private const val TAG = "LayerOpenAiResponses"
         private const val RESPONSES_URL = "https://api.openai.com/v1/responses"
+        private const val MODELS_URL = "https://api.openai.com/v1/models"
         private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
 
         private val sharedHttp: OkHttpClient = OkHttpClient.Builder()
@@ -276,6 +283,7 @@ class OpenAiResponsesEngine(
             .readTimeout(90, TimeUnit.SECONDS)
             .build()
 
+        // Legacy fallbacks retained for backward compatibility until UI switches fully to live catalog.
         const val DEFAULT_API_MODEL = "gpt-5.4-mini"
         const val DEFAULT_CHATGPT_MODEL = "gpt-5.4-mini"
 
@@ -285,6 +293,277 @@ class OpenAiResponsesEngine(
             "gpt-4.1-mini",
             "gpt-4.1",
         )
+
+        private val REASONING_SERIES_RE = Regex("^o\\d+([-.].*)?$")
+
+        private val EXCLUDED_API_MODEL_SUBSTRINGS = listOf(
+            "whisper",
+            "tts",
+            "dall-e",
+            "embedding",
+            "moderation",
+            "babbage",
+            "davinci",
+            "curie",
+            "sora",
+            "realtime",
+            "audio-preview",
+            "-audio",
+            "transcribe",
+            "diarize",
+            "-instruct",
+            "gpt-image",
+            "chatgpt-image",
+        )
+
+        /**
+         * Fetches live models available to a Sign in with ChatGPT (SIWC) subscription token per
+         * `developers.openai.com/siwc/token-sharing-open-source/models-and-inference`:
+         * `GET https://api.openai.com/v1/models`, parsing `models[]` with `visibility == "list"`,
+         * preserving exact server ordering (`slug` -> `id`, `display_name` fallback `slug` -> `label`),
+         * with fallback support if OpenAI responds with a `data[]` list.
+         */
+        suspend fun fetchChatGptModels(accessToken: String): Result<List<CloudModelOption>> =
+            fetchChatGptModels(accessToken = accessToken, http = sharedHttp, modelsUrl = MODELS_URL)
+
+        internal suspend fun fetchChatGptModels(
+            accessToken: String,
+            http: OkHttpClient,
+            modelsUrl: String = MODELS_URL,
+        ): Result<List<CloudModelOption>> = fetchModelsRaw(
+            bearerToken = accessToken,
+            isChatGptPlan = true,
+            http = http,
+            modelsUrl = modelsUrl,
+            parser = ::parseChatGptModelsJson,
+        )
+
+        /**
+         * Fetches live chat/reasoning/responses models available to an OpenAI API key:
+         * `GET https://api.openai.com/v1/models`, parsing `data[]`, excluding non-chat utility
+         * models (`whisper`, `tts`, `dall-e`, `text-embedding`, `omni-moderation`, `babbage`,
+         * `davinci`, `sora`, `realtime`, `audio-preview`, `transcribe`, etc.), and sorting newest
+         * first (`created` desc).
+         */
+        suspend fun fetchOpenAiApiModels(apiKey: String): Result<List<CloudModelOption>> =
+            fetchOpenAiApiModels(apiKey = apiKey, http = sharedHttp, modelsUrl = MODELS_URL)
+
+        internal suspend fun fetchOpenAiApiModels(
+            apiKey: String,
+            http: OkHttpClient,
+            modelsUrl: String = MODELS_URL,
+        ): Result<List<CloudModelOption>> = fetchModelsRaw(
+            bearerToken = apiKey,
+            isChatGptPlan = false,
+            http = http,
+            modelsUrl = modelsUrl,
+            parser = ::parseOpenAiApiModelsJson,
+        )
+
+        private suspend fun fetchModelsRaw(
+            bearerToken: String,
+            isChatGptPlan: Boolean,
+            http: OkHttpClient,
+            modelsUrl: String,
+            parser: (String) -> List<CloudModelOption>,
+        ): Result<List<CloudModelOption>> = withContext(Dispatchers.IO) {
+            val cleanBearer = OpenRouterEngine.sanitizeApiKey(bearerToken)
+                ?: return@withContext Result.failure(
+                    IllegalArgumentException(
+                        if (isChatGptPlan) "ChatGPT access token is invalid." else "OpenAI API key is invalid.",
+                    ),
+                )
+            val client = http.newBuilder()
+                .connectTimeout(10, TimeUnit.SECONDS)
+                .readTimeout(15, TimeUnit.SECONDS)
+                .build()
+            val req = Request.Builder()
+                .url(modelsUrl)
+                .header("Authorization", "Bearer $cleanBearer")
+                .get()
+                .build()
+            val call = client.newCall(req)
+            try {
+                currentCoroutineContext().ensureActive()
+                call.awaitResponse().use { res ->
+                    withImmediateCancelHook(onCancel = {
+                        call.cancel()
+                        runCatching { res.close() }
+                    }) {
+                        val raw = res.body?.string().orEmpty()
+                        if (!res.isSuccessful) {
+                            val err = classifyHttpError(res.code, raw, isChatGptPlan)
+                            return@withImmediateCancelHook Result.failure(IllegalStateException(err.message))
+                        }
+                        val parsed = parser(raw)
+                        if (parsed.isEmpty()) {
+                            val who = if (isChatGptPlan) "ChatGPT" else "OpenAI"
+                            Result.failure(IllegalStateException("$who returned no available models."))
+                        } else {
+                            Result.success(parsed)
+                        }
+                    }
+                }
+            } catch (ce: CancellationException) {
+                call.cancel()
+                throw ce
+            } catch (io: IOException) {
+                if (call.isCanceled() || !currentCoroutineContext().isActive) {
+                    throw CancellationException("OpenAI model fetch cancelled", io)
+                }
+                Result.failure(io)
+            } catch (t: Throwable) {
+                Result.failure(t)
+            }
+        }
+
+        /**
+         * Parses ChatGPT SIWC `GET /v1/models` JSON.
+         * - Primary format: `models[]` with `visibility == "list"`, preserving exact server order,
+         *   mapping `slug` -> `id` and `display_name` (fallback `slug`) -> `label`.
+         * - Fallback format: `data[]` (`id` field) if OpenAI responds with a standard list payload.
+         */
+        internal fun parseChatGptModelsJson(rawJson: String): List<CloudModelOption> {
+            val root = runCatching { JSONObject(rawJson) }.getOrNull() ?: return emptyList()
+            val modelsArr = root.optJSONArray("models")
+            if (modelsArr != null) {
+                val out = ArrayList<CloudModelOption>(modelsArr.length())
+                val seen = HashSet<String>(modelsArr.length())
+                for (i in 0 until modelsArr.length()) {
+                    val o = modelsArr.optJSONObject(i) ?: continue
+                    val visibility = o.optString("visibility").trim()
+                    if (!visibility.equals("list", ignoreCase = true)) continue
+                    val id = o.optString("slug").trim().ifBlank { o.optString("id").trim() }
+                    if (id.isEmpty() || !seen.add(id)) continue
+                    val label = o.optString("display_name").trim()
+                        .ifBlank { o.optString("name").trim() }
+                        .ifBlank { id }
+                    val vision = extractVisionFromModalities(o) ?: guessOpenAiVision(id)
+                    val contextTokens = extractPositiveInt(o, "context_window")
+                        ?: extractPositiveInt(o, "context_length")
+                    out += CloudModelOption(
+                        id = id,
+                        label = label,
+                        vision = vision,
+                        contextTokens = contextTokens,
+                    )
+                }
+                return out
+            }
+
+            // Fallback: handle standard `data[]` response shape just in case.
+            val dataArr = root.optJSONArray("data") ?: return emptyList()
+            val hasVisibilityField = (0 until dataArr.length()).any { idx ->
+                dataArr.optJSONObject(idx)?.has("visibility") == true
+            }
+            if (hasVisibilityField) {
+                val out = ArrayList<CloudModelOption>(dataArr.length())
+                val seen = HashSet<String>(dataArr.length())
+                for (i in 0 until dataArr.length()) {
+                    val o = dataArr.optJSONObject(i) ?: continue
+                    if (!o.optString("visibility").trim().equals("list", ignoreCase = true)) continue
+                    val id = o.optString("slug").trim().ifBlank { o.optString("id").trim() }
+                    if (id.isEmpty() || !seen.add(id)) continue
+                    val label = o.optString("display_name").trim()
+                        .ifBlank { o.optString("name").trim() }
+                        .ifBlank { id }
+                    val vision = extractVisionFromModalities(o) ?: guessOpenAiVision(id)
+                    val contextTokens = extractPositiveInt(o, "context_window")
+                        ?: extractPositiveInt(o, "context_length")
+                    out += CloudModelOption(id = id, label = label, vision = vision, contextTokens = contextTokens)
+                }
+                return out
+            }
+            return parseOpenAiApiDataArray(dataArr)
+        }
+
+        /**
+         * Parses OpenAI API `GET /v1/models` JSON (`data[]`), keeping chat/reasoning/responses
+         * models and sorting newest first (`created` desc).
+         */
+        internal fun parseOpenAiApiModelsJson(rawJson: String): List<CloudModelOption> {
+            val root = runCatching { JSONObject(rawJson) }.getOrNull() ?: return emptyList()
+            val dataArr = root.optJSONArray("data") ?: return emptyList()
+            return parseOpenAiApiDataArray(dataArr)
+        }
+
+        private fun parseOpenAiApiDataArray(dataArr: JSONArray): List<CloudModelOption> {
+            data class Entry(val option: CloudModelOption, val created: Long)
+
+            val entries = ArrayList<Entry>(dataArr.length())
+            for (i in 0 until dataArr.length()) {
+                val o = dataArr.optJSONObject(i) ?: continue
+                val id = o.optString("id").trim()
+                if (id.isEmpty() || !isEligibleOpenAiApiModel(id)) continue
+                val label = o.optString("display_name").trim()
+                    .ifBlank { o.optString("name").trim() }
+                    .ifBlank { id }
+                val created = o.optLong("created", 0L)
+                val vision = extractVisionFromModalities(o) ?: guessOpenAiVision(id)
+                val contextTokens = extractPositiveInt(o, "context_window")
+                    ?: extractPositiveInt(o, "context_length")
+                entries += Entry(
+                    option = CloudModelOption(
+                        id = id,
+                        label = label,
+                        vision = vision,
+                        contextTokens = contextTokens,
+                    ),
+                    created = created,
+                )
+            }
+            val sorted = entries.sortedByDescending { it.created }
+            val out = ArrayList<CloudModelOption>(sorted.size)
+            val seen = HashSet<String>(sorted.size)
+            for (e in sorted) {
+                if (seen.add(e.option.id)) {
+                    out += e.option
+                }
+            }
+            return out
+        }
+
+        /**
+         * Returns true for chat/reasoning/responses OpenAI API models (`gpt-*`, `o1*`, `o3*`,
+         * `o4*`, `chatgpt-*`, etc.) and excludes non-chat utility models (`whisper`, `tts`,
+         * `dall-e`, `text-embedding`, `omni-moderation`, `babbage`, `davinci`, `sora`,
+         * `realtime`, `audio-preview`, `transcribe`, etc.).
+         */
+        internal fun isEligibleOpenAiApiModel(modelId: String): Boolean {
+            val m = modelId.trim().lowercase(Locale.ROOT)
+            if (m.isEmpty()) return false
+            if (EXCLUDED_API_MODEL_SUBSTRINGS.any { it in m }) return false
+            if (m == "ada" || m.startsWith("ada-") || m.startsWith("text-ada")) return false
+            return m.startsWith("gpt-") ||
+                m.startsWith("chatgpt-") ||
+                REASONING_SERIES_RE.matches(m) ||
+                m.startsWith("codex-") ||
+                m.startsWith("ft:gpt-")
+        }
+
+        private fun guessOpenAiVision(modelId: String): Boolean {
+            val m = modelId.trim().lowercase(Locale.ROOT)
+            return !(
+                m.startsWith("gpt-3.5") ||
+                    m == "o1-mini" || m.startsWith("o1-mini-") ||
+                    m == "o3-mini" || m.startsWith("o3-mini-")
+                )
+        }
+
+        private fun extractVisionFromModalities(obj: JSONObject): Boolean? {
+            val mods = obj.optJSONArray("input_modalities") ?: return null
+            if (mods.length() == 0) return null
+            for (i in 0 until mods.length()) {
+                if (mods.optString(i).trim().equals("image", ignoreCase = true)) return true
+            }
+            return false
+        }
+
+        private fun extractPositiveInt(obj: JSONObject, key: String): Int? {
+            if (!obj.has(key) || obj.isNull(key)) return null
+            val v = obj.optInt(key, -1)
+            return if (v > 0) v else null
+        }
 
         /** Reasoning models (`o1`, `o3`, `o4`, `gpt-5*`) reject `temperature` on `/v1/responses`. */
         internal fun supportsTemperature(modelId: String): Boolean {

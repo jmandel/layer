@@ -19,6 +19,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.core.content.ContextCompat
 import dev.mandel.layer.client.LayerSession
+import dev.mandel.layer.client.feedback.ShakeFeedback
 import dev.mandel.layer.pods.BuildConfig
 import dev.mandel.layer.pods.model.LibraryExportFormat
 import dev.mandel.layer.pods.model.LibraryExportOptions
@@ -53,6 +54,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         controller = PodsController.from(this)
         session = runCatching { controller.attachSession(this) }.getOrNull()?.also { lifecycle.addObserver(it) }
+        ShakeFeedback.attach(this, "Pods") { vm.currentScreenName }
         if (savedInstanceState == null) {
             handle(intent)
             requestNotificationsOnceIfNeeded()

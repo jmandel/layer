@@ -4,6 +4,8 @@ import android.content.ContentProvider
 import android.content.ContentValues
 import android.net.Uri
 import android.os.Bundle
+import dev.mandel.layer.client.feedback.LayerFeedback
+import dev.mandel.layer.feedback.FeedbackStore
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
@@ -64,6 +66,10 @@ class LayerProvider : ContentProvider() {
         val out = Bundle()
         // Verified by the platform (AppOps) to belong to the calling uid.
         val who = callingPackage ?: return out.apply { putString("error", "access denied: unknown caller") }
+        if (method == LayerFeedback.PROVIDER_METHOD_FEEDBACK_ENABLED) {
+            out.putBoolean(LayerFeedback.BUNDLE_KEY_ENABLED, FeedbackStore.isShakeEnabled(context!!))
+            return out
+        }
         val acl = Layer.access
         try {
             Layer.declareFrom(who)

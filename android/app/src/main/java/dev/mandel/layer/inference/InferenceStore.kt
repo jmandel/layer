@@ -10,6 +10,7 @@ import android.util.Base64
 import dev.mandel.layer.client.inference.CostSource
 import dev.mandel.layer.client.inference.Provider
 import dev.mandel.layer.client.inference.Tier
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.RandomAccessFile
@@ -249,6 +250,7 @@ class InferenceStore(context: Context) {
 
     fun deleteAccount(id: String) {
         helper.writableDatabase.delete("accounts", "id = ?", arrayOf(id))
+        clearCachedCloudModels(id)
     }
 
     private fun decodeAccountRow(c: android.database.Cursor): CloudAccount? {
@@ -288,6 +290,49 @@ class InferenceStore(context: Context) {
             }
             db.insertWithOnConflict("settings", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
         }
+    }
+
+    // ---- Dynamic cloud model catalog cache (stored in settings for instant Frame 0 paint) ----
+
+    fun getCachedCloudModels(accountId: String): List<CloudModelOption> =
+        getCachedCloudCatalog(accountId).models
+
+    fun getCachedCloudCatalog(accountId: String): CachedCloudCatalog =
+        decodeCloudModelsCache(getSetting("$CLOUD_MODELS_CACHE_PREFIX$accountId"))
+
+    fun saveCachedCloudModels(
+        accountId: String,
+        models: List<CloudModelOption>,
+        updatedAtMs: Long = System.currentTimeMillis(),
+    ) {
+        setSetting("$CLOUD_MODELS_CACHE_PREFIX$accountId", encodeCloudModelsCache(models, updatedAtMs))
+    }
+
+    fun clearCachedCloudModels(accountId: String) {
+        setSetting("$CLOUD_MODELS_CACHE_PREFIX$accountId", null)
+    }
+
+    /**
+     * Saves freshly fetched [liveModels] for [accountId] and reconciles the account's active
+     * `meta.model`: if unset or missing from [liveModels], selects `liveModels.first().id`
+     * without touching `secret_enc`. Returns the resulting active model ID.
+     */
+    fun applyLiveCloudModels(
+        accountId: String,
+        liveModels: List<CloudModelOption>,
+        updatedAtMs: Long = System.currentTimeMillis(),
+    ): String? {
+        if (liveModels.isNotEmpty()) {
+            saveCachedCloudModels(accountId, liveModels, updatedAtMs)
+        }
+        val acc = getAccount(accountId) ?: return liveModels.firstOrNull()?.id
+        val current = acc.meta.optString("model").trim().takeIf { it.isNotEmpty() }
+        val chosen = CloudModelCatalog.selectActiveModel(current, liveModels)
+        if (chosen != null && chosen != current) {
+            val updatedMeta = JSONObject(acc.meta.toString()).put("model", chosen)
+            updateAccountMeta(acc.id, updatedMeta)
+        }
+        return chosen
     }
 
     // ---- Local model download state ----
@@ -491,6 +536,60 @@ class InferenceStore(context: Context) {
         const val ACCOUNT_OPENROUTER = "openrouter"
         const val ACCOUNT_OPENAI_API = "openai_api"
         const val ACCOUNT_CHATGPT = "chatgpt"
+
+        internal const val CLOUD_MODELS_CACHE_PREFIX = "cloud_models_cache:"
+
+        /** Encodes a dynamic cloud model list + timestamp for storage in the `settings` table. */
+        fun encodeCloudModelsCache(
+            models: List<CloudModelOption>,
+            updatedAtMs: Long = System.currentTimeMillis(),
+        ): String {
+            val arr = JSONArray()
+            for (m in models) {
+                val o = JSONObject()
+                    .put("id", m.id)
+                    .put("label", m.label)
+                    .put("vision", m.vision)
+                if (m.contextTokens != null && m.contextTokens > 0) {
+                    o.put("contextTokens", m.contextTokens)
+                }
+                arr.put(o)
+            }
+            return JSONObject()
+                .put("updatedAtMs", updatedAtMs)
+                .put("models", arr)
+                .toString()
+        }
+
+        /** Decodes a cached dynamic cloud model list + timestamp from the `settings` table. */
+        fun decodeCloudModelsCache(raw: String?): CachedCloudCatalog {
+            if (raw.isNullOrBlank()) return CachedCloudCatalog(emptyList(), 0L)
+            val root = runCatching { JSONObject(raw) }.getOrNull()
+                ?: return CachedCloudCatalog(emptyList(), 0L)
+            val updatedAtMs = root.optLong("updatedAtMs", 0L)
+            val arr = root.optJSONArray("models") ?: return CachedCloudCatalog(emptyList(), updatedAtMs)
+            val out = ArrayList<CloudModelOption>(arr.length())
+            val seen = HashSet<String>(arr.length())
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val id = o.optString("id").trim()
+                if (id.isEmpty() || !seen.add(id)) continue
+                val label = o.optString("label").trim().ifBlank { id }
+                val vision = o.optBoolean("vision", true)
+                val contextTokens = if (o.has("contextTokens") && !o.isNull("contextTokens")) {
+                    o.optInt("contextTokens", -1).takeIf { it > 0 }
+                } else {
+                    null
+                }
+                out += CloudModelOption(
+                    id = id,
+                    label = label,
+                    vision = vision,
+                    contextTokens = contextTokens,
+                )
+            }
+            return CachedCloudCatalog(out, updatedAtMs)
+        }
 
         /** Pass and Codes are permanently prohibited from cloud inference inside Layer. */
         val CLOUD_PROHIBITED_PACKAGES = setOf(

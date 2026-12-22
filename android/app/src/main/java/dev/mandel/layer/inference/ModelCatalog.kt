@@ -2,7 +2,112 @@ package dev.mandel.layer.inference
 
 import android.content.Context
 import dev.mandel.layer.client.inference.InputModality
+import dev.mandel.layer.client.inference.Provider
+import dev.mandel.layer.inference.providers.ChatGptAuth
+import dev.mandel.layer.inference.providers.OpenAiResponsesEngine
+import dev.mandel.layer.inference.providers.OpenRouterEngine
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.io.File
+
+/**
+ * Unified descriptor for a dynamically fetched cloud model across OpenRouter, ChatGPT SIWC,
+ * and OpenAI API accounts.
+ */
+data class CloudModelOption(
+    val id: String,
+    val label: String,
+    val vision: Boolean = true,
+    val contextTokens: Int? = null,
+) {
+    /** Backward-compatible alias for [vision]. */
+    val supportsVision: Boolean get() = vision
+}
+
+/**
+ * Snapshot of a cached dynamic cloud model list persisted in [InferenceStore].
+ */
+data class CachedCloudCatalog(
+    val models: List<CloudModelOption>,
+    val updatedAtMs: Long,
+)
+
+/**
+ * Result of refreshing a connected cloud account's live model catalog and reconciling its active model.
+ */
+data class CloudModelRefreshResult(
+    val accountId: String,
+    val models: List<CloudModelOption>,
+    val selectedModelId: String?,
+)
+
+/**
+ * Shared helpers for fetching, caching, selecting, and naming live cloud models across
+ * OpenRouter, ChatGPT SIWC, and OpenAI API.
+ */
+object CloudModelCatalog {
+    /**
+     * Resolves a human-readable model label from [cachedModels] first, falling back to
+     * `modelId.substringAfterLast('/')` (no hard-coded model-name table).
+     */
+    fun resolveLabel(modelId: String, cachedModels: List<CloudModelOption>): String {
+        val trimmed = modelId.trim()
+        if (trimmed.isEmpty()) return ""
+        return cachedModels.firstOrNull { it.id == trimmed }?.label?.takeIf { it.isNotBlank() }
+            ?: trimmed.substringAfterLast('/').ifBlank { trimmed }
+    }
+
+    /**
+     * Picks the active model ID for an account given [currentModelId] and freshly fetched
+     * [liveModels] (in server order):
+     * - If [liveModels] is non-empty and [currentModelId] is blank or missing from [liveModels],
+     *   picks `liveModels.first().id` (the server's top model, never a hard-coded deprecated slug).
+     * - If [currentModelId] is present in [liveModels], preserves the user's selection.
+     * - If [liveModels] is empty, preserves [currentModelId] (if non-blank).
+     */
+    fun selectActiveModel(currentModelId: String?, liveModels: List<CloudModelOption>): String? {
+        val cur = currentModelId?.trim()?.takeIf { it.isNotEmpty() }
+        if (liveModels.isEmpty()) return cur
+        if (cur != null && liveModels.any { it.id == cur }) return cur
+        return liveModels.first().id
+    }
+
+    /**
+     * Fetches the live model catalog for connected [accountId], saves it in [InferenceStore],
+     * and reconciles the account's active `meta.model` if unset or no longer present.
+     */
+    suspend fun refreshAccount(
+        store: InferenceStore,
+        chatGptAuth: ChatGptAuth,
+        accountId: String,
+    ): Result<CloudModelRefreshResult> {
+        val account = withContext(Dispatchers.IO) { store.getAccount(accountId) }
+            ?: return Result.failure(IllegalStateException("Account '$accountId' is not connected."))
+        val fetched = when (account.provider) {
+            Provider.OPENROUTER -> OpenRouterEngine.fetchAllModels(account.secret)
+            Provider.OPENAI_API -> OpenAiResponsesEngine.fetchOpenAiApiModels(account.secret)
+            Provider.CHATGPT -> {
+                val token = chatGptAuth.getValidAccessToken().getOrElse { e ->
+                    if (e is CancellationException) throw e
+                    return Result.failure(e)
+                }
+                OpenAiResponsesEngine.fetchChatGptModels(token)
+            }
+            else -> return Result.failure(IllegalArgumentException("Unsupported cloud provider: ${account.provider}"))
+        }
+        return fetched.map { models ->
+            val selected = withContext(Dispatchers.IO) {
+                store.applyLiveCloudModels(accountId, models)
+            }
+            CloudModelRefreshResult(
+                accountId = accountId,
+                models = models,
+                selectedModelId = selected,
+            )
+        }
+    }
+}
 
 enum class ModelKind {
     GENERATION,

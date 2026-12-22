@@ -81,6 +81,26 @@
             android:permission="dev.mandel.layer.ACCESS"
             android:theme="@style/LayerNoBar" />
 
+        <!-- Shake-to-Feedback / Send feedback across all Layer apps (protected by signature permission). -->
+        <activity
+            android:name=".feedback.FeedbackActivity"
+            android:exported="true"
+            android:label="Send feedback"
+            android:permission="dev.mandel.layer.ACCESS"
+            android:theme="@style/LayerNoBar"
+            android:windowSoftInputMode="adjustResize|stateVisible" />
+
+        <service
+            android:name=".feedback.FeedbackTileService"
+            android:exported="true"
+            android:icon="@drawable/ic_qs_feedback"
+            android:label="Send feedback"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
+
         <service
             android:name=".WatchService"
             android:exported="true"

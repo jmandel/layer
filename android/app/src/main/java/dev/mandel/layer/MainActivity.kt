@@ -24,6 +24,8 @@ import androidx.compose.runtime.setValue
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
+import dev.mandel.layer.client.feedback.ShakeFeedback
+import dev.mandel.layer.feedback.FeedbackActivity
 import dev.mandel.layer.inference.ui.AiModelsActivity
 import dev.mandel.layer.remote.RemoteDoorActivity
 import dev.mandel.layer.remote.RemoteDoorController
@@ -71,6 +73,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         Layer.init(this)
         RemoteDoorController.init(this)
+        ShakeFeedback.attach(this, "Layer") { "Home" }
 
         if (savedInstanceState == null) {
             intent?.data?.let(::queueJoinLink)
@@ -91,6 +94,7 @@ class MainActivity : ComponentActivity() {
                     onBluetoothSync = ::startBluetoothSync,
                     onOpenAccess = { startActivity(Intent(this, AccessActivity::class.java)) },
                     onOpenAiModels = { startActivity(Intent(this, AiModelsActivity::class.java)) },
+                    onOpenFeedback = { startActivity(FeedbackActivity.intent(this)) },
                     onOpenRemoteDoor = { startActivity(Intent(this, RemoteDoorActivity::class.java)) },
                     onOpenTrash = { startActivity(Intent(this, TrashActivity::class.java)) },
                     onWaitingAction = ::handleWaitingAction,

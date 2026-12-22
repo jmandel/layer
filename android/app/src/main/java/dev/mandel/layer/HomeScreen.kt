@@ -91,6 +91,7 @@ fun HomeScreen(
     onBluetoothSync: () -> Unit,
     onOpenAccess: () -> Unit,
     onOpenAiModels: () -> Unit = {},
+    onOpenFeedback: () -> Unit = {},
     onOpenRemoteDoor: () -> Unit,
     onOpenTrash: () -> Unit,
     onWaitingAction: (WaitingUi) -> Unit,
@@ -203,6 +204,7 @@ fun HomeScreen(
                                     nowMs = nowMs,
                                     onOpenAccess = onOpenAccess,
                                     onOpenAiModels = onOpenAiModels,
+                                    onOpenFeedback = onOpenFeedback,
                                     onOpenRemoteDoor = onOpenRemoteDoor,
                                     onOpenTrash = onOpenTrash,
                                 )
@@ -239,6 +241,7 @@ fun HomeScreen(
                                         nowMs = nowMs,
                                         onOpenAccess = onOpenAccess,
                                         onOpenAiModels = onOpenAiModels,
+                                        onOpenFeedback = onOpenFeedback,
                                         onOpenRemoteDoor = onOpenRemoteDoor,
                                         onOpenTrash = onOpenTrash,
                                     )
@@ -521,7 +524,7 @@ private fun SyncCard(
     }
 }
 
-// ---- Quick access (Apps with access, AI & Models, Remote agent access, Trash) ----
+// ---- Quick access (Apps with access, AI & Models, Remote agent access, Feedback, Trash) ----
 
 @Composable
 private fun QuickAccessCard(
@@ -529,6 +532,7 @@ private fun QuickAccessCard(
     nowMs: Long,
     onOpenAccess: () -> Unit,
     onOpenAiModels: () -> Unit,
+    onOpenFeedback: () -> Unit,
     onOpenRemoteDoor: () -> Unit,
     onOpenTrash: () -> Unit,
 ) {
@@ -580,6 +584,16 @@ private fun QuickAccessCard(
                 highlightSubtitle = doorOpen,
                 badge = if (doorOpen) "ON" else null,
                 onClick = onOpenRemoteDoor,
+            )
+            HorizontalDivider(
+                modifier = Modifier.padding(horizontal = 16.dp),
+                color = scheme.outlineVariant.copy(alpha = 0.5f),
+            )
+            NavRow(
+                icon = R.drawable.pl_feedback,
+                title = "Feedback",
+                subtitle = "Shake any Layer app or write a note",
+                onClick = onOpenFeedback,
             )
             HorizontalDivider(
                 modifier = Modifier.padding(horizontal = 16.dp),

@@ -31,6 +31,7 @@ import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
 import dev.mandel.layer.client.LayerClient
 import dev.mandel.layer.client.LayerSession
+import dev.mandel.layer.client.feedback.ShakeFeedback
 import dev.mandel.layer.vault.VaultController
 import dev.mandel.layer.vault.VaultState
 import dev.mandel.layer.vault.Wrap
@@ -130,6 +131,7 @@ class MainActivity : FragmentActivity(), CodesHost {
         intent?.dataString?.let { if (it.startsWith("otpauth")) handleText(it, "link") }
         session = LayerSession(this, listOf(Vault.ACCOUNTS, Vault.USAGE, Vault.LOGOS, CodesSpec.wraps, CodesSpec.members), onStatus = { syncStatus = it }) { refresh(refreshLogos = true) }
         lifecycle.addObserver(session)
+        ShakeFeedback.attach(this, "Codes") { if (locked) "Locked" else when (screen) { Screen.List -> "List"; Screen.Devices -> "Devices" } }
         setContent { CodesApp(this) }
     }
 

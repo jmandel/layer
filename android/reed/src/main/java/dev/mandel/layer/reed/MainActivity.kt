@@ -12,6 +12,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.core.view.WindowCompat
+import dev.mandel.layer.client.feedback.ShakeFeedback
 import dev.mandel.layer.reed.model.Post
 import dev.mandel.layer.reed.net.XWebViewBridge
 import dev.mandel.layer.reed.ui.ReedAppUi
@@ -25,6 +26,7 @@ class MainActivity : ComponentActivity() {
 
         val app = application as ReedApp
         val controller = app.controller
+        ShakeFeedback.attach(this, "Reed") { when { controller.xOverlayOpen.value -> "XOverlay"; controller.profile.value != null -> "Profile"; controller.thread.value != null -> "Thread"; else -> "Feed" } }
 
         xBridge = XWebViewBridge(
             context = this,

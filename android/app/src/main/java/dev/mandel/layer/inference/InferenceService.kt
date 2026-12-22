@@ -474,6 +474,7 @@ class InferenceService : Service() {
         val provider = resolved.provider!!
         val modelId = resolved.modelId!!
         val account = resolved.account
+        val displayLabel = resolved.displayLabel
 
         // Defense-in-depth enforcement before materializing any input bytes.
         if (!targetLocal && InferenceStore.isCloudProhibited(callerPkg)) {
@@ -552,8 +553,8 @@ class InferenceService : Service() {
         suspend fun runGenerationFlow() {
             val flow = when (provider) {
                 Provider.GEMMA -> gemma.generate(modelId, parts, req.temperature, req.maxOutputTokens)
-                Provider.OPENROUTER -> openRouter.generate(account!!, modelId, parts, req.temperature, req.maxOutputTokens)
-                Provider.OPENAI_API, Provider.CHATGPT -> openAi.generate(account!!, modelId, parts, req.temperature, req.maxOutputTokens)
+                Provider.OPENROUTER -> openRouter.generate(account!!, modelId, parts, req.temperature, req.maxOutputTokens, displayLabel)
+                Provider.OPENAI_API, Provider.CHATGPT -> openAi.generate(account!!, modelId, parts, req.temperature, req.maxOutputTokens, displayLabel)
                 else -> {
                     sendEvent(
                         callback,
@@ -664,6 +665,7 @@ class InferenceService : Service() {
         val provider: Provider? = null,
         val modelId: String? = null,
         val account: CloudAccount? = null,
+        val displayLabel: String? = null,
         val error: InferenceError? = null,
     )
 
@@ -710,13 +712,17 @@ class InferenceService : Service() {
         }
 
         fun resolveCloudAccount(acc: CloudAccount, overrideModelId: String? = null): ResolvedRoute {
-            val defaultModel = overrideModelId?.takeIf { it.isNotBlank() } ?: when (acc.provider) {
-                Provider.OPENROUTER -> acc.meta.optString("model").ifBlank { OpenRouterEngine.DEFAULT_MODEL }
-                Provider.OPENAI_API -> acc.meta.optString("model").ifBlank { OpenAiResponsesEngine.DEFAULT_API_MODEL }
-                Provider.CHATGPT -> acc.meta.optString("model").ifBlank { OpenAiResponsesEngine.DEFAULT_CHATGPT_MODEL }
-                else -> ""
-            }
-            return ResolvedRoute(local = false, provider = acc.provider, modelId = defaultModel, account = acc)
+            val cachedModels = store.getCachedCloudModels(acc.id)
+            val modelId = overrideModelId?.trim()?.takeIf { it.isNotEmpty() }
+                ?: resolveCloudModelId(acc.provider, acc.meta.optString("model"), cachedModels)
+            val label = CloudModelCatalog.resolveLabel(modelId, cachedModels)
+            return ResolvedRoute(
+                local = false,
+                provider = acc.provider,
+                modelId = modelId,
+                account = acc,
+                displayLabel = label,
+            )
         }
 
         fun resolveProfileId(profileId: String): ResolvedRoute {
@@ -854,29 +860,31 @@ class InferenceService : Service() {
 
         if (canSeeCloud) {
             for (acc in store.listAccounts()) {
-                val modelId = when (acc.provider) {
-                    Provider.OPENROUTER -> acc.meta.optString("model").ifBlank { OpenRouterEngine.DEFAULT_MODEL }
-                    Provider.OPENAI_API -> acc.meta.optString("model").ifBlank { OpenAiResponsesEngine.DEFAULT_API_MODEL }
-                    Provider.CHATGPT -> acc.meta.optString("model").ifBlank { OpenAiResponsesEngine.DEFAULT_CHATGPT_MODEL }
-                    else -> continue
-                }
-                val shortModel = OpenRouterEngine.CURATED_MODELS.firstOrNull { it.id == modelId }?.label
-                    ?: modelId.substringAfterLast('/')
+                val cachedModels = store.getCachedCloudModels(acc.id)
+                val modelId = resolveCloudModelId(acc.provider, acc.meta.optString("model"), cachedModels)
+                if (modelId.isBlank()) continue
+                val matchedOption = cachedModels.firstOrNull { it.id == modelId }
+                val shortModel = CloudModelCatalog.resolveLabel(modelId, cachedModels)
                 val label = when (acc.provider) {
                     Provider.OPENROUTER -> "$shortModel · OpenRouter"
                     Provider.CHATGPT -> "$shortModel · ChatGPT plan"
                     Provider.OPENAI_API -> "$shortModel · OpenAI API"
                     Provider.GEMMA, Provider.AICORE_PROMPT, Provider.AICORE_DESCRIPTION -> acc.label
                 }
-                val inputs = setOf(InputModality.TEXT, InputModality.IMAGE)
+                val inputs = if (matchedOption != null && !matchedOption.vision) {
+                    setOf(InputModality.TEXT)
+                } else {
+                    setOf(InputModality.TEXT, InputModality.IMAGE)
+                }
+                val contextTokens = matchedOption?.contextTokens ?: 128_000
                 models += ModelInfo(
                     id = modelId,
                     provider = acc.provider,
                     accountId = acc.id,
                     label = label,
                     inputs = inputs,
-                    maxImages = 4,
-                    contextTokens = 128_000,
+                    maxImages = if (InputModality.IMAGE in inputs) 4 else 0,
+                    contextTokens = contextTokens,
                     maxOutputTokens = 4096,
                     streaming = true,
                     availability = Availability.READY,
@@ -1025,6 +1033,28 @@ class InferenceService : Service() {
         private const val PART_READ_TIMEOUT_MS = 10_000L
         private const val MIN_ASR_HEADROOM_BYTES = 768L * 1024L * 1024L
         private const val MIN_GEMMA_HEADROOM_BYTES = 512L * 1024L * 1024L
+
+        /**
+         * Resolves the effective model ID for a cloud account:
+         * 1. Explicit `meta.model` if non-blank.
+         * 2. First model in the account's cached live catalog (`cachedModels.firstOrNull()?.id`).
+         * 3. Provider fallback only if no live catalog has ever been cached yet.
+         */
+        internal fun resolveCloudModelId(
+            provider: Provider,
+            configuredModel: String?,
+            cachedModels: List<CloudModelOption>,
+        ): String {
+            val explicit = configuredModel?.trim().orEmpty()
+            if (explicit.isNotEmpty()) return explicit
+            cachedModels.firstOrNull()?.id?.let { return it }
+            return when (provider) {
+                Provider.OPENROUTER -> OpenRouterEngine.DEFAULT_MODEL
+                Provider.OPENAI_API -> OpenAiResponsesEngine.DEFAULT_API_MODEL
+                Provider.CHATGPT -> OpenAiResponsesEngine.DEFAULT_CHATGPT_MODEL
+                else -> ""
+            }
+        }
 
         /** Fail closed unless the calling UID resolves to exactly one package. */
         internal fun resolveSingleCallerPackage(pkgs: Array<String>?): String? {

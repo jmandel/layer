@@ -10,9 +10,11 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
@@ -23,6 +25,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -35,25 +38,37 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextField
+import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -61,6 +76,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -68,14 +84,17 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.LineBreak
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
@@ -83,6 +102,8 @@ import androidx.lifecycle.lifecycleScope
 import dev.mandel.layer.R
 import dev.mandel.layer.client.inference.CostSource
 import dev.mandel.layer.client.inference.Provider
+import dev.mandel.layer.inference.CloudModelCatalog
+import dev.mandel.layer.inference.CloudModelOption
 import dev.mandel.layer.inference.InferenceGrant
 import dev.mandel.layer.inference.InferenceStore
 import dev.mandel.layer.inference.LocalModelSpec
@@ -92,7 +113,6 @@ import dev.mandel.layer.inference.ModelDownloader
 import dev.mandel.layer.inference.ModelKind
 import dev.mandel.layer.inference.UsageRecord
 import dev.mandel.layer.inference.providers.ChatGptAuth
-import dev.mandel.layer.inference.providers.OpenAiResponsesEngine
 import dev.mandel.layer.inference.providers.OpenRouterEngine
 import dev.mandel.layer.inference.providers.PkceValidationResult
 import dev.mandel.layer.ui.BusyLine
@@ -104,9 +124,11 @@ import dev.mandel.layer.ui.TileShape
 import dev.mandel.layer.ui.TwoPaneMin
 import dev.mandel.layer.ui.formatRelativeTime
 import dev.mandel.layer.ui.screenGutter
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
@@ -131,9 +153,23 @@ private data class AppGrantRow(
 /** Decoded, display-ready cloud account (no secrets, no JSON in composition). */
 private data class AccountUi(
     val id: String,
-    val model: String,
+    /** Active model id from `meta.model`; null until the live catalog picks one (never a hard-coded default). */
+    val model: String?,
     val zdrOnly: Boolean,
     val email: String?,
+)
+
+/**
+ * Per-account live model catalog: the cached list paints on frame 0 (§2) and is replaced in place
+ * when a background refresh returns. A failed refresh never clears what is already known.
+ */
+private data class CloudModelsUi(
+    val models: List<CloudModelOption> = emptyList(),
+    /** When [models] was fetched from the provider (0 when nothing has ever been fetched). */
+    val updatedAtMs: Long = 0L,
+    val refreshing: Boolean = false,
+    /** Plain-English reason the most recent refresh failed (§6), or null. */
+    val error: String? = null,
 )
 
 /** A browser sign-in currently in flight for [accountId]. */
@@ -160,6 +196,8 @@ private data class StorageSnapshot(val usedBytes: Long, val perModel: Map<String
 private data class AiUiState(
     val loaded: Boolean = false,
     val accounts: Map<String, AccountUi> = emptyMap(),
+    /** Live / cached model catalogs, keyed by connected account id. */
+    val cloudModels: Map<String, CloudModelsUi> = emptyMap(),
     val grants: List<AppGrantRow> = emptyList(),
     val usage: List<UsageRecord> = emptyList(),
     /** [ModelCatalog.totalDiskUsageBytes]: installed Gemma + ASR files plus any partial / staged downloads. */
@@ -193,8 +231,12 @@ class AiModelsActivity : ComponentActivity() {
 
     private var chatGptSignInJob: Job? = null
     private var openRouterSignInJob: Job? = null
+    private val modelRefreshJobs = HashMap<String, Job>()
     private var requestPkg: String? = null
     private var requestDismissed = false
+
+    /** Live model lists are refreshed once per screen open, after the first local hydration. */
+    private var refreshModelsOnLoad = true
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
@@ -203,6 +245,8 @@ class AiModelsActivity : ComponentActivity() {
         store = InferenceStore(this)
         chatGptAuth = ChatGptAuth(store)
         requestDismissed = savedInstanceState?.getBoolean(STATE_REQUEST_DISMISSED) ?: false
+        // Folding / unfolding recreates the activity; that isn't a new open, so don't refetch.
+        refreshModelsOnLoad = savedInstanceState == null
 
         lifecycleScope.launch {
             downloader.value = withContext(Dispatchers.IO) { ModelDownloaderHolder.get(this@AiModelsActivity, store) }
@@ -234,6 +278,7 @@ class AiModelsActivity : ComponentActivity() {
                     onConnectOpenRouterOAuth = ::startOpenRouterPkce,
                     onSaveOpenRouterKey = ::saveOpenRouterKey,
                     onSetModel = ::setAccountModel,
+                    onRefreshModels = { id -> refreshCloudModels(id) },
                     onSetZdrOnly = ::setOpenRouterZdr,
                     onDisconnectAccount = ::disconnectAccount,
                     onConnectChatGpt = ::startChatGptSignIn,
@@ -302,17 +347,17 @@ class AiModelsActivity : ComponentActivity() {
         lifecycleScope.launch {
             val snap = withContext(Dispatchers.IO) {
                 val accounts = store.listAccounts().associate { acc ->
-                    val defaultModel = when (acc.provider) {
-                        Provider.OPENROUTER -> OpenRouterEngine.DEFAULT_MODEL
-                        Provider.CHATGPT -> OpenAiResponsesEngine.DEFAULT_CHATGPT_MODEL
-                        else -> OpenAiResponsesEngine.DEFAULT_API_MODEL
-                    }
                     acc.id to AccountUi(
                         id = acc.id,
-                        model = acc.meta.optString("model").ifBlank { defaultModel },
+                        model = acc.meta.optString("model").trim().takeIf { it.isNotEmpty() },
                         zdrOnly = acc.meta.optBoolean("zdr_only", false),
                         email = acc.meta.optString("email").takeIf { it.isNotBlank() },
                     )
+                }
+                // Cached catalogs (one small settings row each) so the selected model's label paints on frame 0.
+                val catalogs = accounts.keys.associateWith { id ->
+                    val cached = store.getCachedCloudCatalog(id)
+                    CloudModelsUi(models = cached.models, updatedAtMs = cached.updatedAtMs)
                 }
                 val knownPkgs = LinkedHashSet<String>().apply {
                     addAll(SUITE_PACKAGES)
@@ -348,6 +393,7 @@ class AiModelsActivity : ComponentActivity() {
                 AiUiState(
                     loaded = true,
                     accounts = accounts,
+                    cloudModels = catalogs,
                     grants = grantRows,
                     usage = store.recentUsage(USAGE_LOAD_LIMIT),
                     usedModelBytes = storage.usedBytes,
@@ -358,12 +404,28 @@ class AiModelsActivity : ComponentActivity() {
             }
             uiState.update { cur ->
                 snap.copy(
+                    // A refresh may have picked a model after this snapshot was read; never regress to "unset".
+                    accounts = snap.accounts.mapValues { (id, acc) ->
+                        if (acc.model == null) acc.copy(model = cur.accounts[id]?.model) else acc
+                    },
+                    cloudModels = snap.cloudModels.mapValues { (id, disk) -> mergeCatalog(disk, cur.cloudModels[id]) },
                     authBusy = cur.authBusy,
                     notice = cur.notice,
                     request = if (requestDismissed) null else snap.request,
                 )
             }
+            if (refreshModelsOnLoad) {
+                refreshModelsOnLoad = false
+                snap.accounts.keys.forEach { refreshCloudModels(it) }
+            }
         }
+    }
+
+    /** Keeps in-flight refresh status and any list newer than the disk snapshot (§2: never regress). */
+    private fun mergeCatalog(disk: CloudModelsUi, live: CloudModelsUi?): CloudModelsUi {
+        if (live == null) return disk
+        val newest = if (live.updatedAtMs > disk.updatedAtMs && live.models.isNotEmpty()) live else disk
+        return newest.copy(refreshing = live.refreshing, error = live.error)
     }
 
     /** Must run on IO: walks model directories and calls StatFs. */
@@ -420,7 +482,7 @@ class AiModelsActivity : ComponentActivity() {
                 withContext(Dispatchers.Main) { launchBrowser(authUri) }
             }
             res.onSuccess { key ->
-                persistApiKey(InferenceStore.ACCOUNT_OPENROUTER, Provider.OPENROUTER, "OpenRouter", key, OpenRouterEngine.DEFAULT_MODEL)
+                persistApiKey(InferenceStore.ACCOUNT_OPENROUTER, Provider.OPENROUTER, "OpenRouter", key)
                 uiState.update { it.copy(authBusy = null) }
             }.onFailure { err ->
                 if (err is kotlinx.coroutines.CancellationException) return@onFailure
@@ -482,7 +544,7 @@ class AiModelsActivity : ComponentActivity() {
             }
             OpenRouterEngine.exchangePkceCode(code, verifier)
                 .onSuccess { key ->
-                    persistApiKey(InferenceStore.ACCOUNT_OPENROUTER, Provider.OPENROUTER, "OpenRouter", key, OpenRouterEngine.DEFAULT_MODEL)
+                    persistApiKey(InferenceStore.ACCOUNT_OPENROUTER, Provider.OPENROUTER, "OpenRouter", key)
                     uiState.update { it.copy(authBusy = null) }
                 }
                 .onFailure { err ->
@@ -498,12 +560,12 @@ class AiModelsActivity : ComponentActivity() {
 
     private fun saveOpenRouterKey(apiKey: String) {
         val clean = sanitizePastedKey(InferenceStore.ACCOUNT_OPENROUTER, apiKey) ?: return
-        persistApiKey(InferenceStore.ACCOUNT_OPENROUTER, Provider.OPENROUTER, "OpenRouter", clean, OpenRouterEngine.DEFAULT_MODEL)
+        persistApiKey(InferenceStore.ACCOUNT_OPENROUTER, Provider.OPENROUTER, "OpenRouter", clean)
     }
 
     private fun saveOpenAiKey(apiKey: String) {
         val clean = sanitizePastedKey(InferenceStore.ACCOUNT_OPENAI_API, apiKey) ?: return
-        persistApiKey(InferenceStore.ACCOUNT_OPENAI_API, Provider.OPENAI_API, "OpenAI API", clean, OpenAiResponsesEngine.DEFAULT_API_MODEL)
+        persistApiKey(InferenceStore.ACCOUNT_OPENAI_API, Provider.OPENAI_API, "OpenAI API", clean)
     }
 
     /** Returns the cleaned key, or posts an inline card notice and returns null if it contains line breaks/control chars. */
@@ -524,25 +586,91 @@ class AiModelsActivity : ComponentActivity() {
         return clean
     }
 
-    private fun persistApiKey(accountId: String, provider: Provider, label: String, apiKey: String, defaultModel: String) {
+    /**
+     * Saves the key without stamping any model: the live catalog fetched right after picks the
+     * provider's current default (or keeps a still-available earlier choice).
+     */
+    private fun persistApiKey(accountId: String, provider: Provider, label: String, apiKey: String) {
         val clean = apiKey.trim()
         if (clean.isBlank()) return
-        // Optimistic: the card flips to "Connected" on the next frame.
+        // Optimistic: the card flips to "Connected" and "Loading available models…" on the next frame.
         uiState.update {
             val prev = it.accounts[accountId]
             it.copy(
-                accounts = it.accounts + (accountId to (prev ?: AccountUi(accountId, defaultModel, zdrOnly = false, email = null))),
+                accounts = it.accounts + (accountId to (prev ?: AccountUi(accountId, model = null, zdrOnly = false, email = null))),
+                cloudModels = it.cloudModels + (accountId to (it.cloudModels[accountId] ?: CloudModelsUi()).copy(refreshing = true, error = null)),
                 notice = if (it.notice?.accountId == accountId) null else it.notice,
             )
         }
         lifecycleScope.launch {
             withContext(Dispatchers.IO) {
                 val prevMeta = store.getAccount(accountId)?.meta ?: JSONObject()
-                if (!prevMeta.has("model")) prevMeta.put("model", defaultModel)
                 store.saveAccount(id = accountId, provider = provider, label = label, secret = clean, meta = prevMeta)
             }
             reloadState()
+            refreshCloudModels(accountId, force = true)
         }
+    }
+
+    /**
+     * Fetches [accountId]'s live model list in the background. The cached list stays on screen
+     * throughout (§2); on success it is replaced in place and the active model reconciled.
+     */
+    private fun refreshCloudModels(accountId: String, force: Boolean = false) {
+        val running = modelRefreshJobs[accountId]
+        if (running?.isActive == true) {
+            if (!force) return
+            running.cancel()
+        }
+        uiState.update { s ->
+            if (accountId !in s.accounts) return@update s
+            val cur = s.cloudModels[accountId] ?: CloudModelsUi()
+            s.copy(cloudModels = s.cloudModels + (accountId to cur.copy(refreshing = true)))
+        }
+        val job = lifecycleScope.launch {
+            val self = coroutineContext.job
+            val result = try {
+                CloudModelCatalog.refreshAccount(store, chatGptAuth, accountId)
+            } catch (ce: CancellationException) {
+                // Superseded by a newer refresh (which owns the spinner now) or by Disconnect: leave state alone.
+                if (modelRefreshJobs[accountId] === self) {
+                    uiState.update { s ->
+                        val cur = s.cloudModels[accountId] ?: return@update s
+                        s.copy(cloudModels = s.cloudModels + (accountId to cur.copy(refreshing = false)))
+                    }
+                }
+                throw ce
+            }
+            uiState.update { s ->
+                // Disconnected while the request was in flight: drop the result.
+                val acc = s.accounts[accountId] ?: return@update s.copy(cloudModels = s.cloudModels - accountId)
+                val cur = s.cloudModels[accountId] ?: CloudModelsUi()
+                result.fold(
+                    onSuccess = { r ->
+                        s.copy(
+                            // A pick made while the request was in flight wins if it's still offered.
+                            accounts = s.accounts + (
+                                accountId to acc.copy(
+                                    model = CloudModelCatalog.selectActiveModel(acc.model, r.models) ?: r.selectedModelId,
+                                )
+                            ),
+                            cloudModels = s.cloudModels + (
+                                accountId to CloudModelsUi(models = r.models, updatedAtMs = System.currentTimeMillis())
+                            ),
+                        )
+                    },
+                    onFailure = { err ->
+                        s.copy(
+                            cloudModels = s.cloudModels + (
+                                accountId to cur.copy(refreshing = false, error = friendlyModelsError(accountTitle(accountId), err))
+                            ),
+                        )
+                    },
+                )
+            }
+        }
+        modelRefreshJobs[accountId] = job
+        job.invokeOnCompletion { if (modelRefreshJobs[accountId] === job) modelRefreshJobs.remove(accountId) }
     }
 
     private fun setAccountModel(accountId: String, modelId: String) {
@@ -585,8 +713,18 @@ class AiModelsActivity : ComponentActivity() {
                 withContext(Dispatchers.Main) { launchBrowser(authUri) }
             }
             res.onSuccess {
-                uiState.update { it.copy(authBusy = null) }
+                // Sign-in already fetched the live list best-effort; refresh in the background either way
+                // so a transient blip during sign-in still ends with a populated picker.
+                uiState.update { s ->
+                    val id = InferenceStore.ACCOUNT_CHATGPT
+                    s.copy(
+                        authBusy = null,
+                        accounts = s.accounts + (id to (s.accounts[id] ?: AccountUi(id, model = null, zdrOnly = false, email = null))),
+                        cloudModels = s.cloudModels + (id to (s.cloudModels[id] ?: CloudModelsUi()).copy(refreshing = true, error = null)),
+                    )
+                }
                 reloadState()
+                refreshCloudModels(InferenceStore.ACCOUNT_CHATGPT, force = true)
             }.onFailure { err ->
                 if (err is kotlinx.coroutines.CancellationException) return@onFailure
                 uiState.update {
@@ -609,7 +747,8 @@ class AiModelsActivity : ComponentActivity() {
     }
 
     private fun disconnectAccount(accountId: String) {
-        uiState.update { it.copy(accounts = it.accounts - accountId) }
+        modelRefreshJobs.remove(accountId)?.cancel()
+        uiState.update { it.copy(accounts = it.accounts - accountId, cloudModels = it.cloudModels - accountId) }
         lifecycleScope.launch {
             withContext(Dispatchers.IO) {
                 if (accountId == InferenceStore.ACCOUNT_CHATGPT) chatGptAuth.signOut()
@@ -716,6 +855,7 @@ private fun AiModelsScreen(
     onConnectOpenRouterOAuth: () -> Unit,
     onSaveOpenRouterKey: (String) -> Unit,
     onSetModel: (accountId: String, modelId: String) -> Unit,
+    onRefreshModels: (accountId: String) -> Unit,
     onSetZdrOnly: (Boolean) -> Unit,
     onDisconnectAccount: (String) -> Unit,
     onConnectChatGpt: () -> Unit,
@@ -733,7 +873,7 @@ private fun AiModelsScreen(
 
     var openRouterKeyDialog by rememberSaveable { mutableStateOf(false) }
     var openAiKeyDialog by rememberSaveable { mutableStateOf(false) }
-    var customModelFor by rememberSaveable { mutableStateOf<String?>(null) }
+    var modelPickerFor by rememberSaveable { mutableStateOf<String?>(null) }
     var confirm by remember { mutableStateOf<PendingConfirm?>(null) }
 
     // Anti-flash: the hairline appears only if the local read takes longer than 120 ms (§2).
@@ -837,6 +977,7 @@ private fun AiModelsScreen(
                                 Spacer(Modifier.height(24.dp))
                                 CloudAccountsSection(
                                     accounts = state.accounts,
+                                    cloudModels = state.cloudModels,
                                     authBusy = state.authBusy,
                                     notice = state.notice?.takeIf { it.accountId != null },
                                     onConnectOpenRouterOAuth = onConnectOpenRouterOAuth,
@@ -845,9 +986,8 @@ private fun AiModelsScreen(
                                     onOpenOpenAiKeyDialog = { openAiKeyDialog = true },
                                     onCancelAuth = onCancelAuth,
                                     onDismissNotice = onDismissNotice,
-                                    onSetModel = onSetModel,
                                     onSetZdrOnly = onSetZdrOnly,
-                                    onOpenCustomModel = { customModelFor = it },
+                                    onOpenModelPicker = { modelPickerFor = it },
                                     onDisconnect = { id, title -> confirm = PendingConfirm.Disconnect(id, title) },
                                 )
                             }
@@ -858,7 +998,7 @@ private fun AiModelsScreen(
                                     onUpdateGrant = onUpdateGrant,
                                 )
                                 Spacer(Modifier.height(24.dp))
-                                UsageSection(usage = state.usage, grants = state.grants)
+                                UsageSection(usage = state.usage, grants = state.grants, cloudModels = state.cloudModels)
                             }
 
                             if (twoPane) {
@@ -909,15 +1049,20 @@ private fun AiModelsScreen(
         )
     }
 
-    val customTarget = customModelFor
-    if (customTarget != null) {
-        CustomModelDialog(
-            initialModel = state.accounts[customTarget]?.model.orEmpty(),
-            onDismiss = { customModelFor = null },
-            onSave = { model ->
-                customModelFor = null
-                onSetModel(customTarget, model)
-            },
+    val pickerTarget = modelPickerFor
+    val pickerAccount = pickerTarget?.let { state.accounts[it] }
+    if (pickerTarget != null && pickerAccount == null && state.loaded) {
+        // Disconnected (or never hydrated after recreation) while the sheet was open.
+        LaunchedEffect(pickerTarget) { modelPickerFor = null }
+    }
+    if (pickerTarget != null && pickerAccount != null) {
+        ModelPickerSheet(
+            providerTitle = accountTitle(pickerTarget),
+            selectedModelId = pickerAccount.model,
+            catalog = state.cloudModels[pickerTarget] ?: CloudModelsUi(),
+            onRefresh = { onRefreshModels(pickerTarget) },
+            onSelect = { modelId -> onSetModel(pickerTarget, modelId) },
+            onDismiss = { modelPickerFor = null },
         )
     }
 
@@ -1398,6 +1543,7 @@ private fun StatusLine(lead: String?, leadColor: Color, rest: String) {
 @Composable
 private fun CloudAccountsSection(
     accounts: Map<String, AccountUi>,
+    cloudModels: Map<String, CloudModelsUi>,
     authBusy: AuthBusy?,
     notice: Notice?,
     onConnectOpenRouterOAuth: () -> Unit,
@@ -1406,9 +1552,8 @@ private fun CloudAccountsSection(
     onOpenOpenAiKeyDialog: () -> Unit,
     onCancelAuth: () -> Unit,
     onDismissNotice: () -> Unit,
-    onSetModel: (accountId: String, modelId: String) -> Unit,
     onSetZdrOnly: (Boolean) -> Unit,
-    onOpenCustomModel: (accountId: String) -> Unit,
+    onOpenModelPicker: (accountId: String) -> Unit,
     onDisconnect: (accountId: String, title: String) -> Unit,
 ) {
     val scheme = MaterialTheme.colorScheme
@@ -1440,17 +1585,7 @@ private fun CloudAccountsSection(
             },
         ) {
             if (or != null) {
-                val curated = OpenRouterEngine.CURATED_MODELS
-                val isCustom = curated.none { it.id == or.model }
-                ModelPicker {
-                    for (opt in curated) {
-                        ModelChip(opt.label, selected = opt.id == or.model) { onSetModel(orId, opt.id) }
-                    }
-                    ModelChip(
-                        label = if (isCustom) or.model.substringAfterLast('/') else "Other model…",
-                        selected = isCustom,
-                    ) { onOpenCustomModel(orId) }
-                }
+                ActiveModelRow(or, cloudModels[orId]) { onOpenModelPicker(orId) }
                 SwitchRow(
                     title = "Zero data retention only",
                     subtitle = "Route only to providers that don't keep your prompts. Some models may be unavailable.",
@@ -1481,11 +1616,7 @@ private fun CloudAccountsSection(
             },
         ) {
             if (cg != null) {
-                ModelPicker {
-                    for (m in OpenAiResponsesEngine.CURATED_MODELS) {
-                        ModelChip(m, selected = m == cg.model) { onSetModel(cgId, m) }
-                    }
-                }
+                ActiveModelRow(cg, cloudModels[cgId]) { onOpenModelPicker(cgId) }
             }
         }
 
@@ -1506,11 +1637,7 @@ private fun CloudAccountsSection(
             },
         ) {
             if (oa != null) {
-                ModelPicker {
-                    for (m in OpenAiResponsesEngine.CURATED_MODELS) {
-                        ModelChip(m, selected = m == oa.model) { onSetModel(oaId, m) }
-                    }
-                }
+                ActiveModelRow(oa, cloudModels[oaId]) { onOpenModelPicker(oaId) }
             }
         }
     }
@@ -1581,40 +1708,364 @@ private fun AccountCard(
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
+/**
+ * The account's active model as one calm, full-width 56 dp row (§5). The label comes from the
+ * cached catalog on frame 0 (§2) and upgrades in place when a live refresh lands.
+ */
 @Composable
-private fun ModelPicker(content: @Composable () -> Unit) {
-    Text(
-        "Model for apps",
-        style = MaterialTheme.typography.labelMedium,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
-        modifier = Modifier.padding(top = 4.dp),
-    )
-    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) { content() }
+private fun ActiveModelRow(account: AccountUi, catalog: CloudModelsUi?, onClick: () -> Unit) {
+    val scheme = MaterialTheme.colorScheme
+    val models = catalog?.models.orEmpty()
+    val refreshing = catalog?.refreshing == true
+    val modelId = account.model
+    val firstLoad = modelId == null && models.isEmpty() && refreshing
+    val value = when {
+        modelId != null -> CloudModelCatalog.resolveLabel(modelId, models)
+        firstLoad -> "Loading available models…"
+        else -> "Choose a model"
+    }
+    // Only worth saying on the card when there's nothing to pick from; otherwise the sheet explains.
+    val error = catalog?.error?.takeIf { models.isEmpty() && !refreshing }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 56.dp)
+            .clip(MaterialTheme.shapes.small)
+            .clickable(role = Role.Button, onClickLabel = "Choose model", onClick = onClick)
+            .padding(vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text("Model for apps", style = MaterialTheme.typography.labelMedium, color = scheme.onSurfaceVariant)
+            Text(
+                text = value,
+                style = MaterialTheme.typography.bodyLarge,
+                fontWeight = if (modelId != null) FontWeight.Medium else FontWeight.Normal,
+                color = if (modelId != null) scheme.onSurface else scheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (error != null) {
+                Text(error, style = MaterialTheme.typography.bodySmall, color = scheme.error)
+            }
+        }
+        Spacer(Modifier.width(8.dp))
+        Box(Modifier.size(24.dp), contentAlignment = Alignment.Center) {
+            if (firstLoad) {
+                CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp, color = scheme.onSurfaceVariant)
+            } else {
+                Icon(
+                    painterResource(R.drawable.pl_chevron_right),
+                    contentDescription = null,
+                    tint = scheme.onSurfaceVariant,
+                    modifier = Modifier.size(20.dp),
+                )
+            }
+        }
+    }
 }
 
-/** 36 dp tonal pill inside a full 48 dp touch target (§5). */
+/**
+ * Searchable live model picker. Server order is preserved (ChatGPT lists its recommended models
+ * first); the cached list stays visible under a 2 dp hairline while a refresh runs (§2, §8), and
+ * every status is shown inside the sheet, never behind it (§4).
+ */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun ModelChip(label: String, selected: Boolean, onClick: () -> Unit) {
+private fun ModelPickerSheet(
+    providerTitle: String,
+    selectedModelId: String?,
+    catalog: CloudModelsUi,
+    onRefresh: () -> Unit,
+    onSelect: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val scheme = MaterialTheme.colorScheme
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val scope = rememberCoroutineScope()
+    val focusManager = LocalFocusManager.current
+    var query by rememberSaveable { mutableStateOf("") }
+    var visionOnly by rememberSaveable { mutableStateOf(false) }
+
+    val models = catalog.models
+    val index = remember(models) { buildModelSearchIndex(models) }
+    val mixedVision = remember(models) { hasMixedVision(models) }
+    val effectiveVisionOnly = visionOnly && mixedVision
+    val filtered = remember(index, query, effectiveVisionOnly) { filterModels(index, query, effectiveVisionOnly) }
+
+    // Open with the current choice in view; new queries start from the top (user-initiated only, §3).
+    val listState = rememberLazyListState(
+        initialFirstVisibleItemIndex = remember { (filtered.indexOfFirst { it.id == selectedModelId } - 2).coerceAtLeast(0) },
+    )
+    val filterKey = query.trim() to effectiveVisionOnly
+    var appliedFilterKey by remember { mutableStateOf(filterKey) }
+    LaunchedEffect(filterKey) {
+        if (filterKey != appliedFilterKey) {
+            appliedFilterKey = filterKey
+            listState.scrollToItem(0)
+        }
+    }
+
+    fun pick(id: String) {
+        onSelect(id)
+        scope.launch { sheetState.hide() }.invokeOnCompletion { if (!sheetState.isVisible) onDismiss() }
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = scheme.surfaceContainerLow,
+    ) {
+        Column(Modifier.fillMaxWidth().fillMaxHeight(0.92f)) {
+            Row(
+                Modifier.fillMaxWidth().padding(start = 24.dp, end = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text("Model for apps", style = MaterialTheme.typography.titleLarge)
+                    val nowMs = remember(catalog.updatedAtMs) { System.currentTimeMillis() }
+                    Text(
+                        text = buildString {
+                            append(providerTitle)
+                            if (models.isNotEmpty()) append(" · ${models.size} ${if (models.size == 1) "model" else "models"}")
+                            if (catalog.updatedAtMs > 0L) append(" · updated ${formatRelativeTime(nowMs, catalog.updatedAtMs)}")
+                        },
+                        style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
+                        color = scheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                TextButton(
+                    onClick = onRefresh,
+                    enabled = !catalog.refreshing,
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Icon(painterResource(R.drawable.pl_refresh), contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text(if (catalog.refreshing) "Refreshing…" else "Refresh list")
+                }
+            }
+            // One indicator per fact (§8): the hairline when a list is showing, the centered ring when not.
+            BusyLine(catalog.refreshing && models.isNotEmpty(), Modifier.padding(top = 4.dp))
+
+            if (models.isNotEmpty()) {
+                if (catalog.error != null && !catalog.refreshing) {
+                    Text(
+                        text = "${catalog.error} Showing the list from ${
+                            formatRelativeTime(System.currentTimeMillis(), catalog.updatedAtMs)
+                        }.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = scheme.error,
+                        modifier = Modifier.padding(horizontal = 24.dp, vertical = 4.dp),
+                    )
+                }
+                TextField(
+                    value = query,
+                    onValueChange = { query = it },
+                    singleLine = true,
+                    placeholder = { Text("Search ${models.size} models") },
+                    leadingIcon = {
+                        Icon(painterResource(R.drawable.pl_search), contentDescription = null, modifier = Modifier.size(20.dp))
+                    },
+                    trailingIcon = if (query.isNotEmpty()) {
+                        {
+                            IconButton(onClick = { query = "" }) {
+                                Icon(painterResource(R.drawable.pl_close), contentDescription = "Clear search", modifier = Modifier.size(20.dp))
+                            }
+                        }
+                    } else null,
+                    shape = RoundedCornerShape(28.dp),
+                    colors = TextFieldDefaults.colors(
+                        focusedContainerColor = scheme.surfaceContainerHigh,
+                        unfocusedContainerColor = scheme.surfaceContainerHigh,
+                        focusedIndicatorColor = Color.Transparent,
+                        unfocusedIndicatorColor = Color.Transparent,
+                        disabledIndicatorColor = Color.Transparent,
+                    ),
+                    keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, imeAction = ImeAction.Search),
+                    keyboardActions = KeyboardActions(onSearch = { focusManager.clearFocus() }),
+                    modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 8.dp),
+                )
+                Row(
+                    Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(horizontal = 16.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (mixedVision) {
+                        VisionFilterPill(selected = visionOnly, onToggle = { visionOnly = it })
+                    }
+                    Spacer(Modifier.weight(1f))
+                    if (filtered.size != models.size) {
+                        Text(
+                            text = "${filtered.size} of ${models.size}",
+                            style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+                            color = scheme.onSurfaceVariant,
+                            modifier = Modifier.padding(end = 8.dp),
+                        )
+                    }
+                }
+            }
+
+            when {
+                models.isEmpty() -> PickerMessage(
+                    title = when {
+                        catalog.refreshing -> "Loading available models…"
+                        catalog.error != null -> "Couldn't load models"
+                        else -> "No models loaded yet"
+                    },
+                    body = when {
+                        catalog.refreshing -> "Asking $providerTitle which models this account can use."
+                        catalog.error != null -> catalog.error
+                        else -> "Refresh to see the models $providerTitle offers this account."
+                    },
+                    loading = catalog.refreshing,
+                    actionLabel = if (catalog.refreshing) null else "Try again",
+                    onAction = onRefresh,
+                )
+                filtered.isEmpty() -> PickerMessage(
+                    title = "No matching models",
+                    body = if (query.isNotBlank()) {
+                        "Nothing matches \u201C${query.trim()}\u201D${if (effectiveVisionOnly) " with vision" else ""}."
+                    } else {
+                        "None of these models can read images."
+                    },
+                    loading = false,
+                    actionLabel = "Show all models",
+                    onAction = {
+                        query = ""
+                        visionOnly = false
+                    },
+                )
+                else -> LazyColumn(
+                    state = listState,
+                    modifier = Modifier.fillMaxWidth().weight(1f),
+                    contentPadding = PaddingValues(bottom = 16.dp),
+                ) {
+                    items(filtered, key = { it.id }) { m ->
+                        ModelOptionRow(
+                            option = m,
+                            selected = m.id == selectedModelId,
+                            showVision = mixedVision,
+                            onClick = { pick(m.id) },
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** Centered empty / loading / error pane inside the sheet (§8), always with the one fixing action. */
+@Composable
+private fun ColumnScope.PickerMessage(
+    title: String,
+    body: String,
+    loading: Boolean,
+    actionLabel: String?,
+    onAction: () -> Unit,
+) {
+    val scheme = MaterialTheme.colorScheme
+    Box(
+        Modifier.weight(1f).fillMaxWidth().padding(horizontal = 32.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (loading) {
+                CircularProgressIndicator(Modifier.size(32.dp), strokeWidth = 3.dp)
+                Spacer(Modifier.height(4.dp))
+            }
+            Text(title, style = MaterialTheme.typography.titleMedium, textAlign = TextAlign.Center)
+            Text(body, style = MaterialTheme.typography.bodyMedium, color = scheme.onSurfaceVariant, textAlign = TextAlign.Center)
+            if (actionLabel != null) {
+                FilledTonalButton(onClick = onAction, modifier = Modifier.padding(top = 4.dp).heightIn(min = 48.dp)) {
+                    Text(actionLabel)
+                }
+            }
+        }
+    }
+}
+
+/** 32 dp tonal pill inside a full 48 dp touch target (§5). */
+@Composable
+private fun VisionFilterPill(selected: Boolean, onToggle: (Boolean) -> Unit) {
     val scheme = MaterialTheme.colorScheme
     Box(
         modifier = Modifier
             .minimumInteractiveComponentSize()
-            .heightIn(min = 36.dp)
-            .clip(PillShape)
-            .background(if (selected) scheme.secondaryContainer else scheme.surfaceContainerHighest)
-            .selectable(selected = selected, role = Role.RadioButton, onClick = onClick)
-            .padding(horizontal = 14.dp),
+            .toggleable(value = selected, role = Role.Checkbox, onValueChange = onToggle),
         contentAlignment = Alignment.Center,
     ) {
-        Text(
-            text = label,
-            style = MaterialTheme.typography.labelLarge,
-            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-            color = if (selected) scheme.onSecondaryContainer else scheme.onSurfaceVariant,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
+        Row(
+            modifier = Modifier
+                .heightIn(min = 32.dp)
+                .clip(PillShape)
+                .background(if (selected) scheme.secondaryContainer else scheme.surfaceContainerHighest)
+                .padding(horizontal = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (selected) {
+                Icon(
+                    painterResource(R.drawable.pl_door_check),
+                    contentDescription = null,
+                    tint = scheme.onSecondaryContainer,
+                    modifier = Modifier.size(16.dp),
+                )
+                Spacer(Modifier.width(6.dp))
+            }
+            Text(
+                text = "Vision",
+                style = MaterialTheme.typography.labelLarge,
+                color = if (selected) scheme.onSecondaryContainer else scheme.onSurfaceVariant,
+            )
+        }
+    }
+}
+
+@Composable
+private fun ModelOptionRow(option: CloudModelOption, selected: Boolean, showVision: Boolean, onClick: () -> Unit) {
+    val scheme = MaterialTheme.colorScheme
+    val meta = remember(option, showVision) {
+        listOfNotNull(
+            option.id.takeUnless { it.equals(option.label, ignoreCase = true) },
+            "Vision".takeIf { showVision && option.vision },
+            formatContextTokens(option.contextTokens)?.let { "$it context" },
+        ).joinToString(" · ")
+    }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 56.dp)
+            .selectable(selected = selected, role = Role.RadioButton, onClick = onClick)
+            .background(if (selected) scheme.secondaryContainer.copy(alpha = 0.45f) else Color.Transparent)
+            .padding(horizontal = 24.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(
+                text = option.label,
+                style = MaterialTheme.typography.bodyLarge,
+                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (meta.isNotEmpty()) {
+                Text(
+                    text = meta,
+                    style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
+                    color = scheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+        Spacer(Modifier.width(12.dp))
+        // Reserved so labels don't reflow when the selection moves.
+        Box(Modifier.size(24.dp), contentAlignment = Alignment.Center) {
+            if (selected) {
+                Icon(painterResource(R.drawable.pl_door_check), contentDescription = "Selected", tint = scheme.primary)
+            }
+        }
     }
 }
 
@@ -1744,10 +2195,15 @@ private fun AppAccessSection(
 // ---------------------------------------------------------------------------------------------
 
 @Composable
-private fun UsageSection(usage: List<UsageRecord>, grants: List<AppGrantRow>) {
+private fun UsageSection(usage: List<UsageRecord>, grants: List<AppGrantRow>, cloudModels: Map<String, CloudModelsUi>) {
     val scheme = MaterialTheme.colorScheme
     val nowMs = remember(usage) { System.currentTimeMillis() }
     val labels = remember(grants) { grants.associate { it.pkg to it.label } }
+    val modelLabels = remember(cloudModels) {
+        HashMap<String, String>().apply {
+            cloudModels.values.forEach { c -> c.models.forEach { m -> putIfAbsent(m.id, m.label) } }
+        }
+    }
     var expanded by rememberSaveable { mutableStateOf(false) }
     val visible = if (expanded) usage else usage.take(USAGE_COLLAPSED)
 
@@ -1770,7 +2226,7 @@ private fun UsageSection(usage: List<UsageRecord>, grants: List<AppGrantRow>) {
             }
             visible.forEachIndexed { idx, u ->
                 if (idx > 0) RowDivider()
-                UsageRow(u, labels[u.principal] ?: appLabelFallback(u.principal), nowMs)
+                UsageRow(u, labels[u.principal] ?: appLabelFallback(u.principal), modelLabel(u.modelId, modelLabels), nowMs)
             }
             if (usage.size > USAGE_COLLAPSED) {
                 RowDivider()
@@ -1786,7 +2242,7 @@ private fun UsageSection(usage: List<UsageRecord>, grants: List<AppGrantRow>) {
 }
 
 @Composable
-private fun UsageRow(u: UsageRecord, appLabel: String, nowMs: Long) {
+private fun UsageRow(u: UsageRecord, appLabel: String, modelLabel: String, nowMs: Long) {
     val scheme = MaterialTheme.colorScheme
     val failed = u.outcome != "ok" && u.outcome != "cancelled"
     val detail = buildList {
@@ -1799,7 +2255,7 @@ private fun UsageRow(u: UsageRecord, appLabel: String, nowMs: Long) {
     Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(
-                text = "$appLabel · ${modelLabel(u.modelId)}",
+                text = "$appLabel · $modelLabel",
                 style = MaterialTheme.typography.bodyMedium,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
@@ -1874,41 +2330,6 @@ private fun ApiKeyDialog(
 }
 
 @Composable
-private fun CustomModelDialog(
-    initialModel: String,
-    onDismiss: () -> Unit,
-    onSave: (String) -> Unit,
-) {
-    var model by rememberSaveable { mutableStateOf(initialModel) }
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("Other OpenRouter model") },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text(
-                    "Enter a model ID from openrouter.ai/models. Pick one that accepts images if apps send pictures.",
-                    style = MaterialTheme.typography.bodyMedium,
-                )
-                OutlinedTextField(
-                    value = model,
-                    onValueChange = { model = it },
-                    placeholder = { Text("provider/model-name") },
-                    singleLine = true,
-                    keyboardOptions = KeyboardOptions(autoCorrectEnabled = false),
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            }
-        },
-        confirmButton = {
-            Button(onClick = { onSave(model.trim()) }, enabled = model.isNotBlank()) { Text("Use model") }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text("Cancel") }
-        },
-    )
-}
-
-@Composable
 private fun ConfirmDialog(
     title: String,
     body: String,
@@ -1956,10 +2377,18 @@ private fun providerLabel(p: Provider): String = when (p) {
     Provider.CHATGPT -> "ChatGPT plan"
 }
 
-private fun modelLabel(modelId: String): String =
+/** On-device catalog first, then any connected account's live/cached list, then the id's last segment. */
+private fun modelLabel(modelId: String, cloudLabels: Map<String, String>): String =
     ModelCatalog.byId(modelId)?.label
-        ?: OpenRouterEngine.CURATED_MODELS.firstOrNull { it.id == modelId }?.label
-        ?: modelId.substringAfterLast('/').ifBlank { "Model" }
+        ?: cloudLabels[modelId]
+        ?: CloudModelCatalog.resolveLabel(modelId, emptyList()).ifBlank { "Model" }
+
+private fun accountTitle(accountId: String): String = when (accountId) {
+    InferenceStore.ACCOUNT_OPENROUTER -> "OpenRouter"
+    InferenceStore.ACCOUNT_CHATGPT -> "ChatGPT"
+    InferenceStore.ACCOUNT_OPENAI_API -> "OpenAI API"
+    else -> "this provider"
+}
 
 private fun appLabelFallback(pkg: String): String =
     pkg.substringAfterLast('.').replaceFirstChar { if (it.isLowerCase()) it.titlecase(Locale.ROOT) else it.toString() }

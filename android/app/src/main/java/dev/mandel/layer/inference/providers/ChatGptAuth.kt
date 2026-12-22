@@ -153,6 +153,13 @@ class ChatGptAuth(
                 expectedNonce = nonce,
             )
             persistNewSession(session)
+            // Best-effort live model catalog fetch so the server's first model is selected
+            // immediately after connecting (never failing OAuth if /v1/models has a transient blip).
+            OpenAiResponsesEngine.fetchChatGptModels(session.accessToken).onSuccess { models ->
+                if (models.isNotEmpty()) {
+                    store.applyLiveCloudModels(InferenceStore.ACCOUNT_CHATGPT, models)
+                }
+            }
             Result.success(session)
         } catch (ce: CancellationException) {
             throw ce
@@ -316,7 +323,6 @@ class ChatGptAuth(
             store.setSetting(KEY_CLIENT_ID, session.clientId)
         }
         val prevMeta = store.getAccount(InferenceStore.ACCOUNT_CHATGPT)?.meta ?: JSONObject()
-        if (!prevMeta.has("model")) prevMeta.put("model", OpenAiResponsesEngine.DEFAULT_CHATGPT_MODEL)
         session.email?.let { prevMeta.put("email", it) }
 
         store.saveAccount(
@@ -339,7 +345,6 @@ class ChatGptAuth(
         val secretJson = encodeSession(refreshed)
         val label = refreshed.email?.let { "ChatGPT ($it)" } ?: "ChatGPT plan"
         val metaPatch: (JSONObject) -> Unit = { meta ->
-            if (!meta.has("model")) meta.put("model", OpenAiResponsesEngine.DEFAULT_CHATGPT_MODEL)
             refreshed.email?.let { meta.put("email", it) }
         }
 

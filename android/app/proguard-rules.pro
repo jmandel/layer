@@ -28,6 +28,8 @@
 -keep class dev.mandel.layer.inference.InferenceService { *; }
 -keep class dev.mandel.layer.inference.ui.AiModelsActivity { *; }
 -keep class dev.mandel.layer.inference.ui.OpenRouterAuthCallbackActivity { *; }
+-keep class dev.mandel.layer.feedback.FeedbackActivity { *; }
+-keep class dev.mandel.layer.feedback.FeedbackTileService { *; }
 
 # Shared inference AIDL interfaces & stubs.
 -keep class dev.mandel.layer.client.inference.ILayerInference { *; }

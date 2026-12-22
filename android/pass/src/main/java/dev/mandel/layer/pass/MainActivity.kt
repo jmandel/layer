@@ -25,6 +25,7 @@ import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
 import dev.mandel.layer.client.LayerClient
 import dev.mandel.layer.client.LayerSession
+import dev.mandel.layer.client.feedback.ShakeFeedback
 import dev.mandel.layer.vault.VaultController
 import dev.mandel.layer.vault.VaultState
 import java.util.concurrent.Executors
@@ -99,6 +100,7 @@ class MainActivity : FragmentActivity(), PassHost {
         ContextCompat.registerReceiver(this, screenOff, IntentFilter(Intent.ACTION_SCREEN_OFF), ContextCompat.RECEIVER_NOT_EXPORTED)
         session = LayerSession(this, listOf(Colls.ENTRY, Colls.WRAP, Colls.MEMBER), onStatus = { syncStatus = it }) { refresh() }
         lifecycle.addObserver(session)
+        ShakeFeedback.attach(this, "Pass") { when (screen) { Screen.List -> "List"; is Screen.View -> "View"; is Screen.Edit -> "Edit"; Screen.Devices -> "Devices" } }
         Thread({
             runCatching {
                 client.describe(Colls.ENTRY, "Pass L", listOf("path"), listOf("url"))

@@ -12,6 +12,7 @@ import dev.mandel.layer.client.inference.Provider
 import dev.mandel.layer.client.inference.Route
 import dev.mandel.layer.client.inference.Usage
 import dev.mandel.layer.inference.CloudAccount
+import dev.mandel.layer.inference.CloudModelOption
 import dev.mandel.layer.inference.awaitResponse
 import dev.mandel.layer.inference.withImmediateCancelHook
 import kotlinx.coroutines.CancellationException
@@ -35,14 +36,12 @@ import java.io.InputStreamReader
 import java.net.URLEncoder
 import java.security.MessageDigest
 import java.security.SecureRandom
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 import kotlin.math.roundToLong
 
-data class OpenRouterModelOption(
-    val id: String,
-    val label: String,
-    val supportsVision: Boolean,
-)
+/** Backward-compatible alias unified onto [CloudModelOption]. */
+typealias OpenRouterModelOption = CloudModelOption
 
 data class OpenRouterPkceSession(
     val authUrl: Uri,
@@ -80,6 +79,7 @@ class OpenRouterEngine(
         parts: List<ResolvedInputPart>,
         temperature: Float,
         maxOutputTokens: Int,
+        displayLabel: String? = null,
     ): Flow<InferenceEvent> = channelFlow {
         if (parts.any { it.audioBytes != null && it.audioBytes.isNotEmpty() }) {
             send(
@@ -107,12 +107,12 @@ class OpenRouterEngine(
         }
 
         val zdrOnly = account.meta.optBoolean("zdr_only", false)
-        val displayLabel = CURATED_MODELS.firstOrNull { it.id == modelId }?.label
-            ?: modelId.substringAfterLast('/')
+        val resolvedLabel = displayLabel?.takeIf { it.isNotBlank() }
+            ?: modelId.substringAfterLast('/').ifBlank { modelId }
         val baseRoute = Route(
             provider = Provider.OPENROUTER,
             modelId = modelId,
-            displayName = "$displayLabel · OpenRouter",
+            displayName = "$resolvedLabel · OpenRouter",
             local = false,
         )
 
@@ -601,18 +601,31 @@ class OpenRouterEngine(
             }
         }
 
-        suspend fun fetchVisionModels(apiKey: String): List<OpenRouterModelOption> = withContext(Dispatchers.IO) {
-            val cleanKey = sanitizeApiKey(apiKey) ?: return@withContext CURATED_MODELS
-            val client = sharedHttp.newBuilder()
+        /**
+         * Fetches the complete live model catalog from OpenRouter (`GET /api/v1/models`),
+         * preserving OpenRouter's ordering and returning ALL models (no cap) with vision
+         * detection and context window length.
+         */
+        suspend fun fetchAllModels(apiKey: String? = null): Result<List<CloudModelOption>> =
+            fetchAllModels(apiKey = apiKey, http = sharedHttp, modelsUrl = MODELS_URL)
+
+        internal suspend fun fetchAllModels(
+            apiKey: String?,
+            http: OkHttpClient,
+            modelsUrl: String = MODELS_URL,
+        ): Result<List<CloudModelOption>> = withContext(Dispatchers.IO) {
+            val cleanKey = apiKey?.let { sanitizeApiKey(it) }
+            val client = http.newBuilder()
                 .connectTimeout(10, TimeUnit.SECONDS)
-                .readTimeout(15, TimeUnit.SECONDS)
+                .readTimeout(20, TimeUnit.SECONDS)
                 .build()
-            val req = Request.Builder()
-                .url(MODELS_URL)
-                .header("Authorization", "Bearer $cleanKey")
+            val reqBuilder = Request.Builder()
+                .url(modelsUrl)
                 .get()
-                .build()
-            val call = client.newCall(req)
+            if (cleanKey != null) {
+                reqBuilder.header("Authorization", "Bearer $cleanKey")
+            }
+            val call = client.newCall(reqBuilder.build())
             try {
                 currentCoroutineContext().ensureActive()
                 call.awaitResponse().use { res ->
@@ -620,27 +633,20 @@ class OpenRouterEngine(
                         call.cancel()
                         runCatching { res.close() }
                     }) {
-                        if (!res.isSuccessful) return@withImmediateCancelHook CURATED_MODELS
-                        val arr = JSONObject(res.body?.string().orEmpty()).optJSONArray("data")
-                            ?: return@withImmediateCancelHook CURATED_MODELS
-                        val live = ArrayList<OpenRouterModelOption>()
-                        for (i in 0 until arr.length()) {
-                            val o = arr.optJSONObject(i) ?: continue
-                            val id = o.optString("id")
-                            val name = o.optString("name").ifBlank { id }
-                            val arch = o.optJSONObject("architecture")
-                            val mods = arch?.optJSONArray("input_modalities")
-                            var hasImg = false
-                            if (mods != null) {
-                                for (j in 0 until mods.length()) {
-                                    if (mods.optString(j) == "image") hasImg = true
-                                }
+                        val raw = res.body?.string().orEmpty()
+                        if (!res.isSuccessful) {
+                            val msg = when (res.code) {
+                                401, 403 -> "OpenRouter rejected the saved key (HTTP ${res.code})."
+                                else -> "OpenRouter models request failed (HTTP ${res.code})."
                             }
-                            if (id.isNotBlank() && hasImg) {
-                                live += OpenRouterModelOption(id, name, true)
-                            }
+                            return@withImmediateCancelHook Result.failure(IllegalStateException(msg))
                         }
-                        if (live.isEmpty()) CURATED_MODELS else live
+                        val parsed = parseModelsJson(raw)
+                        if (parsed.isEmpty()) {
+                            Result.failure(IllegalStateException("OpenRouter returned an empty model list."))
+                        } else {
+                            Result.success(parsed)
+                        }
                     }
                 }
             } catch (ce: CancellationException) {
@@ -650,10 +656,69 @@ class OpenRouterEngine(
                 if (call.isCanceled() || !currentCoroutineContext().isActive) {
                     throw CancellationException("OpenRouter model fetch cancelled", io)
                 }
-                CURATED_MODELS
-            } catch (_: Throwable) {
-                CURATED_MODELS
+                Result.failure(io)
+            } catch (t: Throwable) {
+                Result.failure(t)
             }
+        }
+
+        /**
+         * Parses OpenRouter `/api/v1/models` JSON (`data[]`), preserving server order and
+         * returning all models without truncating.
+         */
+        internal fun parseModelsJson(rawJson: String): List<CloudModelOption> {
+            val arr = runCatching { JSONObject(rawJson).optJSONArray("data") }.getOrNull()
+                ?: return emptyList()
+            val live = ArrayList<CloudModelOption>(arr.length())
+            val seen = HashSet<String>(arr.length())
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val id = o.optString("id").trim()
+                if (id.isEmpty() || !seen.add(id)) continue
+                val label = o.optString("name").trim().ifBlank { id }
+                val arch = o.optJSONObject("architecture")
+                val hasVision = detectOpenRouterVision(arch)
+                val contextTokens = extractPositiveInt(o, "context_length")
+                    ?: o.optJSONObject("top_provider")?.let { extractPositiveInt(it, "context_length") }
+                live += CloudModelOption(
+                    id = id,
+                    label = label,
+                    vision = hasVision,
+                    contextTokens = contextTokens,
+                )
+            }
+            return live
+        }
+
+        private fun detectOpenRouterVision(arch: JSONObject?): Boolean {
+            if (arch == null) return false
+            val mods = arch.optJSONArray("input_modalities")
+            if (mods != null) {
+                for (j in 0 until mods.length()) {
+                    if (mods.optString(j).trim().equals("image", ignoreCase = true)) {
+                        return true
+                    }
+                }
+                // input_modalities was explicitly provided and didn't include "image"
+                if (mods.length() > 0) return false
+            }
+            val modality = arch.optString("modality").trim().lowercase(Locale.ROOT)
+            if (modality.isEmpty()) return false
+            // Check input side (before "->") so text-to-image generators aren't marked as vision input.
+            val inputPart = modality.substringBefore("->")
+            return "image" in inputPart
+        }
+
+        private fun extractPositiveInt(obj: JSONObject, key: String): Int? {
+            if (!obj.has(key) || obj.isNull(key)) return null
+            val v = obj.optInt(key, -1)
+            return if (v > 0) v else null
+        }
+
+        suspend fun fetchVisionModels(apiKey: String): List<OpenRouterModelOption> {
+            val all = fetchAllModels(apiKey).getOrNull() ?: return CURATED_MODELS
+            val visionOnly = all.filter { it.vision }
+            return if (visionOnly.isEmpty()) CURATED_MODELS else visionOnly
         }
 
         private fun encodeBase64Url(bytes: ByteArray): String = try {
