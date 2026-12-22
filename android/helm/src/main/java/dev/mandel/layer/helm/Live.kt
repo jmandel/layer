@@ -162,7 +162,7 @@ fun FieldBox(screen: Int, use: MutableLongState, modifier: Modifier = Modifier) 
     // One at a time, newest last, so the field always ends up with what's in the box.
     val puts = remember(screen) { Channel<Pair<String, Boolean>>(Channel.CONFLATED) }
     LaunchedEffect(screen) {
-        withContext(Dispatchers.IO) { for ((t, enter) in puts) runCatching { Phone.server.value?.type(screen, 0, t, enter) } }
+        withContext(Dispatchers.IO) { for ((t, enter) in puts) runCatching { Phone.server.value?.type(screen, t, enter) } }
     }
     fun put(t: String, enter: Boolean) = puts.trySend(t to enter)
     // Each touch may have moved the cursor into a field, or out of one.

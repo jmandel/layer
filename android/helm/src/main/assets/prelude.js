@@ -1,14 +1,19 @@
 // What the agent's programs can call. Loaded once into each chat's session.
 globalThis.keep = {};
-const _str = v => typeof v === 'string' ? v : v instanceof Error ? String(v) : (JSON.stringify(v, (k, x) => k === 'up' ? undefined : x, 1) ?? String(v));
+const _str = v => {
+  if (typeof v === 'string') return v;
+  if (v instanceof Error) return String(v);
+  const s = JSON.stringify(v) ?? String(v);
+  return s.length < 200 ? s : Array.isArray(v) ? v.map(_str).join('\n') : JSON.stringify(v, null, 1);
+};
 const _op = (what, a = {}) => {
-  const r = _helm.call(what, JSON.stringify(a));
+  const r = _call(what, JSON.stringify(a));
   if (r.startsWith('\u0000')) throw new Error(r.slice(1));
   return r;
 };
-const print = (...a) => { _helm.print(a.map(_str).join(' ')); };
-console.log = console.info = console.warn = console.error = print;
-const sleep = s => _helm.nap(Math.round(s * 1000));
+const print = (...a) => { _print(a.map(_str).join(' ')); };
+globalThis.console = { log: print, info: print, warn: print, error: print };
+const sleep = s => _nap(Math.round(s * 1000));
 
 const sh = c => Array.isArray(c) ? JSON.parse(_op('shs', { commands: c.map(String) })) : _op('sh', { command: String(c) });
 const read = path => _op('read', { path });
@@ -42,7 +47,12 @@ const ui = (() => {
     hold() { this.do('hold'); }
     type(text, enter = false) { this.do(enter ? 'enter' : 'type', text); }
     scroll(way = 'down') { return this.do(way) !== 'end'; }
-    set(on = true) { if (this.checked !== on) this.do('tap'); }
+    set(on = true) {
+      if (this.checked === on) return;
+      this.do('tap');
+      if (this.now().checked !== on) throw new Error('tapped, but it still reads ' + (on ? 'off' : 'on') + ': ' + this.label);
+    }
+    now() { return new El(JSON.parse(_op('again', { ref: this.ref }))); }
     toJSON() {
       const { ref, label, can, edit, checked, selected, off, id, at } = this;
       return { ref, label, class: this.class, can, edit, checked, selected, off, id, at };
@@ -72,10 +82,10 @@ const ui = (() => {
       const e = find(q);
       if (e) return e;
       if (Date.now() > end) throw new Error('not on the screen after ' + seconds + ' s: ' + q);
-      _helm.nap(300);
+      _nap(300);
     }
   };
-  const el = q => q instanceof El ? q : wait(q, 6);
+  const el = q => q instanceof El ? q : typeof q === 'number' ? new El(JSON.parse(_op('item', { item: q }))) : wait(q, 6);
   const area = e => (e.at[2] - e.at[0]) * (e.at[3] - e.at[1]);
   const lists = q => {
     const t = q == null ? () => true : test(q);
@@ -87,9 +97,9 @@ const ui = (() => {
     see: () => _op('see'),
     look: q => { _op('look', q == null ? {} : { at: el(q).at }); },
     all, find, findAll, wait,
-    tap: (q, y) => { if (y != null) _op('tapAt', { x: q, y }); else if (typeof q === 'number') _op('tap', { item: q }); else el(q).tap(); },
-    hold: q => { if (typeof q === 'number') _op('tap', { item: q, long: true }); else el(q).hold(); },
-    type: (q, text, enter = false) => { if (typeof q === 'number') _op('type', { item: q, text, enter }); else el(q).type(text, enter); },
+    tap: (q, y) => { if (y != null) _op('tapAt', { x: q, y }); else el(q).tap(); },
+    hold: q => { el(q).hold(); },
+    type: (q, text, enter = false) => { el(q).type(text, enter); },
     set: (q, on = true) => { el(q).set(on); },
     back: () => { _op('back'); },
     scroll: (way = 'down') => { _op('scroll', { direction: way }); },
@@ -98,7 +108,7 @@ const ui = (() => {
       const got = [];
       for (let page = 0, still = 0; page < 50 && still < 2 && got.length < most; page++) {
         const list = lists(q)[0];
-        if (!list) throw new Error('no list to read on this screen');
+        if (!list) throw new Error('no list to read on this screen; a pop-up may be covering it');
         let box = list;
         while (box.kids.length === 1 && box.kids[0].kids.length) box = box.kids[0];
         let added = 0;
@@ -117,6 +127,6 @@ const ui = (() => {
 
 const _Async = (async () => {}).constructor;
 const _run = code => {
-  const bad = e => _helm.done('error: ' + e + (e && e.stack ? '\n' + String(e.stack).split('\n').filter(l => l.includes('<anonymous>')).slice(0, 2).map(l => l.trim()).join('\n') : ''));
-  try { new _Async(code)().then(v => { if (v !== undefined) print(v); _helm.done(''); }, bad); } catch (e) { bad(e); }
+  const bad = e => _done('error: ' + e + (e && e.stack ? '\n' + String(e.stack).split('\n').filter(l => /<input>|eval|anonymous/.test(l)).slice(0, 2).map(l => l.trim()).join('\n') : ''));
+  try { new _Async(code)().then(v => { if (v !== undefined) print(v); _done(''); }, bad); } catch (e) { bad(e); }
 };

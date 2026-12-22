@@ -57,6 +57,8 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.6")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
 
+    // Each chat's programs run in an engine of their own.
+    implementation("io.github.dokar3:quickjs-kt:1.1.4")
     // Reads text that apps draw without describing it. The model comes with Google Play services.
     implementation("com.google.android.gms:play-services-mlkit-text-recognition:19.0.2")
 

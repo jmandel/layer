@@ -138,8 +138,8 @@ def main():
             elif b["type"] == "tool_result" and b["tool_use_id"] in asked:
                 t0, tool, inp = asked.pop(b["tool_use_id"])
                 got = b["content"] if isinstance(b["content"], str) else "\n".join(x.get("text", "(picture)") for x in b["content"])
-                steps.append((tool, at - t0, len(got), bool(b.get("is_error"))))
-                log.write(f"\n[{t0:.0f}s, took {at - t0:.1f}s] {tool} {json.dumps(inp, ensure_ascii=False)}\n  -> " + got.replace("\n", "\n     ") + "\n")
+                steps.append((tool, at - t0, len(got), bool(b.get("is_error")), got[-12:]))
+                log.write(f"\n[{t0:.0f}s, took {at - t0:.1f}s] {inp.get('about')}\n{inp.get('code')}\n  -> " + got.replace("\n", "\n     ") + "\n")
         log.flush()
 
     end = {"result": ""}
@@ -155,7 +155,7 @@ def main():
         helm(a.on, do="dismiss", chat=chat, answer=end.get("result") or "", keep=a.keep)
     r = {
         "task": a.task, "model": a.model, "on": a.on, "seconds": round(took), "in_tools": round(sum(s[1] for s in steps)), "steps": len(steps),
-        "failed": sum(s[3] for s in steps), "looks": sum(s[0] == "look" for s in steps), "read": sum(s[2] for s in steps),
+        "failed": sum(s[3] for s in steps), "looks": sum("(picture)" in s[4] for s in steps), "read": sum(s[2] for s in steps),
         "cost_if_paid": round(end.get("total_cost_usd") or 0, 3), "error": end.get("why") or bool(end.get("is_error")), "answer": end.get("result"), "debrief": said, "log": name + ".md",
     }
     with open(os.path.join(a.out, "runs.jsonl"), "a") as f:

@@ -348,7 +348,7 @@ class Agent(private val app: Context) {
 
     private suspend fun run(id: String) {
         val server = if (Phone.connect(app)) Phone.server.value else null
-        if (server != null) linux.refresh()
+        if (server != null) { linux.refresh(); findFunctions(server) }
         // Asked for each turn, since the owner can change the model or the tools midway.
         fun system() = system(id) + (if (chat(id)?.model?.onPhone == true) Tools.SMALL_MODEL else "") + if (server == null) "\n\nPhone control is off right now, so you have no tools. If the goal needs the phone, say that control needs starting." else ""
 
@@ -375,10 +375,23 @@ class Agent(private val app: Context) {
         }
     }
 
+    /** Which apps publish functions of their own, so that looking takes no step. */
+    @Volatile private var functions = ""
+    private var functionsAt = 0L
+
+    private fun findFunctions(server: IHelmServer) {
+        if (functionsAt != 0L && SystemClock.elapsedRealtime() - functionsAt < 6 * 60 * 60_000L) return
+        val all = ParcelFileDescriptor.AutoCloseInputStream(server.shellStream(null, "cmd app_function list-app-functions", 20_000)).use { String(it.readAllBytes()) }.substringBefore('\u001e')
+        val o = runCatching { JSONObject(all) }.getOrNull() ?: return
+        functions = o.keys().asSequence().filter { p -> (o.optJSONArray(p)?.length() ?: 0) > 0 }.map { "${Apps.label(app, it)} = $it" }.sorted().joinToString("; ")
+        functionsAt = SystemClock.elapsedRealtime()
+    }
+
     private fun system(id: String) = Tools.system(
         skills = skills.index(if (Tools.Group.LINUX in without(id)) setOf("linux") else emptySet()),
         notes = chats.notes(),
         device = "${Build.MODEL}, Android ${Build.VERSION.RELEASE}",
+        functions = functions,
         off = chat(id)?.off.orEmpty(),
         missing = missing(),
     )
@@ -406,6 +419,7 @@ class Agent(private val app: Context) {
     suspend fun admit(text: String, name: String, off: Set<Tools.Group>): JSONObject {
         val server = (if (Phone.connect(app)) Phone.server.value else null) ?: return JSONObject().put("error", "phone control is off")
         linux.refresh()
+        findFunctions(server)
         val id = newId()
         val c = Chat(id, text.lineSequence().first().take(60), model = ModelChoice(name), updatedAt = System.currentTimeMillis(), off = off)
         _list.update { listOf(c) + it.orEmpty() }
@@ -717,6 +731,8 @@ class Agent(private val app: Context) {
         val same = now == _runs.value[id]?.read
         change(id) { it.copy(read = now) }
         val popped = server.messages(screen).lines().filter { it.isNotBlank() }.joinToString("") { "\nA message popped up: $it" }
+        // Some print it all the same.
+        if (now in said) return (said + popped).trim()
         return (said + popped + "\n\n" + (if (same) "Your screen reads the same as before:\n" else "Your screen now:\n") + now).trim()
     }
 
@@ -766,12 +782,12 @@ class Agent(private val app: Context) {
                     "see" -> see(server, s)
                     "nodes" -> { sight.fill(server, s); ParcelFileDescriptor.AutoCloseInputStream(server.nodes(s)).use { String(it.readAllBytes()) } }
                     "act" -> server.act(s, a.optInt("ref"), a.optString("action"), a.optString("arg")).let { if (it == "end") it else ok(it) }
-                    "tap" -> ok(server.tap(s, a.optInt("item"), a.optBoolean("long")))
+                    "item" -> server.item(s, a.optInt("item"))
+                    "again" -> server.again(s, a.optInt("ref"))
                     "tapAt" -> {
                         val k = _runs.value[id]?.pictureScale ?: return "error: take a picture with ui.look() first; x and y are places in it"
                         ok(server.tapAt(s, (a.optDouble("x") * k).toFloat(), (a.optDouble("y") * k).toFloat(), false))
                     }
-                    "type" -> ok(server.type(s, a.optInt("item"), a.optString("text"), a.optBoolean("enter")))
                     "scroll" -> ok(server.scroll(s, 0, a.optString("direction")))
                     "back" -> ok(server.key(s, 4))
                     "look" -> {

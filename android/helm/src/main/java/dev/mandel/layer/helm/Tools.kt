@@ -13,19 +13,19 @@ object Tools {
     enum class Group(val label: String, val about: String, val calls: Set<String>) {
         COMMANDS("Commands", "Settings, files, data and web pages", setOf("sh", "shs", "read", "write", "http")),
         LINUX("Linux", "Python, documents, media, code and a scriptable browser", setOf("linux", "copy")),
-        SCREENS("App screens", "Opening and using apps on a hidden screen", setOf("open", "see", "nodes", "act", "tap", "tapAt", "type", "scroll", "back", "look")),
+        SCREENS("App screens", "Opening and using apps on a hidden screen", setOf("open", "see", "nodes", "item", "again", "act", "tapAt", "scroll", "back", "look")),
         MEMORY("Memory", "Saving facts about you and new skills", setOf("learn", "note")),
     }
 
     private const val JS = """
-Runs a JavaScript program on the phone, and returns what it prints. It's how you do everything. Every function below finishes before the next line, so write plain code from top to bottom. Do as much in one program as you can be sure of: loop, branch, and check as you go. Stop and look when you can't tell what comes next. A failed call throws. What you store on keep is there in your next program; other variables aren't. Printed text over 14,000 characters is cut in the middle, so print what you need.
+Runs a JavaScript program on the phone, and returns what it prints. It's how you do everything. Every function below finishes before the next line, so write plain code from top to bottom. Do as much in one program as you can be sure of: loop, branch, and check as you go. Stop and look when you can't tell what comes next. A failed call throws. What you store on keep is there in your next program; other variables aren't. Printed text over 14,000 characters is cut in the middle, so print what you need. Dates and numbers have no locale or time zone support: use sh("date") for that.
 
 print(...); sleep(seconds); apps("word") finds installed apps as "Name = package"; guide("name") returns a guide to read."""
 
     private const val COMMANDS = """
 
 The phone:
-sh("script") runs as the adb shell user and returns the output. sh([a, b]) runs several at once and returns an array. It reaches dumpsys, settings, cmd, pm, am, appops, content, logcat and /sdcard. No root, so other apps' private files can't be read. It has awk and the toybox tools; no python, sqlite3, curl or jq. It starts in /data/local/tmp/helm, which is yours and is kept. It can't touch, open or capture any screen; ui does that on yours.
+sh("script") runs as the adb shell user and returns the output. sh([a, b]) runs several at the same time and returns an array, so only for reading. It reaches dumpsys, settings, cmd, pm, am, appops, content, logcat and /sdcard. No root, so other apps' private files can't be read. It has awk and the toybox tools; no python, sqlite3, curl or jq. It starts in /data/local/tmp/helm, which is yours and is kept. It can't touch, open or capture any screen; ui does that on yours.
 read(path) and write(path, text) for files. http(url) returns the body as text; http(url, {method, headers, body}) for the rest.
 look(path, page) shows you a picture or a page of a PDF from the phone."""
 
@@ -33,11 +33,11 @@ look(path, page) shows you a picture or a page of a PDF from the phone."""
 
 Apps, on your own hidden screen:
 ui.open(target): an app's name or package, a link, a file's path, a settings page such as "android.settings.BLUETOOTH_SETTINGS", or "package/.Activity". ui.open(target, {app, action, type, extras: {name: value}}) to choose the app or send an exact intent.
-ui.see() returns the screen as text, with a [number] for each control. After a program that used the screen you're shown it anyway, so don't print it as well.
-ui.tap(x), ui.hold(x), ui.type(x, "text", enter), ui.set(x, true) for a box or switch. x is words on the control, a number from the last ui.see(), or an element. Words are waited for, up to 6 s. ui.tap(px, py) taps a spot in your last picture. ui.type replaces what's there.
+ui.see() returns the screen as text, with a [number] for each control. After a program that used the screen you're shown it anyway: don't print it.
+ui.tap(x), ui.hold(x), ui.type(x, "text", enter), ui.set(x, true) for a box or switch. x is words on the control, a number from the last ui.see(), or an element. Words are waited for, up to 6 s. Use words once the screen has changed, since numbers are for the one you last saw. ui.tap(px, py) taps a spot in your last picture. ui.type replaces what's there.
 ui.wait(x, seconds) returns the element once it's there. ui.find(x) returns it or null, ui.findAll(x) all of them; x can also be a regular expression or a test such as e => e.edit.
 An element has label, words (all the text inside it), checked, selected, edit, id, at [left, top, right, bottom], up, kids; and tap(), hold(), type(text, enter), set(on), scroll("down"), which is false at the end, and do("name") for any other action it offers.
-ui.rows() reads a whole list from top to bottom, scrolling, as an array of texts. ui.rows("id or words") for one list among several.
+ui.rows() reads a whole list from top to bottom, scrolling, as an array of texts. ui.rows("id or words") for one list among several. Read the whole list before you say what's best, cheapest, newest or missing, and compare in the program.
 ui.scroll("down"), ui.back().
 ui.look() shows you a picture of the screen, or ui.look(x) one control close up. For what the text leaves out: images, maps, charts, or a tap that did nothing. One picture per program. Text an app only draws is read off the picture for you, so a character may be wrong."""
 
@@ -86,13 +86,13 @@ learn("name", "text") keeps something you worked out as a guide: its first line 
      * What every request carries. It holds only what shapes every job; how to
      * do a particular one is in the guides, and installed apps are looked up.
      */
-    fun system(skills: String, notes: List<String>, device: String, off: Set<Group> = emptySet(), missing: Set<Group> = emptySet()): String {
+    fun system(skills: String, notes: List<String>, device: String, functions: String = "", off: Set<Group> = emptySet(), missing: Set<Group> = emptySet()): String {
         val commands = Group.COMMANDS !in off
         val screens = Group.SCREENS !in off
         val linux = Group.LINUX !in off && Group.LINUX !in missing
         val ways = listOfNotNull(
             if (commands) "The phone itself (settings, battery, storage, notifications, calendar, files), and anything to count or compare: sh." else null,
-            if (commands) "Something in an app: ask for the app's own functions first; the app-functions guide shows how." else null,
+            if (commands && functions.isNotEmpty()) "Something in an app that has functions of its own ($functions): call them; the app-functions guide shows how." else null,
             if (screens) "What only the app can show or do, or a site that needs the owner's sign-in: ui. Slower, so open a link straight to the right page when there is one." else null,
             if (linux) "Documents, spreadsheets, media, code, or serious data work: linux. Fetch what it needs from the phone, work there, bring back the result." else null,
             listOfNotNull(

@@ -1,9 +1,9 @@
-Calling an app's own functions directly, with no screens. Check here first when a job names an app.
+Calling an app's own functions directly, with no screens. Your instructions list the apps that have some.
 
-Android 17 lets apps publish functions the shell can call. Many apps have none, and it takes one step to find out:
-  const all = JSON.parse(sh("cmd app_function list-app-functions"));
-  for (const [pkg, list] of Object.entries(all)) for (const f of list) { const s = JSON.stringify(f); const id = s.match(/"functionId":\["([^"]+)"/); if (id) print(pkg, id[1], s.includes('"enabledByDefault":[false]') ? "(off by default)" : ""); }
-For one app add --package <package>. Print that function's whole entry to see its description, parameters and their types before you call it. Then:
+See what an app offers, then print the whole entry of the one you want for its description, parameters and their types:
+  const list = Object.values(JSON.parse(sh("cmd app_function list-app-functions --package <package>")))[0];
+  for (const f of list) { const s = JSON.stringify(f); print(s.match(/"functionId":\["([^"]+)"/)?.[1], s.includes('"enabledByDefault":[false]') ? "(off by default)" : ""); }
+Then:
   sh(`cmd app_function execute-app-function --package <package> --function '<functionId>' --parameters '{"title":"Milk"}' --brief-yaml`)
 Parameters are one JSON object; quote it with single quotes. An app may need cmd app_function set-enabled --package <package> --function '<id>' --state enable first. cmd app_function help lists every option.
 Check the result, since a function can succeed without doing what you meant. If it errors, use the app's screens.

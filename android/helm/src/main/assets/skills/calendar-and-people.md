@@ -5,7 +5,8 @@ Times are milliseconds. Now: $(date +%s)000. A date: date -d "2026-12-26 19:30" 
   Use instances, not events, or repeating ones are missed. All-day events are in UTC.
 - Calendars you can write to: content query --uri content://com.android.calendar/calendars --projection _id:calendar_displayName:account_name:calendar_access_level   (500 and up)
 - Add: content insert --uri content://com.android.calendar/events --bind calendar_id:i:<id> --bind title:s:'Dinner' --bind dtstart:l:<ms> --bind dtend:l:<ms> --bind eventTimezone:s:"$(getprop persist.sys.timezone)" --bind eventLocation:s:'Lucia'
-  Then query it back. Look for clashes first.
+  Then query it back. Look for clashes first. It has to be a calendar the owner uses; if there's none to write to, say so instead of making one.
+  Repeating: leave out dtend and bind duration:s:PT15M and rrule:s:'FREQ=WEEKLY;INTERVAL=2;BYDAY=TU;COUNT=6'. A reminder: content insert --uri content://com.android.calendar/reminders --bind event_id:i:<id> --bind minutes:i:10 --bind method:i:1. Read the dates back from instances.
 - People: content query --uri content://com.android.contacts/data/phones --projection display_name:data1 --where "display_name LIKE '%Sam%'"
   Emails: content://com.android.contacts/data/emails, the same way.
 - Add a person: make the entry, find its id, then add each part.

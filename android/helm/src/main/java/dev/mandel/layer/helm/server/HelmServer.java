@@ -55,7 +55,7 @@ import java.util.concurrent.TimeUnit;
  */
 @SuppressLint({"PrivateApi", "SoonBlockedPrivateApi", "BlockedPrivateApi"})
 public final class HelmServer extends IHelmServer.Stub {
-    public static final int VERSION = 9;
+    public static final int VERSION = 10;
     public static final int PORT = 28417;
     static final String PKG = "dev.mandel.layer.helm";
     static final String AUTHORITY = PKG + ".server";
@@ -605,6 +605,14 @@ public final class HelmServer extends IHelmServer.Stub {
 
     /** One element and those in it, as JSON with only what isn't usual. */
     private void raw(Screen s, AccessibilityNodeInfo n, int parent, StringBuilder out, java.util.Map<AccessibilityNodeInfo, String> drawn) {
+        int ref = describe(s, n, parent, out, drawn);
+        for (int i = 0; i < n.getChildCount(); i++) {
+            AccessibilityNodeInfo c = n.getChild(i);
+            if (c != null) raw(s, c, ref, out, drawn);
+        }
+    }
+
+    private int describe(Screen s, AccessibilityNodeInfo n, int parent, StringBuilder out, java.util.Map<AccessibilityNodeInfo, String> drawn) {
         int ref = s.keep(n);
         Rect b = new Rect();
         n.getBoundsInScreen(b);
@@ -631,10 +639,7 @@ public final class HelmServer extends IHelmServer.Stub {
         flag(out, "hidden", !n.isVisibleToUser());
         if (place(n) != 0) out.append(",\"place\":").append(place(n));
         out.append("},\n");
-        for (int i = 0; i < n.getChildCount(); i++) {
-            AccessibilityNodeInfo c = n.getChild(i);
-            if (c != null) raw(s, c, ref, out, drawn);
-        }
+        return ref;
     }
 
     private static void put(StringBuilder out, String name, CharSequence v) {
@@ -743,15 +748,57 @@ public final class HelmServer extends IHelmServer.Stub {
     /** The lines seen in the picture that no element says, each with the innermost element it's drawn in. */
     private java.util.Map<AccessibilityNodeInfo, String> drawn(Screen s, List<AccessibilityNodeInfo> roots) {
         java.util.Map<AccessibilityNodeInfo, String> out = new java.util.HashMap<>();
-        for (int i = 0; s != null && i < s.seen.length; i++) {
+        if (s == null || s.seen.length == 0) return out;
+        List<Object[]> words = new ArrayList<>();
+        for (AccessibilityNodeInfo root : roots) words(root, words);
+        for (int i = 0; i < s.seen.length; i++) {
+            if (saidBeside(words, s.seen[i], s.seenAt[i * 4 + 1], s.seenAt[i * 4 + 3])) continue;
             int x = (s.seenAt[i * 4] + s.seenAt[i * 4 + 2]) / 2, y = (s.seenAt[i * 4 + 1] + s.seenAt[i * 4 + 3]) / 2;
             // The smallest, since clear layers often cover everything.
             AccessibilityNodeInfo in = null;
             for (AccessibilityNodeInfo root : roots) in = smallest(root, x, y, in);
             // Words in a photo aren't the app's.
-            if (in != null && label(in) == null && !String.valueOf(in.getClassName()).endsWith("ImageView")) out.merge(in, s.seen[i], (a, b) -> a + " " + b);
+            if (in != null && !said(in) && !String.valueOf(in.getClassName()).endsWith("ImageView")) out.merge(in, s.seen[i], (a, b) -> a + " " + b);
         }
         return out;
+    }
+
+    /** Everything elements say, letters and digits only, with top and bottom. */
+    private static void words(AccessibilityNodeInfo n, List<Object[]> into) {
+        if (!n.isVisibleToUser()) return;
+        CharSequence l = label(n);
+        String said = l == null ? "" : letters(l);
+        if (!said.isEmpty()) {
+            Rect r = new Rect();
+            n.getBoundsInScreen(r);
+            into.add(new Object[] {said, r.top, r.bottom});
+        }
+        for (int i = 0; i < n.getChildCount(); i++) {
+            AccessibilityNodeInfo c = n.getChild(i);
+            if (c != null) words(c, into);
+        }
+    }
+
+    private static String letters(CharSequence s) { return s.toString().toLowerCase(java.util.Locale.ROOT).replaceAll("[^\\p{L}\\p{N}]", ""); }
+
+    /** Whether an element at that height says a line already, give or take an icon read as a letter. */
+    private static boolean saidBeside(List<Object[]> words, String line, int top, int bottom) {
+        String l = letters(line);
+        if (l.isEmpty()) return true;
+        for (Object[] w : words) {
+            if ((Integer) w[2] < top || (Integer) w[1] > bottom) continue;
+            String said = (String) w[0];
+            if (said.contains(l) || (said.length() > 2 && l.contains(said) && l.length() - said.length() < 3)) return true;
+        }
+        return false;
+    }
+
+    /** Whether an element, or a control it's part of, has words of its own. */
+    private static boolean said(AccessibilityNodeInfo n) {
+        if (label(n) != null) return true;
+        AccessibilityNodeInfo p = n;
+        for (int i = 0; i < 8 && p != null; i++, p = p.getParent()) if (p.isClickable() && label(p) != null) return true;
+        return false;
     }
 
     private static AccessibilityNodeInfo smallest(AccessibilityNodeInfo n, int x, int y, AccessibilityNodeInfo best) {
@@ -788,8 +835,13 @@ public final class HelmServer extends IHelmServer.Stub {
             items.add(n);
             String kind = n.isEditable() ? "field" : n.isCheckable() ? (n.isChecked() ? "on" : "off") : control ? "button" : "list";
             out.append('[').append(items.size()).append("] ").append(kind);
-            if (n.isEditable() && n.isPassword()) out.append(" (password)");
-            else if (n.isEditable() && n.isShowingHintText()) out.append(" (empty) hint: ").append(clip(l, 80));
+            if (n.isEditable()) {
+                CharSequence called = android.os.Build.VERSION.SDK_INT >= 36 && n.getSupplementalDescription() != null && n.getSupplementalDescription().length() > 0 ? n.getSupplementalDescription()
+                        : n.getContentDescription() != null ? n.getContentDescription() : n.getHintText();
+                boolean empty = n.isShowingHintText() || n.getText() == null || n.getText().length() == 0;
+                if (called != null && called.length() > 0) out.append(" \"").append(clip(called.toString().trim(), 80)).append('"');
+                out.append(n.isPassword() ? " (password)" : empty ? " (empty)" : " holds \"" + clip(n.getText().toString().replace('\n', ' '), 220) + "\"");
+            }
             else if (l.length() > 0) out.append(' ').append(clip(l.replace('\n', ' '), 220));
             else if (n.getViewIdResourceName() != null) out.append(" id:").append(n.getViewIdResourceName().replaceAll(".*/", ""));
             if (n.isSelected()) out.append(" (selected)");
@@ -967,17 +1019,29 @@ public final class HelmServer extends IHelmServer.Stub {
         });
     }
 
-    @Override public String tap(int id, int item, boolean longPress) {
+    @Override public String item(int id, int item) {
+        Screen s = screen(id);
+        return act(s, () -> one(s, item(s, item)));
+    }
+
+    @Override public String again(int id, int ref) {
         Screen s = screen(id);
         return act(s, () -> {
-            touch(s, item(s, item), longPress ? 700 : 40);
-            return "ok";
+            AccessibilityNodeInfo n = s.kept(ref);
+            return n == null || !n.refresh() ? "error: that's gone; read the screen again" : one(s, n);
         });
     }
 
-    @Override public String type(int id, int item, String text, boolean enter) {
+    private String one(Screen s, AccessibilityNodeInfo n) {
+        StringBuilder out = new StringBuilder();
+        n.refresh();
+        describe(s, n, 1, out, java.util.Map.of());
+        return out.substring(0, out.length() - 2);
+    }
+
+    @Override public String type(int id, String text, boolean enter) {
         Screen s = screen(id);
-        return act(s, () -> type(s, item > 0 ? item(s, item) : null, text, enter));
+        return act(s, () -> type(s, null, text, enter));
     }
 
     private String type(Screen s, AccessibilityNodeInfo into, String text, boolean enter) throws Exception {

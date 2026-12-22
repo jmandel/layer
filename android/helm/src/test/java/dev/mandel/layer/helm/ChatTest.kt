@@ -51,7 +51,7 @@ class ChatTest {
         val noScreens = setOf(Tools.Group.SCREENS)
         assertTrue("ui.open" in Tools.offered(emptySet()).single().description)
         assertTrue("ui." !in Tools.offered(noScreens).single().description)
-        assertTrue("browser" !in Tools.system("- g: x", emptyList(), "Pixel", noScreens))
+        assertTrue("browser" !in Tools.system("- g: x", emptyList(), "Pixel", off = noScreens))
         assertTrue(Tools.offered(Tools.Group.entries.toSet()).isEmpty())
         val c = chat.copy(off = noScreens)
         assertEquals(c, Chats.decode(Chats.encode(c)))

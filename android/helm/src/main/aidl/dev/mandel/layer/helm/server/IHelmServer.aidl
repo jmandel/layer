@@ -37,10 +37,14 @@ interface IHelmServer {
     String seeOwner();
     Bitmap picture(int screen, int maxSide);
 
-    String tap(int screen, int item, boolean longPress);
+    /** The control with a number in the last reading, as nodes gives it. */
+    String item(int screen, int item);
+    /** An element from nodes as it is now. */
+    String again(int screen, int ref);
     /** By position, in the screen's own pixels: for what a picture shows and see() doesn't list. */
     String tapAt(int screen, float x, float y, boolean longPress);
-    String type(int screen, int item, String text, boolean enter);
+    /** Types into the field with the cursor. */
+    String type(int screen, String text, boolean enter);
     String scroll(int screen, int item, String direction);
     String key(int screen, int code);
     /** Does something with an element from nodes: tap, hold, type, enter, show, down, up, left, right, or any action it lists itself. "end": no further to scroll. */
