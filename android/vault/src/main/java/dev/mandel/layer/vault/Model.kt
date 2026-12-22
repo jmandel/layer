@@ -57,14 +57,17 @@ open class LayerRecords(protected val c: LayerClient) : Records {
 data class Wrap(
     val id: String, val kind: String, val vault: String, val blob: String, val member: String,
     val name: String, val by: String = "", val created: Long = 0, val test: Boolean = true,
+    val recipientSeal: String = "",
 ) {
     fun toJson(): JSONObject = JSONObject().put("kind", kind).put("vault", vault).put("blob", blob)
         .put("member", member).put("name", name).put("by", by).put("created", created).put("test", test)
+        .apply { if (recipientSeal.isNotEmpty()) put("recipient_seal", recipientSeal) }
 
     companion object {
         fun from(id: String, o: JSONObject) = Wrap(
             id, o.optString("kind"), o.optString("vault"), o.optString("blob"), o.optString("member"),
             o.optString("name"), o.optString("by"), o.optLong("created"), o.optBoolean("test"),
+            o.optString("recipient_seal"),
         )
     }
 }
@@ -165,8 +168,46 @@ class Membership(
         return key
     }
 
-    private fun wrapFor(key: ByteArray, m: Member, by: String) =
-        Wrap(m.id, m.kind, crypto.vaultId(key), crypto.wrap(m.recipient, key), m.id, m.name, by, now(), spec.test)
+    private fun wrapRecipientRecordId(memberId: String): String = "wrap-recipient:$memberId"
+
+    private fun wrapFor(key: ByteArray, m: Member, by: String): Wrap {
+        val seal = crypto.seal(key, wrapRecipientRecordId(m.id), m.recipient.toByteArray(Charsets.UTF_8))
+        return Wrap(
+            m.id, m.kind, crypto.vaultId(key), crypto.wrap(m.recipient, key), m.id, m.name,
+            by, now(), spec.test, recipientSeal = seal,
+        )
+    }
+
+    private fun verifiedApprovedRecipient(oldKey: ByteArray, w: Wrap): String? {
+        if (w.recipientSeal.isEmpty()) return null
+        val pt = runCatching { crypto.open(oldKey, wrapRecipientRecordId(w.member), w.recipientSeal) }.getOrNull()
+            ?: return null
+        return pt.toString(Charsets.UTF_8).takeIf { it.isNotEmpty() }
+    }
+
+    private fun verifiedRotateTarget(
+        oldKey: ByteArray,
+        me: String,
+        w: Wrap,
+        m: Member,
+        pinnedRecipients: Map<String, String>,
+    ): Member? {
+        val localPin = pinnedRecipients[w.member]?.takeIf { it.isNotEmpty() }
+        if (localPin != null) {
+            if (m.recipient != localPin) {
+                return if (w.member == me) m.copy(recipient = localPin) else null
+            }
+            if (w.recipientSeal.isNotEmpty()) {
+                val approved = verifiedApprovedRecipient(oldKey, w)
+                if (approved != localPin) {
+                    return if (w.member == me) m else null
+                }
+            }
+            return m
+        }
+        val approved = verifiedApprovedRecipient(oldKey, w) ?: return null
+        return if (approved == m.recipient) m else null
+    }
 
     /** Wrap the vault key for [m] (the "Allow <device>?" answer). */
     fun approve(key: ByteArray, m: Member, by: String) = r.set(spec.wraps, m.id, wrapFor(key, m, by).toJson())
@@ -205,6 +246,12 @@ class Membership(
     fun revokeAndRotate(
         oldKey: ByteArray, revoke: String, access: Access,
         reseal: (ByteArray, ByteArray) -> List<LayerClient.Write>,
+    ): Pair<ByteArray, List<String>> = revokeAndRotate(oldKey, revoke, access, emptyMap(), reseal)
+
+    fun revokeAndRotate(
+        oldKey: ByteArray, revoke: String, access: Access,
+        pinnedRecipients: Map<String, String>,
+        reseal: (ByteArray, ByteArray) -> List<LayerClient.Write>,
     ): Pair<ByteArray, List<String>> {
         val key = crypto.newVaultKey()
         val old = crypto.vaultId(oldKey)
@@ -217,8 +264,13 @@ class Membership(
         for (w in access.wraps) {
             val m = members[w.member]
             if (w.member == revoke) continue
-            if (w.vault == old && m != null && w.kind != "yubikey") {
-                writes += LayerClient.Write(spec.wraps, m.id, wrapFor(key, m, access.me).toJson())
+            val target = if (w.vault == old && m != null && w.kind != "yubikey") {
+                verifiedRotateTarget(oldKey, access.me, w, m, pinnedRecipients)
+            } else {
+                null
+            }
+            if (target != null) {
+                writes += LayerClient.Write(spec.wraps, target.id, wrapFor(key, target, access.me).toJson())
             } else {
                 writes += LayerClient.Write(spec.wraps, w.id, null)
                 if (w.kind == "yubikey" && w.vault == old) dropped += w.name

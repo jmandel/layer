@@ -237,7 +237,10 @@ class VaultController(
 
     fun approve(m: Member) = withKey { k ->
         state.asking = null
-        background { membership.approve(k, m, identity.memberId) }
+        background {
+            membership.approve(k, m, identity.memberId)
+            identity.pinRecipient(m.id, m.recipient)
+        }
         message("Allowed ${m.name}")
     }
 
@@ -258,7 +261,13 @@ class VaultController(
     fun revoke(w: Wrap, reseal: (ByteArray, ByteArray) -> List<LayerClient.Write>, done: (ByteArray) -> Unit = {}) = withKey { k ->
         val a = access ?: return@withKey
         background {
-            val (newKey, dropped) = membership.revokeAndRotate(k, w.member, a, reseal)
+            val (newKey, dropped) = membership.revokeAndRotate(
+                oldKey = k,
+                revoke = w.member,
+                access = a,
+                pinnedRecipients = identity.pinnedRecipients(),
+                reseal = reseal,
+            )
             session.open(newKey)
             done(newKey)
             post {

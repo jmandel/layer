@@ -76,6 +76,7 @@ func (l *Layer) Checkpoint() error {
 		return err
 	}
 	l.ckptSeq = seq
+	l.recordCkptMax(l.dev.ID(), seq)
 	l.adopt(p, covers)
 	return l.prune()
 }
@@ -144,7 +145,9 @@ func (l *Layer) openCheckpoint(data []byte, device string, seq int) (*checkpoint
 		return nil, errors.New("checkpoint author is not a known device")
 	}
 	if _, removed := l.roster.Removed[device]; removed {
-		return nil, errors.New("checkpoint author has been removed")
+		if lastCkpt := l.roster.RemovedCheckpoints[device]; seq > lastCkpt {
+			return nil, errors.New("checkpoint author has been removed")
+		}
 	}
 	if err := author.verify(append([]byte("checkpoint\x00"), ss.Body...), ss.Sig); err != nil {
 		return nil, err
@@ -195,6 +198,7 @@ func (l *Layer) syncCheckpoints() error {
 			if d == l.dev.ID() && seq > l.ckptSeq {
 				l.ckptSeq = seq
 			}
+			l.recordCkptMax(d, seq)
 			l.adopt(p, body.Covers)
 		}
 	}
@@ -265,6 +269,20 @@ func (l *Layer) prune() error {
 		}
 	}
 	for d, seqs := range l.applied { // covered seqs count as applied via l.covered
+		for seq := range seqs {
+			if seq <= l.covered[d] {
+				delete(seqs, seq)
+			}
+		}
+	}
+	for d, seqs := range l.unreadable {
+		for seq := range seqs {
+			if seq <= l.covered[d] {
+				delete(seqs, seq)
+			}
+		}
+	}
+	for d, seqs := range l.failed {
 		for seq := range seqs {
 			if seq <= l.covered[d] {
 				delete(seqs, seq)

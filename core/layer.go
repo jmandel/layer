@@ -21,17 +21,21 @@ type Layer struct {
 	store  Store
 	pinned string // device ID that signed roster v1
 
-	roster  *Roster
-	cards   map[string]Card // every device ever in any roster version
-	state   *State
-	clock   clock
-	applied map[string]map[int]bool // device ID → segment seqs applied (gaps allowed)
+	roster        *Roster
+	cards         map[string]Card // every device ever in any roster version
+	state         *State
+	clock         clock
+	applied       map[string]map[int]bool // device ID → segment seqs actually applied (safe to cover)
+	unreadable    map[string]map[int]bool // device ID → segment seqs returning errNotForUs (never covered)
+	failed        map[string]map[int]bool // device ID → segment seqs that permanently failed verification (never covered)
+	unknownAuthor map[string]map[int]int  // device ID → seq → roster version when rejected for unknown author
 
 	changed map[string]bool // collections touched by segments applied since TakeChanged
 
 	// Compaction (checkpoint.go): adopted checkpoints and what they cover.
 	covered map[string]int            // device → every seq ≤ this is in an adopted checkpoint
 	ckpts   map[string]map[string]int // adopted checkpoint path → its coverage
+	ckptMax map[string]int            // device → highest adopted checkpoint seq (survives prune)
 	dropped map[string]bool           // checkpoint paths pruned or unusable here
 	ckptSeq int                       // this device's last checkpoint seq
 	ownSeq  int
@@ -80,8 +84,12 @@ func Create(dev *Device, store Store) (*Layer, error) {
 func Open(dev *Device, store Store, pinnedID string) (*Layer, error) {
 	l := &Layer{
 		dev: dev, store: store, pinned: pinnedID,
-		cards: map[string]Card{}, state: newState(), applied: map[string]map[int]bool{}, changed: map[string]bool{},
-		covered: map[string]int{}, ckpts: map[string]map[string]int{}, dropped: map[string]bool{},
+		cards: map[string]Card{}, state: newState(),
+		applied: map[string]map[int]bool{}, unreadable: map[string]map[int]bool{},
+		failed: map[string]map[int]bool{}, unknownAuthor: map[string]map[int]int{},
+		changed: map[string]bool{},
+		covered: map[string]int{}, ckpts: map[string]map[string]int{},
+		ckptMax: map[string]int{}, dropped: map[string]bool{},
 		clock: clock{now: time.Now},
 	}
 	if err := l.Sync(); err != nil {
@@ -142,14 +150,42 @@ func (l *Layer) Sync() error {
 		}
 		for _, name := range names {
 			seq, err := strconv.Atoi(strings.TrimSuffix(name, ".seg"))
-			if err != nil || l.applied[d][seq] || seq <= l.covered[d] {
+			if err != nil || l.applied[d][seq] || l.unreadable[d][seq] || l.failed[d][seq] || seq <= l.covered[d] {
+				continue
+			}
+			if l.roster != nil && l.unknownAuthor[d][seq] == l.roster.Version {
 				continue
 			}
 			if d == l.dev.ID() && seq > l.ownSeq {
 				l.ownSeq = seq
 			}
-			if err := l.applySegment(d, seq); err != nil && !errors.Is(err, errNotForUs) {
+			data, err := l.store.Read(segmentPath(d, seq))
+			if err != nil {
+				return err // transient I/O error: do not mark applied or permanently skip
+			}
+			body, err := l.openSegment(data, d, seq)
+			if errors.Is(err, errNotForUs) {
+				l.markUnreadable(d, seq)
+				continue
+			}
+			if errors.Is(err, errUnknownAuthor) {
 				l.Rejected = append(l.Rejected, fmt.Errorf("logs/%s/%s: %w", d, name, err))
+				if l.roster != nil {
+					l.markUnknownAuthor(d, seq, l.roster.Version)
+				}
+				continue
+			}
+			if err != nil {
+				l.Rejected = append(l.Rejected, fmt.Errorf("logs/%s/%s: %w", d, name, err))
+				l.markFailed(d, seq)
+				continue
+			}
+			for _, op := range body.Ops {
+				l.clock.observe(op.At)
+				l.state.apply(op)
+				if l.changed != nil {
+					l.changed[op.Coll] = true
+				}
 			}
 			l.markApplied(d, seq)
 		}
@@ -181,29 +217,13 @@ func (l *Layer) syncRoster() error {
 	}
 }
 
-var errNotForUs = errors.New("segment not encrypted to this device")
+var (
+	errNotForUs      = errors.New("segment not encrypted to this device")
+	errUnknownAuthor = errors.New("author is not a known device")
+)
 
 func segmentPath(device string, seq int) string {
 	return fmt.Sprintf("logs/%s/%010d.seg", device, seq)
-}
-
-func (l *Layer) applySegment(device string, seq int) error {
-	data, err := l.store.Read(segmentPath(device, seq))
-	if err != nil {
-		return err
-	}
-	body, err := l.openSegment(data, device, seq)
-	if err != nil {
-		return err
-	}
-	for _, op := range body.Ops {
-		l.clock.observe(op.At)
-		l.state.apply(op)
-		if l.changed != nil {
-			l.changed[op.Coll] = true
-		}
-	}
-	return nil
 }
 
 // TakeChanged returns the collections that segments from other devices
@@ -251,7 +271,7 @@ func (l *Layer) openSegment(data []byte, device string, seq int) (*segmentBody, 
 	}
 	author, ok := l.cards[device]
 	if !ok {
-		return nil, errors.New("author is not a known device")
+		return nil, errUnknownAuthor
 	}
 	if last, removed := l.roster.Removed[device]; removed && seq > last {
 		return nil, errors.New("author was removed before writing this segment")
@@ -338,10 +358,12 @@ func (l *Layer) AddDevice(c Card) error {
 	}, true)
 }
 
-// RemoveDevice drops a member. Segments it wrote after the last one this
-// device has seen are rejected everywhere; new segments are not encrypted to it.
+// RemoveDevice drops a member. Segments and checkpoints it wrote after the
+// last ones this device has seen are rejected everywhere; new segments and
+// checkpoints are not encrypted to it. A fresh checkpoint from the removing
+// device supersedes any checkpoint the removed device previously authored.
 func (l *Layer) RemoveDevice(id string) error {
-	return l.changeRoster(func(r *Roster) error {
+	if err := l.changeRoster(func(r *Roster) error {
 		var keep []Card
 		for _, c := range r.Devices {
 			if c.ID != id {
@@ -353,8 +375,14 @@ func (l *Layer) RemoveDevice(id string) error {
 		}
 		r.Devices = keep
 		r.Removed[id] = l.lastApplied(id)
+		if l.ckptMax[id] > 0 {
+			r.RemovedCheckpoints[id] = l.ckptMax[id]
+		}
 		return nil
-	}, false)
+	}, false); err != nil {
+		return err
+	}
+	return l.Checkpoint()
 }
 
 func (l *Layer) changeRoster(edit func(*Roster) error, snapshot bool) error {
@@ -365,13 +393,23 @@ func (l *Layer) changeRoster(edit func(*Roster) error, snapshot bool) error {
 		if err := l.Sync(); err != nil {
 			return err
 		}
-		next := &Roster{Version: l.roster.Version + 1, Removed: map[string]int{}}
+		next := &Roster{
+			Version:            l.roster.Version + 1,
+			Removed:            map[string]int{},
+			RemovedCheckpoints: map[string]int{},
+		}
 		next.Devices = append(next.Devices, l.roster.Devices...)
 		for id, seq := range l.roster.Removed {
 			next.Removed[id] = seq
 		}
+		for id, seq := range l.roster.RemovedCheckpoints {
+			next.RemovedCheckpoints[id] = seq
+		}
 		if err := edit(next); err != nil {
 			return err
+		}
+		if len(next.RemovedCheckpoints) == 0 {
+			next.RemovedCheckpoints = nil
 		}
 		data, err := next.seal(l.dev)
 		if err != nil {
@@ -396,10 +434,52 @@ func (l *Layer) changeRoster(edit func(*Roster) error, snapshot bool) error {
 }
 
 func (l *Layer) markApplied(device string, seq int) {
+	if l.applied == nil {
+		l.applied = map[string]map[int]bool{}
+	}
 	if l.applied[device] == nil {
 		l.applied[device] = map[int]bool{}
 	}
 	l.applied[device][seq] = true
+}
+
+func (l *Layer) markUnreadable(device string, seq int) {
+	if l.unreadable == nil {
+		l.unreadable = map[string]map[int]bool{}
+	}
+	if l.unreadable[device] == nil {
+		l.unreadable[device] = map[int]bool{}
+	}
+	l.unreadable[device][seq] = true
+}
+
+func (l *Layer) markFailed(device string, seq int) {
+	if l.failed == nil {
+		l.failed = map[string]map[int]bool{}
+	}
+	if l.failed[device] == nil {
+		l.failed[device] = map[int]bool{}
+	}
+	l.failed[device][seq] = true
+}
+
+func (l *Layer) markUnknownAuthor(device string, seq, rosterVersion int) {
+	if l.unknownAuthor == nil {
+		l.unknownAuthor = map[string]map[int]int{}
+	}
+	if l.unknownAuthor[device] == nil {
+		l.unknownAuthor[device] = map[int]int{}
+	}
+	l.unknownAuthor[device][seq] = rosterVersion
+}
+
+func (l *Layer) recordCkptMax(device string, seq int) {
+	if l.ckptMax == nil {
+		l.ckptMax = map[string]int{}
+	}
+	if seq > l.ckptMax[device] {
+		l.ckptMax[device] = seq
+	}
 }
 
 func (l *Layer) lastApplied(device string) int {

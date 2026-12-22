@@ -410,6 +410,35 @@ offline.
       5. Folded (`~360 dp`) and unfolded (`~673 dp`) layouts inspected in light
          and dark themes, with zero crashes in `logcat` after real-device install.
 
+## 13. Content-first scrolling chrome (headers and search scroll away)
+
+Once the user starts scrolling into a feed, list, or reader, top chrome gets out
+of the way. App headers, search boxes, and filter pills move smoothly off screen
+1:1 with downward scroll to give a calm, full-screen content canvas, and slide
+back 1:1 on upward scroll — without ever shifting or snapping content under the
+thumb.
+
+*Lessons:*
+- Stacked top app bars, filter-pill rows, search fields, and bottom navigation
+  bars ate ~160–220 dp of vertical viewport on folded screens while scrolling
+  through Reed and Pods, turning reading into peeking through a mail slot.
+
+- [ ] **Scroll-away headers & search**: connect top app bars, search boxes, and
+      filter strips to a `NestedScrollConnection` (`CollapsingChrome`) that
+      translates them smoothly off screen 1:1 on downward scroll and brings them
+      back immediately on upward scroll (never pinning 100+ dp of static top
+      chrome over scrolling content).
+- [ ] **Stay pinned when actively typing**: while a search field is focused or
+      non-empty, keep the search chrome visible so the user never loses their
+      query mid-edit; resume scroll-away as soon as search is dismissed.
+- [ ] **Zero bottom-bar bloat**: never dedicate a persistent 64–80 dp bottom
+      navigation bar to 1–2 low-frequency tabs — condense navigation into the
+      scroll-away top rail, reserving persistent bottom space strictly for
+      continuous live controls (such as Pods' playback deck).
+- [ ] **Zero scroll jumps**: drive collapse via `graphicsLayer` offset and
+      measured height (or matching top content padding), never sudden
+      `AnimatedVisibility` removal that jumps rows under the user's thumb (§3).
+
 ---
 
 ## Red flags reviewers can grep for
@@ -443,3 +472,4 @@ offline.
 | Holding a Go/JVM state `Mutex` across `DialPeer` / HTTP / network I/O | 4–15 s IPC freeze across every Layer app during background sync (§12) |
 | Gating `BiometricPrompt` launch on `LayerProvider` IPC or `vault.load()` | multi-second blank unlock screen whenever Layer is busy or cold (§12) |
 | Indeterminate `LinearProgressIndicator()` / spinner or ignored `onDownloadProgress` callback on a file/model download | a fake forever-spinning bar that hides real byte progress or a stalled download (§8) |
+| Permanently pinned top header + search box + filter row (or an 80 dp bottom nav bar for 2 tabs) over a scrolling feed/list | mail-slot viewport instead of content-first scroll-away chrome (§13) |

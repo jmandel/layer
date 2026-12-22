@@ -570,3 +570,75 @@ func TestStatusProbeDetectsLiveAndSilentDeadPeers(t *testing.T) {
 		t.Fatalf("StatusProbed = %+v, want only live phone %s", devs, tr.phone.ID())
 	}
 }
+
+func TestSlowReaderDoesNotStallOtherStreamsOrProbe(t *testing.T) {
+	tr := newTestRelay(t)
+	tr.hub.StatusProbeTimeout = 500 * time.Millisecond
+	client := &agentdoor.Client{SockPath: tr.sockPath}
+
+	cancelledSlow := make(chan struct{}, 1)
+	connectFakePhone(t, tr.hs.URL, tr.phone, true, 0,
+		func(req agentdoor.ReqOpenPayload, sid uint32, stdin <-chan []byte, cancelled <-chan struct{}, send func(agentdoor.Frame)) {
+			closeWith := func(exit int, errMsg string) {
+				b, _ := json.Marshal(agentdoor.ClosePayload{Exit: exit, Error: errMsg})
+				send(agentdoor.Frame{Type: agentdoor.FrameClose, StreamID: sid, Payload: b})
+			}
+			if req.Command == "flood" {
+				for i := 0; i < 500; i++ {
+					select {
+					case <-cancelled:
+						select {
+						case cancelledSlow <- struct{}{}:
+						default:
+						}
+						closeWith(130, "cancelled")
+						return
+					default:
+					}
+					send(agentdoor.Frame{Type: agentdoor.FrameStdout, StreamID: sid, Payload: bytes.Repeat([]byte("A"), 16*1024)})
+				}
+				closeWith(0, "")
+				return
+			}
+			send(agentdoor.Frame{Type: agentdoor.FrameStdout, StreamID: sid, Payload: []byte("ok")})
+			closeWith(0, "")
+		},
+	)
+	waitConnected(t, client, 1)
+
+	// Open a stream and never read from it (simulates `logcat | less`).
+	slow, err := client.Open(context.Background(), "", agentdoor.ReqOpenPayload{Op: "exec", Command: "flood"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer slow.Close()
+
+	// Wait briefly for the phone to flood past the stream buffer.
+	time.Sleep(150 * time.Millisecond)
+
+	// StatusProbed and a healthy concurrent stream must both succeed promptly.
+	devs, err := client.StatusProbed()
+	if err != nil {
+		t.Fatalf("StatusProbed failed while slow reader present: %v", err)
+	}
+	if len(devs) != 1 || devs[0].DeviceID != tr.phone.ID() {
+		t.Fatalf("StatusProbed = %+v, want phone alive", devs)
+	}
+
+	fast, err := client.Open(context.Background(), "", agentdoor.ReqOpenPayload{Op: "exec", Command: "ping"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	cp, err := fast.PumpOutput(&out, io.Discard)
+	fast.Close()
+	if err != nil || cp.Exit != 0 || out.String() != "ok" {
+		t.Fatalf("healthy stream failed: err=%v cp=%+v out=%q", err, cp, out.String())
+	}
+
+	select {
+	case <-cancelledSlow:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected slow stream to be cancelled on phone")
+	}
+}

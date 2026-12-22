@@ -56,10 +56,36 @@ class Identity(ctx: Context, private val crypto: VaultCrypto, prefs: String, fil
         return authenticated.doFinal(blob, 12, blob.size - 12)
     }
 
+    /** Pin an approved member's recipient locally (never synced over the layer). */
+    fun pinRecipient(member: String, recipient: String) {
+        if (member.isNotBlank() && recipient.isNotBlank()) {
+            prefs.edit().putString("pin.$member", recipient).apply()
+        }
+    }
+
+    /** Locally pinned member recipients, always including this device's own identity when present. */
+    fun pinnedRecipients(): Map<String, String> {
+        val out = mutableMapOf<String, String>()
+        for ((k, v) in prefs.all) {
+            if (k.startsWith("pin.") && v is String && v.isNotBlank()) {
+                out[k.removePrefix("pin.")] = v
+            }
+        }
+        val mine = recipient
+        if (exists && mine.isNotBlank()) {
+            out[memberId] = mine
+        }
+        return out
+    }
+
     /** Forget this phone's identity (a wipe, or a key the Keystore invalidated). */
     fun reset() {
         file.delete()
-        prefs.edit().remove("member").remove("recipient").apply()
+        val editor = prefs.edit().remove("member").remove("recipient")
+        for (k in prefs.all.keys) {
+            if (k.startsWith("pin.")) editor.remove(k)
+        }
+        editor.apply()
         runCatching { KeyStore.getInstance("AndroidKeyStore").apply { load(null) }.deleteEntry(alias) }
     }
 

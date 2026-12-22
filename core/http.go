@@ -283,7 +283,7 @@ func (s *Server) accept(p string, data []byte) (int, error) {
 		seq, _ := strconv.Atoi(m[2])
 		_, err := l.openCheckpoint(data, m[1], seq)
 		if errors.Is(err, errNotForUs) && l.dev == nil {
-			err = l.relayable(m[1], 0)
+			err = l.relayableCheckpoint(m[1], seq)
 		}
 		if err != nil {
 			return http.StatusBadRequest, fmt.Errorf("checkpoint rejected: %w", err)
@@ -315,15 +315,30 @@ func (s *Server) accept(p string, data []byte) (int, error) {
 	return http.StatusBadRequest, errors.New("bad path")
 }
 
-// relayable says whether a file this server can't read may be stored for
+// relayable says whether a segment this server can't read may be stored for
 // others: its author must be a known device, and a removed device only up to
-// its cutoff (seq 0: a checkpoint, refused from any removed device).
+// its segment cutoff.
 func (l *Layer) relayable(author string, seq int) error {
 	if _, known := l.cards[author]; !known {
 		return errors.New("author is not a known device")
 	}
 	if last, removed := l.roster.Removed[author]; removed && (seq == 0 || seq > last) {
 		return errors.New("author was removed")
+	}
+	return nil
+}
+
+// relayableCheckpoint says whether a checkpoint a keyless relay can't read may
+// be stored for others: its author must be a known device, and a removed device
+// only up to its pre-removal checkpoint cutoff.
+func (l *Layer) relayableCheckpoint(author string, seq int) error {
+	if _, known := l.cards[author]; !known {
+		return errors.New("author is not a known device")
+	}
+	if _, removed := l.roster.Removed[author]; removed {
+		if lastCkpt := l.roster.RemovedCheckpoints[author]; seq <= 0 || seq > lastCkpt {
+			return errors.New("author was removed")
+		}
 	}
 	return nil
 }

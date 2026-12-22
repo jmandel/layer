@@ -10,10 +10,11 @@ import (
 // a member of version N; version 1 is signed by its only device, which a
 // joining device pins out of band (QR code).
 type Roster struct {
-	Version  int            `json:"version"`
-	Devices  []Card         `json:"devices"`
-	Removed  map[string]int `json:"removed,omitempty"` // device ID → last accepted seq
-	SignedBy string         `json:"signed_by"`
+	Version            int            `json:"version"`
+	Devices            []Card         `json:"devices"`
+	Removed            map[string]int `json:"removed,omitempty"`             // device ID → last accepted segment seq
+	RemovedCheckpoints map[string]int `json:"removed_checkpoints,omitempty"` // device ID → last accepted checkpoint seq
+	SignedBy           string         `json:"signed_by"`
 }
 
 type signedRoster struct {
@@ -84,6 +85,11 @@ func openRoster(data []byte, prev *Roster, pinnedID string) (*Roster, error) {
 		for id, seq := range prev.Removed {
 			if r.Removed[id] != seq {
 				return nil, fmt.Errorf("roster v%d drops removal of %s", r.Version, id)
+			}
+		}
+		for id, seq := range prev.RemovedCheckpoints {
+			if r.RemovedCheckpoints[id] != seq {
+				return nil, fmt.Errorf("roster v%d drops checkpoint cutoff of %s", r.Version, id)
 			}
 		}
 	}

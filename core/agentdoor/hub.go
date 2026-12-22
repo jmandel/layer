@@ -465,8 +465,14 @@ func (s *PhoneSession) readLoop() {
 				delete(s.streams, f.StreamID)
 			}
 			s.mu.Unlock()
-			if st != nil {
-				st.deliver(f)
+			if st != nil && !st.deliver(f) {
+				// Slow consumer overflowed the stream's event buffer: remove
+				// the stream and tell the phone to stop sending without ever
+				// blocking the shared readLoop.
+				s.removeStream(f.StreamID)
+				go func(id uint32) {
+					_ = s.writeFrame(Frame{Type: FrameCancel, StreamID: id})
+				}(f.StreamID)
 			}
 		}
 	}
@@ -561,27 +567,52 @@ type Stream struct {
 
 func (st *Stream) ID() uint32 { return st.id }
 
-func (st *Stream) deliver(f Frame) {
+// deliver enqueues f onto st.events without ever blocking. It returns false if
+// a data frame overflowed a full buffer and caused the stream to be closed.
+func (st *Stream) deliver(f Frame) bool {
 	st.mu.Lock()
 	if st.closed {
 		st.mu.Unlock()
-		return
+		return true
 	}
-	isClose := f.Type == FrameClose
-	if isClose {
+	if f.Type == FrameClose {
 		st.closed = true
 		close(st.done)
-	}
-	st.mu.Unlock()
-
-	if isClose {
-		st.events <- f
+		st.enqueueCloseLocked(f)
 		close(st.events)
-		return
+		st.mu.Unlock()
+		return true
 	}
 	select {
 	case st.events <- f:
-	case <-st.done:
+		st.mu.Unlock()
+		return true
+	default:
+		st.closed = true
+		close(st.done)
+		payload, _ := json.Marshal(ClosePayload{Exit: 255, Error: "stream output buffer overflow (slow reader)"})
+		st.enqueueCloseLocked(Frame{Type: FrameClose, StreamID: st.id, Payload: payload})
+		close(st.events)
+		st.mu.Unlock()
+		return false
+	}
+}
+
+// enqueueCloseLocked delivers a terminal FrameClose without blocking. If the
+// buffer is full, it drops one buffered frame to make room. Caller holds st.mu.
+func (st *Stream) enqueueCloseLocked(f Frame) {
+	select {
+	case st.events <- f:
+		return
+	default:
+	}
+	select {
+	case <-st.events:
+	default:
+	}
+	select {
+	case st.events <- f:
+	default:
 	}
 }
 
@@ -619,6 +650,7 @@ func (st *Stream) Cancel() {
 	}
 	st.closed = true
 	close(st.done)
+	close(st.events)
 	st.mu.Unlock()
 
 	st.sess.removeStream(st.id)
@@ -632,6 +664,7 @@ func (st *Stream) Close() {
 	if !already {
 		st.closed = true
 		close(st.done)
+		close(st.events)
 	}
 	st.mu.Unlock()
 	st.sess.removeStream(st.id)

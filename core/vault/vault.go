@@ -32,18 +32,23 @@ type Records interface {
 }
 
 type Wrap struct {
-	ID         string `json:"-"`
-	Kind       string `json:"kind"` // phone, desktop, yubikey
-	Vault      string `json:"vault"`
-	Blob       string `json:"blob"`
-	Member     string `json:"member,omitempty"`
-	Name       string `json:"name,omitempty"`
-	By         string `json:"by,omitempty"`
-	Created    int64  `json:"created"`
-	Credential string `json:"credential,omitempty"` // yubikey: FIDO2 credential id (base64)
-	Salt       string `json:"salt,omitempty"`       // yubikey: hmac-secret salt (base64)
-	RP         string `json:"rp,omitempty"`
-	Test       bool   `json:"test"`
+	ID            string `json:"-"`
+	Kind          string `json:"kind"` // phone, desktop, yubikey
+	Vault         string `json:"vault"`
+	Blob          string `json:"blob"`
+	Member        string `json:"member,omitempty"`
+	Name          string `json:"name,omitempty"`
+	By            string `json:"by,omitempty"`
+	Created       int64  `json:"created"`
+	Credential    string `json:"credential,omitempty"`     // yubikey: FIDO2 credential id (base64)
+	Salt          string `json:"salt,omitempty"`           // yubikey: hmac-secret salt (base64)
+	RP            string `json:"rp,omitempty"`
+	RecipientSeal string `json:"recipient_seal,omitempty"` // authenticated recipient pinned under the vault key at approval
+	Test          bool   `json:"test"`
+}
+
+func wrapRecipientRecordID(memberID string) string {
+	return "wrap-recipient:" + memberID
 }
 
 // Member is a device's identity for one vault, public half: what it
@@ -171,9 +176,13 @@ func (s Spec) Approve(r Records, key []byte, m Member, by string) error {
 	if err != nil {
 		return err
 	}
+	seal, err := s.Seal(key, wrapRecipientRecordID(m.ID), []byte(m.Recipient))
+	if err != nil {
+		return err
+	}
 	r.Set(s.Wraps(), m.ID, Encode(Wrap{
 		Kind: m.Kind, Vault: s.VaultID(key), Blob: blob, Member: m.ID, Name: m.Name,
-		By: by, Created: time.Now().UnixMilli(), Test: s.Test,
+		By: by, Created: time.Now().UnixMilli(), RecipientSeal: seal, Test: s.Test,
 	}))
 	return nil
 }
@@ -205,11 +214,56 @@ type Rotation struct {
 	// by Rotate, so an app whose values may still be sealed under one should
 	// refuse here (Codes does) rather than lose them.
 	Reseal func(oldKey, newKey []byte) error
+	// PinnedRecipients optionally maps member ID -> locally pinned recipient
+	// public key known to the rotating device (never synced via the layer).
+	// When present for a member, it must match m.Recipient before re-wrapping.
+	PinnedRecipients map[string]string
+}
+
+func (s Spec) verifiedApprovedRecipient(oldKey []byte, w Wrap) (string, bool) {
+	if w.RecipientSeal == "" {
+		return "", false
+	}
+	pt, err := s.Open(oldKey, wrapRecipientRecordID(w.Member), w.RecipientSeal)
+	if err != nil || len(pt) == 0 {
+		return "", false
+	}
+	return string(pt), true
+}
+
+func (s Spec) verifiedRotateTarget(oldKey []byte, by string, w Wrap, m Member, pinned map[string]string) (Member, bool) {
+	if localPin := pinned[w.Member]; localPin != "" {
+		if m.Recipient != localPin {
+			if w.Member == by {
+				m.Recipient = localPin
+				return m, true
+			}
+			return Member{}, false
+		}
+		if w.RecipientSeal != "" {
+			approved, ok := s.verifiedApprovedRecipient(oldKey, w)
+			if !ok || approved != localPin {
+				if w.Member == by {
+					return m, true
+				}
+				return Member{}, false
+			}
+		}
+		return m, true
+	}
+	approved, ok := s.verifiedApprovedRecipient(oldKey, w)
+	if !ok || approved != m.Recipient {
+		return Member{}, false
+	}
+	return m, true
 }
 
 // Rotate replaces the vault key: the app re-seals its values, then the new
-// key is wrapped for every remaining phone or desktop member. YubiKey wraps
-// can't be redone without the key present, so they are removed and returned.
+// key is wrapped for every remaining phone or desktop member whose recipient
+// matches its authenticated approval binding. Members with missing or
+// mismatched approval bindings lose their wrap and must be re-approved.
+// YubiKey wraps can't be redone without the key present, so they are removed
+// and returned.
 func (s Spec) Rotate(r Records, oldKey []byte, by string, rot Rotation) (newKey []byte, dropped []string, err error) {
 	newKey = NewVaultKey()
 	old := s.VaultID(oldKey)
@@ -228,12 +282,14 @@ func (s Spec) Rotate(r Records, oldKey []byte, by string, rot Rotation) (newKey 
 	for _, w := range s.LoadWraps(r) {
 		m, isMember := members[w.Member]
 		if w.Vault == old && isMember && w.Kind != "yubikey" {
-			if err := s.Approve(r, newKey, m, by); err != nil {
-				return nil, nil, err
+			if target, ok := s.verifiedRotateTarget(oldKey, by, w, m, rot.PinnedRecipients); ok {
+				if err := s.Approve(r, newKey, target, by); err != nil {
+					return nil, nil, err
+				}
+				continue
 			}
-			continue
 		}
-		// YubiKey wraps, wraps of revoked members, and leftovers of other vaults.
+		// YubiKey wraps, wraps of revoked or unverified members, and leftovers of other vaults.
 		r.Delete(s.Wraps(), w.ID)
 		if w.Kind == "yubikey" && w.Vault == old {
 			dropped = append(dropped, w.Name)
