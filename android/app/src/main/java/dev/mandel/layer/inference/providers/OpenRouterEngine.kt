@@ -365,6 +365,152 @@ class OpenRouterEngine(
             )
         }
 
+        internal fun createLoopbackPkceSpec(port: Int, nowMs: Long = System.currentTimeMillis()): OpenRouterPkceSpec {
+            val verifierBytes = ByteArray(32)
+            val stateBytes = ByteArray(16)
+            val rng = SecureRandom()
+            rng.nextBytes(verifierBytes)
+            rng.nextBytes(stateBytes)
+
+            val verifier = encodeBase64Url(verifierBytes)
+            val state = encodeBase64Url(stateBytes)
+            val digest = MessageDigest.getInstance("SHA-256").digest(verifier.toByteArray(Charsets.US_ASCII))
+            val challenge = encodeBase64Url(digest)
+            // OpenRouter's /auth page accepts http://127.0.0.1:<port> (and rejects custom URI schemes).
+            // Embedding the CSRF nonce in the path avoids `?` query collisions when OpenRouter appends `?code=...`.
+            val callbackUrl = "http://127.0.0.1:$port/callback/$state"
+            val authUrlString = "https://openrouter.ai/auth" +
+                "?callback_url=${URLEncoder.encode(callbackUrl, "UTF-8")}" +
+                "&code_challenge=${URLEncoder.encode(challenge, "UTF-8")}" +
+                "&code_challenge_method=S256"
+            return OpenRouterPkceSpec(
+                authUrlString = authUrlString,
+                codeVerifier = verifier,
+                state = state,
+                expiresAtMs = nowMs + PKCE_TTL_MS,
+            )
+        }
+
+        /**
+         * Interactive OpenRouter OAuth PKCE flow over a temporary `127.0.0.1` loopback callback listener
+         * (OpenRouter requires `http://127.0.0.1` / `http://localhost` / `https://` for `callback_url`).
+         */
+        suspend fun signInInteractive(
+            onLaunchBrowser: suspend (Uri) -> Unit,
+        ): Result<String> = withContext(Dispatchers.IO) {
+            val server = try {
+                java.net.ServerSocket(0, 8, java.net.InetAddress.getByName("127.0.0.1"))
+            } catch (t: Throwable) {
+                return@withContext Result.failure(t)
+            }
+            try {
+                val spec = createLoopbackPkceSpec(server.localPort)
+                val expectedPath = "/callback/${spec.state}"
+                onLaunchBrowser(Uri.parse(spec.authUrlString))
+
+                val code = withImmediateCancelHook(onCancel = { runCatching { server.close() } }) {
+                    acceptOpenRouterLoopback(server, expectedPath)
+                }
+                exchangePkceCode(code, spec.codeVerifier)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                Result.failure(t)
+            } finally {
+                runCatching { server.close() }
+            }
+        }
+
+        private suspend fun acceptOpenRouterLoopback(
+            server: java.net.ServerSocket,
+            expectedPath: String,
+        ): String {
+            val deadlineMs = System.currentTimeMillis() + PKCE_TTL_MS
+            while (true) {
+                currentCoroutineContext().ensureActive()
+                val remainingMs = (deadlineMs - System.currentTimeMillis()).toInt()
+                if (remainingMs <= 0) {
+                    throw java.net.SocketTimeoutException("OpenRouter sign-in timed out.")
+                }
+                server.soTimeout = remainingMs.coerceAtLeast(1_000)
+
+                val sock = try {
+                    server.accept()
+                } catch (se: java.net.SocketException) {
+                    if (!currentCoroutineContext().isActive) {
+                        throw CancellationException("OpenRouter sign-in cancelled", se)
+                    }
+                    throw se
+                }
+
+                sock.use { s ->
+                    s.soTimeout = 5_000
+                    val reader = java.io.BufferedReader(java.io.InputStreamReader(s.getInputStream(), Charsets.UTF_8))
+                    val requestLine = try {
+                        reader.readLine()?.trim().orEmpty()
+                    } catch (_: IOException) {
+                        ""
+                    }
+                    if (requestLine.isEmpty()) return@use
+                    // Drain remaining headers (bounded).
+                    var headerCount = 0
+                    while (headerCount < 64) {
+                        val h = try { reader.readLine() } catch (_: IOException) { null }
+                        if (h.isNullOrEmpty()) break
+                        headerCount++
+                    }
+
+                    val target = requestLine.split(' ').getOrNull(1).orEmpty()
+                    val path = target.substringBefore('?')
+                    if (path != expectedPath) {
+                        writeSimpleResponse(s.getOutputStream(), "404 Not Found", "text/plain; charset=utf-8", "Not found")
+                        return@use
+                    }
+
+                    val params = ChatGptAuth.parseQueryParams(target.substringAfter('?', ""))
+                    val err = params["error"]
+                    if (!err.isNullOrBlank()) {
+                        writeSimpleResponse(
+                            s.getOutputStream(),
+                            "200 OK",
+                            "text/html; charset=utf-8",
+                            """<!doctype html><html><body style="font-family:system-ui,sans-serif;padding:2rem;text-align:center;background:#111;color:#eee"><h2>Sign-in cancelled</h2><p>You can close this tab and return to Layer.</p></body></html>""",
+                        )
+                        throw IllegalStateException("OpenRouter sign-in cancelled ($err).")
+                    }
+
+                    val code = params["code"]?.takeIf { it.isNotBlank() }
+                    if (code == null) {
+                        writeSimpleResponse(
+                            s.getOutputStream(),
+                            "400 Bad Request",
+                            "text/html; charset=utf-8",
+                            """<!doctype html><html><body style="font-family:system-ui,sans-serif;padding:2rem;text-align:center;background:#111;color:#eee"><h2>Missing authorization code</h2><p>Please return to Layer and try again.</p></body></html>""",
+                        )
+                        return@use
+                    }
+
+                    writeSimpleResponse(
+                        s.getOutputStream(),
+                        "200 OK",
+                        "text/html; charset=utf-8",
+                        """<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Layer</title></head><body style="font-family:system-ui,sans-serif;padding:2rem;text-align:center;background:#111;color:#eee"><h2>Connected to Layer</h2><p>Returning to Layer…</p><p><a href="layer://auth/openrouter?done=1" style="color:#a8c7fa">Return to Layer</a></p><script>setTimeout(function(){location.href='layer://auth/openrouter?done=1';},250);</script></body></html>""",
+                    )
+                    return code
+                }
+            }
+        }
+
+        private fun writeSimpleResponse(out: java.io.OutputStream, status: String, contentType: String, body: String) {
+            runCatching {
+                val bytes = body.toByteArray(Charsets.UTF_8)
+                val head = "HTTP/1.1 $status\r\nContent-Type: $contentType\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n"
+                out.write(head.toByteArray(Charsets.US_ASCII))
+                out.write(bytes)
+                out.flush()
+            }
+        }
+
         fun createPkceSession(nowMs: Long = System.currentTimeMillis()): OpenRouterPkceSession {
             val spec = createPkceSessionSpec(nowMs)
             return OpenRouterPkceSession(

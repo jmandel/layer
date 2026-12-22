@@ -192,6 +192,7 @@ class AiModelsActivity : ComponentActivity() {
     private val pendingOps = MutableStateFlow<Map<String, PendingOp>>(emptyMap())
 
     private var chatGptSignInJob: Job? = null
+    private var openRouterSignInJob: Job? = null
     private var requestPkg: String? = null
     private var requestDismissed = false
 
@@ -407,25 +408,37 @@ class AiModelsActivity : ComponentActivity() {
     // ---- Cloud accounts ---------------------------------------------------------------------
 
     private fun startOpenRouterPkce() {
+        openRouterSignInJob?.cancel()
         uiState.update {
             it.copy(
                 authBusy = AuthBusy(InferenceStore.ACCOUNT_OPENROUTER, "Finish connecting in your browser…"),
                 notice = null,
             )
         }
-        lifecycleScope.launch {
-            val pkce = withContext(Dispatchers.IO) {
-                OpenRouterEngine.createPkceSession().also {
-                    store.setSetting(KEY_OR_VERIFIER, OpenRouterEngine.encodePendingPkce(it))
+        openRouterSignInJob = lifecycleScope.launch {
+            val res = OpenRouterEngine.signInInteractive { authUri ->
+                withContext(Dispatchers.Main) { launchBrowser(authUri) }
+            }
+            res.onSuccess { key ->
+                persistApiKey(InferenceStore.ACCOUNT_OPENROUTER, Provider.OPENROUTER, "OpenRouter", key, OpenRouterEngine.DEFAULT_MODEL)
+                uiState.update { it.copy(authBusy = null) }
+            }.onFailure { err ->
+                if (err is kotlinx.coroutines.CancellationException) return@onFailure
+                uiState.update {
+                    it.copy(
+                        authBusy = null,
+                        notice = Notice(friendlyAuthError("OpenRouter", err), isError = true, InferenceStore.ACCOUNT_OPENROUTER),
+                    )
                 }
             }
-            launchBrowser(pkce.authUrl)
         }
     }
 
     private fun handleAuthIntent(intent: Intent?) {
         val uri = intent?.data ?: return
         if (uri.scheme != "layer" || uri.host != "auth" || uri.path != "/openrouter") return
+        // Return-to-app trampoline after loopback OAuth completed in browser.
+        if (uri.getQueryParameter("done") == "1") return
         val code = uri.getQueryParameter("code")
         val callbackState = uri.getQueryParameter("state")
         lifecycleScope.launch {
@@ -589,6 +602,8 @@ class AiModelsActivity : ComponentActivity() {
     private fun cancelActiveAuth() {
         chatGptSignInJob?.cancel()
         chatGptSignInJob = null
+        openRouterSignInJob?.cancel()
+        openRouterSignInJob = null
         uiState.update { it.copy(authBusy = null) }
         lifecycleScope.launch(Dispatchers.IO) { store.setSetting(KEY_OR_VERIFIER, null) }
     }

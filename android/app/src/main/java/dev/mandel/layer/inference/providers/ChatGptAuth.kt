@@ -77,8 +77,9 @@ class ChatGptAuth(
     private val refreshLock = Mutex()
 
     fun getOrCreateHostId(): String {
-        store.getSetting(KEY_HOST_ID)?.takeIf { it.isNotBlank() }?.let { return it }
-        val fresh = "urn:layer:host:${UUID.randomUUID()}"
+        val existing = store.getSetting(KEY_HOST_ID)?.trim()
+        if (!existing.isNullOrBlank() && isValidHostId(existing)) return existing
+        val fresh = "urn:uuid:${UUID.randomUUID()}"
         store.setSetting(KEY_HOST_ID, fresh)
         return fresh
     }
@@ -469,7 +470,8 @@ class ChatGptAuth(
                     s.getOutputStream(),
                     status = "200 OK",
                     title = "Connected to Layer",
-                    body = "You can close this tab and return to Layer.",
+                    body = "Returning to Layer…",
+                    returnToLayer = true,
                 )
                 return params
             }
@@ -510,11 +512,22 @@ class ChatGptAuth(
         return lines
     }
 
-    private fun writeHtmlResponse(out: java.io.OutputStream, status: String, title: String, body: String) {
+    private fun writeHtmlResponse(
+        out: java.io.OutputStream,
+        status: String,
+        title: String,
+        body: String,
+        returnToLayer: Boolean = false,
+    ) {
+        val redirect = if (returnToLayer) {
+            """<p><a href="layer://auth/openrouter?done=1" style="color:#a8c7fa">Return to Layer</a></p><script>setTimeout(function(){location.href='layer://auth/openrouter?done=1';},250);</script>"""
+        } else {
+            ""
+        }
         val html = """
             <!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
             <title>Layer</title><style>body{font-family:system-ui,sans-serif;padding:2rem;text-align:center;background:#111;color:#eee}</style></head>
-            <body><h2>$title</h2><p>$body</p></body></html>
+            <body><h2>$title</h2><p>$body</p>$redirect</body></html>
         """.trimIndent()
         writeHttpResponse(out, status, "text/html; charset=utf-8", html)
     }
@@ -553,6 +566,12 @@ class ChatGptAuth(
         private const val CALLBACK_TIMEOUT_MS = 180_000L
         private const val MAX_HEADER_LINES = 64
         private const val MAX_HEADER_BYTES = 16 * 1024
+
+        /** OpenAI SIWC accepted `ext_agent_host_id` formats (developers.openai.com/siwc/token-sharing-open-source). */
+        internal fun isValidHostId(id: String): Boolean =
+            id.startsWith("urn:uuid:") ||
+                id.startsWith("urn:ietf:params:oauth:jwk-thumbprint:") ||
+                id.startsWith("did:key:")
 
         private val REAUTH_OAUTH_ERRORS = setOf(
             "invalid_grant",
