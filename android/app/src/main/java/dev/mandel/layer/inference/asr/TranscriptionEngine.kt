@@ -184,8 +184,10 @@ class TranscriptionEngine(
 
         val thermalBinding = thermalGovernor.attach(appContext)
         var decoder: AudioWindowDecoder? = null
-        var segmenter: SileroSegmenter? = null
+        val segmenterRef = AtomicReference<SileroSegmenter?>(null)
         var prefetcher: WindowPrefetcher? = null
+        var warmupDeferred: Deferred<Unit>? = null
+        var segmenterDeferred: Deferred<SileroSegmenter>? = null
 
         try {
             var lastThermal = thermalGovernor.evaluate()
@@ -210,6 +212,7 @@ class TranscriptionEngine(
                 return@channelFlow
             }
 
+            val startupStartNs = System.nanoTime()
             val activeDecoder = try {
                 AudioWindowDecoder(fd).also { decoder = it }
             } catch (ue: AudioWindowDecoder.UnsupportedAudioException) {
@@ -228,9 +231,6 @@ class TranscriptionEngine(
             ).also { prefetcher = it }
 
             val rawDurationMs = activeDecoder.durationMs ?: req.durationMs
-            val vadFile = File(ModelCatalog.installedDir(appContext, modelSpec.id), ModelCatalog.ASSET_SILERO_VAD)
-            val activeSegmenter = SileroSegmenter(vadFile.absolutePath).also { segmenter = it }
-
             val windowSizeMs = windowSizeFor(modelSpec)
             val planner = WindowPlanner(
                 totalDurationMs = rawDurationMs,
@@ -240,6 +240,68 @@ class TranscriptionEngine(
                 windowSizeMs = windowSizeMs,
             )
             handle.attachPlanner(planner)
+
+            // Overlap ONNX session pool warm-up, Silero VAD init, and Window 0 decode BEFORE
+            // emitting Started so cold startup runs concurrently instead of sequentially and
+            // Chunk 1's ETA reflects steady-state throughput rather than one-time model load.
+            val startupCtx = currentCoroutineContext()
+            val initialCandidate = planner.peekNextWindow()
+            if (initialCandidate != null && !handle.isCancelled && activeLease?.isPreempted != true) {
+                activePrefetcher.prefetch(
+                    candidate = initialCandidate,
+                    isCancelled = {
+                        handle.isCancelled ||
+                            !startupCtx.isActive ||
+                            activeLease?.isPreempted == true ||
+                            planner.currentEpoch != initialCandidate.epoch
+                    },
+                )
+            }
+
+            val vadFile = File(ModelCatalog.installedDir(appContext, modelSpec.id), ModelCatalog.ASSET_SILERO_VAD)
+            segmenterDeferred = async(Dispatchers.Default) {
+                SileroSegmenter(vadFile.absolutePath).also { segmenterRef.set(it) }
+            }
+
+            val startupTopology = thermalGovernor.recommendedWorkerTopology(req.priority, modelSpec.parallelWorkersCap)
+            if (initialCandidate != null &&
+                startupTopology.workers > 0 &&
+                startupTopology.threadsPerWorker > 0 &&
+                !handle.isCancelled &&
+                activeLease?.isPreempted != true
+            ) {
+                warmupDeferred = async(Dispatchers.Default) {
+                    recognizer.ensurePoolLoaded(
+                        modelId = modelSpec.id,
+                        workers = startupTopology.workers,
+                        threadsPerWorker = startupTopology.threadsPerWorker,
+                        language = req.language,
+                    )
+                }
+            }
+
+            val activeSegmenter = segmenterDeferred.await()
+            warmupDeferred?.await()
+            val warmupMs = (System.nanoTime() - startupStartNs) / 1_000_000L
+            Log.i(
+                TAG,
+                "session ready: model=${modelSpec.id} topology=${startupTopology.workers}x${startupTopology.threadsPerWorker} " +
+                    "warmup=${warmupMs}ms durationMs=$rawDurationMs",
+            )
+
+            if (handle.isCancelled) {
+                send(TranscriptionEvent.Cancelled)
+                return@channelFlow
+            }
+            if (activeLease?.isPreempted == true) {
+                send(
+                    TranscriptionEvent.Failed(
+                        error = InferenceError(InferenceErrorCode.BUSY, "Paused for an active on-device request."),
+                        resumable = true,
+                    ),
+                )
+                return@channelFlow
+            }
 
             send(
                 TranscriptionEvent.Started(
@@ -361,10 +423,12 @@ class TranscriptionEngine(
                 val planned = planner.nextWindow() ?: break
 
                 val callCtx = currentCoroutineContext()
+                val decodeStartNs = System.nanoTime()
                 val decoded = activePrefetcher.obtain(
                     planned = planned,
                     isCancelled = { handle.isCancelled || !callCtx.isActive },
                 )
+                val decodeMs = (System.nanoTime() - decodeStartNs) / 1_000_000L
 
                 // If the user reprioritized while decoding a non-critical window, drop stale preview work.
                 if (planned.isPreview && planner.currentEpoch != planned.epoch) {
@@ -426,6 +490,7 @@ class TranscriptionEngine(
                 val previewThreads = topology.threadsPerWorker.coerceAtLeast(1)
 
                 if (planned.isPreview) {
+                    val previewStartNs = System.nanoTime()
                     val previewSegments = recognizePreview(
                         modelId = modelSpec.id,
                         samples16k = decoded.samples16k,
@@ -433,6 +498,12 @@ class TranscriptionEngine(
                         numThreads = previewThreads,
                         language = req.language,
                         segmenter = activeSegmenter,
+                    )
+                    val previewAsrMs = (System.nanoTime() - previewStartNs) / 1_000_000L
+                    Log.i(
+                        TAG,
+                        "preview [${effectiveRange.startMs}..${effectiveRange.endMs}]: " +
+                            "decode=${decodeMs}ms asr=${previewAsrMs}ms model=${modelSpec.id}",
                     )
                     if (previewSegments.isNotEmpty() && !handle.isCancelled && planner.currentEpoch == planned.epoch) {
                         val ev = TranscriptionEvent.Segments(
@@ -451,7 +522,10 @@ class TranscriptionEngine(
                 val allWindowSegments = ArrayList<TranscriptSegment>()
 
                 // Durable finalized window: Silero VAD -> multi-worker/single-worker ONNX recognition -> overlap reconciliation.
+                val vadStartNs = System.nanoTime()
                 val speechChunks = activeSegmenter.segment(decoded.samples16k, effectiveRange.startMs)
+                val vadMs = (System.nanoTime() - vadStartNs) / 1_000_000L
+                val asrStartNs = System.nanoTime()
 
                 if (speechChunks.isNotEmpty()) {
                     val chunkWordLists = ArrayList<Pair<SpeechChunk, List<TimedWord>>>(speechChunks.size)
@@ -601,6 +675,13 @@ class TranscriptionEngine(
                     )
                 }
 
+                val asrMs = (System.nanoTime() - asrStartNs) / 1_000_000L
+                Log.i(
+                    TAG,
+                    "window [${effectiveRange.startMs}..${effectiveRange.endMs}]: " +
+                        "decode=${decodeMs}ms vad=${vadMs}ms asr=${asrMs}ms chunks=${speechChunks.size} model=${modelSpec.id}",
+                )
+
                 // Emit finalized chunk atomically (even if silence-only with empty segments!).
                 val segmentsEvent = TranscriptionEvent.Segments(
                     range = effectiveRange,
@@ -655,9 +736,13 @@ class TranscriptionEngine(
             )
         } finally {
             withContext(NonCancellable) {
+                runCatching { warmupDeferred?.cancel() }
+                runCatching { warmupDeferred?.join() }
+                runCatching { segmenterDeferred?.cancel() }
+                runCatching { segmenterDeferred?.join() }
                 runCatching { prefetcher?.discard() }
             }
-            runCatching { segmenter?.close() }
+            runCatching { segmenterRef.getAndSet(null)?.close() }
             runCatching { decoder?.close() }
             runCatching { thermalBinding.close() }
             if (closeFdOnFinish) {
