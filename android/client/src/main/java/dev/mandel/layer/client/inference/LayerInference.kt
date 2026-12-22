@@ -537,6 +537,11 @@ class LayerInference(context: Context) {
     fun settingsIntent(): Intent = Intent()
         .setClassName(LayerClient.LAYER_PACKAGE, AI_SETTINGS_ACTIVITY)
 
+    /** Deep-links into Layer's AI & Models 1-tap approval banner for [requestingPackage]. */
+    fun requestAccessIntent(requestingPackage: String = appContext.packageName): Intent = Intent(ACTION_REQUEST_ACCESS)
+        .setClassName(LayerClient.LAYER_PACKAGE, AI_SETTINGS_ACTIVITY)
+        .putExtra(EXTRA_REQUESTING_PACKAGE, requestingPackage)
+
     fun accessIntent(): Intent = LayerClient.accessIntent()
 
     fun unbind() {
@@ -625,6 +630,8 @@ class LayerInference(context: Context) {
     companion object {
         const val SERVICE_CLASS = "dev.mandel.layer.inference.InferenceService"
         const val AI_SETTINGS_ACTIVITY = "dev.mandel.layer.inference.ui.AiModelsActivity"
+        const val ACTION_REQUEST_ACCESS = "dev.mandel.layer.action.REQUEST_AI_ACCESS"
+        const val EXTRA_REQUESTING_PACKAGE = "dev.mandel.layer.extra.REQUESTING_PACKAGE"
 
         /** Fast PackageManager check without starting or binding `:inference`. */
         fun isAvailable(ctx: Context): Boolean = runCatching {

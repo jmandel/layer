@@ -185,6 +185,7 @@ interface PodsController {
     fun setGlobalAutoTranscribe(enabled: Boolean) {}
     fun setFeedAutoTranscribe(feedId: String, enabled: Boolean?) {}
     fun openLayerAiSettingsIntent(): Intent = Intent()
+    fun openLayerAiAccessIntent(): Intent = openLayerAiSettingsIntent()
 
     // Inspectable Taste Memory & Optional Batched Recommendations (Phase 2)
     fun saveTasteProfile(manualText: String, learnedText: String) {}

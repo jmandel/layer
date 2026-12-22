@@ -271,7 +271,12 @@ private fun Body(a: Actions, s: EpisodeDetailState, playback: PlaybackStateUi, p
                         },
                         onRevealItem = ::revealItem,
                         onOpenLayerAi = {
-                            runCatching { ctx.startActivity(a.c.openLayerAiSettingsIntent()) }
+                            val intent = if (t.layerReadiness == dev.mandel.layer.pods.model.TranscriptLayerReadiness.ACCESS_REQUIRED) {
+                                a.c.openLayerAiAccessIntent()
+                            } else {
+                                a.c.openLayerAiSettingsIntent()
+                            }
+                            runCatching { ctx.startActivity(intent) }
                                 .onFailure { a.snack("Couldn't open Layer") }
                         },
                     ),

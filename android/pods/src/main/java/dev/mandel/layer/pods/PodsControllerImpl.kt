@@ -263,6 +263,9 @@ class PodsControllerImpl(
     private val _showDefaultsSummary = MutableStateFlow(ShowDefaultsSummary())
     override val showDefaultsSummary: StateFlow<ShowDefaultsSummary> = _showDefaultsSummary.asStateFlow()
 
+    // Bumped on Activity onResume so active transcript/taste observers re-probe Layer AI grants & models.
+    private val layerAiRefreshRev = MutableStateFlow(0L)
+
     private val _tasteProfileState = MutableStateFlow(
         TasteProfileUi(
             cloudEnabled = localPrefs.tasteCloudEnabled,
@@ -927,6 +930,7 @@ class PodsControllerImpl(
 
     override fun observeEpisodeTranscript(feedId: String, episodeId: String): Flow<EpisodeTranscriptUi> {
         var lastProbedStatus: TranscriptStatus? = null
+        var lastProbedRev = -1L
         var cachedReadiness: dev.mandel.layer.pods.transcript.LayerAsrReadiness? = null
 
         val baseFlow = combine(
@@ -936,7 +940,8 @@ class PodsControllerImpl(
                     if (pb.episode?.feedId == feedId && pb.episode.id == episodeId) pb.adCutSegments else null
                 }
                 .distinctUntilChanged(),
-        ) { _, liveAdCuts ->
+            layerAiRefreshRev,
+        ) { _, liveAdCuts, aiRev ->
             withContext(Dispatchers.IO) {
                 val sources = transcriptRepo.getTranscriptSources(feedId, episodeId)
                 val (meta, cues) = transcriptRepo.getTranscriptSnapshot(feedId, episodeId)
@@ -957,10 +962,11 @@ class PodsControllerImpl(
                     provenance = meta?.source ?: dev.mandel.layer.pods.model.TranscriptProvenance.ON_DEVICE,
                 )
                 val dbStatus = meta?.status ?: TranscriptStatus.NONE
-                val asrReadiness = if (cachedReadiness == null || dbStatus != lastProbedStatus) {
+                val asrReadiness = if (cachedReadiness == null || dbStatus != lastProbedStatus || aiRev != lastProbedRev) {
                     transcriptionCoordinator.probeLayerReadiness().also {
                         cachedReadiness = it
                         lastProbedStatus = dbStatus
+                        lastProbedRev = aiRev
                     }
                 } else {
                     cachedReadiness!!
@@ -2359,6 +2365,8 @@ class PodsControllerImpl(
 
     override fun openLayerAiSettingsIntent(): Intent = layerInference.settingsIntent()
 
+    override fun openLayerAiAccessIntent(): Intent = layerInference.requestAccessIntent()
+
     internal fun scheduleAutoTranscribeIfNeeded() {
         scope.launch {
             val defaults = repo.getShowDefaults()
@@ -2717,6 +2725,8 @@ class PodsControllerImpl(
 
     override fun refreshLayerAvailability() {
         layerSync.refreshAvailability()
+        layerAiRefreshRev.update { it + 1L }
+        refreshTasteRouteInfo()
     }
 
     override fun dismissLayerCard() {
