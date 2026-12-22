@@ -238,6 +238,8 @@ class ImageReaderEngine(
                     send(AiDescribeState.Error(ev.error.message, openLayerSettings = needsSettings))
                 }
                 InferenceEvent.Cancelled -> Unit
+                // Only conversations with tools have these.
+                is InferenceEvent.Thinking, is InferenceEvent.ToolDelta, is InferenceEvent.ToolCall, is InferenceEvent.Carry -> Unit
             }
         }
     }
