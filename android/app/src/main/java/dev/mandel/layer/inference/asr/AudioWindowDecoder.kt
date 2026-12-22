@@ -10,7 +10,6 @@ import dev.mandel.layer.client.inference.AudioRange
 import kotlinx.coroutines.CancellationException
 import java.io.Closeable
 import java.nio.ByteBuffer
-import java.nio.ByteOrder
 import kotlin.math.abs
 import kotlin.math.roundToLong
 
@@ -40,6 +39,7 @@ class AudioWindowDecoder(
     private var channelCount: Int = 1
     private var pcmEncoding: Int = AudioFormat.ENCODING_PCM_16BIT
     private var resampler: PcmResampler? = null
+    private var pcmScratch: ByteArray = ByteArray(0)
 
     private var hasPositioned: Boolean = false
     private var inputEosQueued: Boolean = false
@@ -156,7 +156,7 @@ class AudioWindowDecoder(
                 var madeProgress = false
 
                 if (!inputDone) {
-                    val inIdx = dec.dequeueInputBuffer(DEQUEUE_TIMEOUT_US)
+                    val inIdx = dec.dequeueInputBuffer(0L)
                     if (inIdx >= 0) {
                         val inBuf = dec.getInputBuffer(inIdx)
                         if (inBuf != null) {
@@ -175,7 +175,10 @@ class AudioWindowDecoder(
                     }
                 }
 
-                val outIdx = dec.dequeueOutputBuffer(bufferInfo, DEQUEUE_TIMEOUT_US)
+                // Use 0 µs timeout whenever input made progress so MediaCodec pumps back-to-back
+                // frames with zero artificial waits; block briefly only when both ends are idle.
+                val outTimeoutUs = if (madeProgress) 0L else IDLE_DEQUEUE_TIMEOUT_US
+                val outIdx = dec.dequeueOutputBuffer(bufferInfo, outTimeoutUs)
                 when {
                     outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                         applyOutputFormat(dec.outputFormat)
@@ -340,11 +343,14 @@ class AudioWindowDecoder(
 
     private fun decodeBufferTo16k(buf: ByteBuffer, offset: Int, length: Int): FloatArray {
         val r = resampler ?: PcmResampler(sampleRate, channelCount).also { resampler = it }
-        val dup = buf.duplicate().order(ByteOrder.LITTLE_ENDIAN)
+        val dup = buf.duplicate()
         dup.position(offset)
         dup.limit(offset + length)
-        val tmp = ByteArray(length)
-        dup.get(tmp)
+        if (pcmScratch.size < length) {
+            pcmScratch = ByteArray(maxOf(length, pcmScratch.size * 2, 8_192))
+        }
+        val tmp = pcmScratch
+        dup.get(tmp, 0, length)
         return when (pcmEncoding) {
             AudioFormat.ENCODING_PCM_FLOAT -> r.processPcmFloatBytes(tmp, 0, length)
             AudioFormat.ENCODING_PCM_8BIT -> {
@@ -366,6 +372,7 @@ class AudioWindowDecoder(
         codec = null
         runCatching { extractor.release() }
         resampler = null
+        pcmScratch = ByteArray(0)
     }
 
     private class FloatArrayBuilder(initialCapacity: Int) {
@@ -391,10 +398,10 @@ class AudioWindowDecoder(
     class UnsupportedAudioException(message: String, cause: Throwable? = null) : IllegalArgumentException(message, cause)
 
     companion object {
-        private const val DEQUEUE_TIMEOUT_US = 10_000L
+        private const val IDLE_DEQUEUE_TIMEOUT_US = 2_000L
         private const val STALL_TIMEOUT_NS = 5_000_000_000L
         private const val SEQUENTIAL_REUSE_TOLERANCE_US = 150_000L
         private const val MAX_SEEK_OVERSHOOT_US = 500_000L
-        private const val MAX_WINDOW_SAMPLES = 40 * PcmResampler.TARGET_SAMPLE_RATE
+        private const val MAX_WINDOW_SAMPLES = 90 * PcmResampler.TARGET_SAMPLE_RATE
     }
 }

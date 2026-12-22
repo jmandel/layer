@@ -113,4 +113,111 @@ class PcmResamplerTest {
         assertEquals(0.4f, out32[0], 1e-5f)
         assertEquals(-0.4f, out32[1], 1e-5f)
     }
+
+    @Test
+    fun sixtySecond48kAnd44100StereoPcm16StreamFastWithAccuratePhaseAndAntiAliasing() {
+        verifySixtySecondStereoPcm16(sampleRate = 48_000, maxElapsedMs = 150L)
+        verifySixtySecondStereoPcm16(sampleRate = 44_100, maxElapsedMs = 150L)
+    }
+
+    @Test
+    fun exact2xAndUpsampling8kProduceCleanContinuousOutput() {
+        // 32 kHz -> 16 kHz (exact 2x integer ratio)
+        val frames32k = 32_000
+        val mono32k = FloatArray(frames32k) { i -> (0.6 * sin(2.0 * PI * 750.0 * i / 32_000.0)).toFloat() }
+        val r32 = PcmResampler(32_000, 1)
+        val out32 = r32.processMono(mono32k) + r32.flush()
+        assertTrue("Expected ~16000 samples for 32k->16k, got ${out32.size}", abs(out32.size - 16_000) <= 2)
+        var maxErr32 = 0f
+        for (i in 200 until 15_800) {
+            val expected = (0.6 * sin(2.0 * PI * 750.0 * i / 16_000.0)).toFloat()
+            maxErr32 = maxOf(maxErr32, abs(out32[i] - expected))
+        }
+        assertTrue("32k->16k distortion too high: $maxErr32", maxErr32 < 0.02f)
+
+        // 8 kHz -> 16 kHz (2x upsampling)
+        val frames8k = 8_000
+        val mono8k = FloatArray(frames8k) { i -> (0.5 * sin(2.0 * PI * 500.0 * i / 8_000.0)).toFloat() }
+        val r8 = PcmResampler(8_000, 1)
+        val out8 = r8.processMono(mono8k) + r8.flush()
+        assertTrue("Expected ~16000 samples for 8k->16k, got ${out8.size}", abs(out8.size - 16_000) <= 2)
+        var maxErr8 = 0f
+        for (i in 200 until 15_800) {
+            val expected = (0.5 * sin(2.0 * PI * 500.0 * i / 16_000.0)).toFloat()
+            maxErr8 = maxOf(maxErr8, abs(out8[i] - expected))
+        }
+        assertTrue("8k->16k distortion too high: $maxErr8", maxErr8 < 0.02f)
+    }
+
+    private fun verifySixtySecondStereoPcm16(sampleRate: Int, maxElapsedMs: Long) {
+        val seconds = 60
+        val totalFrames = sampleRate * seconds
+        val mp3FrameSize = 1152
+        // 1 kHz speech-band tone + 18 kHz out-of-band tone to verify both passband phase and stopband rejection.
+        // Use a periodic 1-second buffer (both 1000 Hz and 18000 Hz complete an exact integer number of cycles in 1s).
+        val oneSecBytes = ByteArray(sampleRate * 4)
+        for (f in 0 until sampleRate) {
+            val t = f.toDouble() / sampleRate.toDouble()
+            val v = 0.5 * sin(2.0 * PI * 1_000.0 * t) + 0.35 * sin(2.0 * PI * 18_000.0 * t)
+            val s = (v * 30_000.0).toInt().coerceIn(-32768, 32767)
+            val off = f * 4
+            val lo = (s and 0xFF).toByte()
+            val hi = ((s ushr 8) and 0xFF).toByte()
+            oneSecBytes[off] = lo
+            oneSecBytes[off + 1] = hi
+            oneSecBytes[off + 2] = lo
+            oneSecBytes[off + 3] = hi
+        }
+
+        // Warm JIT on a 1s pass so timing reflects steady-state runtime speed.
+        val warm = PcmResampler(sampleRate, 2)
+        warm.processPcm16Bytes(oneSecBytes)
+        warm.flush()
+
+        val resampler = PcmResampler(sampleRate, 2)
+        val outBuf = FloatArray(16_000 * seconds + 64)
+        var outCount = 0
+
+        val startNs = System.nanoTime()
+        var framesDone = 0
+        while (framesDone < totalFrames) {
+            val inSec = framesDone % sampleRate
+            val take = minOf(mp3FrameSize, sampleRate - inSec, totalFrames - framesDone)
+            val resampled = resampler.processPcm16Bytes(oneSecBytes, inSec * 4, take * 4)
+            System.arraycopy(resampled, 0, outBuf, outCount, resampled.size)
+            outCount += resampled.size
+            framesDone += take
+        }
+        val tail = resampler.flush()
+        System.arraycopy(tail, 0, outBuf, outCount, tail.size)
+        outCount += tail.size
+        val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
+
+        assertTrue(
+            "Expected ~${16_000 * seconds} output samples for $sampleRate Hz 60s stereo, got $outCount",
+            abs(outCount - 16_000 * seconds) <= 2,
+        )
+        assertTrue(
+            "60s $sampleRate Hz stereo resample took ${elapsedMs}ms (budget: <${maxElapsedMs}ms)",
+            elapsedMs < maxElapsedMs,
+        )
+
+        // Verify steady-state 1 kHz tone fidelity AND 18 kHz ultrasonic rejection across start, middle, and end
+        // (proving continuous phase over the full 60-second window without drift).
+        val amp = 0.5 * (30_000.0 / 32_768.0)
+        for (checkStart in intArrayOf(500, 480_000, 955_000)) {
+            var sumSqErr = 0.0
+            val span = 2_000
+            for (i in checkStart until checkStart + span) {
+                val expected = (amp * sin(2.0 * PI * 1_000.0 * i / 16_000.0)).toFloat()
+                val diff = outBuf[i] - expected
+                sumSqErr += diff * diff
+            }
+            val rmsErr = sqrt(sumSqErr / span)
+            assertTrue(
+                "$sampleRate Hz RMS error at sample $checkStart too high ($rmsErr); phase drift or aliasing!",
+                rmsErr < 0.015,
+            )
+        }
+    }
 }
