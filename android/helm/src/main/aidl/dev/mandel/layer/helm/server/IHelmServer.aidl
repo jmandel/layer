@@ -33,6 +33,8 @@ interface IHelmServer {
     void seen(int screen, in String[] lines, in int[] boxes);
     /** Every element on the screen as the app describes it, as JSON. Each keeps its ref for act. */
     ParcelFileDescriptor nodes(int screen);
+    /** see, without waiting for it to load. */
+    String reread(int screen);
     /** The owner's own screen, for "do something with this". Never includes Helm. */
     String seeOwner();
     Bitmap picture(int screen, int maxSide);

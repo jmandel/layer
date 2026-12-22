@@ -413,10 +413,11 @@ class Agent(private val app: Context) {
         val over = CompletableDeferred<Unit>()
         val one = Mutex()
         @Volatile var usedAt = SystemClock.elapsedRealtime()
+        var trial = ""
     }
 
     /** Opens a chat for a guest: what it's told, and the tools it gets. */
-    suspend fun admit(text: String, name: String, off: Set<Tools.Group>): JSONObject {
+    suspend fun admit(text: String, name: String, off: Set<Tools.Group>, trial: String = ""): JSONObject {
         val server = (if (Phone.connect(app)) Phone.server.value else null) ?: return JSONObject().put("error", "phone control is off")
         linux.refresh()
         findFunctions(server)
@@ -424,7 +425,7 @@ class Agent(private val app: Context) {
         val c = Chat(id, text.lineSequence().first().take(60), model = ModelChoice(name), updatedAt = System.currentTimeMillis(), off = off)
         _list.update { listOf(c) + it.orEmpty() }
         edit(id) { it.with(Entry(parent = null, kind = Entry.Kind.OWNER, text = text)) }
-        val g = Guest()
+        val g = Guest().also { it.trial = trial }
         guests[id] = g
         start(id) { while (withTimeoutOrNull(30_000) { g.over.await() } == null) if (SystemClock.elapsedRealtime() - g.usedAt > GUEST_IDLE_MS) throw IllegalStateException("$name went away.") }
         val tools = JSONArray()
@@ -730,9 +731,9 @@ class Agent(private val app: Context) {
             tool(id, e.id) { it.copy(output = printed.takeLast(LIVE_TAIL)) }
         }
         val screen = _runs.value[id]?.screen?.takeIf { desk.usedScreen } ?: return said.ifEmpty { "(It printed nothing.)" }
-        val now = see(server, screen)
+        val now = see(id, server, screen)
         // Nothing but what could be read off it: the picture says more.
-        if (now.lines().none { it.startsWith("[") } && chat(id)?.entry(e.id)?.tool?.picture != true) server.picture(screen, 1400)?.let { b ->
+        if ((now.lines().none { it.startsWith("[") } || (photos(id) && server.unsaid(screen))) && chat(id)?.entry(e.id)?.tool?.picture != true) server.picture(screen, 1400)?.let { b ->
             change(id) { it.copy(pictureScale = it.shape.height.toFloat() / b.height) }
             show(e.id, b)
         }
@@ -788,8 +789,8 @@ class Agent(private val app: Context) {
             else -> {
                 val s = existing(id, server) ?: return "error: nothing is open on your screen; use ui.open"
                 when (what) {
-                    "see" -> see(server, s).also { desk.saw = it }
-                    "nodes" -> { sight.fill(server, s); ParcelFileDescriptor.AutoCloseInputStream(server.nodes(s)).use { String(it.readAllBytes()) } }
+                    "see" -> see(id, server, s).also { desk.saw = it }
+                    "nodes" -> { if (!photos(id)) sight.fill(server, s); ParcelFileDescriptor.AutoCloseInputStream(server.nodes(s)).use { String(it.readAllBytes()) } }
                     "act" -> server.act(s, a.optInt("ref"), a.optString("action"), a.optString("arg")).let { if (it == "end") it else ok(it) }
                     "item" -> server.item(s, a.optInt("item"))
                     "again" -> server.again(s, a.optInt("ref"))
@@ -824,10 +825,13 @@ class Agent(private val app: Context) {
 
     private val sight = Sight()
 
+    /** On trial: a picture for what apps leave unsaid, in place of reading it off one. */
+    private fun photos(id: String) = guests[id]?.trial == "photos"
+
     /** The screen as text, once loaded, with what apps only draw read off the picture. */
-    private suspend fun see(server: IHelmServer, screen: Int): String {
+    private suspend fun see(id: String, server: IHelmServer, screen: Int): String {
         val now = server.see(screen)
-        return if (sight.fill(server, screen)) server.see(screen) else now
+        return if (!photos(id) && sight.fill(server, screen)) server.reread(screen) else now
     }
 
     private fun quoted(s: String) = "'" + s.replace("'", "'\\''") + "'"
@@ -867,7 +871,6 @@ class Agent(private val app: Context) {
             Regex("^[a-z][a-z0-9+.-]*:.*", RegexOption.DOT_MATCHES_ALL).matches(target) -> {
                 if (action.isEmpty()) action = Intent.ACTION_VIEW
                 args += listOf("-d", target)
-                a.optString("type").takeIf { it.isNotEmpty() }?.let { args += listOf("-t", it) }
             }
             Regex("^[\\w.]+/[\\w.$]+$").matches(target) -> { pkg = target.substringBefore('/'); args += listOf("-n", target) }
             Regex("^\\w+(\\.\\w+)*\\.[A-Z0-9_]{3,}$").matches(target) -> action = target
@@ -878,6 +881,7 @@ class Agent(private val app: Context) {
             }
         }
         if (action.isNotEmpty()) args.addAll(0, listOf("-a", action))
+        if ("-t" !in args) a.optString("type").takeIf { it.isNotEmpty() }?.let { args += listOf("-t", it) }
         if (named != null && "-n" !in args && "-p" !in args) args += listOf("-p", pkg!!)
         a.optJSONObject("extras")?.let { x ->
             for (k in x.keys()) when (val v = x.get(k)) {

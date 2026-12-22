@@ -55,7 +55,7 @@ import java.util.concurrent.TimeUnit;
  */
 @SuppressLint({"PrivateApi", "SoonBlockedPrivateApi", "BlockedPrivateApi"})
 public final class HelmServer extends IHelmServer.Stub {
-    public static final int VERSION = 11;
+    public static final int VERSION = 13;
     public static final int PORT = 28417;
     static final String PKG = "dev.mandel.layer.helm";
     static final String AUTHORITY = PKG + ".server";
@@ -341,8 +341,14 @@ public final class HelmServer extends IHelmServer.Stub {
             cmd.addAll(List.of(intent));
             String out = exec(cmd, null, 15_000);
             if (out.contains("Error") || out.contains("Exception")) return "error: " + clip(out, 400);
+            java.util.regex.Matcher m = java.util.regex.Pattern.compile("(?m)^Activity: ([\\w.]+)/").matcher(out);
+            String arrived = arrived(s, m.find() ? m.group(1) : pkg);
+            if (arrived != null) {
+                System.err.println("open " + String.join(" ", intent) + ": " + arrived + "\n" + out);
+                return "error: it was started, but didn't come up on your screen; try again";
+            }
             drawn(s);
-            settle(s, 4000);
+            settle(s, 1000); // whoever reads it next waits for the rest
             trackTasks(s);
             return "opened";
         } catch (Exception e) {
@@ -397,6 +403,29 @@ public final class HelmServer extends IHelmServer.Stub {
     }
 
     /** Waits for something to be drawn on a screen that's just been given an app. */
+    /**
+     * Makes sure an app just started is on this screen. One that was open before
+     * can stay on the display it was on; then it's brought over, unless the
+     * owner is looking at it. Null once it's here, or why not.
+     */
+    private String arrived(Screen s, String pkg) throws Exception {
+        for (int i = 0; i < 25; i++) {
+            for (Object t : rootTasks(s.id)) {
+                android.content.ComponentName top = (android.content.ComponentName) field(t, "topActivity");
+                if (top != null && (pkg == null || pkg.equals(top.getPackageName()) || (Boolean) field(t, "visible"))) return null;
+            }
+            if (i == 5 || i == 15) for (Object t : rootTasks(0)) {
+                android.content.ComponentName base = (android.content.ComponentName) field(t, "baseActivity");
+                if (pkg == null || base == null || !pkg.equals(base.getPackageName()) || (Boolean) field(t, "visible")) continue;
+                System.err.println("bringing over " + pkg);
+                tasks.getClass().getMethod("moveRootTaskToDisplay", int.class, int.class).invoke(tasks, (Integer) field(t, "taskId"), s.id);
+                break;
+            }
+            SystemClock.sleep(200);
+        }
+        return pkg + " isn't on display " + s.id;
+    }
+
     private static void drawn(Screen s) {
         for (int i = 0; i < 40; i++) {
             synchronized (s) { if (s.last != null) return; }
@@ -535,11 +564,22 @@ public final class HelmServer extends IHelmServer.Stub {
         }
     }
 
+    @Override public String reread(int id) {
+        Screen s = screen(id);
+        return act(() -> {
+            List<AccessibilityNodeInfo> items = new ArrayList<>();
+            String text = read(id, items);
+            s.items = items;
+            return text.isEmpty() ? "(nothing readable; use look)" : text;
+        });
+    }
+
     @Override public String see(int id) {
         Screen s = screen(id);
         long me = Binder.clearCallingIdentity();
         try {
-            settle(s, 1500);
+            // Something always moves in some apps, so it's the words that have to be still.
+            settle(s, 500);
             List<AccessibilityNodeInfo> items = new ArrayList<>();
             String text = "";
             // Loaded means: it says something, and has stopped changing. Up to a limit, since some things never stop.
@@ -1031,6 +1071,10 @@ public final class HelmServer extends IHelmServer.Stub {
 
     private String act(Screen s, Act a) {
         s.seen = new String[0];
+        return act(a);
+    }
+
+    private String act(Act a) {
         long me = Binder.clearCallingIdentity();
         try {
             return a.run();
@@ -1054,12 +1098,12 @@ public final class HelmServer extends IHelmServer.Stub {
 
     @Override public String item(int id, int item) {
         Screen s = screen(id);
-        return act(s, () -> one(s, item(s, item)));
+        return act(() -> one(s, item(s, item)));
     }
 
     @Override public String again(int id, int ref) {
         Screen s = screen(id);
-        return act(s, () -> {
+        return act(() -> {
             AccessibilityNodeInfo n = s.kept(ref);
             return n == null || !n.refresh() ? "error: that's gone; read the screen again" : one(s, n);
         });
