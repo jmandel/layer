@@ -303,6 +303,8 @@ class TasteInference(
                     error = InferenceError(InferenceErrorCode.INTERRUPTED, "Request cancelled.")
                 }
                 is InferenceEvent.Queued, is InferenceEvent.Progress -> Unit
+                // Only conversations with tools have these.
+                is InferenceEvent.Thinking, is InferenceEvent.ToolDelta, is InferenceEvent.ToolCall, is InferenceEvent.Carry -> Unit
             }
         }
 
