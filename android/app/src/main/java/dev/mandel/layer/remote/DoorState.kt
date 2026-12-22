@@ -184,6 +184,14 @@ object DoorStateMachine {
         )
     }
 
+    /** For saving: when an open door closes, [UNTIL_STOPPED], or 0 while it's closed. */
+    fun openUntil(s: DoorSnapshot): Long = if (!s.doorOpen) 0L else if (s.expiresAtMs <= 0L) UNTIL_STOPPED else s.expiresAtMs
+
+    const val UNTIL_STOPPED = -1L
+
+    /** Whether a door that was open until [until] should still be. */
+    fun mayResume(until: Long, nowMs: Long): Boolean = until == UNTIL_STOPPED || until > nowMs
+
     /** Computes expiry epoch ms for a newly opened door (0 = manual / until stopped). */
     fun computeExpiryMs(nowMs: Long, duration: DoorDuration): Long {
         val ms = duration.durationMs ?: return 0L

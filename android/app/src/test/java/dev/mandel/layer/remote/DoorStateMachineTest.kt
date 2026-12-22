@@ -12,6 +12,16 @@ import java.io.IOException
 
 class DoorStateMachineTest {
     @Test
+    fun anUpdateReopensOnlyWhatWasOpenAndOnlyUntilThen() {
+        val open = DoorSnapshot(doorOpen = true, expiresAtMs = 5_000L)
+        assertEquals(5_000L, DoorStateMachine.openUntil(open))
+        assertTrue(DoorStateMachine.mayResume(5_000L, 4_000L))
+        assertFalse(DoorStateMachine.mayResume(5_000L, 5_000L))
+        assertFalse(DoorStateMachine.mayResume(DoorStateMachine.openUntil(open.copy(doorOpen = false)), 0L))
+        assertTrue(DoorStateMachine.mayResume(DoorStateMachine.openUntil(open.copy(expiresAtMs = 0L)), 9_000L))
+    }
+
+    @Test
     fun expiryCalculationAndChecks() {
         val now = 1_700_000_000_000L
         assertEquals(now + 30 * 60_000L, DoorStateMachine.computeExpiryMs(now, DoorDuration.MIN_30))

@@ -210,6 +210,7 @@ func (l *Layer) syncCheckpoints() error {
 
 func (l *Layer) adopt(p string, covers map[string]int) {
 	l.unsaved += saveEvery // a checkpoint takes as long as many segments
+	l.newlyRead++
 	l.ckpts[p] = covers
 	for d, n := range covers {
 		if n > l.covered[d] {

@@ -8,8 +8,10 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"time"
 )
 
 // Verified state. Decrypting a segment and checking its two signatures is
@@ -66,12 +68,19 @@ func OpenVerified(dev *Device, store Store, pinnedID, file string) (*Layer, erro
 	if err := l.syncRoster(); err != nil {
 		return nil, err
 	}
-	l.loadVerified()
+	start := time.Now()
+	saved := l.loadVerified()
+	loaded := time.Now()
 	if err := l.Sync(); err != nil {
 		return nil, err
 	}
+	l.opened = fmt.Sprintf("saved state %s in %d ms, then read %d in %d ms",
+		saved, loaded.Sub(start).Milliseconds(), l.newlyRead, time.Since(loaded).Milliseconds())
 	return l, nil
 }
+
+// Opened says how OpenVerified got its state, for the log.
+func (l *Layer) Opened() string { return l.opened }
 
 func (l *Layer) verifiedKey() (cipher.AEAD, error) {
 	key, err := hkdf.Key(sha256.New, l.dev.ed.Seed(), nil, "personal-layer/v1 verified state "+l.dev.ID()+" "+l.pinned, 32)
@@ -85,11 +94,19 @@ func (l *Layer) verifiedKey() (cipher.AEAD, error) {
 	return cipher.NewGCM(b)
 }
 
-// loadVerified takes up the saved state if it stands for the current roster.
-func (l *Layer) loadVerified() {
+// loadVerified takes up the saved state if it stands for the current roster,
+// and says whether it could.
+func (l *Layer) loadVerified() string {
 	v, err := l.readVerified()
-	if err != nil || v.Version != verifiedVersion || v.Roster != l.roster.Version {
-		return
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return "missing"
+	case err != nil:
+		return "unusable (" + err.Error() + ")"
+	case v.Version != verifiedVersion:
+		return "of another version"
+	case v.Roster != l.roster.Version:
+		return fmt.Sprintf("for roster %d, now %d", v.Roster, l.roster.Version)
 	}
 	st := newState()
 	for coll, recs := range v.Colls {
@@ -126,6 +143,7 @@ func (l *Layer) loadVerified() {
 		l.dropped = v.Dropped
 	}
 	l.ckptSeq, l.ownSeq = v.CkptSeq, v.OwnSeq
+	return "used"
 }
 
 func (l *Layer) readVerified() (*verifiedState, error) {

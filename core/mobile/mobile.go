@@ -121,6 +121,9 @@ func OpenNode(home string, secret []byte, pinned string, peersCSV string) (*Node
 	return &Node{l: l, lastOK: map[string]int64{}}, nil
 }
 
+// Opened says how the state was got when opening: saved, or read again and why.
+func (n *Node) Opened() string { return n.l.Opened() }
+
 // Set writes fields (a JSON object) of a record.
 func (n *Node) Set(coll, id, fieldsJSON string) error {
 	var fields map[string]json.RawMessage

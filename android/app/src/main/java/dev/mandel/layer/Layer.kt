@@ -94,7 +94,7 @@ object Layer {
         val unlocked = android.os.SystemClock.elapsedRealtime()
         return Mobile.openNode(home, key, pinned, peers).also {
             node = it
-            Log.i(TAG, "store open: key ${unlocked - t} ms, read ${android.os.SystemClock.elapsedRealtime() - unlocked} ms")
+            Log.i(TAG, "store open: key ${unlocked - t} ms, read ${android.os.SystemClock.elapsedRealtime() - unlocked} ms (${it.opened()})")
         }
     }
 

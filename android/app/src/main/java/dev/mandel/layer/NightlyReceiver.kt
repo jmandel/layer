@@ -156,6 +156,10 @@ class NightlyReceiver : BroadcastReceiver() {
                 Nightly.cancelLegacyAlarm(ctx)
                 if (Layer.hasDevice && Layer.joined) Nightly.schedule(ctx)
             }
+            Intent.ACTION_MY_PACKAGE_REPLACED -> {
+                val pending = goAsync()
+                dev.mandel.layer.remote.RemoteDoorController.resumeAfterUpdate(ctx) { pending.finish() }
+            }
             // "Sync with woodear now", e.g. over adb or from an automation app.
             SYNC_ACTION -> if (Layer.joined) {
                 val pending = goAsync()

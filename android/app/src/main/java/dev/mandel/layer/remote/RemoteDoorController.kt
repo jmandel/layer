@@ -5,6 +5,12 @@ import android.content.Context
 import android.service.quicksettings.TileService
 import dev.mandel.layer.Layer
 import dev.mandel.layer.remote.adb.Mdns
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -19,6 +25,7 @@ import java.util.concurrent.Executors
 object RemoteDoorController {
     private const val PREFS = "remote_door"
     private const val KEY_DURATION = "selected_duration"
+    private const val KEY_OPEN_UNTIL = "open_until"
 
     // Dedicated executors so a slow status ping never blocks an explicit pair/start/stop action.
     private val statusIo = Executors.newSingleThreadExecutor { r -> Thread(r, "remote-door-status") }
@@ -27,12 +34,20 @@ object RemoteDoorController {
     val state: StateFlow<DoorSnapshot> = _state.asStateFlow()
 
     @Volatile private var initialized = false
+    @Volatile private var openWhenKilled = 0L
+    private val openUntilIo = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
 
     fun init(ctx: Context) {
         val app = ctx.applicationContext
         Layer.init(app)
         if (!initialized) {
             initialized = true
+            val prefs = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            // Still there only if the last process ended with access on. Good for one use, after an update.
+            openWhenKilled = prefs.getLong(KEY_OPEN_UNTIL, 0L)
+            openUntilIo.launch {
+                state.map { DoorStateMachine.openUntil(it) }.distinctUntilChanged().collect { prefs.edit().putLong(KEY_OPEN_UNTIL, it).commit() }
+            }
             val savedDur = DoorDuration.fromId(
                 app.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEY_DURATION, null),
             )
@@ -281,6 +296,27 @@ object RemoteDoorController {
                 }
                 requestTileSync(app)
                 onResult(false)
+            }
+        }
+    }
+
+    /**
+     * An update of Layer ends its process, and with it the owner's open door.
+     * Opens it again until the time they had chosen, never later.
+     */
+    fun resumeAfterUpdate(ctx: Context, onDone: () -> Unit) {
+        init(ctx)
+        val app = ctx.applicationContext
+        val until = openWhenKilled
+        openWhenKilled = 0L
+        if (!DoorStateMachine.mayResume(until, System.currentTimeMillis())) return onDone()
+        refreshHelperStatus(app) {
+            enableDoor(app) { opened ->
+                if (opened && until > 0L) {
+                    _state.update { if (it.doorOpen) it.copy(expiresAtMs = until) else it }
+                    RemoteDoorService.updateDuration(app, _state.value.duration)
+                }
+                onDone()
             }
         }
     }

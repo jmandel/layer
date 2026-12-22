@@ -42,6 +42,8 @@ type Layer struct {
 	pending []Op
 
 	verifiedFile string // verified.go; "" keeps nothing
+	opened       string // how OpenVerified got its state
+	newlyRead    int    // segments and checkpoints read since opening
 	unsaved      int    // segments and checkpoints read or written since it was saved
 
 	// Rejected collects segments that failed verification (tampering, a
@@ -448,6 +450,7 @@ func (l *Layer) changeRoster(edit func(*Roster) error, snapshot bool) error {
 
 func (l *Layer) markApplied(device string, seq int) {
 	l.unsaved++
+	l.newlyRead++
 	if l.applied == nil {
 		l.applied = map[string]map[int]bool{}
 	}
@@ -459,6 +462,7 @@ func (l *Layer) markApplied(device string, seq int) {
 
 func (l *Layer) markUnreadable(device string, seq int) {
 	l.unsaved++
+	l.newlyRead++
 	if l.unreadable == nil {
 		l.unreadable = map[string]map[int]bool{}
 	}
