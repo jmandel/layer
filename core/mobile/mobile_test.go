@@ -100,8 +100,10 @@ func TestSyncPeersDoesNotBlockLocalOps(t *testing.T) {
 	}
 
 	// 4. While SyncPeers is in flight over the slow network, hammer local
-	// reads and writes concurrently and assert every single call finishes < 50 ms.
-	const maxLocalLatency = 50 * time.Millisecond
+	// reads and writes concurrently. A call that waited for the network would
+	// take about the 500 ms each request stalls; half that leaves room for a
+	// slow disk, since Flush syncs its file.
+	const maxLocalLatency = 250 * time.Millisecond
 	var wg sync.WaitGroup
 	errCh := make(chan error, 32)
 
