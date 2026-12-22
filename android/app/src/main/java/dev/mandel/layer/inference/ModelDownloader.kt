@@ -22,8 +22,11 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import org.apache.commons.compress.archivers.tar.TarArchiveInputStream
+import org.apache.commons.compress.compressors.bzip2.BZip2CompressorInputStream
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.BufferedInputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -92,7 +95,8 @@ class ModelDownloader(
         val gen = nextGeneration(modelId)
         val existingBytes = currentStagedBytes(appContext, spec)
         val safetyHeadroom = if (spec.isMultiFile) 256L * 1024L * 1024L else 128L * 1024L * 1024L
-        val neededBytes = (spec.expectedBytes - existingBytes).coerceAtLeast(0L) + safetyHeadroom
+        val extractionOverhead = pendingExtractionBytes(appContext, spec)
+        val neededBytes = (spec.expectedBytes - existingBytes).coerceAtLeast(0L) + extractionOverhead + safetyHeadroom
         val availBytes = availableStorageBytes(appContext)
         if (availBytes < neededBytes) {
             publishIfCurrent(
@@ -500,7 +504,8 @@ class ModelDownloader(
 
                     val existingBytes = currentStagedBytes(appContext, spec)
                     val safetyHeadroom = if (spec.isMultiFile) 256L * 1024L * 1024L else 128L * 1024L * 1024L
-                    val neededBytes = (spec.expectedBytes - existingBytes).coerceAtLeast(0L) + safetyHeadroom
+                    val extractionOverhead = pendingExtractionBytes(appContext, spec)
+                    val neededBytes = (spec.expectedBytes - existingBytes).coerceAtLeast(0L) + extractionOverhead + safetyHeadroom
                     val availBytes = availableStorageBytes(appContext)
                     if (availBytes < neededBytes) {
                         publishIfCurrent(
@@ -598,7 +603,8 @@ class ModelDownloader(
 
             for (asset in spec.assets) {
                 val doneFile = File(staging, asset.fileName)
-                if (doneFile.exists() && doneFile.length() == asset.sizeBytes) {
+                val alreadyExtracted = isArchiveExtractedInStaging(staging, asset)
+                if (alreadyExtracted || (doneFile.exists() && doneFile.length() == asset.sizeBytes)) {
                     completedPriorBytes += asset.sizeBytes
                 }
             }
@@ -606,7 +612,9 @@ class ModelDownloader(
             for (asset in spec.assets) {
                 currentCoroutineContext().ensureActive()
                 val doneFile = File(staging, asset.fileName)
-                if (doneFile.exists() && doneFile.length() == asset.sizeBytes) {
+                if (isArchiveExtractedInStaging(staging, asset) ||
+                    (doneFile.exists() && doneFile.length() == asset.sizeBytes)
+                ) {
                     continue
                 }
                 if (doneFile.exists()) doneFile.delete()
@@ -656,11 +664,21 @@ class ModelDownloader(
                 onProgressRecord(rec)
             }
 
+            val verifyTotalBytes = spec.assets.sumOf { asset ->
+                if (asset.isTarBz2Archive) {
+                    val archiveFile = File(staging, asset.fileName)
+                    val membersBytes = asset.archiveMembers.sumOf { it.sizeBytes }
+                    if (archiveFile.exists()) asset.sizeBytes + membersBytes else membersBytes
+                } else {
+                    asset.sizeBytes
+                }
+            }.coerceAtLeast(1L)
+
             val verifyStart = ModelDownloadRecord(
                 modelId = spec.id,
                 status = STATUS_VERIFYING,
                 bytesDownloaded = 0L,
-                totalBytes = spec.expectedBytes,
+                totalBytes = verifyTotalBytes,
                 etag = null,
                 error = null,
                 updatedAtMs = System.currentTimeMillis(),
@@ -670,33 +688,74 @@ class ModelDownloader(
 
             var verifiedAggregate = 0L
             var lastEmitMs = 0L
+            fun emitVerifyDelta(delta: Long) {
+                verifiedAggregate += delta
+                val now = System.currentTimeMillis()
+                if (now - lastEmitMs >= 250L || verifiedAggregate >= verifyTotalBytes) {
+                    lastEmitMs = now
+                    val rec = ModelDownloadRecord(
+                        modelId = spec.id,
+                        status = STATUS_VERIFYING,
+                        bytesDownloaded = verifiedAggregate.coerceAtMost(verifyTotalBytes),
+                        totalBytes = verifyTotalBytes,
+                        etag = null,
+                        error = null,
+                        updatedAtMs = now,
+                    )
+                    publishIfCurrent(store, gen, rec)
+                    onProgressRecord(rec)
+                }
+            }
+
             for (asset in spec.assets) {
                 currentCoroutineContext().ensureActive()
-                val stagedFile = File(staging, asset.fileName)
-                if (!stagedFile.exists() || stagedFile.length() != asset.sizeBytes) {
-                    throw IllegalStateException("Missing or truncated file ${asset.fileName}.")
-                }
-                val actualSha = computeSha256(stagedFile) { delta ->
-                    verifiedAggregate += delta
-                    val now = System.currentTimeMillis()
-                    if (now - lastEmitMs >= 250L || verifiedAggregate >= spec.expectedBytes) {
-                        lastEmitMs = now
-                        val rec = ModelDownloadRecord(
-                            modelId = spec.id,
-                            status = STATUS_VERIFYING,
-                            bytesDownloaded = verifiedAggregate.coerceAtMost(spec.expectedBytes),
-                            totalBytes = spec.expectedBytes,
-                            etag = null,
-                            error = null,
-                            updatedAtMs = now,
+                if (asset.isTarBz2Archive) {
+                    val archiveFile = File(staging, asset.fileName)
+                    if (archiveFile.exists()) {
+                        if (archiveFile.length() != asset.sizeBytes) {
+                            archiveFile.delete()
+                            throw IllegalStateException("Missing or truncated archive ${asset.fileName}.")
+                        }
+                        val archiveSha = computeSha256(archiveFile, ::emitVerifyDelta)
+                        if (!archiveSha.equals(asset.sha256, ignoreCase = true)) {
+                            archiveFile.delete()
+                            throw IllegalStateException("Checksum mismatch on ${asset.fileName} — please retry.")
+                        }
+                        extractPinnedTarBz2(
+                            archiveFile = archiveFile,
+                            targetDir = staging,
+                            members = asset.archiveMembers,
+                            onBytesExtracted = ::emitVerifyDelta,
                         )
-                        publishIfCurrent(store, gen, rec)
-                        onProgressRecord(rec)
+                        // Remove archive temp file immediately after verified extraction.
+                        runCatching { archiveFile.delete() }
+                    } else {
+                        // Archive was already extracted & deleted on a prior interrupted verify attempt:
+                        // verify every pinned extracted member file before committing.
+                        for (member in asset.archiveMembers) {
+                            currentCoroutineContext().ensureActive()
+                            val extracted = File(staging, member.fileName)
+                            if (!extracted.exists() || extracted.length() != member.sizeBytes) {
+                                extracted.delete()
+                                throw IllegalStateException("Missing or truncated extracted file ${member.fileName}.")
+                            }
+                            val actualSha = computeSha256(extracted, ::emitVerifyDelta)
+                            if (!actualSha.equals(member.sha256, ignoreCase = true)) {
+                                extracted.delete()
+                                throw IllegalStateException("Checksum mismatch on ${member.fileName} — please retry.")
+                            }
+                        }
                     }
-                }
-                if (!actualSha.equals(asset.sha256, ignoreCase = true)) {
-                    stagedFile.delete()
-                    throw IllegalStateException("Checksum mismatch on ${asset.fileName} — please retry.")
+                } else {
+                    val stagedFile = File(staging, asset.fileName)
+                    if (!stagedFile.exists() || stagedFile.length() != asset.sizeBytes) {
+                        throw IllegalStateException("Missing or truncated file ${asset.fileName}.")
+                    }
+                    val actualSha = computeSha256(stagedFile, ::emitVerifyDelta)
+                    if (!actualSha.equals(asset.sha256, ignoreCase = true)) {
+                        stagedFile.delete()
+                        throw IllegalStateException("Checksum mismatch on ${asset.fileName} — please retry.")
+                    }
                 }
             }
 
@@ -704,11 +763,11 @@ class ModelDownloader(
             val manifestJson = JSONObject()
                 .put("modelId", spec.id)
                 .put("revision", spec.revision)
-                .put("totalBytes", spec.expectedBytes)
+                .put("totalBytes", spec.installedAssets.sumOf { it.sizeBytes })
                 .put(
                     "assets",
                     JSONArray().apply {
-                        for (a in spec.assets) {
+                        for (a in spec.installedAssets) {
                             put(
                                 JSONObject()
                                     .put("fileName", a.fileName)
@@ -762,11 +821,35 @@ class ModelDownloader(
             onProgressRecord(readyRec)
         }
 
+        private fun isArchiveExtractedInStaging(staging: File, asset: ModelAsset): Boolean {
+            if (!asset.isTarBz2Archive) return false
+            return asset.archiveMembers.all { m ->
+                val f = File(staging, m.fileName)
+                f.exists() && f.length() == m.sizeBytes
+            }
+        }
+
+        private fun pendingExtractionBytes(appContext: Context, spec: LocalModelSpec): Long {
+            if (!spec.isMultiFile) return 0L
+            val staging = ModelCatalog.stagingDir(appContext, spec.id)
+            var overhead = 0L
+            for (asset in spec.assets) {
+                if (asset.isTarBz2Archive && !isArchiveExtractedInStaging(staging, asset)) {
+                    overhead += asset.archiveMembers.sumOf { it.sizeBytes }
+                }
+            }
+            return overhead
+        }
+
         private fun stagedBytesFor(appContext: Context, spec: LocalModelSpec): Long {
             val staging = ModelCatalog.stagingDir(appContext, spec.id)
             if (!staging.exists()) return 0L
             var total = 0L
             for (asset in spec.assets) {
+                if (isArchiveExtractedInStaging(staging, asset)) {
+                    total += asset.sizeBytes
+                    continue
+                }
                 val done = File(staging, asset.fileName)
                 val part = File(staging, "${asset.fileName}.part")
                 total += when {
@@ -776,6 +859,139 @@ class ModelDownloader(
                 }
             }
             return total
+        }
+
+        /**
+         * Safely extracts ONLY the pinned [members] from a verified `.tar.bz2` [archiveFile] into
+         * [targetDir], rejecting any path traversal (`..`, absolute paths, backslashes, NUL bytes),
+         * non-regular member targets (symlinks/hardlinks), oversized entries, or SHA-256 mismatches.
+         */
+        internal suspend fun extractPinnedTarBz2(
+            archiveFile: File,
+            targetDir: File,
+            members: List<ArchiveMember>,
+            onBytesExtracted: (Long) -> Unit = {},
+        ) {
+            require(members.isNotEmpty()) { "Pinned archive member list must not be empty." }
+            targetDir.mkdirs()
+            val canonicalTargetDir = targetDir.canonicalFile
+
+            val membersByPath = LinkedHashMap<String, ArchiveMember>(members.size)
+            for (m in members) {
+                validateSafePlainFileName(m.fileName)
+                val normPath = normalizeAndValidateArchivePath(m.archivePath)
+                membersByPath[normPath] = m
+            }
+
+            val extracted = HashSet<String>(members.size)
+            val buf = ByteArray(128 * 1024)
+
+            FileInputStream(archiveFile).use { fis ->
+                BufferedInputStream(fis, 128 * 1024).use { bis ->
+                    BZip2CompressorInputStream(bis, true).use { bzis ->
+                        TarArchiveInputStream(bzis).use { tis ->
+                            while (currentCoroutineContext().isActive) {
+                                currentCoroutineContext().ensureActive()
+                                val entry = tis.nextEntry ?: break
+                                val normName = normalizeAndValidateArchivePath(entry.name)
+
+                                val member = membersByPath[normName] ?: continue
+
+                                if (entry.isDirectory || entry.isSymbolicLink || entry.isLink || !entry.isFile) {
+                                    throw SecurityException("Pinned archive member '${entry.name}' is not a regular file.")
+                                }
+                                if (!extracted.add(member.fileName)) {
+                                    throw SecurityException("Duplicate pinned archive member '${member.archivePath}'.")
+                                }
+
+                                val destFile = File(canonicalTargetDir, member.fileName)
+                                val canonicalDest = destFile.canonicalFile
+                                if (canonicalDest.parentFile != canonicalTargetDir) {
+                                    throw SecurityException("Archive destination escapes target directory: ${member.fileName}")
+                                }
+                                val tmpFile = File(canonicalTargetDir, "${member.fileName}.extracting")
+                                if (tmpFile.exists()) tmpFile.delete()
+
+                                val digest = MessageDigest.getInstance("SHA-256")
+                                var written = 0L
+                                try {
+                                    FileOutputStream(tmpFile).use { out ->
+                                        while (currentCoroutineContext().isActive) {
+                                            currentCoroutineContext().ensureActive()
+                                            val n = tis.read(buf)
+                                            if (n < 0) break
+                                            written += n
+                                            if (written > member.sizeBytes) {
+                                                throw IllegalStateException(
+                                                    "Extracted file ${member.fileName} exceeded expected size (${member.sizeBytes} bytes).",
+                                                )
+                                            }
+                                            out.write(buf, 0, n)
+                                            digest.update(buf, 0, n)
+                                            onBytesExtracted(n.toLong())
+                                        }
+                                        out.flush()
+                                    }
+                                    currentCoroutineContext().ensureActive()
+                                    if (written != member.sizeBytes) {
+                                        throw IllegalStateException(
+                                            "Extracted file ${member.fileName} size mismatch (expected ${member.sizeBytes}, got $written).",
+                                        )
+                                    }
+                                    val actualSha = digest.digest().joinToString("") { "%02x".format(it) }
+                                    if (!actualSha.equals(member.sha256, ignoreCase = true)) {
+                                        throw IllegalStateException("Checksum mismatch on extracted ${member.fileName} — please retry.")
+                                    }
+                                    if (destFile.exists()) destFile.delete()
+                                    if (!tmpFile.renameTo(destFile)) {
+                                        throw IllegalStateException("Couldn't finalize extracted ${member.fileName}.")
+                                    }
+                                } catch (t: Throwable) {
+                                    runCatching { tmpFile.delete() }
+                                    runCatching { destFile.delete() }
+                                    throw t
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            val missing = members.filter { it.fileName !in extracted }
+            if (missing.isNotEmpty()) {
+                throw IllegalStateException("Archive missing required file(s): ${missing.joinToString { it.fileName }}.")
+            }
+        }
+
+        private fun validateSafePlainFileName(name: String) {
+            if (name.isBlank() ||
+                name == "." ||
+                name == ".." ||
+                name.contains('/') ||
+                name.contains('\\') ||
+                name.contains('\u0000')
+            ) {
+                throw SecurityException("Unsafe target filename: $name")
+            }
+        }
+
+        private fun normalizeAndValidateArchivePath(rawPath: String): String {
+            if (rawPath.contains('\u0000') || rawPath.contains('\\') || rawPath.startsWith("/")) {
+                throw SecurityException("Unsafe archive entry path: $rawPath")
+            }
+            var norm = rawPath
+            while (norm.startsWith("./")) {
+                norm = norm.removePrefix("./")
+            }
+            norm = norm.trimEnd('/')
+            if (norm.isEmpty()) return ""
+            val segments = norm.split('/')
+            for (seg in segments) {
+                if (seg == "..") {
+                    throw SecurityException("Unsafe path traversal entry in archive: $rawPath")
+                }
+            }
+            return segments.filter { it.isNotEmpty() && it != "." }.joinToString("/")
         }
 
         private fun loadStagedEtags(raw: String?): MutableMap<String, String> {

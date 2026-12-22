@@ -47,6 +47,13 @@
 -dontwarn com.google.ai.edge.litert.**
 -dontwarn com.google.gson.**
 
+# MediaPipe Tasks Audio (AudioTranscriber) & Core (BaseOptions, Delegate, NpuOptions, CpuOptions, AutoValue).
+# libmediapipe_tasks_audio_jni.so looks up AudioTranscriberResult and Segment via FindClass/GetStaticMethodID.
+-keep class com.google.mediapipe.tasks.audio.audiotranscriber.** { *; }
+-keep class com.google.mediapipe.tasks.core.** { *; }
+-keep class com.google.mediapipe.framework.** { *; }
+-dontwarn com.google.mediapipe.**
+
 # OkHttp optional platform TLS providers not present on Android.
 -dontwarn org.conscrypt.**
 -dontwarn org.bouncycastle.**
@@ -56,3 +63,11 @@
 # Sherpa-ONNX JNI bridge (sherpa-onnx-2.0.4.aar) — native libsherpa-onnx-jni.so accesses classes via JNI.
 -keep class com.k2fsa.sherpa.onnx.** { *; }
 -dontwarn com.k2fsa.sherpa.onnx.**
+
+# Apache Commons Compress optional third-party codec bridges (we only use pure-Java Tar + BZip2).
+-dontwarn org.brotli.dec.**
+-dontwarn org.tukaani.xz.**
+-dontwarn com.github.luben.zstd.**
+-dontwarn org.objectweb.asm.**
+-dontwarn org.apache.commons.codec.**
+-dontwarn org.apache.commons.io.**

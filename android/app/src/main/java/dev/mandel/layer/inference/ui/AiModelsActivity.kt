@@ -87,6 +87,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
@@ -102,6 +104,7 @@ import androidx.lifecycle.lifecycleScope
 import dev.mandel.layer.R
 import dev.mandel.layer.client.inference.CostSource
 import dev.mandel.layer.client.inference.Provider
+import dev.mandel.layer.inference.AsrArchitecture
 import dev.mandel.layer.inference.CloudModelCatalog
 import dev.mandel.layer.inference.CloudModelOption
 import dev.mandel.layer.inference.InferenceGrant
@@ -193,6 +196,9 @@ private data class PendingOp(val status: String, val atMs: Long)
 /** Disk measurements taken together on IO so the header and per-model sizes never disagree. */
 private data class StorageSnapshot(val usedBytes: Long, val perModel: Map<String, Long>, val freeBytes: Long)
 
+/** Preferred + resolved transcription model, read together so they never disagree. */
+private data class AsrSelection(val preferredId: String?, val selectedId: String)
+
 private data class AiUiState(
     val loaded: Boolean = false,
     val accounts: Map<String, AccountUi> = emptyMap(),
@@ -205,6 +211,10 @@ private data class AiUiState(
     /** Measured per-model footprint ([ModelCatalog.diskUsageBytes]), keyed by model id. */
     val modelDiskBytes: Map<String, Long> = emptyMap(),
     val freeStorageBytes: Long = -1L,
+    /** The user's explicit transcription choice, or null when they never picked one. */
+    val preferredAsrModelId: String? = null,
+    /** The transcription model apps get right now ([ModelCatalog.resolvePreferredAsr]). */
+    val selectedAsrModelId: String? = null,
     val authBusy: AuthBusy? = null,
     val notice: Notice? = null,
     val request: AccessRequest? = null,
@@ -213,7 +223,8 @@ private data class AiUiState(
 /**
  * Layer's "AI & Models" control surface:
  * - On-device model manager, grouped by role: Gemma 4 E2B / E4B (language & vision) and
- *   Parakeet TDT 0.6B v2 (English transcription). Real byte progress, pause/resume/cancel/remove.
+ *   the ASR catalog (speech transcription, with a one-tap choice of which installed model is
+ *   active). Real byte progress, pause/resume/cancel/remove.
  * - Cloud accounts: OpenRouter (OAuth PKCE or API key + ZDR), ChatGPT subscription (official SIWC
  *   loopback PKCE), and OpenAI API key
  * - Per-app inference grants (On-device & Cloud switches; Pass & Codes locked to local-only)
@@ -232,6 +243,13 @@ class AiModelsActivity : ComponentActivity() {
     private var chatGptSignInJob: Job? = null
     private var openRouterSignInJob: Job? = null
     private val modelRefreshJobs = HashMap<String, Job>()
+
+    /** One FIFO lane for the transcription preference: reads always see every pick made before them. */
+    private val asrIo = Dispatchers.IO.limitedParallelism(1)
+
+    /** Bumped per pick (main thread only); a selection read started before the latest pick is dropped. */
+    private var asrPickSeq = 0
+
     private var requestPkg: String? = null
     private var requestDismissed = false
 
@@ -263,7 +281,13 @@ class AiModelsActivity : ComponentActivity() {
             // Re-measure disk whenever any model changes state (finished, removed, discarded, paused),
             // so the "On this device" footprint stays honest without polling the filesystem.
             val statusKey = remember(downloads) { downloads.mapValues { it.value.status } }
-            LaunchedEffect(statusKey) { if (statusKey.isNotEmpty()) refreshStorage() }
+            // The active transcription model can change with it (new install, or the active one removed).
+            LaunchedEffect(statusKey) {
+                if (statusKey.isNotEmpty()) {
+                    refreshStorage()
+                    refreshAsrSelection()
+                }
+            }
             LayerTheme(dark = isSystemInDarkTheme()) {
                 AiModelsScreen(
                     state = state,
@@ -275,6 +299,7 @@ class AiModelsActivity : ComponentActivity() {
                     onPauseDownload = { id -> runDownloadOp(id, ModelDownloader.STATUS_PAUSED) { it.pause(id) } },
                     onDiscardDownload = { id -> runDownloadOp(id, ModelDownloader.STATUS_NONE) { it.cancel(id) } },
                     onRemoveModel = { id -> runDownloadOp(id, ModelDownloader.STATUS_NONE) { it.deleteInstalled(id) } },
+                    onUseAsrModel = ::useAsrModel,
                     onConnectOpenRouterOAuth = ::startOpenRouterPkce,
                     onSaveOpenRouterKey = ::saveOpenRouterKey,
                     onSetModel = ::setAccountModel,
@@ -344,6 +369,7 @@ class AiModelsActivity : ComponentActivity() {
     private fun reloadState() {
         val reqPkg = requestPkg.takeUnless { requestDismissed }
         val fromOtherApp = !isTaskRoot
+        val pickSeq = asrPickSeq
         lifecycleScope.launch {
             val snap = withContext(Dispatchers.IO) {
                 val accounts = store.listAccounts().associate { acc ->
@@ -389,6 +415,7 @@ class AiModelsActivity : ComponentActivity() {
                 }
 
                 val storage = readStorageSnapshot()
+                val asr = withContext(asrIo) { readAsrSelection() }
 
                 AiUiState(
                     loaded = true,
@@ -399,11 +426,17 @@ class AiModelsActivity : ComponentActivity() {
                     usedModelBytes = storage.usedBytes,
                     modelDiskBytes = storage.perModel,
                     freeStorageBytes = storage.freeBytes,
+                    preferredAsrModelId = asr.preferredId,
+                    selectedAsrModelId = asr.selectedId,
                     request = request,
                 )
             }
+            // A model picked while this snapshot was being read wins over it.
+            val asrCurrent = pickSeq == asrPickSeq
             uiState.update { cur ->
                 snap.copy(
+                    preferredAsrModelId = if (asrCurrent) snap.preferredAsrModelId else cur.preferredAsrModelId,
+                    selectedAsrModelId = if (asrCurrent) snap.selectedAsrModelId else cur.selectedAsrModelId,
                     // A refresh may have picked a model after this snapshot was read; never regress to "unset".
                     accounts = snap.accounts.mapValues { (id, acc) ->
                         if (acc.model == null) acc.copy(model = cur.accounts[id]?.model) else acc
@@ -442,6 +475,37 @@ class AiModelsActivity : ComponentActivity() {
             uiState.update {
                 it.copy(usedModelBytes = snap.usedBytes, modelDiskBytes = snap.perModel, freeStorageBytes = snap.freeBytes)
             }
+        }
+    }
+
+    // ---- Active transcription model ---------------------------------------------------------
+
+    /** Must run on [asrIo]: reads SQLite and checks installed files. */
+    private fun readAsrSelection(): AsrSelection {
+        val preferred = store.getPreferredAsrModelId()
+        return AsrSelection(preferred, ModelCatalog.resolvePreferredAsr(this, preferred).id)
+    }
+
+    private fun refreshAsrSelection() {
+        val seq = asrPickSeq
+        lifecycleScope.launch { applyAsrSelection(seq, withContext(asrIo) { readAsrSelection() }) }
+    }
+
+    private fun applyAsrSelection(seq: Int, selection: AsrSelection) {
+        if (seq != asrPickSeq) return
+        uiState.update { it.copy(preferredAsrModelId = selection.preferredId, selectedAsrModelId = selection.selectedId) }
+    }
+
+    /** "Active" moves on the next frame (§1); the write follows on IO and is read back to confirm it. */
+    private fun useAsrModel(modelId: String) {
+        val seq = ++asrPickSeq
+        uiState.update { it.copy(preferredAsrModelId = modelId, selectedAsrModelId = modelId) }
+        lifecycleScope.launch {
+            val selection = withContext(asrIo) {
+                store.setPreferredAsrModelId(modelId)
+                readAsrSelection()
+            }
+            applyAsrSelection(seq, selection)
         }
     }
 
@@ -852,6 +916,7 @@ private fun AiModelsScreen(
     onPauseDownload: (String) -> Unit,
     onDiscardDownload: (String) -> Unit,
     onRemoveModel: (String) -> Unit,
+    onUseAsrModel: (String) -> Unit,
     onConnectOpenRouterOAuth: () -> Unit,
     onSaveOpenRouterKey: (String) -> Unit,
     onSetModel: (accountId: String, modelId: String) -> Unit,
@@ -950,7 +1015,7 @@ private fun AiModelsScreen(
                             } else if (firstRun) {
                                 Text(
                                     text = "Layer runs AI for your apps in one place. Download a model to keep " +
-                                        "everything on this phone — language & vision for text and images, English " +
+                                        "everything on this phone — language & vision for text and images, speech " +
                                         "transcription for podcasts and audio — or connect a cloud account for larger " +
                                         "models. Apps can use AI only after you allow them.",
                                     style = MaterialTheme.typography.bodyMedium,
@@ -965,7 +1030,9 @@ private fun AiModelsScreen(
                                     freeBytes = state.freeStorageBytes,
                                     downloads = downloads,
                                     pending = pending,
-                                    recommendFirst = !anyGenerationReady,
+                                    preferredAsrModelId = state.preferredAsrModelId,
+                                    selectedAsrModelId = state.selectedAsrModelId,
+                                    recommendGeneration = !anyGenerationReady,
                                     onDownload = onDownload,
                                     onPause = onPauseDownload,
                                     onDiscard = { spec, bytes ->
@@ -973,6 +1040,7 @@ private fun AiModelsScreen(
                                         else onDiscardDownload(spec.id)
                                     },
                                     onRemove = { spec, bytes -> confirm = PendingConfirm.RemoveModel(spec, bytes) },
+                                    onUseAsrModel = onUseAsrModel,
                                 )
                                 Spacer(Modifier.height(24.dp))
                                 CloudAccountsSection(
@@ -1070,8 +1138,12 @@ private fun AiModelsScreen(
         is PendingConfirm.RemoveModel -> ConfirmDialog(
             title = "Remove ${c.spec.label}?",
             body = if (c.spec.kind == ModelKind.TRANSCRIPTION) {
-                "Frees ${formatBytes(c.bytes)}. Transcripts your apps already saved are kept. New transcription " +
-                    "stops until you download it again (${formatBytes(c.spec.expectedBytes)})."
+                val remaining = readyAsrIds(downloads, pending) - c.spec.id
+                val next = activeAsrModelId(state.selectedAsrModelId, state.preferredAsrModelId, remaining)
+                "Frees ${formatBytes(c.bytes)}. Transcripts your apps already saved are kept. " + when (val spec = next?.let(ModelCatalog::asrById)) {
+                    null -> "New transcription stops until you download it again (${formatBytes(c.spec.expectedBytes)})."
+                    else -> "New transcription uses ${modelRowTitle(spec)}."
+                }
             } else {
                 "Frees ${formatBytes(c.bytes)}. Apps that use it will stop until you download it again " +
                     "(${formatBytes(c.spec.expectedBytes)})."
@@ -1220,11 +1292,14 @@ private fun LocalModelsSection(
     freeBytes: Long,
     downloads: Map<String, ModelDownloadRecord>,
     pending: Map<String, PendingOp>,
-    recommendFirst: Boolean,
+    preferredAsrModelId: String?,
+    selectedAsrModelId: String?,
+    recommendGeneration: Boolean,
     onDownload: (String) -> Unit,
     onPause: (String) -> Unit,
     onDiscard: (LocalModelSpec, Long) -> Unit,
     onRemove: (LocalModelSpec, Long) -> Unit,
+    onUseAsrModel: (String) -> Unit,
 ) {
     val scheme = MaterialTheme.colorScheme
     // Disk is re-measured on every status change; between measurements, bytes still streaming in are
@@ -1251,8 +1326,16 @@ private fun LocalModelsSection(
 
     val groups = listOf(
         "Language & vision" to ModelCatalog.LOCAL_MODELS,
-        "English transcription" to ModelCatalog.ASR_MODELS,
+        "Speech transcription" to ModelCatalog.ASR_MODELS,
     ).filter { it.second.isNotEmpty() }
+
+    val readyAsr = readyAsrIds(downloads, pending)
+    val activeAsr = activeAsrModelId(selectedAsrModelId, preferredAsrModelId, readyAsr)
+    // Each group recommends its top model until something in that group is installed.
+    val recommendedIds = setOfNotNull(
+        ModelCatalog.LOCAL_MODELS.firstOrNull()?.id?.takeIf { recommendGeneration },
+        ModelCatalog.ASR_MODELS.firstOrNull()?.id?.takeIf { readyAsr.isEmpty() },
+    )
 
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         groups.forEach { (caption, specs) ->
@@ -1275,7 +1358,11 @@ private fun LocalModelsSection(
                                 pending = pending[spec.id],
                                 diskBytes = onDisk,
                                 freeBytes = liveFree,
-                                recommended = recommendFirst && spec.kind == ModelKind.GENERATION && idx == 0,
+                                recommended = spec.id in recommendedIds,
+                                active = spec.id == activeAsr,
+                                onUse = if (spec.id in readyAsr && readyAsr.size > 1) {
+                                    { onUseAsrModel(spec.id) }
+                                } else null,
                                 onDownload = { onDownload(spec.id) },
                                 onPause = { onPause(spec.id) },
                                 onDiscard = { bytes -> onDiscard(spec, bytes) },
@@ -1289,6 +1376,10 @@ private fun LocalModelsSection(
     }
 }
 
+/**
+ * One on-device model. [active] marks the transcription model apps currently get; [onUse] is
+ * non-null only when there is more than one installed transcription model to choose between.
+ */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun LocalModelRow(
@@ -1298,15 +1389,15 @@ private fun LocalModelRow(
     diskBytes: Long,
     freeBytes: Long,
     recommended: Boolean,
+    active: Boolean,
+    onUse: (() -> Unit)?,
     onDownload: () -> Unit,
     onPause: () -> Unit,
     onDiscard: (Long) -> Unit,
     onRemove: () -> Unit,
 ) {
     val scheme = MaterialTheme.colorScheme
-    val recordStatus = record?.status ?: ModelDownloader.STATUS_NONE
-    // Optimistic status wins until the downloader publishes something newer than the tap.
-    val status = if (pending != null && (record == null || record.updatedAtMs < pending.atMs)) pending.status else recordStatus
+    val status = effectiveStatus(record, pending)
     val total = record?.totalBytes?.takeIf { it > 0L } ?: spec.expectedBytes
     val bytes = when (status) {
         ModelDownloader.STATUS_NONE -> 0L
@@ -1332,7 +1423,12 @@ private fun LocalModelRow(
         ((nowMs - record.updatedAtMs) / 1000L).coerceAtLeast(0L)
     } else 0L
 
-    Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    // The 48 dp Active / Use line brings its own space below the text, so it needs less padding.
+    val bottomPadding = if (onUse != null) 4.dp else 16.dp
+    Column(
+        Modifier.fillMaxWidth().padding(start = 16.dp, top = 16.dp, end = 16.dp, bottom = bottomPadding),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
             // Tapping the model's name inspects it (§4): reveals provenance, licence and capabilities.
             Row(
@@ -1347,7 +1443,7 @@ private fun LocalModelRow(
                     // Balanced breaks: in the narrower unfolded pane a long name splits evenly
                     // ("Parakeet TDT / 0.6B v2") instead of orphaning its last token (§10).
                     Text(
-                        spec.label,
+                        modelRowTitle(spec),
                         style = MaterialTheme.typography.bodyLarge.copy(lineBreak = LineBreak.Heading),
                         fontWeight = FontWeight.Medium,
                     )
@@ -1375,7 +1471,31 @@ private fun LocalModelRow(
         when (status) {
             ModelDownloader.STATUS_READY -> {
                 val footprint = diskBytes.takeIf { it > 0L } ?: spec.expectedBytes
-                StatusLine(lead = "Ready", leadColor = scheme.primary, rest = "${formatBytes(footprint)} · SHA-256 verified")
+                if (spec.kind == ModelKind.TRANSCRIPTION) {
+                    // Same height for "Active" and "Use", so switching never moves the rows (§3).
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth().heightIn(min = if (onUse != null) 48.dp else 24.dp),
+                    ) {
+                        Box(Modifier.weight(1f)) {
+                            StatusLine(lead = "Ready", leadColor = scheme.primary, rest = formatBytes(footprint))
+                        }
+                        // Shares a centerline with "Remove" above it.
+                        Box(Modifier.widthIn(min = 72.dp), contentAlignment = Alignment.Center) {
+                            if (active) {
+                                ActivePill()
+                            } else if (onUse != null) {
+                                val useLabel = "Use ${modelRowTitle(spec)} for transcription"
+                                TextButton(
+                                    onClick = onUse,
+                                    modifier = Modifier.heightIn(min = 48.dp).semantics { contentDescription = useLabel },
+                                ) { Text("Use") }
+                            }
+                        }
+                    }
+                } else {
+                    StatusLine(lead = "Ready", leadColor = scheme.primary, rest = "${formatBytes(footprint)} · SHA-256 verified")
+                }
             }
             ModelDownloader.STATUS_NONE -> {
                 StatusLine(
@@ -1402,7 +1522,7 @@ private fun LocalModelRow(
             }
             ModelDownloader.STATUS_VERIFYING -> {
                 ProgressBlock(
-                    text = "${if (spec.isMultiFile) "Verifying files" else "Verifying file"} · " +
+                    text = "${if (spec.assets.size > 1) "Verifying files" else "Verifying file"} · " +
                         "${formatBytes(bytes)} / ${formatBytes(total)} · $pctLabel",
                     progress = pct.toFloat(),
                     active = true,
@@ -1441,6 +1561,19 @@ private fun LocalModelRow(
     }
 }
 
+/** Quiet marker for the transcription model apps currently get. Status only, not a control. */
+@Composable
+private fun ActivePill() {
+    val scheme = MaterialTheme.colorScheme
+    Surface(color = scheme.secondaryContainer, contentColor = scheme.onSecondaryContainer, shape = PillShape) {
+        Text(
+            "Active",
+            style = MaterialTheme.typography.labelMedium,
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+        )
+    }
+}
+
 @Composable
 private fun LowSpaceWarning(needed: Long, freeBytes: Long) {
     Text(
@@ -1457,7 +1590,14 @@ private fun ModelDetails(spec: LocalModelSpec) {
     val lines = buildList {
         if (spec.kind == ModelKind.TRANSCRIPTION) {
             add("Works offline on speech audio. Transcripts stay with the app that asked for them.")
-            if (spec.isMultiFile) add("${spec.assets.size} files, each SHA-256 pinned · Revision ${spec.revision}")
+            // The row shows a count; the names live here.
+            if (spec.languages.size > 1) add("Understands ${languageNames(spec)}.")
+            when {
+                spec.wordTimestamps -> add("Includes word timestamps.")
+                spec.segmentTimestamps -> add("Includes sentence timestamps.")
+            }
+            val files = if (spec.assets.size > 1) "${spec.assets.size} files, each SHA-256 pinned" else "Single file, SHA-256 pinned"
+            add("$files · Revision ${spec.revision}")
         } else {
             add("Reads text and images · ${String.format(Locale.US, "%,d", spec.contextTokens)}-token context")
             add("Single file, SHA-256 pinned · Revision ${spec.revision}")
@@ -1479,23 +1619,62 @@ private fun ModelDetails(spec: LocalModelSpec) {
     }
 }
 
-/** Role-first one-liner; the size lives on the status line so it's never stated twice. */
-private fun modelDescription(spec: LocalModelSpec): String = when (spec.kind) {
+/** Optimistic status wins until the downloader publishes something newer than the tap (§1). */
+private fun effectiveStatus(record: ModelDownloadRecord?, pending: PendingOp?): String =
+    if (pending != null && (record == null || record.updatedAtMs < pending.atMs)) pending.status
+    else record?.status ?: ModelDownloader.STATUS_NONE
+
+/** Installed transcription models exactly as the rows show them, including an optimistic remove. */
+private fun readyAsrIds(downloads: Map<String, ModelDownloadRecord>, pending: Map<String, PendingOp>): Set<String> =
+    ModelCatalog.ASR_MODELS.map { it.id }
+        .filterTo(LinkedHashSet()) { effectiveStatus(downloads[it], pending[it]) == ModelDownloader.STATUS_READY }
+
+/**
+ * Which row is "Active". Normally [selectedId], resolved from disk; if that model isn't among
+ * [readyIds] (it was just removed) the same policy picks its successor at once, so one installed
+ * model is always marked. Null when none is installed.
+ */
+internal fun activeAsrModelId(
+    selectedId: String?,
+    preferredId: String?,
+    readyIds: Set<String>,
+    catalog: List<LocalModelSpec> = ModelCatalog.ASR_MODELS,
+): String? = when {
+    readyIds.isEmpty() -> null
+    selectedId in readyIds -> selectedId
+    else -> ModelCatalog.resolvePreferredAsr(preferredId, isInstalled = { it in readyIds }, catalog = catalog).id
+}
+
+/**
+ * Row title. Transcription labels carry a qualifier ("(Fast)", "(Tensor TPU)", "(Multilingual)")
+ * that [modelDescription] already states, so it is dropped to keep names short on the cover screen.
+ */
+internal fun modelRowTitle(spec: LocalModelSpec): String =
+    if (spec.kind == ModelKind.TRANSCRIPTION) spec.label.substringBefore(" (") else spec.label
+
+/** What sets this model apart, in a few words; the size lives on the status line so it's never stated twice. */
+internal fun modelDescription(spec: LocalModelSpec): String = when (spec.kind) {
     ModelKind.TRANSCRIPTION -> {
-        val lang = when {
-            spec.languages == setOf("en") -> "English"
-            spec.languages.isEmpty() -> "Multilingual"
-            else -> spec.languages.joinToString(", ") { Locale.forLanguageTag(it).getDisplayLanguage(Locale.US) }
+        val trait = when (spec.architecture) {
+            // The catalog names the processor this phone's build runs on ("Tensor G6 TPU", "LiteRT CPU").
+            AsrArchitecture.LITERT_AUDIO_TRANSCRIBER ->
+                spec.subtitle.split(" · ").firstOrNull { it.endsWith("TPU") || it.endsWith("CPU") }
+            AsrArchitecture.NEMO_CTC, AsrArchitecture.SENSE_VOICE -> "Fast"
+            AsrArchitecture.NEMO_TRANSDUCER -> "Highest accuracy"
+            AsrArchitecture.NONE -> null
         }
-        val timing = when {
-            spec.wordTimestamps -> " with word timestamps"
-            spec.segmentTimestamps -> " with sentence timestamps"
-            else -> ""
+        val languages = when (spec.languages.size) {
+            0 -> "Multilingual"
+            1 -> languageNames(spec)
+            else -> "${spec.languages.size}\u00A0languages" // Never wraps between the count and its noun.
         }
-        "$lang speech to text$timing"
+        listOfNotNull(trait, languages).joinToString(" · ")
     }
     ModelKind.GENERATION -> spec.subtitle.substringBefore(" · ")
 }
+
+private fun languageNames(spec: LocalModelSpec): String =
+    spec.languages.joinToString(", ") { Locale.forLanguageTag(it).getDisplayLanguage(Locale.US) }
 
 /** Mirrors ModelDownloader's safety margin (multi-file installs stage before publishing). */
 private fun headroomFor(spec: LocalModelSpec): Long =

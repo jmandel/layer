@@ -272,6 +272,23 @@ class InferenceStore(context: Context) {
 
     fun setDefaultProfile(tier: Tier, profileId: String?) = setSetting("default:${tier.wire}", profileId)
 
+    /** Persisted preferred on-device ASR model ID, or null if not explicitly chosen yet. */
+    fun getPreferredAsrModelId(): String? =
+        normalizePreferredAsrModelId(getSetting(KEY_PREFERRED_ASR_MODEL))
+
+    /** Persists the user's preferred on-device ASR model ID (or clears it when null/blank). */
+    fun setPreferredAsrModelId(modelId: String?) {
+        val normalized = normalizePreferredAsrModelId(modelId)
+        setSetting(KEY_PREFERRED_ASR_MODEL, normalized)
+    }
+
+    /**
+     * Effective active ASR model ID for UI & capability advertisement: resolves [getPreferredAsrModelId]
+     * against installed models via [ModelCatalog.resolvePreferredAsr].
+     */
+    fun getSelectedAsrModelId(): String =
+        ModelCatalog.resolvePreferredAsr(appContext, getPreferredAsrModelId()).id
+
     fun getSetting(key: String): String? {
         val db = helper.readableDatabase
         db.rawQuery("SELECT value FROM settings WHERE key = ?", arrayOf(key)).use { c ->
@@ -538,6 +555,13 @@ class InferenceStore(context: Context) {
         const val ACCOUNT_CHATGPT = "chatgpt"
 
         internal const val CLOUD_MODELS_CACHE_PREFIX = "cloud_models_cache:"
+        internal const val KEY_PREFERRED_ASR_MODEL = "asr:preferred_model_id"
+
+        /** Normalizes a preferred ASR model ID against [ModelCatalog.ASR_MODELS], returning null if blank/unknown. */
+        fun normalizePreferredAsrModelId(raw: String?): String? {
+            val trimmed = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+            return ModelCatalog.asrById(trimmed)?.id
+        }
 
         /** Encodes a dynamic cloud model list + timestamp for storage in the `settings` table. */
         fun encodeCloudModelsCache(

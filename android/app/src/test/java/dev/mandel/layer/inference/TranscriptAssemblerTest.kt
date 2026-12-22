@@ -142,4 +142,49 @@ class TranscriptAssemblerTest {
         assertEquals(29_999L, segs[0].startMs)
         assertEquals(30_000L, segs[0].endMs)
     }
+
+    @Test
+    fun nemoCtcTokensWithZeroDurationsEstimateWordBoundariesCleanly() {
+        val tokens = listOf(
+            TimedToken("▁Fast", 0.20f, 0f),
+            TimedToken("▁CTC", 0.55f, 0f),
+            TimedToken("▁trans", 0.90f, 0f),
+            TimedToken("cription.", 1.15f, 0f),
+        )
+        val segs = TranscriptAssembler.assemble(
+            tokens = tokens,
+            fallbackText = "",
+            chunkStartMs = 20_000L,
+            chunkEndMs = 23_000L,
+        )
+        assertEquals(1, segs.size)
+        assertEquals("Fast CTC transcription.", segs[0].text)
+        assertEquals(20_200L, segs[0].startMs)
+        assertEquals(21_270L, segs[0].endMs)
+    }
+
+    @Test
+    fun senseVoiceMultilingualCjkTokensJoinWithoutStraySpacesAndSplitOnCjkSentencePunctuation() {
+        val tokens = listOf(
+            TimedToken("▁你", 0.10f, 0.15f),
+            TimedToken("▁好", 0.25f, 0.15f),
+            TimedToken("▁世", 0.40f, 0.15f),
+            TimedToken("▁界", 0.55f, 0.15f),
+            TimedToken("。", 0.70f, 0.05f),
+            TimedToken("▁今", 1.80f, 0.15f),
+            TimedToken("▁天", 1.95f, 0.15f),
+            TimedToken("▁很", 2.10f, 0.15f),
+            TimedToken("▁快", 2.25f, 0.15f),
+            TimedToken("！", 2.40f, 0.05f),
+        )
+        val segs = TranscriptAssembler.assemble(
+            tokens = tokens,
+            fallbackText = "",
+            chunkStartMs = 0L,
+            chunkEndMs = 5_000L,
+        )
+        assertEquals(2, segs.size)
+        assertEquals("你好世界。", segs[0].text)
+        assertEquals("今天很快！", segs[1].text)
+    }
 }

@@ -89,19 +89,13 @@ class ThermalGovernorTest {
     }
 
     @Test
-    fun interactiveScalesUpToSixThreadsOnEightPlusCoresWhileBackgroundStaysFour() {
-        val cases = listOf(
-            4 to 4,
-            6 to 4,
-            7 to 5,
-            8 to 6,
-            12 to 6,
-        )
-        for ((cores, expectedInteractive) in cases) {
+    fun singleSessionStaysAtFourBigCoreThreadsAcrossCoreCounts() {
+        val cases = listOf(4, 6, 7, 8, 12)
+        for (cores in cases) {
             val gov = ThermalGovernor(clockMs = { 0L }, availableProcessors = cores)
             assertEquals(
-                "Expected $expectedInteractive interactive threads on $cores cores",
-                expectedInteractive,
+                "Interactive single-session threads must stay at 4 big/mid cores on $cores cores",
+                ThermalGovernor.NORMAL_THREADS,
                 gov.recommendedThreads(TranscriptionPriority.INTERACTIVE),
             )
             assertEquals(
@@ -115,5 +109,55 @@ class ThermalGovernorTest {
             assertEquals(ThermalGovernor.REDUCED_THREADS, gov.recommendedThreads(TranscriptionPriority.INTERACTIVE))
             assertEquals(ThermalGovernor.REDUCED_THREADS, gov.recommendedThreads(TranscriptionPriority.BACKGROUND))
         }
+    }
+
+    @Test
+    fun workerTopologySelectsTwoByTwoForFastInteractiveModelsOnSixPlusCoresOnly() {
+        val eightCore = ThermalGovernor(clockMs = { 0L }, availableProcessors = 8)
+        assertEquals(
+            WorkerTopology(workers = 2, threadsPerWorker = 2),
+            eightCore.recommendedWorkerTopology(TranscriptionPriority.INTERACTIVE, maxWorkers = 2),
+        )
+        // Model capped at 1 worker (e.g. Parakeet 0.6B) stays 1 x 4.
+        assertEquals(
+            WorkerTopology(workers = 1, threadsPerWorker = 4),
+            eightCore.recommendedWorkerTopology(TranscriptionPriority.INTERACTIVE, maxWorkers = 1),
+        )
+        // Background priority stays 1 x 4 even for fast models.
+        assertEquals(
+            WorkerTopology(workers = 1, threadsPerWorker = 4),
+            eightCore.recommendedWorkerTopology(TranscriptionPriority.BACKGROUND, maxWorkers = 2),
+        )
+
+        // Fewer than 6 cores stays 1 x 4.
+        val fourCore = ThermalGovernor(clockMs = { 0L }, availableProcessors = 4)
+        assertEquals(
+            WorkerTopology(workers = 1, threadsPerWorker = 4),
+            fourCore.recommendedWorkerTopology(TranscriptionPriority.INTERACTIVE, maxWorkers = 2),
+        )
+
+        // Exactly 6 cores enables 2 x 2.
+        val sixCore = ThermalGovernor(clockMs = { 0L }, availableProcessors = 6)
+        assertEquals(
+            WorkerTopology(workers = 2, threadsPerWorker = 2),
+            sixCore.recommendedWorkerTopology(TranscriptionPriority.INTERACTIVE, maxWorkers = 2),
+        )
+
+        // Thermal MODERATE drops immediately to 1 x 2; SEVERE/CRITICAL drop to 0 x 0.
+        eightCore.onRawStatus(ThermalGovernor.RAW_MODERATE)
+        assertEquals(
+            WorkerTopology(workers = 1, threadsPerWorker = 2),
+            eightCore.recommendedWorkerTopology(TranscriptionPriority.INTERACTIVE, maxWorkers = 2),
+        )
+        eightCore.onRawStatus(ThermalGovernor.RAW_SEVERE)
+        assertEquals(
+            WorkerTopology(workers = 0, threadsPerWorker = 0),
+            eightCore.recommendedWorkerTopology(TranscriptionPriority.INTERACTIVE, maxWorkers = 2),
+        )
+        eightCore.onRawStatus(ThermalGovernor.RAW_CRITICAL)
+        assertEquals(
+            WorkerTopology(workers = 0, threadsPerWorker = 0),
+            eightCore.recommendedWorkerTopology(TranscriptionPriority.INTERACTIVE, maxWorkers = 2),
+        )
     }
 }

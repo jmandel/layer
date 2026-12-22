@@ -325,6 +325,7 @@ class WindowPlanner(
 
     companion object {
         const val DEFAULT_WINDOW_MS = 30_000L
+        const val FAST_CTC_WINDOW_MS = 60_000L
         const val DEFAULT_PREVIEW_BEFORE_MS = 1_000L
         const val DEFAULT_PREVIEW_AFTER_MS = 5_000L
     }

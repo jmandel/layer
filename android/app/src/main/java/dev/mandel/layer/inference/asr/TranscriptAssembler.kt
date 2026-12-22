@@ -228,7 +228,7 @@ object TranscriptAssembler {
         for (w in words) {
             val t = w.text.trim()
             if (t.isEmpty()) continue
-            if (sb.isNotEmpty() && !isClosingPunctuationOnly(t)) {
+            if (sb.isNotEmpty() && !isClosingPunctuationOnly(t) && !shouldOmitSpaceBetween(sb.last(), t.first())) {
                 sb.append(' ')
             }
             sb.append(t)
@@ -236,12 +236,31 @@ object TranscriptAssembler {
         return sb.toString().trim()
     }
 
+    private fun shouldOmitSpaceBetween(prevChar: Char, nextChar: Char): Boolean =
+        isCjkNoSpaceChar(prevChar) && isCjkNoSpaceChar(nextChar)
+
+    private fun isCjkNoSpaceChar(c: Char): Boolean {
+        val block = Character.UnicodeBlock.of(c) ?: return false
+        return block == Character.UnicodeBlock.CJK_UNIFIED_IDEOGRAPHS ||
+            block == Character.UnicodeBlock.CJK_UNIFIED_IDEOGRAPHS_EXTENSION_A ||
+            block == Character.UnicodeBlock.CJK_COMPATIBILITY_IDEOGRAPHS ||
+            block == Character.UnicodeBlock.HIRAGANA ||
+            block == Character.UnicodeBlock.KATAKANA ||
+            block == Character.UnicodeBlock.CJK_SYMBOLS_AND_PUNCTUATION ||
+            block == Character.UnicodeBlock.HALFWIDTH_AND_FULLWIDTH_FORMS
+    }
+
     private fun isClosingPunctuationOnly(token: String): Boolean =
-        token.all { it in ".,!?;:)]}\"’”'" }
+        token.all { it in ".,!?;:)]}\"’”'，。！？；：、）】》」』" }
 
     private fun endsSentence(word: String): Boolean {
-        val trimmed = word.trimEnd('"', '\'', ')', ']', '”', '’')
-        return trimmed.endsWith('.') || trimmed.endsWith('?') || trimmed.endsWith('!')
+        val trimmed = word.trimEnd('"', '\'', ')', ']', '”', '’', '）', '】', '」', '』')
+        return trimmed.endsWith('.') ||
+            trimmed.endsWith('?') ||
+            trimmed.endsWith('!') ||
+            trimmed.endsWith('。') ||
+            trimmed.endsWith('？') ||
+            trimmed.endsWith('！')
     }
 
     private fun normalizeWord(word: String): String =

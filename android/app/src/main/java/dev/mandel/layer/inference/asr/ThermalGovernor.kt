@@ -9,12 +9,17 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
+data class WorkerTopology(
+    val workers: Int,
+    val threadsPerWorker: Int,
+)
+
 /**
  * Monitors Android `PowerManager.currentThermalStatus` with hysteresis for on-device ASR.
  *
- * Policy (Astra §1.5):
- * - `NONE` / `LIGHT`     -> [TranscriptionThermalState.NORMAL] (4 threads)
- * - `MODERATE`           -> [TranscriptionThermalState.REDUCED] (2 threads at next safe boundary)
+ * Policy (Astra §1.5 + big.LITTLE core tuning):
+ * - `NONE` / `LIGHT`     -> [TranscriptionThermalState.NORMAL] (4 threads single-session, or 2×2 workers for fast CTC models on ≥6 cores)
+ * - `MODERATE`           -> [TranscriptionThermalState.REDUCED] (1 worker × 2 threads at next safe boundary)
  * - `SEVERE`             -> [TranscriptionThermalState.PAUSED] (interactive yields & pauses; background defers)
  * - `CRITICAL` / higher  -> [TranscriptionThermalState.CRITICAL] (abort, unload, resumable failure)
  *
@@ -60,16 +65,45 @@ class ThermalGovernor(
         recomputeLocked(now)
     }
 
+    /**
+     * Single-session thread count kept at [NORMAL_THREADS] (4) on big/mid ARM cores so ONNX Runtime
+     * does not stall OpenMP barriers waiting on slow LITTLE efficiency cores.
+     */
     fun recommendedThreads(priority: TranscriptionPriority): Int = when (evaluate()) {
-        TranscriptionThermalState.NORMAL -> when (priority) {
-            TranscriptionPriority.INTERACTIVE ->
-                minOf(MAX_INTERACTIVE_THREADS, maxOf(NORMAL_THREADS, availableProcessors - 2))
-            TranscriptionPriority.BACKGROUND -> NORMAL_THREADS
-        }
+        TranscriptionThermalState.NORMAL -> NORMAL_THREADS
         TranscriptionThermalState.REDUCED -> REDUCED_THREADS
         TranscriptionThermalState.PAUSED,
         TranscriptionThermalState.CRITICAL,
         -> 0
+    }
+
+    /**
+     * Recommends parallel worker count and threads-per-worker for a model capped at [maxWorkers]:
+     * - Fast small models (`maxWorkers >= 2`) during interactive `NORMAL` thermal state on ≥6-core
+     *   SoCs run `2 × 2` (2 independent workers × 2 threads = 4 big/mid cores in parallel).
+     * - All other active cases run a single worker with [recommendedThreads] (`4` for `NORMAL`,
+     *   `2` for `REDUCED`).
+     * - `PAUSED` / `CRITICAL` return `WorkerTopology(0, 0)`.
+     */
+    fun recommendedWorkerTopology(
+        priority: TranscriptionPriority,
+        maxWorkers: Int,
+    ): WorkerTopology {
+        val thermal = evaluate()
+        if (thermal == TranscriptionThermalState.PAUSED || thermal == TranscriptionThermalState.CRITICAL) {
+            return WorkerTopology(workers = 0, threadsPerWorker = 0)
+        }
+        if (maxWorkers >= 2 &&
+            priority == TranscriptionPriority.INTERACTIVE &&
+            thermal == TranscriptionThermalState.NORMAL &&
+            availableProcessors >= MIN_CORES_FOR_PARALLEL_WORKERS
+        ) {
+            return WorkerTopology(workers = 2, threadsPerWorker = PARALLEL_WORKER_THREADS)
+        }
+        return WorkerTopology(
+            workers = 1,
+            threadsPerWorker = recommendedThreads(priority),
+        )
     }
 
     fun shouldPause(priority: TranscriptionPriority): Boolean {
@@ -164,9 +198,10 @@ class ThermalGovernor(
         const val RAW_EMERGENCY = 5
         const val RAW_SHUTDOWN = 6
 
-        const val MAX_INTERACTIVE_THREADS = 6
         const val NORMAL_THREADS = 4
         const val REDUCED_THREADS = 2
+        const val PARALLEL_WORKER_THREADS = 2
+        const val MIN_CORES_FOR_PARALLEL_WORKERS = 6
         const val RESUME_BELOW_SEVERE_MS = 60_000L
         const val RESTORE_NORMAL_MS = 120_000L
 
