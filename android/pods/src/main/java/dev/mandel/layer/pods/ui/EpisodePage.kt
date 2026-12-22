@@ -266,6 +266,15 @@ private fun Body(a: Actions, s: EpisodeDetailState, playback: PlaybackStateUi, p
                             a.c.recordQuoteCopy(ep.feedId, ep.id)
                             a.snack("Quote copied")
                         },
+                        onCopyTranscript = {
+                            a.tick()
+                            val full = Fmt.fullTranscript(ep.title, s.feed.title.ifBlank { ep.showTitle }, items, timed = t.timed)
+                            // Empty while only the live preview exists; a huge transcript can overflow the clipboard's binder call.
+                            if (full.isEmpty()) a.snack("Nothing to copy yet")
+                            else runCatching { clipboard.setText(AnnotatedString(full)) }
+                                .onSuccess { a.snack("Transcript copied") }
+                                .onFailure { a.snack("Couldn't copy the transcript") }
+                        },
                         onDeleteQuote = { q ->
                             a.tick()
                             a.c.deleteQuote(q.quoteId)

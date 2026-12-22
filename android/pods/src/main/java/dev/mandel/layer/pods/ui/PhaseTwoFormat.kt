@@ -8,6 +8,7 @@ import dev.mandel.layer.pods.model.TranscriptParagraph
 import dev.mandel.layer.pods.model.TranscriptProvenance
 import dev.mandel.layer.pods.model.TranscriptStatus
 import dev.mandel.layer.pods.model.TranscriptThermalBanner
+import dev.mandel.layer.pods.model.TranscriptTimelineItem
 
 /**
  * What the transcript section is doing right now: one honest state per screen (§8).
@@ -187,6 +188,36 @@ fun Fmt.quoteSpan(p: TranscriptParagraph, text: String): QuoteSpan {
     val cues = p.cues.filter { it.endCharInParagraph > at && it.startCharInParagraph < end }
     if (cues.isEmpty()) return QuoteSpan(p.rawStartMs, p.rawEndMs, p.displayStartMs)
     return QuoteSpan(cues.first().rawStartMs, cues.last().rawEndMs ?: cues.last().rawStartMs, cues.first().displayStartMs)
+}
+
+private val WHITESPACE = Regex("\\s+")
+
+private fun String?.oneLine(): String = this?.replace(WHITESPACE, " ")?.trim().orEmpty()
+
+/**
+ * The whole transcript as plain text for Notes, a chat or an LLM: episode and show titles, then
+ * "[12:34] Speaker: text" paragraphs separated by blank lines. Prefixes appear only when known,
+ * and times only when [timed], matching what the reader shows. Parts not transcribed yet are
+ * marked in place so a partial copy never reads as complete. Empty when there is no text at all.
+ */
+fun Fmt.fullTranscript(episodeTitle: String?, showTitle: String?, items: List<TranscriptTimelineItem>, timed: Boolean = true): String {
+    var hasText = false
+    val blocks = items.mapNotNull { item ->
+        when (item) {
+            is TranscriptTimelineItem.Gap -> "[${gapLabel(item.gap)}]"
+            is TranscriptTimelineItem.Paragraph -> {
+                val p = item.paragraph
+                val text = p.text.oneLine().ifEmpty { return@mapNotNull null }
+                hasText = true
+                val stamp = (p.displayStartMs ?: p.rawStartMs)?.takeIf { timed }?.let { "[${clock(it)}] " }.orEmpty()
+                val speaker = p.speaker.oneLine().let { if (it.isEmpty()) "" else "$it: " }
+                stamp + speaker + text
+            }
+        }
+    }
+    if (!hasText) return ""
+    val header = listOf(episodeTitle.oneLine(), showTitle.oneLine()).filter { it.isNotEmpty() }.joinToString("\n")
+    return (listOf(header).filter { it.isNotEmpty() } + blocks).joinToString("\n\n")
 }
 
 /** How many UTF-8 bytes the taste profile takes (the 2,048-byte budget is shared by both sections). */

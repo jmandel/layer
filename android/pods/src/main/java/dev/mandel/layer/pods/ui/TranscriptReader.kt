@@ -94,14 +94,13 @@ import dev.mandel.layer.pods.model.TranscriptTimelineItem
 import dev.mandel.layer.pods.transcript.TranscriptSearchMatch
 import dev.mandel.layer.pods.transcript.TranscriptTimeline
 
-/** The reader's own UI state for one episode: search, quotes panel, the paragraph whose actions are open. */
+/** The reader's own UI state for one episode: search, quotes panel, delete confirmation. */
 @Stable
 class TranscriptReaderState {
     var searchOpen by mutableStateOf(false)
     var query by mutableStateOf("")
     var matchIndex by mutableIntStateOf(0)
     var quotesOpen by mutableStateOf(false)
-    var expanded by mutableStateOf<String?>(null)
     var confirmDelete by mutableStateOf(false)
 
     fun closeSearch() { searchOpen = false; query = ""; matchIndex = 0 }
@@ -130,6 +129,7 @@ internal class TranscriptModel(
     val onSeek: (Long) -> Unit,
     val onSaveQuote: (body: String, span: QuoteSpan) -> Unit,
     val onCopyQuote: (body: String, displayMs: Long?) -> Unit,
+    val onCopyTranscript: () -> Unit,
     val onDeleteQuote: (EpisodeQuote) -> Unit,
     /** Scroll the page so timeline item [index] (into `t.items`) is in view. */
     val onRevealItem: (Int) -> Unit,
@@ -343,7 +343,7 @@ private fun Card(
 
 // ---- toolbar & search ----
 
-/** Provenance on the left; search, quotes and the rest on 48 dp targets. Search replaces this row while open. */
+/** Provenance on the left; search, copy, quotes and the rest on 48 dp targets. Search replaces this row while open. */
 @Composable
 private fun ReaderToolbar(m: TranscriptModel) {
     val t = m.t
@@ -356,16 +356,19 @@ private fun ReaderToolbar(m: TranscriptModel) {
             Column(Modifier.weight(1f)) {
                 Text(
                     if (t.hasContent) Fmt.transcriptProvenance(t) else "Transcript", style = MaterialTheme.typography.labelLarge,
-                    color = MaterialTheme.colorScheme.primary, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    color = MaterialTheme.colorScheme.primary, maxLines = 2, overflow = TextOverflow.Ellipsis,
                 )
                 val sub = when {
                     !t.timed -> "No timestamps from the publisher"
                     !t.timingReliable -> "Timestamps may not match this audio"
                     else -> null
                 }
-                if (sub != null) Text(sub, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
+                if (sub != null) Text(sub, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
             }
-            if (t.hasContent) ToolButton(PodsIcons.Search, "Search transcript") { m.reader.searchOpen = true }
+            if (t.hasContent) {
+                ToolButton(PodsIcons.Search, "Search transcript") { m.reader.searchOpen = true }
+                ToolButton(PodsIcons.Copy, "Copy full transcript", onClick = m.onCopyTranscript)
+            }
             if (t.quotes.isNotEmpty()) QuotesButton(t.quotes.size, m.reader.quotesOpen) { m.reader.quotesOpen = !m.reader.quotesOpen }
             if (t.hasContent) Box {
                 ToolButton(PodsIcons.More, "More transcript options") { menu = true }
@@ -471,7 +474,7 @@ private fun SearchBar(m: TranscriptModel) {
 /**
  * One paragraph: its timestamp (tap plays from there) and speaker, then the text. The cue under
  * the playhead is tinted, search hits are marked, nothing ever scrolls by itself (§3).
- * Long-press selects natively (Copy · Save quote); a tap opens 1-tap actions for the whole paragraph.
+ * Long-press selects natively (Copy · Save quote · Select all); a tap on the text does nothing, so it never shifts.
  * Narrow panes put the timestamp above the text; from ~480 dp it sits in a left gutter.
  */
 @Composable
@@ -480,7 +483,6 @@ private fun ParagraphItem(m: TranscriptModel, p: TranscriptParagraph, pIdx: Int)
     val activeCue = m.active?.takeIf { it.first == pIdx }?.second ?: -1
     val hits = m.matchesByParagraph[pIdx].orEmpty()
     val focus = m.currentMatch?.takeIf { it.paragraphIndex == pIdx }
-    val expanded = m.reader.expanded == p.id
     val cueStyle = SpanStyle(background = scheme.primary.copy(alpha = 0.16f))
     val hitStyle = SpanStyle(background = scheme.tertiaryContainer, color = scheme.onTertiaryContainer)
     val focusStyle = SpanStyle(background = scheme.tertiary, color = scheme.onTertiary)
@@ -498,7 +500,6 @@ private fun ParagraphItem(m: TranscriptModel, p: TranscriptParagraph, pIdx: Int)
     }
     val stamp = p.displayStartMs ?: p.rawStartMs
     val showStamp = m.t.timed && stamp != null
-    val toggle = { m.reader.expanded = if (expanded) null else p.id }
     val body: @Composable () -> Unit = {
         Column {
             if (!m.wide && (showStamp || p.speaker != null)) Row(
@@ -508,13 +509,11 @@ private fun ParagraphItem(m: TranscriptModel, p: TranscriptParagraph, pIdx: Int)
                 if (p.speaker != null) Speaker(p.speaker, Modifier.padding(start = if (showStamp) 4.dp else 0.dp))
             }
             if (m.wide && p.speaker != null) Speaker(p.speaker, Modifier.padding(top = 12.dp, bottom = 2.dp))
-            SelectableParagraph(m, p, text, expanded, toggle)
-            if (expanded) ParagraphActions(m, p, stamp)
+            SelectableParagraph(m, p, text)
         }
     }
     Box(
         Modifier.fillMaxWidth()
-            .background(if (expanded) scheme.surfaceContainerLow else Color.Transparent)
             .padding(start = if (m.wide) 4.dp else 16.dp, end = 16.dp, bottom = 8.dp),
     ) {
         if (m.wide) Row(verticalAlignment = Alignment.Top) {
@@ -557,7 +556,7 @@ private fun Stamp(ms: Long, seekable: Boolean, active: Boolean, onSeek: () -> Un
  * clipboard, so the quote is exactly what was selected.
  */
 @Composable
-private fun SelectableParagraph(m: TranscriptModel, p: TranscriptParagraph, text: AnnotatedString, expanded: Boolean, toggle: () -> Unit) {
+private fun SelectableParagraph(m: TranscriptModel, p: TranscriptParagraph, text: AnnotatedString) {
     val realClipboard = LocalClipboardManager.current
     val clipboard = remember(realClipboard) { CapturingClipboard(realClipboard) }
     val toolbar = remember { QuoteToolbar() }
@@ -565,10 +564,7 @@ private fun SelectableParagraph(m: TranscriptModel, p: TranscriptParagraph, text
         SelectionContainer {
             Text(
                 text, style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurface,
-                modifier = Modifier.fillMaxWidth().clickable(
-                    onClickLabel = if (expanded) "Hide paragraph actions" else "Paragraph actions", onClick = toggle,
-                    interactionSource = null, indication = null,
-                ),
+                modifier = Modifier.fillMaxWidth(),
             )
         }
     }
@@ -585,36 +581,6 @@ private fun SelectableParagraph(m: TranscriptModel, p: TranscriptParagraph, text
             onSelectAll = toolbar.selectAll?.let { sa -> { sa() } },
             onDismiss = { toolbar.hide() },
         )
-    }
-}
-
-/** 1-tap actions for a whole paragraph, each a 48 dp target: Copy quote · Save quote · Play from here. */
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-private fun ParagraphActions(m: TranscriptModel, p: TranscriptParagraph, stamp: Long?) = FlowRow(
-    Modifier.fillMaxWidth().padding(top = 4.dp),
-    horizontalArrangement = Arrangement.spacedBy(4.dp),
-) {
-    PillAction(PodsIcons.Copy, "Copy quote") { m.onCopyQuote(p.text, stamp) }
-    PillAction(PodsIcons.Quote, "Save quote") {
-        m.onSaveQuote(p.text, QuoteSpan(p.rawStartMs, p.rawEndMs, p.displayStartMs))
-        m.reader.expanded = null
-    }
-    if (m.seekable && stamp != null) PillAction(PodsIcons.PlayArrow, "Play from here") { m.onSeek(stamp) }
-}
-
-@Composable
-private fun PillAction(@DrawableRes icon: Int, label: String, onClick: () -> Unit) = Box(
-    Modifier.heightIn(min = 48.dp).clip(CircleShape).clickable(role = Role.Button, onClick = onClick),
-    contentAlignment = Alignment.Center,
-) {
-    Row(
-        Modifier.height(36.dp).clip(CircleShape).background(MaterialTheme.colorScheme.secondaryContainer).padding(start = 10.dp, end = 14.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        PodsIcon(icon, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSecondaryContainer)
-        Spacer(Modifier.width(6.dp))
-        Text(label, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSecondaryContainer, maxLines = 1)
     }
 }
 

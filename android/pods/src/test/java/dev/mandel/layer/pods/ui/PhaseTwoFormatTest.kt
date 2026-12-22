@@ -206,6 +206,61 @@ class PhaseTwoFormatTest {
         assertEquals(QuoteSpan(1_000, 9_000, 500), Fmt.quoteSpan(p, "not in here"))
     }
 
+    // ---- full transcript copy ----
+
+    private fun para(text: String, displayMs: Long? = null, speaker: String? = null, rawMs: Long? = displayMs) =
+        TranscriptTimelineItem.Paragraph(TranscriptParagraph("p-$text", rawMs, null, displayMs, speaker, emptyList(), text))
+
+    @Test fun fullTranscriptSeparatesPlainParagraphsWithBlankLines() {
+        assertEquals("First.\n\nSecond.", Fmt.fullTranscript(null, null, listOf(para("First."), para("Second."))))
+    }
+
+    @Test fun fullTranscriptPrefixesTimesAndSpeakersWhenKnown() {
+        assertEquals(
+            "Pilot\nSystems Show\n\n[0:00] Ann: Welcome.\n\n[12:34] Thanks.\n\nBo: Bye.\n\n[1:02:03] End.",
+            Fmt.fullTranscript(
+                "Pilot", "Systems Show",
+                listOf(para("Welcome.", 0L, "Ann"), para("Thanks.", 754_000L), para("Bye.", speaker = "Bo"), para("End.", 3_723_000L)),
+            ),
+        )
+    }
+
+    @Test fun fullTranscriptPrefersProgrammeTimeAndFallsBackToRaw() {
+        assertEquals("[0:05] A", Fmt.fullTranscript(null, null, listOf(para("A", displayMs = 5_000L, rawMs = 65_000L))))
+        assertEquals("[1:05] A", Fmt.fullTranscript(null, null, listOf(para("A", displayMs = null, rawMs = 65_000L))))
+    }
+
+    @Test fun fullTranscriptOmitsTimesWhenUntimed() {
+        assertEquals("Ann: Hi.", Fmt.fullTranscript("", "", listOf(para("Hi.", 5_000L, "Ann")), timed = false))
+    }
+
+    @Test fun fullTranscriptHeaderUsesOnlyTheTitlesPresent() {
+        val items = listOf(para("Hi."))
+        assertEquals("Pilot\n\nHi.", Fmt.fullTranscript(" Pilot ", "  ", items))
+        assertEquals("Systems Show\n\nHi.", Fmt.fullTranscript(null, "Systems\nShow", items))
+    }
+
+    @Test fun fullTranscriptTidiesWhitespaceAndSkipsBlankParagraphs() {
+        assertEquals(
+            "One two three.\n\nFour.",
+            Fmt.fullTranscript(null, null, listOf(para("  One\n two \t three. "), para(" \n "), para("Four.", speaker = "  "))),
+        )
+    }
+
+    @Test fun fullTranscriptIsEmptyWithoutAnyText() {
+        val gap = TranscriptTimelineItem.Gap(TranscriptGap(0, 10_000, 0, 10_000))
+        assertEquals("", Fmt.fullTranscript("Pilot", "Systems Show", emptyList()))
+        assertEquals("", Fmt.fullTranscript("Pilot", "Systems Show", listOf(para("  "), gap)))
+    }
+
+    @Test fun fullTranscriptMarksPartsNotTranscribedYet() {
+        val gap = TranscriptTimelineItem.Gap(TranscriptGap(0, 0, 750_000L, 1_125_000L))
+        assertEquals(
+            "[0:00] A\n\n[Not transcribed yet · 12:30–18:45]\n\n[18:45] B",
+            Fmt.fullTranscript(null, null, listOf(para("A", 0L), gap, para("B", 1_125_000L))),
+        )
+    }
+
     @Test fun timelineIndexSkipsGaps() {
         val para = { id: String -> TranscriptTimelineItem.Paragraph(TranscriptParagraph(id, 0, 0, 0, null, emptyList(), id)) }
         val items = listOf(para("a"), TranscriptTimelineItem.Gap(TranscriptGap(0, 10_000, 0, 10_000)), para("b"))
