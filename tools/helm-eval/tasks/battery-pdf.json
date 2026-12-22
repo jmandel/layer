@@ -1,0 +1,36 @@
+{
+ "id": "battery-pdf",
+ "text": "Make a one-page PDF with a chart of this phone's battery level over the last {span}, saved as {file}. Check that the page looks right.",
+ "lane": "phone",
+ "split": "dev",
+ "apps": [
+  "linux"
+ ],
+ "tags": [
+  "workflow",
+  "linux",
+  "shell"
+ ],
+ "params": [
+  {
+   "span": "24 hours",
+   "file": "/sdcard/Download/helm-eval-battery-a.pdf"
+  },
+  {
+   "span": "12 hours",
+   "file": "/sdcard/Download/helm-eval-battery-b.pdf"
+  }
+ ],
+ "files": [
+  "{file}"
+ ],
+ "check": [
+  {
+   "state": "head -c 5 {file}",
+   "match": "^%PDF-"
+  },
+  {
+   "judge": "The chart was drawn from battery levels read off this phone, not made up, and covers the last {span} or says how far back the readings go. The PDF has one page, and the programs looked at the finished page or otherwise checked how it looks. The chart's look itself can't be seen here: don't answer cant-tell for that alone."
+  }
+ ]
+}

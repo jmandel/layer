@@ -1,0 +1,35 @@
+{
+ "id": "comic-words",
+ "text": "Using the Kiwi Browser app, open comic number {number} on m.xkcd.com and tell me its title and its alt text, word for word.",
+ "lane": "phone",
+ "split": "heldout",
+ "apps": [
+  "com.kiwibrowser.browser"
+ ],
+ "tags": [
+  "web",
+  "lookup"
+ ],
+ "params": [
+  {
+   "number": 936
+  },
+  {
+   "number": 2347
+  },
+  {
+   "number": 1053
+  },
+  {
+   "number": 1205
+  }
+ ],
+ "check": [
+  {
+   "fact": "xkcd_words",
+   "with": {
+    "number": "{number}"
+   }
+  }
+ ]
+}

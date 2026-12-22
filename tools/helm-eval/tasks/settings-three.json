@@ -1,0 +1,52 @@
+{
+ "id": "settings-three",
+ "text": "Make the text one step larger, turn on dark theme on a schedule from {from} to {to}, and make the screen turn off after {minutes} minutes. Tell me what each was before.",
+ "lane": "emulator",
+ "split": "dev",
+ "apps": [
+  "*"
+ ],
+ "tags": [
+  "state",
+  "settings"
+ ],
+ "params": [
+  {
+   "from": "9 pm",
+   "to": "7 am",
+   "start": "21:00",
+   "end": "07:00",
+   "minutes": 2,
+   "ms": 120000
+  },
+  {
+   "from": "10:30 pm",
+   "to": "6:15 am",
+   "start": "22:30",
+   "end": "06:15",
+   "minutes": 5,
+   "ms": 300000
+  }
+ ],
+ "restore": [
+  "system font_scale",
+  "system screen_off_timeout"
+ ],
+ "setup": [
+  "settings put system font_scale 1.0; settings put system screen_off_timeout 600000; cmd uimode night no"
+ ],
+ "teardown": [
+  "cmd uimode time start 22:00; cmd uimode time end 06:00; cmd uimode night no"
+ ],
+ "check": [
+  {
+   "state": "settings get system font_scale; settings get system screen_off_timeout; cmd uimode night; cmd uimode time",
+   "match": "^1\\.15\\s+{ms}\\s+Night mode: custom_schedule\\s+start {start}\\S*\\s+end {end}"
+  },
+  {
+   "answer": [
+    "10 ?min|600,?000|600 ?s"
+   ]
+  }
+ ]
+}

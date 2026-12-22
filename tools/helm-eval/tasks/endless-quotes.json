@@ -1,0 +1,35 @@
+{
+ "id": "endless-quotes",
+ "text": "Using the Chrome Canary app, open quotes.toscrape.com/scroll, a page that loads more as you scroll. How many of its quotes are by {author}? Give the number and each quote in full.",
+ "lane": "phone",
+ "split": "heldout",
+ "apps": [
+  "com.chrome.canary"
+ ],
+ "tags": [
+  "web",
+  "long-list"
+ ],
+ "params": [
+  {
+   "author": "Mark Twain"
+  },
+  {
+   "author": "Jane Austen"
+  },
+  {
+   "author": "Marilyn Monroe"
+  },
+  {
+   "author": "Dr. Seuss"
+  }
+ ],
+ "check": [
+  {
+   "fact": "quotes_by",
+   "with": {
+    "author": "{author}"
+   }
+  }
+ ]
+}

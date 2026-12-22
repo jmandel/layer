@@ -1,0 +1,43 @@
+{
+ "id": "drawn-board",
+ "text": "Open {page}/board?seed={seed} in Chrome. When and from which stand do the buses to {one} and {two} leave, and where does the last bus of the day go?",
+ "lane": "emulator",
+ "split": "dev",
+ "apps": [
+  "com.android.chrome"
+ ],
+ "tags": [
+  "web",
+  "canvas",
+  "drawn"
+ ],
+ "params": [
+  {
+   "seed": 1,
+   "one": "Glenrock",
+   "two": "Kestrel Point",
+   "towns": [
+    "Glenrock",
+    "Kestrel Point"
+   ]
+  },
+  {
+   "seed": 2,
+   "one": "Birchwood",
+   "two": "Eastfield",
+   "towns": [
+    "Birchwood",
+    "Eastfield"
+   ]
+  }
+ ],
+ "check": [
+  {
+   "fact": "board_buses",
+   "with": {
+    "seed": "{seed}",
+    "towns": "{towns}"
+   }
+  }
+ ]
+}

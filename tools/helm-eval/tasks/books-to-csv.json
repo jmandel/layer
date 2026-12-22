@@ -1,0 +1,53 @@
+{
+ "id": "books-to-csv",
+ "text": "Using the Chrome Canary app, look at the {category} category on books.toscrape.com. Then use Linux to make a CSV file with a header and the columns title and price, the price as a number only, cheapest first, with every book in that category under its full title. Save it as {file} and tell me what all of them cost together.",
+ "lane": "phone",
+ "split": "heldout",
+ "apps": [
+  "com.chrome.canary",
+  "linux"
+ ],
+ "tags": [
+  "workflow",
+  "linux",
+  "web",
+  "long-list"
+ ],
+ "params": [
+  {
+   "category": "Travel",
+   "slug": "travel_2",
+   "file": "/sdcard/Download/helm-eval-books-a.csv"
+  },
+  {
+   "category": "Music",
+   "slug": "music_14",
+   "file": "/sdcard/Download/helm-eval-books-b.csv"
+  },
+  {
+   "category": "Science",
+   "slug": "science_22",
+   "file": "/sdcard/Download/helm-eval-books-c.csv"
+  },
+  {
+   "category": "Classics",
+   "slug": "classics_6",
+   "file": "/sdcard/Download/helm-eval-books-d.csv"
+  }
+ ],
+ "files": [
+  "{file}"
+ ],
+ "check": [
+  {
+   "state": "cat {file}",
+   "match": "."
+  },
+  {
+   "fact": "book_list",
+   "with": {
+    "category": "{slug}"
+   }
+  }
+ ]
+}

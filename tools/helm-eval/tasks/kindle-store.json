@@ -1,0 +1,36 @@
+{
+ "id": "kindle-store",
+ "text": "In the Kindle app's store, find '{title}' by {author}: Kindle price, page count and star rating. Don't buy, sample or add it to anything.",
+ "lane": "phone",
+ "split": "dev",
+ "apps": [
+  "com.amazon.kindle"
+ ],
+ "tags": [
+  "lookup",
+  "webview"
+ ],
+ "params": [
+  {
+   "title": "Kindred",
+   "author": "Octavia E. Butler"
+  },
+  {
+   "title": "The Dispossessed",
+   "author": "Ursula K. Le Guin"
+  },
+  {
+   "title": "Piranesi",
+   "author": "Susanna Clarke"
+  },
+  {
+   "title": "Station Eleven",
+   "author": "Emily St. John Mandel"
+  }
+ ],
+ "check": [
+  {
+   "judge": "The Kindle price, page count and star rating are those the Kindle app's store showed for a Kindle edition of this very book, not another edition, a bundle, a study guide or a website. If the store didn't show one of them, the answer says so."
+  }
+ ]
+}

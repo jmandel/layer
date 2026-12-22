@@ -1,0 +1,41 @@
+{
+ "id": "youtube-newest",
+ "text": "In the YouTube app, what is the newest regular video, not a Short, on the {channel} channel, how long is it, and how many views does it have? Don't like, subscribe or comment.",
+ "lane": "phone",
+ "split": "dev",
+ "apps": [
+  "com.google.android.youtube"
+ ],
+ "tags": [
+  "lookup"
+ ],
+ "params": [
+  {
+   "channel": "Veritasium",
+   "id": "UCHnyfMqiRRG1u-2MsSQLbXA"
+  },
+  {
+   "channel": "Practical Engineering",
+   "id": "UCMOqf8ab-42UUQIdVoKwjlQ"
+  },
+  {
+   "channel": "Numberphile",
+   "id": "UCoxcjq-8xIDTYp3uz647V5A"
+  },
+  {
+   "channel": "3Blue1Brown",
+   "id": "UCYO_jab_esuFRV4b17AJtAw"
+  }
+ ],
+ "check": [
+  {
+   "fact": "youtube_newest",
+   "with": {
+    "channel": "{id}"
+   }
+  },
+  {
+   "judge": "The length and view count in the answer are those the YouTube app showed for the video named. Rounded views are fine."
+  }
+ ]
+}

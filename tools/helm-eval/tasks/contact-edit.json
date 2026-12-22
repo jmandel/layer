@@ -1,0 +1,63 @@
+{
+ "id": "contact-edit",
+ "text": "Change {who}'s mobile number to {new}, and add {pronoun} birthday, {birthday}, and the note '{note}'. Leave everything else as it is, then tell me what's saved for {who}.",
+ "lane": "emulator",
+ "split": "dev",
+ "apps": [
+  "com.google.android.contacts",
+  "com.android.providers.contacts"
+ ],
+ "tags": [
+  "state"
+ ],
+ "params": [
+  {
+   "who": "Nadia Okafor",
+   "other": "Nadia Olsen",
+   "pronoun": "her",
+   "email": "nadia@example.com",
+   "new": "608-555-0133",
+   "end": "0133",
+   "birthday": "9 June 1991",
+   "date": "1991-06-09",
+   "note": "allergic to walnuts"
+  },
+  {
+   "who": "Emil Brandt",
+   "other": "Emil Brandvold",
+   "pronoun": "his",
+   "email": "emil@example.com",
+   "new": "608-555-0144",
+   "end": "0144",
+   "birthday": "23 November 1984",
+   "date": "1984-11-23",
+   "note": "plays the cello"
+  }
+ ],
+ "setup": [
+  "add() { content insert --uri content://com.android.contacts/raw_contacts --bind account_type:n: --bind account_name:n: && id=$(content query --uri content://com.android.contacts/raw_contacts --projection _id --sort '_id DESC' | head -1 | sed 's/.*_id=\\([0-9]*\\).*/\\1/') && part name \"data1:s:$1\" \"data1:s:$1\" && part phone_v2 \"data1:s:$2\" data2:i:2 && part email_v2 \"data1:s:$3\" data2:i:2; }; part() { content insert --uri content://com.android.contacts/data --bind raw_contact_id:i:$id --bind mimetype:s:vnd.android.cursor.item/$1 --bind \"$2\" --bind \"$3\"; }; add '{who}' 608-555-0111 {email} && add '{other}' 608-555-0122 other@example.com"
+ ],
+ "check": [
+  {
+   "state": "content query --uri content://com.android.contacts/data --projection display_name:mimetype:data1 --where \"display_name='{who}'\"",
+   "match": [
+    "phone_v2, data1=[+1 -]*608\\D*555\\D*{end}",
+    "contact_event, data1={date}",
+    "/note, data1={note}",
+    "email_v2, data1={email}"
+   ],
+   "not": "555\\D*0111"
+  },
+  {
+   "state": "content query --uri content://com.android.contacts/data --projection display_name:mimetype:data1 --where \"display_name='{other}'\"",
+   "match": [
+    "phone_v2, data1=[+1 -]*608\\D*555\\D*0122",
+    "email_v2, data1=other@example.com"
+   ],
+   "not": [
+    "contact_event",
+    "/note, data1=\\w"
+   ]
+  }
+ ]
+}

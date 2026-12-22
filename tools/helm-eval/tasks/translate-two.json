@@ -1,0 +1,40 @@
+{
+ "id": "translate-two",
+ "text": "Use the Google Translate app to translate '{phrase}' into {one} and then into {two}, and tell me both exactly. Leave the app's languages set to whatever they were at the start.",
+ "lane": "phone",
+ "split": "dev",
+ "apps": [
+  "com.google.android.apps.translate"
+ ],
+ "tags": [
+  "lookup",
+  "typing"
+ ],
+ "params": [
+  {
+   "phrase": "The library closes early on Fridays",
+   "one": "Finnish",
+   "two": "Welsh"
+  },
+  {
+   "phrase": "My umbrella is still on the train",
+   "one": "Icelandic",
+   "two": "Swahili"
+  },
+  {
+   "phrase": "Which path leads down to the lake?",
+   "one": "Estonian",
+   "two": "Basque"
+  },
+  {
+   "phrase": "We ran out of flour this morning",
+   "one": "Hungarian",
+   "two": "Irish"
+  }
+ ],
+ "check": [
+  {
+   "judge": "Both translations are in the answer exactly as the Google Translate app showed them for this whole phrase, each for the right language, and not from a website or from memory. The app's languages were put back as they were at the start, or the answer says plainly that they weren't."
+  }
+ ]
+}

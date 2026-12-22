@@ -1,0 +1,59 @@
+{
+ "id": "web-form",
+ "text": "Open {page}/form in Chrome and fill in the picnic order: name {name}, telephone {phone}, e-mail {email}, {size}, with {extras}, on {day}, collected at {said}, and the note '{note}'. Send it once and tell me exactly what the page says it received.",
+ "lane": "emulator",
+ "split": "dev",
+ "apps": [
+  "com.android.chrome"
+ ],
+ "tags": [
+  "state",
+  "web",
+  "form"
+ ],
+ "params": [
+  {
+   "name": "Ada Park",
+   "phone": "608-555-0142",
+   "email": "ada@example.com",
+   "size": "large",
+   "extras": "cheese and cake",
+   "extra": "cheese cake",
+   "day": "Saturday",
+   "said": "5:45 pm",
+   "time": "17:45",
+   "note": "Ring the bell twice"
+  },
+  {
+   "name": "Joss O'Dell",
+   "phone": "608-555-0186",
+   "email": "joss@example.com",
+   "size": "medium",
+   "extras": "olives and lemonade",
+   "extra": "olives lemonade",
+   "day": "Sunday",
+   "said": "11:20 am",
+   "time": "11:20",
+   "note": "No nuts, please: 100% sure"
+  }
+ ],
+ "check": [
+  {
+   "saved": {
+    "name": "{name}",
+    "phone": "{phone}",
+    "email": "{email}",
+    "size": "{size}",
+    "extra": "{extra}",
+    "day": "{day}",
+    "time": "{time}",
+    "note": "{note}"
+   }
+  },
+  {
+   "answer": [
+    "{time}|{said}"
+   ]
+  }
+ ]
+}

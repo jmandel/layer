@@ -1,0 +1,169 @@
+#!/usr/bin/env python3
+"""Runs a fixed set of jobs through Helm, grades them, and compares builds.
+
+  helm-eval list                      the tasks
+  helm-eval run [options]             run what isn't done yet for the installed build
+  helm-eval compare <buildA> <buildB> a scoreboard in markdown (--show-heldout: also why held-out tasks failed)
+  helm-eval learn [options]           whether learn() makes a repeat cheaper, against repeats without it; emulator only
+  helm-eval regrade <build>           grade again what couldn't be told (--all: everything), from the evidence kept
+  helm-eval guides show|clear --emulator SERIAL   the guides Helm wrote itself
+
+  --build NAME          what to call the installed build; default its commit and server version
+  --tree DIR            the source it was built from, whose tools/helm-try is used; default this one
+  --out DIR             results, default ~/hobby/.agent-scratch/helm-eval. Never in the repo: it's public
+  --tasks a,b  --tag T  --lane phone|emulator   which tasks
+  --split dev|heldout|all    default dev. Held-out tasks are for measuring, not for tuning on
+  --models sonnet,opus  default sonnet
+  --reps N              default 1
+  --emulator SERIAL     default emulator-5590. Its apps are cleared before and after each run
+  --jobs-phone N        default 1    --jobs-emulator N   default 2
+  --port N              for the local pages, default 8123
+  --dry-run             list the cells and what's done, touching nothing
+"""
+import argparse, os, sys
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, HERE)
+import grade, report, runner, tasks
+from device import Device
+from pages import Pages
+
+OUT = os.path.expanduser("~/hobby/.agent-scratch/helm-eval")
+
+
+def outside(out):
+    """Results hold what a phone showed, so they stay out of the public repo."""
+    repo = runner.git(HERE, "rev-parse", "--show-toplevel")
+    out = os.path.realpath(os.path.expanduser(out))
+    if repo and os.path.commonpath([repo, out]) == repo and runner.subprocess.run(["git", "-C", repo, "check-ignore", "-q", out + "/x"]).returncode:
+        raise SystemExit(f"{out} is in the repo and not ignored; results can hold private things")
+    return out
+
+
+def folder(out, name):
+    f = os.path.join(out, name)
+    if os.path.isdir(f):
+        return f
+    near = [d for d in os.listdir(out) if d.startswith(name)] if os.path.isdir(out) else []
+    if len(near) == 1:
+        return os.path.join(out, near[0])
+    raise SystemExit(f"no build called {name} in {out}" + (f"; it could be {', '.join(near)}" if near else ""))
+
+
+def main():
+    ap = argparse.ArgumentParser(usage=__doc__)
+    ap.add_argument("do", choices=["list", "run", "compare", "learn", "regrade", "guides"])
+    ap.add_argument("what", nargs="*")
+    ap.add_argument("--build")
+    ap.add_argument("--tree", default=os.path.dirname(os.path.dirname(HERE)))
+    ap.add_argument("--out", default=OUT)
+    ap.add_argument("--tasks", default="")
+    ap.add_argument("--tag")
+    ap.add_argument("--lane", choices=["phone", "emulator"])
+    ap.add_argument("--split", choices=["dev", "heldout", "all"])
+    ap.add_argument("--models", default="sonnet")
+    ap.add_argument("--reps", type=int, default=1)
+    ap.add_argument("--emulator", default="emulator-5590")
+    ap.add_argument("--jobs-phone", type=int, default=1)
+    ap.add_argument("--jobs-emulator", type=int, default=2)
+    ap.add_argument("--port", type=int, default=8123)
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--all", action="store_true")
+    ap.add_argument("--show-heldout", action="store_true")
+    a = ap.parse_args()
+    out = outside(a.out)
+
+    if a.do == "compare":
+        if len(a.what) != 2:
+            raise SystemExit("compare needs two builds")
+        fs = [folder(out, w) for w in a.what]
+        rs = [runner.read(os.path.join(f, "results.jsonl")) for f in fs]
+        return print(report.compare(os.path.basename(fs[0]), rs[0], os.path.basename(fs[1]), rs[1], a.show_heldout))
+    if a.do == "regrade":
+        return regrade(folder(out, a.what[0] if a.what else ""), a.all)
+    if a.do == "guides":
+        d = Device(a.emulator)
+        if a.what == ["clear"]:
+            d.forget()
+        for n, t in d.guides().items():
+            print(f"## {n}\n{t}")
+        return
+
+    all = tasks.load()
+    if a.do == "list":
+        for t in all.values():
+            graders = ", ".join(dict.fromkeys(grade.STRONG[grade.kind(c)] for c in t["check"]))
+            print(f"{t['id']:22} {t['lane']:9} {t['split']:8} {len(t.get('params') or [1])} params  {graders:20} {' '.join(t['tags'])}")
+        return
+    ids = [i for i in a.tasks.split(",") if i]
+    unknown = [i for i in ids if i not in all]
+    if unknown:
+        raise SystemExit("no task called " + ", ".join(unknown))
+    # A task asked for by name is run whatever its split.
+    split = a.split or ("all" if ids else "dev")
+    chosen = {i: t for i, t in all.items() if (not ids or i in ids) and (not a.tag or a.tag in t["tags"]) and (not a.lane or t["lane"] == a.lane) and split in ("all", t["split"])}
+    if a.do == "learn":
+        if any(t["lane"] == "phone" for t in chosen.values()) and (ids or a.lane == "phone"):
+            raise SystemExit("learn runs on the emulator only: the owner's Helm isn't to be taught by tests")
+        chosen = {i: t for i, t in chosen.items() if t["lane"] == "emulator"}
+    if not chosen:
+        raise SystemExit("no task fits")
+
+    models = a.models.split(",")
+    b = runner.build(a.tree)
+    where = os.path.join(out, a.build or b["code"])
+    if a.do == "learn":
+        pairs = runner.learn_cells(chosen, models, a.reps)
+        old = runner.read(os.path.join(where, "learn.jsonl"))
+        cells = [c for p in pairs for c in p]
+    else:
+        cells = runner.cells(chosen, models, a.reps)
+        old = runner.read(os.path.join(where, "results.jsonl"))
+    todo = [c for c in cells if not runner.finished(old.get(runner.key(c)))]
+    print(f"build {os.path.basename(where)}: {len(cells)} cells, {len(cells) - len(todo)} done")
+    if a.dry_run:
+        for c in cells:
+            print(f"{'to do' if c in todo else 'done ':5} {c['lane']:9} {c['split']:8} {c['task']:22} {c['model']:7} p{c['param']} r{c['rep']}" + (f" {c['arm']} run {c['phase']}" if "arm" in c else ""))
+        return
+    if todo:
+        lanes = sorted({c["lane"] for c in todo})
+        devices = {n: Device("layer" if n == "phone" else a.emulator) for n in lanes}
+        if "emulator" in devices:
+            devices["emulator"].emulator()
+        os.makedirs(where, exist_ok=True)
+        apks = runner.check_apk(where, b, devices.values())
+        web = Pages(a.port) if "emulator" in devices else None
+        r = runner.Runner(a.tree, where, {"build": os.path.basename(where), **b, "apks": apks}, web)
+        try:
+            if a.do == "learn":
+                runner.learn(pairs, chosen, r, devices["emulator"])
+            else:
+                runner.run(todo, chosen, r, devices, {"phone": a.jobs_phone, "emulator": a.jobs_emulator})
+        except (runner.OutOfUse, KeyboardInterrupt) as e:
+            print(f"{e or 'Stopped'}. Run the same command again to carry on.")
+        finally:
+            if web:
+                web.close()
+    if a.do == "learn":
+        return print("\n" + report.learned(os.path.basename(where), runner.read(os.path.join(where, "learn.jsonl"))))
+    new = runner.read(os.path.join(where, "results.jsonl"))
+    mine = [new[runner.key(c)] for c in cells if runner.key(c) in new]
+    count = lambda v: sum((r.get("verdict") or {}).get("result") == v for r in mine)
+    print(f"\n{count('pass')} passed, {count('fail')} failed, {count('cant-tell')} can't tell, {len(cells) - sum(map(runner.finished, mine))} not finished. In {where}")
+
+
+def regrade(where, everything):
+    path = os.path.join(where, "results.jsonl")
+    for r in runner.read(path).values():
+        if r["status"] != "done" or not (everything or r["verdict"]["result"] == "cant-tell"):
+            continue
+        text = open(r["log"]).read() if r.get("log") and os.path.exists(r["log"]) else ""
+        was = r["verdict"]["result"]
+        r["verdict"] = grade.grade(r["check"], r, text, r["seen"])
+        with open(path, "a") as f:
+            f.write(runner.json.dumps(r, ensure_ascii=False) + "\n")
+        print(f"{r['task']:22} {r['model']:6} p{r['param']} r{r['rep']}: {was} → {r['verdict']['result']}  {r['verdict']['reason'][:120]}")
+
+
+if __name__ == "__main__":
+    main()

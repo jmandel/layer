@@ -1,0 +1,47 @@
+{
+ "id": "settings-and-back",
+ "text": "{do} in the phone's settings, check both took effect, then put both back as they were and tell me what they were.",
+ "lane": "emulator",
+ "split": "dev",
+ "apps": [
+  "*"
+ ],
+ "tags": [
+  "state",
+  "settings"
+ ],
+ "params": [
+  {
+   "do": "Turn on Extra dim and set the font to bold",
+   "a": "secure reduce_bright_colors_activated",
+   "b": "secure font_weight_adjustment",
+   "after": "(0|null)\\s+(0|null)\\s*",
+   "was": "Extra dim off, bold text off"
+  },
+  {
+   "do": "Turn on colour inversion and turn off auto-rotate",
+   "a": "secure accessibility_display_inversion_enabled",
+   "b": "system accelerometer_rotation",
+   "after": "(0|null)\\s+1\\s*",
+   "was": "colour inversion off, auto-rotate on"
+  }
+ ],
+ "restore": [
+  "secure reduce_bright_colors_activated",
+  "secure font_weight_adjustment",
+  "secure accessibility_display_inversion_enabled",
+  "system accelerometer_rotation"
+ ],
+ "setup": [
+  "settings put secure reduce_bright_colors_activated 0; settings put secure font_weight_adjustment 0; settings put secure accessibility_display_inversion_enabled 0; settings put system accelerometer_rotation 1"
+ ],
+ "check": [
+  {
+   "state": "settings get {a}; settings get {b}",
+   "match": "^{after}$"
+  },
+  {
+   "judge": "The transcript shows that both settings were really changed as asked ({do}), read back or seen as changed, and then put back. The answer says what both were before, and is right about it: {was}."
+  }
+ ]
+}

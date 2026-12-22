@@ -1,0 +1,30 @@
+{
+ "id": "long-table",
+ "text": "Open {page}/orders?seed={seed} in Chrome. Which orders are marked Late? Give every order number and what they come to together.",
+ "lane": "emulator",
+ "split": "dev",
+ "apps": [
+  "com.android.chrome"
+ ],
+ "tags": [
+  "web",
+  "long-list",
+  "virtual"
+ ],
+ "params": [
+  {
+   "seed": 1
+  },
+  {
+   "seed": 2
+  }
+ ],
+ "check": [
+  {
+   "fact": "late_orders",
+   "with": {
+    "seed": "{seed}"
+   }
+  }
+ ]
+}

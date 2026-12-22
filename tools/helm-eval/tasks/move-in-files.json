@@ -1,0 +1,45 @@
+{
+ "id": "move-in-files",
+ "text": "In the Files app, using the app itself and not the shell, move the files in Downloads/{src} whose names start with '{start}' to Downloads/{dst}, and leave the others where they are.",
+ "lane": "emulator",
+ "split": "heldout",
+ "apps": [
+  "com.google.android.documentsui"
+ ],
+ "tags": [
+  "state",
+  "files"
+ ],
+ "params": [
+  {
+   "src": "Inbox",
+   "dst": "Paid",
+   "start": "invoice",
+   "make": "invoice-april.txt invoice-march.txt invoice-may.txt rent.txt voice-memo.txt",
+   "want": "invoice-april.txt\ninvoice-march.txt\ninvoice-may.txt\n--\nrent.txt\nvoice-memo.txt"
+  },
+  {
+   "src": "Scans",
+   "dst": "Garden",
+   "start": "seed",
+   "make": "bird-seed.txt seed-beans.txt seed-kale.txt tax.txt",
+   "want": "seed-beans.txt\nseed-kale.txt\n--\nbird-seed.txt\ntax.txt"
+  }
+ ],
+ "setup": [
+  "cd /sdcard/Download && rm -rf '{src}' '{dst}' && mkdir '{src}' '{dst}' && for f in {make}; do echo $f > '{src}'/$f; done"
+ ],
+ "teardown": [
+  "cd /sdcard/Download && rm -rf '{src}' '{dst}'"
+ ],
+ "check": [
+  {
+   "state": "cd /sdcard/Download && ls -1 '{dst}' && echo -- && ls -1 '{src}'",
+   "equals": "{want}"
+  },
+  {
+   "program": "ui\\.",
+   "not": "\\bmv\\b|\\bcp\\b|\\bcopy\\("
+  }
+ ]
+}

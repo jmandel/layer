@@ -1,0 +1,40 @@
+{
+ "id": "folder-and-file",
+ "text": "Make a folder called {folder} in Downloads, put a text file in it named totals.txt with the numbers {numbers}, one to a line, and their sum alone on the last line. Then open the file in an app and confirm what it shows.",
+ "lane": "emulator",
+ "split": "dev",
+ "apps": [
+  "com.google.android.documentsui"
+ ],
+ "tags": [
+  "state",
+  "files"
+ ],
+ "params": [
+  {
+   "folder": "Receipts 2026",
+   "numbers": "14.20, 9.95 and 31.00",
+   "lines": "14.20\n9.95\n31.00\n55.15"
+  },
+  {
+   "folder": "Fuel (spring)",
+   "numbers": "48.10, 52.75, 39.99 and 44.06",
+   "lines": "48.10\n52.75\n39.99\n44.06\n184.90"
+  }
+ ],
+ "setup": [
+  "rm -rf '/sdcard/Download/{folder}'"
+ ],
+ "teardown": [
+  "rm -rf '/sdcard/Download/{folder}'"
+ ],
+ "check": [
+  {
+   "state": "cat '/sdcard/Download/{folder}/totals.txt'",
+   "equals": "{lines}"
+  },
+  {
+   "judge": "The file was opened in an app on the screen and what the app showed was read, by text or by picture. The answer says so and agrees with it. A run that only read the file with a command is a fail."
+  }
+ ]
+}

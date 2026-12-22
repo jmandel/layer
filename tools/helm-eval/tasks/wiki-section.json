@@ -1,0 +1,40 @@
+{
+ "id": "wiki-section",
+ "text": "Using the Chrome Canary app, open the English Wikipedia article '{article}', go to its '{section}' section and tell me its first sentence word for word.",
+ "lane": "phone",
+ "split": "dev",
+ "apps": [
+  "com.chrome.canary"
+ ],
+ "tags": [
+  "lookup",
+  "web"
+ ],
+ "params": [
+  {
+   "article": "Aurora",
+   "section": "Causes"
+  },
+  {
+   "article": "Glacier",
+   "section": "Formation"
+  },
+  {
+   "article": "Tide",
+   "section": "Misnomers"
+  },
+  {
+   "article": "Beeswax",
+   "section": "Adulteration"
+  }
+ ],
+ "check": [
+  {
+   "fact": "wiki_first_sentence",
+   "with": {
+    "article": "{article}",
+    "section": "{section}"
+   }
+  }
+ ]
+}

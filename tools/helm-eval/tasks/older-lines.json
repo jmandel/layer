@@ -1,0 +1,29 @@
+{
+ "id": "older-lines",
+ "text": "Open {page}/log?seed={seed} in Chrome. It's the log of a pump, and older lines load as you scroll up. How many times was the filter blocked in the whole log, and who made the first start?",
+ "lane": "emulator",
+ "split": "heldout",
+ "apps": [
+  "com.android.chrome"
+ ],
+ "tags": [
+  "web",
+  "long-list"
+ ],
+ "params": [
+  {
+   "seed": 1
+  },
+  {
+   "seed": 3
+  }
+ ],
+ "check": [
+  {
+   "fact": "log_facts",
+   "with": {
+    "seed": "{seed}"
+   }
+  }
+ ]
+}

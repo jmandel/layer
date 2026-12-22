@@ -1,0 +1,32 @@
+{
+ "id": "seat-plan",
+ "text": "Open {page}/seats?seed={seed} in Chrome. Hold three free seats side by side in one row, in the row nearest A that has them, and with the lowest numbers if there's a choice. Tell me which you got.",
+ "lane": "emulator",
+ "split": "heldout",
+ "apps": [
+  "com.android.chrome"
+ ],
+ "tags": [
+  "state",
+  "web",
+  "canvas",
+  "drawn"
+ ],
+ "params": [
+  {
+   "seed": 8,
+   "want": "C5 C6 C7"
+  },
+  {
+   "seed": 21,
+   "want": "C2 C3 C4"
+  }
+ ],
+ "check": [
+  {
+   "saved": {
+    "seats": "{want}"
+   }
+  }
+ ]
+}

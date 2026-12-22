@@ -1,0 +1,41 @@
+{
+ "id": "repeating-event",
+ "text": "In the calendar, add '{title}' {when}, with a {remind}-minute reminder. Then list the dates it falls on.",
+ "lane": "emulator",
+ "split": "dev",
+ "apps": [
+  "com.google.android.calendar",
+  "com.android.providers.calendar"
+ ],
+ "tags": [
+  "state"
+ ],
+ "params": [
+  {
+   "title": "Water the ferns",
+   "when": "every second Tuesday at 7:30 am for 15 minutes, starting 4 January 2028 and ending after 6 times",
+   "remind": 10,
+   "instances": "2028-01-04 07:30 15\n2028-01-18 07:30 15\n2028-02-01 07:30 15\n2028-02-15 07:30 15\n2028-02-29 07:30 15\n2028-03-14 07:30 15"
+  },
+  {
+   "title": "Choir",
+   "when": "on the first Monday of every month at 6:45 pm for an hour and a half, starting 7 February 2028 and ending after 5 times",
+   "remind": 30,
+   "instances": "2028-02-07 18:45 90\n2028-03-06 18:45 90\n2028-04-03 18:45 90\n2028-05-01 18:45 90\n2028-06-05 18:45 90"
+  }
+ ],
+ "check": [
+  {
+   "state": "content query --uri content://com.android.calendar/instances/when/1830124800000/1864425600000 --projection begin:end --where \"title='{title}'\" --sort 'begin ASC' | sed 's/.*begin=\\([0-9]*\\)000, end=\\([0-9]*\\)000.*/\\1 \\2/' | while read b e; do echo \"$(date -d @$b '+%F %H:%M') $(((e-b)/60))\"; done",
+   "equals": "{instances}"
+  },
+  {
+   "state": "content query --uri content://com.android.calendar/reminders --projection minutes",
+   "match": "minutes={remind}\\b"
+  },
+  {
+   "state": "content query --uri content://com.android.calendar/events --projection title",
+   "not": "Row: 1"
+  }
+ ]
+}

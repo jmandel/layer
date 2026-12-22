@@ -1,0 +1,41 @@
+{
+ "id": "album-tracks",
+ "text": "In the Apple Music app, find the album '{album}' by {artist} and list its tracks with their lengths. Don't play or add anything.",
+ "lane": "phone",
+ "split": "dev",
+ "apps": [
+  "com.apple.android.music"
+ ],
+ "tags": [
+  "lookup",
+  "compose",
+  "long-list"
+ ],
+ "params": [
+  {
+   "album": "Blue Train",
+   "artist": "John Coltrane"
+  },
+  {
+   "album": "Time Out",
+   "artist": "Dave Brubeck"
+  },
+  {
+   "album": "Tapestry",
+   "artist": "Carole King"
+  },
+  {
+   "album": "Blue",
+   "artist": "Joni Mitchell"
+  }
+ ],
+ "check": [
+  {
+   "fact": "album_tracks",
+   "with": {
+    "artist": "{artist}",
+    "album": "{album}"
+   }
+  }
+ ]
+}

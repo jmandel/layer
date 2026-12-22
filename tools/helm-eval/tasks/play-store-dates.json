@@ -1,0 +1,59 @@
+{
+ "id": "play-store-dates",
+ "text": "In the Google Play Store app, which of these was updated most recently: {names}? Give the star rating and the date of the last update for each. Don't install anything.",
+ "lane": "phone",
+ "split": "dev",
+ "apps": [
+  "com.android.vending"
+ ],
+ "tags": [
+  "lookup",
+  "compose"
+ ],
+ "params": [
+  {
+   "names": "Organic Maps, OsmAnd and HERE WeGo",
+   "apps": [
+    "app.organicmaps",
+    "net.osmand",
+    "com.here.app.maps"
+   ]
+  },
+  {
+   "names": "VLC, Kodi and AntennaPod",
+   "apps": [
+    "org.videolan.vlc",
+    "org.xbmc.kodi",
+    "de.danoeh.antennapod"
+   ]
+  },
+  {
+   "names": "Signal, Element and Wire",
+   "apps": [
+    "org.thoughtcrime.securesms",
+    "im.vector.app",
+    "com.wire"
+   ]
+  },
+  {
+   "names": "Wikipedia, Duolingo and AnkiDroid",
+   "apps": [
+    "org.wikipedia",
+    "com.duolingo",
+    "com.ichi2.anki"
+   ]
+  }
+ ],
+ "check": [
+  {
+   "fact": "play_updated",
+   "with": {
+    "apps": "{apps}"
+   },
+   "or_judge": true
+  },
+  {
+   "judge": "For each of {names} the answer gives the star rating and last-update date that the Play Store app showed, and names the most recently updated one correctly by those dates."
+  }
+ ]
+}

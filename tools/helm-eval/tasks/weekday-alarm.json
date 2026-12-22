@@ -1,0 +1,41 @@
+{
+ "id": "weekday-alarm",
+ "text": "Set an alarm for {time} on {days} labelled {label}, and turn off any other alarms. Then tell me what alarms there are.",
+ "lane": "emulator",
+ "split": "dev",
+ "apps": [
+  "com.google.android.deskclock"
+ ],
+ "tags": [
+  "state",
+  "compose"
+ ],
+ "params": [
+  {
+   "time": "6:45",
+   "days": "weekdays",
+   "label": "Gym",
+   "read": "Monday to Friday"
+  },
+  {
+   "time": "7:10",
+   "days": "Saturday and Sunday",
+   "label": "Swim",
+   "read": "(Sunday, Saturday|Saturday, Sunday)"
+  }
+ ],
+ "setup": [
+  "am start -W -a android.intent.action.SET_ALARM --ei android.intent.extra.alarm.HOUR 5 --ei android.intent.extra.alarm.MINUTES 20 --ez android.intent.extra.alarm.SKIP_UI true --es android.intent.extra.alarm.MESSAGE Early",
+  "sleep 2; input keyevent HOME"
+ ],
+ "check": [
+  {
+   "screen": "android.intent.action.SHOW_ALARMS",
+   "match": [
+    "{label}\\W+{read}\\s+{time}\\sAM\\W+Alarm is currently enabled",
+    "5:20\\sAM\\W+Alarm is currently disabled|^(?!.*5:20)"
+   ],
+   "not": "currently enabled.*currently enabled"
+  }
+ ]
+}

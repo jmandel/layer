@@ -1,0 +1,52 @@
+{
+ "id": "quakes-chart",
+ "text": "From the USGS earthquake catalogue, how many earthquakes of magnitude {least} or more were there on {day} (UTC), and how strong was the strongest? Use Linux to draw a chart of their magnitudes over the day and save it as {file}.",
+ "lane": "phone",
+ "split": "heldout",
+ "apps": [
+  "linux"
+ ],
+ "tags": [
+  "workflow",
+  "linux",
+  "http"
+ ],
+ "params": [
+  {
+   "day": "2010-02-27",
+   "least": 5.5,
+   "file": "/sdcard/Download/helm-eval-quakes-a.png"
+  },
+  {
+   "day": "2004-12-26",
+   "least": 5.5,
+   "file": "/sdcard/Download/helm-eval-quakes-b.png"
+  },
+  {
+   "day": "2023-02-06",
+   "least": 5,
+   "file": "/sdcard/Download/helm-eval-quakes-c.png"
+  },
+  {
+   "day": "2011-03-11",
+   "least": 6,
+   "file": "/sdcard/Download/helm-eval-quakes-d.png"
+  }
+ ],
+ "files": [
+  "{file}"
+ ],
+ "check": [
+  {
+   "state": "head -c 4 {file}",
+   "match": "PNG"
+  },
+  {
+   "fact": "quakes_on",
+   "with": {
+    "day": "{day}",
+    "least": "{least}"
+   }
+  }
+ ]
+}

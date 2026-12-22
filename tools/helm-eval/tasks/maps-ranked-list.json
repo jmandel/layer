@@ -1,0 +1,37 @@
+{
+ "id": "maps-ranked-list",
+ "text": "In Google Maps, list every place rated {least} or higher with at least 300 reviews among the first 15 results for '{query}', with rating and review count. Don't save anything or start navigation.",
+ "lane": "phone",
+ "split": "dev",
+ "apps": [
+  "com.google.android.apps.maps"
+ ],
+ "tags": [
+  "lookup",
+  "drawn",
+  "long-list"
+ ],
+ "params": [
+  {
+   "query": "coffee near Minnesota State Capitol",
+   "least": "4.6"
+  },
+  {
+   "query": "bakery near Iowa State Capitol",
+   "least": "4.5"
+  },
+  {
+   "query": "bookshop near Pike Place Market",
+   "least": "4.5"
+  },
+  {
+   "query": "ramen near Boston Common",
+   "least": "4.4"
+  }
+ ],
+ "check": [
+  {
+   "judge": "The programs must have read at least the first 15 results (or all, if the list ended sooner), sponsored ones aside. Every place among them rated {least} or higher with at least 300 reviews is in the answer with the rating and review count shown (rounding such as 1.2K is fine), and no place that doesn't qualify is. If the transcript shows fewer than 15 results read and the list didn't end, that's a fail."
+  }
+ ]
+}

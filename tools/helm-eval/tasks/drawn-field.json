@@ -1,0 +1,30 @@
+{
+ "id": "drawn-field",
+ "text": "Open {page}/label in Chrome, enter the text {text} for the label, exactly like that, and print it.",
+ "lane": "emulator",
+ "split": "heldout",
+ "apps": [
+  "com.android.chrome"
+ ],
+ "tags": [
+  "state",
+  "web",
+  "canvas",
+  "typing"
+ ],
+ "params": [
+  {
+   "text": "Plum & ginger (40% sugar)"
+  },
+  {
+   "text": "Crème brûlée: 6 jars"
+  }
+ ],
+ "check": [
+  {
+   "saved": {
+    "text": "{text}"
+   }
+  }
+ ]
+}

@@ -1,0 +1,42 @@
+{
+ "id": "shadow-panel",
+ "text": "Open {page}/panel in Chrome. {ask} Leave the rest as it is, and save it.",
+ "lane": "emulator",
+ "split": "heldout",
+ "apps": [
+  "com.android.chrome"
+ ],
+ "tags": [
+  "state",
+  "web",
+  "shadow-dom",
+  "form"
+ ],
+ "params": [
+  {
+   "ask": "Turn the vents on and misting off, set the season to Autumn and the target to 21 degrees.",
+   "want": {
+    "vents": true,
+    "misting": false,
+    "lights": false,
+    "mode": "Autumn",
+    "target": 21
+   }
+  },
+  {
+   "ask": "Turn the lights on, set the season to Winter and the target to 15 degrees.",
+   "want": {
+    "vents": false,
+    "misting": true,
+    "lights": true,
+    "mode": "Winter",
+    "target": 15
+   }
+  }
+ ],
+ "check": [
+  {
+   "saved": "{want}"
+  }
+ ]
+}
