@@ -55,7 +55,7 @@ import java.util.concurrent.TimeUnit;
  */
 @SuppressLint({"PrivateApi", "SoonBlockedPrivateApi", "BlockedPrivateApi"})
 public final class HelmServer extends IHelmServer.Stub {
-    public static final int VERSION = 8;
+    public static final int VERSION = 9;
     public static final int PORT = 28417;
     static final String PKG = "dev.mandel.layer.helm";
     static final String AUTHORITY = PKG + ".server";
@@ -94,7 +94,20 @@ public final class HelmServer extends IHelmServer.Stub {
         Image last;
         long lastFrameAt;
         List<AccessibilityNodeInfo> items = new ArrayList<>();
+        String[] seen = {};
+        int[] seenAt = {};
         final List<Integer> taskIds = new ArrayList<>();
+        /** Elements scripts were given, by ref. Refs aren't reused, so an old one can't mean something else. */
+        private final java.util.LinkedHashMap<Integer, AccessibilityNodeInfo> kept = new java.util.LinkedHashMap<>();
+        private int refs;
+
+        synchronized int keep(AccessibilityNodeInfo n) {
+            kept.put(++refs, n);
+            if (kept.size() > 8_000) kept.remove(kept.keySet().iterator().next());
+            return refs;
+        }
+
+        synchronized AccessibilityNodeInfo kept(int ref) { return kept.get(ref); }
     }
 
     private HelmServer(Context ctx) throws Exception {
@@ -316,17 +329,16 @@ public final class HelmServer extends IHelmServer.Stub {
 
     // ---- apps ----
 
-    @Override public String open(int id, String component, String uri) {
+    @Override public String open(int id, String[] intent, String pkg) {
         Screen s = screen(id);
         long me = Binder.clearCallingIdentity();
         try {
-            String pkg = component == null ? null : component.substring(0, component.indexOf('/'));
+            s.seen = new String[0];
+            for (String x : intent) if (x.startsWith("--display") || x.equals("--user")) return "error: " + x + " isn't allowed";
             if (PKG.equals(pkg)) return "error: that's Helm itself";
             if (pkg != null && pkg.equals(ownerApp())) return "error: the owner is using that app right now; do something else or ask";
             List<String> cmd = new ArrayList<>(List.of("am", "start", "-W", "--display", "" + id));
-            if (component != null) cmd.addAll(List.of("-n", component));
-            if (uri != null) cmd.addAll(List.of("-a", "android.intent.action.VIEW", "-d", uri));
-            else cmd.addAll(List.of("-a", "android.intent.action.MAIN", "-c", "android.intent.category.LAUNCHER"));
+            cmd.addAll(List.of(intent));
             String out = exec(cmd, null, 15_000);
             if (out.contains("Error") || out.contains("Exception")) return "error: " + clip(out, 400);
             drawn(s);
@@ -484,11 +496,43 @@ public final class HelmServer extends IHelmServer.Stub {
         m.invoke(u, UiAutomation.FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES);
         android.accessibilityservice.AccessibilityServiceInfo i = u.getServiceInfo();
         i.flags |= android.accessibilityservice.AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
-                | android.accessibilityservice.AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS;
+                | android.accessibilityservice.AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS
+                // Without this, the words beside a web page's boxes and in many apps' rows are left out.
+                | android.accessibilityservice.AccessibilityServiceInfo.FLAG_INCLUDE_NOT_IMPORTANT_VIEWS;
         u.setServiceInfo(i);
         SystemClock.sleep(500);
+        // Toasts are gone before the screen is next read.
+        u.setOnAccessibilityEventListener(e -> {
+            if (e.getEventType() != android.view.accessibility.AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED || !String.valueOf(e.getClassName()).contains("Toast")) return;
+            String text = String.join(" ", e.getText().stream().map(String::valueOf).toList());
+            synchronized (toasts) { toasts.add(new String[] {String.valueOf(e.getPackageName()), text}); if (toasts.size() > 50) toasts.remove(0); }
+        });
         ui = u;
         return u;
+    }
+
+    private final List<String[]> toasts = new ArrayList<>();
+
+    @Override public String messages(int id) {
+        screen(id);
+        long me = Binder.clearCallingIdentity();
+        try {
+            List<String> here = new ArrayList<>();
+            for (Object t : rootTasks(id)) {
+                android.content.ComponentName c = (android.content.ComponentName) field(t, "topActivity");
+                if (c != null) here.add(c.getPackageName());
+            }
+            StringBuilder out = new StringBuilder();
+            synchronized (toasts) {
+                for (String[] t : toasts) if (here.contains(t[0])) out.append(t[1].replace('\n', ' ')).append('\n');
+                toasts.removeIf(t -> here.contains(t[0]));
+            }
+            return out.toString();
+        } catch (Exception e) {
+            return "";
+        } finally {
+            Binder.restoreCallingIdentity(me);
+        }
     }
 
     @Override public String see(int id) {
@@ -532,15 +576,85 @@ public final class HelmServer extends IHelmServer.Stub {
         }
     }
 
+    @Override public ParcelFileDescriptor nodes(int id) {
+        Screen s = screen(id);
+        long me = Binder.clearCallingIdentity();
+        try {
+            StringBuilder out = new StringBuilder("[");
+            List<AccessibilityNodeInfo> roots = new ArrayList<>();
+            List<AccessibilityWindowInfo> ws = ui().getWindowsOnAllDisplays().get(id);
+            if (ws != null) for (AccessibilityWindowInfo w : ws) {
+                AccessibilityNodeInfo root = w.getRoot();
+                if (root != null) roots.add(root);
+            }
+            java.util.Map<AccessibilityNodeInfo, String> drawn = drawn(s, roots);
+            for (AccessibilityNodeInfo root : roots) raw(s, root, 0, out, drawn);
+            if (out.length() > 1) out.setLength(out.length() - 2);
+            byte[] all = out.append(']').toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            ParcelFileDescriptor[] pipe = ParcelFileDescriptor.createPipe();
+            new Thread(() -> {
+                try (java.io.OutputStream o = new ParcelFileDescriptor.AutoCloseOutputStream(pipe[1])) { o.write(all); } catch (java.io.IOException e) { /* nobody's reading */ }
+            }).start();
+            return pipe[0];
+        } catch (Exception e) {
+            throw new IllegalStateException(e.toString());
+        } finally {
+            Binder.restoreCallingIdentity(me);
+        }
+    }
+
+    /** One element and those in it, as JSON with only what isn't usual. */
+    private void raw(Screen s, AccessibilityNodeInfo n, int parent, StringBuilder out, java.util.Map<AccessibilityNodeInfo, String> drawn) {
+        int ref = s.keep(n);
+        Rect b = new Rect();
+        n.getBoundsInScreen(b);
+        out.append("{\"ref\":").append(ref).append(",\"in\":").append(parent)
+                .append(",\"at\":[").append(b.left).append(',').append(b.top).append(',').append(b.right).append(',').append(b.bottom).append(']');
+        put(out, "class", String.valueOf(n.getClassName()).replaceAll(".*[.]", ""));
+        put(out, "text", n.getText());
+        put(out, "drawn", drawn.get(n));
+        put(out, "desc", n.getContentDescription());
+        put(out, "hint", n.getHintText());
+        put(out, "state", n.getStateDescription());
+        if (android.os.Build.VERSION.SDK_INT >= 36) put(out, "more", n.getSupplementalDescription());
+        put(out, "role", n.getExtras().getCharSequence("AccessibilityNodeInfo.roleDescription"));
+        put(out, "id", n.getViewIdResourceName() == null ? null : n.getViewIdResourceName().replaceAll(".*/", ""));
+        if (parent == 0) put(out, "app", n.getPackageName());
+        if (n.isClickable() || n.isEditable() || n.isCheckable() || n.isScrollable()) put(out, "name", name(n, drawn));
+        flag(out, "can", n.isClickable());
+        flag(out, "edit", n.isEditable());
+        flag(out, "scrolls", n.isScrollable());
+        if (n.isCheckable()) out.append(",\"checked\":").append(n.isChecked());
+        flag(out, "selected", n.isSelected());
+        flag(out, "focused", n.isFocused());
+        flag(out, "off", !n.isEnabled());
+        flag(out, "hidden", !n.isVisibleToUser());
+        if (place(n) != 0) out.append(",\"place\":").append(place(n));
+        out.append("},\n");
+        for (int i = 0; i < n.getChildCount(); i++) {
+            AccessibilityNodeInfo c = n.getChild(i);
+            if (c != null) raw(s, c, ref, out, drawn);
+        }
+    }
+
+    private static void put(StringBuilder out, String name, CharSequence v) {
+        if (v != null && v.length() > 0) out.append(",\"").append(name).append("\":").append(org.json.JSONObject.quote(v.toString()));
+    }
+
+    private static void flag(StringBuilder out, String name, boolean on) { if (on) out.append(",\"").append(name).append("\":true"); }
+
     private String read(int display, List<AccessibilityNodeInfo> items) throws Exception {
         List<AccessibilityWindowInfo> ws = ui().getWindowsOnAllDisplays().get(display);
         StringBuilder out = new StringBuilder(), below = new StringBuilder();
         if (ws == null) return "";
+        Screen s;
+        synchronized (screens) { s = screens.get(display); }
+        java.util.Map<AccessibilityNodeInfo, String> drawn = drawn(s, ws.stream().map(AccessibilityWindowInfo::getRoot).filter(java.util.Objects::nonNull).toList());
         for (AccessibilityWindowInfo w : ws) {
             if (display == 0 && w.getType() != AccessibilityWindowInfo.TYPE_APPLICATION) continue;
             AccessibilityNodeInfo root = w.getRoot();
             if (root == null || PKG.contentEquals(String.valueOf(root.getPackageName()))) continue;
-            walk(root, items, out, below);
+            walk(root, items, out, below, drawn);
         }
         if (out.length() > ON_MAX) return out.substring(0, ON_MAX) + "\n(more; scroll)";
         if (below.length() == 0) return out.toString();
@@ -560,27 +674,97 @@ public final class HelmServer extends IHelmServer.Stub {
         return x.getInt("AccessibilityNodeInfo.unclippedBottom", r.bottom) <= r.top ? -1 : 1;
     }
 
-    /** Scrolls an item of a web page into view, if it isn't. */
-    private void show(Screen s, int item) {
-        if (item < 1 || item > s.items.size()) return;
-        AccessibilityNodeInfo n = s.items.get(item - 1);
-        if (n.refresh() && place(n) != 0 && n.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SHOW_ON_SCREEN.getId())) settle(s, 2000);
-    }
-
     private static CharSequence label(AccessibilityNodeInfo n) {
-        if (n.getText() != null && n.getText().length() > 0) return n.getText();
-        if (n.getContentDescription() != null && n.getContentDescription().length() > 0) return n.getContentDescription();
-        return null;
+        CharSequence own = n.getText() != null && n.getText().length() > 0 ? n.getText() : n.getContentDescription();
+        // Chrome puts a control's name here when it comes from a label beside it.
+        CharSequence more = android.os.Build.VERSION.SDK_INT >= 36 ? n.getSupplementalDescription() : null;
+        if (own == null || own.length() == 0) return more == null || more.length() == 0 ? null : more;
+        return more == null || more.length() == 0 || own.toString().contains(more) ? own : own + ", " + more;
     }
 
-    private static void gather(AccessibilityNodeInfo n, StringBuilder into) {
+    private static void gather(AccessibilityNodeInfo n, StringBuilder into, java.util.Map<AccessibilityNodeInfo, String> drawn) {
+        String here = drawn.get(n);
+        if (here != null) into.append(into.length() > 0 ? " · " : "").append(here);
         for (int i = 0; i < n.getChildCount() && into.length() < 200; i++) {
             AccessibilityNodeInfo c = n.getChild(i);
             if (c == null || !c.isVisibleToUser() || c.isClickable() || c.isEditable()) continue;
             CharSequence l = label(c);
             if (l != null) into.append(into.length() > 0 ? " · " : "").append(l);
-            else gather(c, into);
+            else gather(c, into, drawn);
         }
+    }
+
+    /** What to call an element: its own words, or those inside it. */
+    private String name(AccessibilityNodeInfo n, java.util.Map<AccessibilityNodeInfo, String> drawn) {
+        CharSequence own = label(n);
+        if (own != null) return own.toString();
+        StringBuilder in = new StringBuilder();
+        gather(n, in, drawn);
+        return in.toString();
+    }
+
+    @Override public boolean unsaid(int id) {
+        screen(id);
+        long me = Binder.clearCallingIdentity();
+        try {
+            List<AccessibilityWindowInfo> ws = ui().getWindowsOnAllDisplays().get(id);
+            if (ws != null) for (AccessibilityWindowInfo w : ws) if (w.getRoot() != null && unsaid(w.getRoot())) return true;
+            return false;
+        } catch (Exception e) {
+            return false;
+        } finally {
+            Binder.restoreCallingIdentity(me);
+        }
+    }
+
+    /** A control, or a sizeable end of the tree, without a word to it. */
+    private boolean unsaid(AccessibilityNodeInfo n) {
+        if (!n.isVisibleToUser() || place(n) != 0) return false;
+        boolean control = n.isClickable() || n.isCheckable();
+        if (control && name(n, java.util.Map.of()).isEmpty()) return true;
+        if (n.getChildCount() == 0 && label(n) == null && !String.valueOf(n.getClassName()).endsWith("ImageView")) {
+            Rect r = new Rect();
+            n.getBoundsInScreen(r);
+            if (r.width() > 200 && r.height() > 40) return true;
+        }
+        for (int i = 0; i < n.getChildCount(); i++) {
+            AccessibilityNodeInfo c = n.getChild(i);
+            if (c != null && unsaid(c)) return true;
+        }
+        return false;
+    }
+
+    @Override public void seen(int id, String[] lines, int[] boxes) {
+        Screen s = screen(id);
+        s.seen = lines;
+        s.seenAt = boxes;
+    }
+
+    /** The lines seen in the picture that no element says, each with the innermost element it's drawn in. */
+    private java.util.Map<AccessibilityNodeInfo, String> drawn(Screen s, List<AccessibilityNodeInfo> roots) {
+        java.util.Map<AccessibilityNodeInfo, String> out = new java.util.HashMap<>();
+        for (int i = 0; s != null && i < s.seen.length; i++) {
+            int x = (s.seenAt[i * 4] + s.seenAt[i * 4 + 2]) / 2, y = (s.seenAt[i * 4 + 1] + s.seenAt[i * 4 + 3]) / 2;
+            // The smallest, since clear layers often cover everything.
+            AccessibilityNodeInfo in = null;
+            for (AccessibilityNodeInfo root : roots) in = smallest(root, x, y, in);
+            // Words in a photo aren't the app's.
+            if (in != null && label(in) == null && !String.valueOf(in.getClassName()).endsWith("ImageView")) out.merge(in, s.seen[i], (a, b) -> a + " " + b);
+        }
+        return out;
+    }
+
+    private static AccessibilityNodeInfo smallest(AccessibilityNodeInfo n, int x, int y, AccessibilityNodeInfo best) {
+        Rect r = new Rect(), b = new Rect();
+        n.getBoundsInScreen(r);
+        if (!n.isVisibleToUser() || !r.contains(x, y)) return best;
+        if (best != null) best.getBoundsInScreen(b);
+        if (best == null || (long) r.width() * r.height() <= (long) b.width() * b.height()) best = n;
+        for (int i = 0; i < n.getChildCount(); i++) {
+            AccessibilityNodeInfo c = n.getChild(i);
+            if (c != null) best = smallest(c, x, y, best);
+        }
+        return best;
     }
 
     private static boolean hasControls(AccessibilityNodeInfo n) {
@@ -591,7 +775,7 @@ public final class HelmServer extends IHelmServer.Stub {
         return false;
     }
 
-    private void walk(AccessibilityNodeInfo n, List<AccessibilityNodeInfo> items, StringBuilder on, StringBuilder below) {
+    private void walk(AccessibilityNodeInfo n, List<AccessibilityNodeInfo> items, StringBuilder on, StringBuilder below, java.util.Map<AccessibilityNodeInfo, String> drawn) {
         if (n == null || !n.isVisibleToUser()) return;
         int place = place(n);
         if (place < 0 && n.getChildCount() == 0) return;
@@ -600,14 +784,13 @@ public final class HelmServer extends IHelmServer.Stub {
         boolean control = n.isClickable() || n.isEditable() || n.isCheckable() || n.isLongClickable();
         boolean deeper = true;
         if (place >= 0 && (control || n.isScrollable())) {
-            StringBuilder l = new StringBuilder(own == null ? "" : own);
-            if (own == null && control) gather(n, l);
+            String l = control ? name(n, drawn) : own == null ? "" : own.toString();
             items.add(n);
             String kind = n.isEditable() ? "field" : n.isCheckable() ? (n.isChecked() ? "on" : "off") : control ? "button" : "list";
             out.append('[').append(items.size()).append("] ").append(kind);
             if (n.isEditable() && n.isPassword()) out.append(" (password)");
-            else if (n.isEditable() && n.isShowingHintText()) out.append(" (empty) hint: ").append(clip(l.toString(), 80));
-            else if (l.length() > 0) out.append(' ').append(clip(l.toString().replace('\n', ' '), 220));
+            else if (n.isEditable() && n.isShowingHintText()) out.append(" (empty) hint: ").append(clip(l, 80));
+            else if (l.length() > 0) out.append(' ').append(clip(l.replace('\n', ' '), 220));
             else if (n.getViewIdResourceName() != null) out.append(" id:").append(n.getViewIdResourceName().replaceAll(".*/", ""));
             if (n.isSelected()) out.append(" (selected)");
             if (n.isFocused()) out.append(" (focused)");
@@ -615,14 +798,16 @@ public final class HelmServer extends IHelmServer.Stub {
             out.append('\n');
             deeper = !control || hasControls(n);
         } else if (own != null && place >= 0) {
-            out.append(clip(own.toString().replace('\n', ' '), 600)).append('\n');
+            out.append(clip(own.toString().replace('\n', ' '), 4_000)).append('\n');
+        } else if (drawn.containsKey(n)) {
+            out.append(drawn.get(n)).append('\n');
         }
         if (!deeper) return;
         for (int i = 0; i < n.getChildCount() && on.length() < ON_MAX + 1_000 && below.length() < BELOW_MAX + 1_000; i++) {
             AccessibilityNodeInfo c = n.getChild(i);
             // Texts already folded into an unlabelled control above aren't repeated.
             if (control && own == null && c != null && !c.isClickable() && !c.isEditable() && !hasControls(c)) continue;
-            walk(c, items, on, below);
+            walk(c, items, on, below, drawn);
         }
     }
 
@@ -655,14 +840,35 @@ public final class HelmServer extends IHelmServer.Stub {
 
     // ---- acting ----
 
-    private Rect find(Screen s, int item) {
+    private AccessibilityNodeInfo item(Screen s, int item) {
         if (item < 1 || item > s.items.size()) throw new IllegalArgumentException("no item [" + item + "]; see the screen again");
-        AccessibilityNodeInfo n = s.items.get(item - 1);
-        if (!n.refresh() || !n.isVisibleToUser()) throw new IllegalArgumentException("[" + item + "] is gone; see the screen again");
-        Rect r = new Rect();
-        n.getBoundsInScreen(r);
-        if (!r.intersect(0, 0, s.width, s.height)) throw new IllegalArgumentException("[" + item + "] is off screen; scroll to it");
-        return r;
+        return s.items.get(item - 1);
+    }
+
+    /** Where an element is, once it's on the screen and has stopped moving: pages shift while they load. */
+    private Rect steady(Screen s, AccessibilityNodeInfo n) {
+        Rect last = null;
+        int shown = 0;
+        long end = SystemClock.uptimeMillis() + 5_000;
+        while (true) {
+            if (!n.refresh() || !n.isVisibleToUser()) throw new IllegalArgumentException("that's gone; see the screen again");
+            if (place(n) != 0 && shown++ < 3 && n.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SHOW_ON_SCREEN.getId())) {
+                settle(s, 1500);
+                last = null;
+                continue;
+            }
+            Rect r = new Rect();
+            n.getBoundsInScreen(r);
+            if (!r.intersect(0, 0, s.width, s.height)) throw new IllegalArgumentException("that's off the screen; scroll to it");
+            if (r.equals(last) || SystemClock.uptimeMillis() > end) return r;
+            last = r;
+            SystemClock.sleep(150);
+        }
+    }
+
+    private void touch(Screen s, AccessibilityNodeInfo n, long ms) throws Exception {
+        Rect r = steady(s, n);
+        gesture(s.id, r.exactCenterX(), r.exactCenterY(), r.exactCenterX(), r.exactCenterY(), ms);
     }
 
     private void send(int display, MotionEvent e, int mode) throws Exception {
@@ -684,9 +890,62 @@ public final class HelmServer extends IHelmServer.Stub {
         }
     }
 
+    /** A drag that stops before letting go, so the content doesn't fly on past what hasn't been read. */
+    private void drag(int display, float x1, float y1, float x2, float y2) throws Exception {
+        long down = SystemClock.uptimeMillis();
+        for (int i = 0; i <= 41; i++) {
+            float k = Math.min(1f, i / 25f);
+            MotionEvent e = MotionEvent.obtain(down, SystemClock.uptimeMillis(), i == 0 ? MotionEvent.ACTION_DOWN : i > 40 ? MotionEvent.ACTION_UP : MotionEvent.ACTION_MOVE,
+                    x1 + (x2 - x1) * k + (i > 25 ? i % 2 : 0), y1 + (y2 - y1) * k, 0);
+            e.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+            send(display, e, i > 40 ? 2 : 0);
+            e.recycle();
+            SystemClock.sleep(10);
+        }
+    }
+
+    @Override public String act(int id, int ref, String action, String arg) {
+        Screen s = screen(id);
+        return act(s, () -> {
+            AccessibilityNodeInfo n = s.kept(ref);
+            if (n == null) return "error: that element is from too long ago; read the screen again";
+            switch (action) {
+                case "tap": touch(s, n, 40); break;
+                case "hold": touch(s, n, 700); break;
+                case "type": case "enter": {
+                    String r = type(s, n, arg, action.equals("enter"));
+                    if (r.startsWith("error")) return r;
+                    break;
+                }
+                case "show": steady(s, n); break;
+                case "down": case "up": case "left": case "right": {
+                    // The app's own page turn where it has one: exact, and nothing is skipped.
+                    int a = action.equals("down") || action.equals("right") ? AccessibilityNodeInfo.ACTION_SCROLL_FORWARD : AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD;
+                    if (!n.refresh()) return "error: that's gone; read the screen again";
+                    if (!n.performAction(a)) return "end";
+                    break;
+                }
+                default: {
+                    // Any other action the element says it has, by name.
+                    if (!n.refresh()) return "error: that's gone; read the screen again";
+                    StringBuilder has = new StringBuilder();
+                    for (AccessibilityNodeInfo.AccessibilityAction x : n.getActionList()) {
+                        String name = x.getLabel() != null ? x.getLabel().toString() : x.toString().replaceAll(".*ACTION_", "").replaceAll(" .*", "").toLowerCase(java.util.Locale.ROOT);
+                        if (name.equalsIgnoreCase(action)) { n.performAction(x.getId()); settle(s, 1500); return "ok"; }
+                        has.append(has.length() > 0 ? ", " : "").append(name);
+                    }
+                    return "error: it has no action called " + action + ". It has: " + has;
+                }
+            }
+            settle(s, 1500);
+            return "ok";
+        });
+    }
+
     private interface Act { String run() throws Exception; }
 
     private String act(Screen s, Act a) {
+        s.seen = new String[0];
         long me = Binder.clearCallingIdentity();
         try {
             return a.run();
@@ -711,48 +970,46 @@ public final class HelmServer extends IHelmServer.Stub {
     @Override public String tap(int id, int item, boolean longPress) {
         Screen s = screen(id);
         return act(s, () -> {
-            show(s, item);
-            Rect r = find(s, item);
-            gesture(id, r.exactCenterX(), r.exactCenterY(), r.exactCenterX(), r.exactCenterY(), longPress ? 700 : 40);
+            touch(s, item(s, item), longPress ? 700 : 40);
             return "ok";
         });
     }
 
     @Override public String type(int id, int item, String text, boolean enter) {
         Screen s = screen(id);
-        return act(s, () -> {
-            AccessibilityNodeInfo field = null;
-            if (item > 0) {
-                show(s, item);
-                Rect r = find(s, item);
-                gesture(id, r.exactCenterX(), r.exactCenterY(), r.exactCenterX(), r.exactCenterY(), 40);
-                settle(s, 1500);
-                field = s.items.get(item - 1);
-                if (!field.refresh() || !field.isEditable()) field = null;
+        return act(s, () -> type(s, item > 0 ? item(s, item) : null, text, enter));
+    }
+
+    private String type(Screen s, AccessibilityNodeInfo into, String text, boolean enter) throws Exception {
+        int id = s.id;
+        AccessibilityNodeInfo field = null;
+        if (into != null) {
+            touch(s, into, 40);
+            settle(s, 1500);
+            field = into.refresh() && into.isEditable() ? into : null;
+        }
+        // e.g. a search box that opens a new page, which may still be on its way
+        for (int i = 0; i < 12 && field == null; i++) {
+            if (i > 0) SystemClock.sleep(250);
+            field = focusedField(id);
+        }
+        boolean ok = false;
+        if (field != null) {
+            Bundle b = new Bundle();
+            b.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text);
+            ok = field.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, b);
+        }
+        if (!ok) {
+            if (field == null) return "error: no text field has focus";
+            exec(List.of("input", "-d", "" + id, "text", text.replace(" ", "%s")), null, 10_000);
+        }
+        if (enter) {
+            SystemClock.sleep(150);
+            if (!field.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.getId())) {
+                exec(List.of("input", "-d", "" + id, "keyevent", "66"), null, 5000);
             }
-            // e.g. a search box that opens a new page, which may still be on its way
-            for (int i = 0; i < 12 && field == null; i++) {
-                if (i > 0) SystemClock.sleep(250);
-                field = focusedField(id);
-            }
-            boolean ok = false;
-            if (field != null) {
-                Bundle b = new Bundle();
-                b.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text);
-                ok = field.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, b);
-            }
-            if (!ok) {
-                if (field == null) return "error: no text field has focus";
-                exec(List.of("input", "-d", "" + id, "text", text.replace(" ", "%s")), null, 10_000);
-            }
-            if (enter) {
-                SystemClock.sleep(150);
-                if (!field.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.getId())) {
-                    exec(List.of("input", "-d", "" + id, "keyevent", "66"), null, 5000);
-                }
-            }
-            return "ok";
-        });
+        }
+        return "ok";
     }
 
     private AccessibilityNodeInfo focusedField(int display) throws Exception {
@@ -769,13 +1026,13 @@ public final class HelmServer extends IHelmServer.Stub {
     @Override public String scroll(int id, int item, String direction) {
         Screen s = screen(id);
         return act(s, () -> {
-            Rect r = item > 0 ? find(s, item) : new Rect(0, s.height / 6, s.width, s.height * 5 / 6);
+            Rect r = item > 0 ? steady(s, item(s, item)) : new Rect(0, s.height / 6, s.width, s.height * 5 / 6);
             float cx = r.exactCenterX(), cy = r.exactCenterY(), dx = r.width() * 0.35f, dy = r.height() * 0.35f;
             switch (direction) {
-                case "up": gesture(id, cx, cy - dy, cx, cy + dy, 260); break;
-                case "left": gesture(id, cx - dx, cy, cx + dx, cy, 260); break;
-                case "right": gesture(id, cx + dx, cy, cx - dx, cy, 260); break;
-                default: gesture(id, cx, cy + dy, cx, cy - dy, 260);
+                case "up": drag(id, cx, cy - dy, cx, cy + dy); break;
+                case "left": drag(id, cx - dx, cy, cx + dx, cy); break;
+                case "right": drag(id, cx + dx, cy, cx - dx, cy); break;
+                default: drag(id, cx, cy + dy, cx, cy - dy);
             }
             return "ok";
         });

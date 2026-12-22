@@ -87,6 +87,8 @@
                 android:resource="@xml/helm_files" />
         </provider>
 
+        <meta-data android:name="com.google.mlkit.vision.DEPENDENCIES" android:value="ocr" />
+
         <service
             android:name=".Reader"
             android:exported="false"

@@ -31,6 +31,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
@@ -64,8 +66,7 @@ data class Run(
     val driving: Boolean = false,
     /** The hidden screen's shape, fixed when it's made. */
     val shape: Shape = Shape.PHONE,
-    /** The last picture the model took, small, to tell whether anything has changed; and pixels of the screen per pixel of it. */
-    val picture: Bitmap? = null,
+    /** Pixels of the screen per pixel of the last picture the model took. */
     val pictureScale: Float? = null,
     /** The screen as last read. */
     val read: String = "",
@@ -330,6 +331,7 @@ class Agent(private val app: Context) {
             }
             runCatching { server.releaseScreen(run.screen) }
         }
+        desks.remove(id)?.let { d -> scope.launch { d.session.close() } }
         jobs.remove(id)
         _runs.update { it - id }
         val left = run?.queued.orEmpty()
@@ -383,46 +385,9 @@ class Agent(private val app: Context) {
 
     /** Does one turn's calls, each with its result written into the chat. */
     private suspend fun steps(id: String, calls: List<Entry>, server: IHelmServer) {
-        val lastScreen = calls.indexOfLast { it.tool!!.name in Tools.SCREEN }
-        var failed = false
-        var i = 0
-        while (i < calls.size) {
-            // Commands don't depend on the screen or, asked for together, on each other: run them side by side.
-            val together = calls.drop(i).takeWhile { it.tool!!.name in Tools.PARALLEL }
-            if (together.size > 1) {
-                change(id) { it.copy(status = "Running ${together.size} commands") }
-                coroutineScope { for (e in together) launch { settle(id, e.id, attempt(id, e, server)) } }
-                i += together.size
-                continue
-            }
-            val e = calls[i]
-            val t = e.tool!!
-            if (failed && t.name in Tools.SCREEN) {
-                settle(id, e.id, "error: skipped, because the step before it failed")
-            } else {
-                waitWhileDriving(id)
-                change(id) { it.copy(status = titleOf(chat(id), t)) }
-                val r = attempt(id, e, server)
-                val bad = r.startsWith("error")
-                if (bad && t.name in Tools.SCREEN) failed = true
-                val screen = _runs.value[id]?.screen
-                settle(
-                    id, e.id,
-                    if (t.name in Tools.SCREEN && screen != null && (i == lastScreen || bad)) {
-                        val before = _runs.value[id]?.read
-                        var now = server.see(screen)
-                        if (t.name in Tools.ACTS && !bad && now == before) { // a web page's list can lag behind what's drawn
-                            delay(1_000)
-                            now = server.see(screen)
-                        }
-                        val same = t.name in Tools.ACTS && !bad && now == before
-                        change(id) { it.copy(read = now) }
-                        (if (r.isEmpty()) "" else "$r\n\n") + (if (same) "(The list reads the same as before.)\n" else "") + now
-                    }
-                    else r.ifEmpty { "Done." },
-                )
-            }
-            i++
+        for (e in calls) {
+            change(id) { it.copy(status = Tools.title(e.tool!!)) }
+            settle(id, e.id, attempt(id, e, server))
         }
     }
 
@@ -543,12 +508,6 @@ class Agent(private val app: Context) {
 
     private suspend fun waitWhileDriving(id: String) {
         if (_runs.value[id]?.driving == true) _runs.first { it[id]?.driving != true }
-    }
-
-    /** What to call a tool, naming the control it touched from the screen the model was looking at. */
-    fun titleOf(c: Chat?, t: ToolRun): String {
-        val before = c?.path?.takeWhile { it.tool?.callId != t.callId }?.lastOrNull { it.tool?.name in Tools.SCREEN }?.tool?.output.orEmpty()
-        return Tools.title(t, before) { Apps.label(app, it) }
     }
 
     /** One turn of the model, written into the chat as it arrives. Returns its tool calls. */
@@ -735,86 +694,239 @@ class Agent(private val app: Context) {
 
     // ---- tools ----
 
+    /** Where a chat's programs run, and what the one running now has done to the screen. */
+    private class Desk(val session: JsSession) {
+        var entry = ""
+        var usedScreen = false
+    }
+
+    private val desks = java.util.concurrent.ConcurrentHashMap<String, Desk>()
+
     private suspend fun perform(id: String, e: Entry, server: IHelmServer): String {
         val t = e.tool!!
-        chat(id)?.off?.firstOrNull { t.name in it.tools }?.let { return "error: the owner turned off ${it.label.lowercase()} for this chat" }
+        if (t.name != "js") return "error: there's no tool called ${t.name}; use js"
         val a = runCatching { JSONObject(t.args.ifBlank { "{}" }) }.getOrElse { return "error: the arguments weren't valid JSON" }
-        fun make(): Int = (stage ?: Shape.PHONE).let { shape ->
-            server.createScreen(shape.width, shape.height, Shape.DPI).also { s -> change(id) { it.copy(screen = s, shape = shape) } }
+        val desk = desks.getOrPut(id) { Desk(JsSession(app) { what, args -> call(id, server, what, args) }) }
+        desk.entry = e.id
+        desk.usedScreen = false
+        val said = desk.session.run(a.optString("code"), a.optInt("seconds", 120).coerceIn(1, 3600) * 1000L) { printed ->
+            tool(id, e.id) { it.copy(output = printed.takeLast(LIVE_TAIL)) }
         }
-        // After an answer the app went to the owner's recents. If this goes on from there, take it back as it was.
-        fun existing(): Int? = _runs.value[id]?.screen ?: chat(id)?.lastApp?.takeIf { _runs.value[id]?.lookedForApp != true }?.let { app ->
-            change(id) { it.copy(lookedForApp = true) }
-            val s = make()
-            if (server.takeBack(s, app)) s else { server.releaseScreen(s); change(id) { it.copy(screen = null) }; null }
+        val screen = _runs.value[id]?.screen?.takeIf { desk.usedScreen } ?: return said.ifEmpty { "(It printed nothing.)" }
+        val now = see(server, screen)
+        val same = now == _runs.value[id]?.read
+        change(id) { it.copy(read = now) }
+        val popped = server.messages(screen).lines().filter { it.isNotBlank() }.joinToString("") { "\nA message popped up: $it" }
+        return (said + popped + "\n\n" + (if (same) "Your screen reads the same as before:\n" else "Your screen now:\n") + now).trim()
+    }
+
+    /** One call from a chat's program (assets/prelude.js). */
+    private suspend fun call(id: String, server: IHelmServer, what: String, a: JSONObject): String {
+        chat(id)?.off?.firstOrNull { what in it.calls }?.let { return "error: the owner turned off ${it.label.lowercase()} for this chat" }
+        val desk = desks.getValue(id)
+        if (what in Tools.Group.SCREENS.calls) {
+            waitWhileDriving(id)
+            desk.usedScreen = true
         }
-        fun screen(): Int = _runs.value[id]?.screen ?: make()
-        val none = "error: nothing is open on your screen; use open"
         fun ok(r: String) = if (r == "ok" || r == "opened") "" else r
-        val seconds = a.optInt("seconds", 60).coerceIn(1, 600)
-        return when (t.name) {
-            "shell" -> shell(id, e.id, server, a.optString("command"), seconds)
-            "js" -> JsRunner(app, server, id).run(a.optString("code"), seconds * 1000L) { printed -> tool(id, e.id) { it.copy(output = printed.takeLast(LIVE_TAIL)) } }
-            "open" -> {
-                val target = a.optString("target").trim()
-                val url = target.takeIf { Regex("^[a-z][a-z0-9+.-]*:").containsMatchIn(it) }
-                val pkg = if (url == null) target else a.optString("app").ifEmpty { null }
-                val component = pkg?.let { Apps.component(app, it) ?: return "error: no app is called $it. Closest:\n" + Apps.find(app, it).take(8).joinToString("\n") }
-                val r = server.open(screen(), component, url)
-                if (r == "opened" && component != null) edit(id, save = false) { it.copy(lastApp = component.substringBefore('/')) }
-                ok(r)
+        fun output(command: String) = ParcelFileDescriptor.AutoCloseInputStream(server.shellStream(id, "(\n$command\n) 2>&1", 3_600_000)).use { String(it.readAllBytes()) }
+        val path = a.optString("path")
+        return when (what) {
+            "sh" -> runInterruptible(Dispatchers.IO) { output(a.optString("command")) }.trimEnd()
+            "shs" -> coroutineScope {
+                val c = a.getJSONArray("commands")
+                JSONArray(List(c.length()) { async(Dispatchers.IO) { runInterruptible { output(c.getString(it)) }.trimEnd() } }.awaitAll()).toString()
             }
-            "tap" -> existing()?.let { s ->
-                if (a.has("item")) ok(server.tap(s, a.optInt("item"), a.optBoolean("long")))
-                else if (a.has("x") && a.has("y")) {
-                    val k = _runs.value[id]?.pictureScale ?: return "error: take a picture with look first; x and y are places in it"
-                    ok(server.tapAt(s, a.optInt("x") * k, a.optInt("y") * k, a.optBoolean("long")))
-                } else "error: give item, or x and y"
-            } ?: none
-            "type" -> existing()?.let { ok(server.type(it, a.optInt("item"), a.optString("text"), a.optBoolean("enter"))) } ?: none
-            "scroll" -> existing()?.let { ok(server.scroll(it, a.optInt("item"), a.optString("direction"))) } ?: none
-            "back" -> existing()?.let { ok(server.key(it, 4)) } ?: none
-            "see" -> if (existing() == null) none else ""
-            "wait" -> {
-                val end = android.os.SystemClock.elapsedRealtime() + a.optInt("seconds", 20).coerceIn(1, 300) * 1000L
-                val text = a.optString("text").trim()
-                val s = existing()
-                val before = _runs.value[id]?.read.orEmpty()
-                while (s != null && android.os.SystemClock.elapsedRealtime() < end) {
-                    val now = server.see(s)
-                    if (if (text.isEmpty()) now != before else now.contains(text, ignoreCase = true)) return ""
-                    delay(500)
-                }
-                if (s == null) none else if (text.isEmpty()) "The list reads the same as when you started waiting." else "It didn't come up in that time."
+            "read" -> if (server.shell(null, "[ -r ${quoted(path)} ] && echo yes", 10_000).trim() == "yes") output("cat ${quoted(path)}") else "error: can't read $path"
+            "write" -> {
+                val f = File.createTempFile("write", null, app.cacheDir)
+                try {
+                    f.writeText(a.optString("text"))
+                    val r = ParcelFileDescriptor.open(f, ParcelFileDescriptor.MODE_READ_ONLY).use { server.writeFile(path, it) }
+                    if (r == "ok" && path.startsWith("/sdcard/")) index(server, path)
+                    ok(r)
+                } finally { f.delete() }
             }
-            "look" -> existing()?.let { s ->
-                delay(400)
-                val b = server.picture(s, 1400) ?: return "error: no picture yet"
-                val before = _runs.value[id]?.picture
-                val now = Bitmap.createScaledBitmap(b, 64, 128, true)
-                change(id) { it.copy(picture = now, pictureScale = it.shape.height.toFloat() / b.height) }
-                chats.savePicture(e.id, b)
-                tool(id, e.id) { it.copy(picture = true) }
-                "The picture follows. It's ${b.width} by ${b.height}." + if (before?.sameAs(now) == true) " It looks the same as the last one." else ""
-            } ?: none
+            "http" -> runInterruptible(Dispatchers.IO) { http(a) }
+            "apps" -> Apps.find(app, a.optString("query")).joinToString("\n")
+            "guide" -> skills.read(a.optString("name")) ?: "error: there's no guide called ${a.optString("name")}"
+            "learn" -> skills.save(a.optString("name"), a.optString("text")).let { if (it == "saved") "" else it }
+            "note" -> { chats.addNote(a.optString("text")); "" }
             "linux" -> {
                 handOverToLinux(id)
                 val limit = a.optInt("seconds", 60).coerceIn(1, 3600)
-                stream(id, e.id, linux.run(id, a.optString("command"), limit), limit)
+                stream(linux.run(id, a.optString("command"), limit), limit)
             }
-            "linux_copy" -> copyFile(id, server, a.optString("from").trim(), a.optString("to").trim())
-            "apps" -> Apps.find(app, a.optString("query")).joinToString("\n").ifEmpty { "No app matches." }
-            "skill" -> skills.read(a.optString("name")) ?: "error: there's no guide called ${a.optString("name")}"
-            "save_skill" -> skills.save(a.optString("name"), a.optString("text"))
-            "note" -> { chats.addNote(a.optString("text")); "Noted." }
-            else -> "error: there's no tool called ${t.name}"
+            "copy" -> copyFile(id, server, a.optString("from").trim(), a.optString("to").trim())
+            "lookAt" -> show(desk.entry, fileAsPicture(id, server, path, a.optInt("page", 1)) ?: return "error: can't show $path as a picture")
+            "open" -> open(id, server, a)
+            else -> {
+                val s = existing(id, server) ?: return "error: nothing is open on your screen; use ui.open"
+                when (what) {
+                    "see" -> see(server, s)
+                    "nodes" -> { sight.fill(server, s); ParcelFileDescriptor.AutoCloseInputStream(server.nodes(s)).use { String(it.readAllBytes()) } }
+                    "act" -> server.act(s, a.optInt("ref"), a.optString("action"), a.optString("arg")).let { if (it == "end") it else ok(it) }
+                    "tap" -> ok(server.tap(s, a.optInt("item"), a.optBoolean("long")))
+                    "tapAt" -> {
+                        val k = _runs.value[id]?.pictureScale ?: return "error: take a picture with ui.look() first; x and y are places in it"
+                        ok(server.tapAt(s, (a.optDouble("x") * k).toFloat(), (a.optDouble("y") * k).toFloat(), false))
+                    }
+                    "type" -> ok(server.type(s, a.optInt("item"), a.optString("text"), a.optBoolean("enter")))
+                    "scroll" -> ok(server.scroll(s, 0, a.optString("direction")))
+                    "back" -> ok(server.key(s, 4))
+                    "look" -> {
+                        delay(400)
+                        val at = a.optJSONArray("at")
+                        if (at == null) {
+                            val b = server.picture(s, 1400) ?: return "error: no picture yet"
+                            change(id) { it.copy(pictureScale = it.shape.height.toFloat() / b.height) }
+                            show(desk.entry, b)
+                        } else {
+                            val b = server.picture(s, 10_000) ?: return "error: no picture yet"
+                            val l = (at.getInt(0) - 24).coerceIn(0, b.width - 1)
+                            val top = (at.getInt(1) - 24).coerceIn(0, b.height - 1)
+                            val w = (at.getInt(2) + 24).coerceIn(l + 1, b.width) - l
+                            val h = (at.getInt(3) + 24).coerceIn(top + 1, b.height) - top
+                            show(desk.entry, Bitmap.createBitmap(b, l, top, w, h))
+                        }
+                    }
+                    else -> "error: there's no $what"
+                }
+            }
         }
     }
 
-    /** Runs a script, showing its output as it comes. */
-    private suspend fun shell(id: String, entry: String, server: IHelmServer, command: String, seconds: Int): String =
-        // In a subshell, so a script that exits still reports how.
-        stream(id, entry, server.shellStream(id, "(\n$command\n)\nprintf '\\036%d' $?", seconds * 1000), seconds)
+    private val sight = Sight()
+
+    /** The screen as text, once loaded, with what apps only draw read off the picture. */
+    private suspend fun see(server: IHelmServer, screen: Int): String {
+        val now = server.see(screen)
+        return if (sight.fill(server, screen)) server.see(screen) else now
+    }
+
+    private fun quoted(s: String) = "'" + s.replace("'", "'\\''") + "'"
+
+    /** Puts a picture with a call's result. */
+    private fun show(entry: String, b: Bitmap): String {
+        chats.savePicture(entry, b)
+        _list.value?.firstOrNull { c -> c.entries.any { it.id == entry } }?.let { c -> tool(c.id, entry) { it.copy(picture = true) } }
+        return ""
+    }
+
+    private fun screen(id: String, server: IHelmServer): Int = _runs.value[id]?.screen ?: (stage ?: Shape.PHONE).let { shape ->
+        server.createScreen(shape.width, shape.height, Shape.DPI).also { s -> change(id) { it.copy(screen = s, shape = shape) } }
+    }
+
+    /** After an answer the app went to the owner's recents. If this goes on from there, take it back as it was. */
+    private fun existing(id: String, server: IHelmServer): Int? = _runs.value[id]?.screen ?: chat(id)?.lastApp?.takeIf { _runs.value[id]?.lookedForApp != true }?.let { last ->
+        change(id) { it.copy(lookedForApp = true) }
+        val s = screen(id, server)
+        if (server.takeBack(s, last)) s else { server.releaseScreen(s); change(id) { it.copy(screen = null) }; null }
+    }
+
+    /** Opens an app, link, file, settings page or exact intent on the chat's screen. */
+    private fun open(id: String, server: IHelmServer, a: JSONObject): String {
+        val target = a.optString("target").trim()
+        val app0 = a.optString("app").trim()
+        val named = app0.takeIf { it.isNotEmpty() }?.let { Apps.component(app, it) ?: return "error: no app is called $it. Closest:\n" + Apps.find(app, it).take(8).joinToString("\n") }
+        var pkg = named?.substringBefore('/')
+        val args = ArrayList<String>()
+        var action = a.optString("action")
+        when {
+            target.startsWith("/") -> {
+                val (uri, mime) = index(server, target) ?: return "error: there's no file $target, or it can't be shared with an app"
+                if (action.isEmpty()) action = Intent.ACTION_VIEW
+                args += listOf("-d", uri, "-t", a.optString("type").ifEmpty { mime }, "--grant-read-uri-permission")
+            }
+            Regex("^[a-z][a-z0-9+.-]*:.*", RegexOption.DOT_MATCHES_ALL).matches(target) -> {
+                if (action.isEmpty()) action = Intent.ACTION_VIEW
+                args += listOf("-d", target)
+                a.optString("type").takeIf { it.isNotEmpty() }?.let { args += listOf("-t", it) }
+            }
+            Regex("^[\\w.]+/[\\w.$]+$").matches(target) -> { pkg = target.substringBefore('/'); args += listOf("-n", target) }
+            Regex("^\\w+(\\.\\w+)*\\.[A-Z0-9_]{3,}$").matches(target) -> action = target
+            target.isNotEmpty() -> {
+                val c = Apps.component(app, target) ?: return "error: no app is called $target. Closest:\n" + Apps.find(app, target).take(8).joinToString("\n")
+                pkg = c.substringBefore('/')
+                args += if (action.isEmpty()) listOf("-a", Intent.ACTION_MAIN, "-c", Intent.CATEGORY_LAUNCHER, "-n", c) else listOf("-p", pkg)
+            }
+        }
+        if (action.isNotEmpty()) args.addAll(0, listOf("-a", action))
+        if (named != null && "-n" !in args && "-p" !in args) args += listOf("-p", pkg!!)
+        a.optJSONObject("extras")?.let { x ->
+            for (k in x.keys()) when (val v = x.get(k)) {
+                is Boolean -> args += listOf("--ez", k, "$v")
+                is Int -> args += listOf("--ei", k, "$v")
+                is Long -> args += listOf("--el", k, "$v")
+                is Number -> args += listOf("--ef", k, "$v")
+                is JSONArray -> args += listOf(if (v.opt(0) is Int) "--eial" else "--esal", k, List(v.length()) { v.get(it).toString().replace(",", "\\,") }.joinToString(","))
+                else -> args += listOf("--es", k, "$v")
+            }
+        }
+        val r = server.open(screen(id, server), args.toTypedArray(), pkg)
+        if (r == "opened" && pkg != null) edit(id, save = false) { it.copy(lastApp = pkg) }
+        return if (r == "opened") "" else r
+    }
+
+    /** Lets the phone's media index know of a file. Returns its shareable address and type. */
+    private fun index(server: IHelmServer, path: String): Pair<String, String>? {
+        val real = path.replaceFirst(Regex("^/sdcard/"), "/storage/emulated/0/")
+        val out = server.shell(
+            null,
+            "[ -r ${quoted(path)} ] || exit 1; content call --uri content://media --method scan_file --arg ${quoted(real)} >/dev/null 2>&1; " +
+                "content query --uri content://media/external/file --projection _id:mime_type --where ${quoted("_data='" + real.replace("'", "''") + "'")}",
+            15_000,
+        )
+        val m = Regex("_id=(\\d+), mime_type=(\\S+)").find(out) ?: return null
+        return "content://media/external/file/${m.groupValues[1]}" to m.groupValues[2].takeIf { it != "NULL" }.orEmpty().ifEmpty { "*/*" }
+    }
+
+    /** A picture, or a page of a PDF, from the phone's files. */
+    private fun fileAsPicture(id: String, server: IHelmServer, path: String, page: Int): Bitmap? {
+        val f = File.createTempFile("look", null, app.cacheDir)
+        try {
+            ParcelFileDescriptor.AutoCloseInputStream(server.shellStream(id, "cat ${quoted(path)}", 60_000)).use { i -> f.outputStream().use { i.copyTo(it) } }
+            if (f.inputStream().use { String(it.readNBytes(5)) } == "%PDF-") {
+                android.graphics.pdf.PdfRenderer(ParcelFileDescriptor.open(f, ParcelFileDescriptor.MODE_READ_ONLY)).use { pdf ->
+                    pdf.openPage((page - 1).coerceIn(0, pdf.pageCount - 1)).use { p ->
+                        val k = 1400f / maxOf(p.width, p.height)
+                        val b = Bitmap.createBitmap((p.width * k).toInt(), (p.height * k).toInt(), Bitmap.Config.ARGB_8888)
+                        b.eraseColor(android.graphics.Color.WHITE)
+                        p.render(b, null, null, android.graphics.pdf.PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                        return b
+                    }
+                }
+            }
+            val size = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            android.graphics.BitmapFactory.decodeFile(f.path, size)
+            if (size.outWidth <= 0) return null
+            val b = android.graphics.BitmapFactory.decodeFile(f.path, android.graphics.BitmapFactory.Options().apply { inSampleSize = maxOf(1, maxOf(size.outWidth, size.outHeight) / 1400) }) ?: return null
+            val k = minOf(1f, 1400f / maxOf(b.width, b.height))
+            return Bitmap.createScaledBitmap(b, (b.width * k).toInt().coerceAtLeast(1), (b.height * k).toInt().coerceAtLeast(1), true)
+        } finally {
+            f.delete()
+        }
+    }
+
+    private fun http(a: JSONObject): String {
+        val c = java.net.URL(a.getString("url")).openConnection() as java.net.HttpURLConnection
+        c.connectTimeout = 15_000
+        c.readTimeout = 30_000
+        c.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android) Helm")
+        a.optJSONObject("headers")?.let { h -> for (k in h.keys()) c.setRequestProperty(k, h.getString(k)) }
+        a.optString("method").takeIf { it.isNotEmpty() }?.let { c.requestMethod = it.uppercase(Locale.ROOT) }
+        try {
+            if (a.has("body")) {
+                if (c.requestMethod == "GET") c.requestMethod = "POST"
+                c.doOutput = true
+                c.outputStream.use { it.write(a.getString("body").toByteArray()) }
+            }
+            val body = (if (c.responseCode < 400) c.inputStream else c.errorStream)?.use { String(it.readNBytes(HTTP_MAX)) }.orEmpty()
+            return if (c.responseCode >= 400) "error: HTTP ${c.responseCode} ${body.take(300)}" else body
+        } finally {
+            c.disconnect()
+        }
+    }
 
     private val inLinux = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 
@@ -830,7 +942,6 @@ class Agent(private val app: Context) {
 
     private suspend fun copyFile(id: String, server: IHelmServer, from: String, to: String): String {
         fun String.inLinux() = removePrefix("linux:").takeIf { it != this }
-        fun quoted(s: String) = "'" + s.replace("'", "'\\''") + "'"
         val source = from.inLinux()
         val target = to.inLinux()
         if ((source == null) == (target == null)) return "error: write exactly one side as linux:path"
@@ -843,38 +954,18 @@ class Agent(private val app: Context) {
             if (r != "ok") return r
             server.shell(null, "content call --uri content://media --method scan_file --arg " + quoted(path) + " >/dev/null 2>&1", 10_000)
         }
-        return "Copied."
+        return ""
     }
 
-    /** Reads what a command prints, showing it as it comes. */
-    private suspend fun stream(id: String, entry: String, fd: ParcelFileDescriptor, seconds: Int): String {
-        val out = StringBuilder()
-        ParcelFileDescriptor.AutoCloseInputStream(fd).use { input ->
-            val buf = ByteArray(16 * 1024)
-            val bytes = java.io.ByteArrayOutputStream()
-            var shownAt = 0L
-            while (true) {
-                val n = runInterruptible { input.read(buf) }
-                if (n < 0) break
-                if (bytes.size() < OUTPUT_READ) bytes.write(buf, 0, n)
-                val now = System.currentTimeMillis()
-                if (now - shownAt > 80) {
-                    shownAt = now
-                    val soFar = bytes.toString("UTF-8").substringBefore('\u001e')
-                    tool(id, entry) { it.copy(output = soFar.takeLast(LIVE_TAIL)) }
-                }
-            }
-            out.append(bytes.toString("UTF-8"))
-        }
-        val all = out.toString()
+    /** What a command prints, once it's done. */
+    private suspend fun stream(fd: ParcelFileDescriptor, seconds: Int): String {
+        val all = ParcelFileDescriptor.AutoCloseInputStream(fd).use { runInterruptible(Dispatchers.IO) { String(it.readNBytes(OUTPUT_READ)) } }
         val text = all.substringBefore('\u001e').trim()
         val code = all.substringAfter('\u001e', "").trim().toIntOrNull()
-        val cut = if (text.length <= OUTPUT_GIVEN) text else
-            text.take(OUTPUT_GIVEN / 2) + "\n… ${text.length - OUTPUT_GIVEN} characters left out …\n" + text.takeLast(OUTPUT_GIVEN / 2)
         return when (code) {
-            0 -> cut.ifEmpty { "(no output)" }
-            null -> "error: stopped after $seconds s, still running.\n$cut"
-            else -> "$cut\n(exit $code)".trim()
+            0 -> text
+            null -> "error: stopped after $seconds s, still running.\n$text"
+            else -> "$text\n(exit $code)".trim()
         }
     }
 
@@ -900,7 +991,7 @@ class Agent(private val app: Context) {
         const val STOPPED = "Stopped"
         private const val LIVE_TAIL = 2_000
         private const val OUTPUT_READ = 2_000_000
-        private const val OUTPUT_GIVEN = 12_000
+        private const val HTTP_MAX = 5_000_000
         private const val RESULTS_MAX = 300_000 // characters, about 90,000 tokens
         private const val SMALL_RESULTS_MAX = 20_000 // for models on the phone
         private const val SMALL_RESULT = 6_000

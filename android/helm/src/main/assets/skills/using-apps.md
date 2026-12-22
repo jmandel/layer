@@ -1,12 +1,15 @@
-Getting through an app's screens quickly and reliably. Load before any job inside an app you haven't used in this chat.
+Getting through an app's screens quickly and reliably. Read before any job inside an app you haven't used in this chat.
 
-- Go straight to the right place with a link when you can: https links for the app's own site often open inside it with open(target "<url>", app "<package>"). Others: geo:0,0?q=<place>, google.navigation:q=<place>, mailto:, sms:<number>?body=<text>, tel:, market://details?id=<package>.
-- Find screens an app offers: cmd package query-activities --brief -a android.intent.action.VIEW <package> ; dumpsys package <package> | grep -A2 -E "scheme|Action:" . Go to one with the open tool.
+- Go straight to the right page. An https link for the app's own site usually opens inside it: ui.open("<url>", {app: "<name>"}). Others: geo:0,0?q=<place>, google.navigation:q=<place>, mailto:, sms:<number>?body=<text>, tel:, market://details?id=<package>. Check you landed there: some apps drop a link and show their home page.
+- Find the screens and links an app takes: sh("dumpsys package <package> | grep -A2 -E 'scheme|Action:'").
+- First look, then write the rest in one program. Once you know the labels:
+    ui.type("Search", "<words>", true); ui.wait("<something the results have>"); print(ui.rows());
+- Name controls by their words, not numbers, when a program goes on past the first change: numbers are only good for the screen you last saw.
+- Read a whole list with ui.rows() before you say what's best, cheapest, newest or missing. Sort and compare in the program. If it picks the wrong list, name one by the id shown.
+- What to do depends on what comes up: const x = ui.find("Not now"); if (x) x.tap();
 - First run: skip tours, dismiss tips, decline notifications and ratings.
-- Search beats browsing. After typing, press enter or pick the first exact suggestion.
-- If a tap changes nothing, look at the picture: a pop-up may cover the page, or the control may only be drawn, not listed.
-- Lists load as you scroll. Stop when the same rows come back twice.
+- Some text is read off the picture, because the app only draws it, so a character may be wrong. Take a close look, ui.look(x), when an exact figure matters.
+- A tap did nothing: ui.look(). A pop-up may cover the page, or what you want is only drawn: ui.tap(px, py).
 - Before you send, book, buy or post, read the final screen back and check names, dates, times, amounts and recipients against the goal. Afterwards, find the confirmation before you report success.
 - Stuck on a sign-in, a CAPTCHA or a fingerprint? Reply with what you need. The owner can tap the live screen and do it, then you go on.
 - To give the owner a link to something, open its page and use Share: the link is in the share sheet, or Copy link puts it in a text field you can paste into. In Chrome, tap the address bar and read it. Never build one from memory.
-- A page that lists nothing, or a picture that shows more than the list does: tap by x and y from the picture.

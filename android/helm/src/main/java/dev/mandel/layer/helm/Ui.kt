@@ -547,7 +547,7 @@ private fun asText(agent: Agent, chat: Chat) = chat.path.mapNotNull { e ->
     when (e.kind) {
         Entry.Kind.OWNER -> "You: ${e.text}"
         Entry.Kind.SAY -> e.text
-        Entry.Kind.TOOL -> "[${agent.titleOf(chat, e.tool!!)}]"
+        Entry.Kind.TOOL -> "[${Tools.title(e.tool!!)}]"
         else -> null
     }
 }.joinToString("\n\n")
@@ -643,20 +643,15 @@ private fun ToolRow(agent: Agent, chat: Chat, e: Entry, current: Boolean) {
     val body = remember(t.args) { Tools.body(t) }
     val busy = t.state == ToolRun.State.FORMING || t.state == ToolRun.State.RUNNING
     val scheme = MaterialTheme.colorScheme
-    val icon = when (t.name) {
-        "shell", "js" -> R.drawable.ic_helm_shell
-        "skill", "save_skill", "note" -> R.drawable.ic_helm_guide
-        "look" -> LayerIcons.Image
-        else -> R.drawable.ic_helm_app
-    }
+    val icon = if ("ui." in body) R.drawable.ic_helm_app else if ("guide(" in body || "learn(" in body || "note(" in body) R.drawable.ic_helm_guide else R.drawable.ic_helm_shell
     Column(Modifier.fillMaxWidth().clickable { open = !open }) {
         StepLine(
-            icon, remember(t.args, t.name, chat.leaf) { agent.titleOf(chat, t) },
+            icon, remember(t.args) { Tools.title(t) },
             when { t.state == ToolRun.State.FAILED -> Tone.FAILED; current || t.state == ToolRun.State.RUNNING -> Tone.NOW; else -> Tone.PAST },
             note = when {
                 t.state == ToolRun.State.FAILED -> t.output.removePrefix("error: ").lineSequence().firstOrNull()?.take(120) ?: "Didn't finish"
-                busy || open || t.name in Tools.SCREEN || t.name == "skill" -> null
-                else -> t.output.lineSequence().firstOrNull { it.isNotBlank() }?.trim()?.take(120)
+                busy || open -> null
+                else -> t.output.lineSequence().firstOrNull { it.isNotBlank() }?.trim()?.takeIf { !it.startsWith("Your screen") && !it.startsWith("(") }?.take(120)
             },
         )
         val pad = Modifier.padding(start = 30.dp, bottom = 8.dp)

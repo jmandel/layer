@@ -8,4 +8,9 @@ Times are milliseconds. Now: $(date +%s)000. A date: date -d "2026-12-26 19:30" 
   Then query it back. Look for clashes first.
 - People: content query --uri content://com.android.contacts/data/phones --projection display_name:data1 --where "display_name LIKE '%Sam%'"
   Emails: content://com.android.contacts/data/emails, the same way.
+- Add a person: make the entry, find its id, then add each part.
+  sh("content insert --uri content://com.android.contacts/raw_contacts --bind account_type:n: --bind account_name:n:"); const id = sh("content query --uri content://com.android.contacts/raw_contacts --projection _id --sort '_id DESC'").match(/_id=(\d+)/)[1];
+  const add = (kind, binds) => sh(`content insert --uri content://com.android.contacts/data --bind raw_contact_id:i:${id} --bind mimetype:s:vnd.android.cursor.item/${kind} ${binds}`);
+  add("name", "--bind data1:s:'Sam Ortiz'"); add("phone_v2", "--bind data1:s:'555-0100' --bind data2:i:2"); (1 home, 2 mobile, 3 work)  add("email_v2", "--bind data1:s:'sam@example.com' --bind data2:i:2"); (1 home, 2 work)  add("contact_event", "--bind data1:s:'1990-05-02' --bind data2:i:3"); (3 birthday)  add("note", "--bind data1:s:'...'");
+  To put them in the owner's account, give the raw contact the account_type and account_name their other contacts have. Read it back: content query --uri content://com.android.contacts/data --where "raw_contact_id=<id>" --projection _id:mimetype:data1:data2. Change a part: content update --uri content://com.android.contacts/data --bind data1:s:'...' --where "_id=<data id>".
 If a name matches several people, use recent messages or calls to tell which, and ask only if it's still unclear.

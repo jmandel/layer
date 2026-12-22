@@ -42,18 +42,15 @@ class ChatTest {
 
     @Test fun toolsReadWellWhileStillBeingWritten() {
         fun t(name: String, args: String) = ToolRun("c", name, args)
-        assertEquals("Running a command", Tools.title(t("shell", "{\"ab")))
-        assertEquals("Reading battery hist", Tools.title(t("shell", "{\"about\":\"Reading battery hist")))
-        assertEquals("dumpsys \"x\"\nls", Tools.body(t("shell", "{\"about\":\"a\",\"command\":\"dumpsys \\\"x\\\"\\nls")))
-        assertEquals("Tap Send message", Tools.title(t("tap", "{\"item\":12}"), "[1] button Back\n[12] button Send message (focused)\n"))
-        assertEquals("Open example.com/a", Tools.title(t("open", "{\"target\":\"https://example.com/a\"}")))
+        assertEquals("Working", Tools.title(t("js", "{\"ab")))
+        assertEquals("Reading battery hist", Tools.title(t("js", "{\"about\":\"Reading battery hist")))
+        assertEquals("ui.open(\"x\")\nui", Tools.body(t("js", "{\"about\":\"a\",\"code\":\"ui.open(\\\"x\\\")\\nui")))
     }
 
     @Test fun whatsOffIsNeitherOfferedNorMentioned() {
-        val grouped = Tools.Group.entries.flatMap { it.tools }
-        assertEquals(Tools.all.map { it.name }.toSet(), grouped.toSet() + setOf("skill", "apps"))
         val noScreens = setOf(Tools.Group.SCREENS)
-        assertTrue(Tools.offered(noScreens).none { it.name in Tools.SCREEN })
+        assertTrue("ui.open" in Tools.offered(emptySet()).single().description)
+        assertTrue("ui." !in Tools.offered(noScreens).single().description)
         assertTrue("browser" !in Tools.system("- g: x", emptyList(), "Pixel", noScreens))
         assertTrue(Tools.offered(Tools.Group.entries.toSet()).isEmpty())
         val c = chat.copy(off = noScreens)
@@ -68,11 +65,16 @@ class ChatTest {
     }
 
     @Test fun toolSchemasAreValid() {
-        for (d in Tools.all) {
-            val s = JSONObject(d.parameters)
-            for (i in 0 until s.getJSONArray("required").length()) assertTrue(d.name, s.getJSONObject("properties").has(s.getJSONArray("required").getString(i)))
-        }
-        assertTrue(Tools.all.map { it.name }.containsAll(Tools.SCREEN))
+        val s = JSONObject(Tools.offered(emptySet()).single().parameters)
+        for (i in 0 until s.getJSONArray("required").length()) assertTrue(s.getJSONObject("properties").has(s.getJSONArray("required").getString(i)))
+    }
+
+    @Test fun whatsDescribedExists() {
+        val prelude = java.io.File("src/main/assets/prelude.js").readText()
+        val told = Regex("(?<![.\\w])(ui\\.)?([a-z][A-Za-z]+)\\(").findAll(Tools.offered(emptySet()).single().description).map { it.groupValues[1] + it.groupValues[2] }.toSet()
+        for (f in told) assertTrue(f, if (f.startsWith("ui.")) Regex("\\b${f.drop(3)}\\b[:,]").containsMatchIn(prelude) else "const $f =" in prelude || Regex("\\n    $f\\(").containsMatchIn(prelude))
+        val calls = Regex("_op\\('(\\w+)'").findAll(prelude).map { it.groupValues[1] }.toSet()
+        assertEquals(setOf("apps", "guide", "lookAt"), calls - Tools.Group.entries.flatMap { it.calls }.toSet())
     }
 
     @Test fun markdown() {

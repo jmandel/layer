@@ -25,6 +25,7 @@ class RunService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == STOP) intent.getStringExtra(CHAT)?.let(agent::stop)
+        manager(this) // makes the channels, which a new install hasn't got
         startForeground(ID, working(), ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
         if (!following) {
             following = true
