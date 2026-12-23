@@ -143,4 +143,24 @@ class ScrollLayerSyncTest {
         repo.setCaughtUpMs(350)
         assertEquals(700L,repo.caughtUpMs.value)
     }
+
+    @Test fun oversizedNativeSaveDoesNotStarveOtherPages() = runBlocking {
+        val huge = sampleBskyPost(1).copy(text = "z".repeat(300_000))
+        repo.archive.save(huge.postKey, huge, 1)
+        for (i in 2..90) repo.archive.save(key(i), sampleBskyPost(i), i.toLong())
+        sync.pullFromLayer()
+        assertEquals(89, layer.records[SAVED]?.size)
+        assertEquals(huge, db.pending().single().post)
+        assertTrue(sync.status.value.unresolved > 0)
+        assertTrue(layer.ops.none { it.startsWith("set:reed.") })
+    }
+
+    @Test fun positionFieldMaximumSurvivesOutOfOrderScalar() = runBlocking {
+        layer.records[POSITION] = mutableMapOf("caught_up" to JSONObject()
+            .put("caughtUpMs", 20L).put("device_first", 850L).put("device_second", 10L))
+        repo.setCaughtUpMs(12)
+        sync.pullFromLayer()
+        assertEquals(850L, repo.caughtUpMs.value)
+        assertFalse("No redundant write", layer.ops.contains("set:$POSITION"))
+    }
 }

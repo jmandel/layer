@@ -1,6 +1,7 @@
 package dev.mandel.layer.scroll
 
 import dev.mandel.layer.scroll.ai.ImageReaderEngine
+import dev.mandel.layer.scroll.db.Bookmark
 import dev.mandel.layer.scroll.db.ScrollRepository
 import dev.mandel.layer.scroll.model.ImageInsight
 import dev.mandel.layer.scroll.model.Network
@@ -10,11 +11,15 @@ import dev.mandel.layer.scroll.model.ThreadState
 import dev.mandel.layer.scroll.net.BlueskyClient
 import dev.mandel.layer.scroll.sync.LayerSyncMode
 import dev.mandel.layer.scroll.sync.ScrollLayerSync
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -22,12 +27,6 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.atomic.AtomicLong
-
-import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.delay
-import dev.mandel.layer.scroll.db.Bookmark
 
 internal class ScrollController internal constructor(
     val repo: ScrollRepository,
@@ -97,7 +96,13 @@ internal class ScrollController internal constructor(
             for (request in syncRequests) {
                 hydrated.await()
                 delay(250)
-                layerSync.pullFromLayer()
+                for (backoff in listOf(0L, 2_000L, 10_000L)) {
+                    if (backoff > 0) {
+                        kotlinx.coroutines.withTimeoutOrNull(backoff) { syncRequests.receive() }
+                    }
+                    layerSync.pullFromLayer()
+                    if (layerSync.status.value.unresolved == 0) break
+                }
             }
         }
         scope.launch {

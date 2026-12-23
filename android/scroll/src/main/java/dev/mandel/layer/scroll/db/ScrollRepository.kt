@@ -10,10 +10,9 @@ import dev.mandel.layer.scroll.model.PostCodec
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import org.json.JSONArray
 import org.json.JSONObject
-
-import kotlinx.coroutines.flow.update
 
 class ScrollRepository internal constructor(private val store: ScrollStore) {
     constructor(context: Context) : this(SqliteScrollStore(context.applicationContext))

@@ -40,7 +40,8 @@ internal class InMemoryScrollStore : ScrollStore {
     override fun clearNetworkPosts(network: Network) { posts.entries.removeIf { it.value.first.network == network } }
     override fun bookmark(key: String) = archive[key]
     override fun bookmarkKeys() = archive.values.filter { it.post != null }.mapTo(hashSetOf()) { it.key }
-    override fun pending() = archive.values.filter { it.pending }
+    override fun pending(after: String, limit: Int) = archive.values
+        .filter { it.pending && it.key > after }.sortedBy { it.key }.take(limit)
     override fun putBookmark(row: Bookmark) { archive[row.key] = row }
     override fun savedAfter(after: Bookmark?, limit: Int, query: String) = archive.values.filter {
         it.post != null && dev.mandel.layer.scroll.ai.OcrReflow.matchesSavedQuery(it.post, query, insights)

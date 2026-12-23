@@ -45,7 +45,8 @@ internal class SqliteScrollStore(context: Context) : ScrollStore {
     ).use { c -> buildSet { while (c.moveToNext()) add(c.getString(0)) } }
 
     override fun bookmark(key: String) = records("post_key=?", arrayOf(key)).singleOrNull()
-    override fun pending() = records("pending=1", emptyArray())
+    override fun pending(after: String, limit: Int) =
+        records("pending=1 AND post_key>? ORDER BY post_key LIMIT $limit", arrayOf(after))
 
     override fun savedAfter(after: Bookmark?, limit: Int, query: String): List<Bookmark> {
         val args = mutableListOf<String>()
@@ -166,7 +167,7 @@ private class ScrollDb(context: Context) : SQLiteOpenHelper(context, "scroll.db"
         db.execSQL("""CREATE TABLE saved(post_key TEXT PRIMARY KEY, saved_at_ms INTEGER, json TEXT,
             revision INTEGER, pending INTEGER, legacy TEXT, search TEXT)""")
         db.execSQL("CREATE INDEX archive ON saved(saved_at_ms DESC,post_key DESC)")
-        db.execSQL("CREATE INDEX outbox ON saved(pending) WHERE pending=1")
+        db.execSQL("CREATE INDEX outbox ON saved(post_key) WHERE pending=1")
         db.execSQL("CREATE TABLE saved_media(post_key TEXT,url TEXT, PRIMARY KEY(post_key,url))")
         db.execSQL("CREATE TABLE meta(key TEXT PRIMARY KEY,value TEXT)")
         db.execSQL("CREATE TABLE image_insights(url TEXT PRIMARY KEY,ocr_text TEXT,ai_desc TEXT,updated_at_ms INTEGER,search TEXT)")

@@ -2,8 +2,8 @@ package dev.mandel.layer.scroll.sync
 
 import dev.mandel.layer.scroll.db.Bookmark
 import dev.mandel.layer.scroll.model.PostCodec
-import org.json.JSONObject
 import java.security.MessageDigest
+import org.json.JSONObject
 
 /** Layer merges independent fields by timestamp. User decisions always outrank legacy snapshots. */
 internal object SavedMerge {

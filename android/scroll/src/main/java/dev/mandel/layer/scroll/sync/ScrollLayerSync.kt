@@ -4,6 +4,7 @@ import android.content.Context
 import dev.mandel.layer.client.LayerClient
 import dev.mandel.layer.scroll.db.Bookmark
 import dev.mandel.layer.scroll.db.ScrollRepository
+import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -12,7 +13,6 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
-import java.util.UUID
 
 enum class LayerSyncMode { STANDALONE, AVAILABLE, CONNECTED }
 
@@ -84,13 +84,6 @@ class ScrollLayerSync internal constructor(
         gateway.set(SAVED, SavedMerge.id(row.key), payload)
     }
 
-    private fun flushNative() {
-        repo.archive.pending().filter { it.legacyJson == null }.forEach {
-            send(it)
-            repo.archive.acknowledge(it)
-        }
-    }
-
     private fun syncPosition(legacy: Boolean) {
         val collection = if (legacy) OLD_POSITION else POSITION
         var remote = 0L
@@ -150,28 +143,37 @@ class ScrollLayerSync internal constructor(
                 }
             }
 
-            val connected = attempt(SAVED) {
-                flushNative()
-                readSaved(false)
+            // Oversize or rejected saves must not block unrelated keys or clear their outbox rows.
+            var writesOk = true
+            for (row in repo.archive.pending().filter { it.legacyJson == null }) {
+                if (!attempt(SAVED) {
+                    send(row)
+                    repo.archive.acknowledge(row)
+                }) writesOk = false
             }
+            val connected = attempt(SAVED) { readSaved(false) }
             if (connected) {
                 attempt(OLD_SAVED) { readSaved(true) }
-                val sent = mutableMapOf<String, Bookmark>()
+                val sent = mutableMapOf<String, Long>()
                 for (row in repo.archive.pending()) {
                     val id = SavedMerge.id(row.key)
-                    if (row.legacyJson != null && id !in blocked && attempt(SAVED) { send(row) }) sent[id] = row
+                    if (row.legacyJson != null && id !in blocked && attempt(SAVED) { send(row) }) sent[id] = row.revision
                 }
                 if (sent.isNotEmpty()) {
                     attempt(SAVED) {
                         scan(SAVED) { page ->
                             for (id in page.keys()) {
-                                val row = sent[id] ?: continue
+                                val revision = sent[id] ?: continue
                                 val back = SavedMerge.decode(id, page.getJSONObject(id), false)
-                                if (back.legacyJson == null || (back.at == row.at && back.legacyJson == row.legacyJson)) {
+                                val row = repo.archive.find(back.key) ?: continue
+                                if (revision == row.revision && (back.legacyJson == null ||
+                                        (back.at == row.at && back.legacyJson == row.legacyJson))) {
                                     repo.archive.acknowledge(row)
                                     repo.archive.merge(listOf(back), false)
-                                    sent.remove(id)
+                                } else if (revision == row.revision) {
+                                    continue
                                 }
+                                sent.remove(id)
                             }
                         }
                     }
@@ -180,7 +182,7 @@ class ScrollLayerSync internal constructor(
             }
             attempt(OLD_POSITION) { syncPosition(true) }
             val positionOk = attempt(POSITION) { syncPosition(false) }
-            _mode.value = if (connected && positionOk) LayerSyncMode.CONNECTED else LayerSyncMode.AVAILABLE
+            _mode.value = if (connected && positionOk && writesOk) LayerSyncMode.CONNECTED else LayerSyncMode.AVAILABLE
             _status.value = ImportStatus(denied, unresolved, imported)
         }
     }

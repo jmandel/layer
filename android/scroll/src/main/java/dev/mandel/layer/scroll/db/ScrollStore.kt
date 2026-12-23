@@ -21,7 +21,7 @@ internal interface ScrollStore {
     fun clearNetworkPosts(network: Network)
     fun bookmark(key: String): Bookmark?
     fun bookmarkKeys(): Set<String>
-    fun pending(): List<Bookmark>
+    fun pending(after: String = "", limit: Int = 32): List<Bookmark>
     fun putBookmark(row: Bookmark)
     fun savedAfter(after: Bookmark?, limit: Int, query: String): List<Bookmark>
     fun inTransaction(block: () -> Unit)

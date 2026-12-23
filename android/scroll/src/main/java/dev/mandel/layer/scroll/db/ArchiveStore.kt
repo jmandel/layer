@@ -9,7 +9,16 @@ internal class ArchiveStore(
     private val publish: (List<Bookmark>) -> Unit,
 ) {
     fun page(after: Bookmark?, query: String) = db.savedAfter(after, 60, query.trim())
-    fun pending() = db.pending()
+    /** Never carry a SQLite cursor, transaction or unbounded payload list across provider calls. */
+    fun pending(): Sequence<Bookmark> = sequence {
+        var after = ""
+        while (true) {
+            val page = db.pending(after)
+            if (page.isEmpty()) break
+            yieldAll(page)
+            after = page.last().key
+        }
+    }
     fun find(key: String) = db.bookmark(key)
     fun insights(posts: List<Post>) = posts.flatMap { it.media }.map { it.url }.distinct()
         .mapNotNull { db.loadInsight(it) }.associateBy { it.url }
