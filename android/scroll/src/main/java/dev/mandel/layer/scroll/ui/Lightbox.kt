@@ -32,7 +32,6 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -161,13 +160,8 @@ internal fun InlineZoomTriggerImage(
     onOpenZoom: () -> Unit,
 ) {
     val scheme = MaterialTheme.colorScheme
-    var bmp by remember(item.url) {
-        mutableStateOf(images.peek(item.url, 2560) ?: images.peek(item.thumbUrl, 960))
-    }
-    LaunchedEffect(item.url) {
-        val full = images.load(item.url, maxDim = 2560)
-        if (full != null) bmp = full
-    }
+    val load = rememberMedia(item, images, full = true)
+    val bmp = load.bitmap
     val ratio = remember(bmp, item.aspect) {
         val b = bmp
         when {
@@ -201,6 +195,7 @@ internal fun InlineZoomTriggerImage(
             .semantics { contentDescription = (item.alt ?: "Image") + ". Tap or pinch to zoom." },
         contentAlignment = Alignment.Center,
     ) {
+        MediaRetry(load)
         val img = bmp
         if (img != null) {
             Image(

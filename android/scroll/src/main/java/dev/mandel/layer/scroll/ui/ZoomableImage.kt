@@ -89,13 +89,8 @@ internal fun ZoomableImagePage(
     dismissible: Boolean = true,
 ) {
     // Show cached thumb immediately on frame 0, then swap to full-res (up to 2560px / name=large).
-    var bmp by remember(item.url) {
-        mutableStateOf(images.peek(item.url, 2560) ?: images.peek(item.thumbUrl, 960))
-    }
-    LaunchedEffect(item.url) {
-        val full = images.load(item.url, maxDim = 2560)
-        if (full != null) bmp = full
-    }
+    val load = rememberMedia(item, images, full = true)
+    val bmp = load.bitmap
 
     val zs = remember(item.url) { ZoomState() }
     var containerSize by remember { mutableStateOf(IntSize.Zero) }
@@ -240,6 +235,7 @@ internal fun ZoomableImagePage(
             },
         contentAlignment = Alignment.Center,
     ) {
+        MediaRetry(load)
         val image = bmp
         if (image != null) {
             Image(

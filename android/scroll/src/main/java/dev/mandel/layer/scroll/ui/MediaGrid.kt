@@ -205,7 +205,8 @@ internal fun MediaTile(
     onClick: () -> Unit,
 ) {
     val scheme = MaterialTheme.colorScheme
-    val bmp = rememberRemoteImage(item.thumbUrl, images, maxDim = 960)
+    val load = rememberMedia(item, images, full = false)
+    val bmp = load.bitmap
     Box(
         modifier = modifier
             .background(scheme.surfaceContainerHigh)
@@ -219,7 +220,8 @@ internal fun MediaTile(
                 modifier = Modifier.fillMaxSize(),
             )
         }
-        if (item.isVideo) {
+        MediaRetry(load, Modifier.align(Alignment.Center))
+        if (item.isVideo && !load.failed) {
             Surface(
                 shape = PillShape,
                 color = scheme.inverseSurface.copy(alpha = 0.85f),

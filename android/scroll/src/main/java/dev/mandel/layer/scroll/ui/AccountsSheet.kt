@@ -227,7 +227,7 @@ internal fun AccountsSheet(
             Text(
                 text = when (layerMode) {
                     LayerSyncMode.CONNECTED -> "Layer sync connected for Saved posts and Caught-up position."
-                    LayerSyncMode.AVAILABLE -> "Layer is installed — grant Scroll access in Layer to sync Saved posts."
+                    LayerSyncMode.AVAILABLE -> "Layer sync is unavailable. Check setup and access in Layer. Your changes stay on this device."
                     LayerSyncMode.STANDALONE -> "Running standalone locally (Layer sync optional)."
                 },
                 style = MaterialTheme.typography.bodySmall,
