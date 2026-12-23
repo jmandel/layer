@@ -95,7 +95,8 @@ private enum class Panel { Contents, Search, Appearance, Mark, Margin }
 @Composable
 fun Reading(activity: MainActivity, c: LeafController, current: Open, fold: FoldingFeature?) {
     var look by rememberLook(c)
-    val dark = look.palette >= 2
+    val hit = current.reader.image
+    val dark = look.palette >= 2 || hit != null
     DisposableEffect(dark) {
         val bars = WindowCompat.getInsetsController(activity.window, activity.window.decorView)
         val status = bars.isAppearanceLightStatusBars
@@ -107,11 +108,16 @@ fun Reading(activity: MainActivity, c: LeafController, current: Open, fold: Fold
             bars.isAppearanceLightNavigationBars = navigation
         }
     }
-    LayerTheme(dark = dark) {
-        Surface(Modifier.fillMaxSize(), color = Color(look.paper)) {
-            Box(Modifier.safeDrawingPadding().imePadding()) {
-                ReadingSurface(activity, c, current, fold, look) { look = it }
+    Box(Modifier.fillMaxSize()) {
+        LayerTheme(dark = look.palette >= 2) {
+            Surface(Modifier.fillMaxSize(), color = Color(look.paper)) {
+                Box(Modifier.safeDrawingPadding().imePadding()) {
+                    ReadingSurface(activity, c, current, fold, look) { look = it }
+                }
             }
+        }
+        if (hit != null) key(hit) {
+            Lightbox(hit.alt, { current.reader.image = null }) { current.reader.pub.image(hit) }
         }
     }
 }
@@ -204,7 +210,7 @@ private fun ReadingSurface(activity: MainActivity, c: LeafController, current: O
             else -> c.close()
         }
     }
-    BackHandler { back() }
+    BackHandler(enabled = r.image == null) { back() }
     SideEffect {
         r.moved = {
             if (origin == null && panel == null && r.userNavigation) {

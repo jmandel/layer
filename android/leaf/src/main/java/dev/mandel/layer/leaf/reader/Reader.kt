@@ -41,6 +41,7 @@ class Reader(val book: OpenBook, val positions: List<Locator>, initial: Locator?
     var navigator by mutableStateOf<OverflowableNavigator?>(null)
     var paired = false
     var chrome by mutableStateOf(false)
+    internal var image by mutableStateOf<ImageHit?>(null)
     var selected: (Locator, Passage?) -> Unit = { _, _ -> }
     var selectionCut: Boundary? = null
     var moved: (Locator) -> Unit = {}
@@ -62,6 +63,7 @@ class Reader(val book: OpenBook, val positions: List<Locator>, initial: Locator?
     }
 
     fun turn(delta: Int) {
+        if (image != null) return
         userNavigation = true
         val nav = navigator ?: return
         if (pdf != null) {
@@ -71,6 +73,7 @@ class Reader(val book: OpenBook, val positions: List<Locator>, initial: Locator?
     }
 
     fun tap(fraction: Float) {
+        if (image != null) return
         val delta = pageTurn(fraction, navigator?.overflow?.value?.readingProgression == ReadingProgression.RTL)
         if (delta == 0) chrome = !chrome else turn(delta)
     }
@@ -109,7 +112,12 @@ fun Reader.PageHost(activity: FragmentActivity, layout: PdfLayout, prefs: EpubPr
         container.id = R.id.navigator
         container
     }
-    AndroidView({ frame }, modifier)
+    AndroidView({ context ->
+        if (pdf != null) frame else ImagePress(context).apply {
+            addView(frame)
+            onImage = { userNavigation = false; image = it }
+        }
+    }, modifier)
     // Resizing a loaded multi-chapter XHTML resource can jump many columns. Restore
     // the anchor once per mode change, never on intermediate keyboard animation frames.
     DisposableEffect(reader, layout.paired, layout.gap, jumpId, viewport.takeIf { pdf == null }) {

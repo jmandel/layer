@@ -64,6 +64,7 @@ dependencies {
     }
     implementation("io.legere:pdfiumandroid:2.0.1")
     implementation("org.jsoup:jsoup:1.18.1")
+    implementation("com.caverock:androidsvg-aar:1.4")
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("androidx.compose.ui:ui-test-junit4")

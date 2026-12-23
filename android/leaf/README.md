@@ -29,6 +29,11 @@ to the same name, a book can import successfully but fail to open. The script co
   locator. Readium 3.1.1 can otherwise load a locator on a page whose view has been destroyed.
   The PDF adapter renders bounded page bitmaps, with native text rectangles and Compose zoom.
   PDF search scans pages incrementally. EPUB search uses the publication service.
+- Hold an EPUB image to view it across the window. Pinch or double-tap to zoom, drag to pan,
+  and hold again or use Back to close. The reader stays mounted. Only image resources in the
+  local publication, inline SVG and image data URIs are eligible. AndroidSVG has no external
+  resolver. Encoded images are limited to 32 MiB (4 MiB for SVG and inline data). Large rasters
+  are subsampled when their decoded size exceeds the bitmap budget.
 - `Boundary` freezes the live EPUB range before selection closes. Page-only context stops before
   the first visible text run. Selection context keeps up to 65,536 preceding UTF-16 units in
   the current resource. Ambiguous spine references disable Ask. PDF includes only complete prior
@@ -56,8 +61,10 @@ Use an isolated device only after coordinating access. Test the minified builds 
    Chapter I from Contents, Return, then repeat and choose Read here.
 2. Inspect screenshots at 360 and 673 dp, tall portrait, landscape, book and tabletop postures,
    all four palettes, large type and TalkBack. Check actual ReadiumCSS columns, fold clearance,
-   right-leaf selections and the return anchor after repeated resizes. Test external links and
-   confirm publisher scripts and remote resources stay blocked.
+   right-leaf selections and the return anchor after repeated resizes. Hold an illustration in
+   each column, zoom and pan to all edges, then close by long press and by Back. Check that the
+   same text remains visible, and that short link taps, swipes and text selection still work.
+   Test external links and confirm publisher scripts and remote resources stay blocked.
 3. Exercise native page rendering, first and last spreads, rotation, zoom, text selection,
    rectangles and reattachment. Verify search preview, Return, Read here and volume controls.
 4. Put a unique future sentence immediately after a selection and on the facing page. Verify the

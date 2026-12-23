@@ -32,8 +32,11 @@ internal fun epub(dir: File) = File(dir, "test.epub").apply {
             <metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="id">1</dc:identifier>
             <dc:title>The River</dc:title><dc:language>en</dc:language></metadata>
             <manifest><item id="a" href="one.xhtml" media-type="application/xhtml+xml"/>
-            <item id="b" href="two.xhtml" media-type="application/xhtml+xml"/></manifest>
+            <item id="b" href="two.xhtml" media-type="application/xhtml+xml"/>
+            <item id="map" href="images/map.svg" media-type="image/svg+xml"/></manifest>
             <spine><itemref idref="a"/><itemref idref="b"/></spine></package>""")
+        add("images/map.svg", """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 200">
+            <rect width="400" height="200" fill="blue"/></svg>""")
         for (chapter in listOf("one", "two")) {
             add("$chapter.xhtml", """<?xml version="1.0" encoding="utf-8"?>
                 <!DOCTYPE html><html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">
