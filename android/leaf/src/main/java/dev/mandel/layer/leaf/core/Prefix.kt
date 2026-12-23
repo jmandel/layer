@@ -48,30 +48,43 @@ data class MarginDraft(val question: String = "", val includeBook: Boolean = tru
         val limit = minOf(16_000, context?.let { (it * .75).toInt() - output } ?: 4096)
         val selected = cut.selection.isNotEmpty()
         val opening = buildString {
+            append("Answer the user's question")
+            when {
+                selected -> append(" about the highlighted passage from the book")
+                usesHistory(cut) -> append(" using only the earlier passages")
+                includeBook -> append(" about the book")
+            }
+            append(". Do not spoil later events or the ending.\n\n")
             if (includeBook) {
-                append("I am reading \"${book.title}\"")
-                if (book.author.isNotBlank()) append(" by ${book.author}")
                 val unit = if (book.format == "PDF") "Page" else "Section"
                 val chapter = cut.chapter.ifBlank { "$unit ${cut.unit + 1}" }
-                append(" ($chapter).\n\n")
+                appendLine("<book>")
+                appendLine("<title>${book.title.xmlText()}</title>")
+                if (book.author.isNotBlank()) appendLine("<author>${book.author.xmlText()}</author>")
+                appendLine("<chapter>${chapter.xmlText()}</chapter>")
+                append("</book>\n\n")
             }
-            if (selected) append("Here is the highlighted passage:\n\"${cut.selection}\"\n\n")
         }
-        val subject = if (selected) " about this passage" else ""
-        val request = "Question: $question\n\nPlease answer my question$subject without revealing later events or the ending."
+        val request = buildString {
+            if (selected) append("<highlighted_passage>\n${cut.selection.xmlText()}\n</highlighted_passage>\n\n")
+            append("<question>\n${question.xmlText()}\n</question>")
+        }
         val room = limit - (opening + request).toByteArray().size
         if (room < 0) return null
         val extra = when {
             usesHistory(cut) -> recapText(book.id, cut, history, room) ?: return null
             includeBook && selected && cut.nearby.isNotBlank() -> {
                 val lead = cut.nearby.takeLast(240).dropWhile { it.isLowSurrogate() }.trim()
-                "Context just before it:\n\"$lead\"\n\n".takeIf { it.toByteArray().size <= room }.orEmpty()
+                "<context_before>\n${lead.xmlText()}\n</context_before>\n\n".takeIf { it.toByteArray().size <= room }.orEmpty()
             }
             else -> ""
         }
         return Prompt(opening + extra + request, output)
     }
 }
+
+// Values only appear in element text. Leave quotation marks and apostrophes intact.
+private fun String.xmlText() = replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 // Sample only the verified prefix for the explicit recap starter. Prefer recent
 // text and the beginning, then fill gaps and restore reading order.
@@ -83,17 +96,19 @@ private fun recapText(edition: String, cut: Boundary, history: List<Block>, room
             (it.contains("This eBook is for the use", true) || it.contains("Gutenberg License", true)) }
         .map { it.trim().take(320).dropLastWhile { ch -> ch.isHighSurrogate() } }.filter { it.isNotEmpty() }
     val order = listOf(texts.lastIndex, 0) + (1..11).map { texts.size * it / 12 }
-    val heading = "Here are passages from what I have read so far:\n"
-    var remaining = room - heading.toByteArray().size
+    val start = "<earlier_passages>\n"
+    val end = "</earlier_passages>\n\n"
+    var remaining = room - start.length - end.length
     val chosen = sortedMapOf<Int, String>()
     for (i in order.distinct()) {
-        val passage = texts.getOrNull(i)?.let { "\"$it\"" } ?: continue
-        val cost = passage.toByteArray().size + 2
+        val text = texts.getOrNull(i) ?: continue
+        val passage = "<passage>${text.xmlText()}</passage>\n"
+        val cost = passage.toByteArray().size
         if (cost <= remaining) {
             chosen[i] = passage
             remaining -= cost
         }
     }
     if (chosen.isEmpty()) return null
-    return heading + chosen.values.joinToString("\n\n", postfix = "\n\n")
+    return chosen.values.joinToString("", prefix = start, postfix = end)
 }

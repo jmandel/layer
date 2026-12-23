@@ -154,7 +154,7 @@ class PolishTest {
         ui.runOnIdle {
             assertEquals(0, reads)
             val text = (sent.single().parts.single() as Part.Text).text
-            assertTrue(text.startsWith("Question: What is a nursery rhyme?"))
+            assertTrue(text.endsWith("<question>\nWhat is a nursery rhyme?\n</question>"))
             assertTrue("Rhymes" !in text && "Earlier text" !in text)
         }
         ui.onNodeWithText("Recap so far").performScrollTo().performClick()
@@ -162,7 +162,8 @@ class PolishTest {
         ui.onNodeWithText("Ask").performScrollTo().performClick()
         ui.runOnIdle {
             assertEquals(1, reads)
-            assertTrue("Earlier text" in (sent.last().parts.single() as Part.Text).text)
+            assertTrue("<earlier_passages>\n<passage>Earlier text</passage>\n</earlier_passages>" in
+                (sent.last().parts.single() as Part.Text).text)
         }
     }
 
