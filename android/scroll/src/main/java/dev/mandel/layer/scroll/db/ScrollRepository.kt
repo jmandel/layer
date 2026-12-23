@@ -7,6 +7,7 @@ import dev.mandel.layer.scroll.model.ImageInsight
 import dev.mandel.layer.scroll.model.Network
 import dev.mandel.layer.scroll.model.Post
 import dev.mandel.layer.scroll.model.PostCodec
+import dev.mandel.layer.scroll.model.withXContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -63,7 +64,9 @@ class ScrollRepository internal constructor(private val store: ScrollStore) {
         val known = posts.value.associateBy { it.postKey }
         val changed = incoming.distinctBy { it.postKey }.map { p ->
             val old = known[p.postKey]
-            if (p.network == Network.X && p.repostedBy != null && old != null) p.copy(sortAtMs = old.sortAtMs) else p
+            val merged = p.withXContext(old)
+            if (p.network == Network.X && p.repostedBy != null && old != null) merged.copy(sortAtMs = old.sortAtMs)
+            else merged
         }.filter { known[it.postKey] != it }
         if (changed.isEmpty()) return 0
         store.upsertPosts(changed, nowMs)

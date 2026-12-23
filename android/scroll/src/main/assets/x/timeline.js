@@ -1,6 +1,6 @@
 (function() {
-  if (window.__scrollObserverV3) return;
-  window.__scrollObserverV3 = true;
+  if (window.__scrollObserverV4) return;
+  window.__scrollObserverV4 = true;
   var sentSig = new Map();
   var lastPath = location.pathname || '';
   var lastProfileSig = '';
@@ -40,7 +40,7 @@
     var prof = pendingProfile;
     pendingProfile = null;
     send({
-      v: 3,
+      v: 4,
       path: path,
       scrollY: Math.round(window.scrollY || 0),
       loggedOut: loggedOut,
@@ -211,8 +211,9 @@
 
   function queueItem(item) {
     if (!item || !item.id) return false;
-    var sig = item.text.length + '|' + item.media.length + '|' + (item.quote ? item.quote.text.length : 0) + '|' + item.counts.r + '|' + item.counts.rp + '|' + item.counts.l + '|' + item.repostedBy
-      + '|' + (item.parentId || '') + '|' + (item.rootId || '') + '|' + !!item.isFollowing;
+    // An equal-length DOM excerpt is not equivalent to a full note or a linked reply.
+    var sig = JSON.stringify([item.text, item.media, item.quote, item.counts, item.repostedBy,
+      item.parentId, item.rootId, item.isFollowing]);
     if (sentSig.get(item.id) === sig) return false;
     sentSig.set(item.id, sig);
     pending.set(item.id, item);
@@ -220,7 +221,7 @@
   }
 
   function walkGraphqlEntries(node, isDetail, depth) {
-    if (!node || typeof node !== 'object' || depth > 14) return;
+    if (!node || typeof node !== 'object' || depth > 24) return;
     if (Array.isArray(node)) {
       for (var i = 0; i < node.length; i++) {
         var el = node[i];
@@ -235,6 +236,8 @@
       return;
     }
     if (node.promotedMetadata) return;
+    // Entry IDs can also be nested inside moduleItems, not just the entries array.
+    if (isDetail && /^(discover|related|promoted-|who-to-follow)/i.test(node.entryId || '')) return;
     if (node.tweet_results && node.tweet_results.result) {
       var item = tweetObjToItem(node.tweet_results.result);
       if (item) queueItem(item);
@@ -248,7 +251,10 @@
     }
   }
 
-  function handleGraphqlJson(url, text) {
+  function handleGraphqlJson(url, text, requestedPath) {
+    // Late SPA responses belong to the previous route, never the newly visible status.
+    if (requestedPath !== location.pathname) return;
+    if (/\/status\/\d+/.test(requestedPath) && !/\/(TweetDetail|UserByScreenName)\b/i.test(url)) return;
     if (!text || text.charAt(0) !== '{') return;
     try {
       var json = JSON.parse(text);
@@ -274,12 +280,13 @@
   if (typeof window.fetch === 'function') {
     var origFetch = window.fetch;
     window.fetch = function(input, init) {
-      var url = typeof input === 'string' ? input : (input && input.url ? input.url : '');
+      var url = input instanceof URL ? input.href : (typeof input === 'string' ? input : (input && input.url) || '');
+      var requestedPath = location.pathname;
       var p = origFetch.apply(this, arguments);
       if (url && INTERESTING_URL.test(url)) {
         p.then(function(res) {
           if (res && res.ok && typeof res.clone === 'function') {
-            res.clone().text().then(function(t) { handleGraphqlJson(url, t); }).catch(function() {});
+            res.clone().text().then(function(t) { handleGraphqlJson(url, t, requestedPath); }).catch(function() {});
           }
         }).catch(function() {});
       }
@@ -292,19 +299,20 @@
     var origOpen = XMLHttpRequest.prototype.open;
     var origSend = XMLHttpRequest.prototype.send;
     XMLHttpRequest.prototype.open = function(method, url) {
-      this.__scrollUrl = typeof url === 'string' ? url : '';
+      this.__scrollUrl = url != null ? String(url) : '';
       return origOpen.apply(this, arguments);
     };
     XMLHttpRequest.prototype.send = function() {
       var url = this.__scrollUrl || '';
+      var requestedPath = location.pathname;
       if (url && INTERESTING_URL.test(url)) {
         this.addEventListener('load', function() {
           try {
-            if (this.status >= 200 && this.status < 300 && typeof this.responseText === 'string') {
-              handleGraphqlJson(url, this.responseText);
-            }
+            if (this.status < 200 || this.status >= 300) return;
+            var body = this.responseType === 'json' ? JSON.stringify(this.response) : this.responseText;
+            if (typeof body === 'string') handleGraphqlJson(url, body, requestedPath);
           } catch (e) {}
-        });
+        }, { once: true });
       }
       return origSend.apply(this, arguments);
     };

@@ -193,10 +193,12 @@
     var cells = document.querySelectorAll('[data-testid="cellInnerDiv"]');
     if (cells.length) {
       for (var i = 0; i < cells.length; i++) {
-        if (isStatus && cells[i].querySelector('h2') && !cells[i].querySelector('article[data-testid="tweet"]')) {
-          break;
-        }
         var art = cells[i].querySelector('article[data-testid="tweet"]');
+        if (isStatus && !art) {
+          var heading = cells[i].querySelector('h2, [role="heading"]');
+          if (heading && /^(discover more|more tweets|more from|related|you might like)\b/i.test(
+              (heading.textContent || '').trim())) break;
+        }
         if (art) extractArticle(art);
       }
       return;
