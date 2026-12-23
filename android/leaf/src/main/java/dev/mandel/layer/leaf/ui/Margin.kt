@@ -36,6 +36,7 @@ fun CloudPreference(c: LeafController) {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun Margin(activity: MainActivity, c: LeafController, open: Open, cut: Boundary, anchor: Target,
            dismiss: () -> Unit) {
@@ -175,13 +176,19 @@ fun Margin(activity: MainActivity, c: LeafController, open: Open, cut: Boundary,
     Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(bottom = 24.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)) {
         val unit = if (open.reader.pdf == null) "section" else "page"
+        val through = cut.earlier.replace(Regex("\\s+"), " ").trimEnd()
         Text(if (cut.selection.isNotBlank()) "Through here · …${cut.selection.takeLast(80)}"
-            else if (cut.earlier.isNotBlank()) "Through …${cut.earlier.takeLast(80)}"
+            else if (through.isNotBlank()) "Through …${through.takeLast(80)}"
             else if (cut.unit == 0) "Beginning of book" else "Through $unit ${cut.unit}",
             style = MaterialTheme.typography.bodySmall)
-        if (cut.selection.isNotBlank()) Options("Ask about this passage", Question.entries.map { it.label }, question.label) { label ->
-            invalidate()
-            question = Question.entries.first { it.label == label }
+        if (cut.selection.isNotBlank()) {
+            Text("Ask about this passage", style = MaterialTheme.typography.labelLarge)
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                for (task in Question.entries) FilterChip(question == task, {
+                    invalidate()
+                    question = task
+                }, { Text(task.label) })
+            }
         } else Text("Recap so far", style = MaterialTheme.typography.titleMedium)
         if (question == Question.Translate) OutlinedTextField(language, { invalidate(); language = it },
             label = { Text("Translate into") }, singleLine = true)
@@ -193,9 +200,9 @@ fun Margin(activity: MainActivity, c: LeafController, open: Open, cut: Boundary,
         if (initialized && available) {
             val models = caps?.ready().orEmpty()
             var picking by remember { mutableStateOf(false) }
-            Box {
-                TextButton({ picking = true }, enabled = models.isNotEmpty()) {
-                    Text(route?.let { (if (cloud) "Cloud · " else "On device · ") + it.label } ?: "No ready text models")
+            if (route != null) Box {
+                TextButton({ picking = true }) {
+                    Text((if (cloud) "Cloud · " else "On device · ") + route.label)
                 }
                 DropdownMenu(picking, { picking = false }) {
                     models.forEach { choice ->
@@ -226,10 +233,12 @@ fun Margin(activity: MainActivity, c: LeafController, open: Open, cut: Boundary,
                 }
                 Text("Models can speculate or know the ending.", style = MaterialTheme.typography.bodySmall)
             }
+            if (!granted) Text("To generate an explanation, connect a text model in Layer.",
+                style = MaterialTheme.typography.bodyMedium)
             if (!granted || caps?.cloudGranted != true) TextButton({
                 runCatching { activity.startActivity(client.requestAccessIntent()) }
             }) { Text(if (granted) "Request cloud access" else "Request access in Layer") }
-            if (route == null || !granted) TextButton({
+            if (caps?.cloudGranted == true && !granted) TextButton({
                 runCatching { activity.startActivity(client.settingsIntent()) }
             }) { Text("Layer models") }
         } else if (initialized) Text("Install Layer for model-generated explanations.")
@@ -267,9 +276,9 @@ fun Margin(activity: MainActivity, c: LeafController, open: Open, cut: Boundary,
         if (quotes != null) {
             SectionTitle(if (question == Question.Who) "Earlier mentions · verified quotes" else "Verified earlier quotes")
             if (quotes.previous.isEmpty()) Text("No earlier matches. Select a shorter name or read further.")
-            quotes.previous.sortedBy { it.unit }.forEach { quote ->
-                Text("$unit ${quote.unit + 1}", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
-                Text(quote.text)
+            quotes.previous.inReadingOrder().forEach { quote ->
+                Text("${unit.replaceFirstChar { it.uppercase() }} ${quote.unit + 1}", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                Text(quote.text.replace(Regex("\\s+"), " "))
                 HorizontalDivider()
             }
         }

@@ -24,6 +24,18 @@ class CatalogTest {
         assertTrue(runCatching { parsePage("<html>Login</html>".toByteArray(), base) }.isFailure)
     }
 
+    @Test fun gutenbergEditions() {
+        val xml = """<feed xmlns="http://www.w3.org/2005/Atom"><title>All Books</title>
+            <entry><title>River</title><content type="text">Author</content>
+            <link rel="subsection" href="/books/one" type="application/atom+xml;profile=opds-catalog"/></entry>
+            <entry><title>River</title><id>urn:1</id>
+            <link title="EPUB3 (illustrated)" href="book.epub" rel="http://opds-spec.org/acquisition" type="application/epub+zip"/>
+            </entry></feed>"""
+        val items = parsePage(xml.toByteArray(), base).entries
+        assertEquals("Author", items.first().author)
+        assertEquals("EPUB3 (illustrated)", items.last().files.single().first)
+    }
+
     @Test fun opds2() {
         val json = """{"metadata":{"title":"Shelf"},"links":[{"href":"find{?searchTerms}","templated":true,
             "rel":"search","type":"application/opds+json"}],"publications":[{"metadata":{"title":"Sea"},

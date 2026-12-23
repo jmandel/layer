@@ -46,10 +46,18 @@ fun searchUrl(base: String, template: String, terms: String): String {
 fun parsePage(data: ByteArray, address: String): CatalogPage {
     val base = requireNotNull(Url(address))
     val body = data.decodeToString().trimStart('\uFEFF', ' ', '\n', '\r', '\t')
+    val subtitles = mutableMapOf<String, String>()
     val result = if (body.startsWith("{")) OPDS2Parser.parse(data, base) else {
         require(!body.contains("<!DOCTYPE", true) && !body.contains("<!ENTITY", true))
         val root = Jsoup.parse(body, "", Parser.xmlParser()).children().first()
         require(root?.tagName()?.substringAfter(':') in setOf("feed", "entry"))
+        // Gutenberg puts the author of navigation entries in Atom's plain-text content.
+        for (entry in root!!.select("entry")) {
+            val href = entry.selectFirst("link[rel=subsection]")?.attr("href") ?: continue
+            val text = entry.selectFirst("content[type=text]")?.text() ?: continue
+            val key = secure(address).resolve(href)?.toString() ?: continue
+            subtitles[key] = text
+        }
         OPDS1Parser.parse(data, base)
     }
     val feed = result.feed
@@ -58,7 +66,7 @@ fun parsePage(data: ByteArray, address: String): CatalogPage {
         it.takeIf { it.isHttps && it.username.isEmpty() && it.password.isEmpty() }?.toString()
     }
     fun navigation(links: List<Link>, section: String = "") {
-        for (link in links) link.address()?.let { items.add(Entry(link.title ?: "Browse", page = it, section = section)) }
+        for (link in links) link.address()?.let { items.add(Entry(link.title ?: "Browse", subtitles[it].orEmpty(), page = it, section = section)) }
     }
     fun publication(pub: Publication, group: String = "") {
         val files = pub.links.mapNotNull { link ->
@@ -69,7 +77,8 @@ fun parsePage(data: ByteArray, address: String): CatalogPage {
                 "application/pdf" -> "PDF"
                 else -> return@mapNotNull null
             }
-            link.address()?.let { format to it }
+            val label = link.title?.takeIf { it.contains(format, ignoreCase = true) } ?: format
+            link.address()?.let { label to it }
         }
         val details = pub.links.firstOrNull { "alternate" in it.rels && it.mediaType.toString().contains("atom") }
         items.add(Entry(pub.metadata.title ?: "Untitled", pub.metadata.authors.joinToString { it.name },

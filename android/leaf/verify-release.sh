@@ -27,6 +27,16 @@ while read -r library; do
     '
     echo "16 KB aligned · $library"
 done < "$tmp/libs"
+# Readium uses interface simple names as keys. A collision silently loses services.
+for service in CacheService ContentProtectionService CoverService LocatorService PositionsService \
+    content.ContentService search.SearchService; do
+    type="org.readium.r2.shared.publication.services.$service"
+    grep -Fqx "$type -> $type:" build/outputs/mapping/release/mapping.txt || {
+        echo "Missing R8 service identity: $type" >&2
+        exit 1
+    }
+done
+echo "Readium service identities verified"
 mkdir -p build/verified
 cp "$apk" "build/verified/leaf-$abi.apk"
 sha256sum "build/verified/leaf-$abi.apk"

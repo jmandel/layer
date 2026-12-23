@@ -35,6 +35,9 @@ class Reader(val book: OpenBook, val positions: List<Locator>, initial: Locator?
     val pub = book.publication
     val pdf = book.pdf?.let(::PdfEngine)
     var location by mutableStateOf(initial ?: positions.first())
+    // The displayed locator can change when the viewport shrinks for a panel. Only
+    // accepted turns and jumps replace the reading place used to rebuild a spread.
+    var place = location
     var navigator by mutableStateOf<OverflowableNavigator?>(null)
     var paired = false
     var chrome by mutableStateOf(false)
@@ -47,6 +50,17 @@ class Reader(val book: OpenBook, val positions: List<Locator>, initial: Locator?
     // Only navigation after a real gesture can publish a new place. Loading and reflow
     // can emit arbitrarily late locator events, including on slow WebView starts.
     var userNavigation = false
+    var jumpId by mutableIntStateOf(0)
+        private set
+
+    fun relocate(target: Locator) {
+        userNavigation = false
+        location = target
+        // Readium 3.1.1 go() can call loadLocator on a detached ViewPager page.
+        // Start an EPUB jump on a fresh pager, including Return and search Next.
+        if (pdf == null) jumpId++ else navigator?.go(target)
+    }
+
     fun turn(delta: Int) {
         userNavigation = true
         val nav = navigator ?: return
@@ -82,8 +96,11 @@ private class SelectionMenu(val selected: (ActionMode) -> Unit) : ActionMode.Cal
     override fun onDestroyActionMode(mode: ActionMode) {}
 }
 
+enum class Viewport { Full, Controls, Panel }
+
 @Composable
-fun Reader.PageHost(activity: FragmentActivity, layout: PdfLayout, prefs: EpubPreferences, modifier: Modifier) {
+fun Reader.PageHost(activity: FragmentActivity, layout: PdfLayout, prefs: EpubPreferences, start: Locator,
+                    viewport: Viewport, modifier: Modifier) {
     val manager = activity.supportFragmentManager
     val scope = rememberCoroutineScope()
     val reader = this
@@ -93,7 +110,9 @@ fun Reader.PageHost(activity: FragmentActivity, layout: PdfLayout, prefs: EpubPr
         container
     }
     AndroidView({ frame }, modifier)
-    DisposableEffect(reader, layout.paired, layout.gap) {
+    // Resizing a loaded multi-chapter XHTML resource can jump many columns. Restore
+    // the anchor once per mode change, never on intermediate keyboard animation frames.
+    DisposableEffect(reader, layout.paired, layout.gap, jumpId, viewport.takeIf { pdf == null }) {
         paired = layout.paired
         val fragment = if (pdf != null) {
             pdf.tap = ::tap
@@ -108,13 +127,15 @@ fun Reader.PageHost(activity: FragmentActivity, layout: PdfLayout, prefs: EpubPr
                     selected(positions[passage.page], passage)
                 }
             }
-            PdfNavigatorFactory(pub, pdf).createFragmentFactory(location, layout)
+            PdfNavigatorFactory(pub, pdf).createFragmentFactory(start, layout)
                 .instantiate(activity.classLoader, PdfNavigatorFragment::class.java.name)
         } else {
             val config = EpubNavigatorFragment.Configuration(
                 shouldApplyInsetsPadding = false,
                 readiumCssRsProperties = RsProperties(
-                    colGap = Length.Px(layout.gap.toDouble()),
+                    // Readium scrolls in exact viewport widths. A CSS column gap adds
+                    // that many pixels of drift per turn. Pad each column instead.
+                    pageGutter = Length.Px(if (paired) maxOf(22.0, layout.gap / 2.0) else 20.0),
                     // The stock CSS user-setting media query excludes portrait at 673 dp.
                     overrides = if (paired && prefs.verticalText != true) mapOf(
                         "column-count" to "2", "--RS__colWidth" to "auto",
@@ -132,7 +153,7 @@ fun Reader.PageHost(activity: FragmentActivity, layout: PdfLayout, prefs: EpubPr
                     }
                 },
             )
-            EpubNavigatorFactory(pub).createFragmentFactory(location, initialPreferences = prefs,
+            EpubNavigatorFactory(pub).createFragmentFactory(start, initialPreferences = prefs,
                 configuration = config, listener = object : EpubNavigatorFragment.Listener {
                     override fun onExternalLinkActivated(url: AbsoluteUrl) = external(url.toString())
                 }).instantiate(activity.classLoader, EpubNavigatorFragment::class.java.name)

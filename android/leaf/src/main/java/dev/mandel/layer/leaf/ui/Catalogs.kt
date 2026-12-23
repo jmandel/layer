@@ -147,7 +147,10 @@ fun Catalogs(c: LeafController, close: () -> Unit) {
                                 Column {
                                     if (item.section.isNotBlank()) Text(item.section, style = MaterialTheme.typography.labelSmall)
                                     Text(item.title, style = MaterialTheme.typography.titleMedium, maxLines = 3)
-                                    if (item.author.isNotBlank()) Text(item.author, style = MaterialTheme.typography.bodyMedium)
+                                    if (item.author.isNotBlank()) Text(item.author, style = MaterialTheme.typography.bodyMedium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2)
+                                    if (item.files.isNotEmpty()) Text(item.files.joinToString(" · ") { it.first },
+                                        style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
                                 }
                             }
                         }
@@ -159,10 +162,11 @@ fun Catalogs(c: LeafController, close: () -> Unit) {
                             Text(entry.author)
                             if (entry.files.isEmpty()) Text("No direct EPUB or PDF. Loans and protected books aren’t supported.")
                             entry.files.forEach { (format, link) ->
+                                Text(secure(link).host, style = MaterialTheme.typography.labelSmall)
                                 Button({
                                     catalog.download(link, entry.title, connection!!, source.id)
                                     selected = null
-                                }, enabled = transfer == null) { Text("Download $format · ${secure(link).host}") }
+                                }, enabled = transfer == null) { Text("Download $format") }
                             }
                             Text(entry.description)
                         }

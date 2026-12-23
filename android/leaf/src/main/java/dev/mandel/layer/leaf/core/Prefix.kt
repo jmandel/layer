@@ -26,7 +26,10 @@ enum class Question(val label: String, val instruction: String) {
 }
 
 data class Block(val edition: String, val unit: Int, val index: Int, val text: String)
-data class Quote(val unit: Int, val text: String)
+data class Quote(val unit: Int, val index: Int, val text: String)
+
+// Choose by relevance, then restore spine and within-section order for both UI and model.
+fun List<Quote>.inReadingOrder() = sortedWith(compareBy({ it.unit }, { it.index }))
 
 class Prefix(private val edition: String, val cut: Boundary) {
     class Evidence private constructor(val previous: List<Quote>, val selection: String) {
@@ -41,15 +44,24 @@ class Prefix(private val edition: String, val cut: Boundary) {
                 val term = cut.selection.trim().take(96)
                 val candidates = (prior + live).mapNotNull { block ->
                     val text = block.text
+                    if (question == Question.Recap && text.contains("Project Gutenberg", true) &&
+                        (text.contains("This eBook is for the use", true) || text.contains("Gutenberg License", true)))
+                        return@mapNotNull null
                     val at = if (term.isNotEmpty()) text.indexOf(term, ignoreCase = true) else -1
                     if (question == Question.Who && at < 0) return@mapNotNull null
                     val center = if (at >= 0) at else if (question == Question.Recap) 0 else text.length - 200
                     var start = maxOf(0, minOf(text.length - 320, center - 110))
                     var end = minOf(text.length, start + 320)
+                    if (start > 0 && !text[start - 1].isWhitespace()) {
+                        (start until minOf(start + 32, end)).firstOrNull { text[it].isWhitespace() }?.let { start = it }
+                    }
+                    if (end < text.length && !text[end].isWhitespace()) {
+                        (end - 1 downTo maxOf(start, end - 32)).firstOrNull { text[it].isWhitespace() }?.let { end = it }
+                    }
                     if (text.getOrNull(start)?.isLowSurrogate() == true) start++
                     if (text.getOrNull(end - 1)?.isHighSurrogate() == true) end--
-                    text.substring(start, end).trim().takeIf { it.isNotEmpty() }?.let { Quote(block.unit, it) }
-                }.distinct()
+                    text.substring(start, end).trim().takeIf { it.isNotEmpty() }?.let { Quote(block.unit, block.index, it) }
+                }.distinctBy { it.unit to it.text }
                 val indices = when (question) {
                     Question.Who -> listOf(0, candidates.lastIndex) + candidates.indices.reversed().take(8)
                     Question.Recap -> listOf(candidates.lastIndex, 0) + (1..11).map { candidates.size * it / 12 }
@@ -96,7 +108,7 @@ fun Prefix.Evidence.prompt(task: Question, language: String, local: Boolean, con
         val cost = quote.text.toByteArray().size + 7
         if (cost <= room) { room -= cost; chosen.add(quote) }
     }
-    for (quote in chosen.sortedBy { it.unit }) add(quote.text)
+    for (quote in chosen.inReadingOrder()) add(quote.text)
     if (sent.isEmpty() || task == Question.Who && chosen.isEmpty()) return null
     return Prompt(body, sent, output)
 }

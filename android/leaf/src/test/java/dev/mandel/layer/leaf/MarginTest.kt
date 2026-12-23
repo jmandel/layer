@@ -37,6 +37,15 @@ class MarginTest {
         }
     }
 
+    @Test fun recapKeepsWithinChapterOrder() {
+        val source = listOf(Block("one", 1, 2, "Third."), Block("one", 1, 0, "First."),
+            Block("one", 0, 0, "Project Gutenberg License"), Block("one", 1, 1, "Second."))
+        val recap = Prefix("one", Boundary(2, "Fourth.")).collect(Question.Recap, source)
+        val expected = listOf("First.", "Second.", "Third.", "Fourth.")
+        assertEquals(expected, recap.previous.inReadingOrder().map { it.text })
+        assertEquals(expected, recap.prompt(Question.Recap, "", true, 4096, 256)!!.excerpts)
+    }
+
     @Test fun exactPdfOnly() {
         val text = "FUTURE-column \uD83D\uDD11 Nell NEXT"
         val range = Passage(2,text.indexOf("Nell"),text.indexOf("Nell")+4,"Nell")

@@ -71,7 +71,7 @@ fun Root(activity: MainActivity, c: LeafController, fold: FoldingFeature?, resto
         c.notice.compareAndSet(item, null)
     }
     Surface(Modifier.fillMaxSize()) {
-        Box(Modifier.safeDrawingPadding().imePadding()) {
+        Box(if (current == null) Modifier.safeDrawingPadding().imePadding() else Modifier.fillMaxSize()) {
             val open = current
             if (open != null) {
                 key(open) { Reading(activity, c, open, fold) }
@@ -102,7 +102,7 @@ fun Root(activity: MainActivity, c: LeafController, fold: FoldingFeature?, resto
                     }
                 }
             }
-            SnackbarHost(host, Modifier.align(Alignment.BottomCenter))
+            SnackbarHost(host, Modifier.align(Alignment.BottomCenter).navigationBarsPadding())
         }
     }
     details?.let { book ->

@@ -12,7 +12,9 @@ The application ID is `dev.mandel.layer.leaf`. Build from `android/` with the su
 ```
 
 The second build replaces the normal Gradle output. The verification script checks the APK
-signature, 16 KB ZIP and ELF alignment and packaged ABI. It copies each result into
+signature, 16 KB ZIP and ELF alignment, packaged ABI and Readium service identities in
+the R8 mapping. Readium registers services by simple class name. If two interfaces shrink
+to the same name, a book can import successfully but fail to open. The script copies each result into
 `leaf/build/verified/`. It needs SDK build tools 36.0.0, unzip, readelf and sha256sum.
 
 ## Implementation notes
@@ -23,6 +25,8 @@ signature, 16 KB ZIP and ELF alignment and packaged ABI. It copies each result i
   Files match by SHA-256. To recover a missing copy, locate the matching file or acquire it
   again from Catalogs. Layer Trash restores records. Local copy removal is separate.
 - `Reader` hosts a fresh navigator fragment when switching between one and two leaves.
+  EPUB jumps (including search preview and Return) also start a fresh pager at the requested
+  locator. Readium 3.1.1 can otherwise load a locator on a page whose view has been destroyed.
   The PDF adapter renders bounded page bitmaps, with native text rectangles and Compose zoom.
   PDF search scans pages incrementally. EPUB search uses the publication service.
 - `Boundary` freezes the live EPUB range before selection closes. Page-only context stops before
@@ -48,6 +52,8 @@ Use an isolated device only after coordinating access. Test the minified builds 
 
 1. Import a multi-chapter reflowable EPUB, a fixed-layout EPUB, a 20-page text PDF and a scan.
    Exercise incoming shares, duplicate import, cancellation, missing copies and mismatched editions.
+   In particular, open Gutenberg's illustrated *Pride and Prejudice* at the cover, jump to
+   Chapter I from Contents, Return, then repeat and choose Read here.
 2. Inspect screenshots at 360 and 673 dp, tall portrait, landscape, book and tabletop postures,
    all four palettes, large type and TalkBack. Check actual ReadiumCSS columns, fold clearance,
    right-leaf selections and the return anchor after repeated resizes. Test external links and

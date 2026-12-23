@@ -44,7 +44,7 @@ suspend fun Reader.find(query: String, update: (List<Target>, Int) -> Unit) {
                 start = at + query.length
                 val snippet = text.substring(maxOf(0, at - 48), minOf(text.length, start + 64))
                 results.add(Target(loc, Passage(index, at, start, text.substring(at, start)),
-                    "Page ${index + 1} · $snippet"))
+                    snippet.replace(Regex("\\s+"), " ")))
             }
             if (index % 8 == 0) update(results.toList(), index + 1)
         }
@@ -57,8 +57,16 @@ suspend fun Reader.find(query: String, update: (List<Target>, Int) -> Unit) {
                 val hits = iterator.next().getOrNull() ?: break
                 for (hit in hits.locators) {
                     val text = hit.text
-                    results.add(Target(hit, label = listOfNotNull(hit.title,
-                        listOfNotNull(text.before, text.highlight, text.after).joinToString("")).joinToString(" · ")))
+                    val before = text.before.orEmpty()
+                    val after = text.after.orEmpty()
+                    val snippet = buildString {
+                        if (before.length > 40) append("…")
+                        append(before.takeLast(40))
+                        append(text.highlight.orEmpty())
+                        append(after.take(52))
+                        if (after.length > 52) append("…")
+                    }
+                    results.add(Target(hit, label = snippet.replace(Regex("\\s+"), " ")))
                 }
                 page++
                 if (page % 5 == 1) update(results.toList(), page)

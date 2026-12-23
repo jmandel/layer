@@ -13,6 +13,9 @@ import java.io.File
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.jsoup.Jsoup
+import org.jsoup.nodes.Document
+import org.jsoup.nodes.Entities
+import org.jsoup.parser.Parser
 import org.readium.r2.shared.publication.Publication
 import org.readium.r2.shared.publication.services.*
 import org.readium.r2.shared.util.*
@@ -21,6 +24,7 @@ import org.readium.r2.shared.util.data.Container
 import org.readium.r2.shared.util.data.ReadError
 import org.readium.r2.shared.util.data.ReadTry
 import org.readium.r2.shared.util.http.DefaultHttpClient
+import org.readium.r2.shared.util.mediatype.MediaType
 import org.readium.r2.shared.util.pdf.PdfDocument
 import org.readium.r2.shared.util.pdf.PdfDocumentFactory
 import org.readium.r2.shared.util.resource.Resource
@@ -46,7 +50,11 @@ class Books(context: Context) {
         try {
             val parser = DefaultPublicationParser(app, http, assets, pdf)
             book = PublicationOpener(parser).open(asset, allowUserInteraction = false, onCreatePublication = {
-                if (pdf.document == null) container = LocalContent(container)
+                if (pdf.document == null) {
+                    val types = (manifest.readingOrder + manifest.resources)
+                        .associate { it.url().removeFragment() to it.mediaType }
+                    container = LocalContent(container, types)
+                }
             }).getOrNull() ?: error("Unreadable publication")
             require(!book.isRestricted && book.readingOrder.isNotEmpty())
             require(book.conformsTo(if (pdf.document == null) Publication.Profile.EPUB else Publication.Profile.PDF))
@@ -61,19 +69,28 @@ class Books(context: Context) {
 }
 
 // Render and extract from the same offline document. Readium injects its own scripts afterwards.
-private class LocalContent(private val source: Container<Resource>) : Container<Resource> by source {
+private class LocalContent(
+    private val source: Container<Resource>,
+    private val types: Map<Url, MediaType?>,
+) : Container<Resource> by source {
     override fun get(url: Url): Resource? {
         val resource = source[url] ?: return null
-        if (!url.toString().substringBefore('?').substringAfterLast('.').lowercase()
-                .let { it in setOf("html", "xhtml", "htm", "xml") }) return resource
+        val type = types[url.removeQuery().removeFragment()]
+        val ext = url.toString().substringBefore('?').substringBefore('#').substringAfterLast('.').lowercase()
+        if (type?.isHtml != true && ext !in setOf("html", "xhtml", "htm")) return resource
         return resource.map { bytes ->
-            val doc = Jsoup.parse(bytes.inputStream(), null, "")
-            doc.outputSettings().prettyPrint(false)
+            // WebView parses application/xhtml+xml strictly. Keep namespace prefixes, case
+            // and XML empty elements, and never serialize a lowercase HTML doctype.
+            val xml = if (type != null) type.subtype == MediaType.XHTML.subtype else ext == "xhtml"
+            val doc = Jsoup.parse(bytes.inputStream(), null, "", if (xml) Parser.xmlParser() else Parser.htmlParser())
+            doc.outputSettings().prettyPrint(false).charset(Charsets.UTF_8)
+            if (xml) doc.outputSettings().syntax(Document.OutputSettings.Syntax.xml).escapeMode(Entities.EscapeMode.xhtml)
             doc.select("script, iframe, object, embed, base, meta[http-equiv], [hidden], [aria-hidden=true]").remove()
             doc.head().prependElement("meta").attr("http-equiv", "Content-Security-Policy")
                 .attr("content", "default-src 'none'; img-src 'self' data:; font-src 'self' data:; " +
                     "style-src 'self' 'unsafe-inline'; script-src https://readium/assets/readium/scripts/; base-uri 'none'")
-            Try.success(doc.outerHtml().toByteArray())
+            val root = doc.selectFirst("html") ?: return@map Try.failure(ReadError.Decoding(IllegalArgumentException()))
+            Try.success(root.outerHtml().toByteArray())
         }
     }
 }

@@ -35,7 +35,9 @@ internal fun epub(dir: File) = File(dir, "test.epub").apply {
             <item id="b" href="two.xhtml" media-type="application/xhtml+xml"/></manifest>
             <spine><itemref idref="a"/><itemref idref="b"/></spine></package>""")
         for (chapter in listOf("one", "two")) {
-            add("$chapter.xhtml", """<html xmlns="http://www.w3.org/1999/xhtml"><head><title>$chapter</title></head>
+            add("$chapter.xhtml", """<?xml version="1.0" encoding="utf-8"?>
+                <!DOCTYPE html><html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">
+                <head><title>$chapter</title><meta charset="utf-8"/><script>alert(1)</script></head>
                 <body><p>Nell took the <em>key</em> in $chapter.</p><p hidden="">Invisible</p></body></html>""")
         }
     }
@@ -44,6 +46,23 @@ internal fun epub(dir: File) = File(dir, "test.epub").apply {
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35])
 class BooksTest {
+    @Test fun offlineTransformPreservesWellFormedXhtml() {
+        val app = RuntimeEnvironment.getApplication()
+        runBlocking {
+            Books(app).open(epub(app.cacheDir)).use { book ->
+                val pub = book.publication
+                val resource = pub.get(pub.readingOrder.first())!!
+                val data = try { resource.read().getOrNull()!! } finally { resource.close() }
+                val parser = javax.xml.parsers.DocumentBuilderFactory.newInstance()
+                    .apply { isNamespaceAware = true }.newDocumentBuilder()
+                val doc = parser.parse(data.inputStream())
+                assertEquals("http://www.w3.org/1999/xhtml", doc.documentElement.namespaceURI)
+                assertEquals(0, doc.getElementsByTagName("script").length)
+                assertTrue(data.decodeToString().contains("Content-Security-Policy"))
+            }
+        }
+    }
+
     @Test fun parseSearchAndResume() {
         val app = RuntimeEnvironment.getApplication()
         runBlocking {
