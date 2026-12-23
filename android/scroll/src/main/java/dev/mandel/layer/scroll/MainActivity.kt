@@ -85,7 +85,6 @@ class MainActivity : ComponentActivity() {
                 actions.attach(bridge)
                 if (lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
                     bridge.onStart()
-                    if (signedIn) bridge.ensureLoadedIfSignedIn()
                 }
             }
         }
@@ -100,7 +99,7 @@ class MainActivity : ComponentActivity() {
             onAuthRequired = { controller.x.onXSessionDetected(false) },
             onAuthCleared = { controller.x.onXSessionDetected(true) },
             onHomePageLoading = { loading -> controller.x.onXHomePageLoading(loading) },
-            onRoutePageLoading = { loading -> controller.x.onXRoutePageLoading(loading) },
+            onRoutePageLoading = controller.x::onXRoutePageLoading,
             onHomePumpState = { pumping, yielded, manual -> controller.x.onXHomePumpState(pumping, yielded, manual) },
             onExternalUrl = { url -> openExternalUrl(url) },
         )
@@ -168,7 +167,14 @@ class MainActivity : ComponentActivity() {
         val out = LinkedHashMap<String, String>()
         out["tab"] = controller.debugTab
         out["filter"] = controller.debugFilter
+        val bridge = actions.bridge
         out["x_state"] = controller.x.xState.value.name.lowercase()
+        out["xState"] = controller.x.xState.value.name
+        out["routeActive"] = (bridge?.routeActive == true).toString()
+        out["routeGen"] = (bridge?.routeGen ?: 0).toString()
+        out["routeBatches"] = controller.x.routeBatches.toString()
+        out["routePosts"] = controller.x.routePosts.toString()
+        out["routeSize"] = bridge?.routeSize ?: "0x0"
         out["bsky_signed_in"] = (controller.feed.bskySession.value != null).toString()
         out["posts"] = controller.posts.value.size.toString()
         out["gaps"] = controller.feedGaps.value.size.toString()

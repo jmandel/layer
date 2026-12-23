@@ -32,7 +32,7 @@ class XWebViewBridge(
     private val onAuthRequired: () -> Unit,
     private val onAuthCleared: () -> Unit,
     private val onHomePageLoading: (Boolean) -> Unit,
-    private val onRoutePageLoading: (Boolean) -> Unit,
+    private val onRoutePageLoading: (Int, Boolean) -> Unit,
     private val onHomePumpState: (pumping: Boolean, yieldedNew: Boolean, manual: Boolean) -> Unit,
     private val onExternalUrl: (String) -> Unit,
 ) {
@@ -46,18 +46,18 @@ class XWebViewBridge(
     }
 
     val homeWebView: WebView = createWebView(context, isRoute = false)
-    private val route = lazy {
-        createWebView(context, isRoute = true).also { hostView.addView(it) }
-    }
-    private val routeWebView get() = route.value
-    private val existingRoute get() = if (route.isInitialized()) route.value else null
+    private val route = XRouteViewport(hostView) { createWebView(context, isRoute = true) }
+    private val routeWebView get() = route.view
+    private val existingRoute get() = route.existing
+    val routeActive get() = route.active
+    val routeGen get() = route.generation
+    val routeSize get() = route.size
+    val atRouteTarget get() = route.matches(existingRoute?.url.orEmpty())
 
     private var started = false
     private var homeLoadedOnce = false
     private var overlayVisible = false
     private var showingRouteInOverlay = false
-    private var routeActive = false
-    private var routeGen = 0
     private var lastRouteScrollAt = 0L
 
     // Active read-ahead pump state for homeWebView.
@@ -83,7 +83,7 @@ class XWebViewBridge(
 
     fun setOverlayVisible(visible: Boolean, showRoute: Boolean = showingRouteInOverlay) {
         overlayVisible = visible
-        showingRouteInOverlay = showRoute
+        showingRouteInOverlay = if (visible) showRoute else routeActive
         if (visible) {
             mainHandler.removeCallbacks(idlePauseHomeRunnable)
             if (showRoute) {
@@ -130,8 +130,8 @@ class XWebViewBridge(
         if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
             WebViewCompat.addWebMessageListener(wv, "layerScrollBridge", origins) { _, message, sourceOrigin, isMainFrame, _ ->
                 if (!isMainFrame) return@addWebMessageListener
-                val originStr = sourceOrigin.toString()
-                if (originStr != "https://x.com" && originStr != "https://mobile.x.com") return@addWebMessageListener
+                if (sourceOrigin.scheme != "https" || sourceOrigin.host !in setOf("x.com", "mobile.x.com") ||
+                    sourceOrigin.port !in setOf(-1, 443)) return@addWebMessageListener
                 val data = message.data ?: return@addWebMessageListener
                 if (isRoute) {
                     val gen = routeGen
@@ -161,13 +161,17 @@ class XWebViewBridge(
 
             override fun onPageStarted(view: WebView, url: String?, favicon: android.graphics.Bitmap?) {
                 val u = url.orEmpty()
-                if (isRoute) onRoutePageLoading(true) else onHomePageLoading(true)
+                if (isRoute) {
+                    if (isXUrl(u) && route.matches(u)) onRoutePageLoading(routeGen, true)
+                } else onHomePageLoading(true)
                 checkAuthUrl(u)
             }
 
             override fun onPageFinished(view: WebView, url: String?) {
                 val u = url.orEmpty()
-                if (isRoute) onRoutePageLoading(false) else onHomePageLoading(false)
+                if (isRoute) {
+                    if (isXUrl(u) && route.matches(u)) onRoutePageLoading(routeGen, false)
+                } else onHomePageLoading(false)
                 checkAuthUrl(u)
                 if (!WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT) && isXUrl(u)) {
                     view.evaluateJavascript(observer, null)
@@ -192,7 +196,8 @@ class XWebViewBridge(
 
     suspend fun restoreSession() = session.restore()
 
-    fun refreshHome() {
+    fun refreshHome(explicit: Boolean = false) {
+        if (routeActive && !explicit) return
         homeLoadedOnce = true
         stopPump(notify = false)
         mainHandler.removeCallbacks(idlePauseHomeRunnable)
@@ -211,31 +216,22 @@ class XWebViewBridge(
 
     /** Opens a thread or profile inside the dedicated `routeWebView`, preserving `homeWebView` scroll state. */
     fun openRoute(url: String): Int {
-        stopPump(notify = false)
+        stopPump(notify = true)
         mainHandler.removeCallbacks(idlePauseHomeRunnable)
-        routeGen++
-        routeActive = true
+        lastRouteScrollAt = 0L
         showingRouteInOverlay = true
+        homeWebView.visibility = View.INVISIBLE
         homeWebView.onPause()
-        routeWebView.visibility = View.VISIBLE
-        routeWebView.onResume()
-        routeWebView.loadUrl(normalizeXUrl(url))
-        return routeGen
+        return route.open(normalizeXUrl(url))
     }
 
     fun closeRoute() {
-        routeGen++
-        routeActive = false
         showingRouteInOverlay = false
-        existingRoute?.stopLoading()
-        existingRoute?.onPause()
-        existingRoute?.visibility = View.INVISIBLE
+        route.close()
         homeWebView.visibility = View.VISIBLE
-        if (overlayVisible) {
-            homeWebView.onResume()
-        } else {
-            scheduleIdlePauseHome()
-        }
+        homeWebView.onResume()
+        ensureLoadedIfSignedIn()
+        if (!overlayVisible) scheduleIdlePauseHome()
     }
 
     fun openOverlayUrl(url: String) {
@@ -243,7 +239,7 @@ class XWebViewBridge(
         if (routeActive) {
             showingRouteInOverlay = true
             routeWebView.onResume()
-            if (routeWebView.url != norm) routeWebView.loadUrl(norm)
+            if (routeWebView.url != norm) route.navigate(norm)
         } else {
             openRoute(norm)
         }
@@ -336,8 +332,9 @@ class XWebViewBridge(
         val now = System.currentTimeMillis()
         if (now - lastRouteScrollAt < ROUTE_SCROLL_COOLDOWN_MS) return
         lastRouteScrollAt = now
+        val gen = routeGen
         mainHandler.post {
-            if (routeActive) {
+            if (routeActive && routeGen == gen) {
                 routeWebView.onResume()
                 routeWebView.evaluateJavascript(SCROLL_STEP_JS, null)
             }
@@ -345,7 +342,7 @@ class XWebViewBridge(
     }
 
     fun ensureLoadedIfSignedIn() {
-        if (!homeLoadedOnce) {
+        if (started && !routeActive && session.signedIn && !homeLoadedOnce) {
             refreshHome()
         }
     }
@@ -368,6 +365,7 @@ class XWebViewBridge(
         } else {
             homeWebView.onResume()
             homeWebView.resumeTimers()
+            ensureLoadedIfSignedIn()
             if (!overlayVisible && !pumping) scheduleIdlePauseHome()
         }
     }
@@ -388,30 +386,33 @@ class XWebViewBridge(
         CookieManager.getInstance().removeAllCookies(null)
 
         homeLoadedOnce = false
-        routeActive = false
         showingRouteInOverlay = false
-        routeGen++
+        route.close()
+        homeWebView.visibility = View.VISIBLE
         homeWebView.loadUrl("about:blank")
-        existingRoute?.loadUrl("about:blank")
     }
 
     fun destroy() {
+        route.close()
         session.close()
         stopPump(notify = false)
         mainHandler.removeCallbacks(idlePauseHomeRunnable)
         homeWebView.stopLoading()
         existingRoute?.stopLoading()
         mainHandler.removeCallbacksAndMessages(null)
+        hostView.removeAllViews()
         homeWebView.destroy()
         existingRoute?.destroy()
     }
 
-    private fun normalizeXUrl(url: String): String =
-        if (url.startsWith("https://x.com") || url.startsWith("https://twitter.com")) {
-            url.replace("https://twitter.com", "https://x.com")
-        } else {
-            "https://x.com/home"
+    private fun normalizeXUrl(url: String): String {
+        val uri = Uri.parse(url)
+        return when (uri.host?.lowercase()) {
+            "x.com", "mobile.x.com", "twitter.com", "mobile.twitter.com", "www.x.com", "www.twitter.com" ->
+                uri.buildUpon().scheme("https").authority("x.com").build().toString()
+            else -> "https://x.com/home"
         }
+    }
 
     private fun isXUrl(url: String): Boolean {
         val host = runCatching { Uri.parse(url).host?.lowercase() }.getOrNull().orEmpty()

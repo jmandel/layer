@@ -10,7 +10,6 @@ import dev.mandel.layer.scroll.model.ProfileState
 import dev.mandel.layer.scroll.model.ReadingPosition
 import dev.mandel.layer.scroll.model.ThreadIndex
 import dev.mandel.layer.scroll.model.ThreadState
-import dev.mandel.layer.scroll.model.XBridgeState
 import dev.mandel.layer.scroll.net.BlueskyClient
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -44,15 +43,14 @@ internal class DetailStore(
         val next = if (from != null && current != null) current.drill(post, from, seed) else seed()
         _thread.value = next.copy(loading = when (post.network) {
             Network.BLUESKY -> _bskySession.value != null
-            Network.X -> x.xState.value != XBridgeState.SIGNED_OUT
+            Network.X -> true
         })
         if (post.network == Network.X) bindX(post, openXRoute) else refreshOpenBlueskyThread(post)
     }
 
     private fun bindX(post: Post, openXRoute: ((String) -> Int)?) {
-        x.activeXRouteTarget = XStore.XRouteTarget.Thread(statusId = post.nativeId, url = post.url)
-        x.activeXRouteGen = if (openXRoute != null && post.url.isNotBlank()) openXRoute(post.url)
-            else x.activeXRouteGen + 1
+        val url = post.url.ifBlank { "https://x.com/i/status/${post.nativeId}" }
+        x.bind(XStore.XRouteTarget.Thread(post.nativeId, url), openXRoute)
     }
 
     fun backThread(openXRoute: (String) -> Int, closeXRoute: () -> Unit) {
@@ -96,8 +94,7 @@ internal class DetailStore(
         val wasX = _thread.value?.focus?.network == Network.X
         _thread.value = null
         if (wasX && _profile.value?.profile?.network != Network.X) {
-            x.activeXRouteGen++
-            x.activeXRouteTarget = null
+            x.unbind()
             onCloseXRoute?.invoke()
         }
     }
@@ -126,17 +123,12 @@ internal class DetailStore(
             posts = cachedPosts,
             loading = when (author.network) {
                 Network.BLUESKY -> _bskySession.value != null
-                Network.X -> x.xState.value != XBridgeState.SIGNED_OUT
+                Network.X -> true
             },
             isSelf = author.network == Network.BLUESKY && !selfDid.isNullOrBlank() && author.id == selfDid,
         )
         if (author.network == Network.X) {
-            x.activeXRouteTarget = XStore.XRouteTarget.Profile(handle = handle)
-            if (openXRoute != null && handle.isNotBlank()) {
-                x.activeXRouteGen = openXRoute("https://x.com/$handle")
-            } else {
-                x.activeXRouteGen++
-            }
+            x.bind(XStore.XRouteTarget.Profile(handle), openXRoute)
             return
         }
         if (_bskySession.value == null) return
@@ -192,15 +184,10 @@ internal class DetailStore(
         _profile.value = null
         if (wasX) {
             // R4: Always invalidate the previous X profile route generation & target on close.
-            x.activeXRouteGen++
-            x.activeXRouteTarget = null
+            x.unbind()
             val underlyingThread = _thread.value?.focus?.takeIf { it.network == Network.X }
             if (underlyingThread != null && openXRoute != null && underlyingThread.url.isNotBlank()) {
-                x.activeXRouteTarget = XStore.XRouteTarget.Thread(
-                    statusId = underlyingThread.nativeId,
-                    url = underlyingThread.url,
-                )
-                x.activeXRouteGen = openXRoute(underlyingThread.url)
+                bindX(underlyingThread, openXRoute)
             } else {
                 onCloseXRoute?.invoke()
             }

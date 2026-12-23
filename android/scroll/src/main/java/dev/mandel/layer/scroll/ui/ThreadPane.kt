@@ -138,6 +138,16 @@ internal fun ThreadPane(
                     }
                 }
             }
+            if (focus?.network == Network.X && !state.loading && state.replies.isEmpty()) {
+                item("retry") {
+                    TextButton(actions::retryRoute, Modifier.track("retry").padding(start = gutter - Space.sm)
+                        .heightIn(min = TouchMin)) {
+                        ScrollIcon(ScrollIcons.Refresh, null, Modifier.size(18.dp))
+                        Spacer(Modifier.width(Space.sm))
+                        Text("Check for replies")
+                    }
+                }
+            }
             state.error?.let { message ->
                 item("error") {
                     Text(message, Modifier.track("error").padding(gutter),
@@ -233,6 +243,7 @@ private fun ContinueThread(gutter: Dp, onClick: () -> Unit) {
 private fun ThreadReading.tailKeys(hasError: Boolean): List<String> = buildList {
     stream.drop(focusIndex).forEach { add(it.postKey) }
     if (hasError) add("error")
+    if (stream[focusIndex].post?.network == Network.X && branches.isEmpty() && stream.lastIndex == focusIndex) add("retry")
     if (branches.isNotEmpty()) add(REPLIES_KEY)
     branches.forEach { add(it.node.postKey) }
 }

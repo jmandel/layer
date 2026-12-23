@@ -30,6 +30,7 @@ internal class PostActions(
 
     fun attach(value: XWebViewBridge) {
         bridge = value
+        controller.x.attachRoute(value::openRoute)
         deferred?.invoke(value)
         deferred = null
     }
@@ -44,14 +45,15 @@ internal class PostActions(
         controller.x.showXOverlay(if (signIn) "Sign in to X" else "X")
         withBridge {
             if (signIn) it.openSignIn()
-            else if (it.homeWebView.url.isNullOrBlank() || it.homeWebView.url == "about:blank") it.refreshHome()
+            else if (it.homeWebView.url.isNullOrBlank() || it.homeWebView.url == "about:blank") it.refreshHome(explicit = true)
         }
     }
 
     fun closeX() {
         if (bridge == null) deferred = null
-        if (controller.x.xOverlayRoute.value && controller.x.activeXRouteTarget == null) {
-            bridge?.closeRoute()
+        if (controller.x.xOverlayRoute.value) {
+            if (controller.x.activeXRouteTarget == null) bridge?.closeRoute()
+            else if (bridge?.atRouteTarget == false) retryRoute()
         }
         controller.x.hideXOverlay()
     }
@@ -64,9 +66,10 @@ internal class PostActions(
     private fun route(url: String): Int {
         bridge?.let { return it.openRoute(url) }
         needsBrowser = true
-        deferred = { controller.x.activeXRouteGen = it.openRoute(url) }
         return -1
     }
+
+    fun retryRoute() = controller.x.attachRoute(::route)
 
     fun onOpenInX(post: Post) = showRoute(post.author.handle, post.url)
     fun onOpenAuthor(author: Author) = controller.detail.openProfile(author, ::route)
