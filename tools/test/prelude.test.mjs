@@ -214,3 +214,12 @@ test('typing prefers a field to a button of the same name', () => {
   p.ui.type('Search', 'new');
   assert.equal(p.calls.at(-1)[1].ref, 2);
 });
+
+test('scroll moves the list, not what lies behind it', () => {
+  const p = phone(short);
+  assert.equal(p.ui.scroll(), true);
+  assert.ok(p.calls.some(c => c[0] === 'act' && c[1].ref === 2) && !p.calls.some(c => c[0] === 'scroll'));
+  const q = phone(short, { list: false });
+  q.ui.scroll();
+  assert.ok(q.calls.some(c => c[0] === 'scroll'));
+});

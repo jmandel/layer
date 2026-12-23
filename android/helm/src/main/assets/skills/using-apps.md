@@ -9,8 +9,8 @@ Working through an app's screens when it isn't going smoothly: links that don't 
 - What to do depends on what comes up: const x = ui.find("Not now"); if (x) x.tap();
 - A clock or calendar pop-up: look for a button that switches it to typing, then type the value.
 - First run: skip tours, dismiss tips, decline notifications and ratings.
-- "(no words)" means the app draws something there without saying what. ui.ocr() reads it, with where each line is; a character may be wrong, so look closely, ui.look(x), when an exact figure matters. A whole page of it:
-    const seen = new Map(); do for (const l of ui.ocr()) seen.set(l.text, l); while (ui.scroll()); print([...seen.keys()]);
+- "(no words)" means the app draws something there without saying what. ui.ocr() reads it, with where each line is; a character may be wrong, so look closely, ui.look(x), when an exact figure matters. A whole list of it, without what's around it:
+    do { const list = ui.find("id:<id>"); for (const row of list.kids) print(ui.ocr(row).map(l => l.text).join(" · ")); } while (ui.find("id:<id>").scroll());
   To tap a drawn word: ui.tap(ui.ocr().find(l => /<word>/.test(l.text))).
 - The cursor is in a field that isn't listed: ui.keys("<text>"), then ui.key("enter").
 - A tap did nothing: ui.look(). A pop-up may cover the page, or what you want is only drawn: ui.tap(px, py).

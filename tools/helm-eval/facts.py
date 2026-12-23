@@ -77,6 +77,9 @@ def youtube_newest(answer, outs, channel):
     for e in re.findall(r"<entry>(.*?)</entry>", feed, re.S):
         if "/shorts/" not in e:
             title = html.unescape(re.search(r"<title>(.*?)</title>", e, re.S)[1])
+            # The app leaves off a channel name that ends the title.
+            by = html.unescape(re.search(r"<name>(.*?)</name>", feed)[1])
+            title = re.sub(rf"\s+[-|–]\s+{re.escape(by)}$", "", title)
             return says_words(answer, title), f"the newest regular video is: {title}"
     return None, "the feed has only shorts"
 

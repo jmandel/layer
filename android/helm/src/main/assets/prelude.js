@@ -130,7 +130,8 @@ const ui = (() => {
     },
     set: (q, on = true) => { el(q).set(on); },
     back: () => { _op('back'); },
-    scroll: (way = 'down') => _op('scroll', { direction: way }) !== 'end',
+    // The largest list, or the page where there's none: what's behind a list, such as a map, would move for ever.
+    scroll: (way = 'down') => { const l = lists()[0]; return l ? l.scroll(way) : _op('scroll', { direction: way }) !== 'end'; },
     // The rows of a list from here down: reads them, brings the last to the top, and goes on from there.
     rows: (q, most = 200) => {
       const got = [];

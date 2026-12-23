@@ -55,7 +55,7 @@ import java.util.concurrent.TimeUnit;
  */
 @SuppressLint({"PrivateApi", "SoonBlockedPrivateApi", "BlockedPrivateApi"})
 public final class HelmServer extends IHelmServer.Stub {
-    public static final int VERSION = 14;
+    public static final int VERSION = 15;
     public static final int PORT = 28417;
     static final String PKG = "dev.mandel.layer.helm";
     static final String AUTHORITY = PKG + ".server";
@@ -343,7 +343,7 @@ public final class HelmServer extends IHelmServer.Stub {
             String arrived = arrived(s, m.find() ? m.group(1) : pkg);
             if (arrived != null) {
                 System.err.println("open " + String.join(" ", intent) + ": " + arrived + "\n" + out);
-                return "error: it was started, but didn't come up on your screen; try again";
+                return "error: " + arrived;
             }
             drawn(s);
             settle(s, 1000); // whoever reads it next waits for the rest
@@ -403,8 +403,8 @@ public final class HelmServer extends IHelmServer.Stub {
     /** Waits for something to be drawn on a screen that's just been given an app. */
     /**
      * Makes sure an app just started is on this screen. One that was open before
-     * can stay on the display it was on; then it's brought over, unless the
-     * owner is looking at it. Null once it's here, or why not.
+     * can stay on the display it was on, even one that's closing; then it's
+     * brought over, unless someone is using it there. Null once it's here, or why not.
      */
     private String arrived(Screen s, String pkg) throws Exception {
         for (int i = 0; i < 25; i++) {
@@ -412,16 +412,19 @@ public final class HelmServer extends IHelmServer.Stub {
                 android.content.ComponentName top = (android.content.ComponentName) field(t, "topActivity");
                 if (top != null && (pkg == null || pkg.equals(top.getPackageName()) || (Boolean) field(t, "visible"))) return null;
             }
-            if (i == 5 || i == 15) for (Object t : rootTasks(0)) {
+            if (pkg != null && i % 5 == 4) for (Object t : (List<?>) tasks.getClass().getMethod("getAllRootTaskInfos").invoke(tasks)) {
                 android.content.ComponentName base = (android.content.ComponentName) field(t, "baseActivity");
-                if (pkg == null || base == null || !pkg.equals(base.getPackageName()) || (Boolean) field(t, "visible")) continue;
-                System.err.println("bringing over " + pkg);
+                if (base == null || !pkg.equals(base.getPackageName())) continue;
+                int on = (Integer) field(t, "displayId");
+                if (on == 0 && (Boolean) field(t, "visible")) return "the owner is using that app right now; do something else or ask";
+                synchronized (screens) { if (on != s.id && screens.get(on) != null) return "another of your chats is using that app; wait, or do something else first"; }
+                System.err.println("bringing over " + pkg + " from display " + on);
                 tasks.getClass().getMethod("moveRootTaskToDisplay", int.class, int.class).invoke(tasks, (Integer) field(t, "taskId"), s.id);
                 break;
             }
             SystemClock.sleep(200);
         }
-        return pkg + " isn't on display " + s.id;
+        return "it was started, but didn't come up on your screen; try again";
     }
 
     private static void drawn(Screen s) {

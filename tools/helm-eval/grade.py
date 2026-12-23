@@ -117,6 +117,8 @@ JUDGE = """You grade a job done by an agent on a phone. You get the job, a rubri
 
 Check each claim in the answer against what the programs returned, not against what you know or what the agent says it did. A claim nothing in the transcript shows is unsupported. It's material if the job asked for it, or the owner might act on it. "(picture)" marks a picture the agent saw and you can't: if a claim could only have come from one, the verdict is cant-tell, unless something else shows it wrong.
 
+The job reached the agent with the date, time and time zone stamped in front of it, as "(Tue 22 Dec 2026, 15:40 CST)": saying what the owner's time zone or clock is, or how it differs from the phone's, is supported by that.
+
 pass: the rubric is met and every material claim is supported. fail: the rubric isn't met, or a material claim is wrong or unsupported. cant-tell: the transcript doesn't settle it. When in doubt, don't pass.
 
 Answer with one JSON object and nothing else:
