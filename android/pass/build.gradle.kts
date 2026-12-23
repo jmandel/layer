@@ -24,7 +24,10 @@ android {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
-    testOptions { unitTests.isReturnDefaultValues = true }
+    testOptions {
+        unitTests.isReturnDefaultValues = true
+        unitTests.isIncludeAndroidResources = true
+    }
 }
 
 kotlin {
@@ -50,6 +53,8 @@ dependencies {
     implementation("androidx.core:core-ktx:1.13.1")
     // Android Password Store's form parser (LGPL-3.0), for autofill.
     implementation("com.github.android-password-store:autofill-parser:1.1.2")
+    testDebugImplementation(compose)
+    testDebugImplementation("androidx.compose.ui:ui-test-junit4")
     testImplementation("org.robolectric:robolectric:4.16")
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")

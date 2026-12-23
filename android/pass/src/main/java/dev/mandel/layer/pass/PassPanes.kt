@@ -33,6 +33,15 @@ import dev.mandel.layer.vault.DevicesScreen
 
 @Composable
 internal fun Panes(act: PassHost) {
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        PaneContent(act, maxWidth)
+    }
+}
+
+// Observe the route inside the subcomposition that renders it. Capturing a route
+// outside BoxWithConstraints left the previous pane visible at unchanged bounds.
+@Composable
+private fun PaneContent(act: PassHost, maxWidth: Dp) {
     var query by rememberSaveable { mutableStateOf("") }
     val browse = rememberLazyListState()
     val search = key(query.trim()) { rememberLazyListState() }
@@ -56,30 +65,28 @@ internal fun Panes(act: PassHost) {
     }
     val back = { go((screen as? Screen.Edit)?.id?.let { Screen.View(it) } ?: Screen.List) }
     BackHandler(screen != Screen.List, onBack = back)
-    BoxWithConstraints(Modifier.fillMaxSize()) {
-        val split = maxWidth >= TwoPaneMin && screen != Screen.Devices
-        val gutter = if (split) 16.dp else screenGutter(maxWidth)
-        Row(Modifier.fillMaxSize()) {
-            if (split || screen == Screen.List) {
-                ListPane(act, query, { query = it }, browse, search, go, gutter, split, Modifier.weight(1f))
-            }
-            if (split) VerticalDivider(thickness = 1.dp, color = MaterialTheme.colorScheme.outlineVariant)
-            if (split || screen != Screen.List) {
-                val scheme = MaterialTheme.colorScheme
-                Surface(Modifier.weight(1f).fillMaxHeight(), color = if (split) scheme.surfaceContainerLow else scheme.surface) {
-                    val entry = act.snapshot?.entries?.firstOrNull { it.id == detailId }
-                    key(screen) {
-                        when {
-                            screen == Screen.Devices -> DevicesScreen(act.access, back, act::revoke)
-                            screen == Screen.List -> Notice(LayerIcons.Key, "Select an entry", "Its details appear here.",
-                                Modifier.fillMaxSize().imePadding().verticalScroll(rememberScrollState()))
-                            detailId != null && entry == null -> Notice(
-                                LayerIcons.Key, "Entry unavailable", "It may have been deleted on another device.",
-                                Modifier.fillMaxSize(), "Back" to back,
-                            )
-                            screen is Screen.View && entry != null -> ViewScreen(act, entry, go, gutter, split, detailScroll)
-                            screen is Screen.Edit -> EditScreen(act, entry, back, gutter, split)
-                        }
+    val split = maxWidth >= TwoPaneMin && screen != Screen.Devices
+    val gutter = if (split) 16.dp else screenGutter(maxWidth)
+    Row(Modifier.fillMaxSize()) {
+        if (split || screen == Screen.List) {
+            ListPane(act, query, { query = it }, browse, search, go, gutter, split, Modifier.weight(1f))
+        }
+        if (split) VerticalDivider(thickness = 1.dp, color = MaterialTheme.colorScheme.outlineVariant)
+        if (split || screen != Screen.List) {
+            val scheme = MaterialTheme.colorScheme
+            Surface(Modifier.weight(1f).fillMaxHeight(), color = if (split) scheme.surfaceContainerLow else scheme.surface) {
+                val entry = act.snapshot?.entries?.firstOrNull { it.id == detailId }
+                key(screen) {
+                    when {
+                        screen == Screen.Devices -> DevicesScreen(act.access, back, act::revoke)
+                        screen == Screen.List -> Notice(LayerIcons.Key, "Select an entry", "Its details appear here.",
+                            Modifier.fillMaxSize().imePadding().verticalScroll(rememberScrollState()))
+                        detailId != null && entry == null -> Notice(
+                            LayerIcons.Key, "Entry unavailable", "It may have been deleted on another device.",
+                            Modifier.fillMaxSize(), "Back" to back,
+                        )
+                        screen is Screen.View && entry != null -> ViewScreen(act, entry, go, gutter, split, detailScroll)
+                        screen is Screen.Edit -> EditScreen(act, entry, back, gutter, split)
                     }
                 }
             }
