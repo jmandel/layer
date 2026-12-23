@@ -56,6 +56,17 @@ class ScrollAwayStateTest {
         assertEquals(-80f, state.offsetPx)
     }
 
+    @Test fun splitPanesScrollAndPinIndependently() {
+        val detail = ScrollAwayState().apply { resize(64) }
+        move(-90f)
+        detail.connection.onPostScroll(Offset(0f, -50f), Offset.Zero, NestedScrollSource.UserInput)
+        state.pinned = true
+        assertEquals(0f, state.offsetPx)
+        assertEquals(-50f, detail.offsetPx)
+        detail.connection.onPostScroll(Offset(0f, 1f), Offset.Zero, NestedScrollSource.UserInput)
+        assertEquals(-49f, detail.offsetPx)
+    }
+
     @Test fun zeroHeightResetsAndCannotCollapse() {
         move(-70f)
         state.resize(0)
