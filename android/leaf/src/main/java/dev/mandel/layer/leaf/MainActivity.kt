@@ -84,20 +84,23 @@ class MainActivity : FragmentActivity() {
         if (incoming.isEmpty()) controller.message("Choose an EPUB or PDF from Files.")
     }
 
-    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        val key = event.keyCode
-        if (event.action == KeyEvent.ACTION_UP && held.remove(key)) return true
-        if (event.action == KeyEvent.ACTION_DOWN && hasWindowFocus() &&
-            (key == KeyEvent.KEYCODE_VOLUME_DOWN || key == KeyEvent.KEYCODE_VOLUME_UP)) {
-            volume?.let {
-                if (event.repeatCount == 0) {
-                    session?.active()
-                    held.add(key)
-                    it(if (key == KeyEvent.KEYCODE_VOLUME_DOWN) 1 else -1)
-                }
-                return true
-            }
+    var keyboard: ((Int) -> Unit)? = null
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
+        val action = when (keyCode) {
+            KeyEvent.KEYCODE_VOLUME_DOWN, KeyEvent.KEYCODE_VOLUME_UP -> volume
+            KeyEvent.KEYCODE_PAGE_UP, KeyEvent.KEYCODE_PAGE_DOWN -> keyboard
+            else -> null
         }
-        return super.dispatchKeyEvent(event)
+        if (action == null || !hasWindowFocus()) return super.onKeyDown(keyCode, event)
+        if (event.repeatCount == 0) {
+            session?.active()
+            held.add(keyCode)
+            action(if (keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_PAGE_UP) -1 else 1)
+        }
+        return true
     }
+
+    override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean =
+        held.remove(keyCode) || super.onKeyUp(keyCode, event)
 }

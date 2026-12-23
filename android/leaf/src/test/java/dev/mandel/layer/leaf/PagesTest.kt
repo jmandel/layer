@@ -5,6 +5,12 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class PagesTest {
+    @Test fun edgeZonesMirrorWithReadingOrder() {
+        val taps = listOf(.1f,.3f,.5f,.7f,.9f)
+        assertEquals(listOf(-1,0,0,0,1),taps.map { pageTurn(it,false) })
+        assertEquals(listOf(1,0,0,0,-1),taps.map { pageTurn(it,true) })
+    }
+
     @Test fun everyPhysicalPageRoundTrips() {
         for (n in listOf(1, 2, 19, 20, 1000)) for (paired in listOf(false, true)) {
             val s = Spreads(n, paired)

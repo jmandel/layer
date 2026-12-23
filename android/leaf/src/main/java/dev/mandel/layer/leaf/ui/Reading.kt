@@ -44,12 +44,14 @@ import org.readium.r2.shared.publication.presentation.presentation
 
 private data class Look(val palette: Int, val font: String = "Publisher", val size: Float = 1f,
     val margins: Float = 1f, val line: Float = 1.4f, val single: Boolean = false,
-    val volume: Boolean = false, val width: Boolean = false, val hyphens: Boolean = false) {
+    val volume: Boolean = false, val width: Boolean = false, val hyphens: Boolean = false,
+    val alignment: String = "Auto") {
     val paper get() = listOf(0xfffdfbf6, 0xfff4e6cb, 0xff1b1d20, 0xff000000)[palette].toInt()
     fun preferences(paired: Boolean) = EpubPreferences(
         columnCount = if (paired) ColumnCount.TWO else ColumnCount.ONE,
         spread = if (paired) Spread.ALWAYS else Spread.NEVER,
         fontFamily = when (font) { "Serif" -> FontFamily.SERIF; "Sans" -> FontFamily.SANS_SERIF; else -> null },
+        textAlign = when (alignment) { "Start" -> TextAlign.START; "Justify" -> TextAlign.JUSTIFY; else -> null },
         fontSize = size.toDouble(), pageMargins = margins.toDouble(), lineHeight = line.toDouble(),
         publisherStyles = false, hyphens = hyphens, scroll = false,
         theme = when (palette) { 0 -> Theme.LIGHT; 1 -> Theme.SEPIA; else -> Theme.DARK },
@@ -68,11 +70,11 @@ private fun rememberLook(c: LeafController): MutableState<Look> {
         state.value = Look(prefs.getInt("palette", initial.palette), prefs.getString("font", null) ?: "Publisher",
             prefs.getFloat("size", 1f), prefs.getFloat("margin", 1f), prefs.getFloat("line", 1.4f),
             prefs.getBoolean("single", false), prefs.getBoolean("volume", false), prefs.getBoolean("width", false),
-            prefs.getBoolean("hyphens", false))
+            prefs.getBoolean("hyphens", false), prefs.getString("alignment", null) ?: "Auto")
         snapshotFlow { state.value }.collect { look ->
             prefs.edit().putInt("palette", look.palette).putString("font", look.font).putFloat("size", look.size)
                 .putFloat("margin", look.margins).putFloat("line", look.line).putBoolean("single", look.single)
-                .putBoolean("volume", look.volume).putBoolean("width", look.width).putBoolean("hyphens", look.hyphens).apply()
+                .putBoolean("volume", look.volume).putBoolean("width", look.width).putBoolean("hyphens", look.hyphens).putString("alignment", look.alignment).apply()
         }
     }
     return state
@@ -94,7 +96,7 @@ fun Reading(activity: MainActivity, c: LeafController, current: Open, fold: Fold
     var query by rememberSaveable { mutableStateOf("") }
     var hits by remember { mutableStateOf(listOf<Target>()) }
     var external by remember { mutableStateOf<String?>(null) }
-    var suppressUntil by remember { mutableLongStateOf(0L) }
+
     val touch = rememberTouchExploration()
     val entries by produceState<List<Target>>(emptyList(), marks) {
         value = withContext(Dispatchers.Default) { marks.mapNotNull(r::target) }
@@ -147,11 +149,12 @@ fun Reading(activity: MainActivity, c: LeafController, current: Open, fold: Fold
         origin = origin ?: loc
         preview = to
         show(null)
+        r.location = to.locator
         nav?.go(to.locator)
     }
     fun finishPreview(stay: Boolean) {
-        if (stay) c.save(current, loc) else origin?.let { nav?.go(it) }
-        suppressUntil = android.os.SystemClock.uptimeMillis() + 600
+        if (stay) c.save(current, loc) else origin?.let { r.location = it; nav?.go(it) }
+        r.userNavigation = false
         preview = null
         origin = null
     }
@@ -166,7 +169,7 @@ fun Reading(activity: MainActivity, c: LeafController, current: Open, fold: Fold
     BackHandler { back() }
     SideEffect {
         r.moved = {
-            if (origin == null && panel == null && android.os.SystemClock.uptimeMillis() > suppressUntil) c.save(current, it)
+            if (origin == null && panel == null && r.userNavigation) c.save(current, it)
         }
         r.external = { if (it.startsWith("https://") || it.startsWith("http://")) external = it }
         r.markTapped = { id -> entries.find { it.mark?.id == id }?.let { show(Panel.Mark, it) } }
@@ -174,7 +177,8 @@ fun Reading(activity: MainActivity, c: LeafController, current: Open, fold: Fold
     }
     DisposableEffect(panel, look.volume, touch, r.chrome, origin) {
         activity.volume = if (look.volume && !touch && panel == null && !r.chrome && origin == null) r::turn else null
-        onDispose { activity.volume = null }
+        activity.keyboard = if (panel == null && origin == null) r::turn else null
+        onDispose { activity.volume = null; activity.keyboard = null }
     }
     LaunchedEffect(entries, preview, nav, chosen) {
         val marked = entries.filter { it.mark?.ink in inks.indices && it.quote.isNotBlank() }
@@ -186,7 +190,7 @@ fun Reading(activity: MainActivity, c: LeafController, current: Open, fold: Fold
             target.decoration("hit$i", inks[0].second)
         }, "search")
         r.pdf?.marks = (marked + temporary).mapNotNull { entry ->
-            entry.passage?.let { Ink(it, inks[entry.mark?.ink ?: 0].second) }
+            entry.passage?.let { Ink(it, inks[entry.mark?.ink ?: 0].second, entry.mark?.id) }
         }
     }
     val toc by produceState(listOf<Target>(), r) { value = withContext(Dispatchers.Default) { r.contents() } }
@@ -207,7 +211,9 @@ fun Reading(activity: MainActivity, c: LeafController, current: Open, fold: Fold
         val tools = panel != null || plan.table || (hinge != null && !plan.spread)
         val side = tools && plan.side
         val bottom = tools && !side
-        val pageWidth = if (side) (split - half).coerceAtLeast(1.dp) else maxWidth
+        val right = side && hinge != null && split < maxWidth / 2
+        val pageWidth = if (side) ((if (right) maxWidth - split else split) - half).coerceAtLeast(1.dp) else maxWidth
+        val pageX = if (right) split + half else 0.dp
         val pageHeight = when {
             plan.table -> (split - half).coerceAtLeast(1.dp)
             bottom -> maxHeight * .43f
@@ -216,17 +222,26 @@ fun Reading(activity: MainActivity, c: LeafController, current: Open, fold: Fold
         val paired = plan.spread && !tools
         val arrangement = PdfLayout(paired, look.width, plan.gap)
         LaunchedEffect(arrangement, pageWidth, pageHeight, look) {
-            suppressUntil = android.os.SystemClock.uptimeMillis() + 750
+            r.userNavigation = false
         }
-        r.PageHost(activity, arrangement, look.preferences(paired), Modifier.size(pageWidth, pageHeight))
+        r.PageHost(activity, arrangement, look.preferences(paired), Modifier.absoluteOffset(x = pageX).size(pageWidth, pageHeight)
+            .pointerInput(panel, origin) {
+                awaitPointerEventScope {
+                    while (true) {
+                        val event = awaitPointerEvent(androidx.compose.ui.input.pointer.PointerEventPass.Initial)
+                        if (event.changes.any { it.pressed && !it.previousPressed })
+                            r.userNavigation = panel == null && origin == null
+                    }
+                }
+            })
         if (panel == Panel.Margin || panel == Panel.Mark) {
             // Freeze the live anchor while reviewing excerpts or editing the selected passage.
-            Box(Modifier.size(pageWidth, pageHeight).pointerInput(Unit) {
+            Box(Modifier.absoluteOffset(x = pageX).size(pageWidth, pageHeight).pointerInput(Unit) {
                 awaitPointerEventScope { while (true) awaitPointerEvent().changes.forEach { it.consume() } }
             })
         }
         if ((r.chrome || touch || preview != null) && panel == null) {
-            Box(Modifier.size(pageWidth, pageHeight)) {
+            Box(Modifier.absoluteOffset(x = pageX).size(pageWidth, pageHeight)) {
                 Surface(Modifier.align(Alignment.TopCenter)) {
                     LayerTopBar(current.item.title, 16.dp, leadingIcon = LayerIcons.Back, leadingDescription = "Library", onLeadingClick = c::close, trailing = {
                         LayerIconButton(LayerIcons.Add, "Bookmark", {
@@ -258,7 +273,7 @@ fun Reading(activity: MainActivity, c: LeafController, current: Open, fold: Fold
                                 valueRange = 0f..r.positions.lastIndex.toFloat(), onValueChangeFinished = {
                                     scrub?.let { jump(Target(r.positions[it.toInt()])) }; scrub = null
                                 })
-                            Tools(::tool)
+                            if (!tools) Tools(::tool)
                             if (touch) Row {
                                 TextButton({ r.turn(-1) }) { Text("Previous") }
                                 TextButton({ r.turn(1) }) { Text("Next") }
@@ -269,9 +284,9 @@ fun Reading(activity: MainActivity, c: LeafController, current: Open, fold: Fold
             }
         }
         if (tools) {
-            val x = if (side) split + half else 0.dp
+            val x = if (side && !right) split + half else 0.dp
             val y = if (plan.table) split + half else if (bottom) pageHeight else 0.dp
-            Surface(Modifier.absoluteOffset(x, y).size((maxWidth - x).coerceAtLeast(1.dp),
+            Surface(Modifier.absoluteOffset(x, y).size((if (right) split - half else maxWidth - x).coerceAtLeast(1.dp),
                 (maxHeight - y).coerceAtLeast(1.dp)), color = MaterialTheme.colorScheme.surfaceContainerLow) {
                 Column(Modifier.padding(horizontal = 16.dp)) {
                     val active = panel
@@ -330,6 +345,7 @@ fun Reading(activity: MainActivity, c: LeafController, current: Open, fold: Fold
             Slider(look.line, { update(look.copy(line = it)) }, valueRange = 1f..2f)
             Text("Margins · %.1f".format(look.margins))
             Slider(look.margins, { update(look.copy(margins = it)) }, valueRange = .5f..2f)
+            Options("Alignment", listOf("Auto", "Start", "Justify"), look.alignment) { update(look.copy(alignment = it)) }
             Toggle("Hyphenation", look.hyphens) { update(look.copy(hyphens = it)) }
         }
         Toggle("Always one page", look.single) { update(look.copy(single = it)) }
@@ -392,7 +408,10 @@ fun Reading(activity: MainActivity, c: LeafController, current: Open, fold: Fold
 @Composable private fun EditMark(activity: MainActivity, c: LeafController, open: Open, target: Target,
                                   dismiss: () -> Unit, jump: () -> Unit, ask: (() -> Unit)?) {
     val old = target.mark
-    var note by rememberSaveable(target) { mutableStateOf(old?.notes?.firstOrNull()?.value.orEmpty()) }
+    val draftKey = old?.id ?: target.locator.toJSON().toString() + target.passage?.start
+    var note by rememberSaveable(target) {
+        mutableStateOf(open.drafts[draftKey] ?: old?.notes?.firstOrNull()?.value.orEmpty())
+    }
     var ink by remember(target) { mutableIntStateOf(old?.ink ?: 0) }
     Column(Modifier.verticalScroll(rememberScrollState()).padding(bottom = 16.dp)) {
         if (old != null) TextButton(jump) { Text("Go to ${old.label}") }
@@ -423,11 +442,12 @@ fun Reading(activity: MainActivity, c: LeafController, current: Open, fold: Fold
                 TextButton({ note += "\n" + choice.value }) { Text("Append") }
             }
         }
-        OutlinedTextField(note, { note = it }, Modifier.fillMaxWidth(), label = { Text("Margin note") }, minLines = 2)
+        OutlinedTextField(note, { note = it; open.drafts[draftKey] = it }, Modifier.fillMaxWidth(), label = { Text("Margin note") }, minLines = 2)
         Row(Modifier.padding(top = 8.dp)) {
             Button({
+                open.drafts.remove(draftKey)
                 if (old == null) c.mark(open, target.locator, target.passage, ink, note)
-                else c.edit { saveMark(old.copy(ink = ink), note, old.notes.size > 1) }
+                else c.edit { saveMark(old.copy(ink = ink), note, old.notes.size > 1, old.ink) }
                 dismiss()
             }) { Text(if (old == null) "Save highlight" else "Save") }
             if (old != null) TextButton({ c.remove(Key(MARK, old.id)); dismiss() }) { Text("Delete") }

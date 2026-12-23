@@ -22,3 +22,12 @@ fun selectWords(page: Int, text: String, a: Int, b: Int): Passage? {
     val quote = text.substring(start, end)
     return if (quote.isBlank()) null else Passage(page, start, end, quote)
 }
+
+fun pageTurn(fraction: Float, rtl: Boolean): Int {
+    val direction = if (rtl) -1 else 1
+    return when {
+        fraction < .3f -> -direction
+        fraction > .7f -> direction
+        else -> 0
+    }
+}

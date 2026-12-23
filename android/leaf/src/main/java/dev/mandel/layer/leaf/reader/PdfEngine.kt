@@ -50,11 +50,12 @@ class PdfEditor(override var preferences: PdfLayout) : PreferencesEditor<PdfLayo
     override fun clear() { preferences = PdfLayout() }
 }
 
-data class Ink(val range: Passage, val color: Int)
+data class Ink(val range: Passage, val color: Int, val id: String?)
 
 class PdfEngine(val file: PdfFile) : PdfEngineProvider<PdfLayout, PdfLayout, PdfEditor> {
     var marks by mutableStateOf(listOf<Ink>())
     var select: (Passage) -> Unit = {}
+    var activate: (String) -> Unit = {}
     var tap: (Float) -> Unit = {}
     override fun createEmptyPreferences() = PdfLayout()
     override fun createPreferenceEditor(publication: Publication, initialPreferences: PdfLayout) = PdfEditor(initialPreferences)
@@ -118,15 +119,16 @@ private suspend fun <T> background(block: () -> T) = withContext(Dispatchers.IO)
     if (failed) { Text("Couldn’t display page ${index + 1}"); return }
     val bitmap = image ?: return
     val marks = engine.marks.filter { it.range.page == index }
-    val boxes by produceState(emptyList<Pair<Rect, Int>>(), marks) {
+    val boxes by produceState(emptyList<Pair<Rect, Ink>>(), marks) {
         value = background {
             file.page(index) { page ->
                 page.openTextPage().use { text ->
                     val raw = text.textPageGetText(0, text.textPageCountChars()).orEmpty()
-                    marks.filter { it.range.matches(raw) }.flatMap { (range, color) ->
+                    marks.filter { it.range.matches(raw) }.flatMap { ink ->
+                        val range = ink.range
                         List(text.textPageCountRects(range.start, range.end - range.start)) { i ->
                             text.textPageGetRect(i)?.let {
-                                page.mapRectToDevice(0, 0, bitmap.width, bitmap.height, 0, it).apply { sort() } to color
+                                page.mapRectToDevice(0, 0, bitmap.width, bitmap.height, 0, it).apply { sort() } to ink
                             }
                         }.filterNotNull()
                     }
@@ -149,13 +151,18 @@ private suspend fun <T> background(block: () -> T) = withContext(Dispatchers.IO)
         Image(bitmap.asImageBitmap(), "Page ${index + 1}", Modifier.aspectRatio(ratio)
             .graphicsLayer { scaleX = zoom; scaleY = zoom; translationX = pan.x; translationY = pan.y }
             .transformable(transform, canPan = { zoom > 1f })
-            .pointerInput(active) {
+            .pointerInput(active, boxes) {
                 detectTapGestures(onDoubleTap = {
                     zoom = if (zoom > 1f) 1f else 2f
                     pan = Offset.Zero
                 }) {
                     focus()
-                    engine.tap((it.x / size.width + index % (if (layout.paired) 2 else 1)) / (if (layout.paired) 2 else 1))
+                    val x = (it.x * bitmap.width / size.width).toInt()
+                    val y = (it.y * bitmap.height / size.height).toInt()
+                    val hit = boxes.firstOrNull { (rect, ink) -> ink.id != null && rect.contains(x,y) }
+                    if (hit != null) engine.activate(hit.second.id!!)
+                    else if (zoom > 1f) engine.tap(.5f)
+                    else engine.tap((it.x / size.width + index % (if (layout.paired) 2 else 1)) / (if (layout.paired) 2 else 1))
                 }
             }
             .pointerInput(active) {
@@ -186,7 +193,7 @@ private suspend fun <T> background(block: () -> T) = withContext(Dispatchers.IO)
                 drawContent()
                 val dx = size.width / bitmap.width
                 val dy = size.height / bitmap.height
-                for ((rect, color) in boxes) drawRect(Color(color).copy(alpha = .4f),
+                for ((rect, ink) in boxes) drawRect(Color(ink.color).copy(alpha = .4f),
                     Offset(rect.left * dx, rect.top * dy), Size(rect.width() * dx, rect.height() * dy))
             })
     }

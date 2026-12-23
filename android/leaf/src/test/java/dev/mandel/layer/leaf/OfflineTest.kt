@@ -62,6 +62,11 @@ class OfflineTest {
                 assertTrue(db.library().isEmpty())
                 db.write { db.change(key, old.fields) }
                 assertEquals(old.fields, db.get(key)!!.fields)
+                db.file(id).delete()
+                db.reconcileCopies()
+                assertFalse(db.library().single().local)
+                assertEquals(id, add(id))
+                assertTrue(db.library().single().local)
             }
         }
     }

@@ -65,7 +65,7 @@ fun Margin(activity: MainActivity, c: LeafController, open: Open, cut: Boundary,
     var sent by remember { mutableStateOf(listOf<Prompt>()) }
     var review by remember { mutableStateOf<Prompt?>(null) }
     var expanded by remember { mutableStateOf(false) }
-    val prefs = remember { lazy { c.app.getSharedPreferences("margin", Context.MODE_PRIVATE) } }
+    val prefs = c.marginPreferences
     fun invalidate() {
         generation++
         job?.cancel()

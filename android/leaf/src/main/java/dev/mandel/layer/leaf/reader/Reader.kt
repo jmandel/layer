@@ -12,10 +12,12 @@ import androidx.fragment.app.FragmentActivity
 import androidx.fragment.app.FragmentContainerView
 import dev.mandel.layer.leaf.R
 import dev.mandel.layer.leaf.core.Passage
+import dev.mandel.layer.leaf.core.pageTurn
 import dev.mandel.layer.leaf.core.Boundary
 import dev.mandel.layer.leaf.margin.boundary
 import dev.mandel.layer.leaf.core.Spreads
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.isActive
 import org.readium.r2.navigator.*
 import org.readium.r2.navigator.epub.*
 import org.readium.r2.navigator.epub.css.Length
@@ -42,7 +44,11 @@ class Reader(val book: OpenBook, val positions: List<Locator>, initial: Locator?
     var external: (String) -> Unit = {}
     var markTapped: (String) -> Unit = {}
 
+    // Only navigation after a real gesture can publish a new place. Loading and reflow
+    // can emit arbitrarily late locator events, including on slow WebView starts.
+    var userNavigation = false
     fun turn(delta: Int) {
+        userNavigation = true
         val nav = navigator ?: return
         if (pdf != null) {
             val page = (location.locations.position ?: 1) - 1
@@ -51,12 +57,8 @@ class Reader(val book: OpenBook, val positions: List<Locator>, initial: Locator?
     }
 
     fun tap(fraction: Float) {
-        val sign = if (navigator?.overflow?.value?.readingProgression == ReadingProgression.RTL) -1 else 1
-        when {
-            fraction < .3f -> turn(-sign)
-            fraction > .7f -> turn(sign)
-            else -> chrome = !chrome
-        }
+        val delta = pageTurn(fraction, navigator?.overflow?.value?.readingProgression == ReadingProgression.RTL)
+        if (delta == 0) chrome = !chrome else turn(delta)
     }
 }
 
@@ -69,7 +71,7 @@ suspend fun OpenBook.reader(initial: Locator? = null): Reader {
 private class SelectionMenu(val selected: (ActionMode) -> Unit) : ActionMode.Callback {
     override fun onCreateActionMode(mode: ActionMode, menu: Menu): Boolean {
         menu.clear()
-        menu.add("Highlight, note or ask").setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS)
+        menu.add("Highlight, note or ask").setShowAsAction(MenuItem.SHOW_AS_ACTION_IF_ROOM)
         return true
     }
     override fun onPrepareActionMode(mode: ActionMode, menu: Menu) = false
@@ -85,17 +87,23 @@ fun Reader.PageHost(activity: FragmentActivity, layout: PdfLayout, prefs: EpubPr
     val manager = activity.supportFragmentManager
     val scope = rememberCoroutineScope()
     val reader = this
-    val frame = remember { FragmentContainerView(activity).apply { id = R.id.navigator } }
+    val frame = remember(activity) {
+        val container = FragmentContainerView(activity)
+        container.id = R.id.navigator
+        container
+    }
     AndroidView({ frame }, modifier)
     DisposableEffect(reader, layout.paired, layout.gap) {
         paired = layout.paired
         val fragment = if (pdf != null) {
             pdf.tap = ::tap
+            pdf.activate = { markTapped(it) }
             pdf.select = { passage ->
                 scope.launch {
                     val raw = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                         pdf.file.text(passage.page)
                     }
+                    if (!kotlinx.coroutines.currentCoroutineContext().isActive) return@launch
                     selectionCut = Boundary.pdf(passage.page, raw, passage)
                     selected(positions[passage.page], passage)
                 }
@@ -155,6 +163,7 @@ fun Reader.PageHost(activity: FragmentActivity, layout: PdfLayout, prefs: EpubPr
     }
     val nav = navigator
     LaunchedEffect(nav, prefs, layout) {
+        userNavigation = false
         (nav as? EpubNavigatorFragment)?.submitPreferences(prefs)
         @Suppress("UNCHECKED_CAST")
         (nav as? PdfNavigatorFragment<PdfLayout, PdfLayout>)?.submitPreferences(layout)

@@ -56,6 +56,26 @@ class LeafDb(context: Context) : SQLiteOpenHelper(context, "leaf.db", null, 1) {
     }
     override fun onUpgrade(db: SQLiteDatabase, old: Int, new: Int) = error("Unsupported Leaf database version")
 
+    // Reconcile interrupted renames and local removals before publishing availability.
+    fun reconcileCopies() = write(notify = false) {
+        val known = mutableSetOf<String>()
+        rawQuery("SELECT book FROM copy", null).use {
+            while (it.moveToNext()) known.add(it.getString(0))
+        }
+        for (id in known) if (!file(id).isFile) {
+            delete("copy", "book=?", arrayOf(id))
+            delete("block", "book=?", arrayOf(id))
+            cover(id).delete()
+        }
+        val orphan = Regex("[0-9a-f]{64}(\\.jpg)?")
+        val expired = System.currentTimeMillis() - 60_000
+        for (item in dir.listFiles().orEmpty()) {
+            if (item.name.startsWith("import-") && item.lastModified() < expired) item.delete()
+            if (item.name.matches(orphan) && item.name.removeSuffix(".jpg") !in known) item.delete()
+        }
+        execSQL("DELETE FROM block WHERE book NOT IN (SELECT book FROM copy)")
+    }
+
     fun file(id: String) = File(dir, id.also { require(it.matches(Regex("[0-9a-f]{64}"))) })
     fun cover(id: String) = File(dir, file(id).name + ".jpg")
 
@@ -136,23 +156,28 @@ class LeafDb(context: Context) : SQLiteOpenHelper(context, "leaf.db", null, 1) {
 
     fun marks(book: String): List<Mark> = rows(MARK, owner = book).mapNotNull { row ->
         val f = row.fields
-        val anchor = f["anchor"]?.let(::JSONObject) ?: return@mapNotNull null
+        val anchor = runCatching { JSONObject(f.getValue("anchor")) }.getOrNull() ?: return@mapNotNull null
+        if (!anchor.has("locator")) return@mapNotNull null
         val notes = f.filterKeys { it.startsWith("note_") }.mapNotNull { branch(it.key.removePrefix("note_"), it.value) }
         val quote = anchor.optString("quote")
         val unit = anchor.optInt("unit")
         Mark(row.key.id, book, anchor.getString("locator"), unit, f["label"].orEmpty(), quote,
-            f["ink"]?.toIntOrNull() ?: -1,
-            if (anchor.has("start")) Passage(unit, anchor.getInt("start"), anchor.getInt("end"), quote) else null,
+            f["ink"]?.toIntOrNull()?.takeIf { it in inks.indices } ?: -1,
+            if (anchor.has("start") && anchor.has("end")) Passage(unit, anchor.optInt("start"), anchor.optInt("end"), quote) else null,
             heads(notes, writer))
     }.sortedWith(compareBy({ it.unit }, { it.passage?.start ?: 0 }))
 
-    fun saveMark(mark: Mark, note: String, resolve: Boolean = false) = write {
+    fun saveMark(mark: Mark, note: String, resolve: Boolean = false, originalInk: Int? = null) = write {
         val key = Key(MARK, mark.id)
         val old = get(key)
         val anchor = JSONObject().put("unit", mark.unit).put("locator", mark.locator).put("quote", mark.quote)
             .put("start", mark.passage?.start).put("end", mark.passage?.end)
         val fields = mutableMapOf("book" to mark.book, "ink" to mark.ink.toString(),
             "anchor" to anchor.toString(), "label" to mark.label)
+        if (old != null) {
+            // The annotation may have changed on another device while this sheet was open.
+            fields.keys.retainAll(if (originalInk != mark.ink) setOf("ink") else emptySet())
+        }
         if (resolve || note != mark.notes.firstOrNull()?.value.orEmpty()) {
             val clock = emptyMap<String, Long>().advance(writer, mark.notes.map { it.vector })
             fields["note_$writer"] = Branch(writer, note, System.currentTimeMillis(), clock).encode()

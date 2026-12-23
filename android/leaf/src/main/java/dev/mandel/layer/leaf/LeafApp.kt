@@ -18,11 +18,14 @@ class LeafApp : Application() {
     val controller by lazy { LeafController(this) }
 }
 
-class Open(val item: Book, val reader: Reader, var clock: Vector)
+class Open(val item: Book, val reader: Reader, @Volatile var clock: Vector) {
+    val drafts = mutableMapOf<String,String>()
+}
 data class Notice(val message: String, val undo: (() -> Unit)? = null)
 
 class LeafController(val app: Application) {
     val db = LeafDb(app)
+    val marginPreferences = lazy { app.getSharedPreferences("margin", 0) }
     val importer = Importer(app, db)
     val io = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     val sync = dev.mandel.layer.leaf.sync.LeafSync(app, db, io)
@@ -39,7 +42,7 @@ class LeafController(val app: Application) {
 
     init {
         io.launch {
-            db.dir.listFiles()?.filter { it.name.startsWith("import-") && it.lastModified() < System.currentTimeMillis() - 60000 }?.forEach { it.delete() }
+            db.reconcileCopies()
             db.changes.collect {
                 books.value = db.library()
                 opened.value?.let { marks.value = db.marks(it.item.id) }
@@ -78,7 +81,7 @@ class LeafController(val app: Application) {
         }
     }
 
-    fun cancelTransfer() { job?.cancel(); transfer.value = null }
+    fun cancelTransfer() { job?.cancel() }
 
     fun open(book: Book, from: Branch? = book.current) {
         if (opening.value != null) return
@@ -89,10 +92,16 @@ class LeafController(val app: Application) {
                 handle = Books(app).open(db.file(book.id))
                 val loc = from?.let { runCatching { Locator.fromJSON(JSONObject(it.value)) }.getOrNull() }
                 val reader = handle.reader(loc)
+                var clock = from?.vector.orEmpty()
+                if (from != null && book.places.size > 1 && book.places.all { it.value == from.value }) {
+                    val joined = from.vector.advance(db.writer, book.places.map { it.vector })
+                    db.savePlace(book.id, from.copy(writer = db.writer, vector = joined))
+                    clock = joined
+                }
                 val saved = db.marks(book.id)
                 ensureActive()
                 marks.value = saved
-                opened.value = Open(book, reader, from?.vector.orEmpty())
+                opened.value = Open(book, reader, clock)
                 handle = null
             } catch (e: CancellationException) { throw e }
             catch (_: Exception) { message("Can’t open this copy. Try importing the book again.") }
@@ -109,9 +118,10 @@ class LeafController(val app: Application) {
     }
 
     fun save(current: Open, loc: Locator, join: List<Branch> = emptyList()) = edit {
-        current.clock = current.clock.advance(writer, join.map { it.vector })
+        val clock = current.clock.advance(writer, join.map { it.vector })
         savePlace(current.item.id, Branch(writer, loc.toJSON().toString(), System.currentTimeMillis(),
-            current.clock, loc.locations.totalProgression ?: 0.0))
+            clock, loc.locations.totalProgression ?: 0.0))
+        current.clock = clock
     }
 
     fun remove(key: Key) = edit {
