@@ -31,6 +31,7 @@ data class Notice(val message: String, val undo: (() -> Unit)? = null)
 class LeafController(val app: Application) {
     val db = LeafDb(app)
     val marginPreferences = lazy { app.getSharedPreferences("margin", 0) }
+    internal val marginRequests = kotlinx.coroutines.sync.Mutex()
     private val publications = Books(app)
     val importer = Importer(app, db, publications)
     val readingPreferences = app.getSharedPreferences("reading", 0)

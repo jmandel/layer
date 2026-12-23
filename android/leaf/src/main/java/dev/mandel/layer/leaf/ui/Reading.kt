@@ -548,7 +548,7 @@ private fun ReadingSurface(activity: MainActivity, c: LeafController, current: O
         if (old != null) TextButton(jump) { Text("Go to ${old.label}") }
         if (target.quote.isNotEmpty()) {
             Text(target.quote, maxLines = 5)
-            if (ask != null) Button(ask) { Text("Ask through selection") }
+            if (ask != null) Button(ask) { Text("Ask about this passage") }
             else if (old == null) Text("Reselect in the book to verify this passage for Margin.")
             Row {
                 TextButton({

@@ -22,26 +22,39 @@ private const val probe = """
         if (!body.contains(stop.commonAncestorContainer)) return null;
     }
     const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
-    let earlier = '', node, seen = false;
+    const block = 'p,li,pre,blockquote,figcaption,td,dd,dt,[role=paragraph]';
+    const paragraph = selected && stop.startContainer.parentElement?.closest(block);
+    const visible = r => r.width > 0 && r.height > 0 && r.right > 0 && r.bottom > 0 &&
+        r.left < innerWidth && r.top < innerHeight;
+    let earlier = '', nearby = '', chapter = '', heading, node, seen = false;
     while (node = walker.nextNode()) {
+        if (selected && stop.comparePoint(node, 0) >= 0) { seen = true; break; }
         const parent = node.parentElement;
-        if (!parent || parent.closest('script,style,noscript,template,rt,[hidden],[aria-hidden=true],aside')) continue;
-        if (selected && stop.comparePoint(node,0) >= 0) { seen = true; break; }
+        if (!parent || parent.closest('script,style,noscript,template,rt,[hidden],[aria-hidden=true],aside,nav,.toc,.footnote,.footnotes,.endnote,.endnotes,' +
+            '[role=doc-toc],[role=doc-footnote],[role=doc-endnote],[role=doc-noteref],' +
+            '[epub\\:type~=footnote],[epub\\:type~=endnote],[epub\\:type~=noteref],[epub\\:type~=toc]')) continue;
+        const title = parent.closest('h1,h2,h3,h4,h5,h6,[role=heading]');
+        const same = paragraph && parent.closest(block) === paragraph;
+        if (selected && !title && !same) continue;
         range.selectNodeContents(node);
-        if (!range.getClientRects().length || getComputedStyle(parent).visibility !== 'visible') continue;
-        if (!selected && Array.from(range.getClientRects()).some(r =>
-            r.width > 0 && r.height > 0 && r.right > 0 && r.bottom > 0 && r.left < innerWidth && r.top < innerHeight)) {
-            seen = true;
-            break;
+        if (selected && stop.startContainer === node) range.setEnd(node, stop.startOffset);
+        const rects = Array.from(range.getClientRects());
+        if (!rects.length || getComputedStyle(parent).visibility !== 'visible') continue;
+        if (!selected && rects.some(visible)) { seen = true; break; }
+        const text = range.toString();
+        if (title) {
+            if (heading !== title) { heading = title; chapter = ''; }
+            chapter = (chapter + text).slice(0, 160);
         }
-        if (selected && stop.startContainer === node) {
-            earlier += node.data.substring(0,stop.startOffset);
-            seen = true;
-            break;
+        if (!selected) earlier = (earlier + text + ' ').slice(-65536);
+        // Reject nodes spanning a page edge rather than guessing where the line broke.
+        if (same && !title && !parent.closest('a,sup')) {
+            nearby = rects.every(visible) ? (nearby + text).slice(-240) : '';
         }
-        earlier = (earlier + node.data + ' ').slice(-65536);
+        if (selected && stop.startContainer === node) { seen = true; break; }
     }
-    return {path: location.pathname, earlier: seen ? earlier.slice(-65536) : '',
+    return {path: location.pathname, earlier: seen ? earlier : '',
+        chapter: seen ? chapter.trim() : '', nearby: seen ? nearby : '',
         selection: selected ? stop.toString() : ''};
 })()
 """
@@ -63,5 +76,6 @@ suspend fun Reader.boundary(selected: Locator? = null): Boundary? {
         return null
     val quote = data.getString("selection")
     if (quote.trim() != selected?.text?.highlight.orEmpty().trim()) return null
-    return Boundary(unit, data.getString("earlier"), quote)
+    val chapter = data.getString("chapter").ifBlank { at.title.orEmpty() }
+    return Boundary(unit, data.getString("earlier"), quote, chapter, data.getString("nearby"))
 }

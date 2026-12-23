@@ -62,29 +62,16 @@ class Index(private val db: LeafDb, private val id: String) {
         }
     }
 
-    fun evidence(cut: Boundary, task: Question): Prefix.Evidence {
-        val candidates = mutableListOf<Block>()
-        val args = arrayOf(id,cut.unit.toString())
-        fun read(where: String, params: Array<String>, order: String = "ASC", limit: Int = 12) {
+    fun recap(cut: Boundary): List<Block> = buildList {
+        require(cut.selection.isEmpty())
+        fun read(start: Int, order: String, limit: Int) {
             db.readableDatabase.rawQuery("""SELECT unit,ordinal,body FROM block
-                WHERE book=? AND unit<? AND $where ORDER BY unit $order,ordinal $order LIMIT $limit""",
-                args + params).use { cursor ->
-                while (cursor.moveToNext()) candidates.add(Block(id, cursor.getInt(0), cursor.getInt(1), cursor.getString(2)))
+                WHERE book=? AND unit>=? AND unit<? AND body<>'' ORDER BY unit $order,ordinal $order LIMIT $limit""",
+                arrayOf(id, start.toString(), cut.unit.toString())).use { cursor ->
+                while (cursor.moveToNext()) add(Block(id, cursor.getInt(0), cursor.getInt(1), cursor.getString(2)))
             }
         }
-        if (task == Question.Recap) {
-            // Deterministic stratified sample over the eligible spine, bounded even for a long PDF.
-            val step = maxOf(1, cut.unit / 24)
-            for (i in 0 until cut.unit step step) read("unit>=? AND body<>''", arrayOf(i.toString()), limit = 1)
-        } else {
-            val token = Regex("""[\p{L}\p{N}]+""").find(cut.selection)?.value?.take(64)
-            if (token != null) {
-                val query = "id IN (SELECT docid FROM terms WHERE terms MATCH ?)"
-                read(query, arrayOf("\"$token\""))
-                read(query, arrayOf("\"$token\""), "DESC")
-            }
-        }
-        read("body<>''", emptyArray(), "DESC", 6)
-        return Prefix(id, cut).collect(task, candidates)
+        for (i in 0 until cut.unit step maxOf(1, cut.unit / 24)) read(i, "ASC", 1)
+        read(0, "DESC", 6)
     }
 }

@@ -38,16 +38,17 @@ to the same name, a book can import successfully but fail to open. The script co
   local publication, inline SVG and image data URIs are eligible. AndroidSVG has no external
   resolver. Encoded images are limited to 32 MiB (4 MiB for SVG and inline data). Large rasters
   are subsampled when their decoded size exceeds the bitmap budget.
-- `Boundary` freezes the live EPUB range before selection closes. Page-only context stops before
-  the first visible text run. Selection context keeps up to 65,536 preceding UTF-16 units in
-  the current resource. Ambiguous spine references disable Ask. PDF includes only complete prior
-  pages and the exact selected text when available. The current unit never enters the FTS query.
-- Earlier units are indexed on demand, newest first. Each unit commits independently. Recap
-  samples eligible units at regular intervals. Who uses first and recent matching blocks. Both
-  default to local quotations. Only tapping the generated action invokes Layer inference.
-  Source-number validation checks citation references. A model can still make false statements
-  or reveal knowledge acquired outside the supplied excerpts.
-- Imports and indexing run in-process. On interruption, restart the import or reopen Margin
+- Margin accepts editable questions. With **Include book & chapter** on, Leaf adds the title,
+  author and section heading or number. For EPUB selections, `Boundary` captures the exact
+  live range and up to 240 preceding UTF-16 units from the same visible paragraph. PDF uses
+  only the selected range and page number alongside book metadata. Turning context off keeps
+  just the instructions, selection and question.
+- Only **Recap so far** samples earlier passages. On Ask, Leaf indexes complete prior units
+  locally, newest first. For EPUB it can also use up to 65,536 UTF-16 units before the first
+  visible text run in the current resource. Editing the starter drops that history.
+- Cloud requests default to reviewing the exact prompt. **View sent prompt** shows it again
+  under the streaming answer. Models can still reveal events from their own knowledge.
+- Imports and indexing run in-process. On interruption, restart the import or ask for a recap
   to continue from the last indexed unit. Unsaved note drafts last for the open book session.
   Catalog connections and cached feeds are device-local and Keystore-protected. Only reviewed
   public URLs with common feed paths can be shared.
@@ -78,8 +79,9 @@ Use an isolated device only after coordinating access. Test the minified builds 
 3. Exercise native page rendering, first and last spreads, rotation, zoom, text selection,
    rectangles and reattachment. Verify search preview, Return, Read here and volume controls.
 4. Put a unique future sentence immediately after a selection and on the facing page. Verify the
-   displayed excerpts and provider input with a controlled model. Rewind, fold, background and
-   cancel. Exercise local-only, cloud-only, denied access, both confirmation settings and revocation.
+   reviewed and sent prompts against provider input. Check loading status and streaming.
+   Rewind, fold, background and cancel. Test both cloud review settings, local-only and cloud-only setups,
+   denied access and revocation.
 5. Check live feeds, auth and redirects. Use two connected Layer installations for conflicting
    positions, notes, delete and restore. Repeat with one device offline. Measure StrictMode,
    cold start, memory and process recreation with release-sized libraries.

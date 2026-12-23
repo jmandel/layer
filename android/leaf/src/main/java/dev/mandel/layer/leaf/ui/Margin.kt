@@ -5,6 +5,9 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -12,6 +15,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
@@ -30,21 +35,15 @@ import kotlinx.coroutines.flow.flowOn
 internal fun CloudPreference(route: ModelInfo?, confirm: Boolean, change: (Boolean) -> Unit) {
     if (route == null || route.provider.local) return
     val provider = route.provider.label
-    Toggle("Ask before sending excerpts to $provider", confirm, change)
-    Text(if (confirm) "Tap Explain to review the excerpts before you send them."
-        else "Tap Explain to send excerpts to $provider outside Layer’s encrypted sync. Leaf skips review for all cloud models.",
+    Toggle("Ask before sending my question and excerpts to $provider", confirm, change)
+    Text(if (confirm) "Tap Ask to review the full prompt before sending."
+        else "Tap Ask to send the prompt to $provider outside Layer’s encrypted sync. Leaf skips review for all cloud models.",
         style = MaterialTheme.typography.bodySmall)
 }
 
 @Composable
-internal fun MarginTasks(question: Question, choose: (Question) -> Unit) {
+internal fun MarginTasks(selected: Boolean, choose: (Starter) -> Unit) {
     val state = rememberLazyListState()
-    LaunchedEffect(question) {
-        val layout = state.layoutInfo
-        val chip = layout.visibleItemsInfo.find { it.index == question.ordinal }
-        if (chip == null || chip.offset < 0 || chip.offset + chip.size > layout.viewportEndOffset)
-            state.animateScrollToItem(question.ordinal)
-    }
     val surface = MaterialTheme.colorScheme.surfaceContainerLow
     LazyRow(state = state, horizontalArrangement = Arrangement.spacedBy(8.dp),
         modifier = Modifier.drawWithContent {
@@ -57,8 +56,8 @@ internal fun MarginTasks(question: Question, choose: (Question) -> Unit) {
             if (if (rtl) state.canScrollBackward else state.canScrollForward)
                 drawRect(Brush.horizontalGradient(listOf(clear, surface), startX = size.width - edge))
         }) {
-        items(Question.entries) { task ->
-            FilterChip(question == task, { choose(task) }, { Text(task.label, maxLines = 1) })
+        items(Starter.options(selected)) { task ->
+            AssistChip({ choose(task) }, { Text(task.label, maxLines = 1) })
         }
     }
 }
@@ -105,54 +104,42 @@ fun Margin(activity: MainActivity, c: LeafController, open: Open, cut: Boundary,
            dismiss: () -> Unit) {
     val client = remember { LayerInference(activity) }
     val scope = rememberCoroutineScope()
-    val index = remember { Index(c.db, open.item.id) }
-    var generation by remember { mutableIntStateOf(0) }
     var foreground by remember { mutableStateOf(false) }
     var caps by remember { mutableStateOf<Capabilities?>(null) }
     var model by remember { mutableStateOf<ModelInfo?>(null) }
     var available by remember { mutableStateOf(false) }
     var confirm by remember { mutableStateOf(true) }
     var initialized by remember { mutableStateOf(false) }
-    var question by remember { mutableStateOf(when {
-        cut.selection.isEmpty() -> Question.Recap
-        cut.selection.length < 40 -> Question.Who
-        else -> Question.Explain
-    }) }
-    var language by remember { mutableStateOf("English") }
-    var completed by remember { mutableIntStateOf(0) }
-    var indexed by remember { mutableStateOf(false) }
-    var failed by remember { mutableStateOf(false) }
-    var busy by remember { mutableStateOf("") }
-    var error by remember { mutableStateOf("") }
-    var job by remember { mutableStateOf<Job?>(null) }
-    var answer by remember { mutableStateOf("") }
-    var sent by remember { mutableStateOf(listOf<Prompt>()) }
-    var review by remember { mutableStateOf<Prompt?>(null) }
-    var expanded by remember { mutableStateOf(false) }
     val prefs = c.marginPreferences
-    fun invalidate() {
-        generation++
-        job?.cancel()
-        job = null
-        busy = ""
-        error = ""
-        answer = ""
-        sent = emptyList()
-        review = null
-        expanded = false
+    fun confirmation(value: Boolean) {
+        confirm = value
+        prefs.value.edit().putBoolean("confirm", value).apply()
     }
-    DisposableEffect(activity, cut) {
+    val session = remember(open, cut) {
+        MarginSession(scope, c.marginRequests, open.item, cut,
+            active = { foreground && c.opened.value === open && !open.parked },
+            history = {
+                withContext(Dispatchers.IO) {
+                    val index = Index(c.db, open.item.id)
+                    index.prepare(open.reader, cut.unit) {}
+                    index.recap(cut)
+                }
+            },
+            capabilities = { client.capabilities() },
+            submit = { client.generate(it).flowOn(Dispatchers.IO) })
+    }
+    DisposableEffect(activity, session) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_RESUME -> foreground = true
-                Lifecycle.Event.ON_PAUSE -> { foreground = false; initialized = false; invalidate() }
+                Lifecycle.Event.ON_PAUSE -> { foreground = false; initialized = false; session.clear() }
                 else -> Unit
             }
         }
         activity.lifecycle.addObserver(observer)
         onDispose {
             activity.lifecycle.removeObserver(observer)
-            invalidate()
+            session.clear()
             client.unbind()
         }
     }
@@ -166,151 +153,102 @@ fun Margin(activity: MainActivity, c: LeafController, open: Open, cut: Boundary,
         model = current?.initialModel(store.getString("model", null), store.getString("account", null))
         initialized = true
     }
-    LaunchedEffect(cut) {
-        try {
-            withContext(Dispatchers.IO) { index.prepare(open.reader, cut.unit) { completed = it } }
-        } catch (e: CancellationException) { throw e }
-        catch (_: Exception) { failed = true }
-        indexed = true
-    }
-    val evidence by produceState<Prefix.Evidence?>(null, indexed, question) {
-        value = null
-        if (indexed) value = withContext(Dispatchers.IO) { index.evidence(cut, question) }
-    }
-    val route = model
-    val quotes = evidence
-    val cloud = route != null && !route.provider.local
-    val granted = route != null && caps?.granted(route) == true
-    fun request(send: Prompt? = null) {
-        if (route == null || quotes == null || !granted || !foreground || job != null) return
-        val token = generation
-        val task = question
-        fun active() = token == generation && foreground && model == route && task == question && c.opened.value === open
-        fun build(smaller: Boolean) = quotes.prompt(task, language.trim(), !cloud, route.contextTokens, route.maxOutputTokens, smaller)
-        var prompt = send ?: build(false)
-        if (prompt == null) {
-            error = "No suitable excerpts fit. Try a shorter selection or another model."
-            return
-        }
-        if (cloud && confirm && send == null) { review = prompt; return }
-        review = null
-        answer = ""
-        error = ""
-        busy = "Checking access…"
-        job = scope.launch {
-            try {
-                while (active()) {
-                    val packet = requireNotNull(prompt)
-                    val fresh = client.capabilities()
-                    if (!active()) break
-                    if (fresh?.granted(route) != true) {
-                        error = "Model or access changed. Reopen Margin to choose again."
-                        break
-                    }
-                    val result = generate(packet, route, fresh, !confirm || send === packet, ::active, { busy = it }) {
-                        sent = sent + packet
-                        client.generate(it).flowOn(Dispatchers.IO)
-                    }
-                    if (!active()) break
-                    when (result) {
-                        is Answer.Cited -> answer = result.text
-                        Answer.Rejected -> error = "No complete answer with valid source numbers. Read the excerpts below."
-                        Answer.Unavailable -> error = "Couldn’t reach this model. Check Layer access and your connection."
-                        Answer.Shorten -> {
-                            val short = build(true)
-                            if (sent.size == 1 && short != null && short != packet) {
-                                if (cloud) { review = short; error = "Context full. Review a smaller request." }
-                                else { prompt = short; continue }
-                            } else error = "Context full. Try a shorter passage."
-                        }
-                    }
-                    break
-                }
-            } catch (e: CancellationException) { throw e }
-            catch (_: Exception) { if (active()) error = "Generation interrupted. Please try again." }
-            finally { if (token == generation) { job = null; busy = "" } }
-        }
-    }
-
-    Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(bottom = 24.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        val unit = if (open.reader.pdf == null) "section" else "page"
-        val through = cut.earlier.replace(Regex("\\s+"), " ").trimEnd()
-        Text(if (cut.selection.isNotBlank()) "Through here · …${cut.selection.takeLast(80)}"
-            else if (through.isNotBlank()) "Through …${through.takeLast(80)}"
-            else if (cut.unit == 0) "Beginning of book" else "Through $unit ${cut.unit}",
-            style = MaterialTheme.typography.bodySmall)
-        if (cut.selection.isNotBlank()) {
-            Text("Ask about this passage", style = MaterialTheme.typography.labelLarge)
-            MarginTasks(question) { invalidate(); question = it }
-        } else Text("Recap so far", style = MaterialTheme.typography.titleMedium)
-        if (question == Question.Translate) OutlinedTextField(language, { invalidate(); language = it },
-            label = { Text("Translate into") }, singleLine = true)
-        if (!indexed) {
-            Text("Preparing earlier text · $completed of ${cut.unit}")
-            LinearProgressIndicator({ completed.toFloat() / maxOf(cut.unit, 1) }, Modifier.fillMaxWidth())
-        }
-        if (failed) Text("Some earlier text couldn’t be read. Coverage is partial.")
-        if (initialized && available) {
+    val route = model?.takeIf { initialized }
+    MarginForm(session, route?.takeIf { caps?.granted(it) == true }, confirm,
+        rememberApproval = { confirmation(false) },
+        save = {
+            val sent = session.sent ?: return@MarginForm
+            c.mark(open, anchor.locator, anchor.passage, if (anchor.quote.isEmpty()) -1 else 0,
+                "Model-generated · ${sent.model.label}\n${session.draft.question}\n\n${session.answer}")
+            dismiss()
+        }) {
+        if (!initialized) Text("Checking models…")
+        else if (!available) Text("Install Layer to ask a question.")
+        else {
             ModelRow(caps, route, { choice ->
-                invalidate()
+                session.clear()
                 model = choice
                 prefs.value.edit().putString("model", choice.id).putString("account", choice.accountId).apply()
             }, access = { runCatching { activity.startActivity(client.requestAccessIntent()) } },
                 settings = { runCatching { activity.startActivity(client.settingsIntent()) } })
-            CloudPreference(route, confirm) {
-                invalidate()
-                confirm = it
-                prefs.value.edit().putBoolean("confirm", it).apply()
-            }
-            if (granted && job == null && review == null) {
-                Button({ invalidate(); request() }, enabled = quotes != null &&
-                    (quotes.previous.isNotEmpty() || cut.selection.isNotBlank() && question != Question.Who)) {
-                    Text("Explain with citations · model-generated")
-                }
-                Text("Models can speculate or know the ending.", style = MaterialTheme.typography.bodySmall)
-            }
-        } else if (initialized) Text("Install Layer for model-generated explanations.")
-        if (busy.isNotEmpty()) {
-            Text(busy)
-            TextButton(::invalidate) { Text("Cancel") }
+            CloudPreference(route, confirm, ::confirmation)
         }
-        if (error.isNotEmpty()) Text(error)
-        if (cloud) review?.let { packet ->
-            SectionTitle("Review excerpts for ${route.provider.label}")
-            Text("These excerpts will go outside Layer’s encrypted sync.", style = MaterialTheme.typography.bodySmall)
-            Text(packet.body)
+    }
+}
+
+@Composable
+internal fun MarginForm(session: MarginSession, model: ModelInfo?, confirm: Boolean,
+                        rememberApproval: () -> Unit, save: () -> Unit, controls: @Composable () -> Unit) {
+    val focus = LocalFocusManager.current
+    val scroll = rememberScrollState()
+    val quote = session.cut.selection
+    val draft = session.draft
+    val review = session.review
+    val running = session.running
+    val ready = model != null && draft.ready && !running && review == null
+    fun ask() {
+        if (!ready) return
+        focus.clearFocus()
+        session.ask(model, confirm)
+    }
+    LaunchedEffect(running, review) {
+        if (running || review != null) scroll.scrollTo(0)
+    }
+    if (running) Row(verticalAlignment = Alignment.CenterVertically) {
+        Text(session.status, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+        TextButton(session::clear) { Text("Cancel") }
+    }
+    Column(Modifier.fillMaxWidth().verticalScroll(scroll).padding(bottom = 24.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        if (review != null) {
+            val provider = review.model.provider.label
+            SectionTitle("Review prompt for $provider")
+            Text("This prompt goes outside Layer’s encrypted sync.", style = MaterialTheme.typography.bodySmall)
+            Text(review.prompt.body)
             Row {
-                Button({ request(packet) }) { Text("Send to ${route.provider.label}") }
-                TextButton(::invalidate) { Text("Cancel") }
+                Button({ session.ask(review.model, confirm, review) }) { Text("Send to $provider") }
+                TextButton(session::clear) { Text("Cancel") }
             }
             TextButton({
-                confirm = false
-                prefs.value.edit().putBoolean("confirm", false).apply()
-                request(packet)
+                rememberApproval()
+                session.ask(review.model, false, review)
             }) { Text("Send and remember cloud approval for Leaf") }
+            return@Column
         }
-        if (answer.isNotEmpty()) {
-            SectionTitle("Model-generated · ${route?.label}")
-            Text(answer)
-            TextButton({
-                c.mark(open, anchor.locator, anchor.passage, if (anchor.quote.isEmpty()) -1 else 0,
-                    "Model-generated · ${route?.label}\n$answer")
-                dismiss()
-            }) { Text("Save as note") }
-        }
-        if (sent.isNotEmpty()) {
-            TextButton({ expanded = !expanded }) { Text("View sent excerpts") }
-            if (expanded) sent.forEach { packet -> packet.excerpts.forEachIndexed { i, text -> Text("[${i + 1}] $text") } }
-        }
-        if (quotes != null) {
-            SectionTitle(if (question == Question.Who) "Earlier mentions · verified quotes" else "Verified earlier quotes")
-            if (quotes.previous.isEmpty()) Text("No earlier matches. Select a shorter name or read further.")
-            quotes.previous.inReadingOrder().forEach { quote ->
-                Text("${unit.replaceFirstChar { it.uppercase() }} ${quote.unit + 1}", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
-                Text(quote.text.replace(Regex("\\s+"), " "))
-                HorizontalDivider()
+        if (quote.isNotEmpty()) {
+            Surface(Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.medium,
+                color = MaterialTheme.colorScheme.surfaceContainerHigh) {
+                Column(Modifier.padding(12.dp)) {
+                    Text("Selected text", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                    Text(quote, Modifier.heightIn(max = 112.dp).verticalScroll(rememberScrollState()))
+                }
             }
         }
+        OutlinedTextField(draft.question, { session.edit(draft.edit(it)) }, Modifier.fillMaxWidth(),
+            readOnly = running, minLines = 2, maxLines = 5,
+            label = { Text(if (quote.isEmpty()) "Ask a question…" else "Ask about this passage…") },
+            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+            keyboardActions = KeyboardActions(onSend = { ask() }))
+        if (session.error.isNotBlank()) Text(session.error, color = MaterialTheme.colorScheme.error)
+        session.sent?.let { sent ->
+            if (session.answer.isNotEmpty()) {
+                SectionTitle("Model-generated · ${sent.model.label}")
+                SelectionContainer { Text(session.answer) }
+            }
+            if (session.canSave) TextButton(save) { Text("Save as note") }
+            var expanded by remember(sent) { mutableStateOf(false) }
+            TextButton({ expanded = !expanded }) { Text(if (expanded) "Hide sent prompt" else "View sent prompt") }
+            if (expanded) SelectionContainer { Text(sent.prompt.body) }
+        }
+        if (!running) {
+            MarginTasks(quote.isNotEmpty()) { session.edit(draft.choose(it)) }
+            Toggle("Include book & chapter", draft.includeBook) { session.edit(draft.copy(includeBook = it)) }
+            if (draft.recap) Text(
+                if (draft.includeBook) "Recap includes samples from earlier pages."
+                else "Turn on book context to recap earlier pages, or edit the question to ask without them.",
+                style = MaterialTheme.typography.bodySmall)
+            controls()
+        }
+        Button(::ask, Modifier.fillMaxWidth(), enabled = ready) { Text("Ask") }
     }
 }

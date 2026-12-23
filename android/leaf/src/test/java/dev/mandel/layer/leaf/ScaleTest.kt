@@ -68,9 +68,9 @@ class ScaleTest {
                         assertTrue(it.getLong(1) >= 100000000)
                         println("Leaf fixture · ${it.getLong(1)} bytes · reads ${reads.sorted()} ms · writes ${writes.sorted()} ms")
                     }
-                    val evidence = index.evidence(Boundary(999,selection = "Nell"),Question.Who)
-                    assertTrue(evidence.previous.isNotEmpty())
-                    assertTrue(evidence.previous.all { it.unit < 999 })
+                    val samples = index.recap(Boundary(999))
+                    assertTrue(samples.isNotEmpty())
+                    assertTrue(samples.all { it.unit < 999 })
                 } finally { resume.countDown() }
                 pull.join()
             }
