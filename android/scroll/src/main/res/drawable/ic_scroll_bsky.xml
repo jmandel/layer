@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Quiet 24x24 monochrome butterfly provenance glyph (2dp rounded strokes). -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:fillColor="@android:color/transparent"
+        android:strokeColor="#FF000000"
+        android:strokeWidth="2"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M12,11.5 C9.5,6.5 5.5,4.5 3.5,6 C2.5,7.5 3.5,12 7,13.5 C4.5,14.5 4.5,18 6.5,19 C8.5,19.5 11,17.5 12,15 C13,17.5 15.5,19.5 17.5,19 C19.5,18 19.5,14.5 17,13.5 C20.5,12 21.5,7.5 20.5,6 C18.5,4.5 14.5,6.5 12,11.5 Z" />
+</vector>
