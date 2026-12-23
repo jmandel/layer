@@ -52,7 +52,7 @@ class Sync(ctx: Context, private val chats: Chats, private val skills: Skills) {
             if (c.id in running) continue
             val r = remote.optJSONObject(c.id)
             if (r == null) {
-                if ((removed[c.id] ?: 0) > c.updatedAt) { chats.delete(c); changed = true } else push(c)
+                if ((removed[c.id] ?: 0) > c.updatedAt) { chats.delete(c, chats.all()); changed = true } else push(c)
                 continue
             }
             val merged = merge(c, r)

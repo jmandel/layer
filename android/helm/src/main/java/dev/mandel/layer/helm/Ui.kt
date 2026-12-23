@@ -55,6 +55,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -69,11 +70,16 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.ui.text.font.FontFamily
@@ -82,10 +88,10 @@ import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.unit.toSize
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.layout.PaddingValues
 import dev.mandel.layer.design.LayerIconButton
@@ -111,9 +117,8 @@ class Host(
     val dictate: ((String, Boolean) -> Unit) -> Unit,
     val copy: (String) -> Unit,
     val voice: Voice,
-    /** Picked and waiting to be sent with the next message. */
-    val files: MutableList<Attached>,
-    val pick: (Pick) -> Unit,
+    /** Has the owner choose files, for the draft in this chat. */
+    val pick: (String?, Pick) -> Unit,
 )
 
 enum class Pick { CAMERA, PHOTOS, FILES }
@@ -124,14 +129,18 @@ private data class Grown(val chatId: String, val from: Rect)
 data class Posture(val tabletop: Boolean = false)
 
 @Composable
-fun HelmUi(host: Host, posture: Posture, chatId: String?, onChat: (String?) -> Unit, draft: String?, onDraftUsed: () -> Unit) {
+fun HelmUi(host: Host, posture: Posture, chatId: String?, onChat: (String?) -> Unit) {
     val agent = LocalContext.current.agent
     val runs by agent.runs.collectAsState()
     val list by agent.list.collectAsState()
     var grown by remember { mutableStateOf<Grown?>(null) }
     var knows by rememberSaveable { mutableStateOf(false) }
-    var starting by remember { mutableStateOf(false) } // the owner tapped New chat: the box takes the keyboard
+    var viewing by remember(chatId) { mutableStateOf<Viewing?>(null) }
     val opened by Phone.openedByOwner.collectAsState()
+
+    // Coming back shouldn't bring the keyboard, or a cursor nobody is typing at.
+    val focus = LocalFocusManager.current
+    LifecycleEventEffect(Lifecycle.Event.ON_STOP) { focus.clearFocus() }
 
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val wide = maxWidth >= TwoPaneMin && maxHeight >= 480.dp
@@ -154,32 +163,38 @@ fun HelmUi(host: Host, posture: Posture, chatId: String?, onChat: (String?) -> U
             when {
                 chat != null -> {
                     BackHandler { onChat(null) }
-                    ChatPane(host, chat, runs[chat.id], gutter, m, showLive = !split, { onChat(null) }, { starting = true; onChat(null) }, { onChat(it) }) { grown = Grown(chat.id, it) }
+                    ChatPane(host, chat, runs[chat.id], gutter, m, showLive = !split, { onChat(null) }, { onChat(it) }, { viewing = it }) { grown = Grown(chat.id, it) }
                 }
                 knows -> {
                     BackHandler { knows = false }
                     Knows(gutter, m) { knows = false }
                 }
-                else -> Home(host, list, runs, gutter, m, live = !split, onChat, { id, r -> grown = Grown(id, r) }, draft, onDraftUsed, starting, { starting = false }) { knows = true }
+                else -> Home(host, list, runs, gutter, m, live = !split, onChat, { id, r -> grown = Grown(id, r) }) { knows = true }
             }
         }
-        when {
-            posture.tabletop -> Column(Modifier.fillMaxSize()) {
-                Stage(chat, list, runs, host, onChat, Modifier.weight(1f).fillMaxWidth().statusBarsPadding())
-                talk(Modifier.weight(1f).fillMaxWidth().handsBack(agent))
-            }
-            wide -> Row(Modifier.fillMaxSize()) {
-                talk(Modifier.width((window * 0.42f).coerceIn(320.dp, 480.dp)).handsBack(agent))
+        // Under a picture that fills the window, there's nothing for a screen reader.
+        Box(Modifier.fillMaxSize().then(if (viewing == null) Modifier else Modifier.clearAndSetSemantics {})) {
+            val side = (window * 0.42f).coerceIn(320.dp, 480.dp)
+            if (posture.tabletop) Stage(chat, list, runs, host, onChat, Modifier.fillMaxWidth().fillMaxHeight(0.5f).statusBarsPadding())
+            else if (wide) Row(Modifier.fillMaxSize().padding(start = side)) {
                 VerticalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 Stage(chat, list, runs, host, onChat, Modifier.weight(1f).fillMaxHeight().statusBarsPadding().navigationBarsPadding().imePadding())
             }
-            else -> talk(Modifier.fillMaxSize())
+            // One place for it whatever the fold does, or it would start afresh and drop the keyboard and the owner's place.
+            talk(
+                when {
+                    posture.tabletop -> Modifier.align(Alignment.BottomStart).fillMaxWidth().fillMaxHeight(0.5f).handsBack(agent)
+                    wide -> Modifier.width(side).fillMaxHeight().handsBack(agent)
+                    else -> Modifier.fillMaxSize()
+                },
+            )
         }
         grown?.let { g ->
             val run = runs[g.chatId]
             if (run?.screen == null) LaunchedEffect(g) { grown = null }
             else Expanded(run, g.from) { grown = null }
         }
+        viewing?.let { v -> Viewer(v) { viewing = null } }
     }
 }
 
@@ -294,8 +309,7 @@ private fun rememberPicture(chat: Chat): ImageBitmap? {
 @Composable
 private fun Home(
     host: Host, list: List<Chat>?, runs: Map<String, Run>, gutter: Dp, modifier: Modifier, live: Boolean,
-    onChat: (String) -> Unit, onGrow: (String, Rect) -> Unit, draft: String?, onDraftUsed: () -> Unit,
-    typing: Boolean, onTyping: () -> Unit, onKnows: () -> Unit,
+    onChat: (String) -> Unit, onGrow: (String, Rect) -> Unit, onKnows: () -> Unit,
 ) {
     val agent = LocalContext.current.agent
     val connected by Phone.server.collectAsState()
@@ -335,8 +349,7 @@ private fun Home(
         var picking by remember { mutableStateOf(false) }
         if (picking) ModelSheet(model, "Model", { picking = false }) { picking = false; agent.choose(it, null) }
         Composer(
-            host, "What do you want done?", Modifier.padding(horizontal = gutter).padding(bottom = 12.dp),
-            initial = draft, onInitialUsed = onDraftUsed, typeAtOnce = typing, onTyping = onTyping,
+            host, null, "What do you want done?", Modifier.padding(horizontal = gutter).padding(bottom = 12.dp),
             model = model.label, onModel = { picking = true }, off = off, onAllow = { g, on -> agent.allow(g, on, null) },
         ) { text, files -> onChat(agent.send(null, text, files = files)) }
     }
@@ -435,7 +448,7 @@ private fun KnownRow(title: String, about: String?, onDelete: (() -> Unit)?) = R
 @Composable
 private fun ChatPane(
     host: Host, chat: Chat, run: Run?, gutter: Dp, modifier: Modifier, showLive: Boolean,
-    onBack: () -> Unit, onNew: () -> Unit, onOpenChat: (String) -> Unit, onGrow: (Rect) -> Unit,
+    onBack: () -> Unit, onOpenChat: (String) -> Unit, onView: (Viewing) -> Unit, onGrow: (Rect) -> Unit,
 ) {
     val agent = LocalContext.current.agent
     val state = rememberLazyListState()
@@ -484,10 +497,10 @@ private fun ChatPane(
                         when (e.kind) {
                             Entry.Kind.OWNER -> if (rewriting == e.id) {
                                 Rewrite(e.text, onCancel = { rewriting = null }) { rewriting = null; follow = true; agent.rewrite(chat.id, e.id, it) }
-                            } else Asked(e, idle, onCopy = { host.copy(e.text) }) { rewriting = e.id }
+                            } else Asked(e, idle, onView, onCopy = { host.copy(e.text) }) { rewriting = e.id }
                             Entry.Kind.THINKING -> Thought(e.text, live = run != null && next == null)
                             Entry.Kind.SAY -> SelectionContainer { Markdown(e.text, Modifier.padding(vertical = 8.dp).widthIn(max = 600.dp)) }
-                            Entry.Kind.TOOL -> ToolRow(agent, chat, e, e.id == current)
+                            Entry.Kind.TOOL -> ToolRow(agent, e, e.id == current, onView)
                             Entry.Kind.PROBLEM -> Text(e.text, Modifier.padding(vertical = 8.dp), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.error)
                         }
                         // Alternatives sit where the branches part: on the owner's message, or at the end of the answer they belong to.
@@ -515,7 +528,7 @@ private fun ChatPane(
                             (last?.kind == Entry.Kind.SAY && run.status == "Answering") || (last?.kind == Entry.Kind.THINKING)
                         if (!moving) StepLine(R.drawable.ic_helm_now, run.status, Tone.NOW)
                         if (showLive && run.screen != null) Miniature(run.screen, run.shape, Modifier.padding(top = 12.dp).width(168.dp), onGrow)
-                        for (q in run.queued) Asked(Entry(parent = null, kind = Entry.Kind.OWNER, text = q.text, files = q.files), false, waiting = true, onCopy = {}) {}
+                        for (q in run.queued) Asked(Entry(parent = null, kind = Entry.Kind.OWNER, text = q.text, files = q.files), false, onView, waiting = true, onCopy = {}) {}
                     } else if (showLive) LeftBehind(host, chat)
                 }
             }
@@ -528,9 +541,9 @@ private fun ChatPane(
             }
         }
         Composer(
-            host, if (run != null) "Add something" else "Ask for more", Modifier.padding(horizontal = gutter).padding(bottom = 12.dp),
+            host, chat.id, if (run != null) "Add something" else "Ask for more", Modifier.padding(horizontal = gutter).padding(bottom = 12.dp),
             onStop = if (run != null) ({ agent.stop(chat.id) }) else null,
-            model = chat.model.label, onModel = { picking = Picking(null) }, onNew = onNew,
+            model = chat.model.label, onModel = { picking = Picking(null) },
             off = chat.off, onAllow = { g, on -> agent.allow(g, on, chat.id) },
         ) { text, files -> follow = true; agent.send(chat.id, text, files = files) }
     }
@@ -555,10 +568,10 @@ private fun asText(agent: Agent, chat: Chat) = chat.path.mapNotNull { e ->
 }.joinToString("\n\n")
 
 @Composable
-private fun Asked(e: Entry, canEdit: Boolean, waiting: Boolean = false, onCopy: () -> Unit, onEdit: () -> Unit) {
+private fun Asked(e: Entry, canEdit: Boolean, onView: (Viewing) -> Unit, waiting: Boolean = false, onCopy: () -> Unit, onEdit: () -> Unit) {
     var menu by remember { mutableStateOf(false) }
     Column(Modifier.fillMaxWidth().padding(start = 48.dp, top = 12.dp, bottom = 4.dp), Arrangement.spacedBy(6.dp), Alignment.End) {
-        if (e.files.isNotEmpty()) FileRow(e.files, null, Alignment.End)
+        if (e.files.isNotEmpty()) FileRow(e.files, null, onView, Alignment.End)
         if (e.text.isNotBlank()) Surface(
             onClick = { menu = true }, enabled = !waiting, shape = RoundedCornerShape(20.dp),
             color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = if (waiting) 0.5f else 1f),
@@ -639,7 +652,7 @@ private fun Thought(text: String, live: Boolean) {
 
 /** One tool call: what it's for, the code as it's written, its output as it comes, and all of it on a tap. */
 @Composable
-private fun ToolRow(agent: Agent, chat: Chat, e: Entry, current: Boolean) {
+private fun ToolRow(agent: Agent, e: Entry, current: Boolean, onView: (Viewing) -> Unit) {
     val t = e.tool ?: return
     var open by rememberSaveable(e.id) { mutableStateOf(false) }
     val body = remember(t.args) { Tools.body(t) }
@@ -669,14 +682,27 @@ private fun ToolRow(agent: Agent, chat: Chat, e: Entry, current: Boolean) {
             if (tail.isNotBlank()) CodeBox(tail, pad, maxLines = 5)
         }
         if (t.pictures.isNotEmpty()) Row(pad.horizontalScroll(rememberScrollState()), Arrangement.spacedBy(8.dp)) {
-            for (id in t.pictures) {
-                val picture by produceState<ImageBitmap?>(null, id) { value = withContext(Dispatchers.IO) { agent.chats.picture(id)?.asImageBitmap() } }
-                picture?.let { Image(it, "What it saw", Modifier.width(if (open) 260.dp else 96.dp).clip(RoundedCornerShape(8.dp))) }
+            val shown = remember { mutableStateMapOf<String, ImageBitmap>() }
+            val spots = remember { mutableMapOf<String, Rect>() }
+            fun about(i: Int) = "What Helm saw" + if (t.pictures.size > 1) ", ${i + 1} of ${t.pictures.size}" else ""
+            t.pictures.forEachIndexed { i, id ->
+                LaunchedEffect(id) { withContext(Dispatchers.IO) { agent.chats.picture(id)?.asImageBitmap() }?.let { shown[id] = it } }
+                shown[id]?.let { b ->
+                    Image(
+                        b, about(i),
+                        Modifier.width(if (open) 260.dp else 96.dp).onGloballyPositioned { spots[id] = it.spot() }.clip(RoundedCornerShape(8.dp)).clickable(onClickLabel = "Look closer") {
+                            onView(Viewing(t.pictures.mapIndexed { n, p -> Shot(about(n), agent.chats.sharpest(p), preview = shown[p]) { spots[p] ?: Rect.Zero } }, i))
+                        },
+                    )
+                }
             }
         }
         if (current) Hairline(pad)
     }
 }
+
+/** Where it is in the window, even where that's scrolled out of sight. */
+private fun LayoutCoordinates.spot() = Rect(positionInRoot(), size.toSize())
 
 @Composable
 private fun Hairline(modifier: Modifier) = androidx.compose.material3.LinearProgressIndicator(
@@ -754,40 +780,38 @@ private fun LeftBehind(host: Host, chat: Chat) {
 
 /**
  * What to do next, all within reach of a thumb: the message on top, and under
- * it what goes with it (files, a new chat, the model) and ways to send it.
+ * it what goes with it (files, tools, the model) and ways to send it. What's in
+ * it is the draft of [chat], or Home's.
  */
 @Composable
 fun Composer(
-    host: Host, hint: String, modifier: Modifier = Modifier, initial: String? = null, onInitialUsed: () -> Unit = {},
-    listenAtOnce: Boolean = false, typeAtOnce: Boolean = false, onTyping: () -> Unit = {}, onStop: (() -> Unit)? = null,
-    model: String? = null, onModel: () -> Unit = {}, onNew: (() -> Unit)? = null,
+    host: Host, chat: String?, hint: String, modifier: Modifier = Modifier,
+    listenAtOnce: Boolean = false, onStop: (() -> Unit)? = null, model: String? = null, onModel: () -> Unit = {},
     off: Set<Tools.Group> = emptySet(), onAllow: ((Tools.Group, Boolean) -> Unit)? = null, onSend: (String, List<Attached>) -> Unit,
 ) {
-    var text by rememberSaveable { mutableStateOf("") }
+    val drafts = LocalContext.current.agent.drafts
+    val draft = drafts[chat]
     var adding by remember { mutableStateOf(false) }
     var allowing by remember { mutableStateOf(false) }
-    LaunchedEffect(initial) { if (!initial.isNullOrEmpty()) { text = initial; onInitialUsed() } }
     val scheme = MaterialTheme.colorScheme
-    val focus = remember { FocusRequester() }
-    val keyboard = LocalSoftwareKeyboardController.current
-    fun send(t: String) {
+    fun send() {
         host.voice.stop()
-        if (t.isBlank() && host.files.isEmpty()) return
-        val files = host.files.toList()
-        text = ""
-        host.files.clear()
-        onSend(t.trim(), files)
+        if (drafts[chat].let { it.text.isBlank() && it.files.isEmpty() }) return
+        val d = drafts.take(chat)
+        onSend(d.text.trim(), d.files)
     }
-    fun listen() = host.dictate { t, last -> text = t; if (last && listenAtOnce) send(t) }
+    fun listen() {
+        val before = drafts[chat].text.trimEnd()
+        host.dictate { t, last -> drafts.write(chat, if (before.isEmpty()) t else "$before $t"); if (last && listenAtOnce) send() }
+    }
     LaunchedEffect(Unit) { if (listenAtOnce) listen() }
-    LaunchedEffect(typeAtOnce) { if (typeAtOnce) { focus.requestFocus(); keyboard?.show(); onTyping() } }
     Surface(modifier.fillMaxWidth(), shape = SearchShape, color = scheme.surfaceContainerHigh) {
         Column {
-            if (host.files.isNotEmpty()) FileRow(host.files, { host.files.remove(it) }, Alignment.Start, Modifier.padding(start = 12.dp, end = 12.dp, top = 12.dp))
+            if (draft.files.isNotEmpty()) FileRow(draft.files, { drafts.remove(chat, it) }, {}, Alignment.Start, Modifier.padding(start = 12.dp, end = 12.dp, top = 12.dp))
             TextField(
-                value = text,
-                onValueChange = { host.voice.stop(); text = it },
-                modifier = Modifier.fillMaxWidth().focusRequester(focus),
+                value = draft.text,
+                onValueChange = { host.voice.stop(); drafts.write(chat, it) },
+                modifier = Modifier.fillMaxWidth(),
                 placeholder = { Text(if (host.voice.listening) "Listening" else hint) },
                 maxLines = 6,
                 keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
@@ -798,7 +822,6 @@ fun Composer(
             )
             Row(Modifier.fillMaxWidth().padding(start = 4.dp, end = 4.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                 LayerIconButton(LayerIcons.Add, "Add photos or files", onClick = { adding = true })
-                if (onNew != null) LayerIconButton(R.drawable.ic_helm_new, "New chat", onClick = onNew)
                 // Coloured while something is off, so a chat that can't do everything says so.
                 if (onAllow != null) LayerIconButton(
                     R.drawable.ic_helm_tools, if (off.isEmpty()) "Tools" else "Tools, ${off.size} off", onClick = { allowing = true },
@@ -815,8 +838,8 @@ fun Composer(
                     tint = if (host.voice.listening) scheme.primary else scheme.onSurfaceVariant,
                 )
                 val solid = IconButtonDefaults.iconButtonColors(containerColor = scheme.primary, contentColor = scheme.onPrimary)
-                val ready = text.isNotBlank() || host.files.isNotEmpty()
-                if (ready) IconButton({ send(text) }, Modifier.size(48.dp).padding(4.dp), colors = solid) {
+                val ready = draft.text.isNotBlank() || draft.files.isNotEmpty()
+                if (ready) IconButton(::send, Modifier.size(48.dp).padding(4.dp), colors = solid) {
                     Icon(painterResource(R.drawable.ic_helm_send), "Send", Modifier.size(24.dp))
                 } else if (onStop != null) IconButton(onStop, Modifier.size(48.dp).padding(4.dp), colors = solid) {
                     Icon(painterResource(R.drawable.ic_helm_stop), "Stop", Modifier.size(24.dp))
@@ -825,7 +848,7 @@ fun Composer(
         }
     }
     if (allowing && onAllow != null) ToolSheet(off, { allowing = false }, { allowing = false; host.allowLinux() }, onAllow)
-    if (adding) AddSheet({ adding = false }) { adding = false; host.pick(it) }
+    if (adding) AddSheet({ adding = false }) { adding = false; host.pick(chat, it) }
 }
 
 @OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
@@ -872,18 +895,35 @@ private fun ToolSheet(off: Set<Tools.Group>, onDismiss: () -> Unit, onLinux: () 
     }
 }
 
-/** Files with a message: pictures as themselves, the rest by name. */
+/** Files with a message: pictures as themselves, the rest by name. Once sent, there's nothing to remove and the pictures open. */
 @Composable
-private fun FileRow(files: List<Attached>, onRemove: ((Attached) -> Unit)?, align: Alignment.Horizontal, modifier: Modifier = Modifier) =
+private fun FileRow(files: List<Attached>, onRemove: ((Attached) -> Unit)?, onView: (Viewing) -> Unit, align: Alignment.Horizontal, modifier: Modifier = Modifier) {
+    val agent = LocalContext.current.agent
+    val shown = remember { mutableStateMapOf<String, ImageBitmap>() }
+    val spots = remember { mutableMapOf<String, Rect>() }
+    fun view(a: Attached) {
+        val shots = files.filter { it.pictures > 0 && agent.chats.attachment(it.id).exists() }.flatMap { f ->
+            val at = { spots[f.id] ?: Rect.Zero }
+            val original = agent.chats.attachment(f.id)
+            if (f.pages == 0) listOf(f to Shot(f.name, original, preview = shown[f.id], at = at))
+            else List(f.pages) { p -> f to Shot("${f.name}, page ${p + 1}", original, p, shown[f.id].takeIf { p == 0 }, at) }
+        }
+        val first = shots.indexOfFirst { it.first == a }
+        if (first >= 0) onView(Viewing(shots.map { it.second }, first))
+    }
     LazyRow(modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp, align)) {
         items(files, key = { it.id }) { a ->
-            val agent = LocalContext.current.agent
-            val picture = produceState<ImageBitmap?>(null, a.id) {
-                if (a.pictures > 0) value = withContext(Dispatchers.IO) { agent.chats.picture(a.picture(0))?.asImageBitmap() }
-            }.value
+            LaunchedEffect(a.id) {
+                if (a.pictures > 0) withContext(Dispatchers.IO) { agent.chats.picture(a.picture(0))?.asImageBitmap() }?.let { shown[a.id] = it }
+            }
+            val picture = shown[a.id]
             Box {
                 Surface(Modifier.height(72.dp), shape = RoundedCornerShape(12.dp), color = MaterialTheme.colorScheme.surfaceContainerHighest) {
-                    if (picture != null) Image(picture, a.name, Modifier.size(72.dp), contentScale = ContentScale.Crop)
+                    if (picture != null) Image(
+                        picture, a.name,
+                        Modifier.size(72.dp).onGloballyPositioned { spots[a.id] = it.spot() }.then(if (onRemove == null) Modifier.clickable(onClickLabel = "Look closer") { view(a) } else Modifier),
+                        contentScale = ContentScale.Crop,
+                    )
                     else Row(Modifier.widthIn(max = 200.dp).padding(start = 12.dp, end = if (onRemove != null) 36.dp else 12.dp), Arrangement.spacedBy(8.dp), Alignment.CenterVertically) {
                         Icon(painterResource(R.drawable.ic_helm_file), null, Modifier.size(24.dp))
                         Text(a.name, style = MaterialTheme.typography.bodyMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
@@ -898,3 +938,4 @@ private fun FileRow(files: List<Attached>, onRemove: ((Attached) -> Unit)?, alig
             }
         }
     }
+}

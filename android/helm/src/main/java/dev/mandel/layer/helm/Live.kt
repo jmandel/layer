@@ -245,6 +245,26 @@ private fun fieldAt(screen: Int): android.graphics.Rect? = runCatching {
     e.getJSONArray("at").let { android.graphics.Rect(it.getInt(0), it.getInt(1), it.getInt(2), it.getInt(3)) }
 }.getOrNull()
 
+/**
+ * Hides the clock and the rest of the status bar while something fills the
+ * window: it would sit on an app's own top bar and take its touches. Call the result to bring it back early.
+ */
+@Composable
+fun rememberClock(): (Boolean) -> Unit {
+    val window = (LocalContext.current as? Activity)?.window
+    val clock = remember(window) {
+        { on: Boolean ->
+            window?.insetsController?.run {
+                systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                if (on) show(android.view.WindowInsets.Type.statusBars()) else hide(android.view.WindowInsets.Type.statusBars())
+            }
+            Unit
+        }
+    }
+    DisposableEffect(window) { clock(false); onDispose { clock(true) } }
+    return clock
+}
+
 /** How far a pull down shrinks the screen all the way. */
 private val PULL = 340.dp
 /** The controls sit just above where apps put their own bottom bar. */
@@ -261,18 +281,12 @@ private val BESIDE = 200.dp
 fun Expanded(run: Run, from: Rect, onClosed: () -> Unit) {
     val screen = run.screen ?: return
     val agent = LocalContext.current.agent
-    val window = (LocalContext.current as? Activity)?.window
+    val clock = rememberClock()
     val open = remember(screen) { Animatable(0f) }
     val scope = rememberCoroutineScope()
     val use = remember(screen) { mutableLongStateOf(0L) }
     var field by remember(screen) { mutableStateOf<android.graphics.Rect?>(null) }
     var typing by remember(screen) { mutableStateOf(false) }
-    // The clock would sit on the app's own top bar and take its touches.
-    fun clock(on: Boolean) = window?.insetsController?.run {
-        systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-        if (on) show(android.view.WindowInsets.Type.statusBars()) else hide(android.view.WindowInsets.Type.statusBars())
-    }
-    DisposableEffect(window) { clock(false); onDispose { clock(true) } }
     fun close() {
         agent.handBack()
         clock(true)
@@ -379,4 +393,4 @@ fun Expanded(run: Run, from: Rect, onClosed: () -> Unit) {
 }
 
 /** Dark enough for white words over anything an app shows, light enough to see on black. */
-private val PILL = Color(0xE63B3D45)
+internal val PILL = Color(0xE63B3D45)

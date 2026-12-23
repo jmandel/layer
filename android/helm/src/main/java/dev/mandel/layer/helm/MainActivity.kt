@@ -29,7 +29,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -50,10 +49,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import org.json.JSONArray
 import java.io.File
-
-private const val FILES_MAX = 8
 
 /** Shared by the app and the power-button sheet: permissions, dictation, phone control. */
 abstract class HelmActivity : ComponentActivity() {
@@ -65,26 +61,28 @@ abstract class HelmActivity : ComponentActivity() {
     private val askNotify = registerForActivityResult(ActivityResultContracts.RequestPermission()) {}
     private val voice by lazy { Voice(this) }
 
-    /** Picked and waiting to be sent. */
-    protected val files = mutableStateListOf<Attached>()
+    /** Which draft the files being picked are for, and where the camera was told to put its photo. */
+    private var pickingFor: String? = null
     private var photo: Uri? = null
-    private val pickPhotos = registerForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(FILES_MAX), ::attach)
-    private val pickFiles = registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments(), ::attach)
-    private val takePhoto = registerForActivityResult(ActivityResultContracts.TakePicture()) { ok -> if (ok) photo?.let { attach(listOf(it)) } }
+    private val pickPhotos = registerForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(Drafts.FILES_MAX)) { attach(pickingFor, it) }
+    private val pickFiles = registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { attach(pickingFor, it) }
+    private val takePhoto = registerForActivityResult(ActivityResultContracts.TakePicture()) { ok -> if (ok) photo?.let { attach(pickingFor, listOf(it)) } }
 
-    protected fun attach(uris: List<Uri>) {
-        lifecycleScope.launch {
-            for (u in uris) {
-                if (files.size >= FILES_MAX) return@launch toast("$FILES_MAX files at most")
-                runCatching { withContext(Dispatchers.IO) { Attached.take(applicationContext, agent.chats, u) } }
-                    .onSuccess { files += it }
-                    .also { if (u == photo) runCatching { contentResolver.delete(u, null, null) } } // the camera's copy
-                    .onFailure { toast(if (it is IllegalArgumentException) it.message.orEmpty() else "Couldn't read that file") }
-            }
-        }
+    protected fun attach(to: String?, uris: List<Uri>) {
+        val app = applicationContext // the copying may outlast this window
+        val taken = photo
+        agent.drafts.attach(
+            to, uris.map { u ->
+                {
+                    try { Attached.take(app, app.agent.chats, u) }
+                    finally { if (u == taken) runCatching { app.contentResolver.delete(u, null, null) } } // the camera's copy
+                }
+            },
+        ) { ContextCompat.getMainExecutor(app).execute { Toast.makeText(app, it, Toast.LENGTH_SHORT).show() } }
     }
 
-    private fun pick(what: Pick) {
+    private fun pick(to: String?, what: Pick) {
+        pickingFor = to
         runCatching {
             when (what) {
                 Pick.PHOTOS -> pickPhotos.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
@@ -100,13 +98,13 @@ abstract class HelmActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         photo = savedInstanceState?.getString("photo")?.let(Uri::parse)
-        savedInstanceState?.getString("files")?.let { files += Attached.decode(JSONArray(it)) }
+        pickingFor = savedInstanceState?.getString("pickingFor")
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
         outState.putString("photo", photo?.toString())
-        outState.putString("files", JSONArray().apply { for (f in files) put(f.encode()) }.toString())
+        outState.putString("pickingFor", pickingFor)
     }
 
     protected val host by lazy {
@@ -134,7 +132,6 @@ abstract class HelmActivity : ComponentActivity() {
             },
             copy = { getSystemService(android.content.ClipboardManager::class.java).setPrimaryClip(android.content.ClipData.newPlainText("Helm", it)) },
             voice = voice,
-            files = files,
             pick = ::pick,
         )
     }
@@ -166,7 +163,6 @@ abstract class HelmActivity : ComponentActivity() {
 
 class MainActivity : HelmActivity() {
     private var chat by mutableStateOf<String?>(null)
-    private var draft by mutableStateOf<String?>(null)
     private var posture by mutableStateOf(Posture())
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -186,7 +182,7 @@ class MainActivity : HelmActivity() {
         setContent {
             LayerTheme {
                 Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.surface) {
-                    HelmUi(host, posture, chat, ::show, draft) { draft = null }
+                    HelmUi(host, posture, chat, ::show)
                 }
             }
         }
@@ -197,7 +193,6 @@ class MainActivity : HelmActivity() {
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean = super.dispatchTouchEvent(ev).also { session.active() }
 
     private fun show(id: String?) {
-        if (id != chat) files.clear()
         chat = id
         showing = id
         if (id != null) RunService.clear(this, id)
@@ -206,14 +201,16 @@ class MainActivity : HelmActivity() {
     private fun take(i: Intent) {
         i.getStringExtra(CHAT)?.let(::show)
         if (i.hasExtra("screen")) Phone.openedByOwner.value = i.getIntExtra("screen", -1)
+        // Reopened from recents with the share that first started it, which was taken then.
+        if (i.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0) return
         if (i.action == Intent.ACTION_SEND) {
             show(null)
-            draft = listOfNotNull(i.getStringExtra(Intent.EXTRA_SUBJECT), i.getStringExtra(Intent.EXTRA_TEXT)).joinToString("\n")
-            IntentCompat.getParcelableExtra(i, Intent.EXTRA_STREAM, Uri::class.java)?.let { attach(listOf(it)) }
+            agent.drafts.add(null, listOfNotNull(i.getStringExtra(Intent.EXTRA_SUBJECT), i.getStringExtra(Intent.EXTRA_TEXT)).joinToString("\n"))
+            IntentCompat.getParcelableExtra(i, Intent.EXTRA_STREAM, Uri::class.java)?.let { attach(null, listOf(it)) }
         }
         if (i.action == Intent.ACTION_SEND_MULTIPLE) {
             show(null)
-            IntentCompat.getParcelableArrayListExtra(i, Intent.EXTRA_STREAM, Uri::class.java)?.let(::attach)
+            IntentCompat.getParcelableArrayListExtra(i, Intent.EXTRA_STREAM, Uri::class.java)?.let { attach(null, it) }
         }
     }
 
@@ -261,6 +258,7 @@ class AssistActivity : HelmActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
+        if (savedInstanceState == null) agent.drafts.drop(Drafts.SHEET) // left if the last one was killed
         val screen: Deferred<String?> = lifecycleScope.async(Dispatchers.IO) {
             if (!Phone.connect(this@AssistActivity)) null
             else runCatching { Phone.server.value?.seeOwner() }.getOrNull()?.takeIf { !it.startsWith("error") }?.take(8_000)
@@ -286,7 +284,7 @@ class AssistActivity : HelmActivity() {
                                 app?.let { "Can see: $it" } ?: "Helm", style = MaterialTheme.typography.labelLarge,
                                 color = MaterialTheme.colorScheme.primary, modifier = Modifier.padding(start = 4.dp, bottom = 12.dp),
                             )
-                            Composer(host, "What do you want done?", listenAtOnce = true) { text, given ->
+                            Composer(host, Drafts.SHEET, "What do you want done?", listenAtOnce = true) { text, given ->
                                 lifecycleScope.launch {
                                     agent.send(null, text, screen.await(), given)
                                     finish()
@@ -297,5 +295,10 @@ class AssistActivity : HelmActivity() {
                 }
             }
         }
+    }
+
+    override fun onDestroy() {
+        if (isFinishing) agent.drafts.drop(Drafts.SHEET)
+        super.onDestroy()
     }
 }

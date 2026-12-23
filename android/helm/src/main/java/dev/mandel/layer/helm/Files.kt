@@ -22,7 +22,9 @@ data class Attached(
     /** Pages in a PDF. */
     val pages: Int = 0,
 ) {
-    fun picture(n: Int) = "att-$id.p$n"
+    /** What the names of its files begin with. */
+    val key get() = "att-$id"
+    fun picture(n: Int) = "$key.p$n"
 
     /** Where the shell and js tools find it. */
     val path get() = "$SHELL_HOME/$inShell"

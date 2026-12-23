@@ -97,6 +97,9 @@ data class Chat(
     /** The first line of the last answer, for a list. */
     val summary: String by lazy { plain(path.lastOrNull { it.kind == Entry.Kind.SAY || it.kind == Entry.Kind.PROBLEM }?.text.orEmpty()).lineSequence().first() }
 
+    /** Everything kept beside the chats that this one needs: what the owner gave, what Helm saw, and how it left the app. */
+    val uses: Set<String> by lazy { (entries.flatMap { e -> e.files.map { it.key } + e.tool?.pictures.orEmpty() } + listOfNotNull(pictureAt?.let { "left-$it" })).toSet() }
+
     fun with(e: Entry): Chat = copy(entries = entries + e, leaf = e.id, updatedAt = maxOf(updatedAt, e.at))
 
     fun update(id: String, f: (Entry) -> Entry): Chat = copy(entries = entries.map { if (it.id == id) f(it) else it })
@@ -121,32 +124,38 @@ class Chats(ctx: Context) {
     @Synchronized
     fun save(c: Chat) = write(file(c.id), encode(c).toString())
 
+    /** Deletes a chat and its files, but for those one of [others] uses: a branch shares them with the chat it came from. */
     @Synchronized
-    fun delete(c: Chat) {
-        File(dir, "${c.id}.json").delete()
-        c.pictureAt?.let { File(dir, "left-$it.webp").delete() }
-        for (e in c.entries) for (p in e.tool?.pictures.orEmpty()) pictureFile(p).delete()
-        for (e in c.entries) for (a in e.files) delete(a)
+    fun delete(c: Chat, others: List<Chat>) {
+        file(c.id).delete()
+        val gone = c.uses - others.filter { it.id != c.id }.flatMap { it.uses }.toSet()
+        kept { it in gone }.forEach(File::delete)
     }
 
     fun attachment(id: String) = File(dir, "att-$id")
 
-    fun delete(a: Attached) {
-        attachment(a.id).delete()
-        for (n in 0 until a.pictures) pictureFile(a.picture(n)).delete()
+    /** Deletes a file that never became part of a chat. */
+    fun delete(a: Attached) = kept { it == a.key }.forEach(File::delete)
+
+    /** Clears out files the owner gave, and full pictures, that belong to no chat and aren't [waiting] to be sent. */
+    fun sweep(all: List<Chat>, waiting: Set<String>) {
+        val used = all.flatMap { it.uses }.toSet() + waiting
+        val old = System.currentTimeMillis() - 24 * 3600_000L
+        for (f in kept { it !in used }) if ((f.name.startsWith("att-") || f.name.endsWith(WHOLE)) && f.lastModified() < old) f.delete()
     }
 
-    /** Clears out files that were picked but never sent. */
-    fun sweep(all: List<Chat>) {
-        val used = all.flatMap { c -> c.entries.flatMap { e -> e.files.map { it.id } } }.toSet()
-        val old = System.currentTimeMillis() - 24 * 3600_000L
-        for (f in dir.listFiles { f -> f.name.startsWith("att-") }.orEmpty()) {
-            if (f.name.removePrefix("att-").substringBefore('.') !in used && f.lastModified() < old) f.delete()
-        }
+    /** The files beside the chats whose names, as [Chat.uses] has them, are [which]. */
+    private fun kept(which: (String) -> Boolean) = dir.listFiles().orEmpty().filter { f ->
+        !f.name.endsWith(".json") && !f.name.endsWith(".tmp") && which(if (f.name.startsWith("att-")) f.name.substringBefore('.') else f.name.removeSuffix(".webp").removeSuffix(".full"))
     }
 
     /** [id] is one of a tool call's (what it looked at), or left-<entry> (how the app was left after it). */
     fun savePicture(id: String, b: Bitmap) = File(dir, "$id.webp").outputStream().use { b.compress(Bitmap.CompressFormat.WEBP_LOSSY, 82, it) }
+
+    /** The same picture before it was made smaller for the model, for the owner to zoom into. Not every one has it. */
+    fun saveWhole(id: String, b: Bitmap) = savePicture(id + WHOLE.removeSuffix(".webp"), b)
+    fun wholeFile(id: String) = File(dir, id + WHOLE)
+    fun sharpest(id: String) = wholeFile(id).takeIf { it.exists() } ?: pictureFile(id)
 
     fun pictureFile(id: String) = File(dir, "$id.webp")
     fun picture(id: String): Bitmap? = BitmapFactory.decodeFile(pictureFile(id).path)
@@ -173,6 +182,7 @@ class Chats(ctx: Context) {
 
     companion object {
         const val NOTES_MAX = 100
+        private const val WHOLE = ".full.webp"
         private const val OUTPUT_KEPT = 20_000
 
         fun encode(c: Chat): JSONObject = JSONObject()

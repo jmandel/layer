@@ -118,11 +118,16 @@ class Agent(private val app: Context) {
 
     private val jobs = java.util.concurrent.ConcurrentHashMap<String, Job>()
 
+    val drafts = Drafts(File(app.filesDir, "drafts.json"), scope, gone = { id -> _list.value?.none { it.id == id } == true }, delete = chats::delete)
+
     init {
         scope.launch {
-            val disk = chats.all().also(chats::sweep)
+            val waiting = drafts.files // before the chats, or one sent meanwhile would be in neither
+            val disk = chats.all()
+            chats.sweep(disk, waiting)
             // One may have been started already, by a share or the power button.
             _list.update { mine -> mine.orEmpty() + disk.filter { d -> mine.orEmpty().none { it.id == d.id } } }
+            drafts.prune()
         }
     }
 
@@ -137,6 +142,7 @@ class Agent(private val app: Context) {
                 val live = l.orEmpty().filter { it.id in _runs.value } // newer in memory
                 (live + disk.filter { d -> live.none { it.id == d.id } }).sortedByDescending { it.updatedAt }
             }
+            drafts.prune()
         }
         sync.describe()
     }
@@ -262,10 +268,9 @@ class Agent(private val app: Context) {
         stop(id)
         val c = chat(id)
         _list.update { l -> l?.filter { it.id != id } }
+        drafts.drop(id)
         scope.launch {
-            // A branch shares its pictures with the chat it came from.
-            val elsewhere = _list.value.orEmpty().flatMap { o -> o.entries.map { it.id } }.toSet()
-            c?.let { chats.delete(it.copy(entries = it.entries.filter { e -> e.id !in elsewhere })) }
+            c?.let { chats.delete(it, _list.value.orEmpty()) }
             sync.deleted(Sync.CHAT, id)
             if (c?.entries?.any { it.tool?.name == "linux" } == true) linux.drop(id)
             syncNow()
@@ -408,7 +413,7 @@ class Agent(private val app: Context) {
     private suspend fun steps(id: String, calls: List<Entry>, server: IHelmServer) {
         for (e in calls) {
             change(id) { it.copy(status = Tools.title(e.tool!!)) }
-            settle(id, e.id, attempt(id, e, server))
+            try { settle(id, e.id, attempt(id, e, server)) } finally { keepWholes(id) }
         }
     }
 
@@ -722,6 +727,27 @@ class Agent(private val app: Context) {
         var usedScreen = false
         /** The screen as the program last read it, if it did nothing since. */
         var saw: String? = null
+        /** Pictures to keep for the owner as they were before the model's copy was made. */
+        val wholes = java.util.concurrent.ConcurrentLinkedQueue<Whole>()
+        /** What they're read from, which can go after that. */
+        val fetched = java.util.concurrent.ConcurrentLinkedQueue<File>()
+    }
+
+    /** [read] gives picture [id] at its full size, if that's more than [than]. */
+    private class Whole(val id: String, val than: Int, val read: () -> Bitmap?)
+
+    /** Saves the full pictures of the step that just ended, out of its way. Losing one only loses detail. */
+    private fun keepWholes(id: String) {
+        val desk = desks[id] ?: return
+        val wholes = generateSequence { desk.wholes.poll() }.toList()
+        val fetched = generateSequence { desk.fetched.poll() }.toList()
+        if (wholes.isNotEmpty() || fetched.isNotEmpty()) scope.launch {
+            for (w in wholes) {
+                runCatching { w.read()?.let { if (maxOf(it.width, it.height) > w.than) chats.saveWhole(w.id, it) } }.onFailure { chats.wholeFile(w.id).delete() }
+                if (chat(id) == null) chats.wholeFile(w.id).delete()
+            }
+            for (f in fetched) f.delete()
+        }
     }
 
     private val desks = java.util.concurrent.ConcurrentHashMap<String, Desk>()
@@ -739,13 +765,15 @@ class Agent(private val app: Context) {
         }
         val screen = _runs.value[id]?.screen?.takeIf { desk.usedScreen } ?: return said.ifEmpty { "(It printed nothing.)" }
         val now = server.see(screen)
-        val b = server.picture(screen, 1400)
+        // A picture is the only way to know a screen without words, so one may be shown; the rest only say whether anything changed.
+        val wordless = server.wordless(screen)
+        val whole = if (wordless) server.picture(screen, 10_000) else null
+        val b = if (wordless) whole?.let(::forModel) else server.picture(screen, MODEL_SIDE)
         val looks = b?.let(Light::of)
         val run = _runs.value[id]
         val same = now == run?.read
         val still = same && looks != null && run?.looked?.let(looks::differs) == false
-        // A picture is the only way to know a screen without words.
-        if (b != null && server.wordless(screen) && run?.pictured?.let(looks!!::differs) != false && chat(id)?.entry(e.id)?.tool?.pictures.orEmpty().size < PER_PROGRAM) give(id, e.id, b)
+        if (whole != null && b != null && run?.pictured?.let(looks!!::differs) != false && chat(id)?.entry(e.id)?.tool?.pictures.orEmpty().size < PER_PROGRAM) give(id, desk, b, whole)
         change(id) { it.copy(read = now, looked = looks) }
         val popped = server.messages(screen).lines().filter { it.isNotBlank() }.joinToString("") { "\nA message popped up: $it" }
         if (printed(said, desk.saw, now)) return (said + popped).trim()
@@ -791,7 +819,11 @@ class Agent(private val app: Context) {
                 stream(linux.run(id, a.optString("command"), limit), limit)
             }
             "copy" -> copyFile(id, server, a.optString("from").trim(), a.optString("to").trim())
-            "lookAt" -> show(desk.entry, fileAsPicture(id, server, path, a.optInt("page", 1)) ?: return "error: can't show $path as a picture")
+            "lookAt" -> {
+                val f = fetch(id, desk, server, path)
+                val page = a.optInt("page", 1)
+                show(id, desk, fileAsPicture(f, page, MODEL_SIDE) ?: return "error: can't show $path as a picture") { fileAsPicture(f, page, 2 * MODEL_SIDE) }
+            }
             "open" -> open(id, server, a)
             else -> {
                 val s = existing(id, server) ?: return "error: nothing is open on your screen; use ui.open"
@@ -829,11 +861,12 @@ class Agent(private val app: Context) {
                         delay(400)
                         val at = a.optJSONArray("at")
                         if (at == null) {
-                            give(id, desk.entry, server.picture(s, 1400) ?: return "error: no picture yet")
+                            val whole = server.picture(s, 10_000) ?: return "error: no picture yet"
+                            give(id, desk, forModel(whole), whole)
                         } else {
                             val b = server.picture(s, 10_000) ?: return "error: no picture yet"
                             val r = part(at, b, 24, 1)
-                            show(desk.entry, Bitmap.createBitmap(b, r.left, r.top, r.width(), r.height()))
+                            show(id, desk, Bitmap.createBitmap(b, r.left, r.top, r.width(), r.height()))
                         }
                     }
                     else -> "error: there's no $what"
@@ -858,19 +891,27 @@ class Agent(private val app: Context) {
     private fun quoted(s: String) = "'" + s.replace("'", "'\\''") + "'"
 
     /** Shows the model its whole screen. Places it gives next are in this picture. */
-    private fun give(id: String, entry: String, b: Bitmap): String {
-        val r = show(entry, b)
+    private fun give(id: String, desk: Desk, b: Bitmap, whole: Bitmap): String {
+        val r = show(id, desk, b) { whole }
         if (r.isEmpty()) change(id) { it.copy(pictureScale = it.shape.height.toFloat() / b.height, pictured = Light.of(b)) }
         return r
     }
 
-    /** Puts a picture with a call's result. */
-    private fun show(entry: String, b: Bitmap): String {
-        val c = _list.value?.firstOrNull { c -> c.entries.any { it.id == entry } } ?: return ""
-        val n = c.entry(entry)!!.tool!!.pictures.size
+    /** A screen as the model gets it. */
+    private fun forModel(b: Bitmap): Bitmap {
+        val k = minOf(1f, MODEL_SIDE.toFloat() / maxOf(b.width, b.height))
+        return Bitmap.createBitmap(b, 0, 0, b.width, b.height, android.graphics.Matrix().apply { setScale(k, k) }, true)
+    }
+
+    /** Puts a picture with a call's result. [whole] is it at full size, where [b] had to be made smaller. */
+    private fun show(id: String, desk: Desk, b: Bitmap, whole: (() -> Bitmap?)? = null): String {
+        val entry = desk.entry
+        val n = chat(id)?.entry(entry)?.tool?.pictures?.size ?: return ""
         if (n >= PER_PROGRAM) return "error: $PER_PROGRAM pictures are the most for one program"
         chats.savePicture("$entry.$n", b)
-        tool(c.id, entry) { it.copy(pictures = it.pictures + "$entry.$n") }
+        // Most guests' chats aren't kept, and which will be isn't known until they leave.
+        if (whole != null && !guests.containsKey(id)) desk.wholes += Whole("$entry.$n", maxOf(b.width, b.height), whole)
+        tool(id, entry) { it.copy(pictures = it.pictures + "$entry.$n") }
         return ""
     }
 
@@ -947,31 +988,31 @@ class Agent(private val app: Context) {
         return "content://media/external/file/${m.groupValues[1]}" to m.groupValues[2].takeIf { it != "NULL" }.orEmpty().ifEmpty { "*/*" }
     }
 
-    /** A picture, or a page of a PDF, from the phone's files. */
-    private fun fileAsPicture(id: String, server: IHelmServer, path: String, page: Int): Bitmap? {
-        val f = File.createTempFile("look", null, app.cacheDir)
-        try {
-            ParcelFileDescriptor.AutoCloseInputStream(server.shellStream(id, "cat ${quoted(path)}", 60_000)).use { i -> f.outputStream().use { i.copyTo(it) } }
-            if (f.inputStream().use { String(it.readNBytes(5)) } == "%PDF-") {
-                android.graphics.pdf.PdfRenderer(ParcelFileDescriptor.open(f, ParcelFileDescriptor.MODE_READ_ONLY)).use { pdf ->
-                    pdf.openPage((page - 1).coerceIn(0, pdf.pageCount - 1)).use { p ->
-                        val k = 1400f / maxOf(p.width, p.height)
-                        val b = Bitmap.createBitmap((p.width * k).toInt(), (p.height * k).toInt(), Bitmap.Config.ARGB_8888)
-                        b.eraseColor(android.graphics.Color.WHITE)
-                        p.render(b, null, null, android.graphics.pdf.PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                        return b
-                    }
+    /** A picture, or a page of a PDF, no longer than [side] either way. */
+    private fun fileAsPicture(f: File, page: Int, side: Int): Bitmap? {
+        if (f.inputStream().use { String(it.readNBytes(5)) } == "%PDF-") {
+            android.graphics.pdf.PdfRenderer(ParcelFileDescriptor.open(f, ParcelFileDescriptor.MODE_READ_ONLY)).use { pdf ->
+                pdf.openPage((page - 1).coerceIn(0, pdf.pageCount - 1)).use { p ->
+                    val k = side.toFloat() / maxOf(p.width, p.height)
+                    val b = Bitmap.createBitmap((p.width * k).toInt(), (p.height * k).toInt(), Bitmap.Config.ARGB_8888)
+                    b.eraseColor(android.graphics.Color.WHITE)
+                    p.render(b, null, null, android.graphics.pdf.PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                    return b
                 }
             }
-            val size = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            android.graphics.BitmapFactory.decodeFile(f.path, size)
-            if (size.outWidth <= 0) return null
-            val b = android.graphics.BitmapFactory.decodeFile(f.path, android.graphics.BitmapFactory.Options().apply { inSampleSize = maxOf(1, maxOf(size.outWidth, size.outHeight) / 1400) }) ?: return null
-            val k = minOf(1f, 1400f / maxOf(b.width, b.height))
-            return Bitmap.createScaledBitmap(b, (b.width * k).toInt().coerceAtLeast(1), (b.height * k).toInt().coerceAtLeast(1), true)
-        } finally {
-            f.delete()
         }
+        val size = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        android.graphics.BitmapFactory.decodeFile(f.path, size)
+        if (size.outWidth <= 0) return null
+        val b = android.graphics.BitmapFactory.decodeFile(f.path, android.graphics.BitmapFactory.Options().apply { inSampleSize = maxOf(1, maxOf(size.outWidth, size.outHeight) / side) }) ?: return null
+        val k = minOf(1f, side.toFloat() / maxOf(b.width, b.height))
+        return Bitmap.createScaledBitmap(b, (b.width * k).toInt().coerceAtLeast(1), (b.height * k).toInt().coerceAtLeast(1), true)
+    }
+
+    /** A copy of one of the phone's files, for as long as this step takes. */
+    private fun fetch(id: String, desk: Desk, server: IHelmServer, path: String): File = File.createTempFile("look", null, app.cacheDir).also { f ->
+        desk.fetched += f
+        ParcelFileDescriptor.AutoCloseInputStream(server.shellStream(id, "cat ${quoted(path)}", 60_000)).use { i -> f.outputStream().use { i.copyTo(it) } }
     }
 
     private fun http(a: JSONObject): String {
@@ -1065,6 +1106,7 @@ class Agent(private val app: Context) {
         private const val OLD_RESULT = 400
         private const val GIVEN_PICTURES = 8 // of the owner's
         private const val INLINE_TEXT = 8_000L
+        private const val MODEL_SIDE = 1400 // of a picture, at most
         private const val PER_PROGRAM = 4 // pictures
         private const val PICTURES = PER_PROGRAM
         private const val GUEST_IDLE_MS = 10 * 60_000L
