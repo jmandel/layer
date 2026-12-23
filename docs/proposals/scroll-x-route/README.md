@@ -36,3 +36,18 @@ done
 ```
 
 Both runs should print `result=PASS`, `busyAfterShell=true`, and `reopened=true`. The test saves the latest screenshot to the debug application's files directory as `webview-thread.png`. Feedback includes the route state, generation, counts and measured size without X post text, URLs or handles.
+
+## Quote navigation
+
+On the 360 dp cover, the check clicks the visible quote card through Android accessibility and sends the Android Back key. It fails on external navigation or a mismatched focus. The Bluesky case opens the offline quote. A separate JVM test verifies the AT-URI request and hydration against a simulated getPostThread response. The X case waits for Chromium to load the quoted author's three-post thread from local fixtures.
+
+| Network | Before | After tapping the card | After Back |
+|---|---|---|---|
+| Bluesky | [Quote](quotes/bsky-quote.png) | [Quoted post](quotes/bsky-open.png) | [Original thread](quotes/bsky-back.png) |
+| X | [Quote](quotes/x-quote.png) | [Quoted thread](quotes/x-open.png) | [Original thread](quotes/x-back.png) |
+
+With the debug build and emulator variables above, run the following check and look for `bskyQuoteAndBack=true` and `xQuoteAndBack=true`.
+
+```sh
+adb -s "$serial" shell am instrument -w --user "$user_id" -e quotes true dev.mandel.layer.scroll/.XRouteCheck
+```

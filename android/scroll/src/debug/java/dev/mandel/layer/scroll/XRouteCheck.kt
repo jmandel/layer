@@ -8,6 +8,8 @@ import android.os.Bundle
 import android.os.SystemClock
 import android.view.View
 import android.view.ViewGroup
+import android.view.KeyEvent
+import android.view.accessibility.AccessibilityNodeInfo
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
@@ -18,6 +20,7 @@ import androidx.activity.enableEdgeToEdge
 import dev.mandel.layer.scroll.model.Author
 import dev.mandel.layer.scroll.model.Network
 import dev.mandel.layer.scroll.model.Post
+import dev.mandel.layer.scroll.model.QuotePost
 import dev.mandel.layer.scroll.model.reading
 import dev.mandel.layer.scroll.net.XWebViewBridge
 import dev.mandel.layer.scroll.ui.PostActions
@@ -32,7 +35,9 @@ class RouteTestActivity : ComponentActivity()
  */
 class XRouteCheck : Instrumentation() {
     private var cold = false
+    private var quotes = false
     override fun onCreate(arguments: Bundle?) {
+        quotes = arguments?.getString("quotes") == "true"
         cold = arguments?.getString("cold") == "true"
         start()
     }
@@ -64,7 +69,7 @@ class XRouteCheck : Instrumentation() {
         SystemClock.sleep(350)
         val image = checkNotNull(uiAutomation.takeScreenshot())
         File(targetContext.filesDir, "$name.png").outputStream().use {
-            image.compress(Bitmap.CompressFormat.PNG, 100, it)
+            check(image.compress(Bitmap.CompressFormat.PNG, 100, it))
         }
         image.recycle()
     }
@@ -76,7 +81,7 @@ class XRouteCheck : Instrumentation() {
         val store = controller.x
         val activity = startActivitySync(Intent(app, RouteTestActivity::class.java)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) as RouteTestActivity
-        val actions = PostActions(controller, {}, {})
+        val actions = PostActions(controller, { error("Unexpected external navigation") }, {})
         val script = listOf("timeline", "page").joinToString("\n") {
             app.assets.open("x/$it.js").bufferedReader().use { r -> r.readText() }
         }
@@ -153,12 +158,57 @@ class XRouteCheck : Instrumentation() {
             check(bridge.routeSize == report.getString("host"))
         }
         await("reopen") { controller.thread.value?.reading()?.branches?.size == 2 }
+        runOnMainSync { actions.backDetail() }
+        if (quotes) {
+            val writer = Author(Network.BLUESKY, "did:plc:ink", "ink.test", "Ink Studio")
+            val uri = "at://did:plc:ink/app.bsky.feed.post/101"
+            val bsky = focus.copy(network = Network.BLUESKY, author = writer,
+                postKey = "bsky:$uri", nativeId = uri, url = "https://bsky.app/profile/ink.test/post/101")
+            checkQuote(controller, actions, bsky)
+            checkQuote(controller, actions, focus)
+        }
         runOnMainSync {
-            actions.backDetail()
             bridge.destroy()
             activity.finish()
         }
         report.putBoolean("reopened", true)
+    }
+
+    private fun checkQuote(controller: ScrollController, actions: PostActions, quoted: Post) {
+        val quote = QuotePost(quoted.postKey, quoted.author, quoted.text, quoted.url)
+        val source = quoted.copy(postKey = quoted.postKey.replace("101", "100"),
+            nativeId = quoted.nativeId.replace("101", "100"), url = quoted.url.replace("101", "100"),
+            author = quoted.author.copy(id = "reader", handle = "reader", name = "Lin Park"),
+            text = "The second layer makes all the difference.", quote = quote,
+            createdAtMs = System.currentTimeMillis())
+        runOnMainSync { actions.onOpenPost(source) }
+        val name = quoted.network.wire
+        fun findCard(node: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
+            if (node == null) return null
+            if (node.text?.contains(quoted.text) == true) {
+                var card: AccessibilityNodeInfo? = node
+                while (card != null && !card.isClickable) card = card.parent
+                return card
+            }
+            for (i in 0 until node.childCount) findCard(node.getChild(i))?.let { return it }
+            return null
+        }
+        await("visible $name quote") { findCard(uiAutomation.rootInActiveWindow) != null }
+        capture("$name-quote")
+        await("clickable $name quote") {
+            findCard(uiAutomation.rootInActiveWindow)?.performAction(AccessibilityNodeInfo.ACTION_CLICK) == true
+        }
+        await("$name quoted thread") { controller.thread.value?.focusKey == quoted.postKey }
+        check(controller.thread.value?.previous?.state?.focusKey == source.postKey)
+        if (quoted.network == Network.X) {
+            await("quoted X hydration") { controller.thread.value?.reading()?.articleAvailable == true }
+        }
+        capture("$name-open")
+        sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
+        await("Back to $name source") { controller.thread.value?.focusKey == source.postKey }
+        capture("$name-back")
+        runOnMainSync { actions.backDetail() }
+        report.putBoolean("${name}QuoteAndBack", true)
     }
 
     private inner class LocalPage(private val delegate: WebViewClient) : WebViewClient() {
