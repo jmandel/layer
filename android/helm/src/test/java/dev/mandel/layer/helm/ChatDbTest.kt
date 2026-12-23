@@ -1,6 +1,7 @@
 package dev.mandel.layer.helm
 
 import android.database.sqlite.SQLiteDatabase
+import kotlinx.coroutines.runBlocking
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.After
@@ -74,6 +75,28 @@ class ChatDbTest {
     }
 
     private fun one(db: ChatDb, sql: String, vararg a: String) = SQLiteDatabase.openDatabase(db.file.path, null, SQLiteDatabase.OPEN_READONLY).use { d -> d.rawQuery(sql, a).use { it.moveToFirst(); it.getString(0) } }
+
+    @Test fun homeSearchUsesLiveHeadsAndIndexedConversationText() = runBlocking {
+        val db = db()
+        val chat = Chat("c", "Packing")
+            .with(Entry("q", null, Entry.Kind.OWNER, "Where is the café receipt?"))
+            .with(Entry("a", "q", Entry.Kind.SAY, "I found it.\nThe receipt is in Downloads."))
+            .with(Entry("t", "a", Entry.Kind.THINKING, "secret"))
+            .with(Entry("u", "t", Entry.Kind.TOOL, tool = ToolRun("1", "js", "{}", "secret")))
+        db.write(null, chat)
+        val title = Head("a", "Café receipts", "", 3)
+        val summary = Head("b", "Trip", "The CAFÉ RECEIPT is ready", 2)
+        val heads = listOf(title, chat.head, summary)
+        assertEquals(heads, db.search(heads, "  "))
+        assertEquals(heads, db.search(heads, " café rec "))
+        assertEquals(listOf(chat.head), db.search(heads, "in down"))
+        assertEquals(listOf(chat.head), db.search(heads, "CAFE rece"))
+        assertTrue(db.search(heads, "secret").isEmpty())
+        assertTrue(db.search(heads, "packing OR receipt").isEmpty())
+        assertTrue(db.search(heads, "\"*()-%").isEmpty())
+        db.delete(chat.id)
+        assertEquals(listOf(title, summary), db.search(heads, "café rec"))
+    }
 
     // ---- saving ----
 

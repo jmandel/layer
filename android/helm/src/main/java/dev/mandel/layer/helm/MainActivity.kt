@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.net.Uri
 import android.os.Bundle
 import android.view.MotionEvent
@@ -186,6 +187,12 @@ class MainActivity : HelmActivity() {
                 }
             }
         }
+    }
+
+    // This activity handles uiMode itself, so the system icons need their contrast updated too.
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        enableEdgeToEdge()
     }
 
     private lateinit var session: LayerSession

@@ -11,8 +11,10 @@ import android.database.sqlite.SQLiteDiskIOException
 import android.database.sqlite.SQLiteException
 import android.database.sqlite.SQLiteFullException
 import android.util.Log
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
@@ -152,6 +154,27 @@ class ChatDb(val file: File, private val old: File) {
 
     /** Newest first. One odd row mustn't keep the others from Home, so whatever is in it is taken as text. */
     fun heads(): List<Head> = db { all("select id, cast(title as text), cast(summary as text), cast(updated_at as integer) from chats where typeof(id) = 'text' order by updated_at desc") { Head(getString(0), getString(1), getString(2), getLong(3)) } }
+
+    /** Keep Home's order and its newer, possibly unsaved titles and summaries. */
+    internal suspend fun search(heads: List<Head>, query: String): List<Head> = withContext(Dispatchers.IO) {
+        val term = query.trim()
+        if (term.isEmpty() || heads.isEmpty()) return@withContext heads
+        // A quoted phrase with a prefix on the word being typed. No user-supplied FTS syntax.
+        val phrase = WORD.findAll(term).joinToString(" ") { it.value }
+        val messages = if (phrase.isEmpty()) emptySet() else try {
+            db {
+                all(
+                    """select distinct e.chat_id from entries_fts join entries e on e.n = entries_fts.docid
+                       where entries_fts.text match ? and e.kind in ('OWNER', 'SAY')""",
+                    "\"$phrase*\"",
+                ) { getString(0) }.toSet()
+            }
+        } catch (_: SQLiteException) {
+            // Titles and summaries are still useful while the database is unavailable.
+            emptySet()
+        }
+        heads.filter { it.id in messages || it.title.contains(term, ignoreCase = true) || it.summary.contains(term, ignoreCase = true) }
+    }
 
     /** Null if there's none, or it's [lost]. */
     fun read(id: String): Chat? = tryRead(id) {
@@ -315,6 +338,7 @@ class ChatDb(val file: File, private val old: File) {
     companion object {
         private const val DAY_MS = 24 * 3600_000L
         private const val KEPT_DAYS = 14
+        private val WORD = Regex("""[\p{L}\p{N}][\p{L}\p{M}\p{N}]*""")
         private val HALF = Regex("\\\\u[dD][89a-fA-F]")
 
         /** What programs see too: assets/skills/chat-history.md describes it. [Entry.seq] is what to point at an entry by; place is only its order in memory, where the other phone's go in between. */

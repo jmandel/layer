@@ -65,12 +65,14 @@ import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
@@ -99,6 +101,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -111,6 +114,8 @@ import androidx.compose.foundation.layout.PaddingValues
 import dev.mandel.layer.design.LayerIconButton
 import dev.mandel.layer.design.LayerIcons
 import dev.mandel.layer.design.LayerTopBar
+import dev.mandel.layer.design.PillSearch
+import dev.mandel.layer.design.ScrollAwayScaffold
 import dev.mandel.layer.design.SearchShape
 import dev.mandel.layer.design.SectionTitle
 import dev.mandel.layer.design.TwoPaneMin
@@ -162,7 +167,8 @@ fun HelmUi(host: Host, posture: Posture, chatId: String?, onChat: (String?) -> U
         val wide = maxWidth >= TwoPaneMin && maxHeight >= 480.dp
         val split = wide || posture.tabletop
         val window = maxWidth
-        val gutter = if (wide) 24.dp else screenGutter(maxWidth)
+        val gutter = if (wide && !posture.tabletop) 16.dp else screenGutter(maxWidth)
+        val home = rememberSaveableStateHolder()
         val chat = chatId?.let { open[it] }
         LaunchedEffect(chatId, list == null) { agent.load(chatId) }
 
@@ -188,16 +194,18 @@ fun HelmUi(host: Host, posture: Posture, chatId: String?, onChat: (String?) -> U
                     BackHandler { knows = false }
                     Knows(gutter, m) { knows = false }
                 }
-                else -> Home(host, list, runs, gutter, m, live = !split, onChat, { id, r -> grown = Grown(id, r) }) { knows = true }
+                else -> home.SaveableStateProvider("home") {
+                    Home(host, list, runs, gutter, m, live = !split, onChat, { id, r -> grown = Grown(id, r) }) { knows = true }
+                }
             }
         }
         // Under a picture that fills the window, there's nothing for a screen reader.
-        Box(Modifier.fillMaxSize().then(if (viewing == null) Modifier else Modifier.clearAndSetSemantics {})) {
-            val side = (window * 0.42f).coerceIn(320.dp, 480.dp)
-            if (posture.tabletop) Stage(chat, list, runs, host, onChat, Modifier.fillMaxWidth().fillMaxHeight(0.5f).statusBarsPadding())
+        Box(Modifier.fillMaxSize().statusBarsPadding().then(if (viewing == null) Modifier else Modifier.clearAndSetSemantics {})) {
+            val side = (window - 1.dp) / 2
+            if (posture.tabletop) Stage(chat, list, runs, host, onChat, Modifier.fillMaxWidth().fillMaxHeight(0.5f))
             else if (wide) Row(Modifier.fillMaxSize().padding(start = side)) {
                 VerticalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                Stage(chat, list, runs, host, onChat, Modifier.weight(1f).fillMaxHeight().statusBarsPadding().navigationBarsPadding().imePadding())
+                Stage(chat, list, runs, host, onChat, Modifier.weight(1f).fillMaxHeight().navigationBarsPadding().imePadding())
             }
             // One place for it whatever the fold does, or it would start afresh and drop the keyboard and the owner's place.
             talk(
@@ -223,7 +231,7 @@ fun HelmUi(host: Host, posture: Posture, chatId: String?, onChat: (String?) -> U
 @Composable
 private fun Stage(chat: Chat?, list: List<Head>?, runs: Map<String, Run>, host: Host, onChat: (String) -> Unit, modifier: Modifier) {
     val agent = LocalContext.current.agent
-    BoxWithConstraints(modifier.padding(8.dp), contentAlignment = Alignment.Center) {
+    BoxWithConstraints(modifier.padding(horizontal = 16.dp, vertical = 8.dp), contentAlignment = Alignment.Center) {
         val room = Shape.filling(maxWidth.value, (maxHeight - CAPTION).value)
         DisposableEffect(room) { agent.stage = room; onDispose { agent.stage = null } }
         val live = if (chat != null) listOfNotNull(runs[chat.id]?.takeIf { it.screen != null })
@@ -244,7 +252,7 @@ private fun Stage(chat: Chat?, list: List<Head>?, runs: Map<String, Run>, host: 
                 }
             }
             chat != null -> Caption(if (chat.id in runs) "No app needed so far." else "")
-            else -> Ideas(Modifier.padding(horizontal = 16.dp).widthIn(max = 420.dp)) { onChat(agent.send(null, it)) }
+            else -> Ideas(Modifier.widthIn(max = 420.dp)) { onChat(agent.send(null, it)) }
         }
     }
 }
@@ -336,33 +344,60 @@ private fun Home(
     val needsModel by agent.needsModelAccess.collectAsState()
     val needsUpdate by agent.needsLayerUpdate.collectAsState()
     val trouble by agent.trouble.collectAsState(null)
-    Column(modifier.statusBarsPadding().navigationBarsPadding().imePadding()) {
-        LayerTopBar("Helm", gutter, trailing = { Menu(host, connected != null, onKnows) })
-        val working = list.orEmpty().filter { it.id in runs }
-        val done = list.orEmpty().filter { it.id !in runs }
-        LazyColumn(Modifier.weight(1f).fillMaxWidth(), contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = gutter)) {
-            if (needsUpdate) item("update") { Notice("Helm needs the newer Layer app to work.", null) {} }
-            else if (needsModel) item("model") { Notice("Helm needs a model to think with.", "Allow in Layer", host.allowModels) }
-            if (connected == null && shell != LayerShell.State.UNKNOWN) item("control") {
-                Notice(
-                    when (shell) {
-                        LayerShell.State.HELPER_STOPPED -> "Phone control stops when the phone restarts. Start it again in Layer."
-                        LayerShell.State.OLD_LAYER -> "Update Layer to let Helm start phone control."
-                        else -> "Helm can answer, but it can't use the phone yet."
-                    },
-                    if (shell == LayerShell.State.OLD_LAYER) null else "Start",
-                    host.startControl,
-                )
+    var query by rememberSaveable { mutableStateOf("") }
+    var focused by remember { mutableStateOf(false) }
+    val focus = LocalFocusManager.current
+    BackHandler(focused || query.isNotEmpty()) { focus.clearFocus(); query = "" }
+
+    // Keep the unfiltered position when clearing search. A new query starts at its first hit.
+    val home = rememberLazyListState()
+    val term = query.trim()
+    // Keep the previous rows painted until the latest query finishes off the main thread.
+    val (shownTerm, results) = if (term.isEmpty() || list == null) "" to list else {
+        produceState("" to list, list, term) { value = term to agent.chats.db.search(list, term) }.value
+    }
+    val state = if (shownTerm.isEmpty()) home else key(shownTerm) { rememberLazyListState() }
+    val (working, done) = remember(results, runs.keys) { results.orEmpty().partition { it.id in runs } }
+    Column(modifier.navigationBarsPadding().imePadding()) {
+        ScrollAwayScaffold(state, Modifier.weight(1f), pinned = focused || query.isNotEmpty(), header = {
+            Row(
+                Modifier.fillMaxWidth().padding(start = gutter, end = gutter - 12.dp, top = 8.dp, bottom = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                PillSearch(query, { query = it }, placeholder = "Search chats",
+                    modifier = Modifier.weight(1f).onFocusChanged { focused = it.hasFocus })
+                Menu(host, connected != null, onKnows)
             }
-            trouble?.let { t -> item("trouble") { Notice(t, "OK", agent::understood) } }
-            if (working.isNotEmpty()) {
-                item("working") { SectionTitle("Working", Modifier.padding(top = 8.dp, bottom = 4.dp)) }
-                items(working, key = { "w" + it.id }) { c -> WorkingRow(c, runs.getValue(c.id), live, { onChat(c.id) }) { onGrow(c.id, it) } }
-            }
-            if (live && list?.isEmpty() == true) item("ideas") { Ideas(Modifier.padding(top = 8.dp)) { onChat(agent.send(null, it)) } }
-            if (done.isNotEmpty()) {
-                item("done") { SectionTitle("Done", Modifier.padding(top = 16.dp, bottom = 4.dp)) }
-                items(done, key = { it.id }) { c -> DoneRow(c) { onChat(c.id) } }
+        }) { top ->
+            LazyColumn(Modifier.fillMaxSize(), state, contentPadding = PaddingValues(start = gutter, top = top, end = gutter)) {
+                if (needsUpdate) item("update") { Notice("Helm needs the newer Layer app to work.", null) {} }
+                else if (needsModel) item("model") { Notice("Helm needs a model to think with.", "Allow in Layer", host.allowModels) }
+                if (connected == null && shell != LayerShell.State.UNKNOWN) item("control") {
+                    Notice(
+                        when (shell) {
+                            LayerShell.State.HELPER_STOPPED -> "Phone control stops when the phone restarts. Start it again in Layer."
+                            LayerShell.State.OLD_LAYER -> "Update Layer to let Helm start phone control."
+                            else -> "Helm can answer, but it can't use the phone yet."
+                        },
+                        if (shell == LayerShell.State.OLD_LAYER) null else "Start",
+                        host.startControl,
+                    )
+                }
+                trouble?.let { t -> item("trouble") { Notice(t, "OK", agent::understood) } }
+                if (working.isNotEmpty()) {
+                    item("working") { SectionTitle("Working", Modifier.padding(top = 8.dp, bottom = 4.dp)) }
+                    items(working, key = { "w" + it.id }) { c -> WorkingRow(c, runs.getValue(c.id), live, { onChat(c.id) }) { onGrow(c.id, it) } }
+                }
+                if (term.isNotEmpty() && shownTerm == term && results?.isEmpty() == true) item("no matches") {
+                    Text("No chats found", Modifier.fillMaxWidth().padding(vertical = 24.dp),
+                        style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center)
+                }
+                if (live && term.isEmpty() && list?.isEmpty() == true) item("ideas") { Ideas(Modifier.padding(top = 8.dp)) { onChat(agent.send(null, it)) } }
+                if (done.isNotEmpty()) {
+                    item("done") { SectionTitle("Done", Modifier.padding(top = 16.dp, bottom = 4.dp)) }
+                    items(done, key = { it.id }) { c -> DoneRow(c) { onChat(c.id) } }
+                }
             }
         }
         val model by agent.model.collectAsState()
@@ -439,9 +474,11 @@ private fun Knows(gutter: Dp, modifier: Modifier, onBack: () -> Unit) {
     suspend fun load() = withContext(Dispatchers.IO) { notes = agent.chats.notes(); skills = agent.skills.all() }
     LaunchedEffect(Unit) { load() }
     fun change(f: () -> Unit) { scope.launch { withContext(Dispatchers.IO) { f() }; load() } }
-    Column(modifier.statusBarsPadding().navigationBarsPadding()) {
-        LayerTopBar("What Helm knows", gutter, leadingIcon = LayerIcons.Back, leadingDescription = "Back", onLeadingClick = onBack)
-        LazyColumn(Modifier.weight(1f), contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = gutter)) {
+    val state = rememberLazyListState()
+    ScrollAwayScaffold(state, modifier.navigationBarsPadding(), header = {
+        LayerTopBar("What Helm knows", gutter, height = 56.dp, leadingIcon = LayerIcons.Back, leadingDescription = "Back", onLeadingClick = onBack)
+    }) { top ->
+        LazyColumn(Modifier.fillMaxSize(), state, contentPadding = PaddingValues(start = gutter, top = top, end = gutter)) {
             if (notes.isNotEmpty()) item { SectionTitle("About you", Modifier.padding(top = 8.dp)) }
             items(notes) { n -> KnownRow(n, null) { change { agent.forgetNote(n) } } }
             val own = skills.filter { it.own }
@@ -468,9 +505,9 @@ private fun KnownRow(title: String, about: String?, onDelete: (() -> Unit)?) = R
 
 /** In place of a chat that isn't open. */
 @Composable
-private fun Unread(lost: Boolean, gutter: Dp, modifier: Modifier, onBack: () -> Unit) = Column(modifier.statusBarsPadding()) {
+private fun Unread(lost: Boolean, gutter: Dp, modifier: Modifier, onBack: () -> Unit) = Column(modifier) {
     if (!lost) return@Column
-    LayerTopBar("", gutter, leadingIcon = LayerIcons.Back, leadingDescription = "Back", onLeadingClick = onBack)
+    LayerTopBar("", gutter, height = 56.dp, leadingIcon = LayerIcons.Back, leadingDescription = "Back", onLeadingClick = onBack)
     Text("This chat can't be read. Its part of Helm's file may be damaged. Your other chats still work.", Modifier.padding(horizontal = gutter), style = MaterialTheme.typography.bodyLarge)
 }
 
@@ -480,8 +517,7 @@ private fun ChatPane(
     onBack: () -> Unit, onOpenChat: (String) -> Unit, onView: (Viewing) -> Unit, onGrow: (Rect) -> Unit,
 ) {
     val agent = LocalContext.current.agent
-    val state = rememberLazyListState()
-    var menu by remember { mutableStateOf(false) }
+    val state = key(chat.id) { rememberLazyListState() }
     var picking by remember { mutableStateOf<Picking?>(null) }
     /** Counts up each time a waiting message is taken into the box. */
     var changing by remember { mutableIntStateOf(0) }
@@ -507,73 +543,67 @@ private fun ChatPane(
     val last by rememberUpdatedState(end)
     LaunchedEffect(state) { snapshotFlow { state.layoutInfo.viewportSize.height }.collect { if (follow) state.scrollToItem(last, Int.MAX_VALUE / 2) } }
 
-    Column(modifier.statusBarsPadding().navigationBarsPadding().imePadding()) {
-        LayerTopBar(
-            chat.title, gutter, leadingIcon = LayerIcons.Back, leadingDescription = "Back", onLeadingClick = onBack,
-            trailing = {
-                Box {
-                    LayerIconButton(LayerIcons.More, "More", onClick = { menu = true })
-                    DropdownMenu(menu, { menu = false }) {
-                        DropdownMenuItem(text = { Text("Copy chat") }, onClick = { menu = false; host.copy(asText(agent, chat)) })
-                        DropdownMenuItem(text = { Text("Delete chat") }, onClick = { menu = false; onBack(); agent.delete(chat.id) })
-                    }
-                }
-            },
-        )
+    Column(modifier.navigationBarsPadding().imePadding()) {
         BoxWithConstraints(Modifier.weight(1f)) {
             val room = waitingRoom(maxHeight)
             Column(Modifier.fillMaxSize()) {
                 Box(Modifier.weight(1f)) {
-                    LazyColumn(
-                        Modifier.fillMaxSize(), state,
-                        contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = gutter, vertical = 8.dp),
-                    ) {
-                        itemsIndexed(path, key = { _, e -> e.id }) { i, e ->
-                            val next = path.getOrNull(i + 1)
-                            val versions = chat.versions(e)
-                            Column(Modifier.fillMaxWidth()) {
-                                when (e.kind) {
-                                    Entry.Kind.OWNER -> if (rewriting == e.id) {
-                                        Rewrite(e.text, onCancel = { rewriting = null }) { rewriting = null; follow = true; agent.rewrite(chat.id, e.id, it) }
-                                    } else Asked(e, idle, onView, onCopy = { host.copy(e.text) }) { rewriting = e.id }
-                                    Entry.Kind.THINKING -> Thought(e.text, live = run != null && next == null)
-                                    Entry.Kind.SAY -> SelectionContainer { Markdown(e.text, Modifier.padding(vertical = 8.dp).widthIn(max = 600.dp)) }
-                                    Entry.Kind.COMPACTION -> StepLine(R.drawable.ic_helm_guide, "Shortened its own memory of the chat up to here", Tone.PAST)
-                                    Entry.Kind.TOOL -> if (e.tool?.name != Compactor.NAME) ToolRow(agent, e, e.id == current, onView)
-                                    Entry.Kind.PROBLEM -> if (e.text == Agent.STOPPED) {
-                                        // The step that was cut off already says so.
-                                        if (path.getOrNull(i - 1)?.tool?.state != ToolRun.State.STOPPED) StepLine(R.drawable.ic_helm_stop, "You stopped it", Tone.PAST)
+                    ScrollAwayScaffold(
+                        // New tokens and the IME can both move the last item while following a run.
+                        state, Modifier.fillMaxSize(), pinned = follow && run != null,
+                        header = { ChatHeader(host, chat, gutter, onBack) },
+                    ) { top ->
+                        LazyColumn(
+                            Modifier.fillMaxSize(), state,
+                            contentPadding = PaddingValues(gutter, top + 8.dp, gutter, 8.dp),
+                        ) {
+                            itemsIndexed(path, key = { _, e -> e.id }) { i, e ->
+                                val next = path.getOrNull(i + 1)
+                                val versions = chat.versions(e)
+                                Column(Modifier.fillMaxWidth()) {
+                                    when (e.kind) {
+                                        Entry.Kind.OWNER -> if (rewriting == e.id) {
+                                            Rewrite(e.text, onCancel = { rewriting = null }) { rewriting = null; follow = true; agent.rewrite(chat.id, e.id, it) }
+                                        } else Asked(e, idle, onView, onCopy = { host.copy(e.text) }) { rewriting = e.id }
+                                        Entry.Kind.THINKING -> Thought(e.text, live = run != null && next == null)
+                                        Entry.Kind.SAY -> SelectionContainer { Markdown(e.text, Modifier.padding(vertical = 8.dp).widthIn(max = 600.dp)) }
+                                        Entry.Kind.COMPACTION -> StepLine(R.drawable.ic_helm_guide, "Shortened its own memory of the chat up to here", Tone.PAST)
+                                        Entry.Kind.TOOL -> if (e.tool?.name != Compactor.NAME) ToolRow(agent, e, e.id == current, onView)
+                                        Entry.Kind.PROBLEM -> if (e.text == Agent.STOPPED) {
+                                            // The step that was cut off already says so.
+                                            if (path.getOrNull(i - 1)?.tool?.state != ToolRun.State.STOPPED) StepLine(R.drawable.ic_helm_stop, "You stopped it", Tone.PAST)
+                                        }
+                                        else Text(e.text, Modifier.padding(vertical = 8.dp), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.error)
                                     }
-                                    else Text(e.text, Modifier.padding(vertical = 8.dp), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.error)
-                                }
-                                // Alternatives sit where the branches part: on the owner's message, or at the end of the answer they belong to.
-                                if (versions.size > 1 && e.kind == Entry.Kind.OWNER) Versions(versions, e, idle, Modifier.align(Alignment.End)) { agent.show(chat.id, it) }
-                                val ends = next == null || next.kind == Entry.Kind.OWNER
-                                if (ends && e.kind != Entry.Kind.OWNER && (idle || i < lastQuestion)) {
-                                    val question = chat.question(e.id)
-                                    val first = chat.path.getOrNull(chat.path.indexOf(question) + 1) ?: e
-                                    AnswerActions(
-                                        e, chat.versions(first), first, idle,
-                                        onCopy = { host.copy(path.subList(path.indexOf(question) + 1, i + 1).filter { it.kind == Entry.Kind.SAY }.joinToString("\n\n") { it.text }) },
-                                        onRerun = { follow = true; agent.rerun(chat.id, e.id) },
-                                        onRerunWith = { picking = Picking(e.id) },
-                                        onBranch = { agent.branch(chat.id, e.id)?.let(onOpenChat) },
-                                        onShow = { agent.show(chat.id, it) },
-                                    )
+                                    // Alternatives sit where the branches part: on the owner's message, or at the end of the answer they belong to.
+                                    if (versions.size > 1 && e.kind == Entry.Kind.OWNER) Versions(versions, e, idle, Modifier.align(Alignment.End)) { agent.show(chat.id, it) }
+                                    val ends = next == null || next.kind == Entry.Kind.OWNER
+                                    if (ends && e.kind != Entry.Kind.OWNER && (idle || i < lastQuestion)) {
+                                        val question = chat.question(e.id)
+                                        val first = chat.path.getOrNull(chat.path.indexOf(question) + 1) ?: e
+                                        AnswerActions(
+                                            e, chat.versions(first), first, idle,
+                                            onCopy = { host.copy(path.subList(path.indexOf(question) + 1, i + 1).filter { it.kind == Entry.Kind.SAY }.joinToString("\n\n") { it.text }) },
+                                            onRerun = { follow = true; agent.rerun(chat.id, e.id) },
+                                            onRerunWith = { picking = Picking(e.id) },
+                                            onBranch = { agent.branch(chat.id, e.id)?.let(onOpenChat) },
+                                            onShow = { agent.show(chat.id, it) },
+                                        )
+                                    }
                                 }
                             }
-                        }
-                        item("now") {
-                            if (run != null) Column(Modifier.padding(vertical = 4.dp).semantics { liveRegion = LiveRegionMode.Polite }) {
-                                val last = path.lastOrNull()
-                                // Say what's going on only when nothing above is visibly moving.
-                                val moving = last?.tool?.let { it.name != Compactor.NAME && (it.state == ToolRun.State.FORMING || it.state == ToolRun.State.RUNNING) } == true ||
-                                    (last?.kind == Entry.Kind.SAY && run.status == "Answering") || (last?.kind == Entry.Kind.THINKING)
-                                if (!moving && !interrupting) StepLine(R.drawable.ic_helm_now, run.status, Tone.NOW)
-                                if (showLive && run.screen != null) Miniature(run.screen, run.shape, Modifier.padding(top = 12.dp).width(168.dp), onGrow)
-                                // A gesture under way finishes first, so an interruption can take some seconds. Last, where it's sure to show.
-                                if (interrupting) StepLine(R.drawable.ic_helm_now, run.status, Tone.NOW)
-                            } else if (showLive) LeftBehind(host, chat)
+                            item("now") {
+                                if (run != null) Column(Modifier.padding(vertical = 4.dp).semantics { liveRegion = LiveRegionMode.Polite }) {
+                                    val last = path.lastOrNull()
+                                    // Say what's going on only when nothing above is visibly moving.
+                                    val moving = last?.tool?.let { it.name != Compactor.NAME && (it.state == ToolRun.State.FORMING || it.state == ToolRun.State.RUNNING) } == true ||
+                                        (last?.kind == Entry.Kind.SAY && run.status == "Answering") || (last?.kind == Entry.Kind.THINKING)
+                                    if (!moving && !interrupting) StepLine(R.drawable.ic_helm_now, run.status, Tone.NOW)
+                                    if (showLive && run.screen != null) Miniature(run.screen, run.shape, Modifier.padding(top = 12.dp).width(168.dp), onGrow)
+                                    // A gesture under way finishes first, so an interruption can take some seconds. Last, where it's sure to show.
+                                    if (interrupting) StepLine(R.drawable.ic_helm_now, run.status, Tone.NOW)
+                                } else if (showLive) LeftBehind(host, chat)
+                            }
                         }
                     }
                     if (!follow && state.canScrollForward) {
@@ -613,6 +643,24 @@ private fun ChatPane(
             if (p.rerun == null) agent.choose(m, chat.id) else { follow = true; agent.rerun(chat.id, p.rerun, m) }
         }
     }
+}
+
+@Composable
+private fun ChatHeader(host: Host, chat: Chat, gutter: Dp, onBack: () -> Unit) {
+    val agent = LocalContext.current.agent
+    var menu by remember(chat.id) { mutableStateOf(false) }
+    LayerTopBar(
+        chat.title, gutter, height = 56.dp, leadingIcon = LayerIcons.Back, leadingDescription = "Back", onLeadingClick = onBack,
+        trailing = {
+            Box {
+                LayerIconButton(LayerIcons.More, "More", onClick = { menu = true })
+                DropdownMenu(menu, { menu = false }) {
+                    DropdownMenuItem(text = { Text("Copy chat") }, onClick = { menu = false; host.copy(asText(agent, chat)) })
+                    DropdownMenuItem(text = { Text("Delete chat") }, onClick = { menu = false; onBack(); agent.delete(chat.id) })
+                }
+            }
+        },
+    )
 }
 
 /** Choosing a model: for the chat, or to answer [rerun] again with. */
