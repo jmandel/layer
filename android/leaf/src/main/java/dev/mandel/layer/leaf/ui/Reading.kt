@@ -98,6 +98,29 @@ fun Reading(activity: MainActivity, c: LeafController, current: Open, fold: Fold
     }
     val nav = r.navigator
     val loc = r.location
+    val all by c.books.collectAsState()
+    val places = remember(all) { all?.find { it.id == current.item.id }?.places.orEmpty() }
+    val others = places.filter { it.writer != c.db.writer && !current.clock.dominates(it.vector) &&
+        current.clock != it.vector && it.value != loc.toJSON().toString() }
+    var dismissed by remember { mutableStateOf<List<Branch>>(emptyList()) }
+    if (others.isNotEmpty() && dismissed != others && nav != null && origin == null && panel == null) {
+        Sheet("Another reading place", { dismissed = others }) {
+            Text("Choose a place to continue across devices.")
+            for (other in others) {
+                val target = runCatching { Locator.fromJSON(JSONObject(other.value)) }.getOrNull() ?: continue
+                if (r.positions.none { it.href == target.href }) continue
+                Text("${target.title ?: "Position ${target.locations.position ?: 1}"} · ${(other.progress * 100).toInt()}%")
+                Text("${other.writer.take(6)} · ${java.text.DateFormat.getDateTimeInstance().format(java.util.Date(other.time))}")
+                Button({
+                    if (nav.go(target)) {
+                        dismissed = others
+                        c.save(current, target, places)
+                    }
+                }) { Text("Use other place") }
+            }
+            TextButton({ dismissed = others; c.save(current, loc, places) }) { Text("Continue here") }
+        }
+    }
     val page = (loc.locations.position ?: 1) - 1
     fun show(next: Panel?, target: Target? = null) {
         chosen = target

@@ -48,6 +48,7 @@ class LeafDb(context: Context) : SQLiteOpenHelper(context, "leaf.db", null, 1) {
         db.execSQL("CREATE INDEX byBook ON record(coll,owner,removed)")
         db.execSQL("CREATE INDEX pending ON record(dirty,eligible)")
         db.execSQL("CREATE TABLE copy(book TEXT PRIMARY KEY, bytes INTEGER)")
+        db.execSQL("CREATE TABLE draft(coll TEXT,id TEXT,fields TEXT,PRIMARY KEY(coll,id))")
         db.execSQL("CREATE TABLE cache(key TEXT PRIMARY KEY, body BLOB, stamp INTEGER)")
     }
     override fun onUpgrade(db: SQLiteDatabase, old: Int, new: Int) = error("Unsupported Leaf database version")
@@ -63,11 +64,11 @@ class LeafDb(context: Context) : SQLiteOpenHelper(context, "leaf.db", null, 1) {
         return result
     }
 
-    fun rows(coll: String, id: String? = null, owner: String? = null, deleted: Boolean = false): List<Row> {
+    fun rows(coll: String, id: String? = null, owner: String? = null, deleted: Boolean = false, pending: Boolean = false): List<Row> {
         val args = listOfNotNull(coll, id, owner)
         val sql = "SELECT id,fields,base,removed,dirty,revision,eligible FROM record WHERE coll=?" +
             (if (id == null) "" else " AND id=?") + (if (owner == null) "" else " AND owner=?") +
-            (if (deleted) "" else " AND removed=0")
+            (if (deleted) "" else " AND removed=0") + (if (pending) " AND dirty=1" else "")
         return readableDatabase.rawQuery(sql, args.toTypedArray()).use { cursor ->
             buildList {
                 while (cursor.moveToNext()) with(cursor) {
@@ -93,7 +94,7 @@ class LeafDb(context: Context) : SQLiteOpenHelper(context, "leaf.db", null, 1) {
         val old = get(key)
         val data = old?.fields.orEmpty() + patch
         if (old?.fields == data && old.removed == remove) return
-        put(Row(key, data, old?.base, remove, true, (old?.revision ?: 0) + 1, System.currentTimeMillis() + delay))
+        put(Row(key, data, if (old?.removed == true && !remove) mapOf("_deleted" to "1") else old?.base, remove, true, (old?.revision ?: 0) + 1, System.currentTimeMillis() + delay))
     }
 
     fun library(): List<Book> {

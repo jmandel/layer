@@ -25,6 +25,7 @@ class LeafController(val app: Application) {
     val db = LeafDb(app)
     val importer = Importer(app, db)
     val io = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    val sync = dev.mandel.layer.leaf.sync.LeafSync(app, db, io)
     private val writes = Dispatchers.IO.limitedParallelism(1)
     private val covers = LruCache<String, Bitmap>(32)
     val books = MutableStateFlow<List<Book>?>(null)

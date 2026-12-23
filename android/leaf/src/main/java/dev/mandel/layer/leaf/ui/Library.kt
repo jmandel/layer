@@ -26,6 +26,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.window.layout.FoldingFeature
 import dev.mandel.layer.design.*
+import dev.mandel.layer.client.LayerClient
+import dev.mandel.layer.leaf.sync.Mode
 import dev.mandel.layer.leaf.*
 import dev.mandel.layer.leaf.core.*
 import dev.mandel.layer.leaf.db.*
@@ -33,6 +35,9 @@ import kotlinx.coroutines.*
 
 @Composable
 fun Root(activity: MainActivity, c: LeafController, fold: FoldingFeature?, restore: String?) {
+    val mode by c.sync.mode.collectAsState()
+    val issue by c.sync.status.collectAsState()
+    var catalogs by remember { mutableStateOf(false) }
     val all by c.books.collectAsState()
     val current by c.opened.collectAsState()
     val opening by c.opening.collectAsState()
@@ -80,7 +85,9 @@ fun Root(activity: MainActivity, c: LeafController, fold: FoldingFeature?, resto
                         if (t.total > 0) LinearProgressIndicator({ t.bytes.toFloat() / t.total }, Modifier.fillMaxWidth().height(2.dp))
                         else BusyLine(true)
                     }
-                    Library(c, all, grid, filter, { filter = it }, { details = it }, { add() }, { settings = true })
+                    if (mode == Mode.Connected && issue.isNotBlank()) TextButton(c.sync::refresh) { Text(issue) }
+                    if (catalogs) Catalogs(c) { catalogs = false }
+                    else Library(c, all, grid, filter, { filter = it }, { details = it }, { add() }, { settings = true }, { catalogs = true })
                 }
                 opening?.let { book ->
                     BackHandler { c.close() }
@@ -101,8 +108,18 @@ fun Root(activity: MainActivity, c: LeafController, fold: FoldingFeature?, resto
     details?.let { book ->
         Details(c, book, { details = null }, { details = null; add(book.id) })
     }
+    val disclosure = "Sync titles, shelves, reading places, highlights, notes and catalog names through Layer. Add each book file on each device."
+    if (mode == Mode.Offer && activity.incoming.isEmpty()) AlertDialog({ c.sync.enable(false) },
+        title = { Text("Connect Leaf to Layer?") }, text = { Text(disclosure) },
+        confirmButton = { TextButton({ c.sync.enable(true) }) { Text("Connect") } },
+        dismissButton = { TextButton({ c.sync.enable(false) }) { Text("Keep local") } })
     if (settings) Sheet("Settings", { settings = false }) {
         Text("Books stay on this device. Reading settings are in Appearance.")
+        if (mode != Mode.Absent) {
+            Toggle("Connect to Layer", mode == Mode.Connected, c.sync::enable)
+            Text(disclosure)
+            if (mode == Mode.Connected) TextButton({ LayerClient.openTrash(activity, collections) }) { Text("Layer Trash") }
+        } else Text("Install Layer to sync across devices.")
         val licenses by produceState("") {
             value = withContext(Dispatchers.IO) { activity.assets.open("notices.txt").bufferedReader().use { it.readText() } }
         }
@@ -122,7 +139,7 @@ fun Root(activity: MainActivity, c: LeafController, fold: FoldingFeature?, resto
 
 @Composable
 private fun Library(c: LeafController, all: List<Book>?, grid: LazyGridState, filter: Filter, update: (Filter) -> Unit,
-                    details: (Book) -> Unit, add: () -> Unit, settings: () -> Unit) {
+                    details: (Book) -> Unit, add: () -> Unit, settings: () -> Unit, catalogs: () -> Unit) {
     var filters by remember { mutableStateOf(false) }
     var focus by remember { mutableStateOf(false) }
     val chrome = rememberScrollAwayChrome(focus || filter.query.isNotEmpty(), filter, grid.scrollPosition())
@@ -156,6 +173,7 @@ private fun Library(c: LeafController, all: List<Book>?, grid: LazyGridState, fi
             Column {
                 LayerTopBar("Leaf", gutter, trailing = {
                     LayerIconButton(LayerIcons.Add, "Add books", add)
+                    LayerIconButton(LayerIcons.Link, "Catalogs", catalogs)
                     LayerIconButton(LayerIcons.Settings, "Settings", settings)
                 })
                 PillSearch(filter.query, { update(filter.copy(query = it)) }, "Title, author or tag",
@@ -183,6 +201,7 @@ private fun Library(c: LeafController, all: List<Book>?, grid: LazyGridState, fi
                                 Text("Your library", style = MaterialTheme.typography.headlineSmall)
                                 Text("Bring an EPUB or PDF from Files.", Modifier.padding(vertical = 16.dp))
                                 Button(add) { Text("Open a book") }
+                                TextButton(catalogs) { Text("Browse catalogs") }
                             }
                             else -> { Text("No matching books"); TextButton({ update(Filter()) }) { Text("Clear filters") } }
                         }

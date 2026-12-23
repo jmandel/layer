@@ -4,6 +4,10 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import android.view.KeyEvent
+import android.view.MotionEvent
+import dev.mandel.layer.client.LayerSession
+import dev.mandel.layer.leaf.sync.Mode
+import dev.mandel.layer.leaf.db.collections
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.runtime.*
@@ -16,6 +20,7 @@ import dev.mandel.layer.leaf.ui.Root
 class MainActivity : FragmentActivity() {
     val controller get() = (application as LeafApp).controller
     var incoming by mutableStateOf<List<Uri>>(emptyList())
+    private var session: LayerSession? = null
     var volume: ((Int) -> Unit)? = null
     private val held = mutableSetOf<Int>()
 
@@ -25,6 +30,17 @@ class MainActivity : FragmentActivity() {
         enableEdgeToEdge()
         if (savedInstanceState == null) receive(intent)
         setContent {
+            val mode by controller.sync.mode.collectAsState()
+            DisposableEffect(mode) {
+                if (mode == Mode.Connected) {
+                    session = LayerSession(this@MainActivity, collections) { controller.sync.refresh() }
+                    lifecycle.addObserver(session!!)
+                }
+                onDispose {
+                    session?.let { it.onPause(this@MainActivity); lifecycle.removeObserver(it) }
+                    session = null
+                }
+            }
             val layout by remember { WindowInfoTracker.getOrCreate(this).windowLayoutInfo(this) }
                 .collectAsState(null)
             val fold = layout?.displayFeatures?.filterIsInstance<FoldingFeature>()?.firstOrNull {
@@ -39,6 +55,14 @@ class MainActivity : FragmentActivity() {
         outState.putString("book", controller.opened.value?.item?.id)
         super.onSaveInstanceState(outState)
     }
+
+    override fun onResume() {
+        super.onResume()
+        controller.sync.resume()
+    }
+
+    override fun dispatchTouchEvent(event: MotionEvent): Boolean =
+        super.dispatchTouchEvent(event).also { session?.active() }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
@@ -67,6 +91,7 @@ class MainActivity : FragmentActivity() {
             (key == KeyEvent.KEYCODE_VOLUME_DOWN || key == KeyEvent.KEYCODE_VOLUME_UP)) {
             volume?.let {
                 if (event.repeatCount == 0) {
+                    session?.active()
                     held.add(key)
                     it(if (key == KeyEvent.KEYCODE_VOLUME_DOWN) 1 else -1)
                 }
