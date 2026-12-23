@@ -50,19 +50,23 @@ internal class ImagePress(context: Context) : FrameLayout(context) {
     private var down: Start? = null
     private var hold: Runnable? = null
     private var consumed = false
+    private val probeHold = Runnable {
+        val start = down ?: return@Runnable
+        val matrix = Matrix()
+        transformMatrixToGlobal(matrix)
+        val point = floatArrayOf(start.x, start.y)
+        matrix.mapPoints(point)
+        findImage(this, point, start)
+    }
 
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 clearHold()
                 consumed = false
-                val start = Start(event)
-                down = start
-                val matrix = Matrix()
-                transformMatrixToGlobal(matrix)
-                val point = floatArrayOf(event.x, event.y)
-                matrix.mapPoints(point)
-                findImage(this, point, start)
+                down = Start(event)
+                // Quick taps and swipes never walk the view tree or query the DOM.
+                postDelayed(probeHold, 150)
             }
             MotionEvent.ACTION_MOVE -> down?.let {
                 if (kotlin.math.hypot(event.x - it.x, event.y - it.y) > slop) clearHold()
@@ -113,6 +117,7 @@ internal class ImagePress(context: Context) : FrameLayout(context) {
     }
 
     private fun clearHold() {
+        removeCallbacks(probeHold)
         hold?.let(::removeCallbacks)
         hold = null
         down = null

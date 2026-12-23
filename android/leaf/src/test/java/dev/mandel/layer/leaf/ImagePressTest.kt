@@ -27,10 +27,12 @@ class ImagePressTest {
         val opened = mutableListOf<ImageHit>()
         val overlay = ImagePress(activity).apply { onImage = { opened.add(it) } }
         val touches = mutableListOf<Int>()
+        var probes = 0
         var image = false
         val page = object : WebView(activity) {
             override fun getUrl() = "https://readium/publication/one.xhtml"
             override fun evaluateJavascript(script: String, callback: ValueCallback<String>?) {
+                probes++
                 callback?.onReceiveValue(when {
                     !image -> "null"
                     "if (!false)" in script -> "true"
@@ -61,8 +63,11 @@ class ImagePressTest {
         send(MotionEvent.ACTION_DOWN)
         waitForHold()
         send(MotionEvent.ACTION_UP)
+        assertEquals(1, probes)
         image = true
+        probes = 0
         send(MotionEvent.ACTION_DOWN)
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(100))
         send(MotionEvent.ACTION_UP)
         send(MotionEvent.ACTION_DOWN)
         send(MotionEvent.ACTION_MOVE, 220f)
@@ -70,9 +75,13 @@ class ImagePressTest {
         send(MotionEvent.ACTION_UP)
         assertEquals(3, touches.count { it == MotionEvent.ACTION_UP })
         assertTrue(opened.isEmpty())
+        assertEquals(0, probes)
         send(MotionEvent.ACTION_DOWN)
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(160))
+        assertEquals(1, probes)
         waitForHold()
         send(MotionEvent.ACTION_UP)
+        assertEquals(2, probes)
         assertEquals("map.png", opened.single().source)
         assertEquals(MotionEvent.ACTION_CANCEL, touches.last())
         host.pause().stop().destroy()

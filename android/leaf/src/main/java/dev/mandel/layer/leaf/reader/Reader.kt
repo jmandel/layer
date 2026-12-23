@@ -109,7 +109,7 @@ internal fun PdfLayout.epubCss(vertical: Boolean) = RsProperties(
     ) else emptyMap(),
 )
 
-enum class Viewport { Full, Controls, Panel }
+enum class Viewport { Full, Panel }
 
 @Composable
 fun Reader.PageHost(activity: FragmentActivity, layout: PdfLayout, prefs: EpubPreferences, start: Locator,

@@ -22,6 +22,8 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.PointerInputChange
+import androidx.compose.ui.input.pointer.PointerInputScope
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.ViewCompositionStrategy
@@ -29,6 +31,7 @@ import androidx.compose.ui.unit.dp
 import dev.mandel.layer.design.LayerTheme
 import dev.mandel.layer.leaf.core.Passage
 import dev.mandel.layer.leaf.core.Spreads
+import dev.mandel.layer.leaf.core.pageTurn
 import dev.mandel.layer.leaf.core.selectWords
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -106,6 +109,29 @@ class PdfPages(private val engine: PdfEngine, initial: Int, layout: PdfLayout) :
     }
 }
 
+// Edge turns and menu taps act on release. A second center tap restores the
+// previous chrome state and toggles zoom without delaying the first tap.
+internal suspend fun PointerInputScope.pdfTaps(
+    tap: (Offset) -> Boolean,
+    doubleTap: () -> Unit,
+) {
+    var previous: PointerInputChange? = null
+    awaitEachGesture {
+        val down = awaitFirstDown()
+        down.consume()
+        val last = previous
+        previous = null
+        val up = waitForUpOrCancellation() ?: return@awaitEachGesture
+        up.consume()
+        if (!tap(up.position)) return@awaitEachGesture
+        if (last != null && down.uptimeMillis - last.uptimeMillis in
+            viewConfiguration.doubleTapMinTimeMillis..viewConfiguration.doubleTapTimeoutMillis &&
+            (up.position - last.position).getDistance() <= 4 * viewConfiguration.touchSlop) {
+            doubleTap()
+        } else previous = up
+    }
+}
+
 private suspend fun <T> background(block: () -> T) = withContext(Dispatchers.IO) { runCatching(block).getOrNull() }
 
 @Composable private fun Page(engine: PdfEngine, index: Int, layout: PdfLayout, active: Boolean, focus: () -> Unit) {
@@ -152,18 +178,23 @@ private suspend fun <T> background(block: () -> T) = withContext(Dispatchers.IO)
             .graphicsLayer { scaleX = zoom; scaleY = zoom; translationX = pan.x; translationY = pan.y }
             .transformable(transform, canPan = { zoom > 1f })
             .pointerInput(active, boxes) {
-                detectTapGestures(onDoubleTap = {
+                pdfTaps(tap = { point ->
+                    focus()
+                    val x = (point.x * bitmap.width / size.width).toInt()
+                    val y = (point.y * bitmap.height / size.height).toInt()
+                    val hit = boxes.firstOrNull { (rect, ink) -> ink.id != null && rect.contains(x,y) }
+                    if (hit != null) {
+                        engine.activate(hit.second.id!!)
+                        return@pdfTaps false
+                    }
+                    val count = if (layout.paired) 2 else 1
+                    val fraction = if (zoom > 1f) .5f else (point.x / size.width + index % count) / count
+                    engine.tap(fraction)
+                    pageTurn(fraction, rtl = false) == 0
+                }, doubleTap = {
                     zoom = if (zoom > 1f) 1f else 2f
                     pan = Offset.Zero
-                }) {
-                    focus()
-                    val x = (it.x * bitmap.width / size.width).toInt()
-                    val y = (it.y * bitmap.height / size.height).toInt()
-                    val hit = boxes.firstOrNull { (rect, ink) -> ink.id != null && rect.contains(x,y) }
-                    if (hit != null) engine.activate(hit.second.id!!)
-                    else if (zoom > 1f) engine.tap(.5f)
-                    else engine.tap((it.x / size.width + index % (if (layout.paired) 2 else 1)) / (if (layout.paired) 2 else 1))
-                }
+                })
             }
             .pointerInput(active) {
                 var first = Offset.Zero

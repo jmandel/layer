@@ -3,7 +3,14 @@ package dev.mandel.layer.leaf
 import android.content.Intent
 import android.net.Uri
 import android.view.KeyEvent
+import android.view.View
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsNotDisplayed
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
+import androidx.compose.ui.test.onNodeWithContentDescription
+import dev.mandel.layer.leaf.core.Book
+import dev.mandel.layer.leaf.reader.Books
+import dev.mandel.layer.leaf.reader.reader
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.job
 import kotlinx.coroutines.runBlocking
@@ -19,6 +26,42 @@ import org.robolectric.annotation.Config
 @Config(sdk = [35])
 class ActivityTest {
     @get:Rule val ui = createEmptyComposeRule()
+
+    @Test fun togglingReaderChromeKeepsNavigatorAndPageBounds() {
+        val host = Robolectric.buildActivity(MainActivity::class.java).setup()
+        val activity = host.get()
+        host.windowFocusChanged(true)
+        val controller = activity.controller
+        val book = Book("river", "The River", "Nell", "epub", 0L, true, false, emptySet(), emptyList())
+        val reader = runBlocking { Books(activity).open(epub(activity.cacheDir)).reader() }
+        controller.opened.value = Open(book, reader, emptyMap())
+        ui.waitForIdle()
+        fun fragment() = checkNotNull(activity.supportFragmentManager.findFragmentByTag("reader"))
+        fun bounds() = activity.findViewById<View>(R.id.navigator).run {
+            val xy = IntArray(2)
+            getLocationInWindow(xy)
+            listOf(xy[0], xy[1], width, height)
+        }
+        val original = fragment()
+        val page = original.requireView()
+        val initial = bounds()
+        assertTrue(page.width > 0 && page.height > 0)
+        repeat(2) {
+            ui.runOnIdle { reader.tap(.5f) }
+            val menu = ui.onNodeWithContentDescription("Add bookmark")
+            if (it == 0) menu.assertIsDisplayed() else menu.assertIsNotDisplayed()
+            ui.runOnIdle {
+                assertSame(original, fragment())
+                assertSame(page, fragment().requireView())
+                assertEquals(initial, bounds())
+            }
+        }
+        host.pause().stop().destroy()
+        ui.waitForIdle()
+        runBlocking { controller.io.coroutineContext.job.cancelAndJoin() }
+        reader.book.close()
+        controller.db.close()
+    }
 
     @Test fun reviewOnlyContentStreamsAndConsumePairedKeys() {
         val uri = Uri.parse("content://books/one")

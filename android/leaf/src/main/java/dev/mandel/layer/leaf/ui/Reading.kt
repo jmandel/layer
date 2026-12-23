@@ -19,6 +19,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.style.TextOverflow
@@ -28,7 +29,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.window.layout.FoldingFeature
 import androidx.core.view.WindowCompat
-import androidx.compose.ui.layout.onSizeChanged
 import dev.mandel.layer.design.*
 import dev.mandel.layer.leaf.*
 import dev.mandel.layer.leaf.R
@@ -206,7 +206,6 @@ private fun ReadingSurface(activity: MainActivity, c: LeafController, current: O
         if (stay) {
             val accepted = if (r.userNavigation) loc else preview?.locator ?: loc
             r.place = accepted
-            r.relocate(accepted)
             c.save(current, accepted)
         } else origin?.let(r::relocate)
         r.userNavigation = false
@@ -233,7 +232,7 @@ private fun ReadingSurface(activity: MainActivity, c: LeafController, current: O
         r.markTapped = { id -> entries.find { it.mark?.id == id }?.let { show(Panel.Mark, it) } }
         r.selected = { position, range -> show(Panel.Mark, Target(position, range)) }
     }
-    DisposableEffect(panel, look.volume, touch, r.chrome, origin) {
+    DisposableEffect(panel, look.volume, touch, look.volume && r.chrome, origin) {
         activity.volume = if (look.volume && !touch && panel == null && !r.chrome && origin == null) r::turn else null
         activity.keyboard = if (panel == null && origin == null) r::turn else null
         onDispose { activity.volume = null; activity.keyboard = null }
@@ -279,23 +278,14 @@ private fun ReadingSurface(activity: MainActivity, c: LeafController, current: O
         }
         val paired = plan.spread && !tools
         val arrangement = PdfLayout(paired, look.width, plan.gap)
-        val chrome = (r.chrome || touch || preview != null) && panel == null
-        var topBar by remember { mutableStateOf(64.dp) }
-        var bottomBar by remember { mutableStateOf(112.dp) }
-        val topInset = if (chrome) topBar else 0.dp
-        val bottomInset = if (chrome) bottomBar else 0.dp
-        val canvasHeight = (pageHeight - topInset - bottomInset).coerceAtLeast(1.dp)
-        LaunchedEffect(arrangement, pageWidth, canvasHeight, look) {
+        // Only a panel or a real layout change can take space from the page.
+        LaunchedEffect(arrangement, pageWidth, pageHeight, look) {
             r.userNavigation = false
         }
         val anchor = preview?.locator ?: chosen?.takeIf { it.mark == null }?.locator ?: r.place
-        val viewport = when {
-            chrome -> Viewport.Controls
-            tools -> Viewport.Panel
-            else -> Viewport.Full
-        }
+        val viewport = if (tools) Viewport.Panel else Viewport.Full
         r.PageHost(activity, arrangement, look.preferences(paired), anchor, viewport,
-            Modifier.absoluteOffset(pageX, topInset).size(pageWidth, canvasHeight)
+            Modifier.absoluteOffset(x = pageX).size(pageWidth, pageHeight).background(Color(look.paper))
             .pointerInput(panel, origin) {
                 awaitPointerEventScope {
                     while (true) {
@@ -311,9 +301,21 @@ private fun ReadingSurface(activity: MainActivity, c: LeafController, current: O
                 awaitPointerEventScope { while (true) awaitPointerEvent().changes.forEach { it.consume() } }
             })
         }
-        if (chrome) {
-            Box(Modifier.absoluteOffset(x = pageX).size(pageWidth, pageHeight)) {
-                Surface(Modifier.align(Alignment.TopCenter).onSizeChanged { topBar = with(density) { it.height.toDp() } }) {
+        // Draw the controls once behind the opaque page during book opening. This
+        // primes HWUI's glyph and shader caches before the first center tap.
+        var opening by remember { mutableStateOf(true) }
+        LaunchedEffect(Unit) { withFrameNanos { opening = false } }
+        if (panel == null) {
+            // Read visibility only during placement. Hidden bars stay measured but
+            // unplaced, so a tap neither recomposes nor resizes the navigator.
+            Box(Modifier.absoluteOffset(x = pageX).size(pageWidth, pageHeight).layout { child, constraints ->
+                val bars = child.measure(constraints)
+                layout(bars.width, bars.height) {
+                    if (r.chrome || touch || preview != null) bars.place(0, 0)
+                    else if (opening) bars.place(0, 0, zIndex = -1f)
+                }
+            }) {
+                Surface(Modifier.align(Alignment.TopCenter).statusBarsPadding()) {
                     LayerTopBar(current.item.title, 16.dp, leadingIcon = LayerIcons.Back, leadingDescription = "Library", onLeadingClick = c::close, trailing = {
                         val place = if (preview != null && r.userNavigation) loc else preview?.locator ?: r.place
                         val saved = entries.any { it.bookmarks(place) }
@@ -325,7 +327,7 @@ private fun ReadingSurface(activity: MainActivity, c: LeafController, current: O
                         )
                     })
                 }
-                Surface(Modifier.align(Alignment.BottomCenter).onSizeChanged { bottomBar = with(density) { it.height.toDp() } }) {
+                Surface(Modifier.align(Alignment.BottomCenter).navigationBarsPadding()) {
                     Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
                         if (origin != null) {
                             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
@@ -344,10 +346,11 @@ private fun ReadingSurface(activity: MainActivity, c: LeafController, current: O
                             Text(if (r.pdf != null) "Page ${index + 1} of ${r.positions.size}"
                                 else "${loc.title ?: "Position ${index + 1}"} · $progress%",
                                 style = MaterialTheme.typography.labelMedium, maxLines = 1)
-                            if (r.positions.size > 1) Slider(scrub ?: page.toFloat(), { scrub = it },
-                                valueRange = 0f..r.positions.lastIndex.toFloat(), onValueChangeFinished = {
-                                    scrub?.let { jump(Target(r.positions[it.toInt()])) }; scrub = null
-                                })
+                            if (r.positions.size > 1) PositionSlider(scrub ?: page.toFloat(),
+                                r.positions.lastIndex, { scrub = it }) {
+                                scrub?.let { jump(Target(r.positions[it.toInt()])) }
+                                scrub = null
+                            }
                             if (!tools) Tools(::tool)
                             if (touch) Row {
                                 TextButton({ r.turn(-1) }) { Text("Previous") }
@@ -395,6 +398,20 @@ private fun ReadingSurface(activity: MainActivity, c: LeafController, current: O
                 external = null
             }) { Text("Open") } })
     }
+}
+
+// Keep Material's input and accessibility behavior. Flat fills avoid compiling
+// a rounded track shader on the first tap over a hardware-accelerated WebView.
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable private fun PositionSlider(value: Float, last: Int, change: (Float) -> Unit, finish: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    Slider(value, change, valueRange = 0f..last.toFloat(), onValueChangeFinished = finish,
+        thumb = { Box(Modifier.size(4.dp, 28.dp).background(colors.primary)) },
+        track = {
+            Box(Modifier.fillMaxWidth().height(4.dp).background(colors.secondaryContainer)) {
+                Box(Modifier.fillMaxWidth(value / last).fillMaxHeight().background(colors.primary))
+            }
+        })
 }
 
 @Composable private fun Tools(show: (Panel) -> Unit) {

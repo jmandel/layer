@@ -2,7 +2,15 @@
 
 package dev.mandel.layer.leaf
 
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.test.*
+import androidx.compose.ui.test.junit4.createComposeRule
+import dev.mandel.layer.leaf.reader.pdfTaps
 import kotlinx.coroutines.runBlocking
+import org.junit.Rule
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -25,6 +33,28 @@ import java.io.File
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35])
 class PdfContractTest {
+    @get:Rule val ui = createComposeRule()
+
+    @Test fun pdfTapsActOnReleaseAndOnlyCenterPairsZoom() {
+        var taps = 0
+        var zooms = 0
+        ui.setContent {
+            Box(Modifier.fillMaxSize().pointerInput(Unit) {
+                pdfTaps(tap = { taps++; it.x > size.width * .3f }, doubleTap = { zooms++ })
+            })
+        }
+        ui.mainClock.autoAdvance = false
+        val page = ui.onRoot()
+        page.performTouchInput { click() }
+        assertEquals(1, taps)
+        page.performTouchInput { advanceEventTime(100); click() }
+        assertEquals(2, taps)
+        assertEquals(1, zooms)
+        page.performTouchInput { doubleClick(centerLeft) }
+        assertEquals(4, taps)
+        assertEquals(1, zooms)
+    }
+
     @Test fun pageNumbersStartAtOne() {
         val app = RuntimeEnvironment.getApplication()
         val http = DefaultHttpClient()
