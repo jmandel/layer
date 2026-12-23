@@ -1,6 +1,8 @@
 # Scroll · Identity and rewrite proposal
 
-**Stage 1 · For review** · Branch `scroll` · Reed baseline `d6cdfc6d98`
+**Stage 1 · Approved direction** · Branch `scroll` · Reed baseline `d6cdfc6d98`
+
+**Stage 2** implemented Vellum and the Fold layout in `:scroll`. See [release verification and live screenshots](scroll-live-proofs/README.md) for results and the remaining retirement checks. The proposal below records the baseline and design decisions.
 
 I recommend **A, Vellum on terracotta**, the **single collapsing header** below, and a **feature-by-feature rewrite in one new Android module**. The rolled ends identify Scroll even when Android removes its color. Preserve the current reading width and spend the extra Fold space on the conversation. Put the import and offline tests ahead of UI cutover.
 
