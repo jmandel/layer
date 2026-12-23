@@ -4,7 +4,6 @@ package dev.mandel.layer.leaf.ui
 
 import android.content.ClipData
 import android.content.ClipboardManager
-import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import androidx.activity.compose.BackHandler
@@ -83,15 +82,14 @@ internal data class Look(val palette: Int, val font: String = "Publisher", val s
 @Composable
 private fun rememberLook(c: LeafController): MutableState<Look> {
     val initial = Look(if (isSystemInDarkTheme()) 2 else 0)
-    val state = remember { mutableStateOf(initial) }
-    LaunchedEffect(Unit) {
-        val prefs = withContext(Dispatchers.IO) { c.app.getSharedPreferences("reading", Context.MODE_PRIVATE).also {
-            it.all
-        } }
-        state.value = Look(prefs.getInt("palette", initial.palette), prefs.getString("font", null) ?: "Publisher",
+    val prefs = c.readingPreferences
+    val state = remember {
+        mutableStateOf(Look(prefs.getInt("palette", initial.palette), prefs.getString("font", null) ?: "Publisher",
             prefs.getFloat("size", 1f), prefs.getFloat("margin", 1f), prefs.getFloat("line", publisherLine),
             prefs.getBoolean("single", false), prefs.getBoolean("volume", false), prefs.getBoolean("width", false),
-            prefs.getBoolean("hyphens", false), prefs.getString("alignment", null) ?: "Default")
+            prefs.getBoolean("hyphens", false), prefs.getString("alignment", null) ?: "Default"))
+    }
+    LaunchedEffect(Unit) {
         snapshotFlow { state.value }.collect { look ->
             prefs.edit().putInt("palette", look.palette).putString("font", look.font).putFloat("size", look.size)
                 .putFloat("margin", look.margins).putFloat("line", look.line).putBoolean("single", look.single)
@@ -108,7 +106,7 @@ fun Reading(activity: MainActivity, c: LeafController, current: Open, fold: Fold
     var look by rememberLook(c)
     val hit = current.reader.image
     val dark = look.palette >= 2 || hit != null
-    DisposableEffect(dark) {
+    if (!current.parked) DisposableEffect(dark) {
         val bars = WindowCompat.getInsetsController(activity.window, activity.window.decorView)
         val status = bars.isAppearanceLightStatusBars
         val navigation = bars.isAppearanceLightNavigationBars
@@ -119,10 +117,13 @@ fun Reading(activity: MainActivity, c: LeafController, current: Open, fold: Fold
             bars.isAppearanceLightNavigationBars = navigation
         }
     }
-    Box(Modifier.fillMaxSize()) {
+    Box(Modifier.fillMaxSize().layout { child, constraints ->
+        val page = child.measure(constraints)
+        layout(page.width, page.height) { if (!current.parked) page.place(0, 0) }
+    }) {
         LayerTheme(dark = look.palette >= 2) {
             Surface(Modifier.fillMaxSize(), color = Color(look.paper)) {
-                Box(Modifier.safeDrawingPadding().imePadding()) {
+                Box(Modifier.windowInsetsPadding(WindowInsets.systemBars.union(WindowInsets.displayCutout))) {
                     ReadingSurface(activity, c, current, fold, look) { look = it }
                 }
             }
@@ -159,7 +160,7 @@ private fun ReadingSurface(activity: MainActivity, c: LeafController, current: O
     val others = places.filter { it.writer != c.db.writer && !current.clock.dominates(it.vector) &&
         current.clock != it.vector && it.value != loc.toJSON().toString() }
     var dismissed by remember { mutableStateOf<List<Branch>>(emptyList()) }
-    if (others.isNotEmpty() && dismissed != others && nav != null && origin == null && panel == null) {
+    if (!current.parked && others.isNotEmpty() && dismissed != others && nav != null && origin == null && panel == null) {
         Sheet("Another reading place", { dismissed = others }) {
             Text("Choose a place to continue across devices.")
             for (other in others) {
@@ -217,13 +218,13 @@ private fun ReadingSurface(activity: MainActivity, c: LeafController, current: O
             panel != null -> show(null)
             origin != null -> finishPreview(false)
             r.chrome -> r.chrome = false
-            else -> c.close()
+            else -> c.close(keepPage = true)
         }
     }
-    BackHandler(enabled = r.image == null) { back() }
+    BackHandler(enabled = !current.parked && r.image == null) { back() }
     SideEffect {
         r.moved = {
-            if (origin == null && panel == null && r.userNavigation) {
+            if (!current.parked && origin == null && panel == null && r.userNavigation) {
                 r.place = it
                 c.save(current, it)
             }
@@ -232,16 +233,18 @@ private fun ReadingSurface(activity: MainActivity, c: LeafController, current: O
         r.markTapped = { id -> entries.find { it.mark?.id == id }?.let { show(Panel.Mark, it) } }
         r.selected = { position, range -> show(Panel.Mark, Target(position, range)) }
     }
-    DisposableEffect(panel, look.volume, touch, look.volume && r.chrome, origin) {
+    if (!current.parked) DisposableEffect(panel, look.volume, touch, look.volume && r.chrome, origin) {
         activity.volume = if (look.volume && !touch && panel == null && !r.chrome && origin == null) r::turn else null
         activity.keyboard = if (panel == null && origin == null) r::turn else null
         onDispose { activity.volume = null; activity.keyboard = null }
     }
-    LaunchedEffect(entries, preview, nav, chosen) {
-        val marked = entries.filter { it.mark?.ink in inks.indices && it.quote.isNotBlank() }
+    val marked = remember<List<Target>>(entries) { entries.filter { it.mark?.ink in inks.indices && it.quote.isNotBlank() } }
+    LaunchedEffect(marked, nav) {
         (nav as? DecorableNavigator)?.applyDecorations(marked.map {
             it.decoration(it.mark!!.id, inks[it.mark.ink].second)
         }, "marks")
+    }
+    LaunchedEffect(preview, nav, chosen, marked) {
         val temporary = listOfNotNull(preview?.takeIf { it.quote.isNotBlank() }, chosen?.takeIf { it.mark == null && it.quote.isNotBlank() })
         (nav as? DecorableNavigator)?.applyDecorations(temporary.mapIndexed { i, target ->
             target.decoration("hit$i", inks[0].second)
@@ -271,19 +274,20 @@ private fun ReadingSurface(activity: MainActivity, c: LeafController, current: O
         val right = side && hinge != null && split < maxWidth / 2
         val pageWidth = if (side) ((if (right) maxWidth - split else split) - half).coerceAtLeast(1.dp) else maxWidth
         val pageX = if (right) split + half else 0.dp
+        val overlay = bottom && !plan.table && panel != Panel.Mark && panel != Panel.Margin
         val pageHeight = when {
             plan.table -> (split - half).coerceAtLeast(1.dp)
-            bottom -> maxHeight * .43f
+            bottom && !overlay -> maxHeight * .43f
             else -> maxHeight
         }
         val paired = plan.spread && !tools
         val arrangement = PdfLayout(paired, look.width, plan.gap)
-        // Only a panel or a real layout change can take space from the page.
+        // Folded navigation and appearance sheets float above the page.
         LaunchedEffect(arrangement, pageWidth, pageHeight, look) {
             r.userNavigation = false
         }
         val anchor = preview?.locator ?: chosen?.takeIf { it.mark == null }?.locator ?: r.place
-        val viewport = if (tools) Viewport.Panel else Viewport.Full
+        val viewport = if (tools && !overlay) Viewport.Panel else Viewport.Full
         r.PageHost(activity, arrangement, look.preferences(paired), anchor, viewport,
             Modifier.absoluteOffset(x = pageX).size(pageWidth, pageHeight).background(Color(look.paper))
             .pointerInput(panel, origin) {
@@ -295,7 +299,7 @@ private fun ReadingSurface(activity: MainActivity, c: LeafController, current: O
                     }
                 }
             })
-        if (panel == Panel.Margin || panel == Panel.Mark) {
+        if (overlay || panel == Panel.Margin || panel == Panel.Mark) {
             // Freeze the live anchor while reviewing excerpts or editing the selected passage.
             Box(Modifier.absoluteOffset(x = pageX).size(pageWidth, pageHeight).pointerInput(Unit) {
                 awaitPointerEventScope { while (true) awaitPointerEvent().changes.forEach { it.consume() } }
@@ -316,7 +320,7 @@ private fun ReadingSurface(activity: MainActivity, c: LeafController, current: O
                 }
             }) {
                 Surface(Modifier.align(Alignment.TopCenter).statusBarsPadding()) {
-                    LayerTopBar(current.item.title, 16.dp, leadingIcon = LayerIcons.Back, leadingDescription = "Library", onLeadingClick = c::close, trailing = {
+                    LayerTopBar(current.item.title, 16.dp, leadingIcon = LayerIcons.Back, leadingDescription = "Library", onLeadingClick = { c.close(keepPage = origin == null) }, trailing = {
                         val place = if (preview != null && r.userNavigation) loc else preview?.locator ?: r.place
                         val saved = entries.any { it.bookmarks(place) }
                         LayerIconButton(
@@ -363,9 +367,12 @@ private fun ReadingSurface(activity: MainActivity, c: LeafController, current: O
         }
         if (tools) {
             val x = if (side && !right) split + half else 0.dp
-            val y = if (plan.table) split + half else if (bottom) pageHeight else 0.dp
+            // The keyboard moves only the tools. It must never reflow the WebView.
+            val keyboard = WindowInsets.ime.exclude(WindowInsets.systemBars).getBottom(density)
+            val available = (maxHeight - with(density) { keyboard.toDp() }).coerceAtLeast(1.dp)
+            val y = if (plan.table) split + half else if (bottom) available * .43f else 0.dp
             Surface(Modifier.absoluteOffset(x, y).size((if (right) split - half else maxWidth - x).coerceAtLeast(1.dp),
-                (maxHeight - y).coerceAtLeast(1.dp)), color = MaterialTheme.colorScheme.surfaceContainerLow) {
+                (available - y).coerceAtLeast(1.dp)), color = MaterialTheme.colorScheme.surfaceContainerLow) {
                 Column(Modifier.padding(horizontal = 16.dp)) {
                     val active = panel
                     if (active != null) LayerTopBar(active.name, 0.dp, trailing = {

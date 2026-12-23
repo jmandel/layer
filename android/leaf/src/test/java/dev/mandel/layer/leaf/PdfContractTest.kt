@@ -8,6 +8,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createComposeRule
+import android.graphics.Bitmap
+import dev.mandel.layer.leaf.reader.PdfBitmaps
 import dev.mandel.layer.leaf.reader.pdfTaps
 import kotlinx.coroutines.runBlocking
 import org.junit.Rule
@@ -53,6 +55,21 @@ class PdfContractTest {
         page.performTouchInput { doubleClick(centerLeft) }
         assertEquals(4, taps)
         assertEquals(1, zooms)
+    }
+
+    @Test fun pageCacheKeysByResolutionAndEvictsLeastRecentlyUsed() {
+        var renders = 0
+        val cache = PdfBitmaps(800) { _, _ ->
+            renders++
+            Bitmap.createBitmap(10, 10, Bitmap.Config.ARGB_8888)
+        }
+        val first = cache.load(0, 1600)
+        assertNotSame(first, cache.load(0, 2400))
+        assertSame(first, cache.load(0, 1600))
+        cache.load(1, 1600)
+        assertEquals(3, renders)
+        assertNull(cache.cached(0, 2400))
+        assertSame(first, cache.cached(0, 1600))
     }
 
     @Test fun pageNumbersStartAtOne() {

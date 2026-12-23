@@ -41,6 +41,7 @@ fun Root(activity: MainActivity, c: LeafController, fold: FoldingFeature?, resto
     var catalogs by remember { mutableStateOf(false) }
     val all by c.books.collectAsState()
     val current by c.opened.collectAsState()
+    val reading = current?.parked == false
     val opening by c.opening.collectAsState()
     val transfer by c.transfer.collectAsState()
     val notice by c.notice.collectAsState()
@@ -65,6 +66,12 @@ fun Root(activity: MainActivity, c: LeafController, fold: FoldingFeature?, resto
             if (current == null) all?.find { it.id == restore && it.local }?.let { c.open(it) }
         }
     }
+    LaunchedEffect(all != null) {
+        if (all == null || restore != null || current != null || activity.incoming.isNotEmpty()) return@LaunchedEffect
+        delay(450)
+        if (activity.hasWindowFocus() && !catalogs && !settings && filter == Filter() &&
+            !grid.isScrollInProgress && transfer == null) c.prepareRecent()
+    }
     LaunchedEffect(notice) {
         val item = notice ?: return@LaunchedEffect
         val result = host.showSnackbar(item.message, if (item.undo != null) "Undo" else null, duration = SnackbarDuration.Short)
@@ -72,12 +79,19 @@ fun Root(activity: MainActivity, c: LeafController, fold: FoldingFeature?, resto
         c.notice.compareAndSet(item, null)
     }
     Surface(Modifier.fillMaxSize()) {
-        Box(if (current == null) Modifier.safeDrawingPadding().imePadding() else Modifier.fillMaxSize()) {
-            val open = current
-            if (open != null) {
-                key(open) { Reading(activity, c, open, fold) }
-            } else {
-                Column {
+        Box(Modifier.fillMaxSize()) {
+            current?.let { open ->
+                key(open) {
+                    Reading(activity, c, open, fold)
+                    // Keep one live EPUB for quick round trips to Library.
+                    if (open.parked) LaunchedEffect(Unit) {
+                        delay(60_000)
+                        c.releaseParked()
+                    }
+                }
+            }
+            if (!reading) {
+                Column(Modifier.fillMaxSize().safeDrawingPadding().imePadding()) {
                     transfer?.let { t ->
                         Row(Modifier.padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
                             Text(t.name + "  " + "%.1f MB".format(t.bytes / 1048576.0), Modifier.weight(1f), maxLines = 1)
@@ -92,7 +106,7 @@ fun Root(activity: MainActivity, c: LeafController, fold: FoldingFeature?, resto
                 }
                 opening?.let { book ->
                     BackHandler { c.close() }
-                    Surface(Modifier.fillMaxSize()) {
+                    Surface(Modifier.fillMaxSize().safeDrawingPadding()) {
                         Column(Modifier.padding(32.dp), horizontalAlignment = Alignment.CenterHorizontally,
                             verticalArrangement = Arrangement.Center) {
                             Cover(c, book, Modifier.width(116.dp))
@@ -258,7 +272,7 @@ private fun Library(c: LeafController, all: List<Book>?, grid: LazyGridState, fi
     }
     Box(modifier.aspectRatio(2f / 3f).clip(RoundedCornerShape(8.dp))
         .background(MaterialTheme.colorScheme.surfaceContainerHigh), contentAlignment = Alignment.Center) {
-        image?.let { Image(it.asImageBitmap(), null, Modifier.fillMaxSize(), contentScale = ContentScale.Fit) }
+        image?.let { Image(remember(it) { it.asImageBitmap() }, null, Modifier.fillMaxSize(), contentScale = ContentScale.Fit) }
             ?: Text(book.title, Modifier.padding(12.dp), style = MaterialTheme.typography.titleMedium, maxLines = 5)
     }
 }

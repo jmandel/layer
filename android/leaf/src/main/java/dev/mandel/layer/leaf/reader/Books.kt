@@ -5,6 +5,7 @@ package dev.mandel.layer.leaf.reader
 import android.content.Context
 import android.graphics.Bitmap
 import android.os.ParcelFileDescriptor
+import android.util.LruCache
 import io.legere.pdfiumandroid.PdfPage
 import io.legere.pdfiumandroid.PdfiumCore
 import io.legere.pdfiumandroid.api.Bookmark
@@ -27,6 +28,7 @@ import org.readium.r2.shared.util.http.DefaultHttpClient
 import org.readium.r2.shared.util.mediatype.MediaType
 import org.readium.r2.shared.util.pdf.PdfDocument
 import org.readium.r2.shared.util.pdf.PdfDocumentFactory
+import org.readium.r2.shared.util.resource.InMemoryResource
 import org.readium.r2.shared.util.resource.Resource
 import org.readium.r2.shared.util.resource.map
 import org.readium.r2.streamer.PublicationOpener
@@ -53,12 +55,19 @@ class Books(context: Context) {
                 if (pdf.document == null) {
                     val types = (manifest.readingOrder + manifest.resources)
                         .associate { it.url().removeFragment() to it.mediaType }
-                    container = LocalContent(container, types)
+                    // Position estimates use archive lengths, even when ZIP metadata is
+                    // missing. Only rendered/extracted content needs the transformed length.
+                    val archive = container
+                    servicesBuilder.positionsServiceFactory?.let { factory ->
+                        servicesBuilder.positionsServiceFactory = {
+                            factory(Publication.Service.Context(it.manifest, archive, it.services))
+                        }
+                    }
+                    container = LocalContent(archive, types)
                 }
             }).getOrNull() ?: error("Unreadable publication")
             require(!book.isRestricted && book.readingOrder.isNotEmpty())
             require(book.conformsTo(if (pdf.document == null) Publication.Profile.EPUB else Publication.Profile.PDF))
-            book.positionsByReadingOrder()
             OpenBook(book, pdf.document)
         } catch (e: Throwable) {
             book?.close() ?: asset.close()
@@ -69,11 +78,16 @@ class Books(context: Context) {
 }
 
 // Render and extract from the same offline document. Readium injects its own scripts afterwards.
-private class LocalContent(
+internal class LocalContent(
     private val source: Container<Resource>,
     private val types: Map<Url, MediaType?>,
 ) : Container<Resource> by source {
+    private val pages = object : LruCache<Url, ByteArray>(6 * 1024 * 1024) {
+        override fun sizeOf(key: Url, value: ByteArray) = value.size
+    }
+
     override fun get(url: Url): Resource? {
+        pages[url]?.let { return InMemoryResource(it) }
         val resource = source[url] ?: return null
         val type = types[url.removeQuery().removeFragment()]
         val ext = url.toString().substringBefore('?').substringBefore('#').substringAfterLast('.').lowercase()
@@ -100,7 +114,9 @@ private class LocalContent(
                 )
             }
             val root = doc.selectFirst("html") ?: return@map Try.failure(ReadError.Decoding(IllegalArgumentException()))
-            Try.success(root.outerHtml().toByteArray())
+            val page = root.outerHtml().toByteArray()
+            if (page.size <= pages.maxSize()) pages.put(url, page)
+            Try.success(page)
         }
     }
 }

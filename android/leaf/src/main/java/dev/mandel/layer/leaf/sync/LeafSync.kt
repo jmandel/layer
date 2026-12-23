@@ -83,7 +83,7 @@ class Exchange(private val db: LeafDb, private val gateway: Gateway) {
                 val row = reconcile(old, Key(coll, id), remote, id in removed)
                 if (row != old) pending.add(old to row)
             }
-            for (chunk in pending.chunked(128)) db.write {
+            for (chunk in pending.chunked(128)) db.write(collection = coll) {
                 for ((old, row) in chunk) {
                     if (db.get(row.key) != old) continue
                     if (row.removed && old?.dirty == true && !old.removed) {
@@ -100,7 +100,7 @@ class Exchange(private val db: LeafDb, private val gateway: Gateway) {
             fun flush() {
                 if (batch.isEmpty() || !active()) return
                 gateway.send(batch)
-                db.write {
+                db.write(notify = false) {
                     for (sent in revisions) {
                         val current = db.get(sent.key) ?: continue
                         val base = if (sent.removed) mapOf("_deleted" to "1") else sent.fields

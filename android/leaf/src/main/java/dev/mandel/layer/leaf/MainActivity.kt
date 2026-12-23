@@ -52,8 +52,14 @@ class MainActivity : FragmentActivity() {
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
-        outState.putString("book", controller.opened.value?.item?.id)
+        outState.putString("book", controller.opened.value?.takeUnless { it.parked }?.item?.id)
         super.onSaveInstanceState(outState)
+    }
+
+    override fun onStop() {
+        controller.flushPlace()
+        controller.releaseParked()
+        super.onStop()
     }
 
     override fun onResume() {

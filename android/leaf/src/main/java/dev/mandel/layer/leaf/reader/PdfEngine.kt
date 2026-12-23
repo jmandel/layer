@@ -2,7 +2,9 @@
 
 package dev.mandel.layer.leaf.reader
 
+import android.graphics.Bitmap
 import android.graphics.Rect
+import android.util.LruCache
 import android.os.Bundle
 import android.view.LayoutInflater
 import android.view.ViewGroup
@@ -55,7 +57,26 @@ class PdfEditor(override var preferences: PdfLayout) : PreferencesEditor<PdfLayo
 
 data class Ink(val range: Passage, val color: Int, val id: String?)
 
+// Charge at least a sixth of the budget for small pages, and actual bytes
+// for large ones. Evicted bitmaps may still be on screen, so never recycle them.
+internal class PdfBitmaps(
+    private val limit: Int = minOf(Runtime.getRuntime().maxMemory() / 4, 64L * 1024 * 1024).toInt(),
+    private val render: (Int, Int) -> Bitmap,
+) {
+    private val pages = object : LruCache<Pair<Int, Int>, Bitmap>(limit) {
+        override fun sizeOf(key: Pair<Int, Int>, value: Bitmap) =
+            maxOf(value.allocationByteCount, limit / 6)
+    }
+
+    fun cached(index: Int, size: Int) = pages[index to size]
+
+    // Single-flight on IO only. A visible page can join an in-flight prefetch.
+    @Synchronized fun load(index: Int, size: Int) = cached(index, size)
+        ?: render(index, size).also { pages.put(index to size, it) }
+}
+
 class PdfEngine(val file: PdfFile) : PdfEngineProvider<PdfLayout, PdfLayout, PdfEditor> {
+    internal val bitmaps = PdfBitmaps(render = file::render)
     var marks by mutableStateOf(listOf<Ink>())
     var select: (Passage) -> Unit = {}
     var activate: (String) -> Unit = {}
@@ -137,15 +158,29 @@ private suspend fun <T> background(block: () -> T) = withContext(Dispatchers.IO)
 @Composable private fun Page(engine: PdfEngine, index: Int, layout: PdfLayout, active: Boolean, focus: () -> Unit) {
     val file = engine.file
     val scope = rememberCoroutineScope()
-    var failed by remember { mutableStateOf(false) }
-    val image by produceState<android.graphics.Bitmap?>(null, index) {
-        value = background { file.render(index, if (layout.paired) 1600 else 2400) }
+    val pixels = if (layout.paired) 1600 else 2400
+    val cache = engine.bitmaps
+    var failed by remember(index, pixels) { mutableStateOf(false) }
+    val image by produceState(remember(index, pixels) { cache.cached(index, pixels) }, index, pixels) {
+        if (value == null) value = background { cache.load(index, pixels) }
         failed = value == null
     }
     if (failed) { Text("Couldn’t display page ${index + 1}"); return }
     val bitmap = image ?: return
-    val marks = engine.marks.filter { it.range.page == index }
-    val boxes by produceState(emptyList<Pair<Rect, Ink>>(), marks) {
+    LaunchedEffect(bitmap, active) {
+        if (!active) return@LaunchedEffect
+        val step = if (layout.paired) 2 else 1
+        for (next in listOf(index + step, index - step)) {
+            if (next in 0 until file.pageCount && cache.cached(next, pixels) == null)
+                background { cache.load(next, pixels) }
+        }
+    }
+    val marks = remember(engine.marks, index) { engine.marks.filter { it.range.page == index } }
+    val boxes by produceState(emptyList<Pair<Rect, Ink>>(), marks, bitmap) {
+        if (marks.isEmpty()) {
+            value = emptyList()
+            return@produceState
+        }
         value = background {
             file.page(index) { page ->
                 page.openTextPage().use { text ->
@@ -174,7 +209,7 @@ private suspend fun <T> background(block: () -> T) = withContext(Dispatchers.IO)
             val y = constraints.maxHeight * (zoom * minOf(1f, constraints.maxWidth.toFloat() / constraints.maxHeight / ratio) - 1).coerceAtLeast(0f) / 2
             pan = Offset((pan.x + offset.x).coerceIn(-x, x), (pan.y + offset.y).coerceIn(-y, y))
         }
-        Image(bitmap.asImageBitmap(), "Page ${index + 1}", Modifier.aspectRatio(ratio)
+        Image(remember(bitmap) { bitmap.asImageBitmap() }, "Page ${index + 1}", Modifier.aspectRatio(ratio)
             .graphicsLayer { scaleX = zoom; scaleY = zoom; translationX = pan.x; translationY = pan.y }
             .transformable(transform, canPan = { zoom > 1f })
             .pointerInput(active, boxes) {

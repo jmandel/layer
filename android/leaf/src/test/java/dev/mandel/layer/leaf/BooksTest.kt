@@ -3,6 +3,11 @@
 package dev.mandel.layer.leaf
 
 import dev.mandel.layer.leaf.reader.Books
+import dev.mandel.layer.leaf.reader.LocalContent
+import org.readium.r2.shared.util.Url
+import org.readium.r2.shared.util.data.Container
+import org.readium.r2.shared.util.resource.InMemoryResource
+import org.readium.r2.shared.util.resource.Resource
 import dev.mandel.layer.leaf.reader.reader
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
@@ -51,6 +56,27 @@ internal fun epub(dir: File, firstBody: String? = null) = File(dir, "test.epub")
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35])
 class BooksTest {
+    @Test fun transformedPagesAreCachedWithinOnePublication() = runBlocking {
+        val href = Url("chapter.xhtml")!!
+        var opens = 0
+        val source = object : Container<Resource> {
+            override val entries = setOf(href)
+            override fun get(url: Url): Resource {
+                opens++
+                return InMemoryResource("<html><head/><body><p>$opens</p></body></html>".toByteArray())
+            }
+            override fun close() {}
+        }
+        val content = LocalContent(source, emptyMap())
+        val page = content[href]!!.read().getOrNull()!!
+        assertTrue(page.decodeToString().contains("Content-Security-Policy"))
+        val again = content[href]!!
+        assertEquals(page.size.toLong(), again.length().getOrNull())
+        assertArrayEquals(page.copyOfRange(1, 20), again.read(1L..19L).getOrNull())
+        assertEquals(1, opens)
+        assertFalse(page.contentEquals(LocalContent(source, emptyMap())[href]!!.read().getOrNull()!!))
+    }
+
     @Test fun onlyStandaloneCoversSpanPagedColumns() {
         val app = RuntimeEnvironment.getApplication()
         val cover = """<img class="cover" src="images/map.svg"/>"""

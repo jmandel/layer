@@ -4,6 +4,8 @@ import android.content.Intent
 import android.net.Uri
 import android.view.KeyEvent
 import android.view.View
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotDisplayed
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
@@ -56,11 +58,60 @@ class ActivityTest {
                 assertEquals(initial, bounds())
             }
         }
+        for (tool in listOf("Contents", "Search", "Aa")) {
+            ui.runOnIdle { reader.tap(.5f) }
+            ui.onNodeWithText(tool).performClick()
+            ui.onNodeWithContentDescription("Close").assertIsDisplayed()
+            ui.runOnIdle {
+                assertSame(original, fragment())
+                assertEquals(initial, bounds())
+            }
+            ui.onNodeWithContentDescription("Close").performClick()
+        }
+        ui.runOnIdle { controller.close(keepPage = true) }
+        ui.runOnIdle { controller.open(book) }
+        ui.runOnIdle {
+            assertSame(original, fragment())
+            assertEquals(initial, bounds())
+            assertFalse(controller.opened.value!!.parked)
+        }
         host.pause().stop().destroy()
         ui.waitForIdle()
         runBlocking { controller.io.coroutineContext.job.cancelAndJoin() }
         reader.book.close()
         controller.db.close()
+    }
+
+    @Test fun turnsCoalesceAndFlushWithoutInvalidatingLibraryOrMarks() {
+        val host = Robolectric.buildActivity(MainActivity::class.java).setup()
+        val activity = host.get()
+        val controller = activity.controller
+        val db = controller.db
+        val book = Book("river", "River", "", "epub", 0L, true, false, emptySet(), emptyList())
+        val reader = runBlocking { Books(activity).open(epub(activity.cacheDir)).reader() }
+        val open = Open(book, reader, emptyMap())
+        val before = db.changes.value
+        val library = db.libraryChanges.value
+        val marks = db.markChanges.value
+        for (loc in reader.positions) controller.save(open, loc)
+        assertEquals(before, db.changes.value)
+        runBlocking { controller.flushPlace()!!.join() }
+        assertNull(controller.flushPlace())
+        assertEquals(before + 1, db.changes.value)
+        assertEquals(library, db.libraryChanges.value)
+        assertEquals(marks, db.markChanges.value)
+        assertEquals(1L, open.clock[db.writer])
+        val state = db.rows(dev.mandel.layer.leaf.db.POSITION).single().fields.getValue("state")
+        assertEquals(reader.positions.last().toJSON().toString(), org.json.JSONObject(state).getString("value"))
+        controller.save(open, reader.positions.first())
+        host.pause().stop()
+        runBlocking { controller.edit { }.join() }
+        assertEquals(2L, open.clock[db.writer])
+        host.destroy()
+        ui.waitForIdle()
+        runBlocking { controller.io.coroutineContext.job.cancelAndJoin() }
+        reader.book.close()
+        db.close()
     }
 
     @Test fun reviewOnlyContentStreamsAndConsumePairedKeys() {

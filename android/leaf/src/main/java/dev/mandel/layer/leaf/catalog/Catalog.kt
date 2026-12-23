@@ -79,7 +79,7 @@ class Catalog(private val c: LeafController) {
     fun save(source: Source, connection: Connection, share: Boolean) {
         PrivateCache.write(file(source.id), JSONObject().put("url", connection.url).put("user", connection.user)
             .put("password", connection.password).toString().toByteArray())
-        if (source.id !in defaults.map { it.id }) c.db.write {
+        if (source.id !in defaults.map { it.id }) c.db.write(collection = CATALOG) {
             c.db.change(Key(CATALOG, source.id), mapOf("name" to source.name, "origin" to connection.origin,
                 "endpoint" to if (share && publicUrl(connection.url)) connection.url else ""))
         }

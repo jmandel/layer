@@ -57,9 +57,16 @@ class Reader(val book: OpenBook, val positions: List<Locator>, initial: Locator?
     fun relocate(target: Locator) {
         userNavigation = false
         location = target
-        // Readium 3.1.1 go() can call loadLocator on a detached ViewPager page.
-        // Start an EPUB jump on a fresh pager, including Return and search Next.
-        if (pdf == null) jumpId++ else navigator?.go(target)
+        val nav = navigator ?: return
+        // Readium 3.1.1 can access a detached child viewLifecycleOwner during
+        // a cover-to-chapter jump. Only replace the pager if it rejected the jump.
+        val moved = try {
+            nav.go(target)
+        } catch (e: IllegalStateException) {
+            if (nav !is EpubNavigatorFragment) throw e
+            false
+        }
+        if (!moved) jumpId++
     }
 
     fun turn(delta: Int) {
@@ -193,7 +200,11 @@ fun Reader.PageHost(activity: FragmentActivity, layout: PdfLayout, prefs: EpubPr
         }
     }
     val nav = navigator
+    // Both factories already receive the initial settings.
+    var applied by remember(nav) { mutableStateOf(prefs to layout) }
     LaunchedEffect(nav, prefs, layout) {
+        if (applied == (prefs to layout)) return@LaunchedEffect
+        applied = prefs to layout
         userNavigation = false
         (nav as? EpubNavigatorFragment)?.submitPreferences(prefs)
         @Suppress("UNCHECKED_CAST")

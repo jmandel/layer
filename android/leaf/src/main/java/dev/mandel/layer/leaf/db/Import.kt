@@ -17,8 +17,7 @@ import org.readium.r2.shared.publication.services.coverFitting
 
 data class Transfer(val name: String, val bytes: Long = 0, val total: Long = -1)
 
-class Importer(private val app: Context, private val db: LeafDb) {
-    private val books = Books(app)
+class Importer(private val app: Context, private val db: LeafDb, private val books: Books = Books(app)) {
 
     suspend fun fromUri(uri: Uri, expected: String?, progress: (Transfer) -> Unit): String {
         require(uri.scheme == "content")

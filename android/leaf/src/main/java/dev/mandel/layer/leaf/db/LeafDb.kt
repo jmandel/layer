@@ -34,6 +34,8 @@ fun branch(writer: String, raw: String): Branch? = runCatching {
 class LeafDb(context: Context) : SQLiteOpenHelper(context, "leaf.db", null, 1) {
     val dir = File(context.filesDir, "books")
     val changes = MutableStateFlow(0L)
+    val libraryChanges = MutableStateFlow(0L)
+    val markChanges = MutableStateFlow(0L)
     val writer by lazy {
         val prefs = context.getSharedPreferences("identity", Context.MODE_PRIVATE)
         prefs.getString("writer", null) ?: UUID.randomUUID().toString().also {
@@ -56,13 +58,15 @@ class LeafDb(context: Context) : SQLiteOpenHelper(context, "leaf.db", null, 1) {
     }
     override fun onUpgrade(db: SQLiteDatabase, old: Int, new: Int) = error("Unsupported Leaf database version")
 
-    // Reconcile interrupted renames and local removals before publishing availability.
+    // Library metadata can paint immediately. Refresh it if a stale copy disappeared.
     fun reconcileCopies() = write(notify = false) {
         val known = mutableSetOf<String>()
         rawQuery("SELECT book FROM copy", null).use {
             while (it.moveToNext()) known.add(it.getString(0))
         }
+        var missing = false
         for (id in known) if (!file(id).isFile) {
+            missing = true
             delete("copy", "book=?", arrayOf(id))
             delete("block", "book=?", arrayOf(id))
             cover(id).delete()
@@ -74,16 +78,23 @@ class LeafDb(context: Context) : SQLiteOpenHelper(context, "leaf.db", null, 1) {
             if (item.name.matches(orphan) && item.name.removeSuffix(".jpg") !in known) item.delete()
         }
         execSQL("DELETE FROM block WHERE book NOT IN (SELECT book FROM copy)")
-    }
+        missing
+    }.also { if (it) libraryChanges.update { n -> n + 1 } }
 
     fun file(id: String) = File(dir, id.also { require(it.matches(Regex("[0-9a-f]{64}"))) })
     fun cover(id: String) = File(dir, file(id).name + ".jpg")
 
-    fun <T> write(notify: Boolean = true, block: SQLiteDatabase.() -> T): T {
+    fun <T> write(notify: Boolean = true, collection: String? = BOOK, block: SQLiteDatabase.() -> T): T {
         val db = writableDatabase
         db.beginTransactionNonExclusive()
         val result = try { db.block().also { db.setTransactionSuccessful() } } finally { db.endTransaction() }
-        if (notify) changes.update { it + 1 }
+        if (notify) {
+            when (collection) {
+                BOOK, MEMBER, POSITION -> libraryChanges.update { it + 1 }
+                MARK -> markChanges.update { it + 1 }
+            }
+            changes.update { it + 1 }
+        }
         return result
     }
 
@@ -150,7 +161,8 @@ class LeafDb(context: Context) : SQLiteOpenHelper(context, "leaf.db", null, 1) {
         }
     }
 
-    fun savePlace(book: String, place: Branch) = write {
+    // Local progress wakes the outbox. The controller refreshes Recents on close.
+    fun savePlace(book: String, place: Branch) = write(collection = null) {
         change(Key(POSITION, "$book~$writer"), mapOf("book" to book, "state" to place.encode()), delay = 2000)
     }
 
@@ -167,7 +179,7 @@ class LeafDb(context: Context) : SQLiteOpenHelper(context, "leaf.db", null, 1) {
             heads(notes, writer))
     }.sortedWith(compareBy({ it.unit }, { it.passage?.start ?: 0 }))
 
-    fun saveMark(mark: Mark, note: String, resolve: Boolean = false, originalInk: Int? = null) = write {
+    fun saveMark(mark: Mark, note: String, resolve: Boolean = false, originalInk: Int? = null) = write(collection = MARK) {
         val key = Key(MARK, mark.id)
         val old = get(key)
         val anchor = JSONObject().put("unit", mark.unit).put("locator", mark.locator).put("quote", mark.quote)
