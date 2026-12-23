@@ -4,20 +4,20 @@ import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import dev.mandel.layer.scroll.model.BlueskySession
-import org.json.JSONObject
 import java.io.File
 import java.security.KeyStore
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
+import org.json.JSONObject
 
 /**
  * Stores Bluesky ATProto session tokens encrypted at rest under a non-exportable
  * Android Keystore AES-256-GCM key (per-device, never synced to Layer).
  */
 class SessionStore(context: Context) {
-    private val file = File(context.filesDir, "bsky_session.enc")
+    private val file by lazy { File(context.filesDir, "bsky_session.enc") }
 
     @Synchronized
     fun load(): BlueskySession? {

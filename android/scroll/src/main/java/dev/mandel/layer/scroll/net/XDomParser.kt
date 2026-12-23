@@ -10,8 +10,8 @@ import dev.mandel.layer.scroll.model.Post
 import dev.mandel.layer.scroll.model.QuotePost
 import dev.mandel.layer.scroll.model.Span
 import dev.mandel.layer.scroll.model.SpanKind
-import org.json.JSONObject
 import java.time.Instant
+import org.json.JSONObject
 
 data class XDomBatch(
     val posts: List<Post>,

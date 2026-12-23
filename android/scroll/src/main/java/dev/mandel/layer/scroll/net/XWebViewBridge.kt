@@ -53,6 +53,7 @@ class XWebViewBridge(
     private val routeWebView get() = route.value
     private val existingRoute get() = if (route.isInitialized()) route.value else null
 
+    private var started = false
     private var homeLoadedOnce = false
     private var overlayVisible = false
     private var showingRouteInOverlay = false
@@ -176,7 +177,7 @@ class XWebViewBridge(
                     // X's first HomeTimeline GraphQL fetch delivers ~25-35 tweets immediately;
                     // jump to bottom once right after so Page 2 (~60 total) is ready before you scroll.
                     mainHandler.postDelayed({
-                        if (!routeActive && hasSessionCookie()) {
+                        if (started && !routeActive && hasSessionCookie()) {
                             pumpHomeMore(manual = false, targetNew = 15, maxSteps = 4)
                         }
                     }, 700L)
@@ -231,7 +232,6 @@ class XWebViewBridge(
         routeActive = false
         showingRouteInOverlay = false
         existingRoute?.stopLoading()
-        existingRoute?.loadUrl("about:blank")
         existingRoute?.onPause()
         existingRoute?.visibility = View.INVISIBLE
         homeWebView.visibility = View.VISIBLE
@@ -349,7 +349,7 @@ class XWebViewBridge(
     }
 
     fun ensureLoadedIfSignedIn() {
-        if (!homeLoadedOnce && hasSessionCookie()) {
+        if (!homeLoadedOnce) {
             refreshHome()
         }
     }
@@ -365,6 +365,7 @@ class XWebViewBridge(
     }
 
     fun onStart() {
+        started = true
         if (routeActive) {
             routeWebView.onResume()
             routeWebView.resumeTimers()
@@ -376,6 +377,7 @@ class XWebViewBridge(
     }
 
     fun onStop() {
+        started = false
         stopPump(notify = true)
         mainHandler.removeCallbacks(idlePauseHomeRunnable)
         homeWebView.onPause()

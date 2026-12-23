@@ -28,11 +28,19 @@ internal class DetailStore(
     private val x: XStore,
 ) {
     private var profileJob: Job? = null
+    private var threadJob: Job? = null
+
     fun openThread(post: Post, openXRoute: ((String) -> Int)? = null) {
-        // Seed Frame 0 immediately from the cached post (UX_MANIFESTO.md §2).
+        threadJob?.cancel()
+        // Show locally available replies immediately, including when a session is offline.
+        val nearby = repo.posts.value
+        val direct = nearby.filter { it.network == post.network && it.parentId == post.nativeId }
+        val parent = post.parentId?.let { id -> nearby.find { it.network == post.network && it.nativeId == id } }
         _thread.value = ThreadState(
             focusKey = post.postKey,
             focus = post,
+            parents = listOfNotNull(parent),
+            replies = direct,
             loading = when (post.network) {
                 Network.BLUESKY -> _bskySession.value != null
                 Network.X -> x.xState.value != XBridgeState.SIGNED_OUT
@@ -53,7 +61,8 @@ internal class DetailStore(
     fun refreshOpenBlueskyThread(target: Post) {
         if (target.network != Network.BLUESKY || _bskySession.value == null) return
         val focusKey = _thread.value?.focusKey ?: target.postKey
-        scope.launch {
+        threadJob?.cancel()
+        threadJob = scope.launch {
             try {
                 val parsed = bsky.getPostThread(target.nativeId)
                 if (_thread.value?.focusKey == focusKey) {
@@ -66,6 +75,7 @@ internal class DetailStore(
                     )
                 }
             } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
                 if (_thread.value?.focusKey == focusKey) {
                     _thread.value = _thread.value?.copy(loading = false, error = "Couldn't load thread")
                 }
@@ -74,6 +84,7 @@ internal class DetailStore(
     }
 
     fun closeThread(onCloseXRoute: (() -> Unit)? = null) {
+        threadJob?.cancel()
         val wasX = _thread.value?.focus?.network == Network.X
         _thread.value = null
         if (wasX && _profile.value?.profile?.network != Network.X) {

@@ -11,6 +11,7 @@ import dev.mandel.layer.design.LayerIcons
 import dev.mandel.layer.scroll.R
 
 object ScrollIcons {
+    @DrawableRes val Check = R.drawable.ic_scroll_check
     @DrawableRes val Back = LayerIcons.Back
     @DrawableRes val Close = LayerIcons.Close
     @DrawableRes val Refresh = LayerIcons.Refresh

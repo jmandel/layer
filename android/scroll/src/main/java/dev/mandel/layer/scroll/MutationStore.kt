@@ -8,6 +8,7 @@ import dev.mandel.layer.scroll.model.Post
 import dev.mandel.layer.scroll.model.ProfileState
 import dev.mandel.layer.scroll.model.ThreadState
 import dev.mandel.layer.scroll.net.BlueskyClient
+import java.util.Collections
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -15,7 +16,6 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.util.Collections
 
 internal class MutationStore(
     private val scope: CoroutineScope,

@@ -6,19 +6,19 @@ import android.graphics.BitmapFactory
 import android.util.LruCache
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.withContext
-import okhttp3.OkHttpClient
-import okhttp3.Request
 import java.io.File
 import java.security.MessageDigest
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import okhttp3.Call
+import okhttp3.Request
 
 /** Lightweight memory + disk image cache for avatars and post media (no extra deps). */
 class ImageCache(
     context: Context,
-    private val http: OkHttpClient,
+    private val http: Call.Factory,
 ) {
     private val dir by lazy { File(context.cacheDir, "scroll_img").apply { mkdirs() } }
     private val locks = Array(32) { kotlinx.coroutines.sync.Mutex() }

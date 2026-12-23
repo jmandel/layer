@@ -11,9 +11,9 @@ import dev.mandel.layer.scroll.model.QuotePost
 import dev.mandel.layer.scroll.model.Span
 import dev.mandel.layer.scroll.model.SpanKind
 import dev.mandel.layer.scroll.model.Viewer
+import java.time.Instant
 import org.json.JSONArray
 import org.json.JSONObject
-import java.time.Instant
 
 data class TimelinePage(
     val posts: List<Post>,

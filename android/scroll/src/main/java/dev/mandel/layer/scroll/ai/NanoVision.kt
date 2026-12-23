@@ -14,6 +14,7 @@ import com.google.mlkit.genai.prompt.GenerativeModel
 import com.google.mlkit.genai.prompt.ImagePart
 import com.google.mlkit.genai.prompt.TextPart
 import com.google.mlkit.genai.prompt.generateContentRequest
+import dev.mandel.layer.scroll.ai.ImageReaderEngine.Companion.buildExplainPrompt
 import dev.mandel.layer.scroll.ui.ImageCache
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.channelFlow
@@ -21,8 +22,6 @@ import kotlinx.coroutines.guava.await
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.tasks.await
-
-import dev.mandel.layer.scroll.ai.ImageReaderEngine.Companion.buildExplainPrompt
 
 internal class NanoVision(private val images: ImageCache) {
     private val TAG = "NanoVision"

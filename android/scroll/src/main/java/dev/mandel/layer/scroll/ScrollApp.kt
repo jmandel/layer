@@ -8,41 +8,32 @@ import dev.mandel.layer.scroll.net.BlueskyClient
 import dev.mandel.layer.scroll.net.SessionStore
 import dev.mandel.layer.scroll.sync.ScrollLayerSync
 import dev.mandel.layer.scroll.ui.ImageCache
-import okhttp3.OkHttpClient
 import java.util.concurrent.TimeUnit
+import okhttp3.OkHttpClient
 
 class ScrollApp : Application() {
-    lateinit var http: OkHttpClient
-        private set
-    lateinit var repo: ScrollRepository
-        private set
-    lateinit var bsky: BlueskyClient
-        private set
-    lateinit var layerSync: ScrollLayerSync
-        private set
     lateinit var images: ImageCache
-        private set
-    lateinit var layerInference: LayerInference
-        private set
-    lateinit var imageReader: ImageReaderEngine
         private set
     internal lateinit var controller: ScrollController
         private set
 
     override fun onCreate() {
         super.onCreate()
-        http = OkHttpClient.Builder()
-            .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(20, TimeUnit.SECONDS)
-            .writeTimeout(20, TimeUnit.SECONDS)
-            .build()
-        repo = ScrollRepository(this)
-        bsky = BlueskyClient(http, SessionStore(this))
-        layerSync = ScrollLayerSync(this, repo)
-        images = ImageCache(this, http)
-        layerInference = LayerInference(this)
-        imageReader = ImageReaderEngine(this, images, layerInference)
-        controller = ScrollController(repo, bsky, layerSync, imageReader)
+        // The first network call runs on IO. Keep TLS initialization off the cold launch path.
+        val client by lazy {
+            OkHttpClient.Builder()
+                .connectTimeout(15, TimeUnit.SECONDS)
+                .readTimeout(20, TimeUnit.SECONDS)
+                .writeTimeout(20, TimeUnit.SECONDS)
+                .build()
+        }
+        val calls = okhttp3.Call.Factory { request -> client.newCall(request) }
+        val repo = ScrollRepository(this)
+        val bsky = BlueskyClient(calls, SessionStore(this))
+        val sync = ScrollLayerSync(this, repo)
+        images = ImageCache(this, calls)
+        val reader = ImageReaderEngine(this, images, LayerInference(this))
+        controller = ScrollController(repo, bsky, sync, reader)
         controller.start()
     }
 }

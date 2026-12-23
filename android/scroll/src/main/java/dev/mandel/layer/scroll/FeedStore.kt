@@ -7,6 +7,7 @@ import dev.mandel.layer.scroll.model.Network
 import dev.mandel.layer.scroll.model.Post
 import dev.mandel.layer.scroll.net.BlueskyClient
 import dev.mandel.layer.scroll.net.SessionStore
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -18,7 +19,6 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.util.concurrent.ConcurrentHashMap
 
 internal class FeedStore(
     private val scope: CoroutineScope,

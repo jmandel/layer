@@ -3,19 +3,19 @@ package dev.mandel.layer.scroll.net
 import dev.mandel.layer.scroll.model.AuthorProfile
 import dev.mandel.layer.scroll.model.BlueskySession
 import dev.mandel.layer.scroll.model.Post
+import java.io.IOException
+import java.time.Instant
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import okhttp3.Call
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
-import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.IOException
-import java.time.Instant
 
 /**
  * Official ATProto XRPC client for Bluesky (`com.atproto.*` and `app.bsky.*`).
@@ -23,13 +23,13 @@ import java.time.Instant
  * pagination, threads, and optimistic Like/Repost/Reply writes.
  */
 class BlueskyClient internal constructor(
-    private val http: OkHttpClient,
+    private val http: Call.Factory,
     private val loadSession: () -> BlueskySession?,
     private val saveSession: (BlueskySession) -> Unit,
     private val clearSession: () -> Unit,
 ) {
     constructor(
-        http: OkHttpClient,
+        http: Call.Factory,
         store: SessionStore,
     ) : this(
         http = http,
@@ -75,6 +75,7 @@ class BlueskyClient internal constructor(
             session
         }
 
+    @Synchronized
     fun logout() {
         cachedSession = null
         clearSession()
@@ -171,8 +172,8 @@ class BlueskyClient internal constructor(
     suspend fun reply(parent: Post, text: String): String {
         val parentCid = parent.viewer?.cid?.takeIf { it.isNotBlank() } ?: throw IOException("Missing parent CID")
         val hasRoot = !parent.rootId.isNullOrBlank() && !parent.rootCid.isNullOrBlank()
-        val rootUri = if (hasRoot) parent.rootId!! else parent.nativeId
-        val rootCid = if (hasRoot) parent.rootCid!! else parentCid
+        val rootUri = if (hasRoot) parent.rootId else parent.nativeId
+        val rootCid = if (hasRoot) parent.rootCid else parentCid
         val trimmed = text.trim()
         val session = requireSession()
         val facets = detectOutboundFacets(trimmed)
@@ -274,11 +275,12 @@ class BlueskyClient internal constructor(
             accessJwt = obj.getString("accessJwt"),
             refreshJwt = obj.getString("refreshJwt"),
         )
-        // Re-check logout after network call before persisting.
-        if (cachedSession !== stale) throw IOException("Signed out")
-        saveSession(next)
-        cachedSession = next
-        next
+        synchronized(this) {
+            if (cachedSession !== stale) throw IOException("Signed out")
+            saveSession(next)
+            cachedSession = next
+            next
+        }
     }
 
     private suspend fun response(request: Request): okhttp3.Response =

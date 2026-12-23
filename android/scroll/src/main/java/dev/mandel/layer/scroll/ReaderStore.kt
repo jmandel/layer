@@ -2,9 +2,12 @@ package dev.mandel.layer.scroll
 
 import dev.mandel.layer.client.inference.Capabilities
 import dev.mandel.layer.client.inference.Profile
+import dev.mandel.layer.scroll.ModelPolicy.GEMINI_NANO_PROFILE_ID
+import dev.mandel.layer.scroll.ModelPolicy.resolveAiRoute
 import dev.mandel.layer.scroll.ai.AiDescribeState
 import dev.mandel.layer.scroll.ai.ImageReaderEngine
 import dev.mandel.layer.scroll.db.ScrollRepository
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -15,10 +18,6 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import java.util.concurrent.ConcurrentHashMap
-
-import dev.mandel.layer.scroll.ModelPolicy.GEMINI_NANO_PROFILE_ID
-import dev.mandel.layer.scroll.ModelPolicy.resolveAiRoute
 
 internal interface AiReaderBackend {
     suspend fun transcribeUrl(imageUrl: String): Result<String>

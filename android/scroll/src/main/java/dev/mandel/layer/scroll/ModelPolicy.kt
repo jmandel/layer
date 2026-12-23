@@ -1,10 +1,9 @@
 package dev.mandel.layer.scroll
 
-import dev.mandel.layer.client.inference.Capabilities
-import dev.mandel.layer.client.inference.Profile
-
 import dev.mandel.layer.client.inference.Availability
+import dev.mandel.layer.client.inference.Capabilities
 import dev.mandel.layer.client.inference.InputModality
+import dev.mandel.layer.client.inference.Profile
 
 internal object ModelPolicy {
     const val GEMINI_NANO_PROFILE_ID = "builtin:gemini-nano"
