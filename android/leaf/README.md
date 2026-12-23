@@ -69,6 +69,12 @@ Use an isolated device only after coordinating access. Test the minified builds 
    each column, zoom and pan to all edges, then close by long press and by Back. Check that the
    same text remains visible, and that short link taps, swipes and text selection still work.
    Test external links and confirm publisher scripts and remote resources stay blocked.
+   For the illustrated EPUB check, use `Childhoods-Pocket.epub` with **Reset layout** first.
+   A saved Start alignment enables Readium's advanced settings. Check the centered cover,
+   stanza spacing in *The Voice of Spring* and both columns of *Nursery Rhymes* in Paper,
+   Sepia and Dark. In Pictures, hold the wolf, pinch and pan, then dismiss. Compare the
+   reading area before and after dismissal, excluding system bars. A short tap on the same
+   image should open *Little Red Riding-Hood*.
 3. Exercise native page rendering, first and last spreads, rotation, zoom, text selection,
    rectangles and reattachment. Verify search preview, Return, Read here and volume controls.
 4. Put a unique future sentence immediately after a selection and on the facing page. Verify the
