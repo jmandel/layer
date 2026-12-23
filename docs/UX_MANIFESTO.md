@@ -423,11 +423,19 @@ thumb.
   bars ate ~160–220 dp of vertical viewport on folded screens while scrolling
   through Reed and Pods, turning reading into peeking through a mail slot.
 
-- [ ] **Scroll-away headers & search**: connect top app bars, search boxes, and
-      filter strips to a `NestedScrollConnection` (`CollapsingChrome`) that
-      translates them smoothly off screen 1:1 on downward scroll and brings them
-      back immediately on upward scroll (never pinning 100+ dp of static top
-      chrome over scrolling content).
+- [ ] Choose one pattern from [Top Chrome & Header Grammar](VISUAL_LANGUAGE.md#top-chrome--header-grammar).
+      Searchable homes open into search. Streams put their filters on the
+      title row. Long details give Back and the title back on the first
+      upward scroll. Never stack a vanity title above a search field.
+- [ ] Use `:design`'s `ScrollAwayScaffold` for each pane. Apply
+      `statusBarsPadding()` once above it on a stationary opaque surface.
+      Pass the measured height as top content padding. Keep the rails at
+      16 dp inside each half of the open Fold and 24 dp on standalone
+      medium screens. No app-local copies of the scroll connection.
+- [ ] Keep chrome visible with touch exploration or when the content fits.
+      Reveal it immediately on return to the top. Let partial drags settle
+      in 160 ms with system motion scaling. Streaming output and programmatic
+      jumps to the newest message must never hide the header.
 - [ ] **Stay pinned when actively typing**: while a search field is focused or
       non-empty, keep the search chrome visible so the user never loses their
       query mid-edit; resume scroll-away as soon as search is dismissed.

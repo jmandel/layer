@@ -47,7 +47,7 @@ import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
 
 /**
- * Unified 64 dp TopAppBar aligning 24 dp icons cleanly with the 16/24 dp content rails
+ * Unified 56–64 dp TopAppBar aligning 24 dp icons cleanly with the 16/24 dp content rails
  * while keeping interactive icon buttons at 48 × 48 dp.
  */
 @Composable

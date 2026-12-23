@@ -1,11 +1,10 @@
 # Layer visual language & iconography
 
-One family of quiet, fast, personal instruments across every app in this repo:
-**Layer**, **Codes**, **Pass**, **Pods**, **Nightstand**, and **DingDong**.
+One family of quiet, fast, personal instruments across every app in this repo.
 [DESIGN.md](../DESIGN.md) defines the cryptographic and sync guarantees;
 [UX_MANIFESTO.md](UX_MANIFESTO.md) defines the interaction promises; this
 document defines the visual grammar, custom vector iconography, adaptive
-launcher family, and zero-bloat packaging that make all six apps feel unmistakably
+launcher family, and zero-bloat packaging that make the apps feel unmistakably
 sibling-crafted on a Pixel Fold (360 dp cover / 673 dp unfolded) and Pixel
 Material You.
 
@@ -138,6 +137,54 @@ Size by available window width (`maxWidth >= 600.dp` = Medium), never by device 
 | Minimum interactive target | `48 × 48 dp` | `48 × 48 dp` |
 
 Per-app unfolded behavior: **Codes** stays a centered single column (`maxWidth = 560 dp`) so TOTP digits keep predictable vertical scan alignment; **DingDong** centers controls (`maxWidth = 480 dp`); **Pass** and **Layer** use two-pane list/detail layouts when width and height allow; **Pods** splits exactly 50/50 at `>= 664 dp` with a `1 dp` `outlineVariant` hinge line (shows | episodes, then episodes | episode), keeps cover-screen `12/16 dp` rails inside each `~336 dp` half, docks the player under the right half only, and marks the open row with `secondaryContainer`; **Nightstand** recalculates clock size and drift bounds.
+
+### Top Chrome & Header Grammar
+
+Choose **one header per pane** by the task the owner opens it to do. These
+patterns are the standard for new and updated screens. Older screens can
+still have extra rows. Follow [§13 of the UX manifesto](UX_MANIFESTO.md#13-content-first-scrolling-chrome-headers-and-search-scroll-away)
+for scrolling behavior.
+
+**Pattern A — Search-first Home** (Codes, Pass, Pods, Leaf, Helm). Open a
+searchable collection directly into a `56 dp` `PillSearch` with a `28 dp`
+radius, `surfaceContainerHigh`, and `bodyLarge` input and placeholder. Give
+the pill the remaining width, with `8 dp` above and below. Use one or two
+trailing `48 × 48 dp` `LayerIconButton` targets. Keep persistent actions
+such as More beside the pill. Inside it, Clear replaces any trailing action
+while typing. **Never put a vanity app-name bar above or in place of search.**
+
+**Pattern B — Stream / Filter Home** (Scroll). When switching sources is
+the primary task, use a single `56 dp` row. A compact, one-line `titleLarge`
+heading returns to the top on tap and refreshes at the top. Fit a source
+or filter strip with `labelMedium` labels and `48 dp` targets plus one or two
+trailing actions on the same line. Move excess actions into More.
+
+**Pattern C — Detail / Conversation / Secondary** (Helm ChatPane and What
+Helm knows, Scroll Thread and Profile, Layer Trash and Access). Use
+`LayerTopBar` with `LayerIcons.Back`, an ellipsized one-line `titleLarge`
+heading, optional `bodySmall` subtitle in `onSurfaceVariant`, and trailing
+actions. Choose `56 dp` for dense conversations and readers or `64 dp` for
+roomier secondary screens. Heights are minima so larger type can fit.
+
+**Shared rules for all three patterns**
+
+- Align the pill, text rows and composer to the same rails. Use `16 dp` on
+  compact screens and **inside each half** of an unfolded 50/50 split,
+  with no extra outer gutter. Use `24 dp` on a standalone medium pane
+  (`>= 600 dp`). Inset the outside edge of a `48 dp` button by
+  `gutter - 12 dp` so the `24 dp` glyph lands on the rail.
+- Apply `statusBarsPadding()` once on an opaque, stationary parent above
+  the moving surface. Keep each pane clipped below the clock and icons.
+  Never translate the status inset with the header or let rows show through.
+- Use [`:design`'s `ScrollAwayScaffold`](../android/design/src/main/java/dev/mandel/layer/design/ScrollAwayChrome.kt)
+  for homes and long details. Pass the body's scroll state and use the
+  measured `top` as its `contentPadding`. The header tracks actual movement
+  1:1 both ways and starts returning on the first reverse scroll. Never
+  stack static headers, animate list padding or copy a nested scroll
+  connection into an app.
+- Pass `pinned = focused || query.isNotEmpty()` for search. Touch exploration,
+  a list that fits and a return to the top keep the header visible automatically.
+  Keep streaming auto-follow steady and the composer outside the scaffold.
 
 ### Shape grammar
 
@@ -381,10 +428,8 @@ android/design/
       LayerTheme.kt                 # Dynamic API 31+ / static #506682 fallback + MaterialTheme + tokens
       LayerTokens.kt                # space, shape, icon sizes, touch minimum, screenGutter(width)
       LayerIcons.kt                 # @DrawableRes semantic catalog (pl_*.xml)
-      components/
-        Hairline.kt                 # Draw-only 2 dp Ambient & 3 dp Timed hairline
-        PillSearch.kt               # 56 dp / 28 dp-radius search pill
-        TwoLineRow.kt               # 60 dp min-height row + 48 dp art + trailing slot
+      LayerChrome.kt                # PillSearch, LayerTopBar, LayerIconButton and progress hairlines
+      ScrollAwayChrome.kt           # ScrollAwayState and ScrollAwayScaffold
     res/
       drawable/
         pl_*.xml                    # 25 canonical 24x24 UI vectors + 6 canonical 108x108 launcher marks
@@ -422,6 +467,7 @@ android/design/
 
 ## 9. Review checklist
 
+- [ ] Each pane uses one [canonical header](#top-chrome--header-grammar). Check both scroll directions, search, TalkBack and the status inset.
 - [ ] No emoji or Unicode dingbats used as UI icons anywhere (`Text(...)` or XML).
 - [ ] Every clickable icon/chip/pill has a `>= 48 dp` interactive target even when visual chrome is smaller.
 - [ ] `primary` is used for user action/active progress, `secondaryContainer` for selected segments/chips and calm counts, and `tertiary` for automatic/ambient state.
