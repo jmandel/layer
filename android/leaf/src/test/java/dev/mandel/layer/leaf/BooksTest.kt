@@ -18,7 +18,7 @@ import java.io.File
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
-internal fun epub(dir: File) = File(dir, "test.epub").apply {
+internal fun epub(dir: File, firstBody: String? = null) = File(dir, "test.epub").apply {
     ZipOutputStream(outputStream()).use { out ->
         fun add(path: String, data: String) {
             out.putNextEntry(ZipEntry(path))
@@ -38,10 +38,12 @@ internal fun epub(dir: File) = File(dir, "test.epub").apply {
         add("images/map.svg", """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 200">
             <rect width="400" height="200" fill="blue"/></svg>""")
         for (chapter in listOf("one", "two")) {
+            val body = if (chapter == "one" && firstBody != null) firstBody else
+                """<p>Nell took the <em>key</em> in $chapter.</p><p hidden="">Invisible</p>"""
             add("$chapter.xhtml", """<?xml version="1.0" encoding="utf-8"?>
                 <!DOCTYPE html><html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">
                 <head><title>$chapter</title><meta charset="utf-8"/><script>alert(1)</script></head>
-                <body><p>Nell took the <em>key</em> in $chapter.</p><p hidden="">Invisible</p></body></html>""")
+                <body>$body</body></html>""")
         }
     }
 }
@@ -49,6 +51,23 @@ internal fun epub(dir: File) = File(dir, "test.epub").apply {
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35])
 class BooksTest {
+    @Test fun onlyStandaloneCoversSpanPagedColumns() {
+        val app = RuntimeEnvironment.getApplication()
+        val cover = """<img class="cover" src="images/map.svg"/>"""
+        runBlocking {
+            suspend fun document(body: String) = Books(app).open(epub(app.cacheDir, body)).use { book ->
+                val resource = book.publication.get(book.publication.readingOrder.first())!!
+                try { resource.read().getOrNull()!!.decodeToString() } finally { resource.close() }
+            }
+            val page = document(cover)
+            assertTrue(page.contains("readium-paged-on"))
+            assertEquals(1, Regex("column-span: all").findAll(page).count())
+            assertFalse(document("$cover<p>Chapter one</p>").contains("column-span"))
+            assertFalse(document("A caption$cover").contains("column-span"))
+            assertFalse(document(cover.replace("cover", "tail")).contains("column-span"))
+        }
+    }
+
     @Test fun offlineTransformPreservesWellFormedXhtml() {
         val app = RuntimeEnvironment.getApplication()
         runBlocking {

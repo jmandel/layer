@@ -89,6 +89,16 @@ private class LocalContent(
             doc.head().prependElement("meta").attr("http-equiv", "Content-Security-Policy")
                 .attr("content", "default-src 'none'; img-src 'self' data:; font-src 'self' data:; " +
                     "style-src 'self' 'unsafe-inline'; script-src https://readium/assets/readium/scripts/; base-uri 'none'")
+            // A standalone cover has no facing text. Span the spread without changing
+            // the navigator's column count or the layout of fixed pages and chapters.
+            val body = doc.selectFirst("body")
+            if (body != null && body.childrenSize() == 1 && body.child(0).`is`("img.cover") && body.ownText().isBlank()) {
+                doc.head().select("style[data-leaf-cover]").remove()
+                doc.head().appendElement("style").attr("data-leaf-cover", "").appendText(
+                    ":root[style*=readium-paged-on] body { column-span: all; height: 100vh; " +
+                        "display: flex; align-items: center; justify-content: center }"
+                )
+            }
             val root = doc.selectFirst("html") ?: return@map Try.failure(ReadError.Decoding(IllegalArgumentException()))
             Try.success(root.outerHtml().toByteArray())
         }

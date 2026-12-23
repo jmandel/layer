@@ -48,25 +48,36 @@ import org.readium.r2.shared.publication.Locator
 import org.readium.r2.shared.publication.epub.EpubLayout
 import org.readium.r2.shared.publication.presentation.presentation
 
-private data class Look(val palette: Int, val font: String = "Publisher", val size: Float = 1f,
-    val margins: Float = 1f, val line: Float = 1.4f, val single: Boolean = false,
+private const val publisherLine = 1.4f
+
+internal data class Look(val palette: Int, val font: String = "Publisher", val size: Float = 1f,
+    val margins: Float = 1f, val line: Float = publisherLine, val single: Boolean = false,
     val volume: Boolean = false, val width: Boolean = false, val hyphens: Boolean = false,
     val alignment: String = "Default") {
     val paper get() = listOf(0xfffdfbf6, 0xfff4e6cb, 0xff1b1d20, 0xff000000)[palette].toInt()
-    fun preferences(paired: Boolean) = EpubPreferences(
-        columnCount = if (paired) ColumnCount.TWO else ColumnCount.ONE,
-        spread = if (paired) Spread.ALWAYS else Spread.NEVER,
-        fontFamily = when (font) { "Serif" -> FontFamily.SERIF; "Sans" -> FontFamily.SANS_SERIF; else -> null },
-        textAlign = when (alignment) {
+    fun preferences(paired: Boolean): EpubPreferences {
+        val family = when (font) {
+            "Serif" -> FontFamily.SERIF
+            "Sans" -> FontFamily.SANS_SERIF
+            else -> null
+        }
+        val align = when (alignment) {
             "Start" -> TextAlign.START
             "Justify" -> TextAlign.JUSTIFY
-            else -> if (paired) TextAlign.START else null
-        },
-        fontSize = size.toDouble(), pageMargins = margins.toDouble(), lineHeight = line.toDouble(),
-        publisherStyles = false, hyphens = hyphens, scroll = false,
-        theme = when (palette) { 0 -> Theme.LIGHT; 1 -> Theme.SEPIA; else -> Theme.DARK },
-        backgroundColor = InkColor(paper), textColor = InkColor(if (palette >= 2) 0xffdddcd9.toInt() else 0xff28251f.toInt()),
-    )
+            else -> null
+        }
+        val height = line.takeUnless { it == publisherLine }?.toDouble()
+        return EpubPreferences(
+            columnCount = if (paired) ColumnCount.TWO else ColumnCount.ONE,
+            spread = if (paired) Spread.ALWAYS else Spread.NEVER,
+            publisherStyles = family == null && align == null && height == null && !hyphens,
+            fontFamily = family, textAlign = align, lineHeight = height, hyphens = hyphens.takeIf { it },
+            fontSize = size.toDouble(), pageMargins = margins.toDouble(), scroll = false,
+            theme = when (palette) { 0 -> Theme.LIGHT; 1 -> Theme.SEPIA; else -> Theme.DARK },
+            backgroundColor = InkColor(paper),
+            textColor = InkColor(if (palette >= 2) 0xffdddcd9.toInt() else 0xff28251f.toInt()),
+        )
+    }
 }
 
 @Composable
@@ -78,7 +89,7 @@ private fun rememberLook(c: LeafController): MutableState<Look> {
             it.all
         } }
         state.value = Look(prefs.getInt("palette", initial.palette), prefs.getString("font", null) ?: "Publisher",
-            prefs.getFloat("size", 1f), prefs.getFloat("margin", 1f), prefs.getFloat("line", 1.4f),
+            prefs.getFloat("size", 1f), prefs.getFloat("margin", 1f), prefs.getFloat("line", publisherLine),
             prefs.getBoolean("single", false), prefs.getBoolean("volume", false), prefs.getBoolean("width", false),
             prefs.getBoolean("hyphens", false), prefs.getString("alignment", null) ?: "Default")
         snapshotFlow { state.value }.collect { look ->
@@ -421,8 +432,8 @@ private fun ReadingSurface(activity: MainActivity, c: LeafController, current: O
             Options("Typeface", listOf("Publisher", "Serif", "Sans"), look.font) { update(look.copy(font = it)) }
             Text("Size · ${(look.size * 100).toInt()}%")
             Slider(look.size, { update(look.copy(size = it)) }, valueRange = .75f..2.25f)
-            Text("Line height · %.1f".format(look.line))
-            Slider(look.line, { update(look.copy(line = it)) }, valueRange = 1f..2f)
+            Text(if (look.line == publisherLine) "Line height · Publisher" else "Line height · %.1f".format(look.line))
+            Slider(look.line, { update(look.copy(line = it)) }, valueRange = 1f..2f, steps = 9)
             Text("Margins · %.1f".format(look.margins))
             Slider(look.margins, { update(look.copy(margins = it)) }, valueRange = .5f..2f)
             Options("Alignment", listOf("Default", "Start", "Justify"), look.alignment.replace("Auto", "Default")) { update(look.copy(alignment = it)) }

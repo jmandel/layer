@@ -29,6 +29,10 @@ to the same name, a book can import successfully but fail to open. The script co
   locator. Readium 3.1.1 can otherwise load a locator on a page whose view has been destroyed.
   The PDF adapter renders bounded page bitmaps, with native text rectangles and Compose zoom.
   PDF search scans pages incrementally. EPUB search uses the publication service.
+- EPUB typography defaults to the publisher. Changing the palette, size, margins or spread
+  preserves it. Choosing a typeface, line height, alignment or hyphenation enables Readium's
+  advanced settings. Reset layout restores the defaults. A standalone `img.cover` spans
+  both columns in paged mode.
 - Hold an EPUB image to view it across the window. Pinch or double-tap to zoom, drag to pan,
   and hold again or use Back to close. The reader stays mounted. Only image resources in the
   local publication, inline SVG and image data URIs are eligible. AndroidSVG has no external

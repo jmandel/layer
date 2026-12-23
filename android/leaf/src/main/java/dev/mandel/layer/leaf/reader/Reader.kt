@@ -99,6 +99,16 @@ private class SelectionMenu(val selected: (ActionMode) -> Unit) : ActionMode.Cal
     override fun onDestroyActionMode(mode: ActionMode) {}
 }
 
+internal fun PdfLayout.epubCss(vertical: Boolean) = RsProperties(
+    // Readium scrolls in exact viewport widths. A CSS column gap adds
+    // that many pixels of drift per turn. Pad each column instead.
+    pageGutter = Length.Px(if (paired) maxOf(22.0, gap / 2.0) else 20.0),
+    // The stock CSS user-setting media query excludes portrait at 673 dp.
+    overrides = if (paired && !vertical) mapOf(
+        "column-count" to "2", "--RS__colWidth" to "auto",
+    ) else emptyMap(),
+)
+
 enum class Viewport { Full, Controls, Panel }
 
 @Composable
@@ -140,15 +150,7 @@ fun Reader.PageHost(activity: FragmentActivity, layout: PdfLayout, prefs: EpubPr
         } else {
             val config = EpubNavigatorFragment.Configuration(
                 shouldApplyInsetsPadding = false,
-                readiumCssRsProperties = RsProperties(
-                    // Readium scrolls in exact viewport widths. A CSS column gap adds
-                    // that many pixels of drift per turn. Pad each column instead.
-                    pageGutter = Length.Px(if (paired) maxOf(22.0, layout.gap / 2.0) else 20.0),
-                    // The stock CSS user-setting media query excludes portrait at 673 dp.
-                    overrides = if (paired && prefs.verticalText != true) mapOf(
-                        "column-count" to "2", "--RS__colWidth" to "auto",
-                    ) else emptyMap(),
-                ),
+                readiumCssRsProperties = layout.epubCss(prefs.verticalText == true),
                 selectionActionModeCallback = SelectionMenu { mode ->
                     scope.launch {
                         val epub = navigator as? EpubNavigatorFragment ?: return@launch
