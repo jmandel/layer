@@ -1,17 +1,22 @@
 package dev.mandel.layer.helm
 
 import android.annotation.SuppressLint
+import android.app.Activity
 import android.graphics.Matrix
 import android.graphics.SurfaceTexture
+import android.os.ParcelFileDescriptor
 import android.view.MotionEvent
 import android.view.Surface
 import android.view.TextureView
+import android.view.WindowInsetsController
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateIntAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.Orientation
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.draggable
 import androidx.compose.foundation.gestures.rememberDraggableState
 import androidx.compose.foundation.layout.Arrangement
@@ -19,20 +24,41 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.layout.requiredSize
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.union
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextField
+import androidx.compose.material3.TextFieldColors
+import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableLongState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -41,34 +67,37 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import dev.mandel.layer.design.LayerIconButton
 import dev.mandel.layer.design.LayerIcons
+import java.util.concurrent.Executors
+import kotlin.math.roundToInt
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.Dispatchers
-import androidx.compose.ui.text.input.TextFieldValue
-import androidx.compose.ui.text.input.ImeAction
-import androidx.compose.ui.text.TextRange
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.runtime.MutableLongState
-import androidx.compose.material3.TextFieldDefaults
-import androidx.compose.material3.TextField
-import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.foundation.text.KeyboardActions
-import java.util.concurrent.Executors
+import org.json.JSONArray
 
 private val mirrorIo = Executors.newSingleThreadExecutor()
 
@@ -140,6 +169,7 @@ fun DrivenScreen(screen: Int, shape: Shape, modifier: Modifier = Modifier, use: 
     }
     LaunchedEffect(touchedAt) {
         if (touchedAt == 0L) return@LaunchedEffect
+        agent.setDriving(screen, true) // typing counts too
         delay(HAND_BACK_MS)
         agent.setDriving(screen, false)
     }
@@ -152,10 +182,10 @@ private const val HAND_BACK_MS = 6_000L
  * Types into the field the owner tapped on a driven screen. That screen never
  * has the keyboard, so that it can't take it from what they're doing; this box
  * has it, and every change goes straight in. [use] is when they last did
- * anything there.
+ * anything there. [onField] hears whether there's one, and where on its screen once that's known.
  */
 @Composable
-fun FieldBox(screen: Int, use: MutableLongState, modifier: Modifier = Modifier) {
+fun FieldBox(screen: Int, use: MutableLongState, modifier: Modifier = Modifier, colors: TextFieldColors = TextFieldDefaults.colors(), onField: ((Boolean, android.graphics.Rect?) -> Unit)? = null) {
     var text by remember(screen) { mutableStateOf<TextFieldValue?>(null) }
     var typedAt by remember(screen) { mutableLongStateOf(0L) }
     val focus = remember { FocusRequester() }
@@ -175,7 +205,9 @@ fun FieldBox(screen: Int, use: MutableLongState, modifier: Modifier = Modifier) 
             if (now != null) break
         }
         text = now?.let { TextFieldValue(it, TextRange(0, it.length)) }
+        if (now != null && onField != null) onField(true, withContext(Dispatchers.IO) { fieldAt(screen) })
     }
+    if (onField != null) LaunchedEffect(text == null) { onField(text != null, null) }
     val t = text ?: return
     LaunchedEffect(Unit) { focus.requestFocus() }
     TextField(
@@ -188,7 +220,7 @@ fun FieldBox(screen: Int, use: MutableLongState, modifier: Modifier = Modifier) 
         },
         modifier.fillMaxWidth().focusRequester(focus), singleLine = true, placeholder = { Text("Type here") },
         shape = RoundedCornerShape(28.dp), keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go), keyboardActions = KeyboardActions(onAny = { put(t.text, true); text = null }),
-        colors = TextFieldDefaults.colors(focusedIndicatorColor = Color.Transparent, unfocusedIndicatorColor = Color.Transparent),
+        colors = colors.copy(focusedIndicatorColor = Color.Transparent, unfocusedIndicatorColor = Color.Transparent),
     )
 }
 
@@ -206,66 +238,145 @@ fun Miniature(screen: Int, shape: Shape, modifier: Modifier = Modifier, onOpen: 
     }
 }
 
-/** The screen grown to fill the window, from [from]. Pull the bar down, or go back, to shrink it. */
+/** Where the text field with the cursor is, in the screen's own pixels. */
+private fun fieldAt(screen: Int): android.graphics.Rect? = runCatching {
+    val all = JSONArray(ParcelFileDescriptor.AutoCloseInputStream(Phone.server.value!!.nodes(screen)).use { String(it.readAllBytes()) })
+    val e = (0 until all.length()).map(all::getJSONObject).last { it.optBoolean("edit") && it.optBoolean("focused") }
+    e.getJSONArray("at").let { android.graphics.Rect(it.getInt(0), it.getInt(1), it.getInt(2), it.getInt(3)) }
+}.getOrNull()
+
+/** How far a pull down shrinks the screen all the way. */
+private val PULL = 340.dp
+/** The controls sit just above where apps put their own bottom bar. */
+private val APP_BAR = 80.dp
+/** Next to the picture, there's room for the controls from here. */
+private val BESIDE = 200.dp
+
+/**
+ * The screen grown from [from] to fill the window, edge to edge. Its controls
+ * float over it, or beside it where its shape leaves room. Pull them down, or
+ * go back, to shrink it; push them up to see what's under them.
+ */
 @Composable
-fun Expanded(run: Run, title: String, from: Rect, onClosed: () -> Unit) {
+fun Expanded(run: Run, from: Rect, onClosed: () -> Unit) {
     val screen = run.screen ?: return
     val agent = LocalContext.current.agent
+    val window = (LocalContext.current as? Activity)?.window
     val open = remember(screen) { Animatable(0f) }
     val scope = rememberCoroutineScope()
-    var target by remember { mutableStateOf(Rect.Zero) }
     val use = remember(screen) { mutableLongStateOf(0L) }
-    fun close() { agent.handBack(); scope.launch { open.animateTo(0f, tween(220, easing = FastOutSlowInEasing)); onClosed() } }
+    var field by remember(screen) { mutableStateOf<android.graphics.Rect?>(null) }
+    var typing by remember(screen) { mutableStateOf(false) }
+    // The clock would sit on the app's own top bar and take its touches.
+    fun clock(on: Boolean) = window?.insetsController?.run {
+        systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        if (on) show(android.view.WindowInsets.Type.statusBars()) else hide(android.view.WindowInsets.Type.statusBars())
+    }
+    DisposableEffect(window) { clock(false); onDispose { clock(true) } }
+    fun close() {
+        agent.handBack()
+        clock(true)
+        scope.launch { open.animateTo(0f, tween(220, easing = FastOutSlowInEasing)); onClosed() }
+    }
     LaunchedEffect(screen) { open.animateTo(1f, tween(260, easing = FastOutSlowInEasing)) }
     BackHandler { close() }
 
-    Box(Modifier.fillMaxSize()) {
-        Box(Modifier.fillMaxSize().graphicsLayer { alpha = open.value }.background(MaterialTheme.colorScheme.surface))
-        Column(Modifier.fillMaxSize().safeDrawingPadding()) {
+    BoxWithConstraints(
+        // Black in either theme, so what's lit is the app. A touch there isn't for the app: Helm can carry on.
+        Modifier.fillMaxSize().drawBehind { drawRect(Color.Black, alpha = open.value) }.pointerInput(agent) { detectTapGestures { agent.handBack() } },
+    ) {
+        val density = LocalDensity.current
+        val dir = LocalLayoutDirection.current
+        val w = constraints.maxWidth
+        val h = constraints.maxHeight
+        val fit = minOf(w.toFloat() / run.shape.width, h.toFloat() / run.shape.height)
+        val across = (run.shape.width * fit).roundToInt()
+        val down = (run.shape.height * fit).roundToInt()
+        val beside = with(density) { (w - across).toDp() } >= BESIDE
+        // What its shape leaves over keeps it clear of the camera; the rest is for the controls.
+        val left = if (beside) minOf(w - across, WindowInsets.displayCutout.getLeft(density, dir)) else (w - across) / 2
+        val top = minOf(h - down, WindowInsets.displayCutout.getTop(density))
+        val keyboard = WindowInsets.ime.getBottom(density)
+        val edge = WindowInsets.navigationBars.union(WindowInsets.displayCutout).getBottom(density)
+        val below = with(density) { h - top - down - edge >= 64.dp.roundToPx() }
+
+        var controls by remember { mutableIntStateOf(0) } // from the bottom of the window to the top of them
+        // Only as far as keeps the field being typed in clear of the keyboard and the box.
+        val covered = if (beside) keyboard else controls
+        val lift by animateIntAsState(
+            field?.let { f -> (top + f.bottom * fit + with(density) { 8.dp.toPx() } - (h - covered)).coerceIn(0f, maxOf(0f, top + f.top * fit)).roundToInt() } ?: 0,
+            label = "lift",
+        )
+        DrivenScreen(
+            screen, run.shape,
+            Modifier.offset { IntOffset(left, top - lift) }.requiredSize(with(density) { across.toDp() }, with(density) { down.toDp() })
+                .graphicsLayer {
+                    val k = open.value
+                    transformOrigin = TransformOrigin(0f, 0f)
+                    if (from != Rect.Zero) {
+                        val s = from.width / across
+                        scaleX = s + (1 - s) * k
+                        scaleY = scaleX
+                        translationX = (from.left - left) * (1 - k)
+                        translationY = (from.top - top + lift) * (1 - k)
+                        clip = k < 1f
+                        shape = RoundedCornerShape(12.dp.toPx() / s * (1 - k))
+                    } else alpha = k
+                },
+            use,
+        )
+
+        val pull = with(density) { PULL.toPx() }
+        var raised by remember { mutableFloatStateOf(0f) } // 0 or less: how far the owner pushed the controls up
+        val safeTop = WindowInsets.displayCutout.union(WindowInsets.statusBars).getTop(density)
+        fun highest() = minOf(0f, (safeTop + controls - h).toFloat())
+        Column(
+            Modifier.align(Alignment.BottomEnd).then(if (beside) Modifier.width(with(density) { (w - across - left).toDp() }) else Modifier.fillMaxWidth())
+                .onSizeChanged { controls = it.height }
+                .padding(
+                    bottom = 8.dp + with(density) { maxOf(keyboard, edge).toDp() }
+                        .let { if (typing || beside || below) it else maxOf(it, APP_BAR) },
+                )
+                .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal)).padding(horizontal = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
             Row(
-                Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(start = 16.dp, end = 4.dp)
+                // Over the picture they keep to the start, since a round button of the app's own is at the end.
+                Modifier.align(if (beside) Alignment.End else Alignment.Start)
+                    .offset { IntOffset(0, (maxOf(raised, highest()) + (1 - open.value) * pull).roundToInt()) }
                     .graphicsLayer { alpha = open.value }
                     .draggable(
-                        rememberDraggableState { d -> scope.launch { open.snapTo((open.value - d / 900f).coerceIn(0f, 1f)) } },
+                        rememberDraggableState { d ->
+                            scope.launch {
+                                // One line of travel: up from their place and back down to it moves them, further down shrinks the screen.
+                                val at = (raised - (open.value - 1) * pull + d).coerceIn(highest(), pull)
+                                raised = minOf(at, 0f)
+                                open.snapTo(1 - maxOf(at, 0f) / pull)
+                            }
+                        },
                         Orientation.Vertical,
-                        onDragStopped = { v -> if (open.value < 0.8f || v > 900f) close() else open.animateTo(1f) },
-                    ),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                Column(Modifier.weight(1f)) {
-                    Text(title, style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Text(
-                        if (run.driving) "You have it. Helm waits until you let go." else run.status,
-                        style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        onDragStopped = { v -> if (open.value < 0.8f || open.value < 1f && v > 900f) close() else open.animateTo(1f) },
                     )
-                }
-                LayerIconButton(R.drawable.ic_helm_stop, "Stop", onClick = { agent.stop(run.chatId) })
-                LayerIconButton(LayerIcons.Close, "Shrink", onClick = ::close)
-            }
-            BoxWithConstraints(Modifier.weight(1f).fillMaxWidth().padding(8.dp), contentAlignment = Alignment.TopCenter) {
-                val fitHeight = maxWidth / maxHeight > run.shape.ratio
-                DrivenScreen(
-                    screen, run.shape,
-                    Modifier.aspectRatio(run.shape.ratio, matchHeightConstraintsFirst = fitHeight)
-                        .onGloballyPositioned { if (open.value == 0f || target == Rect.Zero) target = it.boundsInRoot() }
-                        .graphicsLayer {
-                            val k = open.value
-                            transformOrigin = TransformOrigin(0f, 0f)
-                            if (from != Rect.Zero && target != Rect.Zero) {
-                                val s = from.width / target.width
-                                scaleX = s + (1 - s) * k
-                                scaleY = scaleX
-                                translationX = (from.left - target.left) * (1 - k)
-                                translationY = (from.top - target.top) * (1 - k)
-                            } else alpha = k
-                        }
-                        .clip(RoundedCornerShape(16.dp)),
-                    use,
+                    .widthIn(max = 320.dp).heightIn(min = 48.dp).clip(CircleShape).background(PILL).padding(start = 20.dp, end = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    if (run.driving) "You have it. Helm waits." else run.status, Modifier.weight(1f, fill = false),
+                    style = MaterialTheme.typography.bodyMedium, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis,
                 )
+                LayerIconButton(R.drawable.ic_helm_stop, "Stop", onClick = { agent.stop(run.chatId) }, tint = Color.White)
+                LayerIconButton(R.drawable.ic_helm_down, "Shrink", onClick = ::close, tint = Color.White)
             }
-            FieldBox(screen, use, Modifier.padding(start = 16.dp, end = 16.dp, bottom = 8.dp))
+            FieldBox(
+                screen, use, Modifier,
+                TextFieldDefaults.colors(
+                    focusedContainerColor = PILL.copy(alpha = 0.96f), unfocusedContainerColor = PILL.copy(alpha = 0.96f), focusedTextColor = Color.White, unfocusedTextColor = Color.White,
+                    cursorColor = Color.White, focusedPlaceholderColor = Color.LightGray, unfocusedPlaceholderColor = Color.LightGray,
+                ),
+            ) { open, at -> typing = open; field = at }
         }
     }
 }
+
+/** Dark enough for white words over anything an app shows, light enough to see on black. */
+private val PILL = Color(0xE63B3D45)

@@ -94,7 +94,8 @@ data class Chat(
     /** The owner's message that [id] answers. */
     fun question(id: String): Entry? = pathTo(id).lastOrNull { it.kind == Entry.Kind.OWNER }
 
-    val summary: String get() = path.lastOrNull { it.kind == Entry.Kind.SAY || it.kind == Entry.Kind.PROBLEM }?.text?.lineSequence()?.firstOrNull { it.isNotBlank() }?.replace(Regex("[*#`]"), "").orEmpty()
+    /** The first line of the last answer, for a list. */
+    val summary: String by lazy { plain(path.lastOrNull { it.kind == Entry.Kind.SAY || it.kind == Entry.Kind.PROBLEM }?.text.orEmpty()).lineSequence().first() }
 
     fun with(e: Entry): Chat = copy(entries = entries + e, leaf = e.id, updatedAt = maxOf(updatedAt, e.at))
 

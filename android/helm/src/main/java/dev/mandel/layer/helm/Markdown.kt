@@ -90,24 +90,59 @@ fun parseMarkdown(text: String): List<Block> {
     return out
 }
 
-private val INLINE = Regex("`([^`]+)`|\\*\\*(.+?)\\*\\*|\\[([^]]+)]\\((https?://[^)\\s]+)\\)|(?<![\\w*])\\*([^*\\s][^*]*)\\*(?![\\w*])|(https?://[^\\s)>]+)")
+/** Emphasis needs a word right inside its marks and none right outside, so that 2*3*4, snake_case and a footnote's *$5 stay as they are. */
+private val INLINE = Regex(
+    listOf(
+        """`(?<code>[^`]+)`""",
+        """\\(?<literal>[!-/:-@\[-`\{-~])""",
+        """!?\[(?<label>[^\]]*)]\((?=[^)]*[:/.#])(?<to>(?:[^()\s]|\([^()\s]*\))+)(?:\s+"[^"]*")?\)""",
+        """(?<url>https?://[^\s)>]+)""",
+        """(?<!\d)(?<s>\*{2,3})(?=\S)(?<stars>.+?)(?<=\S)\k<s>(?!\d)""",
+        """(?<!\w)(?<l>_{2,3})(?=\S)(?<lines>.+?)(?<=\S)\k<l>(?!\w)""",
+        """(?<![\w*])\*(?<star>[^*\s]|[^*\s][^*]*[^*\s])\*(?![\w*])""",
+        """(?<!\w)_(?<line>[^_\s]|[^_\s][^_]*[^_\s])_(?!\w)""",
+    ).joinToString("|"),
+).toPattern()
 
 fun inline(text: String, code: Color, link: Color): AnnotatedString = buildAnnotatedString {
     var at = 0
-    for (m in INLINE.findAll(text)) {
-        append(text.substring(at, m.range.first))
-        val g = m.groupValues
-        val links = TextLinkStyles(SpanStyle(color = link))
+    val m = INLINE.matcher(text)
+    fun part(name: String): String? = m.group(name)
+    while (m.find()) {
+        append(text.substring(at, m.start()))
+        fun linked(label: AnnotatedString, to: String) = withLink(LinkAnnotation.Url(to, TextLinkStyles(SpanStyle(color = link)))) { append(label) }
+        val to = part("to")
+        val bold = part("stars") ?: part("lines")
+        val italic = part("star") ?: part("line")
         when {
-            g[1].isNotEmpty() -> withStyle(SpanStyle(fontFamily = FontFamily.Monospace, background = code)) { append(g[1]) }
-            g[2].isNotEmpty() -> withStyle(SpanStyle(fontWeight = FontWeight.SemiBold)) { append(inline(g[2], code, link)) }
-            g[3].isNotEmpty() -> withLink(LinkAnnotation.Url(g[4], links)) { append(g[3]) }
-            g[5].isNotEmpty() -> withStyle(SpanStyle(fontStyle = FontStyle.Italic)) { append(g[5]) }
-            else -> withLink(LinkAnnotation.Url(g[6], links)) { append(g[6]) }
+            part("code") != null -> withStyle(SpanStyle(fontFamily = FontFamily.Monospace, background = code)) { append(part("code")) }
+            part("literal") != null -> append(part("literal"))
+            to != null -> inline(part("label")!!, code, link).let { if (to.startsWith("http")) linked(it, to) else append(it) }
+            part("url") != null -> linked(AnnotatedString(part("url")!!), part("url")!!)
+            bold != null -> withStyle(SpanStyle(fontWeight = FontWeight.SemiBold)) { append(inline(bold, code, link)) }
+            italic != null -> withStyle(SpanStyle(fontStyle = FontStyle.Italic)) { append(inline(italic, code, link)) }
         }
-        at = m.range.last + 1
+        at = m.end()
     }
     append(text.substring(at))
+}
+
+private val QUOTE = Regex("(?m)^\\s*(>\\s?)+")
+private val TICK = Regex("^\\[[ xX]]\\s+")
+
+/** [text] as it reads without its Markdown, for where only plain text fits: a line in a list, a notification. No blank lines. */
+fun plain(text: String): String {
+    fun bare(s: String) = inline(s, Color.Unspecified, Color.Unspecified).text
+    return parseMarkdown(text.replace(QUOTE, "")).mapNotNull { b ->
+        when (b) {
+            is Block.Heading -> bare(b.text)
+            is Block.Paragraph -> bare(b.text)
+            is Block.Item -> bare(b.text.replace(TICK, ""))
+            is Block.Code -> b.text
+            is Block.Table -> b.rows.joinToString("\n") { r -> r.filter { it.isNotEmpty() }.joinToString(", ") { bare(it) } }
+            Block.Rule -> null
+        }
+    }.flatMap { it.lines() }.filter { it.isNotBlank() }.joinToString("\n") { it.trim() }
 }
 
 @Composable

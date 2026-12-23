@@ -178,7 +178,7 @@ fun HelmUi(host: Host, posture: Posture, chatId: String?, onChat: (String?) -> U
         grown?.let { g ->
             val run = runs[g.chatId]
             if (run?.screen == null) LaunchedEffect(g) { grown = null }
-            else Expanded(run, list?.firstOrNull { it.id == g.chatId }?.title.orEmpty(), g.from) { grown = null }
+            else Expanded(run, g.from) { grown = null }
         }
     }
 }
