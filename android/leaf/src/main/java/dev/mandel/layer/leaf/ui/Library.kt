@@ -27,6 +27,7 @@ import androidx.compose.ui.unit.dp
 import androidx.window.layout.FoldingFeature
 import dev.mandel.layer.design.*
 import dev.mandel.layer.client.LayerClient
+import dev.mandel.layer.leaf.R
 import dev.mandel.layer.leaf.sync.Mode
 import dev.mandel.layer.leaf.*
 import dev.mandel.layer.leaf.core.*
@@ -174,7 +175,7 @@ private fun Library(c: LeafController, all: List<Book>?, grid: LazyGridState, fi
             Column {
                 LayerTopBar("Leaf", gutter, trailing = {
                     LayerIconButton(LayerIcons.Add, "Add books", add)
-                    LayerIconButton(LayerIcons.Link, "Catalogs", catalogs)
+                    LayerIconButton(R.drawable.ic_leaf_catalogs, "Catalogs", catalogs)
                     LayerIconButton(LayerIcons.Settings, "Settings", settings)
                 })
                 PillSearch(filter.query, { update(filter.copy(query = it)) }, "Title, author or tag",

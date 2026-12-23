@@ -149,7 +149,28 @@ class LeafController(val app: Application) {
         }
     }
 
+    fun toggleBookmark(current: Open, loc: Locator) = edit {
+        // Resolve each tap on the serial writer, even if Compose hasn't seen the last one.
+        val saved = marks(current.item.id).filter { it.ink == -1 && current.reader.target(it)?.bookmarks(loc) == true }
+        if (saved.isEmpty()) {
+            storeMark(current, loc, null, -1, "")
+            message("Bookmark saved")
+        } else {
+            // Older versions allowed duplicate bookmarks. Undo restores their notes as well.
+            val removed = write {
+                saved.mapNotNull { get(Key(MARK, it.id)) }.onEach { change(it.key, remove = true, delay = 6000) }
+            }
+            message("Bookmark removed") {
+                edit { write { removed.forEach { change(it.key, it.fields) } } }
+            }
+        }
+    }
+
     fun mark(current: Open, loc: Locator, range: Passage?, ink: Int, note: String) = edit {
+        storeMark(current, loc, range, ink, note)
+    }
+
+    private fun LeafDb.storeMark(current: Open, loc: Locator, range: Passage?, ink: Int, note: String) {
         val r = current.reader
         val unit = range?.page ?: if (r.pdf != null) (loc.locations.position ?: 1) - 1
             else r.pub.readingOrder.indexOfFirst { it.url() == loc.href }

@@ -14,6 +14,10 @@ import org.readium.r2.shared.publication.services.search.search
 data class Target(val locator: Locator, val passage: Passage? = null, val label: String = "",
                   val depth: Int = 0, val mark: Mark? = null) {
     val quote get() = passage?.quote ?: locator.text.highlight.orEmpty()
+
+    // Titles and publication-wide estimates can change without moving the anchor.
+    fun bookmarks(place: Locator) = mark?.ink == -1 && locator.href == place.href &&
+        locator.locations.copy(totalProgression = null) == place.locations.copy(totalProgression = null)
 }
 
 fun Reader.contents(): List<Target> = buildList {

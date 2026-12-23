@@ -31,6 +31,7 @@ import androidx.core.view.WindowCompat
 import androidx.compose.ui.layout.onSizeChanged
 import dev.mandel.layer.design.*
 import dev.mandel.layer.leaf.*
+import dev.mandel.layer.leaf.R
 import dev.mandel.layer.leaf.core.*
 import dev.mandel.layer.leaf.db.*
 import dev.mandel.layer.leaf.reader.*
@@ -297,14 +298,18 @@ private fun ReadingSurface(activity: MainActivity, c: LeafController, current: O
             Box(Modifier.absoluteOffset(x = pageX).size(pageWidth, pageHeight)) {
                 Surface(Modifier.align(Alignment.TopCenter).onSizeChanged { topBar = with(density) { it.height.toDp() } }) {
                     LayerTopBar(current.item.title, 16.dp, leadingIcon = LayerIcons.Back, leadingDescription = "Library", onLeadingClick = c::close, trailing = {
-                        LayerIconButton(LayerIcons.Add, "Bookmark", {
-                            c.mark(current, preview?.locator ?: r.place, null, -1, "")
-                            c.message("Bookmark saved")
-                        })
+                        val place = if (preview != null && r.userNavigation) loc else preview?.locator ?: r.place
+                        val saved = entries.any { it.bookmarks(place) }
+                        LayerIconButton(
+                            if (saved) R.drawable.ic_leaf_bookmark_filled else R.drawable.ic_leaf_bookmark,
+                            if (saved) "Remove bookmark" else "Add bookmark",
+                            { c.toggleBookmark(current, place) },
+                            tint = if (saved) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
                     })
                 }
                 Surface(Modifier.align(Alignment.BottomCenter).onSizeChanged { bottomBar = with(density) { it.height.toDp() } }) {
-                    Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp)) {
+                    Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
                         if (origin != null) {
                             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
                                 TextButton({ finishPreview(false) }) { Text("Return") }

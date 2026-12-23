@@ -9,7 +9,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
@@ -123,10 +122,8 @@ fun Catalogs(c: LeafController, close: () -> Unit) {
                 if (page.cached) Text("Saved feed · Refresh for updates", Modifier.padding(horizontal = gutter))
                 if (page.search != null) {
                     var q by remember { mutableStateOf("") }
-                    Row(Modifier.padding(horizontal = gutter), verticalAlignment = Alignment.CenterVertically) {
-                        PillSearch(q, { q = it }, "Search catalog", Modifier.weight(1f))
-                        TextButton({ load(source, connection, query = q) }, enabled = q.isNotBlank()) { Text("Search") }
-                    }
+                    PillSearch(q, { q = it }, "Search catalog", Modifier.padding(horizontal = gutter),
+                        onSearch = { load(source, connection, query = it) })
                 }
                 Row {
                     LazyColumn(Modifier.weight(1f)) {

@@ -3,6 +3,10 @@ package dev.mandel.layer.leaf
 import dev.mandel.layer.leaf.core.*
 import dev.mandel.layer.leaf.db.*
 import dev.mandel.layer.leaf.reader.Books
+import dev.mandel.layer.leaf.reader.reader
+import dev.mandel.layer.leaf.reader.target
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.job
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Test
@@ -36,6 +40,42 @@ class LibraryTest {
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35])
 class OfflineTest {
+    @Test fun bookmarkTogglePreservesHighlightsAndUndoRestoresNotes() {
+        val app = RuntimeEnvironment.getApplication()
+        val controller = LeafController(app)
+        val db = controller.db
+        try {
+            runBlocking {
+                val id = epub(app.cacheDir).inputStream().use { Importer(app, db).import(it, "River", -1) }
+                Books(app).open(db.file(id)).use { book ->
+                    val reader = book.reader()
+                    val open = Open(db.library().single(), reader, emptyMap())
+                    val here = reader.place
+                    val next = here.copy(locations = here.locations.copy(progression = .75))
+                    controller.mark(open, here, null, 1, "Highlight").join()
+                    controller.toggleBookmark(open, here).join()
+                    val saved = db.marks(id).single { it.ink == -1 }
+                    val target = reader.target(saved)!!
+                    assertTrue(target.bookmarks(here.copy(title = "New title")))
+                    assertFalse(target.bookmarks(next))
+                    assertFalse(target.bookmarks(reader.positions.last()))
+                    db.saveMark(saved, "Note")
+                    controller.toggleBookmark(open, here).join()
+                    assertEquals(1, db.marks(id).single().ink)
+                    controller.notice.value!!.undo!!.invoke()
+                    controller.edit { }.join()
+                    assertEquals("Note", db.marks(id).single { it.ink == -1 }.notes.single().value)
+                    controller.toggleBookmark(open, next)
+                    controller.toggleBookmark(open, next).join()
+                    assertEquals(2, db.marks(id).size)
+                }
+            }
+        } finally {
+            runBlocking { controller.io.coroutineContext.job.cancelAndJoin() }
+            db.close()
+        }
+    }
+
     @Test fun importReopenTagDeleteAndRestore() {
         val app = RuntimeEnvironment.getApplication()
         LeafDb(app).use { db ->

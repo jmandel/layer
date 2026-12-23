@@ -158,7 +158,8 @@ fun LayerIconButton(
 
 /**
  * The search field at the top of a list. While there's a query the trailing
- * slot clears it; otherwise it holds [trailing] (usually Add).
+ * slot clears it. Otherwise it holds [trailing] (usually Add). Lists filter live
+ * by default. Supply [onSearch] to submit from the keyboard or magnifier.
  */
 @Composable
 fun PillSearch(
@@ -166,16 +167,25 @@ fun PillSearch(
     onQueryChange: (String) -> Unit,
     placeholder: String,
     modifier: Modifier = Modifier,
+    onSearch: ((String) -> Unit)? = null,
     trailing: (@Composable () -> Unit)? = null,
 ) {
     val scheme = MaterialTheme.colorScheme
     val keyboard = LocalSoftwareKeyboardController.current
+    fun submit() {
+        keyboard?.hide()
+        if (query.isNotBlank()) onSearch?.invoke(query.trim())
+    }
     TextField(
         value = query,
         onValueChange = onQueryChange,
         modifier = modifier.fillMaxWidth().heightIn(min = 56.dp),
         placeholder = { Text(placeholder, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-        leadingIcon = { Icon(painterResource(LayerIcons.Search), contentDescription = null, modifier = Modifier.size(24.dp)) },
+        leadingIcon = {
+            if (onSearch != null && query.isNotBlank()) LayerIconButton(LayerIcons.Search, "Search", ::submit,
+                tint = scheme.primary)
+            else Icon(painterResource(LayerIcons.Search), contentDescription = null, modifier = Modifier.size(24.dp))
+        },
         trailingIcon = if (query.isNotEmpty()) {
             { LayerIconButton(LayerIcons.Close, "Clear search", onClick = { onQueryChange("") }) }
         } else trailing,
@@ -196,8 +206,7 @@ fun PillSearch(
             autoCorrectEnabled = false,
             imeAction = ImeAction.Search,
         ),
-        // Results filter as you type, so Search only has to put the keyboard away.
-        keyboardActions = KeyboardActions(onSearch = { keyboard?.hide() }),
+        keyboardActions = KeyboardActions(onSearch = { submit() }),
     )
 }
 

@@ -2,11 +2,19 @@ package dev.mandel.layer.leaf.ui
 
 import android.content.Context
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -36,7 +44,68 @@ fun CloudPreference(c: LeafController) {
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun MarginTasks(question: Question, choose: (Question) -> Unit) {
+    val state = rememberLazyListState()
+    LaunchedEffect(question) {
+        val layout = state.layoutInfo
+        val chip = layout.visibleItemsInfo.find { it.index == question.ordinal }
+        if (chip == null || chip.offset < 0 || chip.offset + chip.size > layout.viewportEndOffset)
+            state.animateScrollToItem(question.ordinal)
+    }
+    val surface = MaterialTheme.colorScheme.surfaceContainerLow
+    LazyRow(state = state, horizontalArrangement = Arrangement.spacedBy(8.dp),
+        modifier = Modifier.drawWithContent {
+            drawContent()
+            val rtl = layoutDirection == LayoutDirection.Rtl
+            val edge = 16.dp.toPx()
+            val clear = surface.copy(alpha = 0f)
+            if (if (rtl) state.canScrollForward else state.canScrollBackward)
+                drawRect(Brush.horizontalGradient(listOf(surface, clear), endX = edge))
+            if (if (rtl) state.canScrollBackward else state.canScrollForward)
+                drawRect(Brush.horizontalGradient(listOf(clear, surface), startX = size.width - edge))
+        }) {
+        items(Question.entries) { task ->
+            FilterChip(question == task, { choose(task) }, { Text(task.label, maxLines = 1) })
+        }
+    }
+}
+
+@Composable
+internal fun ModelRow(caps: Capabilities?, route: ModelInfo?, choose: (ModelInfo) -> Unit,
+                      access: () -> Unit, settings: () -> Unit) {
+    val granted = route != null && caps?.granted(route) == true
+    val padding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+    fun label(model: ModelInfo) = (if (model.provider.local) "On device · " else "Cloud · ") + model.label
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        if (route == null) {
+            Text("No model ready", Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+        } else Box(Modifier.weight(1f)) {
+            var picking by remember { mutableStateOf(false) }
+            TextButton({ picking = true }, contentPadding = PaddingValues(horizontal = 4.dp)) {
+                Text(label(route), maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            DropdownMenu(picking, { picking = false }) {
+                caps?.ready()?.forEach { choice ->
+                    DropdownMenuItem(text = { Text(label(choice)) }, onClick = {
+                        picking = false
+                        choose(choice)
+                    })
+                }
+                DropdownMenuItem(text = { Text("Layer models") }, onClick = { picking = false; settings() })
+            }
+        }
+        if (route == null && caps?.cloudGranted == true) {
+            FilledTonalButton(settings, contentPadding = padding) { Text("Layer models") }
+        } else if (!granted || !caps.cloudGranted) {
+            FilledTonalButton(access, contentPadding = padding) {
+                Text(if (granted) "Allow cloud" else "Allow in Layer")
+            }
+            if (route == null) LayerIconButton(LayerIcons.Settings, "Layer models", settings)
+        }
+    }
+}
+
 @Composable
 fun Margin(activity: MainActivity, c: LeafController, open: Open, cut: Boundary, anchor: Target,
            dismiss: () -> Unit) {
@@ -183,12 +252,7 @@ fun Margin(activity: MainActivity, c: LeafController, open: Open, cut: Boundary,
             style = MaterialTheme.typography.bodySmall)
         if (cut.selection.isNotBlank()) {
             Text("Ask about this passage", style = MaterialTheme.typography.labelLarge)
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                for (task in Question.entries) FilterChip(question == task, {
-                    invalidate()
-                    question = task
-                }, { Text(task.label) })
-            }
+            MarginTasks(question) { invalidate(); question = it }
         } else Text("Recap so far", style = MaterialTheme.typography.titleMedium)
         if (question == Question.Translate) OutlinedTextField(language, { invalidate(); language = it },
             label = { Text("Translate into") }, singleLine = true)
@@ -198,24 +262,12 @@ fun Margin(activity: MainActivity, c: LeafController, open: Open, cut: Boundary,
         }
         if (failed) Text("Some earlier text couldn’t be read. Coverage is partial.")
         if (initialized && available) {
-            val models = caps?.ready().orEmpty()
-            var picking by remember { mutableStateOf(false) }
-            if (route != null) Box {
-                TextButton({ picking = true }) {
-                    Text((if (cloud) "Cloud · " else "On device · ") + route.label)
-                }
-                DropdownMenu(picking, { picking = false }) {
-                    models.forEach { choice ->
-                        DropdownMenuItem(text = { Text((if (choice.provider.local) "On device · " else "Cloud · ") + choice.label) },
-                            onClick = {
-                                invalidate()
-                                model = choice
-                                prefs.value.edit().putString("model", choice.id).putString("account", choice.accountId).apply()
-                                picking = false
-                            })
-                    }
-                }
-            }
+            ModelRow(caps, route, { choice ->
+                invalidate()
+                model = choice
+                prefs.value.edit().putString("model", choice.id).putString("account", choice.accountId).apply()
+            }, access = { runCatching { activity.startActivity(client.requestAccessIntent()) } },
+                settings = { runCatching { activity.startActivity(client.settingsIntent()) } })
             if (cloud) {
                 Text("Excerpts leave Layer’s encrypted sync and go to ${route.provider.label}.",
                     style = MaterialTheme.typography.bodySmall)
@@ -233,14 +285,6 @@ fun Margin(activity: MainActivity, c: LeafController, open: Open, cut: Boundary,
                 }
                 Text("Models can speculate or know the ending.", style = MaterialTheme.typography.bodySmall)
             }
-            if (!granted) Text("To generate an explanation, connect a text model in Layer.",
-                style = MaterialTheme.typography.bodyMedium)
-            if (!granted || caps?.cloudGranted != true) TextButton({
-                runCatching { activity.startActivity(client.requestAccessIntent()) }
-            }) { Text(if (granted) "Request cloud access" else "Request access in Layer") }
-            if (caps?.cloudGranted == true && !granted) TextButton({
-                runCatching { activity.startActivity(client.settingsIntent()) }
-            }) { Text("Layer models") }
         } else if (initialized) Text("Install Layer for model-generated explanations.")
         if (busy.isNotEmpty()) {
             Text(busy)

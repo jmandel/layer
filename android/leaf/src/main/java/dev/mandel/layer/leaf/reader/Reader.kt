@@ -37,7 +37,7 @@ class Reader(val book: OpenBook, val positions: List<Locator>, initial: Locator?
     var location by mutableStateOf(initial ?: positions.first())
     // The displayed locator can change when the viewport shrinks for a panel. Only
     // accepted turns and jumps replace the reading place used to rebuild a spread.
-    var place = location
+    var place by mutableStateOf(location)
     var navigator by mutableStateOf<OverflowableNavigator?>(null)
     var paired = false
     var chrome by mutableStateOf(false)
