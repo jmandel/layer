@@ -379,7 +379,7 @@ class TranscriptionEngine(
                     return@channelFlow
                 }
 
-                // Yield between windows if a peer waiter (e.g. Reed on-device Gemma) is queued,
+                // Yield between windows if a peer waiter (e.g. Scroll on-device Gemma) is queued,
                 // or re-acquire after releasing the lease for a thermal cooldown.
                 val shouldYield = completedAnyWindow && scheduler.hasWaiting(workPriority)
                 if (activeLease == null || shouldYield) {

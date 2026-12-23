@@ -90,8 +90,14 @@ the usual place (`build/outputs/apk/...`).
 - Wiring, the same in all five builds: `includeBuild(".../tools/layer-signing")`
   in `settings` `pluginManagement`, and `id("dev.mandel.layer-signing")` in each
   app module's `plugins` block:
-  - `android/`: `:app` (Layer), `:totp` (Codes), `:pass` (Pass). `:vault` and
-    `:client` are libraries.
+  - `android/`: `:app` (Layer), `:totp` (Codes), `:pass` (Pass), `:pods` (Pods),
+    `:helm` (Helm), `:scroll` (Scroll) and `:reed` (legacy Reed). Scroll is a separate
+    package. Both apps can coexist and use the provider with the Layer signer.
+    A matching signer does not transfer Reed's private files or authorize writes
+    to its namespaces. Build each Scroll release with `-Pabi=arm64-v8a` or
+    `-Pabi=x86_64`. Check `apksigner verify --verbose --print-certs` for v3 and
+    the expected signer, then `zipalign -c -P 16 4` on the final APK.
+    `:vault`, `:design` and `:client` are libraries.
   - `apps/dingdong`: `:app` (DingDong).
   - `apps/nightstand`: root project (Nightstand).
   - `forks/antennapod`: `:app` (in `app/build.gradle`'s `plugins`).

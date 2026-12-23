@@ -39,7 +39,7 @@ class InferencePolicyAndCatalogTest {
     fun vaultAppsArePermanentlyCloudProhibited() {
         assertTrue(InferenceStore.isCloudProhibited("dev.mandel.layer.pass"))
         assertTrue(InferenceStore.isCloudProhibited("dev.mandel.layer.totp"))
-        assertFalse(InferenceStore.isCloudProhibited("dev.mandel.layer.reed"))
+        assertFalse(InferenceStore.isCloudProhibited("dev.mandel.layer.scroll"))
         assertFalse(InferenceStore.isCloudProhibited("dev.mandel.layer.pods"))
     }
 
@@ -285,7 +285,7 @@ class InferencePolicyAndCatalogTest {
 
     @Test
     fun inferenceServiceCallerVerificationAndPartLimitsFailClosed() {
-        assertEquals("dev.mandel.layer.reed", InferenceService.resolveSingleCallerPackage(arrayOf("dev.mandel.layer.reed")))
+        assertEquals("dev.mandel.layer.scroll", InferenceService.resolveSingleCallerPackage(arrayOf("dev.mandel.layer.scroll")))
         assertNull(InferenceService.resolveSingleCallerPackage(null))
         assertNull(InferenceService.resolveSingleCallerPackage(emptyArray()))
         assertNull(InferenceService.resolveSingleCallerPackage(arrayOf("dev.mandel.layer.pass", "dev.mandel.layer")))

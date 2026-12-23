@@ -421,7 +421,7 @@ thumb.
 *Lessons:*
 - Stacked top app bars, filter-pill rows, search fields, and bottom navigation
   bars ate ~160–220 dp of vertical viewport on folded screens while scrolling
-  through Reed and Pods, turning reading into peeking through a mail slot.
+  through Scroll (formerly Reed) and Pods, turning reading into peeking through a mail slot.
 
 - [ ] **Scroll-away headers & search**: connect top app bars, search boxes, and
       filter strips to a `NestedScrollConnection` (`CollapsingChrome`) that

@@ -30,7 +30,7 @@ import kotlin.math.roundToInt
 /**
  * Wall 1 of 5-wall vault isolation: pure policy deciding which debug attachments may be captured.
  *
- * Uses a strict 3-package allowlist (`Layer`, `Pods`, `Reed`): vault apps (`Pass`, `Codes`) return
+ * Uses a strict 3-package allowlist (`Layer`, `Pods`, `Scroll`): vault apps (`Pass`, `Codes`) return
  * [WITHHELD_VAULT] for honest UI copy, and any other unlisted package is refused fail-closed
  * before capture ever touches client RAM. An allowlisted app with a visible `FLAG_SECURE` window
  * suppresses screenshots and logs while keeping safe structured app state.
@@ -43,7 +43,7 @@ object CapturePolicy {
     val ALLOWED_CAPTURE_PACKAGES: Set<String> = setOf(
         "dev.mandel.layer",
         "dev.mandel.layer.pods",
-        "dev.mandel.layer.reed",
+        "dev.mandel.layer.scroll",
     )
 
     private val VAULT_PACKAGES = setOf(

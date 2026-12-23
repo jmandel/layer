@@ -92,10 +92,10 @@ YubiKey-protected".
   before the migration still hold them: delete them, or rotate (see
   "Recovery").
 - **Feedback mailbox key (`~/.config/layer/feedback.key`).** Feedback reports
-  and debug attachments (strictly limited to Layer, Pods, and Reed; vault apps
-  Pass and Codes are blocked by Wall 5 allowlists on phone, relay, and CLI) are
-  E2E age-sealed to `~/.config/layer/feedback.key` (mode `0600`, no YubiKey
-  required) so local triage agents can read reports and post signed replies
+  and debug attachments are E2E age-sealed to `~/.config/layer/feedback.key`
+  (mode `0600`, no YubiKey required). Wall 5 limits new attachments to Layer,
+  Pods, and Scroll on the phone, relay, and CLI. Reed, Pass, and Codes cannot
+  attach data. Local triage agents can read reports and post signed replies
   unattended. Any process running as `jmandel` or `root` on `woodear` can
   decrypt feedback reports and sign feedback replies; compromising it does not
   expose `device.keyguard` or any vault secrets.

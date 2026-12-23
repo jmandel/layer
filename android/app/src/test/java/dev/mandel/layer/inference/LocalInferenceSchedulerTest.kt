@@ -258,7 +258,7 @@ class LocalInferenceSchedulerTest {
             assertFalse(scheduler.hasWaiting(LocalWorkPriority.INTERACTIVE))
             bgJob.cancelAndJoin()
 
-            // Now Reed queues an INTERACTIVE Gemma request while manual ASR is running.
+            // Now Scroll queues an INTERACTIVE Gemma request while manual ASR is running.
             val gemmaRan = CompletableDeferred<Unit>()
             val gemmaJob = launch {
                 scheduler.withSlot(LocalModelSlot.GEMMA, LocalWorkPriority.INTERACTIVE) {
@@ -278,7 +278,7 @@ class LocalInferenceSchedulerTest {
                 currentLease = asrLease,
                 workPriority = LocalWorkPriority.INTERACTIVE,
             )
-            assertTrue("Reed Gemma must have run during ASR window yield", gemmaRan.isCompleted)
+            assertTrue("Scroll Gemma must have run during ASR window yield", gemmaRan.isCompleted)
             assertEquals(LocalModelSlot.ASR, scheduler.currentResidentSlot())
             assertEquals(1, asrUnloads.get())
             assertEquals(1, gemmaUnloads.get())
@@ -335,7 +335,7 @@ class LocalInferenceSchedulerTest {
             // Lease MUST be released promptly before thermal cooldown finishes!
             leaseReleased.await()
 
-            // Reed Gemma can acquire the slot immediately during ASR's thermal cooldown!
+            // Scroll Gemma can acquire the slot immediately during ASR's thermal cooldown!
             val gemmaRan = CompletableDeferred<Unit>()
             scheduler.withSlot(LocalModelSlot.GEMMA, LocalWorkPriority.INTERACTIVE) {
                 assertEquals(LocalModelSlot.GEMMA, scheduler.currentResidentSlot())

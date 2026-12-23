@@ -324,7 +324,7 @@ object FeedbackUiModel {
     }.joinToString(" · ")
 
     /**
-     * True when another app (Pods, Codes, Reed…) opened feedback, so Send should return to it.
+     * True when another app (Pods, Codes, Scroll…) opened feedback, so Send should return to it.
      * Layer Home, the Quick Settings tile, and Layer's own screens stay open after Send.
      */
     fun isExternalLaunch(ctx: FeedbackLaunchContext, ownPackage: String): Boolean =
