@@ -30,6 +30,8 @@ import dev.mandel.layer.leaf.core.*
 import dev.mandel.layer.leaf.db.*
 import dev.mandel.layer.leaf.reader.*
 import dev.mandel.layer.leaf.reader.Target
+import dev.mandel.layer.leaf.margin.boundary
+import androidx.compose.ui.input.pointer.pointerInput
 import kotlinx.coroutines.*
 import org.json.JSONObject
 import org.readium.r2.navigator.DecorableNavigator
@@ -85,6 +87,7 @@ fun Reading(activity: MainActivity, c: LeafController, current: Open, fold: Fold
     var look by rememberLook(c)
     val marks by c.marks.collectAsState()
     var panel by remember { mutableStateOf<Panel?>(null) }
+    var cut by remember { mutableStateOf<Boundary?>(null) }
     var chosen by remember { mutableStateOf<Target?>(null) }
     var origin by remember { mutableStateOf<Locator?>(null) }
     var preview by remember { mutableStateOf<Target?>(null) }
@@ -126,6 +129,19 @@ fun Reading(activity: MainActivity, c: LeafController, current: Open, fold: Fold
         chosen = target
         panel = next
         r.chrome = false
+    }
+    fun tool(next: Panel) {
+        if (next != Panel.Margin) { show(next); return }
+        if (origin != null) return
+        scope.launch {
+            val boundary = runCatching { r.boundary() }.getOrNull()
+            if (boundary == null || r.location != loc || origin != null) {
+                c.message("Couldn’t verify this place. Select text to ask.")
+            } else {
+                cut = boundary
+                show(Panel.Margin, Target(loc))
+            }
+        }
     }
     fun jump(to: Target) {
         origin = origin ?: loc
@@ -203,7 +219,13 @@ fun Reading(activity: MainActivity, c: LeafController, current: Open, fold: Fold
             suppressUntil = android.os.SystemClock.uptimeMillis() + 750
         }
         r.PageHost(activity, arrangement, look.preferences(paired), Modifier.size(pageWidth, pageHeight))
-        if (r.chrome || touch || preview != null) {
+        if (panel == Panel.Margin || panel == Panel.Mark) {
+            // Freeze the live anchor while reviewing excerpts or editing the selected passage.
+            Box(Modifier.size(pageWidth, pageHeight).pointerInput(Unit) {
+                awaitPointerEventScope { while (true) awaitPointerEvent().changes.forEach { it.consume() } }
+            })
+        }
+        if ((r.chrome || touch || preview != null) && panel == null) {
             Box(Modifier.size(pageWidth, pageHeight)) {
                 Surface(Modifier.align(Alignment.TopCenter)) {
                     LayerTopBar(current.item.title, 16.dp, leadingIcon = LayerIcons.Back, leadingDescription = "Library", onLeadingClick = c::close, trailing = {
@@ -236,7 +258,7 @@ fun Reading(activity: MainActivity, c: LeafController, current: Open, fold: Fold
                                 valueRange = 0f..r.positions.lastIndex.toFloat(), onValueChangeFinished = {
                                     scrub?.let { jump(Target(r.positions[it.toInt()])) }; scrub = null
                                 })
-                            Tools { show(it) }
+                            Tools(::tool)
                             if (touch) Row {
                                 TextButton({ r.turn(-1) }) { Text("Previous") }
                                 TextButton({ r.turn(1) }) { Text("Next") }
@@ -257,14 +279,20 @@ fun Reading(activity: MainActivity, c: LeafController, current: Open, fold: Fold
                         LayerIconButton(LayerIcons.Close, "Close", { show(null) })
                     })
                     when (active) {
-                        null -> Tools { show(it) }
+                        null -> Tools(::tool)
                         Panel.Appearance -> Appearance(look, r, { look = it })
                         Panel.Contents -> Contents(toc, entries, ::jump, { show(Panel.Mark, it) })
                         Panel.Search -> Search(r, query, { query = it }, hits, { hits = it }, ::jump)
                         Panel.Mark -> chosen?.let { target ->
-                            EditMark(activity, c, current, target, { show(null) }, { jump(target) })
+                            EditMark(activity, c, current, target, { show(null) }, { jump(target) },
+                                if (origin == null && target.mark == null && r.selectionCut != null) ({
+                                    cut = r.selectionCut
+                                    show(Panel.Margin, target)
+                                }) else null)
                         }
-                        Panel.Margin -> Text("Select text to look up a passage.")
+                        Panel.Margin -> cut?.let { boundary ->
+                            Margin(activity, c, current, boundary, chosen!!) { show(null) }
+                        }
                     }
                 }
             }
@@ -362,7 +390,7 @@ fun Reading(activity: MainActivity, c: LeafController, current: Open, fold: Fold
 }
 
 @Composable private fun EditMark(activity: MainActivity, c: LeafController, open: Open, target: Target,
-                                  dismiss: () -> Unit, jump: () -> Unit) {
+                                  dismiss: () -> Unit, jump: () -> Unit, ask: (() -> Unit)?) {
     val old = target.mark
     var note by rememberSaveable(target) { mutableStateOf(old?.notes?.firstOrNull()?.value.orEmpty()) }
     var ink by remember(target) { mutableIntStateOf(old?.ink ?: 0) }
@@ -370,6 +398,8 @@ fun Reading(activity: MainActivity, c: LeafController, current: Open, fold: Fold
         if (old != null) TextButton(jump) { Text("Go to ${old.label}") }
         if (target.quote.isNotEmpty()) {
             Text(target.quote, maxLines = 5)
+            if (ask != null) Button(ask) { Text("Ask through selection") }
+            else if (old == null) Text("Reselect in the book to verify this passage for Margin.")
             Row {
                 TextButton({
                     activity.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("Passage", target.quote))

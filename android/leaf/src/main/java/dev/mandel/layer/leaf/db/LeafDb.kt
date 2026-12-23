@@ -49,18 +49,21 @@ class LeafDb(context: Context) : SQLiteOpenHelper(context, "leaf.db", null, 1) {
         db.execSQL("CREATE INDEX pending ON record(dirty,eligible)")
         db.execSQL("CREATE TABLE copy(book TEXT PRIMARY KEY, bytes INTEGER)")
         db.execSQL("CREATE TABLE draft(coll TEXT,id TEXT,fields TEXT,PRIMARY KEY(coll,id))")
-        db.execSQL("CREATE TABLE cache(key TEXT PRIMARY KEY, body BLOB, stamp INTEGER)")
+        db.execSQL("""CREATE TABLE block(id INTEGER PRIMARY KEY,book TEXT,unit INTEGER,ordinal INTEGER,
+            body TEXT NOT NULL, UNIQUE(book,unit,ordinal))""")
+        db.execSQL("CREATE VIRTUAL TABLE terms USING fts4(body,tokenize=unicode61)")
+        db.execSQL("CREATE TRIGGER prune AFTER DELETE ON block BEGIN DELETE FROM terms WHERE docid=old.id; END")
     }
     override fun onUpgrade(db: SQLiteDatabase, old: Int, new: Int) = error("Unsupported Leaf database version")
 
     fun file(id: String) = File(dir, id.also { require(it.matches(Regex("[0-9a-f]{64}"))) })
     fun cover(id: String) = File(dir, file(id).name + ".jpg")
 
-    fun <T> write(block: SQLiteDatabase.() -> T): T {
+    fun <T> write(notify: Boolean = true, block: SQLiteDatabase.() -> T): T {
         val db = writableDatabase
         db.beginTransactionNonExclusive()
         val result = try { db.block().also { db.setTransactionSuccessful() } } finally { db.endTransaction() }
-        changes.update { it + 1 }
+        if (notify) changes.update { it + 1 }
         return result
     }
 

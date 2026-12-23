@@ -12,6 +12,8 @@ import androidx.fragment.app.FragmentActivity
 import androidx.fragment.app.FragmentContainerView
 import dev.mandel.layer.leaf.R
 import dev.mandel.layer.leaf.core.Passage
+import dev.mandel.layer.leaf.core.Boundary
+import dev.mandel.layer.leaf.margin.boundary
 import dev.mandel.layer.leaf.core.Spreads
 import kotlinx.coroutines.launch
 import org.readium.r2.navigator.*
@@ -35,6 +37,7 @@ class Reader(val book: OpenBook, val positions: List<Locator>, initial: Locator?
     var paired = false
     var chrome by mutableStateOf(false)
     var selected: (Locator, Passage?) -> Unit = { _, _ -> }
+    var selectionCut: Boundary? = null
     var moved: (Locator) -> Unit = {}
     var external: (String) -> Unit = {}
     var markTapped: (String) -> Unit = {}
@@ -88,7 +91,15 @@ fun Reader.PageHost(activity: FragmentActivity, layout: PdfLayout, prefs: EpubPr
         paired = layout.paired
         val fragment = if (pdf != null) {
             pdf.tap = ::tap
-            pdf.select = { selected(positions[it.page], it) }
+            pdf.select = { passage ->
+                scope.launch {
+                    val raw = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                        pdf.file.text(passage.page)
+                    }
+                    selectionCut = Boundary.pdf(passage.page, raw, passage)
+                    selected(positions[passage.page], passage)
+                }
+            }
             PdfNavigatorFactory(pub, pdf).createFragmentFactory(location, layout)
                 .instantiate(activity.classLoader, PdfNavigatorFragment::class.java.name)
         } else {
@@ -105,7 +116,10 @@ fun Reader.PageHost(activity: FragmentActivity, layout: PdfLayout, prefs: EpubPr
                     scope.launch {
                         val epub = navigator as? EpubNavigatorFragment ?: return@launch
                         val selection = epub.currentSelection()
-                        if (selection != null) selected(selection.locator, null)
+                        if (selection != null) {
+                            selectionCut = runCatching { boundary(selection.locator) }.getOrNull()
+                            selected(selection.locator, null)
+                        }
                         mode.finish()
                     }
                 },

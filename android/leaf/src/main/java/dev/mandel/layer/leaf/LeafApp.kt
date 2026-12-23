@@ -126,6 +126,7 @@ class LeafController(val app: Application) {
             delay(6000)
             write {
                 if (rawQuery("SELECT 1 FROM copy WHERE book=?", arrayOf(id)).use { !it.moveToFirst() }) {
+                    delete("block", "book=?", arrayOf(id))
                     file(id).delete()
                     cover(id).delete()
                     covers.remove(id)

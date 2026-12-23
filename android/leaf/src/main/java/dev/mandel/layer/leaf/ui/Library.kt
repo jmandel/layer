@@ -120,6 +120,7 @@ fun Root(activity: MainActivity, c: LeafController, fold: FoldingFeature?, resto
             Text(disclosure)
             if (mode == Mode.Connected) TextButton({ LayerClient.openTrash(activity, collections) }) { Text("Layer Trash") }
         } else Text("Install Layer to sync across devices.")
+        CloudPreference(c)
         val licenses by produceState("") {
             value = withContext(Dispatchers.IO) { activity.assets.open("notices.txt").bufferedReader().use { it.readText() } }
         }
