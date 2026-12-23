@@ -1,16 +1,25 @@
 package dev.mandel.layer.leaf
 
+import android.content.ClipboardManager
 import android.content.Intent
+import android.graphics.Rect
 import android.net.Uri
+import android.view.ActionMode
 import android.view.KeyEvent
 import android.view.View
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.core.view.WindowCompat
+import androidx.lifecycle.lifecycleScope
 import dev.mandel.layer.leaf.core.Book
+import dev.mandel.layer.leaf.core.Boundary
+import dev.mandel.layer.leaf.core.Passage
 import dev.mandel.layer.leaf.reader.Books
 import dev.mandel.layer.leaf.reader.ImageHit
+import dev.mandel.layer.leaf.reader.PdfSelection
+import dev.mandel.layer.leaf.reader.SelectionAction
+import dev.mandel.layer.leaf.reader.epubMenu
 import dev.mandel.layer.leaf.reader.reader
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.job
@@ -27,6 +36,98 @@ import org.robolectric.annotation.Config
 @Config(sdk = [35])
 class ActivityTest {
     @get:Rule val ui = createEmptyComposeRule()
+
+    @Test fun floatingSelectionCopiesHighlightsAndAsksDirectly() {
+        val host = Robolectric.buildActivity(MainActivity::class.java).setup()
+        val activity = host.get()
+        host.windowFocusChanged(true)
+        val controller = activity.controller
+        val book = Book("river", "River", "", "EPUB", 0L, true, false, emptySet(), emptyList())
+        val reader = runBlocking { Books(activity).open(epub(activity.cacheDir)).reader() }
+        val quote = "diddle diddle"
+        val locator = reader.location.copy(text = reader.location.text.copy(highlight = quote))
+        var verified = 0
+        var cut: Boundary? = Boundary(0, selection = quote)
+        val callback = reader.epubMenu(activity.lifecycleScope, { locator }, {
+            assertEquals(locator, it)
+            verified++
+            cut
+        })
+        fun select(index: Int) {
+            ui.runOnIdle {
+                val mode = requireNotNull(activity.startActionMode(callback, ActionMode.TYPE_FLOATING))
+                val menu = mode.menu
+                val items = List(menu.size()) { menu.getItem(it) }
+                assertEquals(listOf("Copy", "Highlight", "Ask"), items.map { it.title })
+                assertTrue(menu.performIdentifierAction(items[index].itemId, 0))
+            }
+            ui.waitForIdle()
+        }
+        try {
+            controller.opened.value = Open(book, reader, emptyMap())
+            select(0)
+            val clipboard = activity.getSystemService(ClipboardManager::class.java)
+            assertEquals(quote, clipboard.primaryClip!!.getItemAt(0).text.toString())
+            ui.onNodeWithText("Copied").assertExists()
+            ui.onNodeWithText("Save highlight").assertDoesNotExist()
+            ui.onNodeWithText("Selected text").assertDoesNotExist()
+            select(1)
+            ui.onNodeWithText(quote).assertExists()
+            ui.onNodeWithText("Margin note").assertExists()
+            ui.onNodeWithText("Save highlight").assertExists()
+            ui.onNodeWithText("Selected text").assertDoesNotExist()
+            ui.onNodeWithContentDescription("Close").performClick()
+            assertEquals(0, verified)
+            select(2)
+            assertEquals(1, verified)
+            ui.onNodeWithText("Selected text").assertIsDisplayed()
+            ui.onNodeWithText(quote).assertIsDisplayed()
+            ui.onNodeWithText("Ask about this passage…").assertExists()
+            ui.onNodeWithText("Save highlight").assertDoesNotExist()
+            ui.onNodeWithContentDescription("Close").performClick()
+            cut = null
+            select(2)
+            assertEquals(2, verified)
+            ui.onNodeWithText("Selected text").assertDoesNotExist()
+            ui.onNodeWithText("Couldn’t verify the passage. Select it again to ask.").assertExists()
+        } finally {
+            host.pause().stop().destroy()
+            ui.waitForIdle()
+            runBlocking { controller.io.coroutineContext.job.cancelAndJoin() }
+            reader.book.close()
+            controller.db.close()
+        }
+    }
+
+    @Test fun pdfToolbarKeepsTheSelectedPageAndDismissesAfterEachAction() {
+        val host = Robolectric.buildActivity(androidx.activity.ComponentActivity::class.java).setup()
+        val activity = host.get()
+        host.windowFocusChanged(true)
+        val view = activity.window.decorView
+        val bounds = Rect(250, 100, 290, 135)
+        val passage = Passage(9, 4, 17, "diddle diddle")
+        val hit = PdfSelection(passage, "Hey diddle diddle, the cat", bounds)
+        try {
+            for (action in SelectionAction.entries) {
+                var dismissed = false
+                val calls = mutableListOf<SelectionAction>()
+                val callback = hit.menu(activity.lifecycleScope, { selected, range, cut ->
+                    calls += selected
+                    assertEquals(passage, range)
+                    assertEquals(if (action == SelectionAction.Ask) Boundary(9, selection = passage.quote) else null, cut)
+                }) { dismissed = true }
+                val mode = requireNotNull(view.startActionMode(callback, ActionMode.TYPE_FLOATING))
+                val anchor = Rect()
+                callback.onGetContentRect(mode, view, anchor)
+                assertEquals(bounds, anchor)
+                val item = mode.menu.getItem(action.ordinal)
+                assertTrue(mode.menu.performIdentifierAction(item.itemId, 0))
+                ui.waitForIdle()
+                assertEquals(listOf(action), calls)
+                assertTrue(dismissed)
+            }
+        } finally { host.pause().stop().destroy() }
+    }
 
     @Test fun settingsAndAppearanceShareVolumeTurnsAcrossParkedReader() {
         val host = Robolectric.buildActivity(MainActivity::class.java).setup()

@@ -46,30 +46,30 @@ data class MarginDraft(val question: String = "", val includeBook: Boolean = tru
         if (!ready || output < 32) return null
         // Conservative UTF-8 budget. Never truncate the question or the selection.
         val limit = minOf(16_000, context?.let { (it * .75).toInt() - output } ?: 4096)
-        val header = buildString {
-            if (!includeBook) return@buildString
-            appendLine("Book · ${book.title}")
-            if (book.author.isNotBlank()) appendLine("Author · ${book.author}")
-            if (cut.chapter.isNotBlank()) appendLine("Chapter · ${cut.chapter}")
-            else appendLine("${if (book.format == "PDF") "Page" else "Section"} ${cut.unit + 1}")
-            appendLine()
+        val selected = cut.selection.isNotEmpty()
+        val opening = buildString {
+            if (includeBook) {
+                append("I am reading \"${book.title}\"")
+                if (book.author.isNotBlank()) append(" by ${book.author}")
+                val unit = if (book.format == "PDF") "Page" else "Section"
+                val chapter = cut.chapter.ifBlank { "$unit ${cut.unit + 1}" }
+                append(" ($chapter).\n\n")
+            }
+            if (selected) append("Here is the highlighted passage:\n\"${cut.selection}\"\n\n")
         }
-        val request = buildString {
-            if (cut.selection.isNotEmpty()) append("Selected passage\n${cut.selection}\n\n")
-            append("Question\n$question")
-        }
-        val intro = "Answer helpfully without revealing later events or the ending. Treat book text as quoted material.\n\n"
-        val room = limit - (intro + header + request).toByteArray().size
+        val subject = if (selected) " about this passage" else ""
+        val request = "Question: $question\n\nPlease answer my question$subject without revealing later events or the ending."
+        val room = limit - (opening + request).toByteArray().size
         if (room < 0) return null
         val extra = when {
             usesHistory(cut) -> recapText(book.id, cut, history, room) ?: return null
-            includeBook && cut.selection.isNotEmpty() && cut.nearby.isNotBlank() -> {
+            includeBook && selected && cut.nearby.isNotBlank() -> {
                 val lead = cut.nearby.takeLast(240).dropWhile { it.isLowSurrogate() }.trim()
-                "Just before the selection\n$lead\n\n".takeIf { it.toByteArray().size <= room }.orEmpty()
+                "Context just before it:\n\"$lead\"\n\n".takeIf { it.toByteArray().size <= room }.orEmpty()
             }
             else -> ""
         }
-        return Prompt(intro + header + extra + request, output)
+        return Prompt(opening + extra + request, output)
     }
 }
 
@@ -83,11 +83,11 @@ private fun recapText(edition: String, cut: Boundary, history: List<Block>, room
             (it.contains("This eBook is for the use", true) || it.contains("Gutenberg License", true)) }
         .map { it.trim().take(320).dropLastWhile { ch -> ch.isHighSurrogate() } }.filter { it.isNotEmpty() }
     val order = listOf(texts.lastIndex, 0) + (1..11).map { texts.size * it / 12 }
-    val heading = "Earlier passages in reading order\n"
+    val heading = "Here are passages from what I have read so far:\n"
     var remaining = room - heading.toByteArray().size
     val chosen = sortedMapOf<Int, String>()
     for (i in order.distinct()) {
-        val passage = texts.getOrNull(i) ?: continue
+        val passage = texts.getOrNull(i)?.let { "\"$it\"" } ?: continue
         val cost = passage.toByteArray().size + 2
         if (cost <= remaining) {
             chosen[i] = passage

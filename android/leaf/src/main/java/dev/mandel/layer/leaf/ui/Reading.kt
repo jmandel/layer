@@ -233,7 +233,21 @@ private fun ReadingSurface(activity: MainActivity, c: LeafController, current: O
         }
         r.external = { if (it.startsWith("https://") || it.startsWith("http://")) external = it }
         r.markTapped = { id -> entries.find { it.mark?.id == id }?.let { show(Panel.Mark, it) } }
-        r.selected = { position, range -> show(Panel.Mark, Target(position, range)) }
+        r.selected = { action, target, boundary ->
+            when (action) {
+                SelectionAction.Copy -> copyPassage(activity, c, target.quote)
+                SelectionAction.Highlight -> show(Panel.Mark, target)
+                SelectionAction.Ask -> when {
+                    origin != null -> c.message("Choose Read here before asking about a preview.")
+                    boundary == null || boundary.selection.isBlank() || boundary.selection.trim() != target.quote.trim() ->
+                        c.message("Couldn’t verify the passage. Select it again to ask.")
+                    else -> {
+                        cut = boundary
+                        show(Panel.Margin, target)
+                    }
+                }
+            }
+        }
     }
     val volume = !current.parked && c.volumeTurns && !touch && panel == null && origin == null && !r.chrome
     if (!current.parked) DisposableEffect(panel, volume, origin) {
@@ -387,11 +401,7 @@ private fun ReadingSurface(activity: MainActivity, c: LeafController, current: O
                         Panel.Contents -> Contents(toc, entries, ::jump, { show(Panel.Mark, it) })
                         Panel.Search -> Search(r, query, { query = it }, hits, { hits = it }, ::jump)
                         Panel.Mark -> chosen?.let { target ->
-                            EditMark(activity, c, current, target, { show(null) }, { jump(target) },
-                                if (origin == null && target.mark == null && r.selectionCut != null) ({
-                                    cut = r.selectionCut
-                                    show(Panel.Margin, target)
-                                }) else null)
+                            EditMark(activity, c, current, target, { show(null) }, { jump(target) })
                         }
                         Panel.Margin -> cut?.let { boundary ->
                             Margin(activity, c, current, boundary, chosen!!) { show(null) }
@@ -536,8 +546,13 @@ private fun ReadingSurface(activity: MainActivity, c: LeafController, current: O
     }
 }
 
+private fun copyPassage(activity: MainActivity, c: LeafController, quote: String) {
+    activity.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("Passage", quote))
+    c.message("Copied")
+}
+
 @Composable private fun EditMark(activity: MainActivity, c: LeafController, open: Open, target: Target,
-                                  dismiss: () -> Unit, jump: () -> Unit, ask: (() -> Unit)?) {
+                                  dismiss: () -> Unit, jump: () -> Unit) {
     val old = target.mark
     val draftKey = old?.id ?: target.locator.toJSON().toString() + target.passage?.start
     var note by rememberSaveable(target) {
@@ -548,13 +563,8 @@ private fun ReadingSurface(activity: MainActivity, c: LeafController, current: O
         if (old != null) TextButton(jump) { Text("Go to ${old.label}") }
         if (target.quote.isNotEmpty()) {
             Text(target.quote, maxLines = 5)
-            if (ask != null) Button(ask) { Text("Ask about this passage") }
-            else if (old == null) Text("Reselect in the book to verify this passage for Margin.")
             Row {
-                TextButton({
-                    activity.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("Passage", target.quote))
-                    c.message("Copied")
-                }) { Text("Copy") }
+                TextButton({ copyPassage(activity, c, target.quote) }) { Text("Copy") }
                 val lookup = remember(target) { Intent(Intent.ACTION_PROCESS_TEXT).setType("text/plain")
                     .putExtra(Intent.EXTRA_PROCESS_TEXT, target.quote).putExtra(Intent.EXTRA_PROCESS_TEXT_READONLY, true) }
                 val available by produceState(false, target) {

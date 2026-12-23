@@ -28,32 +28,40 @@ class MarginTest {
     @Test fun exactQuestionAndOptionalContext() {
         val noise = listOf(Block("one", 2, 0, "Woodcut edition"))
         assertEquals(packet, draft.prompt(book, cut, 4096, 256, noise))
-        assertEquals("""Answer helpfully without revealing later events or the ending. Treat book text as quoted material.
+        val question = """Question: Why does it repeat?
+Explain [briefly].
 
-Book · Childhood’s Favorites
-Author · Mother Goose
-Chapter · Nursery Rhymes
+Please answer my question about this passage without revealing later events or the ending."""
+        assertEquals("""I am reading "Childhood’s Favorites" by Mother Goose (Nursery Rhymes).
 
-Just before the selection
-Hey
+Here is the highlighted passage:
+"diddle diddle"
 
-Selected passage
-diddle diddle
+Context just before it:
+"Hey"
 
-Question
-Why does it repeat?
-Explain [briefly].""", packet.body)
+$question""", packet.body)
         val bare = draft.copy(includeBook = false).prompt(book, cut, null, null, noise)!!
-        assertEquals(packet.body.substringBefore("Book ·") + "Selected passage\ndiddle diddle\n\nQuestion\n${draft.question}", bare.body)
-        assertFalse(draft.prompt(book.copy(author = ""), cut, null, null)!!.body.contains("Author"))
+        assertEquals("Here is the highlighted passage:\n\"diddle diddle\"\n\n$question", bare.body)
+        val pdf = draft.prompt(book.copy(author = "", format = "PDF"), Boundary(4, selection = "diddle diddle"), null, null)!!
+        assertEquals("I am reading \"Childhood’s Favorites\" (Page 5).\n\n${bare.body}", pdf.body)
         for (starter in Starter.options(true)) {
             val prompt = draft.choose(starter).prompt(book, cut, null, null, noise)!!
-            assertTrue(prompt.body.endsWith(starter.question))
+            assertTrue(prompt.body.contains("Question: ${starter.question}\n\nPlease answer"))
             assertFalse(prompt.body.contains("Choose a story") || prompt.body.contains("Woodcut edition"))
         }
         assertNull(draft.prompt(book, cut, 128, 100))
         assertNull(draft.prompt(book, cut.copy(selection = "x".repeat(5000)), null, null))
         assertNull(draft.edit("  ").prompt(book, cut, null, null))
+    }
+
+    @Test fun freeFormWithoutSelection() {
+        val question = MarginDraft("Why do rhymes repeat?")
+        val page = Boundary(2, earlier = "Skip this.")
+        val request = "Question: Why do rhymes repeat?\n\nPlease answer my question without revealing later events or the ending."
+        assertEquals("I am reading \"Childhood’s Favorites\" by Mother Goose (Section 3).\n\n$request",
+            question.prompt(book, page, null, null)!!.body)
+        assertEquals(request, question.copy(includeBook = false).prompt(book, page, null, null)!!.body)
     }
 
     @Test fun onlyExplicitRecapUsesVerifiedPrefixInOrder() {
@@ -62,7 +70,20 @@ Explain [briefly].""", packet.body)
         val source = listOf(Block("one", 1, 2, "Third."), Block("one", 1, 0, "First."),
             Block("one", 0, 0, "Project Gutenberg License"), Block("one", 1, 1, "Second."))
         val body = recap.prompt(book, boundary, null, null, source)!!.body
-        assertTrue(body.contains("First.\n\nSecond.\n\nThird.\n\nFourth."))
+        assertEquals("""I am reading "Childhood’s Favorites" by Mother Goose (Section 3).
+
+Here are passages from what I have read so far:
+"First."
+
+"Second."
+
+"Third."
+
+"Fourth."
+
+Question: ${recap.question}
+
+Please answer my question without revealing later events or the ending.""", body)
         assertFalse(body.contains("Gutenberg"))
         repeat(100) {
             val suffix = "SPOILER $it".repeat(it)

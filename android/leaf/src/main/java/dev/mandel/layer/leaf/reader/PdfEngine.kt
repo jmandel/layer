@@ -6,6 +6,7 @@ import android.graphics.Bitmap
 import android.graphics.Rect
 import android.util.LruCache
 import android.os.Bundle
+import android.view.ActionMode
 import android.view.LayoutInflater
 import android.view.ViewGroup
 import androidx.compose.foundation.Image
@@ -27,14 +28,20 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerInputChange
 import androidx.compose.ui.input.pointer.PointerInputScope
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.ViewCompositionStrategy
 import androidx.compose.ui.unit.dp
 import dev.mandel.layer.design.LayerTheme
+import dev.mandel.layer.leaf.core.Boundary
 import dev.mandel.layer.leaf.core.Passage
+import dev.mandel.layer.leaf.core.inks
 import dev.mandel.layer.leaf.core.Spreads
 import dev.mandel.layer.leaf.core.pageTurn
 import dev.mandel.layer.leaf.core.selectWords
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
@@ -78,7 +85,7 @@ internal class PdfBitmaps(
 class PdfEngine(val file: PdfFile) : PdfEngineProvider<PdfLayout, PdfLayout, PdfEditor> {
     internal val bitmaps = PdfBitmaps(render = file::render)
     var marks by mutableStateOf(listOf<Ink>())
-    var select: (Passage) -> Unit = {}
+    internal var select: (SelectionAction, Passage, Boundary?) -> Unit = { _, _, _ -> }
     var activate: (String) -> Unit = {}
     var tap: (Float) -> Unit = {}
     override fun createEmptyPreferences() = PdfLayout()
@@ -153,6 +160,16 @@ internal suspend fun PointerInputScope.pdfTaps(
     }
 }
 
+// Capture the range and verify it against the same PDFium text read, even on the right leaf.
+internal class PdfSelection(val passage: Passage, raw: String, private val bounds: Rect) {
+    private val cut = Boundary.pdf(passage.page, raw, passage)
+
+    fun menu(scope: CoroutineScope, select: (SelectionAction, Passage, Boundary?) -> Unit, dismiss: () -> Unit) =
+        SelectionMenu(scope, bounds, dismiss) { action ->
+            select(action, passage, if (action == SelectionAction.Ask) cut else null)
+        }
+}
+
 private suspend fun <T> background(block: () -> T) = withContext(Dispatchers.IO) { runCatching(block).getOrNull() }
 
 @Composable private fun Page(engine: PdfEngine, index: Int, layout: PdfLayout, active: Boolean, focus: () -> Unit) {
@@ -175,7 +192,21 @@ private suspend fun <T> background(block: () -> T) = withContext(Dispatchers.IO)
                 background { cache.load(next, pixels) }
         }
     }
-    val marks = remember(engine.marks, index) { engine.marks.filter { it.range.page == index } }
+    val view = LocalView.current
+    var coordinates by remember { mutableStateOf<LayoutCoordinates?>(null) }
+    var selection by remember(index, active, bitmap) { mutableStateOf<PdfSelection?>(null) }
+    selection?.let { hit ->
+        DisposableEffect(hit, view) {
+            val menu = hit.menu(scope, engine.select) { if (selection === hit) selection = null }
+            val mode = view.startActionMode(menu, ActionMode.TYPE_FLOATING)
+            if (mode == null) selection = null
+            onDispose { mode?.finish() }
+        }
+    }
+    val marks = remember(engine.marks, index, selection) {
+        val saved = engine.marks.filter { it.range.page == index }
+        selection?.let { saved + Ink(it.passage, inks[0].second, null) } ?: saved
+    }
     val boxes by produceState(emptyList<Pair<Rect, Ink>>(), marks, bitmap) {
         if (marks.isEmpty()) {
             value = emptyList()
@@ -204,6 +235,7 @@ private suspend fun <T> background(block: () -> T) = withContext(Dispatchers.IO)
         var zoom by remember(base, active) { mutableFloatStateOf(base) }
         var pan by remember(base, active) { mutableStateOf(Offset.Zero) }
         val transform = rememberTransformableState { factor, offset, _ ->
+            selection = null
             zoom = (zoom * factor).coerceIn(1f, maxOf(base, 5f))
             val x = constraints.maxWidth * (zoom / fit - 1).coerceAtLeast(0f) / 2
             val y = constraints.maxHeight * (zoom * minOf(1f, constraints.maxWidth.toFloat() / constraints.maxHeight / ratio) - 1).coerceAtLeast(0f) / 2
@@ -211,9 +243,14 @@ private suspend fun <T> background(block: () -> T) = withContext(Dispatchers.IO)
         }
         Image(remember(bitmap) { bitmap.asImageBitmap() }, "Page ${index + 1}", Modifier.aspectRatio(ratio)
             .graphicsLayer { scaleX = zoom; scaleY = zoom; translationX = pan.x; translationY = pan.y }
+            .onGloballyPositioned { coordinates = it }
             .transformable(transform, canPan = { zoom > 1f })
             .pointerInput(active, boxes) {
                 pdfTaps(tap = { point ->
+                    if (selection != null) {
+                        selection = null
+                        return@pdfTaps false
+                    }
                     focus()
                     val x = (point.x * bitmap.width / size.width).toInt()
                     val y = (point.y * bitmap.height / size.height).toInt()
@@ -231,15 +268,30 @@ private suspend fun <T> background(block: () -> T) = withContext(Dispatchers.IO)
                     pan = Offset.Zero
                 })
             }
-            .pointerInput(active) {
+            .pointerInput(active, index) {
                 var first = Offset.Zero
                 var last = Offset.Zero
-                detectDragGesturesAfterLongPress(onDragStart = { first = it; last = it; focus() },
+                detectDragGesturesAfterLongPress(
+                    onDragStart = {
+                        selection = null
+                        first = it
+                        last = it
+                        focus()
+                    },
                     onDragEnd = {
                         val w = size.width
                         val h = size.height
+                        val start = first
+                        val end = last
+                        val coords = coordinates?.takeIf { it.isAttached } ?: return@detectDragGesturesAfterLongPress
+                        val a = coords.localToRoot(start)
+                        val b = coords.localToRoot(end)
+                        val bounds = Rect(a.x.toInt(), a.y.toInt(), b.x.toInt(), b.y.toInt()).apply {
+                            sort()
+                            inset(-1, -1)
+                        }
                         scope.launch {
-                            background {
+                            selection = background {
                                 file.page(index) { p ->
                                     p.openTextPage().use { t ->
                                         fun at(pos: Offset): Int {
@@ -248,10 +300,12 @@ private suspend fun <T> background(block: () -> T) = withContext(Dispatchers.IO)
                                         }
                                         val count = t.textPageCountChars()
                                         val raw = t.textPageGetText(0, count).orEmpty()
-                                        if (count == raw.length) selectWords(index, raw, at(first), at(last)) else null
+                                        if (count != raw.length) null else selectWords(index, raw, at(start), at(end))?.let {
+                                            PdfSelection(it, raw, bounds)
+                                        }
                                     }
                                 }
-                            }?.let(engine.select)
+                            }
                         }
                     }) { change, _ -> last = change.position; change.consume() }
             }

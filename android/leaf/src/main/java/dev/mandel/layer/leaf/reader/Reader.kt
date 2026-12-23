@@ -2,21 +2,25 @@
 
 package dev.mandel.layer.leaf.reader
 
+import android.graphics.Rect
 import android.view.ActionMode
 import android.view.Menu
 import android.view.MenuItem
+import android.view.View
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.fragment.app.FragmentActivity
 import androidx.fragment.app.FragmentContainerView
 import dev.mandel.layer.leaf.R
-import dev.mandel.layer.leaf.core.Passage
 import dev.mandel.layer.leaf.core.pageTurn
 import dev.mandel.layer.leaf.core.Boundary
 import dev.mandel.layer.leaf.margin.boundary
 import dev.mandel.layer.leaf.core.Spreads
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.isActive
 import org.readium.r2.navigator.*
 import org.readium.r2.navigator.epub.*
@@ -42,8 +46,7 @@ class Reader(val book: OpenBook, val positions: List<Locator>, initial: Locator?
     var paired = false
     var chrome by mutableStateOf(false)
     internal var image by mutableStateOf<ImageHit?>(null)
-    var selected: (Locator, Passage?) -> Unit = { _, _ -> }
-    var selectionCut: Boundary? = null
+    internal var selected: (SelectionAction, Target, Boundary?) -> Unit = { _, _, _ -> }
     var moved: (Locator) -> Unit = {}
     var external: (String) -> Unit = {}
     var markTapped: (String) -> Unit = {}
@@ -92,18 +95,59 @@ suspend fun OpenBook.reader(initial: Locator? = null): Reader {
     return Reader(this, positions, initial?.takeIf { loc -> positions.any { it.href == loc.href } })
 }
 
-private class SelectionMenu(val selected: (ActionMode) -> Unit) : ActionMode.Callback {
+internal enum class SelectionAction(val label: String) { Copy("Copy"), Highlight("Highlight"), Ask("Ask") }
+
+internal class SelectionMenu(
+    private val scope: CoroutineScope,
+    private val bounds: Rect? = null,
+    private val dismiss: () -> Unit = {},
+    private val choose: suspend (SelectionAction) -> Unit,
+) : ActionMode.Callback2() {
+    private var pending: Job? = null
+
     override fun onCreateActionMode(mode: ActionMode, menu: Menu): Boolean {
         menu.clear()
-        menu.add("Highlight, note or ask").setShowAsAction(MenuItem.SHOW_AS_ACTION_IF_ROOM)
+        for (action in SelectionAction.entries) {
+            menu.add(Menu.NONE, action.ordinal + 1, action.ordinal, action.label)
+                .setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS)
+        }
         return true
     }
+
+    override fun onGetContentRect(mode: ActionMode, view: View, outRect: Rect) {
+        if (bounds != null) outRect.set(bounds) else super.onGetContentRect(mode, view, outRect)
+    }
+
     override fun onPrepareActionMode(mode: ActionMode, menu: Menu) = false
+
     override fun onActionItemClicked(mode: ActionMode, item: MenuItem): Boolean {
-        selected(mode)
+        val action = SelectionAction.entries.getOrNull(item.itemId - 1) ?: return false
+        if (pending?.isActive == true) return true
+        // Readium must finish reading the live range before Android closes the toolbar.
+        pending = scope.launch {
+            try { choose(action) } finally { mode.finish() }
+        }
         return true
     }
-    override fun onDestroyActionMode(mode: ActionMode) {}
+
+    override fun onDestroyActionMode(mode: ActionMode) {
+        pending?.cancel()
+        dismiss()
+    }
+}
+
+internal fun Reader.epubMenu(
+    scope: CoroutineScope,
+    read: suspend (EpubNavigatorFragment) -> Locator?,
+    verify: suspend (Locator) -> Boundary?,
+) = SelectionMenu(scope) { action ->
+    val epub = navigator as? EpubNavigatorFragment ?: return@SelectionMenu
+    val locator = read(epub) ?: return@SelectionMenu
+    val cut = if (action == SelectionAction.Ask) runCatching { verify(locator) }.getOrNull() else null
+    if (currentCoroutineContext().isActive && navigator === epub) {
+        epub.clearSelection()
+        selected(action, Target(locator), cut)
+    }
 }
 
 internal fun PdfLayout.epubCss(vertical: Boolean) = RsProperties(
@@ -142,15 +186,8 @@ fun Reader.PageHost(activity: FragmentActivity, layout: PdfLayout, prefs: EpubPr
         val fragment = if (pdf != null) {
             pdf.tap = ::tap
             pdf.activate = { markTapped(it) }
-            pdf.select = { passage ->
-                scope.launch {
-                    val raw = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                        pdf.file.text(passage.page)
-                    }
-                    if (!kotlinx.coroutines.currentCoroutineContext().isActive) return@launch
-                    selectionCut = Boundary.pdf(passage.page, raw, passage)
-                    selected(positions[passage.page], passage)
-                }
+            pdf.select = { action, passage, cut ->
+                selected(action, Target(positions[passage.page], passage), cut)
             }
             PdfNavigatorFactory(pub, pdf).createFragmentFactory(start, layout)
                 .instantiate(activity.classLoader, PdfNavigatorFragment::class.java.name)
@@ -158,17 +195,7 @@ fun Reader.PageHost(activity: FragmentActivity, layout: PdfLayout, prefs: EpubPr
             val config = EpubNavigatorFragment.Configuration(
                 shouldApplyInsetsPadding = false,
                 readiumCssRsProperties = layout.epubCss(prefs.verticalText == true),
-                selectionActionModeCallback = SelectionMenu { mode ->
-                    scope.launch {
-                        val epub = navigator as? EpubNavigatorFragment ?: return@launch
-                        val selection = epub.currentSelection()
-                        if (selection != null) {
-                            selectionCut = runCatching { boundary(selection.locator) }.getOrNull()
-                            selected(selection.locator, null)
-                        }
-                        mode.finish()
-                    }
-                },
+                selectionActionModeCallback = epubMenu(scope, { it.currentSelection()?.locator }, { boundary(it) }),
             )
             EpubNavigatorFactory(pub).createFragmentFactory(start, initialPreferences = prefs,
                 configuration = config, listener = object : EpubNavigatorFragment.Listener {

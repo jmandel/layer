@@ -1,6 +1,7 @@
 package dev.mandel.layer.leaf
 
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
@@ -85,7 +86,7 @@ class PolishTest {
         }
         ui.setContent {
             LayerTheme {
-                Column {
+                Column(Modifier.height(260.dp)) {
                     MarginForm(session, cloud, true, { error("Unexpected approval") }, { saved = session.answer }) {}
                 }
             }
@@ -111,7 +112,11 @@ class PolishTest {
             finish.complete(Unit)
         }
         ui.onNodeWithText("View sent prompt").performScrollTo().performClick()
-        ui.onNodeWithText(body).assertExists()
+        val prompt = ui.onNodeWithText(body).assertIsDisplayed().getUnclippedBoundsInRoot()
+        val hide = ui.onNodeWithText("Hide sent prompt").assertIsDisplayed()
+        assertTrue(prompt.top >= hide.getUnclippedBoundsInRoot().bottom)
+        hide.performClick()
+        ui.onNodeWithText(body).assertDoesNotExist()
         ui.onNodeWithText("Save as note").performScrollTo().performClick()
         ui.runOnIdle { assertEquals("A refrain [repeated].", saved) }
         field.performScrollTo().performTextReplacement("Why rhyme?")
@@ -149,7 +154,7 @@ class PolishTest {
         ui.runOnIdle {
             assertEquals(0, reads)
             val text = (sent.single().parts.single() as Part.Text).text
-            assertTrue(text.endsWith("What is a nursery rhyme?"))
+            assertTrue(text.startsWith("Question: What is a nursery rhyme?"))
             assertTrue("Rhymes" !in text && "Earlier text" !in text)
         }
         ui.onNodeWithText("Recap so far").performScrollTo().performClick()

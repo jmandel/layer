@@ -4,6 +4,8 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -14,7 +16,9 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
@@ -238,7 +242,7 @@ internal fun MarginForm(session: MarginSession, model: ModelInfo?, confirm: Bool
             if (session.canSave) TextButton(save) { Text("Save as note") }
             var expanded by remember(sent) { mutableStateOf(false) }
             TextButton({ expanded = !expanded }) { Text(if (expanded) "Hide sent prompt" else "View sent prompt") }
-            if (expanded) SelectionContainer { Text(sent.prompt.body) }
+            if (expanded) SentPrompt(sent.prompt.body)
         }
         if (!running) {
             MarginTasks(quote.isNotEmpty()) { session.edit(draft.choose(it)) }
@@ -251,4 +255,15 @@ internal fun MarginForm(session: MarginSession, model: ModelInfo?, confirm: Bool
         }
         Button(::ask, Modifier.fillMaxWidth(), enabled = ready) { Text("Ask") }
     }
+}
+
+@OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
+@Composable private fun SentPrompt(body: String) {
+    val start = remember { BringIntoViewRequester() }
+    val preview = with(LocalDensity.current) { 96.dp.toPx() }
+    SelectionContainer {
+        Text(body, Modifier.fillMaxWidth().bringIntoViewRequester(start))
+    }
+    // Long prompts can exceed the entire folded sheet. Reveal the beginning once.
+    LaunchedEffect(start) { start.bringIntoView(Rect(0f, 0f, 1f, preview)) }
 }
