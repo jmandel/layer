@@ -57,9 +57,7 @@ internal fun ExplanationCard(
     state: AiDescribeState?,
     layerAi: LayerAiUi,
     selectedAiProfileId: String?,
-    onDownloadNano: () -> Unit,
-    onRetry: () -> Unit,
-    onPickProfile: (String) -> Unit,
+    onGenerate: (profileId: String?, allowDownload: Boolean) -> Unit,
     onOpenLayer: (requestAccess: Boolean) -> Unit,
     onCancel: () -> Unit,
 ) {
@@ -70,44 +68,23 @@ internal fun ExplanationCard(
     val scheme = MaterialTheme.colorScheme
     var pickerOpen by remember { mutableStateOf(false) }
     val nanoId = ModelPolicy.GEMINI_NANO_PROFILE_ID
-    val canSwitch = layerOffered || layerAi.profiles.isNotEmpty()
+    val view = explanationView(state, cachedDescription, layerAi, selectedAiProfileId)
+    val (currentId, provenance, displayText, status, canSwitch) = view
     val requestAccess = layerAi.mode == LayerAiMode.NEEDS_APPROVAL
-
-    val displayText = when {
-        state is AiDescribeState.Streaming && state.partialText.isNotBlank() -> state.partialText
-        state is AiDescribeState.Ready && state.text.isNotBlank() -> state.text
-        !cachedDescription.isNullOrBlank() -> cachedDescription
-        else -> null
-    }
-    val provenance = provenanceFor(state, !cachedDescription.isNullOrBlank(), layerAi, selectedAiProfileId)
-
-    // A6: any in-flight explanation (Layer or Gemini Nano) gets an explicit, instant Stop (§4). The top BusyLine
-    // stays the single ambient progress indicator, so Stop is a plain text button with no spinner (§8).
-    val aiActive = state is AiDescribeState.Checking ||
-        state is AiDescribeState.Streaming ||
-        state is AiDescribeState.Downloading
-    // After Stop the controller clears this image's state; remember that the user stopped it so the card reads
-    // "Stopped" (with a way to restart) rather than a stale "Analyzing image…" that nothing is driving.
+    val aiActive = state?.active == true
     var stoppedByUser by remember { mutableStateOf(false) }
-    LaunchedEffect(state) { if (state != null) stoppedByUser = false }
+    LaunchedEffect(aiActive) { if (aiActive) stoppedByUser = false }
     val stop: () -> Unit = {
         stoppedByUser = true
+        pickerOpen = false
         onCancel()
     }
-    val restart: () -> Unit = {
+    fun generate(id: String?) {
         stoppedByUser = false
-        onRetry()
+        pickerOpen = false
+        onGenerate(id, id == nanoId && state is AiDescribeState.Downloadable)
     }
-
-    // Which chip reads as "current": explicit choice first, else whatever produced the text on screen.
-    val currentId = selectedAiProfileId ?: when (state) {
-        is AiDescribeState.Ready, is AiDescribeState.Streaming -> {
-            val backend = (state as? AiDescribeState.Ready)?.backend ?: (state as AiDescribeState.Streaming).backend
-            if (backend == AiBackend.LAYER) layerAi.profiles.firstOrNull { it.label == provenance }?.id else nanoId
-        }
-        is AiDescribeState.Downloadable, is AiDescribeState.Downloading -> nanoId
-        else -> null
-    }
+    val restart: () -> Unit = { generate(currentId) }
 
     Column(
         modifier = Modifier
@@ -118,7 +95,6 @@ internal fun ExplanationCard(
         verticalArrangement = Arrangement.spacedBy(Space.sm),
     ) {
         DisableSelection {
-            // Header: icon + provenance badge, trailing Switch (or Regenerate when nothing to switch to).
             Row(
                 modifier = Modifier.fillMaxWidth().heightIn(min = TouchMin),
                 verticalAlignment = Alignment.CenterVertically,
@@ -146,6 +122,14 @@ internal fun ExplanationCard(
                         .weight(1f)
                         .semantics { contentDescription = "Explained by $provenance" },
                 )
+                if (view.canRegenerate) {
+                    LayerIconButton(
+                        icon = ScrollIcons.Refresh,
+                        description = "Regenerate explanation",
+                        tint = scheme.onSurfaceVariant,
+                        onClick = restart,
+                    )
+                }
                 if (canSwitch) {
                     TextButton(
                         onClick = { pickerOpen = !pickerOpen },
@@ -153,13 +137,6 @@ internal fun ExplanationCard(
                     ) {
                         Text(if (pickerOpen) "Done" else "Switch")
                     }
-                } else if (displayText != null && !aiActive) {
-                    LayerIconButton(
-                        icon = ScrollIcons.Refresh,
-                        description = "Regenerate explanation",
-                        tint = scheme.onSurfaceVariant,
-                        onClick = restart,
-                    )
                 }
                 if (aiActive) {
                     TextButton(
@@ -186,19 +163,13 @@ internal fun ExplanationCard(
                         ModelPickChip(
                             label = prof.label,
                             selected = currentId == prof.id,
-                            onClick = {
-                                pickerOpen = false
-                                onPickProfile(prof.id)
-                            },
+                            onClick = { generate(prof.id) },
                         )
                     }
                     ModelPickChip(
                         label = AiBackend.PROMPT.label,
                         selected = currentId == nanoId,
-                        onClick = {
-                            pickerOpen = false
-                            onPickProfile(nanoId)
-                        },
+                        onClick = { generate(nanoId) },
                     )
                     if (layerOffered) {
                         ModelPickChip(
@@ -223,14 +194,12 @@ internal fun ExplanationCard(
             modifier = Modifier.padding(end = Space.sm),
             verticalArrangement = Arrangement.spacedBy(Space.sm),
         ) {
+            if (status != null) DisableSelection {
+                Text(status, style = MaterialTheme.typography.labelMedium, color = scheme.primary)
+                BusyLine(busy = true)
+            }
             when {
-                displayText != null -> {
-                    Text(
-                        text = displayText,
-                        style = MaterialTheme.typography.bodyMedium.copy(lineHeight = 22.sp),
-                        color = scheme.onSurface,
-                    )
-                }
+                state is AiDescribeState.Checking || state is AiDescribeState.Streaming -> Unit
 
                 state is AiDescribeState.Downloadable -> DisableSelection {
                     Column(verticalArrangement = Arrangement.spacedBy(Space.xs)) {
@@ -241,7 +210,7 @@ internal fun ExplanationCard(
                             color = scheme.onSurfaceVariant,
                         )
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(Space.sm)) {
-                            FilledTonalButton(onClick = onDownloadNano, modifier = Modifier.heightIn(min = TouchMin)) {
+                            FilledTonalButton(onClick = { generate(nanoId) }, modifier = Modifier.heightIn(min = TouchMin)) {
                                 Text("Download Gemini Nano")
                             }
                             if (layerAi.mode == LayerAiMode.NEEDS_APPROVAL || layerAi.mode == LayerAiMode.NEEDS_MODEL) {
@@ -255,6 +224,7 @@ internal fun ExplanationCard(
 
                 state is AiDescribeState.Downloading -> DisableSelection {
                     NanoDownloadProgress(state = state)
+                    if (state.totalBytes <= 0L) BusyLine(busy = true)
                 }
 
                 state is AiDescribeState.Error -> DisableSelection {
@@ -270,9 +240,9 @@ internal fun ExplanationCard(
                                     Text(layerActionLabel(layerAi))
                                 }
                             }
-                            TextButton(onClick = restart, modifier = Modifier.heightIn(min = TouchMin)) { Text("Try again") }
+                            if (displayText == null) TextButton(onClick = restart, modifier = Modifier.heightIn(min = TouchMin)) { Text("Try again") }
                             if (currentId != nanoId) {
-                                TextButton(onClick = { onPickProfile(nanoId) }, modifier = Modifier.heightIn(min = TouchMin)) {
+                                TextButton(onClick = { generate(nanoId) }, modifier = Modifier.heightIn(min = TouchMin)) {
                                     Text("Use Gemini Nano")
                                 }
                             }
@@ -302,7 +272,7 @@ internal fun ExplanationCard(
                     }
                 }
 
-                state == null && stoppedByUser -> DisableSelection {
+                state == null && stoppedByUser && displayText == null -> DisableSelection {
                     Column(verticalArrangement = Arrangement.spacedBy(Space.xs)) {
                         Text(
                             text = "Stopped.",
@@ -315,17 +285,24 @@ internal fun ExplanationCard(
                     }
                 }
 
-                else -> DisableSelection {
-                    // The viewer's top BusyLine owns the single progress indicator; the card stays text-only (§8).
+                state == null && displayText == null -> DisableSelection {
                     Text(
-                        text = (state as? AiDescribeState.Checking)?.label ?: "Analyzing image…",
+                        text = "Analyzing image…",
                         style = MaterialTheme.typography.bodySmall,
                         color = scheme.onSurfaceVariant,
                     )
                 }
             }
+            if (displayText != null) {
+                if (state != null && state !is AiDescribeState.Ready && state !is AiDescribeState.Streaming) {
+                    Text("Saved explanation", style = MaterialTheme.typography.labelMedium, color = scheme.onSurfaceVariant)
+                }
+                Text(
+                    text = displayText,
+                    style = MaterialTheme.typography.bodyMedium.copy(lineHeight = 22.sp),
+                    color = scheme.onSurface,
+                )
+            }
         }
     }
 }
-
-/** Real, measured Gemini Nano download progress — never an indeterminate loop (§8). */

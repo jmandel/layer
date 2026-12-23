@@ -8,8 +8,6 @@ import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.TextRecognizer
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import dev.mandel.layer.client.inference.Capabilities
-import dev.mandel.layer.client.inference.InferenceErrorCode
-import dev.mandel.layer.client.inference.InferenceEvent
 import dev.mandel.layer.client.inference.InferenceRequest
 import dev.mandel.layer.client.inference.LayerInference
 import dev.mandel.layer.client.inference.Part
@@ -21,8 +19,8 @@ import java.io.File
 import java.io.FileInputStream
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.channelFlow
-import kotlinx.coroutines.guava.await
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.tasks.await
@@ -32,22 +30,6 @@ enum class AiBackend(val label: String) {
     PROMPT("Gemini Nano · On device"),
     IMAGE_DESCRIPTION("Gemini Nano · On device"),
     LAYER("Layer AI"),
-}
-
-sealed interface AiDescribeState {
-    data class Checking(val label: String = "Analyzing image…") : AiDescribeState
-    data class Downloadable(val backend: AiBackend) : AiDescribeState
-    data class Downloading(
-        val bytesDownloaded: Long,
-        val totalBytes: Long,
-        val startedAtMs: Long = System.currentTimeMillis(),
-        val lastProgressAtMs: Long = startedAtMs,
-        val backend: AiBackend = AiBackend.PROMPT,
-    ) : AiDescribeState
-    data class Streaming(val partialText: String, val backend: AiBackend, val routeLabel: String = backend.label) : AiDescribeState
-    data class Ready(val text: String, val backend: AiBackend, val routeLabel: String = backend.label) : AiDescribeState
-    data class Unavailable(val reason: String) : AiDescribeState
-    data class Error(val message: String, val openLayerSettings: Boolean = false) : AiDescribeState
 }
 
 /**
@@ -137,27 +119,27 @@ class ImageReaderEngine(
         ocrText: String? = null,
         postContext: String? = null,
         allowCloud: Boolean = false,
-    ): Flow<AiDescribeState> = channelFlow {
+    ): Flow<AiDescribeState> = flow {
         val client = layerInference
         if (client == null) {
-            send(AiDescribeState.Unavailable("Layer inference isn't available."))
-            return@channelFlow
+            emit(AiDescribeState.Unavailable("Layer inference isn't available."))
+            return@flow
         }
         if (!profile.local && !allowCloud) {
-            send(AiDescribeState.Error("Cloud explanation requires an explicit tap."))
-            return@channelFlow
+            emit(AiDescribeState.Error("Cloud explanation requires an explicit tap."))
+            return@flow
         }
-        send(AiDescribeState.Checking("Connecting to ${profile.label}…"))
+        emit(AiDescribeState.Checking("Preparing image…"))
         val file = images.ensureCachedFile(imageUrl)
         if (file == null) {
-            send(AiDescribeState.Error("Couldn't load image for ${profile.label}."))
-            return@channelFlow
+            emit(AiDescribeState.Error("Couldn't load image for ${profile.label}."))
+            return@flow
         }
         val mime = sniffImageMime(file, imageUrl)
         val pfd = runCatching { ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY) }.getOrNull()
         if (pfd == null) {
-            send(AiDescribeState.Error("Couldn't open cached image file."))
-            return@channelFlow
+            emit(AiDescribeState.Error("Couldn't open cached image file."))
+            return@flow
         }
         val req = InferenceRequest(
             target = Target.Profile(profile.id),
@@ -169,41 +151,7 @@ class ImageReaderEngine(
             maxOutputTokens = 320,
             temperature = 0.2f,
         )
-        var routeLabel = profile.label
-        val acc = StringBuilder()
-        client.generate(req, closeInputFdsAfterSubmit = true).collect { ev ->
-            when (ev) {
-                is InferenceEvent.Queued -> send(AiDescribeState.Checking("Waiting for ${profile.label}…"))
-                is InferenceEvent.Started -> {
-                    routeLabel = ev.route.displayName
-                    send(AiDescribeState.Checking("Running $routeLabel…"))
-                }
-                is InferenceEvent.Progress -> send(AiDescribeState.Checking(ev.stage.ifBlank { "Running $routeLabel…" }))
-                is InferenceEvent.Delta -> {
-                    if (ev.text.isNotEmpty()) {
-                        acc.append(ev.text)
-                        send(AiDescribeState.Streaming(acc.toString().trim(), AiBackend.LAYER, routeLabel))
-                    }
-                }
-                is InferenceEvent.Completed -> {
-                    val finalText = acc.toString().trim()
-                    if (finalText.isBlank()) {
-                        send(AiDescribeState.Error("$routeLabel returned an empty explanation."))
-                    } else {
-                        send(AiDescribeState.Ready(finalText, AiBackend.LAYER, routeLabel))
-                    }
-                }
-                is InferenceEvent.Failed -> {
-                    val needsSettings = ev.error.code == InferenceErrorCode.ACCESS_REQUIRED ||
-                        ev.error.code == InferenceErrorCode.MODEL_MISSING ||
-                        ev.error.code == InferenceErrorCode.SIGN_IN_REQUIRED
-                    send(AiDescribeState.Error(ev.error.message, openLayerSettings = needsSettings))
-                }
-                InferenceEvent.Cancelled -> Unit
-                // Only conversations with tools have these.
-                is InferenceEvent.Thinking, is InferenceEvent.ToolDelta, is InferenceEvent.ToolCall, is InferenceEvent.Carry -> Unit
-            }
-        }
+        emitAll(layerExplanation(profile.label, client.generate(req, closeInputFdsAfterSubmit = true)))
     }
 
     private val nano = NanoVision(images)

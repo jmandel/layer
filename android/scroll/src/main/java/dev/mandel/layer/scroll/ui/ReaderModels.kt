@@ -63,11 +63,9 @@ internal data class LayerAiUi(
     val modelDownloading: Boolean,
 ) {
     companion object {
-        fun from(installed: Boolean, caps: Capabilities?): LayerAiUi {
-            if (!installed || caps == null) return LayerAiUi(LayerAiMode.STANDALONE, emptyList(), false)
-            val usable = caps.profiles.filter { p ->
-                p.availability == Availability.READY && (if (p.local) caps.localGranted else caps.cloudGranted)
-            }
+        fun from(caps: Capabilities?): LayerAiUi {
+            if (caps == null) return LayerAiUi(LayerAiMode.STANDALONE, emptyList(), false)
+            val usable = caps.profiles.filter { ModelPolicy.usable(caps, it) }
             val downloading = caps.models.any { it.provider == Provider.GEMMA && it.availability == Availability.DOWNLOADING }
             val mode = when {
                 !caps.localGranted && !caps.cloudGranted -> LayerAiMode.NEEDS_APPROVAL
@@ -79,23 +77,52 @@ internal data class LayerAiUi(
     }
 }
 
-/** Provenance like "Gemma 4 E2B · On device", "Claude Sonnet 4.6 · OpenRouter", "Gemini Nano · On device". */
-internal fun provenanceFor(state: AiDescribeState?, hasCached: Boolean, layerAi: LayerAiUi, selectedId: String?): String {
-    fun layerLabel(route: String): String =
-        if (" · " in route) route
-        else layerAi.profiles.firstOrNull { it.label.startsWith(route) }?.label ?: route
-    return when (state) {
-        is AiDescribeState.Streaming ->
-            if (state.backend == AiBackend.LAYER) layerLabel(state.routeLabel) else state.backend.label
-        is AiDescribeState.Ready ->
-            if (state.backend == AiBackend.LAYER) layerLabel(state.routeLabel) else state.backend.label
+internal data class ExplanationView(
+    val currentId: String?,
+    val provenance: String,
+    val displayText: String?,
+    val status: String?,
+    val canSwitch: Boolean,
+    val canRegenerate: Boolean,
+)
+
+internal fun explanationView(
+    state: AiDescribeState?,
+    cached: String?,
+    layer: LayerAiUi,
+    selectedId: String?,
+): ExplanationView {
+    val nano = ModelPolicy.GEMINI_NANO_PROFILE_ID
+    val current = state?.model?.id ?: when (state) {
+        is AiDescribeState.Downloadable, is AiDescribeState.Downloading, is AiDescribeState.Unavailable -> nano
+        else -> selectedId
+    }
+    val provenance = state?.model?.label ?: when (state) {
+        is AiDescribeState.Ready -> state.routeLabel
+        is AiDescribeState.Streaming -> state.routeLabel
         is AiDescribeState.Downloadable, is AiDescribeState.Downloading -> AiBackend.PROMPT.label
         else -> when {
-            hasCached -> "Saved explanation"
-            selectedId == ModelPolicy.GEMINI_NANO_PROFILE_ID -> AiBackend.PROMPT.label
-            else -> layerAi.profiles.firstOrNull { it.id == selectedId }?.label ?: "Explanation"
+            state == null && !cached.isNullOrBlank() -> "Saved explanation"
+            current == nano -> AiBackend.PROMPT.label
+            else -> layer.profiles.find { it.id == current }?.label ?: "Explanation"
         }
     }
+    val text = when (state) {
+        is AiDescribeState.Streaming -> state.partialText
+        is AiDescribeState.Ready -> state.text
+        is AiDescribeState.Checking, is AiDescribeState.Downloading -> null
+        else -> cached
+    }?.takeIf { it.isNotBlank() }
+    val status = when (state) {
+        is AiDescribeState.Checking -> state.label
+        is AiDescribeState.Streaming -> "Streaming…"
+        else -> null
+    }
+    return ExplanationView(
+        current, provenance, text, status,
+        canSwitch = layer.mode != LayerAiMode.STANDALONE || layer.profiles.isNotEmpty(),
+        canRegenerate = text != null && state?.active != true,
+    )
 }
 
 /** OCR failures surface ML Kit / decoder exception text; map them to calm copy (§6). */

@@ -16,6 +16,8 @@ import com.google.mlkit.genai.prompt.TextPart
 import com.google.mlkit.genai.prompt.generateContentRequest
 import dev.mandel.layer.scroll.ai.ImageReaderEngine.Companion.buildExplainPrompt
 import dev.mandel.layer.scroll.ui.ImageCache
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.buffer
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.guava.await
@@ -59,7 +61,7 @@ internal class NanoVision(private val images: ImageCache) {
         postContext: String? = null,
         allowDownload: Boolean = false,
     ): Flow<AiDescribeState> = channelFlow {
-        send(AiDescribeState.Checking("Analyzing image with Gemini Nano…"))
+        send(AiDescribeState.Checking("Preparing image…"))
         images.ensureCachedFile(imageUrl)
         aiLock.withLock {
             // 1. Try GenAI Prompt API (multimodal Gemini Nano: image + OCR + post context).
@@ -80,7 +82,7 @@ internal class NanoVision(private val images: ImageCache) {
                 tryEmit = { trySend(it) },
             )
         }
-    }
+    }.buffer(Channel.UNLIMITED) // ML Kit callbacks cannot suspend. Preserve the last chunk before completion.
 
     /** Returns true if Prompt API produced a terminal state (Ready/Downloadable/Error); false to fall back. */
     private suspend fun tryPromptApi(
@@ -100,6 +102,7 @@ internal class NanoVision(private val images: ImageCache) {
         val status = try {
             model.checkStatus()
         } catch (t: Throwable) {
+            if (t is kotlinx.coroutines.CancellationException) throw t
             Log.w(TAG, "Prompt API checkStatus failed, will try ImageDescription fallback", t)
             return false
         }
@@ -164,12 +167,13 @@ internal class NanoVision(private val images: ImageCache) {
                 temperature = 0.2f
                 maxOutputTokens = 256
             }
+            emit(AiDescribeState.Checking("Running Gemini Nano…"))
             val acc = StringBuilder()
             model.generateContentStream(request).collect { resp ->
                 val chunk = resp.candidates.firstOrNull()?.text.orEmpty()
                 if (chunk.isNotEmpty()) {
                     acc.append(chunk)
-                    emit(AiDescribeState.Streaming(acc.toString().trim(), AiBackend.PROMPT))
+                    emit(AiDescribeState.Streaming(acc.toString(), AiBackend.PROMPT))
                 }
             }
             val finalText = acc.toString().trim()
@@ -300,11 +304,12 @@ internal class NanoVision(private val images: ImageCache) {
 
         try {
             val request = ImageDescriptionRequest.builder(bmp).build()
+            emit(AiDescribeState.Checking("Running Gemini Nano…"))
             val acc = StringBuilder()
             val result = client.runInference(request) { chunk ->
                 if (chunk.isNotEmpty()) {
                     acc.append(chunk)
-                    tryEmit(AiDescribeState.Streaming(acc.toString().trim(), AiBackend.IMAGE_DESCRIPTION))
+                    tryEmit(AiDescribeState.Streaming(acc.toString(), AiBackend.IMAGE_DESCRIPTION))
                 }
             }.await()
             val finalText = result.description.trim().ifBlank { acc.toString().trim() }

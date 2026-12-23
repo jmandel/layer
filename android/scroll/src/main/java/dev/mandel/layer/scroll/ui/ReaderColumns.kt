@@ -44,7 +44,6 @@ import androidx.compose.ui.unit.dp
 import dev.mandel.layer.design.PillShape
 import dev.mandel.layer.design.Space
 import dev.mandel.layer.design.TouchMin
-import dev.mandel.layer.scroll.ModelPolicy
 import dev.mandel.layer.scroll.ai.AiDescribeState
 import dev.mandel.layer.scroll.model.ImageInsight
 import dev.mandel.layer.scroll.model.MediaItem
@@ -171,9 +170,7 @@ internal fun InterleavedReaderColumn(
                                 state = aiState,
                                 layerAi = layerAi,
                                 selectedAiProfileId = selectedAiProfileId,
-                                onDownloadNano = { onTriggerAi(media.url, true, true, ModelPolicy.GEMINI_NANO_PROFILE_ID) },
-                                onRetry = { onTriggerAi(media.url, true, true, selectedAiProfileId) },
-                                onPickProfile = { pid -> onTriggerAi(media.url, false, true, pid) },
+                                onGenerate = { id, download -> onTriggerAi(media.url, download, true, id) },
                                 onOpenLayer = { requestAccess -> onOpenLayer(media.url, requestAccess) },
                                 onCancel = { onCancelAi(media.url) },
                             )
@@ -308,9 +305,7 @@ internal fun SplitReaderColumn(
                         state = aiStates[activeItem.url],
                         layerAi = layerAi,
                         selectedAiProfileId = selectedAiProfileId,
-                        onDownloadNano = { onTriggerAi(activeItem.url, true, true, ModelPolicy.GEMINI_NANO_PROFILE_ID) },
-                        onRetry = { onTriggerAi(activeItem.url, true, true, selectedAiProfileId) },
-                        onPickProfile = { pid -> onTriggerAi(activeItem.url, false, true, pid) },
+                        onGenerate = { id, download -> onTriggerAi(activeItem.url, download, true, id) },
                         onOpenLayer = { requestAccess -> onOpenLayer(activeItem.url, requestAccess) },
                         onCancel = { onCancelAi(activeItem.url) },
                     )

@@ -101,27 +101,20 @@ internal fun MediaViewerOverlay(
     val pagerState = rememberPagerState(initialPage = initialPage, pageCount = { stills.size })
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
-    // PackageManager IPC stays off the main thread; until it answers we draw the standalone UI (§1, §11).
-    val layerInstalled by produceState(initialValue = false, context) {
-        value = withContext(Dispatchers.IO) { LayerInference.isAvailable(context) }
-    }
-    val layerAi = remember(layerInstalled, layerAiCaps) { LayerAiUi.from(layerInstalled, layerAiCaps) }
-
-    // Refresh Layer inference capabilities whenever the viewer opens so newly connected models appear immediately.
-    LaunchedEffect(target.post.postKey, layerInstalled) {
-        if (layerInstalled) onRefreshLayerCaps()
-    }
+    // The capabilities probe already checks installation on IO.
+    val layerAi = remember(layerAiCaps) { LayerAiUi.from(layerAiCaps) }
+    LaunchedEffect(target.post.postKey) { onRefreshLayerCaps() }
 
     // ...and again whenever we come back from Layer (approval / download / sign-in happen there).
     val lifecycleOwner = LocalLifecycleOwner.current
     val latestRefresh by androidx.compose.runtime.rememberUpdatedState(onRefreshLayerCaps)
-    DisposableEffect(lifecycleOwner, layerInstalled) {
+    DisposableEffect(lifecycleOwner) {
         val lifecycle = lifecycleOwner.lifecycle
         var skipSyntheticResume = lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 if (skipSyntheticResume) skipSyntheticResume = false
-                else if (layerInstalled) latestRefresh()
+                else latestRefresh()
             }
         }
         lifecycle.addObserver(observer)
@@ -146,6 +139,11 @@ internal fun MediaViewerOverlay(
             awaitingLayerUrl = null
             onShowMessage("Couldn't open Layer")
         }
+    }
+
+    val triggerAi: (String, Boolean, Boolean, String?) -> Unit = { url, download, force, id ->
+        if (id != null) onSelectAiProfile(id)
+        onRequestAi(url, target.post.text, download, force, id)
     }
 
     // On compact screens, tapping or pinching an interleaved image opens full-screen zoom canvas.
@@ -192,10 +190,6 @@ internal fun MediaViewerOverlay(
 
         val scheme = MaterialTheme.colorScheme
         val anyOcrBusy = stills.any { it.url in ocrInFlight }
-        val anyAiInferenceBusy = stills.any {
-            val st = aiStates[it.url]
-            st is AiDescribeState.Checking || st is AiDescribeState.Streaming
-        }
 
         // Pre-stitch OCR across pages with overlap deduplication.
         val pageTexts by produceState<List<String?>>(List(stills.size) { null }, stills, insights) {
@@ -295,8 +289,8 @@ internal fun MediaViewerOverlay(
                     )
                 }
 
-                // ONE single ambient progress hairline for the whole viewer (§8).
-                BusyLine(busy = anyOcrBusy || anyAiInferenceBusy)
+                // Inference progress lives beside the corresponding explanation.
+                BusyLine(busy = anyOcrBusy)
 
                 // Body: unfolded 50/50 split OR compact interleaved flow
                 if (isWide) {
@@ -354,10 +348,7 @@ internal fun MediaViewerOverlay(
                                 fontStep = fontStep,
                                 onSelectPage = { idx -> scope.launch { pagerState.animateScrollToPage(idx) } },
                                 onRetryOcr = { url -> onRequestOcr(listOf(url), true) },
-                                onTriggerAi = { url, allowDownload, force, profileId ->
-                                    if (profileId != null) onSelectAiProfile(profileId)
-                                    onRequestAi(url, target.post.text, allowDownload, force, profileId)
-                                },
+                                onTriggerAi = triggerAi,
                                 onOpenLayer = openLayer,
                                 onCancelAi = onCancelAi,
                             )
@@ -379,10 +370,7 @@ internal fun MediaViewerOverlay(
                         fontStep = fontStep,
                         onOpenZoom = { idx -> zoomModalPage = idx },
                         onRetryOcr = { url -> onRequestOcr(listOf(url), true) },
-                        onTriggerAi = { url, allowDownload, force, profileId ->
-                            if (profileId != null) onSelectAiProfile(profileId)
-                            onRequestAi(url, target.post.text, allowDownload, force, profileId)
-                        },
+                        onTriggerAi = triggerAi,
                         onOpenLayer = openLayer,
                         onCancelAi = onCancelAi,
                         modifier = Modifier

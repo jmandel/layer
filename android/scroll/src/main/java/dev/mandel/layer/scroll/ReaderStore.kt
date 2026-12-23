@@ -4,10 +4,13 @@ import dev.mandel.layer.client.inference.Capabilities
 import dev.mandel.layer.client.inference.Profile
 import dev.mandel.layer.scroll.ModelPolicy.GEMINI_NANO_PROFILE_ID
 import dev.mandel.layer.scroll.ModelPolicy.resolveAiRoute
+import dev.mandel.layer.scroll.ai.AiBackend
 import dev.mandel.layer.scroll.ai.AiDescribeState
+import dev.mandel.layer.scroll.ai.ExplanationModel
 import dev.mandel.layer.scroll.ai.ImageReaderEngine
 import dev.mandel.layer.scroll.db.ScrollRepository
 import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -81,7 +84,8 @@ internal class ReaderStore(
     val readerFontStep: StateFlow<Int> = _readerFontStep.asStateFlow()
 
     private val ocrJobs = ConcurrentHashMap<String, Job>()
-    private val aiJobs = ConcurrentHashMap<String, Job>()
+    private data class Run(val job: Job, val previous: AiDescribeState.Ready?)
+    private val aiJobs = mutableMapOf<String, Run>()
     private val aiJobsLock = Any()
 
     fun restore() {
@@ -164,95 +168,119 @@ internal class ReaderStore(
     ) {
         val engine = imageReader ?: return
         if (url.isBlank()) return
-        if (!force && explicitProfileId == null && !repo.getImageInsight(url)?.aiDescription.isNullOrBlank()) return
+        val automatic = !force && explicitProfileId == null
+        if (automatic && !repo.getImageInsight(url)?.aiDescription.isNullOrBlank()) return
+
+        val selected = _selectedAiProfileId.value
+        val known = _layerAiCaps.value
+        val initial = when {
+            explicitProfileId == GEMINI_NANO_PROFILE_ID -> nano
+            explicitProfileId != null -> ExplanationModel(
+                explicitProfileId,
+                known?.profiles?.find { it.id == explicitProfileId }?.label ?: "Layer AI",
+            )
+            automatic && known == null && selected == null -> null
+            else -> resolveAiRoute(known, selected, null).profile.asModel()
+        }
 
         val job = scope.launch(start = CoroutineStart.LAZY) {
             val self = coroutineContext[Job]!!
-            hydrated.await()
+            var model = initial
+            fun publish(state: AiDescribeState?) = synchronized(aiJobsLock) {
+                if (aiJobs[url]?.job === self) {
+                    _aiDescribeStates.update { if (state == null) it - url else it + (url to state) }
+                }
+            }
             try {
-                // If OCR is already running for this image, wait briefly so the vision model receives extracted text.
+                hydrated.await()
                 repo.warmInsights(listOf(url))
-                if (!force && explicitProfileId == null && !repo.getImageInsight(url)?.aiDescription.isNullOrBlank()) return@launch
-                ocrJobs[url]?.join()
+                if (automatic && !repo.getImageInsight(url)?.aiDescription.isNullOrBlank()) {
+                    publish(null) // The cold SQLite lookup supplied the answer.
+                    return@launch
+                }
+                ocrJobs[url]?.let {
+                    publish(AiDescribeState.Checking("Reading image text…", model))
+                    it.join()
+                }
                 val ocrText = repo.getImageInsight(url)?.ocrText
-
-                // Refresh Layer capabilities if not yet known (or when user explicitly switched).
-                val caps = if (_layerAiCaps.value == null || explicitProfileId != null) {
-                    engine.probeLayerCapabilities().also { _layerAiCaps.value = it }
-                } else {
-                    _layerAiCaps.value
+                val caps = when {
+                    explicitProfileId == GEMINI_NANO_PROFILE_ID -> null
+                    known != null && explicitProfileId == null -> known
+                    else -> engine.probeLayerCapabilities().also { _layerAiCaps.value = it }
                 }
-
-                val route = resolveAiRoute(
-                    caps = caps,
-                    selectedLocalProfileId = _selectedAiProfileId.value,
-                    explicitProfileId = explicitProfileId,
-                )
-
+                val route = resolveAiRoute(caps, selected, explicitProfileId)
+                if (explicitProfileId != null && explicitProfileId != GEMINI_NANO_PROFILE_ID && route.profile == null) {
+                    publish(AiDescribeState.Error("This model is unavailable. Try again or switch models.", true, model))
+                    return@launch
+                }
+                model = route.profile.asModel()
                 val flow = if (route.profile != null) {
-                    engine.describeViaLayer(
-                        imageUrl = url,
-                        profile = route.profile,
-                        ocrText = ocrText,
-                        postContext = postContext,
-                        allowCloud = route.allowCloud,
-                    )
+                    engine.describeViaLayer(url, route.profile, ocrText, postContext, route.allowCloud)
                 } else {
-                    engine.describeUrl(
-                        imageUrl = url,
-                        ocrText = ocrText,
-                        postContext = postContext,
-                        allowDownload = allowDownload,
-                    )
+                    engine.describeUrl(url, ocrText, postContext, allowDownload)
                 }
-
                 flow.collect { state ->
-                    if (aiJobs[url] !== self) return@collect
+                    if (synchronized(aiJobsLock) { aiJobs[url]?.job !== self }) return@collect
                     if (state is AiDescribeState.Ready) {
                         repo.saveImageInsight(url = url, aiDescription = state.text)
                     }
-                    if (aiJobs[url] !== self) return@collect
-                    _aiDescribeStates.update { it + (url to state) }
+                    publish(when (state) {
+                        is AiDescribeState.Checking -> state.copy(model = model)
+                        is AiDescribeState.Streaming -> state.copy(model = model)
+                        is AiDescribeState.Ready -> state.copy(model = model)
+                        is AiDescribeState.Error -> state.copy(model = model)
+                        else -> state
+                    })
                 }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                publish(AiDescribeState.Error("Couldn't explain this image. Try again.", model = model))
             } finally {
-                // A6: Only remove if this exact Job instance is still the active job for [url].
-                aiJobs.remove(url, self)
+                synchronized(aiJobsLock) {
+                    if (aiJobs[url]?.job === self) {
+                        if (_aiDescribeStates.value[url]?.active == true) {
+                            publish(AiDescribeState.Error("Explanation interrupted. Try again.", model = model))
+                        }
+                        aiJobs.remove(url)
+                    }
+                }
             }
         }
 
-        synchronized(aiJobsLock) {
+        // Claim the image and publish before starting any suspending work. Never hold this
+        // lock during cancellation, capability probes or database access.
+        val replaced = synchronized(aiJobsLock) {
             val existing = aiJobs[url]
-            if (force || explicitProfileId != null) {
-                if (existing != null) {
-                    aiJobs.remove(url, existing)
-                    existing.cancel()
-                }
-            } else if (existing?.isActive == true) {
+            if (automatic && existing != null) {
                 job.cancel()
                 return
             }
-            aiJobs[url] = job
+            val previous = _aiDescribeStates.value[url] as? AiDescribeState.Ready ?: existing?.previous
+            aiJobs[url] = Run(job, previous)
+            val label = initial?.let { "Connecting to ${it.label.substringBefore(" · ")}…" } ?: "Preparing image…"
+            _aiDescribeStates.update { it + (url to AiDescribeState.Checking(label, initial)) }
+            existing
         }
+        replaced?.job?.cancel()
         job.start()
     }
 
     fun cancelAiDescription(url: String) {
-        val cancelled = synchronized(aiJobsLock) {
-            aiJobs.remove(url)
-        }
-        cancelled?.cancel()
-        val prev = _aiDescribeStates.value[url]
-        when {
-            prev is AiDescribeState.Downloading && prev.backend != dev.mandel.layer.scroll.ai.AiBackend.LAYER -> {
-                _aiDescribeStates.update { it + (url to AiDescribeState.Downloadable(prev.backend)) }
+        val run = synchronized(aiJobsLock) {
+            val current = aiJobs.remove(url) ?: return
+            val state = _aiDescribeStates.value[url]
+            if (state?.active == true) {
+                val restore = current.previous ?: (state as? AiDescribeState.Downloading)
+                    ?.takeIf { repo.getImageInsight(url)?.aiDescription.isNullOrBlank() }
+                    ?.let { AiDescribeState.Downloadable(it.backend) }
+                _aiDescribeStates.update { if (restore == null) it - url else it + (url to restore) }
             }
-            prev is AiDescribeState.Downloadable && prev.backend != dev.mandel.layer.scroll.ai.AiBackend.LAYER -> Unit
-            prev is AiDescribeState.Ready -> Unit
-            else -> {
-                // For Layer inference or active generation cancellation, clear cleanly without resetting to Gemini Nano Downloadable.
-                _aiDescribeStates.update { it - url }
-            }
+            current
         }
+        run.job.cancel()
     }
 
+    private val nano = ExplanationModel(GEMINI_NANO_PROFILE_ID, AiBackend.PROMPT.label)
+    private fun Profile?.asModel() = if (this == null) nano else ExplanationModel(id, label)
 }
