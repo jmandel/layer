@@ -284,9 +284,9 @@ class AssistActivity : HelmActivity() {
                                 app?.let { "Can see: $it" } ?: "Helm", style = MaterialTheme.typography.labelLarge,
                                 color = MaterialTheme.colorScheme.primary, modifier = Modifier.padding(start = 4.dp, bottom = 12.dp),
                             )
-                            Composer(host, Drafts.SHEET, "What do you want done?", listenAtOnce = true) { text, given ->
+                            Composer(host, Drafts.SHEET, "What do you want done?", listenAtOnce = true) { d, _ ->
                                 lifecycleScope.launch {
-                                    agent.send(null, text, screen.await(), given)
+                                    agent.send(null, d.text.trim(), screen.await(), d.files)
                                     finish()
                                 }
                             }

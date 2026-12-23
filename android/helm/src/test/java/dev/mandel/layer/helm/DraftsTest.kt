@@ -107,4 +107,84 @@ class DraftsTest {
         d.remove("a", a("ok"))
         assertEquals(listOf("ok"), deleted.toList())
     }
+
+    private fun ask(vararg files: String) = Ask("q", "waiting", files.map(::a), How.AFTER)
+
+    @Test fun returnedMessagesGoUnderTheDraftWithAllTheirFiles() {
+        val d = open()
+        d.write("a", "typing"); d.has("a", *Array(7) { "f$it" })
+        d.add("a", "one\ntwo", listOf(a("x"), a("y"), a("z")))
+        assertEquals("typing\none\ntwo", d["a"].text)
+        assertEquals(10, d["a"].files.size)
+        d.has("a", "more")
+        assertEquals(10, d["a"].files.size)
+        assertEquals(listOf("8 files at most"), problems.toList())
+    }
+
+    @Test fun changingAWaitingMessagePutsTheDraftAsideUntilItsSent() {
+        val d = open()
+        d.write("a", "half said"); d.has("a", "f1")
+        d.edit("a", ask("w1", "w2"), 2)
+        assertEquals("waiting", d["a"].text)
+        d.write("a", "changed"); d.remove("a", a("w1")); d.has("a", "new")
+        assertTrue(deleted.isEmpty())
+        assertEquals(setOf("att-f1", "att-w1", "att-w2", "att-new"), d.files)
+        val sent = d.take("a")
+        assertEquals("changed" to listOf(a("w2"), a("new")), sent.text to sent.files)
+        assertEquals(2 to How.AFTER, sent.editing!!.let { it.at to it.ask.how })
+        assertEquals(listOf("w1"), deleted.toList())
+        assertEquals(Draft("half said", listOf(a("f1"))), d["a"])
+    }
+
+    @Test fun givingUpHandsTheMessageBackAsItWas() {
+        val d = open()
+        d.write("a", "half said")
+        d.edit("a", ask("w1"), 0)
+        d.write("a", ""); d.remove("a", a("w1")); d.has("a", "new")
+        assertEquals(ask("w1"), d.cancel("a")!!.ask)
+        assertEquals(listOf("new"), deleted.toList())
+        assertEquals(Draft("half said"), d["a"])
+        assertEquals(null, d.cancel("a"))
+    }
+
+    @Test fun bothComeBackIfTheAppDiesMeanwhile() {
+        val d = open()
+        d.write("a", "half said"); d.has("a", "f1"); d.edit("a", ask("w1"), 1); d.write("a", "changed")
+        d.write("b", "other"); d.edit("b", ask("w2"), 0); d.write("b", ""); d.remove("b", a("w2"))
+        d.save()
+        val again = open()
+        assertEquals(Draft("half said\nchanged", listOf(a("f1"), a("w1"))), again["a"])
+        assertEquals(Draft("other\nwaiting", listOf(a("w2"))), again["b"])
+        assertTrue(again.has("q"))
+    }
+
+    @Test fun deletingTheChatDeletesWhatWasPutAsideToo() {
+        val d = open()
+        d.has("a", "f1"); d.edit("a", ask("w1"), 0); d.has("a", "new"); d.remove("a", a("w1"))
+        d.drop("a")
+        assertEquals(setOf("f1", "w1", "new"), deleted.toSet())
+        assertEquals(Draft(), d["a"])
+    }
+
+    @Test fun remembersWhichMessagesItTookAcrossARestart() {
+        val d = open()
+        d.add("a", "", id = "none"); d.add("a", "one", id = "i0"); d.edit("a", ask(), 0); d.take("a"); d.take("a")
+        assertEquals(Draft(), d["a"])
+        d.save()
+        var again = open()
+        assertTrue(again.has("i0") && again.has("q") && again.has("none") && !again.has("i9"))
+        assertEquals(Draft(), again["taken"])
+        for (i in 1..50) again.add("a", "x", id = "i$i")
+        again.save(); again = open()
+        assertTrue(!again.has("i0") && again.has("i1") && again.has("i50"))
+    }
+
+    @Test fun messagesReturnedWhileOneIsBeingChangedAllShow() {
+        val d = open()
+        d.write("a", "half said"); d.edit("a", ask("w1", "w2"), 0); d.write("a", "changed"); d.remove("a", a("w1"))
+        d.add("a", "another", listOf(a("f2")), "i1"); d.add("a", "last", id = "i2")
+        assertEquals(null, d.cancel("a"))
+        assertEquals(Draft("half said\nchanged\nanother\nlast", listOf(a("w2"), a("f2"))), d["a"])
+        assertEquals(listOf("w1"), deleted.toList())
+    }
 }

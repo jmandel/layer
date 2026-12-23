@@ -48,6 +48,20 @@ class ChatTest {
         assertEquals(c(listOf("x")), Chats.decode(old))
     }
 
+    @Test fun aStoppedCallReadsAsDoneInAnOlderHelm() {
+        val c = chat.with(Entry("x", "a2", Entry.Kind.TOOL, tool = ToolRun("c1", "js", "{}", "Skipped: the owner sent a message.", ToolRun.State.STOPPED), at = 7))
+        assertEquals(c, Chats.decode(Chats.encode(c)))
+        fun JSONObject.tool() = getJSONArray("entries").let { a -> List(a.length()) { a.getJSONObject(it) } }.first { it.getString("id") == "x" }.getJSONObject("tool")
+        for (o in listOf(Chats.encode(c), JSONObject(Sync.shared(c)))) {
+            assertEquals("DONE", o.tool().getString("state"))
+            assertEquals(true, o.tool().getBoolean("stopped"))
+        }
+        assertEquals(ToolRun.State.STOPPED, Sync.merge(Chat("c", ""), JSONObject(Sync.shared(c))).entry("x")!!.tool!!.state)
+        // And one from an older Helm, which never says.
+        val old = Chats.encode(c).apply { tool().remove("stopped") }
+        assertEquals(ToolRun.State.DONE, Chats.decode(old).entry("x")!!.tool!!.state)
+    }
+
     @Test fun toolsReadWellWhileStillBeingWritten() {
         fun t(name: String, args: String) = ToolRun("c", name, args)
         assertEquals("Working", Tools.title(t("js", "{\"ab")))

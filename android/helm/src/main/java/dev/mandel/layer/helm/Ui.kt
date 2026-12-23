@@ -2,7 +2,9 @@ package dev.mandel.layer.helm
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
@@ -55,19 +57,25 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.LayoutCoordinates
@@ -75,8 +83,12 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -84,7 +96,9 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -351,7 +365,7 @@ private fun Home(
         Composer(
             host, null, "What do you want done?", Modifier.padding(horizontal = gutter).padding(bottom = 12.dp),
             model = model.label, onModel = { picking = true }, off = off, onAllow = { g, on -> agent.allow(g, on, null) },
-        ) { text, files -> onChat(agent.send(null, text, files = files)) }
+        ) { d, _ -> onChat(agent.send(null, d.text.trim(), files = d.files)) }
     }
 }
 
@@ -454,6 +468,8 @@ private fun ChatPane(
     val state = rememberLazyListState()
     var menu by remember { mutableStateOf(false) }
     var picking by remember { mutableStateOf<Picking?>(null) }
+    /** Counts up each time a waiting message is taken into the box. */
+    var changing by remember { mutableIntStateOf(0) }
     var rewriting by rememberSaveable(chat.id) { mutableStateOf<String?>(null) }
     val path = chat.path
     val idle = run == null
@@ -468,9 +484,13 @@ private fun ChatPane(
             if (!more) follow = true else if (moving) follow = false
         }
     }
-    val end = path.size + 1
+    val end = path.size // the item after them, "now"; past it, a list goes to the top of its last one instead
     val grown = path.lastOrNull()?.let { it.text.length + (it.tool?.let { t -> t.args.length + t.output.length } ?: 0) } ?: 0
-    LaunchedEffect(chat.id, chat.leaf, grown, run?.screen, run?.queued) { if (follow) state.scrollToItem(end, Int.MAX_VALUE / 2) }
+    val interrupting = run?.status == "Interrupting"
+    LaunchedEffect(chat.id, chat.leaf, grown, run?.screen, run?.queued, interrupting) { if (follow) state.scrollToItem(end, Int.MAX_VALUE / 2) }
+    // The keyboard and the messages waiting take room from below, where the newest line is.
+    val last by rememberUpdatedState(end)
+    LaunchedEffect(state) { snapshotFlow { state.layoutInfo.viewportSize.height }.collect { if (follow) state.scrollToItem(last, Int.MAX_VALUE / 2) } }
 
     Column(modifier.statusBarsPadding().navigationBarsPadding().imePadding()) {
         LayerTopBar(
@@ -485,67 +505,91 @@ private fun ChatPane(
                 }
             },
         )
-        Box(Modifier.weight(1f)) {
-            LazyColumn(
-                Modifier.fillMaxSize(), state,
-                contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = gutter, vertical = 8.dp),
-            ) {
-                itemsIndexed(path, key = { _, e -> e.id }) { i, e ->
-                    val next = path.getOrNull(i + 1)
-                    val versions = chat.versions(e)
-                    Column(Modifier.fillMaxWidth()) {
-                        when (e.kind) {
-                            Entry.Kind.OWNER -> if (rewriting == e.id) {
-                                Rewrite(e.text, onCancel = { rewriting = null }) { rewriting = null; follow = true; agent.rewrite(chat.id, e.id, it) }
-                            } else Asked(e, idle, onView, onCopy = { host.copy(e.text) }) { rewriting = e.id }
-                            Entry.Kind.THINKING -> Thought(e.text, live = run != null && next == null)
-                            Entry.Kind.SAY -> SelectionContainer { Markdown(e.text, Modifier.padding(vertical = 8.dp).widthIn(max = 600.dp)) }
-                            Entry.Kind.TOOL -> ToolRow(agent, e, e.id == current, onView)
-                            Entry.Kind.PROBLEM -> Text(e.text, Modifier.padding(vertical = 8.dp), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.error)
+        BoxWithConstraints(Modifier.weight(1f)) {
+            val room = waitingRoom(maxHeight)
+            Column(Modifier.fillMaxSize()) {
+                Box(Modifier.weight(1f)) {
+                    LazyColumn(
+                        Modifier.fillMaxSize(), state,
+                        contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = gutter, vertical = 8.dp),
+                    ) {
+                        itemsIndexed(path, key = { _, e -> e.id }) { i, e ->
+                            val next = path.getOrNull(i + 1)
+                            val versions = chat.versions(e)
+                            Column(Modifier.fillMaxWidth()) {
+                                when (e.kind) {
+                                    Entry.Kind.OWNER -> if (rewriting == e.id) {
+                                        Rewrite(e.text, onCancel = { rewriting = null }) { rewriting = null; follow = true; agent.rewrite(chat.id, e.id, it) }
+                                    } else Asked(e, idle, onView, onCopy = { host.copy(e.text) }) { rewriting = e.id }
+                                    Entry.Kind.THINKING -> Thought(e.text, live = run != null && next == null)
+                                    Entry.Kind.SAY -> SelectionContainer { Markdown(e.text, Modifier.padding(vertical = 8.dp).widthIn(max = 600.dp)) }
+                                    Entry.Kind.TOOL -> ToolRow(agent, e, e.id == current, onView)
+                                    Entry.Kind.PROBLEM -> if (e.text == Agent.STOPPED) {
+                                        // The step that was cut off already says so.
+                                        if (path.getOrNull(i - 1)?.tool?.state != ToolRun.State.STOPPED) StepLine(R.drawable.ic_helm_stop, "You stopped it", Tone.PAST)
+                                    }
+                                    else Text(e.text, Modifier.padding(vertical = 8.dp), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.error)
+                                }
+                                // Alternatives sit where the branches part: on the owner's message, or at the end of the answer they belong to.
+                                if (versions.size > 1 && e.kind == Entry.Kind.OWNER) Versions(versions, e, idle, Modifier.align(Alignment.End)) { agent.show(chat.id, it) }
+                                val ends = next == null || next.kind == Entry.Kind.OWNER
+                                if (ends && e.kind != Entry.Kind.OWNER && (idle || i < lastQuestion)) {
+                                    val question = chat.question(e.id)
+                                    val first = path.getOrNull(path.indexOf(question) + 1) ?: e
+                                    AnswerActions(
+                                        e, chat.versions(first), first, idle,
+                                        onCopy = { host.copy(path.subList(path.indexOf(first), i + 1).filter { it.kind == Entry.Kind.SAY }.joinToString("\n\n") { it.text }) },
+                                        onRerun = { follow = true; agent.rerun(chat.id, e.id) },
+                                        onRerunWith = { picking = Picking(e.id) },
+                                        onBranch = { agent.branch(chat.id, e.id)?.let(onOpenChat) },
+                                        onShow = { agent.show(chat.id, it) },
+                                    )
+                                }
+                            }
                         }
-                        // Alternatives sit where the branches part: on the owner's message, or at the end of the answer they belong to.
-                        if (versions.size > 1 && e.kind == Entry.Kind.OWNER) Versions(versions, e, idle, Modifier.align(Alignment.End)) { agent.show(chat.id, it) }
-                        val ends = next == null || next.kind == Entry.Kind.OWNER
-                        if (ends && e.kind != Entry.Kind.OWNER && (idle || i < lastQuestion)) {
-                            val question = chat.question(e.id)
-                            val first = path.getOrNull(path.indexOf(question) + 1) ?: e
-                            AnswerActions(
-                                e, chat.versions(first), first, idle,
-                                onCopy = { host.copy(path.subList(path.indexOf(first), i + 1).filter { it.kind == Entry.Kind.SAY }.joinToString("\n\n") { it.text }) },
-                                onRerun = { follow = true; agent.rerun(chat.id, e.id) },
-                                onRerunWith = { picking = Picking(e.id) },
-                                onBranch = { agent.branch(chat.id, e.id)?.let(onOpenChat) },
-                                onShow = { agent.show(chat.id, it) },
-                            )
+                        item("now") {
+                            if (run != null) Column(Modifier.padding(vertical = 4.dp).semantics { liveRegion = LiveRegionMode.Polite }) {
+                                val last = path.lastOrNull()
+                                // Say what's going on only when nothing above is visibly moving.
+                                val moving = last?.tool?.state == ToolRun.State.FORMING || last?.tool?.state == ToolRun.State.RUNNING ||
+                                    (last?.kind == Entry.Kind.SAY && run.status == "Answering") || (last?.kind == Entry.Kind.THINKING)
+                                if (!moving && !interrupting) StepLine(R.drawable.ic_helm_now, run.status, Tone.NOW)
+                                if (showLive && run.screen != null) Miniature(run.screen, run.shape, Modifier.padding(top = 12.dp).width(168.dp), onGrow)
+                                // A gesture under way finishes first, so an interruption can take some seconds. Last, where it's sure to show.
+                                if (interrupting) StepLine(R.drawable.ic_helm_now, run.status, Tone.NOW)
+                            } else if (showLive) LeftBehind(host, chat)
                         }
                     }
+                    if (!follow && state.canScrollForward) {
+                        val scope = androidx.compose.runtime.rememberCoroutineScope()
+                        Surface(
+                            onClick = { follow = true; scope.launch { state.animateScrollToItem(end, Int.MAX_VALUE / 2) } },
+                            Modifier.align(Alignment.BottomCenter).padding(bottom = 8.dp).size(48.dp), shape = CircleShape, color = MaterialTheme.colorScheme.secondaryContainer,
+                        ) { Box(contentAlignment = Alignment.Center) { Icon(painterResource(R.drawable.ic_helm_down), "Newest", Modifier.size(24.dp)) } }
+                    }
                 }
-                item("now") {
-                    if (run != null) Column(Modifier.padding(vertical = 4.dp).semantics { liveRegion = LiveRegionMode.Polite }) {
-                        val last = path.lastOrNull()
-                        // Say what's going on only when nothing above is visibly moving.
-                        val moving = last?.tool?.state == ToolRun.State.FORMING || last?.tool?.state == ToolRun.State.RUNNING ||
-                            (last?.kind == Entry.Kind.SAY && run.status == "Answering") || (last?.kind == Entry.Kind.THINKING)
-                        if (!moving) StepLine(R.drawable.ic_helm_now, run.status, Tone.NOW)
-                        if (showLive && run.screen != null) Miniature(run.screen, run.shape, Modifier.padding(top = 12.dp).width(168.dp), onGrow)
-                        for (q in run.queued) Asked(Entry(parent = null, kind = Entry.Kind.OWNER, text = q.text, files = q.files), false, onView, waiting = true, onCopy = {}) {}
-                    } else if (showLive) LeftBehind(host, chat)
+                // By the box they came from, and out of the way of what's being read.
+                key(chat.id) {
+                    Waiting(chat.id, run?.queued.orEmpty(), room, gutter) { a ->
+                        // One already being changed goes back first, as far as it's got.
+                        agent.putBack(chat.id, undone = false)
+                        val taken = agent.takeAsk(chat.id, a.id) != null
+                        if (taken) changing++
+                        taken
+                    }
                 }
-            }
-            if (!follow && state.canScrollForward) {
-                val scope = androidx.compose.runtime.rememberCoroutineScope()
-                Surface(
-                    onClick = { follow = true; scope.launch { state.animateScrollToItem(end, Int.MAX_VALUE / 2) } },
-                    Modifier.align(Alignment.BottomCenter).padding(bottom = 8.dp).size(48.dp), shape = CircleShape, color = MaterialTheme.colorScheme.secondaryContainer,
-                ) { Box(contentAlignment = Alignment.Center) { Icon(painterResource(R.drawable.ic_helm_down), "Newest", Modifier.size(24.dp)) } }
             }
         }
         Composer(
             host, chat.id, if (run != null) "Add something" else "Ask for more", Modifier.padding(horizontal = gutter).padding(bottom = 12.dp),
             onStop = if (run != null) ({ agent.stop(chat.id) }) else null,
             model = chat.model.label, onModel = { picking = Picking(null) },
-            off = chat.off, onAllow = { g, on -> agent.allow(g, on, chat.id) },
-        ) { text, files -> follow = true; agent.send(chat.id, text, files = files) }
+            off = chat.off, onAllow = { g, on -> agent.allow(g, on, chat.id) }, focus = changing,
+        ) { d, how ->
+            follow = true
+            // One that was being changed goes back where it was, unless it's now to be read at another time.
+            agent.send(chat.id, d.text.trim(), files = d.files, how = how, at = d.editing?.takeIf { it.ask.how == how }?.at)
+        }
     }
     picking?.let { p ->
         ModelSheet(chat.model, if (p.rerun == null) "Model" else "Answer again with", { picking = null }) { m ->
@@ -568,13 +612,12 @@ private fun asText(agent: Agent, chat: Chat) = chat.path.mapNotNull { e ->
 }.joinToString("\n\n")
 
 @Composable
-private fun Asked(e: Entry, canEdit: Boolean, onView: (Viewing) -> Unit, waiting: Boolean = false, onCopy: () -> Unit, onEdit: () -> Unit) {
+private fun Asked(e: Entry, canEdit: Boolean, onView: (Viewing) -> Unit, onCopy: () -> Unit, onEdit: () -> Unit) {
     var menu by remember { mutableStateOf(false) }
     Column(Modifier.fillMaxWidth().padding(start = 48.dp, top = 12.dp, bottom = 4.dp), Arrangement.spacedBy(6.dp), Alignment.End) {
         if (e.files.isNotEmpty()) FileRow(e.files, null, onView, Alignment.End)
         if (e.text.isNotBlank()) Surface(
-            onClick = { menu = true }, enabled = !waiting, shape = RoundedCornerShape(20.dp),
-            color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = if (waiting) 0.5f else 1f),
+            onClick = { menu = true }, shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.secondaryContainer,
         ) { Text(e.text, Modifier.padding(horizontal = 16.dp, vertical = 10.dp), style = MaterialTheme.typography.bodyLarge) }
         DropdownMenu(menu, { menu = false }) {
             if (canEdit) DropdownMenuItem(text = { Text("Edit and ask again") }, onClick = { menu = false; onEdit() })
@@ -661,13 +704,15 @@ private fun ToolRow(agent: Agent, e: Entry, current: Boolean, onView: (Viewing) 
     val icon = if ("ui." in body) R.drawable.ic_helm_app else if ("guide(" in body || "learn(" in body || "note(" in body) R.drawable.ic_helm_guide else R.drawable.ic_helm_shell
     Column(Modifier.fillMaxWidth().clickable { open = !open }) {
         StepLine(
-            icon, remember(t.args) { Tools.title(t) },
+            if (t.state == ToolRun.State.STOPPED) R.drawable.ic_helm_stop else icon, remember(t.args) { Tools.title(t) },
             when { t.state == ToolRun.State.FAILED -> Tone.FAILED; current || t.state == ToolRun.State.RUNNING -> Tone.NOW; else -> Tone.PAST },
             note = when {
                 t.state == ToolRun.State.FAILED -> t.output.removePrefix("error: ").lineSequence().firstOrNull()?.take(120) ?: "Didn't finish"
+                t.state == ToolRun.State.STOPPED -> cutShort(t.output)
                 busy || open -> null
                 else -> t.output.lineSequence().firstOrNull { it.isNotBlank() }?.trim()?.takeIf { !it.startsWith("Your screen") && !it.startsWith("(") }?.take(120)
             },
+            quoted = t.state != ToolRun.State.STOPPED,
         )
         val pad = Modifier.padding(start = 30.dp, bottom = 8.dp)
         if (open) {
@@ -712,7 +757,7 @@ private fun Hairline(modifier: Modifier) = androidx.compose.material3.LinearProg
 private enum class Tone { NOW, PAST, FAILED }
 
 @Composable
-private fun StepLine(icon: Int, text: String, tone: Tone, note: String? = null) = Row(
+private fun StepLine(icon: Int, text: String, tone: Tone, note: String? = null, quoted: Boolean = true) = Row(
     Modifier.fillMaxWidth().heightIn(min = 40.dp).padding(vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(12.dp),
 ) {
     val scheme = MaterialTheme.colorScheme
@@ -726,7 +771,7 @@ private fun StepLine(icon: Int, text: String, tone: Tone, note: String? = null) 
             color = if (tone == Tone.NOW) scheme.onSurface else scheme.onSurfaceVariant,
         )
         if (note != null) Text(
-            note, style = MaterialTheme.typography.bodySmall, fontFamily = if (tone == Tone.FAILED) null else FontFamily.Monospace,
+            note, style = MaterialTheme.typography.bodySmall, fontFamily = if (tone == Tone.FAILED || !quoted) null else FontFamily.Monospace,
             color = if (tone == Tone.FAILED) scheme.error else scheme.onSurfaceVariant, maxLines = if (tone == Tone.FAILED) 3 else 1, overflow = TextOverflow.Ellipsis,
         )
     }
@@ -781,37 +826,59 @@ private fun LeftBehind(host: Host, chat: Chat) {
 /**
  * What to do next, all within reach of a thumb: the message on top, and under
  * it what goes with it (files, tools, the model) and ways to send it. What's in
- * it is the draft of [chat], or Home's.
+ * it is the draft of [chat], or Home's. While the chat is busy ([onStop]) and
+ * there's something to send, when it'll be read takes the place of tools and model.
+ * Each new [focus] puts the cursor in it.
  */
 @Composable
 fun Composer(
     host: Host, chat: String?, hint: String, modifier: Modifier = Modifier,
     listenAtOnce: Boolean = false, onStop: (() -> Unit)? = null, model: String? = null, onModel: () -> Unit = {},
-    off: Set<Tools.Group> = emptySet(), onAllow: ((Tools.Group, Boolean) -> Unit)? = null, onSend: (String, List<Attached>) -> Unit,
+    off: Set<Tools.Group> = emptySet(), onAllow: ((Tools.Group, Boolean) -> Unit)? = null, focus: Int = 0, onSend: (Draft, How) -> Unit,
 ) {
-    val drafts = LocalContext.current.agent.drafts
+    val agent = LocalContext.current.agent
+    val drafts = agent.drafts
     val draft = drafts[chat]
     var adding by remember { mutableStateOf(false) }
     var allowing by remember { mutableStateOf(false) }
     val scheme = MaterialTheme.colorScheme
-    fun send() {
+    val ready = draft.text.isNotBlank() || draft.files.isNotEmpty()
+    /** Sent with nothing more said. */
+    val usual = draft.editing?.ask?.how ?: How.NEXT
+    fun send(how: How? = null) {
         host.voice.stop()
         if (drafts[chat].let { it.text.isBlank() && it.files.isEmpty() }) return
         val d = drafts.take(chat)
-        onSend(d.text.trim(), d.files)
+        onSend(d, how ?: d.editing?.ask?.how ?: How.NEXT)
     }
     fun listen() {
         val before = drafts[chat].text.trimEnd()
         host.dictate { t, last -> drafts.write(chat, if (before.isEmpty()) t else "$before $t"); if (last && listenAtOnce) send() }
     }
     LaunchedEffect(Unit) { if (listenAtOnce) listen() }
+    val cursor = remember { FocusRequester() }
+    val keyboard = LocalSoftwareKeyboardController.current
+    LaunchedEffect(focus) { if (focus > 0) { cursor.requestFocus(); keyboard?.show() } }
+    // What's put in from elsewhere leaves the cursor after it.
+    var typed by remember(chat) { mutableStateOf(TextFieldValue(draft.text, TextRange(draft.text.length))) }
+    val value = if (typed.text == draft.text) typed else TextFieldValue(draft.text, TextRange(draft.text.length)).also { typed = it }
     Surface(modifier.fillMaxWidth(), shape = SearchShape, color = scheme.surfaceContainerHigh) {
         Column {
+            draft.editing?.let {
+                Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text("Editing", Modifier.weight(1f), style = MaterialTheme.typography.labelLarge, color = scheme.primary)
+                    TextButton({
+                        host.voice.stop()
+                        // With nothing to wait for any more, it's the owner's to send or not.
+                        if (chat != null) if (onStop != null) agent.putBack(chat, undone = true) else drafts.cancel(chat)?.let { e -> drafts.add(chat, e.ask.text, e.ask.files) }
+                    }, Modifier.heightIn(min = 48.dp)) { Text("Cancel") }
+                }
+            }
             if (draft.files.isNotEmpty()) FileRow(draft.files, { drafts.remove(chat, it) }, {}, Alignment.Start, Modifier.padding(start = 12.dp, end = 12.dp, top = 12.dp))
             TextField(
-                value = draft.text,
-                onValueChange = { host.voice.stop(); drafts.write(chat, it) },
-                modifier = Modifier.fillMaxWidth(),
+                value = value,
+                onValueChange = { v -> typed = v; if (v.text != draft.text) { host.voice.stop(); drafts.write(chat, v.text) } },
+                modifier = Modifier.fillMaxWidth().focusRequester(cursor),
                 placeholder = { Text(if (host.voice.listening) "Listening" else hint) },
                 maxLines = 6,
                 keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
@@ -820,35 +887,73 @@ fun Composer(
                     focusedIndicatorColor = Color.Transparent, unfocusedIndicatorColor = Color.Transparent,
                 ),
             )
-            Row(Modifier.fillMaxWidth().padding(start = 4.dp, end = 4.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                LayerIconButton(LayerIcons.Add, "Add photos or files", onClick = { adding = true })
-                // Coloured while something is off, so a chat that can't do everything says so.
-                if (onAllow != null) LayerIconButton(
-                    R.drawable.ic_helm_tools, if (off.isEmpty()) "Tools" else "Tools, ${off.size} off", onClick = { allowing = true },
-                    tint = if (off.isEmpty()) scheme.onSurfaceVariant else scheme.primary,
-                )
-                Box(Modifier.weight(1f)) {
-                    if (model != null) TextButton(onModel, Modifier.heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 8.dp)) {
-                        Text(model.substringBefore(" · ").substringAfter(": "), Modifier.weight(1f, fill = false), style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        Icon(painterResource(R.drawable.ic_helm_down), "Change model", Modifier.padding(start = 4.dp).size(18.dp))
+            BoxWithConstraints {
+                val narrow = maxWidth < 320.dp
+                Row(Modifier.fillMaxWidth().padding(start = 4.dp, end = 4.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                    LayerIconButton(LayerIcons.Add, "Add photos or files", onClick = { adding = true })
+                    if (onStop != null && ready) Box(Modifier.weight(1f)) {
+                        var choosing by remember { mutableStateOf(false) }
+                        Named(usual.label, "Choose when it's read", lines = 2) { choosing = true }
+                        SendMenu(choosing, usual, { choosing = false }) { send(it) }
+                    } else {
+                        // Coloured while something is off, so a chat that can't do everything says so.
+                        if (onAllow != null) LayerIconButton(
+                            R.drawable.ic_helm_tools, if (off.isEmpty()) "Tools" else "Tools, ${off.size} off", onClick = { allowing = true },
+                            tint = if (off.isEmpty()) scheme.onSurfaceVariant else scheme.primary,
+                        )
+                        Box(Modifier.weight(1f)) { if (model != null) Named(model.substringBefore(" · ").substringAfter(": "), "Change model", onClick = onModel) }
                     }
-                }
-                LayerIconButton(
-                    R.drawable.ic_helm_mic, "Speak", onClick = { if (host.voice.listening) host.voice.stop() else listen() },
-                    tint = if (host.voice.listening) scheme.primary else scheme.onSurfaceVariant,
-                )
-                val solid = IconButtonDefaults.iconButtonColors(containerColor = scheme.primary, contentColor = scheme.onPrimary)
-                val ready = draft.text.isNotBlank() || draft.files.isNotEmpty()
-                if (ready) IconButton(::send, Modifier.size(48.dp).padding(4.dp), colors = solid) {
-                    Icon(painterResource(R.drawable.ic_helm_send), "Send", Modifier.size(24.dp))
-                } else if (onStop != null) IconButton(onStop, Modifier.size(48.dp).padding(4.dp), colors = solid) {
-                    Icon(painterResource(R.drawable.ic_helm_stop), "Stop", Modifier.size(24.dp))
+                    // Beside a narrow box's Stop and Send, the words matter more: the keyboard has a microphone too.
+                    if (!narrow || onStop == null || !ready || host.voice.listening) LayerIconButton(
+                        R.drawable.ic_helm_mic, "Speak", onClick = { if (host.voice.listening) host.voice.stop() else listen() },
+                        tint = if (host.voice.listening) scheme.primary else scheme.onSurfaceVariant,
+                    )
+                    if (onStop != null) {
+                        if (ready) LayerIconButton(R.drawable.ic_helm_stop, "Stop", onClick = onStop)
+                        else IconButton(onStop, Modifier.size(48.dp).padding(4.dp), colors = IconButtonDefaults.iconButtonColors(containerColor = scheme.primary, contentColor = scheme.onPrimary)) {
+                            Icon(painterResource(R.drawable.ic_helm_stop), "Stop", Modifier.size(24.dp))
+                        }
+                    }
+                    if (ready) SendButton(if (onStop != null) usual else null) { send(it) }
                 }
             }
         }
     }
     if (allowing && onAllow != null) ToolSheet(off, { allowing = false }, { allowing = false; host.allowLinux() }, onAllow)
     if (adding) AddSheet({ adding = false }) { adding = false; host.pick(chat, it) }
+}
+
+/** What's chosen now, in words, and a mark that says there's a choice. */
+@Composable
+private fun Named(text: String, description: String, lines: Int = 1, onClick: () -> Unit) = TextButton(onClick, Modifier.heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 8.dp)) {
+    Text(text, Modifier.weight(1f, fill = false), style = MaterialTheme.typography.labelLarge, maxLines = lines, overflow = TextOverflow.Ellipsis)
+    Icon(painterResource(R.drawable.ic_helm_down), description, Modifier.padding(start = 4.dp).size(18.dp))
+}
+
+/** Sends as [usual], or when held asks when. With no [usual] the chat is idle, so there's nothing to ask. */
+@OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
+@Composable
+private fun SendButton(usual: How?, onSend: (How?) -> Unit) {
+    var choosing by remember { mutableStateOf(false) }
+    val feel = LocalHapticFeedback.current
+    val scheme = MaterialTheme.colorScheme
+    Box(
+        Modifier.size(48.dp).padding(4.dp).clip(CircleShape).background(scheme.primary).combinedClickable(
+            role = Role.Button, onLongClickLabel = if (usual != null) "Choose when it's read" else null,
+            onLongClick = if (usual != null) ({ feel.performHapticFeedback(HapticFeedbackType.LongPress); choosing = true }) else null,
+        ) { onSend(null) }.semantics {
+            if (usual != null) customActions = HOWS.filter { it != usual }.map { h -> CustomAccessibilityAction(h.sending) { onSend(h); true } }
+        },
+        Alignment.Center,
+    ) {
+        Icon(painterResource(R.drawable.ic_helm_send), usual?.sending ?: "Send", Modifier.size(24.dp), tint = scheme.onPrimary)
+        if (usual != null) SendMenu(choosing, usual, { choosing = false }, onSend)
+    }
+}
+
+@Composable
+private fun SendMenu(open: Boolean, usual: How, onDismiss: () -> Unit, onSend: (How) -> Unit) = DropdownMenu(open, onDismiss, properties = OVER_KEYBOARD) {
+    for (h in HOWS) HowItem(h, h.sending, h == usual) { onDismiss(); onSend(h) }
 }
 
 @OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)

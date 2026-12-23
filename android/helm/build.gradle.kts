@@ -64,4 +64,8 @@ dependencies {
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")
+    // The engine as built for a desktop, to run programs in tests.
+    testRuntimeOnly("io.github.dokar3:quickjs-kt-jvm:1.1.4")
 }
+
+configurations.matching { it.name.endsWith("UnitTestRuntimeClasspath") }.configureEach { exclude("io.github.dokar3", "quickjs-kt-android") }

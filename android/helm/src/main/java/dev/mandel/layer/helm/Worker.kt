@@ -1,0 +1,477 @@
+package dev.mandel.layer.helm
+
+import dev.mandel.layer.client.inference.InferenceErrorCode
+import dev.mandel.layer.client.inference.InferenceEvent
+import dev.mandel.layer.client.inference.ToolUse
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.job
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+
+/** What a chat works with: a model, and the tools it calls. */
+interface World {
+    /** Gets ready for a chat's work. */
+    suspend fun arrive(id: String)
+    /** One request to the model, for the chat as it now is. */
+    fun ask(id: String, nudge: String?): Flow<InferenceEvent>
+    /** Does a call. It gives the result, or throws. */
+    suspend fun perform(id: String, call: Entry): String
+    /** Stops the commands a chat has running. */
+    suspend fun kill(id: String)
+    /** Closes the session of a call that was cut off, and says how far it got. */
+    suspend fun cut(id: String): String
+    /** The work is over: its screen goes, and [leaf] is where the chat ended. */
+    suspend fun leave(id: String, leaf: String?)
+    fun online(): Boolean
+}
+
+/** The owner said something that goes before a program's next step. It ends the program, not only the call. */
+class Halt : Exception()
+
+/**
+ * Works through chats: has the model answer, does what it calls for, and goes
+ * on until it's done talking. A run is all of that, and keeps its screen
+ * throughout; a turn is one answer with its calls, which the owner can cut
+ * short without ending the run.
+ */
+class Worker(
+    private val scope: CoroutineScope,
+    private val store: Store,
+    private val drafts: Drafts,
+    private val unread: Unread,
+    private val world: World,
+    private val clock: () -> Long,
+    private val delete: (Attached) -> Unit,
+    private val began: () -> Unit = {},
+    private val ended: (String) -> Unit = {},
+) {
+    /** Held for anything that decides who reads a message: it's always in one place, and a run can't end unaware of one. */
+    private val lock = Any()
+    private val busy = HashMap<String, Busy>()
+
+    private class Busy {
+        lateinit var job: Job
+        var turn: Turn? = null
+        /** Said to be read this moment, while the turn it cut short winds up. */
+        var now: List<Ask> = emptyList()
+        var killer: Job? = null
+        var stopped = false
+    }
+
+    private class Turn(val id: String = newId()) {
+        lateinit var job: Job
+        /** Null while the model is still answering. */
+        var calls: List<Entry>? = null
+        /** The one being done. */
+        var running: String? = null
+        /** The owner said something, so the rest aren't begun. */
+        var skip = false
+        var failure: Exception? = null
+    }
+
+    // ---- what the owner says ----
+
+    /** Starts [id] on [ask], or if it's working has it wait its turn. [make] makes the chat if there's none. */
+    fun say(id: String, ask: Ask, seen: String, at: Int?, make: () -> Unit): Unit = synchronized(lock) {
+        val b = busy[id]
+        when {
+            b == null -> { make(); read(id, listOf(ask), seen); start(id) }
+            ask.how == How.NOW -> interrupt(id, b, ask)
+            else -> queue(id) { it.put(ask, at) }
+        }
+    }
+
+    fun edit(id: String, ask: String, text: String, files: List<Attached>) {
+        val old = synchronized(lock) {
+            val a = waiting(id, ask) ?: return
+            queue(id) { q -> q.map { if (it.id == ask) it.copy(text = text, files = files) else it } }
+            a
+        }
+        discard(old.files - files.toSet())
+    }
+
+    fun remove(id: String, ask: String): Ask? = synchronized(lock) { waiting(id, ask)?.also { a -> queue(id) { it - a } } }
+
+    /** To the draft, and only once that's on disk out of here. */
+    fun take(id: String, ask: String): Ask? = synchronized(lock) {
+        val at = store.run(id)?.queued.orEmpty().indexOfFirst { it.id == ask }
+        waiting(id, ask)?.also { a ->
+            drafts.edit(id, a, at)
+            drafts.save()
+            queue(id) { it - a }
+        }
+    }
+
+    fun move(id: String, ask: String, to: Int) = synchronized(lock) { queue(id) { it.move(ask, to) } }
+
+    fun hasten(id: String, ask: String, how: How): Unit = synchronized(lock) {
+        if (how != How.NOW) return queue(id) { it.hasten(ask, how) }
+        val a = waiting(id, ask) ?: return
+        store.change(id) { it.copy(queued = it.queued - a) }
+        interrupt(id, busy.getValue(id), a.copy(how = how))
+    }
+
+    /** Whether something is to be read before [id]'s next step. */
+    fun wanted(id: String) = wanted(store.run(id))
+    private fun wanted(r: Run?) = r?.queued?.firstOrNull()?.how == How.NEXT
+
+    /** Ends the program that's running if the owner has said something. For before each of its steps. */
+    fun check(id: String) = synchronized(lock) {
+        if (wanted(id)) { busy[id]?.turn?.skip = true; throw Halt() }
+    }
+
+    /** Waits [ms], or until the owner says something. */
+    suspend fun nap(id: String, ms: Long) {
+        withTimeoutOrNull(ms) { store.runs.first { wanted(it[id]) } }
+        check(id)
+    }
+
+    private fun waiting(id: String, ask: String) = store.run(id)?.queued?.firstOrNull { it.id == ask }
+
+    private fun queue(id: String, f: (List<Ask>) -> List<Ask>) {
+        store.change(id) { it.copy(queued = f(it.queued)) }
+        keep(id)
+    }
+
+    private fun keep(id: String) = unread.hold(id, busy[id]?.now.orEmpty() + store.run(id)?.queued.orEmpty())
+
+    private fun discard(files: List<Attached>) {
+        val used = drafts.files + unread.files + store.list.value.orEmpty().flatMap { it.uses }
+        files.filter { it.key !in used }.forEach(delete)
+    }
+
+    /** Puts messages into the chat. On disk they're there before they're gone from those waiting, and by their ids are never read twice. */
+    private fun read(id: String, asks: List<Ask>, seen: String = "") = store.edit(id) { c ->
+        asks.fold(c) { to, a -> to.with(Entry(a.id, to.leaf, Entry.Kind.OWNER, a.text.trim(), files = a.files, seen = seen)) }
+    }
+
+    /** Reads what has waited long enough, one at a time of what's for when the work is [done]. False if there was nothing. */
+    private fun readNext(id: String, done: Boolean = false): Boolean = synchronized(lock) {
+        val b = busy.getValue(id)
+        if (b.stopped) return false
+        val q = store.run(id)?.queued.orEmpty()
+        val asks = (b.now + q.filter { it.how == How.NEXT }).ifEmpty { if (done) q.take(1) else emptyList() }
+        if (asks.isEmpty()) return false
+        read(id, asks)
+        b.now = emptyList()
+        queue(id) { it - asks.toSet() }
+        true
+    }
+
+    /** Whatever waits goes back to the owner's draft, unread. It's on disk there before it's gone from here, as in [take]. */
+    private fun giveBack(id: String, b: Busy) {
+        val asks = b.now + store.run(id)?.queued.orEmpty()
+        if (asks.isEmpty()) return
+        for (a in asks) drafts.add(id, a.text, a.files, a.id)
+        drafts.save()
+        b.now = emptyList()
+        queue(id) { emptyList() }
+    }
+
+    /** What waited when Helm was killed goes to the drafts, but for what had been read by then or had got there. */
+    fun recover() = unread.recover { id, asks ->
+        val c = store.chat(id)
+        for (a in asks) if (c == null) a.files.forEach(delete) else if (c.entry(a.id) == null && !drafts.has(a.id)) drafts.add(id, a.text, a.files, a.id)
+        drafts.save()
+    }
+
+    // ---- runs ----
+
+    fun working(id: String) = synchronized(lock) { id in busy }
+
+    /** Changes a chat nothing is working in, and with [go] answers it. */
+    fun idle(id: String, go: Boolean, f: () -> Unit): Unit = synchronized(lock) {
+        if (id in busy) return
+        f()
+        if (go) start(id)
+    }
+
+    suspend fun join(id: String) = synchronized(lock) { busy[id]?.job }?.join()
+
+    fun stop(id: String): Unit = synchronized(lock) {
+        val b = busy[id] ?: return
+        b.stopped = true
+        giveBack(id, b)
+        b.job.cancel()
+        kill(id, b, b.turn?.job)
+    }
+
+    /** Has [ask] read now. The step it cuts short is wound up first, which the run does as soon as it has let go. */
+    private fun interrupt(id: String, b: Busy, ask: Ask) {
+        b.now += ask
+        keep(id)
+        val t = b.turn ?: return
+        if (t.job.isCompleted || t.job.isCancelled) return
+        store.change(id) { it.copy(status = "Interrupting") }
+        t.job.cancel()
+        if (t.running != null) kill(id, b, t.job)
+    }
+
+    /** Stops commands until [job] has let go of them: it may have been about to start one. What comes next waits for this. */
+    private fun kill(id: String, b: Busy, job: Job?) {
+        val before = b.killer
+        b.killer = scope.launch {
+            before?.join()
+            do world.kill(id) while (job != null && withTimeoutOrNull(500) { job.join() } == null)
+            if (job != null) world.kill(id)
+        }
+    }
+
+    /** [doing] stands in for a model of Helm's own. Only for a chat nothing is working in. */
+    @OptIn(ExperimentalCoroutinesApi::class)
+    fun start(id: String, queued: List<Ask> = emptyList(), doing: suspend () -> Unit = { work(id) }): Unit = synchronized(lock) {
+        val b = Busy()
+        busy[id] = b
+        store.begin(Run(id, System.currentTimeMillis(), "Thinking", queued = queued))
+        keep(id)
+        began()
+        // Even one stopped at once has to run its ending.
+        b.job = scope.launch(start = CoroutineStart.ATOMIC) {
+            try {
+                currentCoroutineContext().ensureActive()
+                doing()
+            } catch (e: CancellationException) {
+                withContext(NonCancellable) { over(id, b, STOPPED) }
+                throw e
+            } catch (e: Exception) {
+                over(id, b, e.message ?: "Something went wrong")
+            } finally {
+                withContext(NonCancellable) { finish(id, b) }
+            }
+        }
+    }
+
+    private fun over(id: String, b: Busy, why: String) = synchronized(lock) {
+        if (!b.stopped) giveBack(id, b) // what came after a stop is for a new run
+        store.edit(id) { it.with(Entry(parent = it.leaf, kind = Entry.Kind.PROBLEM, text = why)) }
+    }
+
+    private suspend fun finish(id: String, b: Busy) {
+        synchronized(lock) { b.killer }?.join()
+        runCatching { world.leave(id, store.chat(id)?.leaf) }
+        synchronized(lock) {
+            val left = b.now.map { it.copy(how = How.NEXT) } + store.run(id)?.queued.orEmpty()
+            busy.remove(id)
+            if (left.isNotEmpty() && store.chat(id) != null) {
+                // Said as it was ending: the start of another.
+                read(id, left.take(1))
+                return start(id, left.drop(1))
+            }
+            store.end(id)
+            unread.hold(id, emptyList())
+            discard(left.flatMap { it.files })
+        }
+        ended(id)
+    }
+
+    private suspend fun work(id: String) {
+        world.arrive(id)
+        var lastDid = ""
+        var repeats = 0
+        var nudge: String? = null
+        while (true) {
+            readNext(id)
+            store.change(id) { it.copy(status = "Thinking") }
+            val told = nudge
+            nudge = null
+            val calls = turn(id) { t -> answer(id, t, told); steps(id, t) } ?: continue
+            if (calls.isEmpty()) {
+                if (!readNext(id, done = true)) return
+                continue
+            }
+            // The same calls giving the same results, over and over: say so once, then give up.
+            val did = calls.joinToString("\n") { c -> store.chat(id)?.entry(c.id)?.tool.let { "${it?.name}${it?.args}${it?.output}" } }
+            repeats = if (did == lastDid) repeats + 1 else 0
+            lastDid = did
+            if (repeats == 2) nudge = "That has now given the same result three times. Stop repeating it: find out why, or take a different route."
+            if (repeats >= 5) throw IllegalStateException("Stuck: the same step kept giving the same result.")
+        }
+    }
+
+    /** Does [calls], which were made elsewhere, in a run [start]ed for that, and reads whatever waits. Gives what the owner said. */
+    suspend fun serve(id: String, calls: List<Entry>): String {
+        turn(id, calls) { steps(id, it) }
+        return synchronized(lock) {
+            val asks = busy.getValue(id).now + store.run(id)?.queued.orEmpty()
+            while (readNext(id, done = true)) { /* all of it: nobody knows when a guest is done */ }
+            asks.joinToString("\n") { it.text }
+        }
+    }
+
+    /**
+     * One turn. Null if the owner cut it short: then every call it made has a
+     * result that says what became of it, and an answer that wasn't whole has none.
+     */
+    private suspend fun turn(id: String, made: List<Entry>? = null, work: suspend (Turn) -> Unit): List<Entry>? = coroutineScope {
+        val b = synchronized(lock) { busy.getValue(id) }
+        val t = Turn().apply { calls = made }
+        t.job = launch(start = CoroutineStart.LAZY) {
+            try { work(t) } catch (e: CancellationException) { throw e } catch (e: Exception) { t.failure = e }
+        }
+        synchronized(lock) {
+            b.turn = t
+            if (b.now.isNotEmpty()) t.job.cancel()
+        }
+        try {
+            t.job.join()
+        } finally {
+            withContext(NonCancellable) {
+                t.job.join()
+                synchronized(lock) { b.turn = null; b.killer }?.join()
+                if (t.job.isCancelled || t.failure != null) windUp(id, t, if (b.stopped) "the owner stopped it" else SPOKE)
+            }
+        }
+        t.failure?.let { throw it }
+        if (!t.job.isCancelled) return@coroutineScope t.calls.orEmpty()
+        currentCoroutineContext().ensureActive()
+        if (synchronized(lock) { b.now.isEmpty() }) throw IllegalStateException("The step was cut off.")
+        null
+    }
+
+    private suspend fun windUp(id: String, t: Turn, why: String) {
+        val calls = t.calls ?: return store.edit(id) { it.withoutCalls(t.id) }
+        for (e in calls) {
+            if (e.id == t.running) runCatching { world.cut(id) }.getOrDefault("").let { far -> stopped(id, e.id, "${Told.cut(why)}$far") }
+            else if (store.chat(id)?.entry(e.id)?.tool?.state == ToolRun.State.FORMING) stopped(id, e.id, Told.skipped(why))
+        }
+    }
+
+    private fun stopped(id: String, entry: String, output: String) = store.tool(id, entry, save = true) { it.copy(output = output, state = ToolRun.State.STOPPED) }
+
+    /** Does one turn's calls, each with its result written into the chat. */
+    private suspend fun steps(id: String, t: Turn) {
+        for (e in t.calls!!) {
+            val go = synchronized(lock) {
+                t.job.ensureActive()
+                if (wanted(id)) t.skip = true
+                if (!t.skip) t.running = e.id
+                !t.skip
+            }
+            if (!go) { stopped(id, e.id, Told.skipped(SPOKE)); continue }
+            store.change(id) { it.copy(status = Tools.title(e.tool!!)) }
+            store.tool(id, e.id) { it.copy(state = ToolRun.State.RUNNING) }
+            // Whatever goes wrong becomes the result, for the model to deal with.
+            val said = try { world.perform(id, e) } catch (x: CancellationException) { throw x } catch (x: Exception) { "error: ${x.message ?: x}" }
+            store.tool(id, e.id, save = true) {
+                it.copy(output = said, state = if (said.startsWith("error")) ToolRun.State.FAILED else if (synchronized(lock) { t.skip }) ToolRun.State.STOPPED else ToolRun.State.DONE)
+            }
+            synchronized(lock) { t.running = null }
+        }
+    }
+
+    /** One turn of the model, written into the chat as it arrives. */
+    private suspend fun answer(id: String, t: Turn, nudge: String?) {
+        var tries = 0
+        var failingSince = 0L
+        var offlineSince = 0L
+        while (true) {
+            val before = store.chat(id) ?: throw CancellationException("deleted")
+            val open = LinkedHashMap<String, String>() // call id → entry id
+            var talking: String? = null
+            var talkingAs: Entry.Kind? = null
+            var carry: String? = null
+            var name = before.model.label
+            var failure: InferenceEvent.Failed? = null
+
+            fun say(kind: Entry.Kind, text: String) {
+                val at = talking
+                if (at != null && talkingAs == kind) {
+                    store.edit(id, save = false) { c -> c.update(at) { it.copy(text = it.text + text) } }
+                } else if (text.isNotBlank()) {
+                    val e = Entry(parent = store.chat(id)?.leaf, kind = kind, text = text.trimStart(), turn = t.id, model = name)
+                    store.edit(id, save = false) { it.with(e) }
+                    talking = e.id
+                    talkingAs = kind
+                    store.change(id) { it.copy(status = if (kind == Entry.Kind.SAY) "Answering" else "Thinking") }
+                }
+            }
+            fun call(u: ToolUse, more: Boolean) {
+                talking = null
+                talkingAs = null
+                val at = open[u.id]
+                if (at == null) {
+                    val e = Entry(parent = store.chat(id)?.leaf, kind = Entry.Kind.TOOL, turn = t.id, model = name, tool = ToolRun(u.id, u.name, u.arguments))
+                    open[u.id] = e.id
+                    store.edit(id, save = false) { it.with(e) }
+                } else store.tool(id, at) { it.copy(args = if (more) it.args + u.arguments else u.arguments) }
+            }
+
+            world.ask(id, nudge).collect { ev ->
+                currentCoroutineContext().ensureActive()
+                when (ev) {
+                    is InferenceEvent.Started -> name = ev.route.displayName.substringBefore(" · ").substringAfter(": ")
+                    is InferenceEvent.Queued -> if (ev.ahead > 0) store.change(id) { it.copy(status = "Waiting for the model") }
+                    is InferenceEvent.Delta -> say(Entry.Kind.SAY, ev.text)
+                    is InferenceEvent.Thinking -> say(Entry.Kind.THINKING, ev.text)
+                    is InferenceEvent.ToolDelta -> call(ToolUse(ev.id, ev.name, ev.arguments), more = true)
+                    is InferenceEvent.ToolCall -> call(ev.call, more = false)
+                    is InferenceEvent.Carry -> carry = ev.json
+                    is InferenceEvent.Failed -> failure = ev
+                    is InferenceEvent.Completed -> store.edit(id, save = false) {
+                        it.copy(spent = it.spent + (ev.usage.costMicrosUsd ?: 0), tokensIn = it.tokensIn + (ev.usage.inputTokens ?: 0), tokensOut = it.tokensOut + (ev.usage.outputTokens ?: 0))
+                    }
+                    is InferenceEvent.Progress, InferenceEvent.Cancelled -> {}
+                }
+            }
+            // A stream that was cut off can end without saying so. From here to its calls nothing can cut in.
+            currentCoroutineContext().ensureActive()
+
+            val f = failure
+            if (f == null) {
+                val made = store.chat(id)?.path.orEmpty().filter { it.turn == t.id }
+                if (made.isEmpty()) throw IllegalStateException("$name sent an empty answer.")
+                carry?.let { j -> store.edit(id, save = false) { c -> c.update(made.first().id) { it.copy(carry = j) } } }
+                store.save(id)
+                t.calls = store.chat(id)?.path.orEmpty().filter { it.turn == t.id && it.kind == Entry.Kind.TOOL }
+                return
+            }
+            val at = clock()
+            if (tries++ == 0) failingSince = at
+            val offline = f.error.code == InferenceErrorCode.NETWORK && !world.online()
+            if (offline && offlineSince == 0L) offlineSince = at
+            if (f.error.code !in RETRY || (if (offline) at - offlineSince > OFFLINE_MS else at - failingSince > FAILING_MS)) throw IllegalStateException(f.error.message)
+            // Start the turn over; what arrived of it is dropped.
+            store.edit(id, save = false) { c -> c.copy(entries = c.entries.filter { it.turn != t.id }, leaf = before.leaf) }
+            store.change(id) { it.copy(status = if (offline) "Waiting for a connection" else "Trying again") }
+            if (offline) {
+                withTimeoutOrNull(30_000) { while (!world.online()) delay(1_000) }
+                tries = 0
+            } else delay(minOf(30_000L, 1_000L shl minOf(tries, 5)))
+        }
+    }
+
+    companion object {
+        const val STOPPED = "Stopped"
+        private const val SPOKE = "the owner sent a message"
+        private const val OFFLINE_MS = 30 * 60_000L // how long to wait for a connection to come back
+        private const val FAILING_MS = 2 * 60_000L // and for a model that can't be reached though there is one
+        private val RETRY = setOf(
+            InferenceErrorCode.NETWORK, InferenceErrorCode.RATE_LIMITED, InferenceErrorCode.INTERRUPTED, InferenceErrorCode.BUSY,
+        )
+    }
+}
+
+/**
+ * What stays of an answer that was cut short: its words. A call may be half
+ * written, and a provider can refuse calls sent back without the data that
+ * goes with a whole turn.
+ */
+internal fun Chat.withoutCalls(turn: String): Chat {
+    val made = path.filter { it.turn == turn }
+    if (made.none { it.kind == Entry.Kind.TOOL }) return this
+    var at = made.first().parent
+    val kept = made.filter { it.kind != Entry.Kind.TOOL }.map { e -> e.copy(parent = at).also { at = e.id } }
+    return copy(entries = entries.filter { it.turn != turn } + kept, leaf = at)
+}

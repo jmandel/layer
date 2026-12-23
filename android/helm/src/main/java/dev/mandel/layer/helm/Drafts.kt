@@ -10,7 +10,14 @@ import org.json.JSONObject
 import java.io.File
 
 /** What the owner has begun to say, and the files that go with it. */
-data class Draft(val text: String = "", val files: List<Attached> = emptyList())
+data class Draft(
+    val text: String = "", val files: List<Attached> = emptyList(),
+    /** Set while it's a message taken back from those waiting, to change. */
+    val editing: Editing? = null,
+)
+
+/** The message as it was, its place among those waiting, and the draft it put aside, which comes back once it's sent. */
+data class Editing(val ask: Ask, val at: Int, val under: Draft)
 
 /**
  * One draft for each chat, and with no chat Home's. They're kept in [file], on
@@ -21,10 +28,14 @@ class Drafts(private val file: File, private val scope: CoroutineScope, private 
     private val all = mutableStateMapOf<String, Draft>()
     private val changed = Channel<Unit>(Channel.CONFLATED)
 
+    /** The last messages taken back from those waiting, by id, oldest first. They're saved along with the drafts they went to. */
+    private val taken = LinkedHashSet<String>()
+
     init {
         runCatching {
             val o = JSONObject(file.readText())
-            for (k in o.keys()) all[k] = o.getJSONObject(k).let { Draft(it.optString("text"), Attached.decode(it.optJSONArray("files"))) }
+            for (k in o.keys()) if (k != TAKEN) all[k] = decode(o.getJSONObject(k)).whole()
+            o.optJSONArray(TAKEN)?.let { a -> for (i in 0 until a.length()) taken += a.getString(i) }
         }
         scope.launch { for (c in changed) { delay(300); save() } }
     }
@@ -32,7 +43,7 @@ class Drafts(private val file: File, private val scope: CoroutineScope, private 
     operator fun get(chat: String?): Draft = all[chat ?: HOME] ?: Draft()
 
     /** The files waiting to be sent, named as in [Chat.uses]. */
-    val files get() = all.toMap().values.flatMap { d -> d.files.map { it.key } }.toSet()
+    val files get() = all.toMap().values.flatMap { d -> d.every().map { it.key } }.toSet()
 
     @Synchronized
     private fun put(chat: String?, d: Draft) {
@@ -43,9 +54,42 @@ class Drafts(private val file: File, private val scope: CoroutineScope, private 
     @Synchronized
     fun write(chat: String?, text: String) = put(chat, this[chat].copy(text = text))
 
-    /** Puts [text] under what's already there. */
+    /** Puts [text] under what's already there, and [files] after its files. With [id], it's a message that was waiting. If one was being changed that ends, so that everything shows. The files were the owner's already, so all are kept, however many. */
     @Synchronized
-    fun add(chat: String?, text: String) = write(chat, listOf(this[chat].text, text).filter { it.isNotBlank() }.joinToString("\n"))
+    fun add(chat: String?, text: String, files: List<Attached> = emptyList(), id: String? = null) {
+        if (id != null) took(id)
+        val d = this[chat]
+        val all = d.whole().plus(text, files)
+        put(chat, all)
+        (d.every() - all.files.toSet()).forEach(delete)
+    }
+
+    /** Has the owner change [ask], which waited at [at]. What they'd begun is put aside until it's sent. */
+    @Synchronized
+    fun edit(chat: String, ask: Ask, at: Int) {
+        took(ask.id)
+        put(chat, Draft(ask.text, ask.files, Editing(ask, at, this[chat])))
+    }
+
+    private fun took(id: String) {
+        taken.remove(id)
+        taken += id
+        while (taken.size > TAKEN_MAX) taken.remove(taken.first())
+    }
+
+    /** Whether a draft took back the message [id], which so isn't waiting any more. */
+    @Synchronized
+    fun has(id: String) = id in taken
+
+    /** Gives up changing a message, and hands it back as it was. */
+    @Synchronized
+    fun cancel(chat: String): Editing? {
+        val d = this[chat]
+        val e = d.editing ?: return null
+        put(chat, e.under)
+        (d.files - e.ask.files.toSet()).forEach(delete)
+        return e
+    }
 
     /** Copies files in, one after another. They go where they were added, even if the owner has since gone elsewhere. */
     fun attach(chat: String?, copies: List<() -> Attached>, problem: (String) -> Unit) = scope.launch {
@@ -63,24 +107,38 @@ class Drafts(private val file: File, private val scope: CoroutineScope, private 
 
     @Synchronized
     fun remove(chat: String?, a: Attached) {
-        put(chat, this[chat].let { it.copy(files = it.files - a) })
-        delete(a)
+        val d = this[chat]
+        put(chat, d.copy(files = d.files - a))
+        if (a !in d.editing?.ask?.files.orEmpty()) delete(a) // they may yet want the message as it was
     }
 
-    /** Hands over a draft that's being sent. Its files belong to the message now. */
+    /** Hands over a draft that's being sent. Its files belong to the message now. What it had put aside is back. */
     @Synchronized
-    fun take(chat: String?): Draft = this[chat].also { put(chat, Draft()) }
+    fun take(chat: String?): Draft {
+        val d = this[chat]
+        put(chat, d.editing?.under ?: Draft())
+        (d.editing?.ask?.files.orEmpty() - d.files.toSet()).forEach(delete)
+        return d
+    }
 
     @Synchronized
-    fun drop(chat: String?) = take(chat).files.forEach(delete)
+    fun drop(chat: String?) {
+        val d = this[chat]
+        put(chat, Draft())
+        d.every().forEach(delete)
+    }
 
     /** Drops the drafts of chats that were deleted, here or on the owner's other phone. */
     @Synchronized
     fun prune() = all.keys.toList().filter { it != HOME && it != SHEET && gone(it) }.forEach(::drop)
 
+    /** Any thread may call it. Whoever holds a draft's lock mustn't, or two could wait for each other. */
     fun save() = synchronized(file) {
         val o = JSONObject()
-        for ((k, d) in all.toMap()) o.put(k, JSONObject().put("text", d.text).put("files", JSONArray(d.files.map { it.encode() })))
+        synchronized(this) {
+            for ((k, d) in all.toMap()) o.put(k, encode(d))
+            if (taken.isNotEmpty()) o.put(TAKEN, JSONArray(taken.toList()))
+        }
         val tmp = File(file.path + ".tmp")
         runCatching { tmp.writeText(o.toString()); tmp.renameTo(file) } // a full disk mustn't stop them typing
         Unit
@@ -91,5 +149,35 @@ class Drafts(private val file: File, private val scope: CoroutineScope, private 
         /** The power-button sheet's. It lasts as long as the sheet. */
         const val SHEET = "sheet"
         private const val HOME = ""
+        /** In the file, beside the chats'. */
+        private const val TAKEN = "taken"
+        private const val TAKEN_MAX = 50
+
+        private fun Draft.plus(t: String, f: List<Attached>) = copy(text = listOf(text, t).filter { it.isNotBlank() }.joinToString("\n"), files = (files + f).distinct())
+
+        /** Every file it holds on to. */
+        private fun Draft.every(): List<Attached> = (files + editing?.let { it.ask.files + it.under.every() }.orEmpty()).distinct()
+
+        /** With nothing waiting any more, a message being changed goes under the draft it had put aside. */
+        private fun Draft.whole(): Draft {
+            val e = editing ?: return this
+            val left = if (text.isBlank() && files.isEmpty()) e.ask.text to e.ask.files else text to files
+            return e.under.plus(left.first, left.second)
+        }
+
+        private fun encode(d: Draft): JSONObject = JSONObject().put("text", d.text).put("files", encode(d.files)).apply {
+            d.editing?.let { e ->
+                put("editing", JSONObject().put("id", e.ask.id).put("text", e.ask.text).put("files", encode(e.ask.files)).put("how", e.ask.how.name).put("at", e.at).put("under", encode(e.under)))
+            }
+        }
+
+        private fun encode(files: List<Attached>) = JSONArray(files.map { it.encode() })
+
+        private fun decode(o: JSONObject): Draft = Draft(
+            o.optString("text"), Attached.decode(o.optJSONArray("files")),
+            o.optJSONObject("editing")?.let {
+                Editing(Ask(it.getString("id"), it.optString("text"), Attached.decode(it.optJSONArray("files")), How.valueOf(it.getString("how"))), it.optInt("at"), decode(it.getJSONObject("under")))
+            },
+        )
     }
 }
