@@ -388,8 +388,11 @@ internal fun SQLiteDatabase.chat(id: String, whole: Boolean): Chat? {
 
 private fun entry(whole: Boolean) = "seq, id, parent, kind, turn, model, at, tool, call_id, state, files, pictures, coalesce(thought, text), args, " + if (whole) "seen, carry, output" else "'', null, ''"
 
+/** The state of a problem that is really one of those. An older Helm, gone back to, doesn't know the kind, and couldn't open the chat. */
+private const val COMPACTION = "COMPACTION"
+
 private fun Cursor.entry() = Entry(
-    id = getString(1), parent = getString(2), kind = Entry.Kind.valueOf(getString(3)), text = getString(12), turn = getString(4), model = getString(5), at = getLong(6),
+    id = getString(1), parent = getString(2), kind = if (getString(9) == COMPACTION) Entry.Kind.COMPACTION else Entry.Kind.valueOf(getString(3)), text = getString(12), turn = getString(4), model = getString(5), at = getLong(6),
     tool = getString(7)?.let { name ->
         ToolRun(getString(8), name, getString(13), getString(16), ToolRun.State.valueOf(getString(9)).kept(), JSONArray(getString(11)).let { p -> List(p.length()) { p.getString(it) } })
     },
@@ -439,12 +442,12 @@ internal fun SQLiteDatabase.write(was: Chat?, new: Chat) {
 }
 
 private fun Entry.row(chat: String, place: Int) = ContentValues().also { v ->
-    v.put("chat_id", chat); v.put("seq", seq); v.put("place", place); v.put("id", id); v.put("parent", parent); v.put("kind", kind.name); v.put("turn", turn); v.put("model", model); v.put("at", at)
+    v.put("chat_id", chat); v.put("seq", seq); v.put("place", place); v.put("id", id); v.put("parent", parent); v.put("kind", (if (kind == Entry.Kind.COMPACTION) Entry.Kind.PROBLEM else kind).name); v.put("turn", turn); v.put("model", model); v.put("at", at)
     // Apart from what was said, since looking for words is for that.
     v.put("text", if (kind == Entry.Kind.THINKING) "" else text.sound()); v.put("thought", if (kind == Entry.Kind.THINKING) text.sound() else null)
     v.put("seen", seen.sound()); v.put("carry", carry?.sound())
     v.put("files", if (files.isEmpty()) null else JSONArray(files.map { it.encode() }).toString().sound())
-    v.put("tool", tool?.name); v.put("call_id", tool?.callId); v.put("state", tool?.state?.name); v.put("args", tool?.args?.sound()); v.put("output", tool?.output?.sound())
+    v.put("tool", tool?.name); v.put("call_id", tool?.callId); v.put("state", if (kind == Entry.Kind.COMPACTION) COMPACTION else tool?.state?.name); v.put("args", tool?.args?.sound()); v.put("output", tool?.output?.sound())
     v.put("pictures", tool?.let { JSONArray(it.pictures).toString() })
 }
 

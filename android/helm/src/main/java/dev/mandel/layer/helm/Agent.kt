@@ -23,6 +23,7 @@ import dev.mandel.layer.client.inference.Part
 import dev.mandel.layer.client.inference.Privacy
 import dev.mandel.layer.client.inference.Target
 import dev.mandel.layer.client.inference.Tier
+import dev.mandel.layer.client.inference.ToolDef
 import dev.mandel.layer.helm.server.IHelmServer
 import dev.mandel.layer.helm.server.Light
 import kotlinx.coroutines.CancellationException
@@ -35,7 +36,7 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.emitAll
-import kotlinx.coroutines.flow.onEach
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -120,6 +121,7 @@ class Agent(private val app: Context) {
     val drafts = Drafts(File(app.filesDir, "drafts.json"), scope, gone = { !chats.db.unsure && store.absent(it) }, delete = ::discard)
     private val unread = Unread(File(app.filesDir, "unread.json"))
     private val history = History(chats, sees = { (it.accountId to it.modelId) !in blind }, linux = { linux.ready })
+    private val compactor = Compactor(store, history, limit = { limits[it.accountId to it.modelId] }, told = ::told)
     private val worker = Worker(scope, store, drafts, unread, OnPhone(), SystemClock::elapsedRealtime, ::discard, began = { RunService.start(app) }, ended = { id ->
         if (!guests.containsKey(id)) {
             RunService.finished(app, chat(id))
@@ -217,11 +219,19 @@ class Agent(private val app: Context) {
     /** Models that take only text. */
     @Volatile private var blind: Set<Pair<String?, String?>> = emptySet()
 
+    /** How many tokens each takes, with (null, null) for the default. */
+    @Volatile private var limits: Map<Pair<String?, String?>, Int> = emptyMap()
+
     fun refreshModels() = scope.launch {
         val caps: Capabilities = inference.capabilities() ?: return@launch
         needsLayerUpdate.value = caps.protocolVersion < InferenceWire.CONVERSATION_PROTOCOL_VERSION
         needsModelAccess.value = !caps.cloudGranted
         blind = caps.models.filter { InputModality.IMAGE !in it.inputs }.map { it.accountId to it.id }.toSet()
+        val known = HashMap<Pair<String?, String?>, Int>()
+        for (m in caps.models) m.contextTokens?.let { known[m.accountId to m.id] = it }
+        val cloud = caps.profiles.filter { !it.local }
+        cloud.filter { it.id == caps.defaults[Tier.SMART_CLOUD] }.ifEmpty { cloud }.mapNotNull { known[it.accountId to it.modelId] }.minOrNull()?.let { known[null to null] = it }
+        limits = known
         _models.value = listOf(ModelChoice()) + caps.models.filter { !it.provider.local || it.availability == Availability.READY }
             .map { ModelChoice(if (it.provider.local) it.label + " · On this phone" else it.label, it.accountId, it.id) }
     }
@@ -358,20 +368,22 @@ class Agent(private val app: Context) {
 
     private inner class OnPhone : World {
         override suspend fun arrive(id: String) {
+            if (limits.isEmpty()) withTimeoutOrNull(5_000) { refreshModels().join() }
             val server = (if (Phone.connect(app)) Phone.server.value else null) ?: return
             servers[id] = server
             linux.refresh()
             findFunctions(server)
         }
 
+        override fun prepare(id: String) = compactor.prepare(id)
+
         override fun ask(id: String, nudge: String?): Flow<InferenceEvent> = flow {
-            val server = servers[id]
-            if (server != null) handOver(id, server)
+            servers[id]?.let { handOver(id, it) }
             val chat = store.chat(id)!!
             val model = chat.model
-            val system = system(id, phone = server != null) + (if (model.onPhone) Tools.SMALL_MODEL else "") + if (server == null) "\n\nPhone control is off right now, so you can't use the phone. If the goal needs it, say that control needs starting." else ""
+            val (system, tools) = told(id)
             val (messages, pictures) = history.of(chat)
-            val asked = Conversation(system, messages + listOfNotNull(nudge?.let { ChatMessage.User(it) }), Tools.offered(without(id) + if (server == null) NEED_PHONE else emptySet()))
+            val asked = Conversation(system, messages + listOfNotNull(nudge?.let { ChatMessage.User(it) }), tools)
             val request = InferenceRequest(
                 target = model.modelId?.let { Target.Model(model.accountId.orEmpty(), it) } ?: Target.TierTarget(Tier.SMART_CLOUD),
                 parts = listOf(textPart(asked.encode())) + pictures.mapNotNull { chats.picture(it)?.let(::imagePart) },
@@ -379,7 +391,13 @@ class Agent(private val app: Context) {
                 maxOutputTokens = if (model.onPhone) 2_048 else 16_000,
                 conversation = true,
             )
-            emitAll((scripted(asked) ?: inference.generate(request)).onEach { if (it is InferenceEvent.Failed && it.error.code == InferenceErrorCode.ACCESS_REQUIRED) needsModelAccess.value = true })
+            emitAll((scripted(asked) ?: inference.generate(request)).map {
+                if (it is InferenceEvent.Completed) compactor.reported(id, model, asked, it.usage.inputTokens)
+                val why = (it as? InferenceEvent.Failed)?.error
+                if (why?.code == InferenceErrorCode.ACCESS_REQUIRED) needsModelAccess.value = true
+                val tooLong = why?.code == InferenceErrorCode.CONTEXT_TOO_LARGE || why?.code == InferenceErrorCode.PROVIDER_ERROR && compactor.full(id)
+                if (why != null && tooLong && !model.onPhone) it.copy(error = why.copy(message = TOO_LONG + why.message)) else it
+            })
         }
 
         override suspend fun kill(id: String) {
@@ -403,7 +421,7 @@ class Agent(private val app: Context) {
         }
 
         override suspend fun perform(id: String, call: Entry): String = try {
-            program(id, call, servers[id])
+            if (call.tool!!.name == Compactor.NAME && compacts(id)) compactor.run(id, call) else program(id, call, servers[id])
         } finally { keepWholes(id) }
 
         override suspend fun cut(id: String): String {
@@ -417,6 +435,16 @@ class Agent(private val app: Context) {
             val c = app.getSystemService(ConnectivityManager::class.java)
             return c.getNetworkCapabilities(c.activeNetwork)?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
         }
+    }
+
+    /** A model on the phone holds too little for that, and what a guest holds isn't Helm's to change. */
+    private fun compacts(id: String) = chat(id)?.model?.onPhone == false && !guests.containsKey(id)
+
+    /** What every request of a chat carries: the instructions, and the tools. */
+    private fun told(id: String): Pair<String, List<ToolDef>> {
+        val phone = servers.containsKey(id)
+        val system = system(id, phone) + (if (chat(id)?.model?.onPhone == true) Tools.SMALL_MODEL else "") + if (phone) "" else "\n\nPhone control is off right now, so you can't use the phone. If the goal needs it, say that control needs starting."
+        return system to Tools.offered(without(id) + if (phone) emptySet() else NEED_PHONE) + if (compacts(id)) listOf(Compactor.TOOL) else emptyList()
     }
 
     /** Which apps publish functions of their own, so that looking takes no step. */
@@ -966,6 +994,7 @@ class Agent(private val app: Context) {
         /** Calls that work without phone control, and the tools that don't. */
         private val NO_PHONE = setOf("http", "apps", "guide", "learn", "note", "db", "linux")
         private val NEED_PHONE = setOf(Tools.Group.COMMANDS, Tools.Group.SCREENS)
+        private const val TOO_LONG = "This chat seems to have grown too long for the model, even with old results left out. Choose one that takes more, or go on in a new chat. What it said: "
         private const val OVER = "this chat is over: the owner stopped it"
         private const val BROWSER = "com.chrome.canary" // signed in only where the owner chose to
         private const val LIVE_TAIL = 2_000

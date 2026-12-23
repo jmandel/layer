@@ -125,8 +125,16 @@ class Sync(ctx: Context, private val chats: Chats, private val store: Store, pri
 
         private fun empty(id: String) = Chat(id, "")
 
+        /** Without what's between Helm and the model that works here. What came after that follows what came before it. */
+        private fun common(c: Chat): Chat {
+            val ours = c.entries.filter { it.kind == Entry.Kind.COMPACTION || it.tool?.name == Compactor.NAME }.associateBy { it.id }
+            if (ours.isEmpty()) return c
+            fun past(id: String?): String? { var at = id; while (at in ours) at = ours.getValue(at!!).parent; return at }
+            return c.copy(entries = c.entries.filter { it.id !in ours }.map { if (it.parent in ours) it.copy(parent = past(it.parent)) else it }, leaf = past(c.leaf))
+        }
+
         /** A chat as other phones see it: every branch, without what tools returned. */
-        fun shared(c: Chat): String = JSONObject().put("title", c.title).put("updatedAt", c.updatedAt).put("leaf", c.leaf ?: "")
+        fun shared(chat: Chat): String = common(chat).let { c -> JSONObject().put("title", c.title).put("updatedAt", c.updatedAt).put("leaf", c.leaf ?: "")
             .put(
                 "entries",
                 JSONArray().apply {
@@ -134,7 +142,7 @@ class Sync(ctx: Context, private val chats: Chats, private val store: Store, pri
                         put(Chats.encode(e.copy(text = if (e.kind == Entry.Kind.THINKING) "" else e.text, carry = null, seen = "", tool = e.tool?.copy(output = "", pictures = emptyList()))))
                     }
                 },
-            ).toString()
+            ).toString() }
 
         /** Both phones' entries. One both have keeps this phone's details, unless they couldn't be read here. */
         fun merge(local: Chat, remote: JSONObject): Chat {

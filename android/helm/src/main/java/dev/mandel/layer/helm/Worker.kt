@@ -24,6 +24,8 @@ import kotlinx.coroutines.withTimeoutOrNull
 interface World {
     /** Gets ready for a chat's work. */
     suspend fun arrive(id: String)
+    /** Tells the model if it's time to make room in the chat. */
+    fun prepare(id: String)
     /** One request to the model, for the chat as it now is. */
     fun ask(id: String, nudge: String?): Flow<InferenceEvent>
     /** Does a call. It gives the result, or throws. */
@@ -296,6 +298,7 @@ class Worker(
         var nudge: String? = null
         while (true) {
             readNext(id)
+            world.prepare(id)
             store.change(id) { it.copy(status = "Thinking") }
             val told = nudge
             nudge = null

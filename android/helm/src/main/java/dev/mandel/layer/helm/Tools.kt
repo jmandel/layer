@@ -5,7 +5,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /**
- * The model has one tool, js. Everything it can do is a function there
+ * The model has one tool, js, and in the cloud one more to make room ([Compactor]). Everything it can do is a function there
  * (assets/prelude.js), so one call can loop, branch and check as it goes.
  */
 object Tools {
@@ -80,7 +80,7 @@ learn("name", "text") keeps something you worked out as a guide: its first line 
         return runCatching { JSONObject("{\"v\":\"${m.groupValues[1]}\"}").getString("v") }.getOrDefault(m.groupValues[1])
     }
 
-    fun title(t: ToolRun): String = partial(t.args, "about").ifEmpty { "Working" }
+    fun title(t: ToolRun): String = if (t.name == Compactor.NAME) "Making room in its memory of this chat" else partial(t.args, "about").ifEmpty { "Working" }
 
     /** The program, or in chats from before there was only one tool, what the call was given. */
     fun body(t: ToolRun): String = partial(t.args, "code").ifEmpty { if (t.name == "js") "" else "${t.name} ${t.args}" }

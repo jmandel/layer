@@ -75,7 +75,7 @@ class ChatFilesTest {
         val all = left()
         for (damage in listOf(false, true)) {
             if (damage) { File(dir, "b.json").delete(); File(root, "helm.db").writeText("no database".repeat(1000)); File(root, "helm.db-wal").delete() }
-            else File(dir, "b.json").writeText(Chats.encode(c.copy(id = "b")).toString().replace("OWNER", "COMPACTION"))
+            else File(dir, "b.json").writeText(Chats.encode(c.copy(id = "b")).toString().replace("OWNER", "UNKNOWN"))
             repeat(2) { // and after another start
                 val again = Chats(object : ContextWrapper(null) { override fun getFilesDir(): File = root })
                 again.db.import {}

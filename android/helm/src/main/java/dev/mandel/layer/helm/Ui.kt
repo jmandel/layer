@@ -486,7 +486,7 @@ private fun ChatPane(
     /** Counts up each time a waiting message is taken into the box. */
     var changing by remember { mutableIntStateOf(0) }
     var rewriting by rememberSaveable(chat.id) { mutableStateOf<String?>(null) }
-    val path = chat.path
+    val path = remember(chat.path) { chat.path.filter { Compaction.of(it)?.nudge == null } } // that's between Helm and the model
     val idle = run == null
     // Of steps asked for together, the one being done now. Only it moves.
     val current = if (idle) null else (path.lastOrNull { it.tool?.state == ToolRun.State.RUNNING } ?: path.lastOrNull { it.tool?.state == ToolRun.State.FORMING })?.id
@@ -538,7 +538,8 @@ private fun ChatPane(
                                     } else Asked(e, idle, onView, onCopy = { host.copy(e.text) }) { rewriting = e.id }
                                     Entry.Kind.THINKING -> Thought(e.text, live = run != null && next == null)
                                     Entry.Kind.SAY -> SelectionContainer { Markdown(e.text, Modifier.padding(vertical = 8.dp).widthIn(max = 600.dp)) }
-                                    Entry.Kind.TOOL -> ToolRow(agent, e, e.id == current, onView)
+                                    Entry.Kind.COMPACTION -> StepLine(R.drawable.ic_helm_guide, "Shortened its own memory of the chat up to here", Tone.PAST)
+                                    Entry.Kind.TOOL -> if (e.tool?.name != Compactor.NAME) ToolRow(agent, e, e.id == current, onView)
                                     Entry.Kind.PROBLEM -> if (e.text == Agent.STOPPED) {
                                         // The step that was cut off already says so.
                                         if (path.getOrNull(i - 1)?.tool?.state != ToolRun.State.STOPPED) StepLine(R.drawable.ic_helm_stop, "You stopped it", Tone.PAST)
@@ -550,10 +551,10 @@ private fun ChatPane(
                                 val ends = next == null || next.kind == Entry.Kind.OWNER
                                 if (ends && e.kind != Entry.Kind.OWNER && (idle || i < lastQuestion)) {
                                     val question = chat.question(e.id)
-                                    val first = path.getOrNull(path.indexOf(question) + 1) ?: e
+                                    val first = chat.path.getOrNull(chat.path.indexOf(question) + 1) ?: e
                                     AnswerActions(
                                         e, chat.versions(first), first, idle,
-                                        onCopy = { host.copy(path.subList(path.indexOf(first), i + 1).filter { it.kind == Entry.Kind.SAY }.joinToString("\n\n") { it.text }) },
+                                        onCopy = { host.copy(path.subList(path.indexOf(question) + 1, i + 1).filter { it.kind == Entry.Kind.SAY }.joinToString("\n\n") { it.text }) },
                                         onRerun = { follow = true; agent.rerun(chat.id, e.id) },
                                         onRerunWith = { picking = Picking(e.id) },
                                         onBranch = { agent.branch(chat.id, e.id)?.let(onOpenChat) },
@@ -566,7 +567,7 @@ private fun ChatPane(
                             if (run != null) Column(Modifier.padding(vertical = 4.dp).semantics { liveRegion = LiveRegionMode.Polite }) {
                                 val last = path.lastOrNull()
                                 // Say what's going on only when nothing above is visibly moving.
-                                val moving = last?.tool?.state == ToolRun.State.FORMING || last?.tool?.state == ToolRun.State.RUNNING ||
+                                val moving = last?.tool?.let { it.name != Compactor.NAME && (it.state == ToolRun.State.FORMING || it.state == ToolRun.State.RUNNING) } == true ||
                                     (last?.kind == Entry.Kind.SAY && run.status == "Answering") || (last?.kind == Entry.Kind.THINKING)
                                 if (!moving && !interrupting) StepLine(R.drawable.ic_helm_now, run.status, Tone.NOW)
                                 if (showLive && run.screen != null) Miniature(run.screen, run.shape, Modifier.padding(top = 12.dp).width(168.dp), onGrow)
@@ -621,7 +622,7 @@ private fun asText(agent: Agent, chat: Chat) = chat.path.mapNotNull { e ->
     when (e.kind) {
         Entry.Kind.OWNER -> "You: ${e.text}"
         Entry.Kind.SAY -> e.text
-        Entry.Kind.TOOL -> "[${Tools.title(e.tool!!)}]"
+        Entry.Kind.TOOL -> if (e.tool!!.name == Compactor.NAME) null else "[${Tools.title(e.tool)}]"
         else -> null
     }
 }.joinToString("\n\n")

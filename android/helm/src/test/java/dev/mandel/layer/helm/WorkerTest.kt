@@ -61,6 +61,8 @@ class WorkerTest {
         val unread = Unread(File(root, "unread.json"))
         val worker = Worker(scope, store, drafts, unread, this, System::currentTimeMillis, { deleted += it.id })
         val history = History(chats, { true }, { false })
+        @Volatile var limit = 1_000_000
+        val compactor = Compactor(store, history, { limit }) { "" to listOf(Compactor.TOOL) }
 
         /** What each request to the model had in it. */
         val asked: MutableList<List<ChatMessage>> = Collections.synchronizedList(ArrayList())
@@ -76,9 +78,14 @@ class WorkerTest {
 
         override suspend fun arrive(id: String) {}
         override fun ask(id: String, nudge: String?): Flow<InferenceEvent> { asked += history.of(store.chat(id)!!).first; return model(asked.size) }
+        /** The chat at each step, as a kill might leave it. */
+        val had: MutableList<Chat> = Collections.synchronizedList(ArrayList())
+        override fun prepare(id: String) { had += chat; compactor.prepare(id); had += chat }
         override suspend fun perform(id: String, call: Entry): String {
+            had += chat
+            if (call.tool!!.name == Compactor.NAME) return compactor.run(id, call).also { had += chat }
             if (store.run(id)?.screen == null) store.change(id) { it.copy(screen = 7) }
-            return tool(call.tool!!.args)
+            return tool(call.tool.args)
         }
         override suspend fun kill(id: String) { kills.incrementAndGet() }
         override suspend fun cut(id: String): String { cuts.incrementAndGet(); return Told.cutOff("sh(x)", null, "") }
@@ -595,6 +602,88 @@ class WorkerTest {
             slowest = maxOf(slowest, (System.nanoTime() - began) / 1_000_000 to seed, compareBy { it.first })
         }
         println("slowest: ${slowest.first} ms, seed ${slowest.second}") // a stall would show here before it fails
+    }
+
+    // ---- making room ----
+
+    private fun compact(args: String, more: Boolean = false) = flow {
+        emit(InferenceEvent.ToolCall(ToolUse("k${newId()}", Compactor.NAME, args)))
+        if (more) emit(InferenceEvent.ToolCall(ToolUse("m${newId()}", "js", "{}")))
+        emit(InferenceEvent.Carry("[\"signed\"]"))
+        emit(InferenceEvent.Completed(Usage()))
+    }
+    private val ALL = """{"action":"compact","collapse":[{"from":1,"to":3,"note":"The owner said: start. Two steps are done."}]}"""
+    private fun kinds(h: Helm) = h.chat.path.joinToString(" ") { it.kind.name }
+
+    /** Six steps that fill it, and what the model does when it's told. */
+    private fun filling(h: Helm, then: (Int) -> Flow<InferenceEvent>) {
+        h.limit = 20_000
+        h.tool = { "long ".repeat(3_000) } // 3,750 tokens; the first nudge is at 13,600
+        h.model = { n -> if (h.asked.last().any { it is ChatMessage.User && "From Helm" in it.text }) then(n) else if (h.asked.last().any { it is ChatMessage.User && "your own summary" in it.text }) says("done") else calls("x") }
+    }
+
+    @Test fun aRunThatFillsUpMakesRoomAndGoesOn() = test {
+        val h = Helm(); filling(h) { compact(ALL) }
+        h.say("start"); h.over()
+        assertEquals("OWNER TOOL TOOL TOOL TOOL COMPACTION TOOL COMPACTION SAY", kinds(h))
+        h.asked.forEach(::paired)
+        assertTrue(h.results[4], h.results[4].startsWith("Done. This chat went from about "))
+        // Between compactions each request begins with the one before.
+        val sizes = h.asked.zipWithNext { a, b -> b.take(a.size) == a }
+        assertEquals(listOf(true, true, true, true, false), sizes)
+        assertEquals(1, h.left.get())
+        // As the owner sees it, nothing has changed.
+        assertEquals(4, h.chat.path.count { it.tool?.output == "long ".repeat(3_000) })
+        val again = h.again()
+        assertEquals(h.chat, again.chat)
+        assertEquals(h.history.of(h.chat), again.history.of(again.chat))
+    }
+
+    /** Whenever Helm is killed, what's there has to make a request. */
+    @Test fun killedAnywhereItsChatStillMakesSense() = test {
+        val h = Helm(); filling(h) { compact(ALL, more = true) }
+        h.say("start"); h.over()
+        assertTrue(h.had.any { c -> c.path.any { it.tool?.name == Compactor.NAME && it.tool.output.isEmpty() } })
+        for (c in h.had) {
+            val killed = c.copy(entries = c.entries.map { e -> e.copy(tool = e.tool?.let { it.copy(state = it.state.kept()) }) })
+            paired(h.history.of(killed).first)
+            // It never says it did what isn't there, nor the other way round.
+            val done = killed.path.count { Compaction.of(it)?.nudge == null && it.kind == Entry.Kind.COMPACTION }
+            assertEquals(done, killed.path.count { it.tool?.name == Compactor.NAME && it.tool.output.startsWith("Done") })
+        }
+    }
+
+    @Test fun whatTheOwnerSaysMeanwhileComesFirst() = test {
+        for (how in listOf(How.NEXT, How.NOW)) {
+            val h = Helm()
+            val inCall = CompletableDeferred<Unit>()
+            val go = CompletableDeferred<Unit>()
+            var first = true
+            filling(h) { if (!first) compact(ALL) else flow {
+                first = false
+                emit(InferenceEvent.ToolCall(ToolUse("a", "js", "{\"code\":\"wait\"}"))); emit(InferenceEvent.ToolCall(ToolUse("b", Compactor.NAME, ALL)))
+                emit(InferenceEvent.Carry("[\"signed\"]")); emit(InferenceEvent.Completed(Usage()))
+            } }
+            h.tool = { if ("wait" in it) { inCall.complete(Unit); go.await(); "ok" } else "long ".repeat(3_000) }
+            h.say("start"); withTimeout(20_000) { inCall.await() }; h.say("hello", how); go.complete(Unit); h.over()
+            h.asked.forEach(::paired)
+            assertTrue(h.results.toString(), "Skipped: the owner sent a message." in h.results) // the first time
+            assertTrue(h.results.any { it.startsWith("Done.") }) // the second
+            assertEquals(1, h.chat.path.count { Compaction.of(it)?.collapse?.isNotEmpty() == true })
+        }
+    }
+
+    @Test fun aFailedTurnIsTriedAgainWithTheSameNudge() = test {
+        val h = Helm()
+        var failed = false
+        filling(h) { if (failed) compact(ALL) else flow {
+            failed = true
+            emit(InferenceEvent.ToolDelta("k", Compactor.NAME, "{\"act")); emit(InferenceEvent.Failed(InferenceError(InferenceErrorCode.RATE_LIMITED, "busy")))
+        } }
+        h.say("start"); h.over()
+        assertEquals("OWNER TOOL TOOL TOOL TOOL COMPACTION TOOL COMPACTION SAY", kinds(h))
+        assertEquals(h.asked[4], h.asked[5])
+        h.asked.forEach(::paired)
     }
 
     @Test fun aCallHalfWrittenWhenHelmWasKilledIsLeftOut() {

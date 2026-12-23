@@ -42,7 +42,7 @@ data class Entry(
     val turn: String = "",
     /** Which model, as shown to the owner. */
     val model: String = "",
-    /** Provider data that goes back with the turn; see InferenceEvent.Carry. */
+    /** Provider data that goes back with the turn; see InferenceEvent.Carry. For a COMPACTION, what it does; see [Compaction]. */
     val carry: String? = null,
     /** What was on the owner's screen when they asked. */
     val seen: String = "",
@@ -51,7 +51,7 @@ data class Entry(
     /** Its number in the chat, from 1, given by [Chat.with]. It never changes, and one that's dropped isn't given again. */
     val seq: Int = 0,
 ) {
-    enum class Kind { OWNER, THINKING, SAY, TOOL, PROBLEM }
+    enum class Kind { OWNER, THINKING, SAY, TOOL, PROBLEM, COMPACTION }
 }
 
 /** A model to use. Null [modelId]: whatever Layer has as the default cloud model. */
