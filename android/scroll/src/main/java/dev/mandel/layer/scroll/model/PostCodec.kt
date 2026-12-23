@@ -135,6 +135,7 @@ object PostCodec {
         put("id", a.id)
         put("handle", a.handle)
         put("name", a.name)
+        if (a.following) put("following", true)
         a.avatarUrl?.let { put("avatarUrl", it) }
     }
 
@@ -143,6 +144,7 @@ object PostCodec {
         id = o.optString("id"),
         handle = o.optString("handle"),
         name = o.optString("name"),
+        following = o.optBoolean("following", false),
         avatarUrl = o.optString("avatarUrl").takeIf { it.isNotBlank() },
     )
 

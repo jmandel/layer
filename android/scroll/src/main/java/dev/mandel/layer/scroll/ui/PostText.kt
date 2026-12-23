@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.text.ClickableText
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
@@ -33,6 +34,8 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.mandel.layer.design.ArtShape
+import dev.mandel.layer.design.LayerIconButton
+import dev.mandel.layer.design.PillShape
 import dev.mandel.layer.design.Space
 import dev.mandel.layer.design.TileShape
 import dev.mandel.layer.design.TouchMin
@@ -83,6 +86,9 @@ internal fun AuthorHeader(
     nowMs: Long,
     avatarSize: Dp,
     onOpenAuthor: () -> Unit,
+    authorBadge: Boolean = false,
+    collapsed: Boolean = false,
+    toggleBranch: (() -> Unit)? = null,
 ) {
     val scheme = MaterialTheme.colorScheme
     val name = post.author.name.ifBlank { post.author.handle }
@@ -130,19 +136,33 @@ internal fun AuthorHeader(
                 }
             }
         }
-        Text(
-            Format.relativeTime(post.createdAtMs, nowMs),
-            style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
-            color = scheme.onSurfaceVariant,
-            maxLines = 1,
-        )
-        Spacer(Modifier.width(Space.sm))
-        ScrollIcon(
-            icon = if (post.network == Network.BLUESKY) ScrollIcons.Bluesky else ScrollIcons.X,
-            contentDescription = post.network.label,
-            tint = scheme.onSurfaceVariant.copy(alpha = 0.8f),
-            modifier = Modifier.size(18.dp),
-        )
+        if (authorBadge) {
+            Surface(shape = PillShape, color = scheme.secondaryContainer) {
+                Text("Author", Modifier.padding(horizontal = Space.sm, vertical = 2.dp),
+                    style = MaterialTheme.typography.labelSmall, color = scheme.onSecondaryContainer)
+            }
+        } else {
+            Text(
+                Format.relativeTime(post.createdAtMs, nowMs),
+                style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
+                color = scheme.onSurfaceVariant,
+                maxLines = 1,
+            )
+            Spacer(Modifier.width(Space.sm))
+            ScrollIcon(
+                icon = if (post.network == Network.BLUESKY) ScrollIcons.Bluesky else ScrollIcons.X,
+                contentDescription = post.network.label,
+                tint = scheme.onSurfaceVariant.copy(alpha = 0.8f),
+                modifier = Modifier.size(18.dp),
+            )
+        }
+        if (toggleBranch != null) {
+            LayerIconButton(
+                if (collapsed) ScrollIcons.Unfold else ScrollIcons.Collapse,
+                if (collapsed) "Expand replies" else "Collapse replies",
+                onClick = toggleBranch,
+            )
+        }
     }
 }
 

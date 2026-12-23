@@ -196,6 +196,9 @@
       handle: author.handle,
       avatarUrl: author.avatarUrl || '',
       repostedBy: repostedBy,
+      parentId: leg.in_reply_to_status_id_str || '',
+      rootId: leg.conversation_id_str || '',
+      isFollowing: !!author.isFollowing,
       replyTo: leg.in_reply_to_screen_name || '',
       text: parsedText.text,
       links: parsedText.links,
@@ -208,7 +211,8 @@
 
   function queueItem(item) {
     if (!item || !item.id) return false;
-    var sig = item.text.length + '|' + item.media.length + '|' + (item.quote ? item.quote.text.length : 0) + '|' + item.counts.r + '|' + item.counts.rp + '|' + item.counts.l + '|' + item.repostedBy;
+    var sig = item.text.length + '|' + item.media.length + '|' + (item.quote ? item.quote.text.length : 0) + '|' + item.counts.r + '|' + item.counts.rp + '|' + item.counts.l + '|' + item.repostedBy
+      + '|' + (item.parentId || '') + '|' + (item.rootId || '') + '|' + !!item.isFollowing;
     if (sentSig.get(item.id) === sig) return false;
     sentSig.set(item.id, sig);
     pending.set(item.id, item);

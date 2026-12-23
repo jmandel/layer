@@ -206,14 +206,7 @@ internal class MutationStore(
     private fun patchPostInMemory(seed: Post, transform: (Post) -> Post): Post? {
         val postKey = seed.postKey
         val updated = repo.transformPostInMemory(postKey, transform) ?: transform(seed)
-        val curThread = _thread.value
-        if (curThread != null) {
-            _thread.value = curThread.copy(
-                parents = curThread.parents.map { if (it.postKey == postKey) updated else it },
-                focus = curThread.focus?.let { if (it.postKey == postKey) updated else it },
-                replies = curThread.replies.map { if (it.postKey == postKey) updated else it },
-            )
-        }
+        _thread.update { it?.patch(updated) }
         val curProfile = _profile.value
         if (curProfile != null && curProfile.posts.any { it.postKey == postKey }) {
             _profile.value = curProfile.copy(

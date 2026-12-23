@@ -29,6 +29,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import dev.mandel.layer.design.Space
+import dev.mandel.layer.design.LayerIconButton
 import dev.mandel.layer.design.TouchMin
 import dev.mandel.layer.scroll.model.Post
 
@@ -44,8 +45,14 @@ internal fun PostRow(
     focused: Boolean = false,
     showDivider: Boolean = true,
     imageMatchSnippet: String? = null,
-    // Thread rail: a quiet 2 dp line in the left gutter linking consecutive posts of one
-    // conversation (ThreadPane ancestors → focus). Standalone feed posts never draw it.
+    threadCount: Int = 1,
+    article: Boolean = false,
+    hideHeader: Boolean = false,
+    authorBadge: Boolean = false,
+    collapsed: Boolean = false,
+    toggleBranch: (() -> Unit)? = null,
+    open: (Post) -> Unit = actions::onOpenPost,
+    // A 2 dp line in the gutter links the ancestors, focus and continuations.
     railAbove: Boolean = false,
     railBelow: Boolean = false,
     // "Replying to @x" is redundant when the parent is already on screen (thread view).
@@ -70,7 +77,7 @@ internal fun PostRow(
             .drawBehind {
                 if (selected) drawLine(scheme.primary, Offset.Zero, Offset(0f, size.height), 6.dp.toPx())
             }
-            .clickable(enabled = !focused, onClickLabel = "Open post") { actions.onOpenPost(post) }
+            .clickable(enabled = !focused, onClickLabel = "Open post") { open(post) }
             .padding(start = gutter, end = gutter, top = topPad, bottom = bottomPad),
         contentAlignment = Alignment.TopCenter,
     ) {
@@ -96,29 +103,34 @@ internal fun PostRow(
                     }
                 },
         ) {
-            val reposter = post.repostedBy
-            val replyTo = post.replyToHandle?.removePrefix("@")?.takeIf { showReplyContext && it.isNotBlank() }
-            if (reposter != null) {
-                ContextLine(
-                    icon = ScrollIcons.Repost,
-                    text = "Reposted by ${reposter.name.ifBlank { reposter.handle }}",
+            if (!hideHeader) {
+                val reposter = post.repostedBy
+                val replyTo = post.replyToHandle?.removePrefix("@")?.takeIf { showReplyContext && it.isNotBlank() }
+                if (reposter != null) {
+                    ContextLine(
+                        icon = ScrollIcons.Repost,
+                        text = "Reposted by ${reposter.name.ifBlank { reposter.handle }}",
+                        avatarSize = avatarSize,
+                    )
+                } else if (replyTo != null) {
+                    ContextLine(
+                        icon = ScrollIcons.Reply,
+                        text = "Replying to @$replyTo",
+                        avatarSize = avatarSize,
+                    )
+                }
+
+                AuthorHeader(
+                    post = post,
+                    images = images,
+                    nowMs = nowMs,
                     avatarSize = avatarSize,
-                )
-            } else if (replyTo != null) {
-                ContextLine(
-                    icon = ScrollIcons.Reply,
-                    text = "Replying to @$replyTo",
-                    avatarSize = avatarSize,
+                    authorBadge = authorBadge,
+                    collapsed = collapsed,
+                    toggleBranch = toggleBranch,
+                    onOpenAuthor = { actions.onOpenAuthor(post.author) },
                 )
             }
-
-            AuthorHeader(
-                post = post,
-                images = images,
-                nowMs = nowMs,
-                avatarSize = avatarSize,
-                onOpenAuthor = { actions.onOpenAuthor(post.author) },
-            )
         }
 
         Column(
@@ -136,16 +148,37 @@ internal fun PostRow(
                     )
                 },
         ) {
-                // Body text
-                if (post.text.isNotBlank()) {
-                    Spacer(Modifier.height(Space.xs))
-                    PostBodyText(
-                        post = post,
-                        focused = focused,
-                        onOpenPost = { if (!focused) actions.onOpenPost(post) },
-                        onOpenMention = { target -> actions.onOpenMention(post.network, target) },
-                        onOpenUrl = actions.onOpenUrl,
-                    )
+                if (threadCount > 1) {
+                    Row(Modifier.padding(vertical = Space.xs), verticalAlignment = Alignment.CenterVertically) {
+                        ScrollIcon(ScrollIcons.Thread, null, Modifier.size(18.dp), scheme.primary)
+                        Spacer(Modifier.width(Space.sm))
+                        Text("Thread · $threadCount posts", style = MaterialTheme.typography.labelMedium,
+                            color = scheme.primary)
+                    }
+                }
+
+                // In Article mode the only per-paragraph control is the bookmark.
+                Row(Modifier.fillMaxWidth()) {
+                    Column(Modifier.weight(1f)) {
+                        if (post.text.isNotBlank()) {
+                            Spacer(Modifier.height(Space.xs))
+                            PostBodyText(
+                                post = post,
+                                focused = focused || article,
+                                onOpenPost = { if (!focused) open(post) },
+                                onOpenMention = { target -> actions.onOpenMention(post.network, target) },
+                                onOpenUrl = actions.onOpenUrl,
+                            )
+                        }
+                    }
+                    if (article) {
+                        LayerIconButton(
+                            if (saved) ScrollIcons.BookmarkFilled else ScrollIcons.Bookmark,
+                            if (saved) "Remove from Saved" else "Save post",
+                            onClick = { actions.onToggleSaved(post) },
+                            tint = if (saved) scheme.primary else scheme.onSurfaceVariant,
+                        )
+                    }
                 }
 
                 // Media grid
@@ -199,20 +232,22 @@ internal fun PostRow(
                     )
                 }
 
-            // Full-width 5-slot action bar. Its 48 dp hit boxes bleed into the gutter so the
-            // first icon sits exactly on the text rail and the last on the right rail.
-            Spacer(Modifier.height(Space.xs))
-            ActionRow(
-                post = post,
-                saved = saved,
-                onReply = { actions.onReply(post) },
-                onToggleRepost = { actions.onToggleRepost(post) },
-                onToggleLike = { actions.onToggleLike(post) },
-                onToggleSaved = { actions.onToggleSaved(post) },
-                onShare = { actions.onShare(post) },
-                onOpenInX = { actions.onOpenInX(post) },
-                modifier = Modifier.bleedHorizontal(ActionBleed),
-            )
+            if (!article) {
+                // Full-width 5-slot action bar. Its 48 dp hit boxes bleed into the gutter so the
+                // first icon sits exactly on the text rail and the last on the right rail.
+                Spacer(Modifier.height(Space.xs))
+                ActionRow(
+                    post = post,
+                    saved = saved,
+                    onReply = { actions.onReply(post) },
+                    onToggleRepost = { actions.onToggleRepost(post) },
+                    onToggleLike = { actions.onToggleLike(post) },
+                    onToggleSaved = { actions.onToggleSaved(post) },
+                    onShare = { actions.onShare(post) },
+                    onOpenInX = { actions.onOpenInX(post) },
+                    modifier = Modifier.bleedHorizontal(ActionBleed),
+                )
+            }
         }
       }
     }

@@ -1,6 +1,5 @@
 package dev.mandel.layer.scroll
 
-import dev.mandel.layer.client.inference.Profile
 import dev.mandel.layer.scroll.db.ScrollRepository
 import dev.mandel.layer.scroll.model.Author
 import dev.mandel.layer.scroll.model.AuthorProfile
@@ -8,6 +7,8 @@ import dev.mandel.layer.scroll.model.BlueskySession
 import dev.mandel.layer.scroll.model.Network
 import dev.mandel.layer.scroll.model.Post
 import dev.mandel.layer.scroll.model.ProfileState
+import dev.mandel.layer.scroll.model.ReadingPosition
+import dev.mandel.layer.scroll.model.ThreadIndex
 import dev.mandel.layer.scroll.model.ThreadState
 import dev.mandel.layer.scroll.model.XBridgeState
 import dev.mandel.layer.scroll.net.BlueskyClient
@@ -15,6 +16,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
 internal class DetailStore(
@@ -26,36 +28,40 @@ internal class DetailStore(
     private val _thread: MutableStateFlow<ThreadState?>,
     private val _profile: MutableStateFlow<ProfileState?>,
     private val x: XStore,
+    private val threads: StateFlow<ThreadIndex>,
 ) {
     private var profileJob: Job? = null
     private var threadJob: Job? = null
 
-    fun openThread(post: Post, openXRoute: ((String) -> Int)? = null) {
+    fun openThread(
+        post: Post,
+        openXRoute: ((String) -> Int)? = null,
+        from: ReadingPosition? = null,
+    ) {
         threadJob?.cancel()
-        // Show locally available replies immediately, including when a session is offline.
-        val nearby = repo.posts.value
-        val direct = nearby.filter { it.network == post.network && it.parentId == post.nativeId }
-        val parent = post.parentId?.let { id -> nearby.find { it.network == post.network && it.nativeId == id } }
-        _thread.value = ThreadState(
-            focusKey = post.postKey,
-            focus = post,
-            parents = listOfNotNull(parent),
-            replies = direct,
-            loading = when (post.network) {
-                Network.BLUESKY -> _bskySession.value != null
-                Network.X -> x.xState.value != XBridgeState.SIGNED_OUT
-            },
-        )
-        if (post.network == Network.X) {
-            x.activeXRouteTarget = XStore.XRouteTarget.Thread(statusId = post.nativeId, url = post.url)
-            if (openXRoute != null && post.url.isNotBlank()) {
-                x.activeXRouteGen = openXRoute(post.url)
-            } else {
-                x.activeXRouteGen++
-            }
-            return
-        }
-        refreshOpenBlueskyThread(post)
+        val current = _thread.value
+        val seed = { threads.value.seed(post) }
+        val next = if (from != null && current != null) current.drill(post, from, seed) else seed()
+        _thread.value = next.copy(loading = when (post.network) {
+            Network.BLUESKY -> _bskySession.value != null
+            Network.X -> x.xState.value != XBridgeState.SIGNED_OUT
+        })
+        if (post.network == Network.X) bindX(post, openXRoute) else refreshOpenBlueskyThread(post)
+    }
+
+    private fun bindX(post: Post, openXRoute: ((String) -> Int)?) {
+        x.activeXRouteTarget = XStore.XRouteTarget.Thread(statusId = post.nativeId, url = post.url)
+        x.activeXRouteGen = if (openXRoute != null && post.url.isNotBlank()) openXRoute(post.url)
+            else x.activeXRouteGen + 1
+    }
+
+    fun backThread(openXRoute: (String) -> Int, closeXRoute: () -> Unit) {
+        val previous = _thread.value?.back() ?: return closeThread(closeXRoute)
+        threadJob?.cancel()
+        _thread.value = previous
+        val post = previous.focus ?: return
+        if (post.network == Network.X) bindX(post, openXRoute)
+        else if (previous.loading) refreshOpenBlueskyThread(post)
     }
 
     fun refreshOpenBlueskyThread(target: Post) {
@@ -65,19 +71,21 @@ internal class DetailStore(
         threadJob = scope.launch {
             try {
                 val parsed = bsky.getPostThread(target.nativeId)
-                if (_thread.value?.focusKey == focusKey) {
-                    _thread.value = ThreadState(
-                        focusKey = focusKey,
+                _thread.update { current ->
+                    if (current?.focusKey != focusKey) current else current.copy(
                         parents = parsed.parents,
-                        focus = parsed.focus ?: _thread.value?.focus ?: target,
+                        focus = parsed.focus,
+                        missing = parsed.missing,
                         replies = parsed.replies,
                         loading = false,
+                        error = null,
                     )
                 }
             } catch (e: Exception) {
                 if (e is kotlinx.coroutines.CancellationException) throw e
-                if (_thread.value?.focusKey == focusKey) {
-                    _thread.value = _thread.value?.copy(loading = false, error = "Couldn't load thread")
+                _thread.update { current ->
+                    if (current?.focusKey != focusKey) current
+                    else current.copy(loading = false, error = "Couldn't load thread")
                 }
             }
         }

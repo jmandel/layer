@@ -136,10 +136,10 @@ class BlueskyParserTest {
 
         val thread = BlueskyParser.parseThread(json)
         assertEquals(1, thread.parents.size)
-        assertEquals("Root post", thread.parents[0].text)
+        assertEquals("Root post", thread.parents[0].post?.text)
         assertEquals("Focus post", thread.focus?.text)
         assertEquals(1, thread.replies.size)
-        assertEquals("Nice!", thread.replies[0].text)
+        assertEquals("Nice!", thread.replies[0].post?.text)
     }
 
     @Test

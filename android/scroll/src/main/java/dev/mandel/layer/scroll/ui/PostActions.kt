@@ -8,6 +8,7 @@ import dev.mandel.layer.scroll.ScrollController
 import dev.mandel.layer.scroll.model.Author
 import dev.mandel.layer.scroll.model.Network
 import dev.mandel.layer.scroll.model.Post
+import dev.mandel.layer.scroll.model.ReadingPosition
 import dev.mandel.layer.scroll.net.XWebViewBridge
 
 /** Activity-bound UI actions. Stores have no Activity or WebView references. */
@@ -86,10 +87,12 @@ internal class PostActions(
         controller.detail.openThread(post, ::route)
     }
 
+    fun drill(post: Post, from: ReadingPosition) = controller.detail.openThread(post, ::route, from)
+
     fun backDetail() {
         deferred = null
         if (controller.profile.value != null) controller.detail.closeProfile(::route) { bridge?.closeRoute() }
-        else controller.detail.closeThread { bridge?.closeRoute() }
+        else controller.detail.backThread(::route) { bridge?.closeRoute() }
     }
 
     fun onOpenMedia(post: Post, index: Int, reader: Boolean) {

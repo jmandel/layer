@@ -33,7 +33,7 @@ data class XDomBatch(
  * Zero forged requests, zero anti-bot bypass, zero automated actions.
  */
 object XDomParser {
-    const val EXTRACTOR_VERSION = 3
+    const val EXTRACTOR_VERSION = 4
 
     fun parseBatch(raw: String, nowMs: Long = System.currentTimeMillis()): XDomBatch {
         val root = runCatching { JSONObject(raw) }.getOrNull() ?: return XDomBatch(emptyList(), 0, false)
@@ -76,6 +76,7 @@ object XDomParser {
                 network = Network.X,
                 id = handle.lowercase(),
                 handle = handle,
+                following = o.optBoolean("isFollowing"),
                 name = o.optString("name").ifBlank { handle },
                 avatarUrl = o.optString("avatarUrl").takeIf { it.startsWith("http") },
             )
@@ -164,6 +165,8 @@ object XDomParser {
                 createdAtMs = createdMs,
                 sortAtMs = sortAtMs,
                 repostedBy = repostedBy,
+                parentId = o.optString("parentId").takeIf { it.isNotBlank() },
+                rootId = o.optString("rootId").takeIf { it.isNotBlank() },
                 replyToHandle = o.optString("replyTo").trim().removePrefix("@").takeIf { it.isNotBlank() },
                 media = media,
                 quote = quote,

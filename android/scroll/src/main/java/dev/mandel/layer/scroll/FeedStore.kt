@@ -5,6 +5,7 @@ import dev.mandel.layer.scroll.model.BlueskySession
 import dev.mandel.layer.scroll.model.FeedFilter
 import dev.mandel.layer.scroll.model.Network
 import dev.mandel.layer.scroll.model.Post
+import dev.mandel.layer.scroll.model.ThreadIndex
 import dev.mandel.layer.scroll.net.BlueskyClient
 import dev.mandel.layer.scroll.net.SessionStore
 import java.util.concurrent.ConcurrentHashMap
@@ -14,8 +15,11 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -32,6 +36,10 @@ internal class FeedStore(
         const val MAX_REFRESH_PAGES = 5
         const val BSKY_PAGE_LIMIT = 50
     }
+
+    // Build once per cache revision off the UI thread. All filters share the index.
+    val threads = repo.posts.map(::ThreadIndex)
+        .stateIn(scope, SharingStarted.Eagerly, ThreadIndex(emptyList()))
 
     suspend fun restore() {
         _bskyCursor.value = repo.getMeta("bsky_cursor")

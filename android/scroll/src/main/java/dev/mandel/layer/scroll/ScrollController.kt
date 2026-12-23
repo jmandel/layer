@@ -82,7 +82,7 @@ internal class ScrollController internal constructor(
     val reader = ReaderStore(scope, hydrated, repo, imageReader)
     val x = XStore(scope, hydrated, repo, parseDispatcher, _statusMessage, _thread, _profile)
     val feed = FeedStore(scope, hydrated, repo, bsky, _statusMessage, ::closeBluesky)
-    val detail = DetailStore(scope, repo, bsky, feed.bskySession, _statusMessage, _thread, _profile, x)
+    val detail = DetailStore(scope, repo, bsky, feed.bskySession, _statusMessage, _thread, _profile, x, feed.threads)
     val mutations = MutationStore(scope, repo, bsky, feed.bskySession, _statusMessage, _thread, _profile,
         detail::refreshOpenBlueskyThread)
     private val syncRequests = Channel<Unit>(Channel.CONFLATED)
@@ -158,7 +158,7 @@ internal class ScrollController internal constructor(
 
     private fun closeBluesky() {
         if (_profile.value?.profile?.network == Network.BLUESKY) detail.closeProfile()
-        if (_thread.value?.focus?.network == Network.BLUESKY) detail.closeThread()
+        if (_thread.value?.focusKey?.startsWith("bsky:") == true) detail.closeThread()
     }
 
     fun sync() { syncRequests.trySend(Unit) }

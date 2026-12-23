@@ -102,7 +102,6 @@ internal fun ReadingWindow(controller: ScrollController, images: ImageCache, act
         }
     }
     val scheme = MaterialTheme.colorScheme
-    val threadList = remember(thread?.focusKey) { LazyListState() }
     val profileList = remember(profile?.actorKey) { LazyListState() }
     Box(Modifier.fillMaxSize()) {
         // The measured host never leaves composition during navigation or a fold change.
@@ -140,7 +139,7 @@ internal fun ReadingWindow(controller: ScrollController, images: ImageCache, act
                             actions = actions,
                         )
                         conversation != null -> ThreadPane(
-                            threadList, conversation, savedKeys, images, gutter, now, !wide,
+                            conversation, savedKeys, images, gutter, now, !wide || conversation.previous != null,
                             actions::backDetail, { bridge?.scrollRouteMore() }, actions,
                         )
                         else -> EmptyDetailPane(xState != XBridgeState.SIGNED_OUT) { actions.openX() }

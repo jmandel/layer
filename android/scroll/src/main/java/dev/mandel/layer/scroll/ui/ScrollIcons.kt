@@ -11,6 +11,12 @@ import dev.mandel.layer.design.LayerIcons
 import dev.mandel.layer.scroll.R
 
 object ScrollIcons {
+    @DrawableRes val Thread = R.drawable.ic_scroll_thread
+    @DrawableRes val Article = R.drawable.ic_scroll_article
+    @DrawableRes val ContinueThread = R.drawable.ic_scroll_continue_thread
+    @DrawableRes val Unfold = R.drawable.ic_scroll_unfold
+    @DrawableRes val Collapse = R.drawable.ic_scroll_collapse
+    @DrawableRes val Earlier = R.drawable.ic_scroll_earlier
     @DrawableRes val Check = R.drawable.ic_scroll_check
     @DrawableRes val Back = LayerIcons.Back
     @DrawableRes val Close = LayerIcons.Close

@@ -45,6 +45,7 @@ data class Author(
     val handle: String,
     val name: String,
     val avatarUrl: String? = null,
+    val following: Boolean = false,
 )
 
 data class MediaItem(
@@ -134,15 +135,6 @@ enum class XBridgeState {
     READY,
     NEEDS_ATTENTION,
 }
-
-data class ThreadState(
-    val focusKey: String,
-    val parents: List<Post> = emptyList(),
-    val focus: Post? = null,
-    val replies: List<Post> = emptyList(),
-    val loading: Boolean = false,
-    val error: String? = null,
-)
 
 data class AuthorProfile(
     val network: Network,

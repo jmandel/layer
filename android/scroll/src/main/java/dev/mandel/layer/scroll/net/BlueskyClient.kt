@@ -89,7 +89,7 @@ class BlueskyClient internal constructor(
         return BlueskyParser.parseTimeline(body)
     }
 
-    suspend fun getPostThread(uri: String, depth: Int = 6): ParsedThread {
+    suspend fun getPostThread(uri: String, depth: Int = 12): ParsedThread {
         val body = authedGet("app.bsky.feed.getPostThread") { b ->
             b.addQueryParameter("uri", uri)
             b.addQueryParameter("depth", depth.toString())

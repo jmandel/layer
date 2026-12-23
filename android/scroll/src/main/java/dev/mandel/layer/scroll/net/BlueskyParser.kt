@@ -5,11 +5,13 @@ import dev.mandel.layer.scroll.model.AuthorProfile
 import dev.mandel.layer.scroll.model.Counts
 import dev.mandel.layer.scroll.model.LinkCard
 import dev.mandel.layer.scroll.model.MediaItem
+import dev.mandel.layer.scroll.model.MissingPost
 import dev.mandel.layer.scroll.model.Network
 import dev.mandel.layer.scroll.model.Post
 import dev.mandel.layer.scroll.model.QuotePost
 import dev.mandel.layer.scroll.model.Span
 import dev.mandel.layer.scroll.model.SpanKind
+import dev.mandel.layer.scroll.model.ThreadNode
 import dev.mandel.layer.scroll.model.Viewer
 import java.time.Instant
 import org.json.JSONArray
@@ -21,9 +23,10 @@ data class TimelinePage(
 )
 
 data class ParsedThread(
-    val parents: List<Post>,
+    val parents: List<ThreadNode>,
     val focus: Post?,
-    val replies: List<Post>,
+    val replies: List<ThreadNode>,
+    val missing: MissingPost?,
 )
 
 /** Pure JSON parser for official ATProto `app.bsky.feed.*` payloads (JVM unit-testable). */
@@ -60,25 +63,33 @@ object BlueskyParser {
     }
 
     fun parseThread(body: String): ParsedThread {
-        val root = JSONObject(body)
-        val thread = root.optJSONObject("thread") ?: return ParsedThread(emptyList(), null, emptyList())
-        val parents = mutableListOf<Post>()
-        var curParent = thread.optJSONObject("parent")
-        var guard = 0
-        while (curParent != null && guard++ < 25) {
-            curParent.optJSONObject("post")?.let { parsePostView(it) }?.let { parents.add(0, it) }
-            curParent = curParent.optJSONObject("parent")
-        }
-        val focus = thread.optJSONObject("post")?.let { parsePostView(it) }
-        val replies = mutableListOf<Post>()
-        val repArr = thread.optJSONArray("replies")
-        if (repArr != null) {
-            for (i in 0 until repArr.length()) {
-                val r = repArr.optJSONObject(i) ?: continue
-                r.optJSONObject("post")?.let { parsePostView(it) }?.let(replies::add)
+        val thread = JSONObject(body).getJSONObject("thread")
+        val seen = mutableSetOf<String>()
+        fun node(obj: JSONObject, path: String, depth: Int): ThreadNode? {
+            val post = obj.optJSONObject("post")?.let { parsePostView(it) }
+            val key = post?.postKey ?: obj.optString("uri").takeIf { it.isNotBlank() }
+                ?.let { "bsky:$it" } ?: "missing:$path"
+            if (!seen.add(key)) return null
+            val type = obj.optString("\$type")
+            val missing = when {
+                post != null -> null
+                obj.optBoolean("blocked") || type.endsWith("#blockedPost") -> MissingPost.BLOCKED
+                obj.optBoolean("notFound") || type.endsWith("#notFoundPost") -> MissingPost.NOT_FOUND
+                else -> MissingPost.UNKNOWN
             }
+            val replies = obj.optJSONArray("replies")
+            val children = if (depth in 0 until 64 && replies != null) {
+                (0 until replies.length()).mapNotNull { i ->
+                    replies.optJSONObject(i)?.let { node(it, "$path/$i", depth + 1) }
+                }
+            } else emptyList()
+            return ThreadNode(key, post, children, missing,
+                truncated = depth >= 0 && (post?.counts?.replies ?: 0) > children.size)
         }
-        return ParsedThread(parents, focus, replies)
+        val root = checkNotNull(node(thread, "focus", 0))
+        val parents = generateSequence(thread.optJSONObject("parent")) { it.optJSONObject("parent") }
+            .take(100).mapIndexedNotNull { i, obj -> node(obj, "parent/$i", -1) }.toList().asReversed()
+        return ParsedThread(parents, root.post, root.children, root.missing)
     }
 
     fun parseFeedViewPost(item: JSONObject): Post? {
@@ -294,6 +305,7 @@ object BlueskyParser {
             handle = handle,
             name = o.optString("displayName").ifBlank { handle },
             avatarUrl = o.optString("avatar").takeIf { it.isNotBlank() },
+            following = !o.optJSONObject("viewer")?.optString("following").isNullOrBlank(),
         )
     }
 

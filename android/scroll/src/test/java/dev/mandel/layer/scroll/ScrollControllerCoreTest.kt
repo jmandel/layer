@@ -7,6 +7,8 @@ import dev.mandel.layer.scroll.db.ScrollRepository
 import dev.mandel.layer.scroll.model.Author
 import dev.mandel.layer.scroll.model.BlueskySession
 import dev.mandel.layer.scroll.model.Network
+import dev.mandel.layer.scroll.model.ReadingPosition
+import dev.mandel.layer.scroll.model.reading
 import dev.mandel.layer.scroll.net.BlueskyClient
 import dev.mandel.layer.scroll.sync.ScrollLayerSync
 import kotlinx.coroutines.CancellationException
@@ -240,6 +242,41 @@ class ScrollControllerCoreTest {
         val restartedRepo = ScrollRepository(store).apply { hydrate() }
         assertEquals(anchor2, restartedRepo.savedReadingAnchors.value["ALL"])
         assertEquals(20_000L, restartedRepo.caughtUpMs.value)
+    }
+
+    @Test
+    fun hydratedThreadRetainsFocusAndBackRestoresPriorReadingPosition() = runBlocking {
+        val gate = java.util.concurrent.CountDownLatch(1)
+        val middle = sampleBskyPost(2)
+        val (controller, _, _) = buildController { request ->
+            if (request.url.encodedPath.endsWith("getPostThread")) {
+                gate.await(4, java.util.concurrent.TimeUnit.SECONDS)
+                jsonOk(request, """{"thread":{
+                    "parent":{"post":{"uri":"first","author":{"did":"did:plc:alice"}}},
+                    "post":{"uri":"${middle.nativeId}","author":{"did":"did:plc:alice"}},
+                    "replies":[{"post":{"uri":"third","author":{"did":"did:plc:alice"}}}]
+                }}""")
+            } else jsonOk(request, """{"feed":[]}""")
+        }
+        controller.start()
+        controller.awaitHydrated()
+        controller.detail.openThread(middle)
+        val seed = controller.thread.value!!
+        assertEquals(middle, seed.focus)
+        assertEquals(0, seed.reading().focusIndex)
+        gate.countDown()
+        waitUntil { controller.thread.value?.loading == false }
+        val hydrated = controller.thread.value!!
+        assertEquals(1, hydrated.reading().anchorIndex(seed.focusKey))
+        assertTrue(hydrated.reading().articleAvailable)
+        val saved = ReadingPosition(seed.focusKey, 17, article = true)
+        controller.detail.openThread(hydrated.replies.single().post!!, from = saved)
+        assertEquals("bsky:third", controller.thread.value?.focusKey)
+        controller.detail.backThread({ 0 }, {})
+        assertEquals(saved, controller.thread.value?.restore)
+        assertEquals(seed.focusKey, controller.thread.value?.focusKey)
+        controller.detail.backThread({ 0 }, {})
+        assertEquals(null, controller.thread.value)
     }
 
     // ---- R4: X profile -> thread reply leak prevention ----

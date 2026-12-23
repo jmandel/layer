@@ -8,6 +8,7 @@ import dev.mandel.layer.scroll.model.Post
 import dev.mandel.layer.scroll.model.ProfileState
 import dev.mandel.layer.scroll.model.ThreadState
 import dev.mandel.layer.scroll.model.XBridgeState
+import dev.mandel.layer.scroll.model.mergeX
 import dev.mandel.layer.scroll.net.XDomBatch
 import dev.mandel.layer.scroll.net.XDomParser
 import kotlinx.coroutines.CompletableDeferred
@@ -16,6 +17,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
 internal class XStore(
@@ -217,35 +219,10 @@ internal class XStore(
                     return
                 }
 
-                val focusId = focus.nativeId
-                val focusIdx = batch.posts.indexOfFirst { it.nativeId == focusId }
-                val existingParents = curThread.parents.associateBy { it.postKey }.toMutableMap()
-                val existingReplies = curThread.replies.associateBy { it.postKey }.toMutableMap()
-                var nextFocus = focus
-
-                if (focusIdx >= 0) {
-                    for (i in 0 until focusIdx) existingParents[batch.posts[i].postKey] = batch.posts[i]
-                    nextFocus = batch.posts[focusIdx]
-                    for (i in (focusIdx + 1) until batch.posts.size) {
-                        val r = batch.posts[i]
-                        if (r.postKey != curThread.focusKey && !existingParents.containsKey(r.postKey)) {
-                            existingReplies[r.postKey] = r
-                        }
-                    }
-                } else {
-                    // Subsequent scrolled batch on the verified status page: treat new articles as additional replies.
-                    for (p in batch.posts) {
-                        if (p.postKey != curThread.focusKey && !existingParents.containsKey(p.postKey)) {
-                            existingReplies[p.postKey] = p
-                        }
-                    }
+                _thread.update {
+                    if (it?.focusKey == curThread.focusKey && activeXRouteTarget == target)
+                        it.mergeX(batch.posts) else it
                 }
-                _thread.value = curThread.copy(
-                    parents = existingParents.values.toList(),
-                    focus = nextFocus,
-                    replies = existingReplies.values.toList(),
-                    loading = false,
-                )
             }
         }
     }
