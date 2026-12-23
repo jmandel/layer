@@ -900,6 +900,11 @@ class Agent(private val app: Context) {
                 args += listOf("-d", uri, "-t", a.optString("type").ifEmpty { mime }, "--grant-read-uri-permission")
             }
             Regex("^[a-z][a-z0-9+.-]*:.*", RegexOption.DOT_MATCHES_ALL).matches(target) -> {
+                // A web link goes to Helm's own browser unless told otherwise, never by default to the owner's.
+                if (named == null && action.isEmpty() && Regex("^https?:", RegexOption.IGNORE_CASE).containsMatchIn(target) && Apps.has(app, BROWSER)) {
+                    pkg = BROWSER
+                    args += listOf("-p", BROWSER)
+                }
                 if (action.isEmpty()) action = Intent.ACTION_VIEW
                 args += listOf("-d", target)
             }
@@ -1050,6 +1055,7 @@ class Agent(private val app: Context) {
 
     companion object {
         const val STOPPED = "Stopped"
+        private const val BROWSER = "com.chrome.canary" // signed in only where the owner chose to
         private const val LIVE_TAIL = 2_000
         private const val OUTPUT_READ = 2_000_000
         private const val HTTP_MAX = 5_000_000
@@ -1110,6 +1116,8 @@ object Apps {
     fun label(ctx: Context, pkg: String): String = runCatching {
         ctx.packageManager.getApplicationLabel(ctx.packageManager.getApplicationInfo(pkg, 0)).toString()
     }.getOrDefault(pkg.substringAfterLast('.'))
+
+    fun has(ctx: Context, pkg: String) = ctx.packageManager.getLaunchIntentForPackage(pkg) != null
 
     private fun plain(name: String) = name.lowercase().replace(Regex("\\b(google|app|the)\\b"), "").replace(Regex("[^\\p{L}\\p{N}]"), "")
 

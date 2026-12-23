@@ -55,7 +55,7 @@ import java.util.concurrent.TimeUnit;
  */
 @SuppressLint({"PrivateApi", "SoonBlockedPrivateApi", "BlockedPrivateApi"})
 public final class HelmServer extends IHelmServer.Stub {
-    public static final int VERSION = 15;
+    public static final int VERSION = 16;
     public static final int PORT = 28417;
     static final String PKG = "dev.mandel.layer.helm";
     static final String AUTHORITY = PKG + ".server";
@@ -577,7 +577,7 @@ public final class HelmServer extends IHelmServer.Stub {
             while (true) {
                 Reading now = new Reading(elements(id));
                 long at = SystemClock.uptimeMillis();
-                if (last == null || now.getEmpty() || !now.getText().equals(last.getText())) changed = at;
+                if (last == null || now.getEmpty() || !steady(now).equals(steady(last))) changed = at;
                 last = now;
                 if (at - changed >= STILL_MS || at - start >= LOAD_MS) break;
                 SystemClock.sleep(200);
@@ -626,6 +626,9 @@ public final class HelmServer extends IHelmServer.Stub {
 
     private static final long STILL_MS = 1_000, LOAD_MS = 8_000;
 
+    /** What it says, whatever the numbers: a clock or a counter never stops. */
+    private static String steady(Reading r) { return r.getText().replaceAll("\\d+", "0"); }
+
     /** What's in a display's windows, but never in Helm's own. */
     private List<El> elements(int display) throws Exception {
         List<El> out = new ArrayList<>();
@@ -658,15 +661,24 @@ public final class HelmServer extends IHelmServer.Stub {
         }
     }
 
-    /** Waits until the picture has been still for a moment. */
+    /**
+     * Waits until the picture has been still for a moment. A video or a spinner
+     * never is, so a part that keeps changing doesn't count; only the most of it does.
+     */
     private static void settle(Screen s, long maxMs) {
         long end = SystemClock.uptimeMillis() + maxMs;
         SystemClock.sleep(150);
-        while (SystemClock.uptimeMillis() < end) {
-            long still;
-            synchronized (s) { still = SystemClock.uptimeMillis() - s.lastFrameAt; }
-            if (still > 350) return;
-            SystemClock.sleep(60);
+        Rect all = new Rect(0, 0, s.width, s.height);
+        Light was = null;
+        for (int still = 0; SystemClock.uptimeMillis() < end; SystemClock.sleep(100)) {
+            synchronized (s) {
+                if (SystemClock.uptimeMillis() - s.lastFrameAt > 350) return;
+                if (s.last == null) continue;
+            }
+            Light now = light(s, all);
+            still = was == null || now.moved(was) ? 0 : still + 1;
+            if (still == 3) return;
+            was = now;
         }
     }
 

@@ -32,7 +32,7 @@ look(path, page) shows you a picture or a page of a PDF from the phone."""
     private const val SCREENS = """
 
 Apps, on your own hidden screen:
-ui.open(target): an app's name or package, a link, a file's path, a settings page such as "android.settings.BLUETOOTH_SETTINGS", or "package/.Activity". ui.open(target, {app, action, type, extras: {name: value}}) to choose the app or send an exact intent.
+ui.open(target): an app's name or package, a link (a web link opens in Chrome Canary, your browser; for the site's own app name it: {app: "YouTube"}), a file's path, a settings page such as "android.settings.BLUETOOTH_SETTINGS", or "package/.Activity". ui.open(target, {app, action, type, extras: {name: value}}) to choose the app or send an exact intent.
 ui.see() returns the screen as text, with a [number] for each control. After a program that used the screen you're shown it anyway: don't print it.
 In what follows x is words on the control, "id:foo", a number from the last ui.see(), or an element. Words are waited for, up to 6 s. Numbers are only for the screen you last saw.
 ui.tap(x), ui.hold(x), ui.set(x, true) for a box or switch. ui.tap(px, py) taps a spot in your last picture.
