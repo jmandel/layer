@@ -102,6 +102,12 @@
                 android:resource="@xml/helm_reader" />
         </service>
 
+        <!-- Apart, so that a query can be ended at any moment and has only so much memory. -->
+        <service
+            android:name=".LookupService"
+            android:exported="false"
+            android:process=":lookup" />
+
         <service
             android:name=".RunService"
             android:exported="false"

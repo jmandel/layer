@@ -59,8 +59,10 @@ class RunService : Service() {
     private var shown = ""
 
     private fun text(): String = agent.runs.value.values.sortedBy { it.startedAt }.joinToString("\n") { r ->
-        "${agent.chat(r.chatId)?.title ?: "Helm"}: ${r.status}"
+        "${title(r)}: ${r.status}"
     }
+
+    private fun title(r: Run) = agent.list.value?.firstOrNull { it.id == r.chatId }?.title ?: "Helm"
 
     private fun working(): Notification {
         shown = text()
@@ -68,7 +70,7 @@ class RunService : Service() {
         val one = runs.singleOrNull()
         val b = Notification.Builder(this, WORKING)
             .setSmallIcon(R.drawable.ic_helm_status)
-            .setContentTitle(one?.let { agent.chat(it.chatId)?.title } ?: if (runs.isEmpty()) "Helm" else "Working on ${runs.size} things")
+            .setContentTitle(one?.let(::title) ?: if (runs.isEmpty()) "Helm" else "Working on ${runs.size} things")
             .setContentText(one?.status ?: shown.lineSequence().firstOrNull())
             .setOngoing(true)
             .setOnlyAlertOnce(true)

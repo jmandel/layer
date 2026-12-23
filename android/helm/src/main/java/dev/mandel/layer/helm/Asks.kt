@@ -32,18 +32,21 @@ internal fun List<Ask>.hasten(id: String, how: How): List<Ask> {
     return (this - a).put(a.copy(how = how), if (how == How.AFTER) 0 else null)
 }
 
-/** What waits in each chat, also in [file]: if Helm is killed, it goes back to the owner's drafts when Helm next starts. */
+/** What waits in each chat, and what was just read there, also in [file]: if Helm is killed before a chat on disk has it, it goes back to the owner's drafts when Helm next starts. */
 class Unread(private val file: File) {
     private val now = HashMap<String, List<Ask>>()
-    /** From before Helm was last closed. */
-    private var left: Map<String, List<Ask>> = runCatching {
+    /** In their chats by now, but maybe not yet on disk there. */
+    private val read = HashMap<String, List<Ask>>()
+    /** From before Helm was last closed, until they're [recovered]. */
+    var left: Map<String, List<Ask>> = runCatching {
         val o = JSONObject(file.readText())
         o.keys().asSequence().associateWith { k -> decode(o.getJSONArray(k)) }
     }.getOrDefault(emptyMap())
+        private set
 
     /** Their files, named as in [Chat.uses]. */
     @get:Synchronized
-    val files get() = (now.values + left.values).flatMap { l -> l.flatMap { a -> a.files.map { it.key } } }.toSet()
+    val files get() = (now.values + read.values + left.values).flatMap { l -> l.flatMap { a -> a.files.map { it.key } } }.toSet()
 
     @Synchronized
     fun hold(chat: String, asks: List<Ask>) {
@@ -52,11 +55,32 @@ class Unread(private val file: File) {
         save()
     }
 
-    /** Hands over what was left, once. It's forgotten when [take] has it safe. */
+    /** [asks] are being put in their chat. Until it's on disk with them they're kept here too, for a draft that's sent is gone at once. */
     @Synchronized
-    fun recover(take: (chat: String, List<Ask>) -> Unit) {
+    fun read(chat: String, asks: List<Ask>) {
+        val ids = asks.map { it.id }.toSet()
+        read[chat] = read[chat].orEmpty() + asks
+        now[chat]?.filter { it.id !in ids }?.let { if (it.isEmpty()) now.remove(chat) else now[chat] = it }
+        save()
+    }
+
+    /** [c] is on disk. */
+    @Synchronized
+    fun saved(c: Chat) {
+        val asks = read[c.id] ?: return
+        val rest = asks.filter { c.entry(it.id) == null }
+        if (rest.size == asks.size) return
+        if (rest.isEmpty()) read.remove(c.id) else read[c.id] = rest
+        save()
+    }
+
+    /** The chat was deleted, or what was said there is safe somewhere else. */
+    @Synchronized
+    fun forget(chat: String) { if (listOf(now.remove(chat), read.remove(chat)).any { it != null }) save() }
+
+    @Synchronized
+    fun recovered() {
         if (left.isEmpty()) return
-        left.forEach(take)
         left = emptyMap()
         save()
     }
@@ -64,7 +88,7 @@ class Unread(private val file: File) {
     @Synchronized
     private fun save() {
         val o = JSONObject()
-        for (k in left.keys + now.keys) o.put(k, JSONArray((left[k].orEmpty() + now[k].orEmpty()).map(::encode)))
+        for (k in left.keys + read.keys + now.keys) o.put(k, JSONArray((left[k].orEmpty() + read[k].orEmpty() + now[k].orEmpty()).map(::encode)))
         val tmp = File(file.path + ".tmp")
         runCatching { tmp.writeText(o.toString()); tmp.renameTo(file) } // as for drafts
     }

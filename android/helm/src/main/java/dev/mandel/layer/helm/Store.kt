@@ -1,26 +1,134 @@
 package dev.mandel.layer.helm
 
+import android.database.sqlite.SQLiteDatabase
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
 
-/** The chats, and the work going on in them. [save] puts one on disk. */
-class Store(private val save: (Chat) -> Unit) {
-    /** Null until read from disk. */
-    val list = MutableStateFlow<List<Chat>?>(null)
+/** The chats, and the work going on in them. [db] has them on disk. */
+class Store(private val db: ChatDb) {
+    /** Every chat, for Home. Null until read from disk. */
+    val list = MutableStateFlow<List<Head>?>(null)
+    /** Those in use, whole. What's here is newer than on disk, or the same. */
+    val open = MutableStateFlow<Map<String, Chat>>(emptyMap())
     val runs = MutableStateFlow<Map<String, Run>>(emptyMap())
-    private val saving = Any()
+    /** Why some change isn't on disk yet. It's tried again until it is. */
+    val problem = MutableStateFlow<String?>(null)
+    /** The chat on screen. It stays open, as do those being worked in. Of the rest, only the last few do. */
+    @Volatile var shown: String? = null
+    /** Told of a chat as it now is on disk. */
+    var wrote: (Chat) -> Unit = {}
 
-    fun chat(id: String): Chat? = list.value?.firstOrNull { it.id == id }
+    // Only [db]'s thread uses these.
+    /** The open ones as they are on disk, the last used at the end. */
+    private val saved = LinkedHashMap<String, Chat>()
+    private val failed = HashSet<String>()
+    /** Deleted, but maybe still on disk. */
+    private val gone = HashSet<String>()
+    /** What's to be written of a chat, by its id, besides itself and along with it. */
+    private val also = HashMap<String, List<SQLiteDatabase.(String) -> Unit>>()
+
+    init {
+        db.replaced = {
+            for (id in saved.keys.toList()) { saved[id] = LOST; save(id) }
+            db.later { runCatching { db.heads() }.onSuccess { h -> val ids = h.map { it.id }.toSet(); list.update { l -> l?.filter { it.id in ids || it.id in open.value } }; found { h } } }
+        }
+    }
+
+    /** A chat, read from disk if it isn't open yet, which is not for the main thread. */
+    fun chat(id: String): Chat? = open.value[id] ?: db.on {
+        open.value[id] ?: if (id in gone) null else db.read(id)?.also { c -> open.update { it + (id to c) }; keep(id, c) }
+    }
+
     fun run(id: String): Run? = runs.value[id]
+
+    /** A chat that's new here. It's on disk once it's saved. One that's there but can't be read stays as it is. */
+    fun add(c: Chat) {
+        if (c.id in db.lost.value) return
+        val n = c.numbered()
+        open.update { it + (c.id to n) }
+        list.update { l -> listOf(n.head) + l.orEmpty() }
+    }
+
+    /** Puts chats as they are on disk in the list. */
+    fun found(from: () -> List<Head>) = db.on {
+        val heads = from().filter { it.id !in gone }
+        val ids = heads.map { it.id }.toSet()
+        // One that's open may be newer than on disk.
+        list.update { mine -> (mine.orEmpty().filter { it.id !in ids } + heads.map { open.value[it.id]?.head ?: it }).sortedByDescending { it.updatedAt } }
+    }
+
+    /** Whether there's surely no such chat, by the database and not only the list. Not for the main thread, nor for one that has a lock it wants. */
+    fun absent(id: String): Boolean = db.on { id !in open.value && (id in gone || runCatching { !db.has(id) }.getOrDefault(false)) }
+
+    fun sort() = list.update { l -> l?.sortedByDescending { it.updatedAt } }
 
     /** Changes a chat in memory; [save] when it has settled. */
     fun edit(id: String, save: Boolean = true, f: (Chat) -> Chat) {
-        list.update { l -> l?.map { if (it.id == id) f(it) else it } }
-        if (save) save(id)
+        var done = false
+        // It may be let go just as it's wanted.
+        while (!done && chat(id) != null) open.update { m -> val c = m[id]; done = c != null; if (c == null) m else m + (id to f(c)) }
+        if (done && save) save(id)
     }
 
-    /** Reads it again under the lock, so that an older one is never written over a newer. */
-    fun save(id: String) = synchronized(saving) { chat(id)?.let(save); Unit }
+    /** Has it written, by and by. */
+    fun save(id: String) {
+        open.value[id]?.head?.let { h -> list.update { l -> l?.map { if (it.id == id) h else it } } }
+        db.later { attempt(id) }
+    }
+
+    /** Keeps all that a program printed in [entry]. */
+    fun printed(id: String, entry: String, text: String) = db.later { also(id, listOf { printed(it, entry, text) }) }
+
+    /** Adds [to], a branch of the chat [from], with all that was printed there. */
+    fun branch(from: String, to: Chat) {
+        add(to)
+        db.later { also(to.id, listOf<SQLiteDatabase.(String) -> Unit> { branched(from, it) } + also[from].orEmpty()) }
+    }
+
+    private fun also(id: String, f: List<SQLiteDatabase.(String) -> Unit>) { also[id] = also[id].orEmpty() + f; attempt(id) }
+
+    private fun attempt(id: String, again: Boolean = false) {
+        try {
+            write(id)
+            failed -= id
+            if (failed.isEmpty()) problem.value = null
+        } catch (e: Throwable) {
+            problem.value = "Helm can't save chats: ${e.message ?: e}"
+            if (failed.add(id) || again) db.later(RETRY_MS) { if (id in failed) attempt(id, again = true) }
+        }
+    }
+
+    /** What's written is the newest there is, and what it's compared with is what was written last. */
+    private fun write(id: String) {
+        if (id in gone) { also -= id; db.delete(id); gone -= id; return }
+        val c = (if (id in also) chat(id) else open.value[id]) ?: run { also -= id; return }
+        if (c !== saved[id] || id in also) db.write(saved[id], c, also[id].orEmpty().map { f -> { f(id) } })
+        also -= id
+        keep(id, c)
+        wrote(c)
+    }
+
+    /** [c] is on disk, so it can be let go when others were used since. */
+    private fun keep(id: String, c: Chat) {
+        saved.remove(id)
+        saved[id] = c
+        for ((k, old) in saved.entries.take(maxOf(0, saved.size - OPEN)).map { it.toPair() }) if (k != shown && run(k) == null) {
+            open.update { m -> if (m[k] === old) m - k else m }
+            if (k !in open.value) saved.remove(k)
+        }
+    }
+
+    /** Deletes a chat, and gives the names of the files it used, as [Chat.uses] has them. */
+    fun delete(id: String): Set<String> {
+        val files = chat(id)?.uses.orEmpty()
+        fun forget() { open.update { it - id }; list.update { l -> l?.filter { it.id != id } } }
+        forget()
+        db.later { forget(); saved.remove(id); gone += id; attempt(id) }
+        return files
+    }
+
+    /** Those of [files] that surely no chat uses, on disk or not. */
+    fun unused(files: Set<String>): Set<String> = db.unused(files) - open.value.values.flatMap { it.uses }.toSet()
 
     fun begin(r: Run) = runs.update { it + (r.chatId to r) }
     fun end(id: String) = runs.update { it - id }
@@ -28,4 +136,11 @@ class Store(private val save: (Chat) -> Unit) {
 
     fun tool(id: String, entry: String, save: Boolean = false, f: (ToolRun) -> ToolRun) =
         edit(id, save) { c -> c.update(entry) { e -> e.copy(tool = e.tool?.let(f)) } }
+
+    private companion object {
+        const val RETRY_MS = 10_000L
+        const val OPEN = 8
+        /** For a chat as it is on disk, when that isn't known. */
+        val LOST = Chat("", "")
+    }
 }

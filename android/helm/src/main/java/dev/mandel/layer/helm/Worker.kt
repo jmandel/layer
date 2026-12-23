@@ -61,6 +61,8 @@ class Worker(
     private val lock = Any()
     private val busy = HashMap<String, Busy>()
 
+    init { store.wrote = unread::saved }
+
     private class Busy {
         lateinit var job: Job
         var turn: Turn? = null
@@ -87,7 +89,7 @@ class Worker(
     fun say(id: String, ask: Ask, seen: String, at: Int?, make: () -> Unit): Unit = synchronized(lock) {
         val b = busy[id]
         when {
-            b == null -> { make(); read(id, listOf(ask), seen); start(id) }
+            b == null -> { make(); if (read(id, listOf(ask), seen)) start(id) }
             ask.how == How.NOW -> interrupt(id, b, ask)
             else -> queue(id) { it.put(ask, at) }
         }
@@ -99,7 +101,7 @@ class Worker(
             queue(id) { q -> q.map { if (it.id == ask) it.copy(text = text, files = files) else it } }
             a
         }
-        discard(old.files - files.toSet())
+        (old.files - files.toSet()).forEach(delete)
     }
 
     fun remove(id: String, ask: String): Ask? = synchronized(lock) { waiting(id, ask)?.also { a -> queue(id) { it - a } } }
@@ -147,14 +149,19 @@ class Worker(
 
     private fun keep(id: String) = unread.hold(id, busy[id]?.now.orEmpty() + store.run(id)?.queued.orEmpty())
 
-    private fun discard(files: List<Attached>) {
-        val used = drafts.files + unread.files + store.list.value.orEmpty().flatMap { it.uses }
-        files.filter { it.key !in used }.forEach(delete)
-    }
-
-    /** Puts messages into the chat. On disk they're there before they're gone from those waiting, and by their ids are never read twice. */
-    private fun read(id: String, asks: List<Ask>, seen: String = "") = store.edit(id) { c ->
-        asks.fold(c) { to, a -> to.with(Entry(a.id, to.leaf, Entry.Kind.OWNER, a.text.trim(), files = a.files, seen = seen)) }
+    /**
+     * Puts messages in the chat. Until it's on disk they're in [unread] too, and by
+     * their ids are never read twice. Without the chat (it's gone, or can't be read)
+     * they're the owner's again, on Home. Then this is false.
+     */
+    private fun read(id: String, asks: List<Ask>, seen: String = ""): Boolean {
+        unread.read(id, asks)
+        store.edit(id) { c -> asks.fold(c) { to, a -> to.with(Entry(a.id, to.leaf, Entry.Kind.OWNER, a.text.trim(), files = a.files, seen = seen)) } }
+        if (store.open.value[id] != null) return true
+        for (a in asks) drafts.add(null, a.text, a.files, a.id)
+        drafts.save()
+        unread.forget(id)
+        return false
     }
 
     /** Reads what has waited long enough, one at a time of what's for when the work is [done]. False if there was nothing. */
@@ -180,11 +187,20 @@ class Worker(
         queue(id) { emptyList() }
     }
 
-    /** What waited when Helm was killed goes to the drafts, but for what had been read by then or had got there. */
-    fun recover() = unread.recover { id, asks ->
-        val c = store.chat(id)
-        for (a in asks) if (c == null) a.files.forEach(delete) else if (c.entry(a.id) == null && !drafts.has(a.id)) drafts.add(id, a.text, a.files, a.id)
+    /** What waited when Helm was killed goes to the drafts, but for what had been read by then or had got there. If its chat isn't there or can't be read, that's Home's. */
+    fun recover() {
+        for ((id, asks) in unread.left) {
+            val c = store.chat(id)
+            for (a in asks) if (c?.entry(a.id) == null && !drafts.has(a.id)) drafts.add(if (c == null) null else id, a.text, a.files, a.id)
+        }
         drafts.save()
+        unread.recovered()
+    }
+
+    /** The owner asks something again in other words, as [e]. */
+    fun rewrite(id: String, e: Entry) = idle(id, go = true) {
+        unread.read(id, listOf(Ask(e.id, e.text, e.files, How.NEXT)))
+        store.edit(id) { it.with(e) }
     }
 
     // ---- runs ----
@@ -264,14 +280,11 @@ class Worker(
         synchronized(lock) {
             val left = b.now.map { it.copy(how = How.NEXT) } + store.run(id)?.queued.orEmpty()
             busy.remove(id)
-            if (left.isNotEmpty() && store.chat(id) != null) {
-                // Said as it was ending: the start of another.
-                read(id, left.take(1))
-                return start(id, left.drop(1))
-            }
+            // Said as it was ending: the start of another.
+            if (left.isNotEmpty() && read(id, left.take(1))) return start(id, left.drop(1))
+            if (left.size > 1) read(id, left.drop(1))
             store.end(id)
             unread.hold(id, emptyList())
-            discard(left.flatMap { it.files })
         }
         ended(id)
     }

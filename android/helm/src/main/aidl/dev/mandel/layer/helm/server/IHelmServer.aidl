@@ -65,5 +65,7 @@ interface IHelmServer {
     String writeFile(String path, in ParcelFileDescriptor data);
     /** Kills every process a run started. */
     void stopRun(String run);
+    /** Whether a run started this process, however far back. */
+    boolean fromRun(int pid);
     oneway void quit();
 }

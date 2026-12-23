@@ -3,6 +3,7 @@ package dev.mandel.layer.helm
 import android.content.ContentProvider
 import android.content.ContentValues
 import android.content.Context
+import android.database.sqlite.SQLiteException
 import android.net.Uri
 import android.os.Binder
 import android.os.Bundle
@@ -73,9 +74,16 @@ object Phone {
 class ServerProvider : ContentProvider() {
     override fun onCreate() = true
 
-    override fun call(method: String, arg: String?, extras: Bundle?): Bundle? {
+    /** A chat's own programs run as the shell user too, but what they may see of the chats is for db() to say. */
+    private fun guard(programs: Boolean = false) {
         val uid = Binder.getCallingUid()
         if (uid != 2000 && uid != 0) throw SecurityException("shell only")
+        val pid = Binder.getCallingPid()
+        if (!programs && runCatching { Phone.server.value?.fromRun(pid) }.getOrNull() == true) throw SecurityException("not for Helm's own programs. Use db() in js")
+    }
+
+    override fun call(method: String, arg: String?, extras: Bundle?): Bundle? {
+        guard(programs = method == "server")
         when (method) {
             "server" -> extras?.getBinder("server")?.let(Phone::attach)
             // Starts a chat, or adds to one, as if the owner had typed it (tools/helm-chats ask).
@@ -104,22 +112,19 @@ class ServerProvider : ContentProvider() {
      * /pictures/<id> is what it looked at.
      */
     override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor {
-        val uid = Binder.getCallingUid()
-        if (uid != 2000 && uid != 0) throw SecurityException("shell only")
+        guard()
         if (mode != "r") throw SecurityException("read only")
-        val chats = context!!.agent.chats
+        val agent = context!!.agent
         val path = uri.pathSegments
         val id = path.getOrNull(1)?.takeIf { it.matches(Regex("[A-Za-z0-9.-]+")) }
-        val file = when {
-            path == listOf("chats") -> null
-            path.size == 2 && path[0] == "chats" && id != null -> chats.file(id)
-            path.size == 2 && path[0] == "pictures" && id != null -> chats.pictureFile(id)
-            else -> throw FileNotFoundException(uri.toString())
-        }
-        if (file != null) return ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
-        val list = chats.all().joinToString("") { "${it.id}\t${it.updatedAt}\t${it.entries.size}\t${it.title}\n" }
+        val text = try { when {
+            path == listOf("chats") -> agent.chats.db.listing()
+            path.size == 2 && path[0] == "chats" && id != null -> agent.chats.db.read(id)?.let { Chats.encode(it).toString() }
+            path.size == 2 && path[0] == "pictures" && id != null -> return ParcelFileDescriptor.open(agent.chats.pictureFile(id), ParcelFileDescriptor.MODE_READ_ONLY)
+            else -> null
+        } } catch (e: SQLiteException) { throw FileNotFoundException("$uri: ${e.message}") } ?: throw FileNotFoundException(uri.toString())
         val pipe = ParcelFileDescriptor.createPipe()
-        thread { ParcelFileDescriptor.AutoCloseOutputStream(pipe[1]).use { it.write(list.toByteArray()) } }
+        thread { runCatching { ParcelFileDescriptor.AutoCloseOutputStream(pipe[1]).use { it.write(text.toByteArray()) } } } // whoever asked may have gone
         return pipe[0]
     }
 

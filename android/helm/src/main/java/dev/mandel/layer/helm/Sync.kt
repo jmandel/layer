@@ -16,7 +16,7 @@ import java.security.MessageDigest
  * What tools returned stays on the phone it ran on. Everything here is
  * optional: without Layer, or when it's busy, Helm works from its own files.
  */
-class Sync(ctx: Context, private val chats: Chats, private val skills: Skills) {
+class Sync(ctx: Context, private val chats: Chats, private val store: Store, private val skills: Skills, private val idle: (chat: String, () -> Unit) -> Unit, private val drop: (chat: String) -> Unit) {
     private val app = ctx.applicationContext
     private val layer = LayerClient(app)
     private val prefs = app.getSharedPreferences("sync", Context.MODE_PRIVATE)
@@ -46,21 +46,24 @@ class Sync(ctx: Context, private val chats: Chats, private val skills: Skills) {
         pushDeletes(CHAT)
         val remote = layer.listAllPaged(CHAT)
         val removed = layer.deleted(CHAT).associate { it.id to it.deletedAt }
-        val local = chats.all().associateBy { it.id }
+        val local = chats.db.heads().map { it.id }.toSet()
         var changed = false
-        for (c in local.values) {
-            if (c.id in running) continue
-            val r = remote.optJSONObject(c.id)
+        for (id in local) {
+            if (id in running) continue
+            val c = chats.db.skeleton(id) ?: continue
+            val r = remote.optJSONObject(id)
             if (r == null) {
-                if ((removed[c.id] ?: 0) > c.updatedAt) { chats.delete(c, chats.all()); changed = true } else push(c)
+                if ((removed[id] ?: 0) > c.updatedAt) { store.chat(id); idle(id) { drop(id) }; changed = true } else push(c)
                 continue
             }
             val merged = merge(c, r)
-            if (merged != c) { chats.save(merged); changed = true }
-            if (shared(merged) != shared(merge(empty(c.id), r))) push(merged)
+            // Opened first, for nobody can send anything while [idle] has them wait.
+            if (merged != c) { store.chat(id); idle(id) { store.edit(id) { merge(it, r) } }; changed = true }
+            if (shared(merged) != shared(merge(empty(id), r))) push(merged)
         }
-        for (id in remote.keys()) if (id !in local && id !in running) {
-            chats.save(merge(empty(id), remote.getJSONObject(id)))
+        for (id in remote.keys()) if (id !in local && id !in running && store.chat(id) == null) {
+            store.add(chats.db.back(merge(empty(id), remote.getJSONObject(id))))
+            store.save(id)
             changed = true
         }
         return changed
@@ -133,18 +136,19 @@ class Sync(ctx: Context, private val chats: Chats, private val skills: Skills) {
                 },
             ).toString()
 
-        /** Both phones' entries. One both have keeps this phone's details. */
+        /** Both phones' entries. One both have keeps this phone's details, unless they couldn't be read here. */
         fun merge(local: Chat, remote: JSONObject): Chat {
             val a = remote.optJSONArray("entries") ?: JSONArray()
-            val have = local.entries.map { it.id }.toSet()
-            val theirs = List(a.length()) { Chats.entry(a.getJSONObject(it)) }.filter { it.id !in have }
+            val have = local.entries.associateBy { it.id }
+            val theirs = List(a.length()) { Chats.entry(a.getJSONObject(it)) }.filter { e -> have[e.id]?.let { it.standsIn && !e.standsIn } ?: true }
+            val ids = theirs.map { it.id }.toSet()
             val newer = remote.optLong("updatedAt") > local.updatedAt
             return local.copy(
                 title = if (newer) remote.optString("title") else local.title,
-                entries = if (theirs.isEmpty()) local.entries else (local.entries + theirs).sortedBy { it.at },
+                entries = if (theirs.isEmpty()) local.entries else (local.entries.filter { it.id !in ids } + theirs).sortedBy { it.at },
                 leaf = if (newer) remote.optString("leaf").ifEmpty { local.leaf } else local.leaf,
                 updatedAt = maxOf(local.updatedAt, remote.optLong("updatedAt")),
-            )
+            ).numbered()
         }
     }
 }

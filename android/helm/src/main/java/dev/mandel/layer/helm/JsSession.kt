@@ -74,7 +74,7 @@ class JsSession(
         js.function("_done") { a -> if (!halted) problem = a[0] as String; null }
         js.function("_print") { a ->
             if (halted) return@function null
-            if (out.length < 1_000_000) out.append(a[0] as String).append('\n')
+            if (out.length < KEPT) out.append(a[0] as String).append('\n')
             val now = System.currentTimeMillis()
             if (now - shownAt > 80) { shownAt = now; onPrint(out.takeLast(2_000).toString()) }
             null
@@ -111,6 +111,9 @@ class JsSession(
             text.take(SHOWN * 2 / 3) + "\n… ${text.length - SHOWN} characters left out …\n" + text.takeLast(SHOWN / 3)
     }
 
+    /** All of that, if [said] has only the ends of it. */
+    fun whole(): String? = out.toString().trim().takeIf { it.length > SHOWN }?.take(KEPT)
+
     private var started = false
 
     suspend fun close() {
@@ -120,6 +123,7 @@ class JsSession(
 
     private companion object {
         const val SHOWN = 14_000
+        const val KEPT = 1_000_000
         const val STACK = 8L * 1024 * 1024
         const val MEMORY = 512L * 1024 * 1024
     }

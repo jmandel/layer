@@ -100,9 +100,9 @@ class Drafts(private val file: File, private val scope: CoroutineScope, private 
         }
     }
 
-    @Synchronized
+    // [gone] may have to wait for the database, so a draft's lock isn't held then.
     private fun land(chat: String?, a: Attached) {
-        if (chat != null && chat != SHEET && gone(chat)) delete(a) else put(chat, this[chat].let { it.copy(files = it.files + a) })
+        if (chat != null && chat != SHEET && gone(chat)) delete(a) else synchronized(this) { put(chat, this[chat].let { it.copy(files = it.files + a) }) }
     }
 
     @Synchronized
@@ -128,8 +128,16 @@ class Drafts(private val file: File, private val scope: CoroutineScope, private 
         d.every().forEach(delete)
     }
 
+    /** Drafts of chats that are [lost] go under Home's, where the owner finds them. */
+    fun rescue(lost: (String) -> Boolean) = all.keys.toList().filter { it != HOME && it != SHEET && lost(it) }.forEach { k ->
+        synchronized(this) {
+            val d = this[k].whole()
+            put(k, Draft())
+            add(null, d.text, d.files)
+        }
+    }
+
     /** Drops the drafts of chats that were deleted, here or on the owner's other phone. */
-    @Synchronized
     fun prune() = all.keys.toList().filter { it != HOME && it != SHEET && gone(it) }.forEach(::drop)
 
     /** Any thread may call it. Whoever holds a draft's lock mustn't, or two could wait for each other. */

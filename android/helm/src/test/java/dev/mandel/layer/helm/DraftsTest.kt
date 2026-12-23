@@ -8,6 +8,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
@@ -24,6 +25,19 @@ class DraftsTest {
     private fun Drafts.has(chat: String?, vararg ids: String) = runBlocking { attach(chat, ids.map { { a(it) } }) { problems += it }.join() }
 
     @After fun done() { scope.cancel(); file.delete() }
+
+    /** Whether a chat is gone may take the database a while to say. */
+    @Test fun typingWaitsForNothingWhileTheyArePruned() {
+        val asked = java.util.concurrent.CountDownLatch(1); val go = java.util.concurrent.CountDownLatch(1)
+        val d = Drafts(file, scope, { asked.countDown(); go.await(); true }, {})
+        d.write("a", "x")
+        val prune = kotlin.concurrent.thread { d.prune() }
+        asked.await()
+        val typing = kotlin.concurrent.thread { d.write("b", "typed") }
+        typing.join(5_000); val stuck = typing.isAlive
+        go.countDown(); prune.join(); typing.join()
+        assertFalse(stuck); assertEquals("typed", d["b"].text)
+    }
 
     @Test fun eachChatHasItsOwn() {
         val d = open()

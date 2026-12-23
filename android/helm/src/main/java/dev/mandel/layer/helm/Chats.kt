@@ -20,7 +20,12 @@ data class ToolRun(
     val pictures: List<String> = emptyList(),
 ) {
     /** STOPPED: the owner cut it off or it was never begun, as [output] says. */
-    enum class State { FORMING, RUNNING, DONE, FAILED, STOPPED }
+    enum class State {
+        FORMING, RUNNING, DONE, FAILED, STOPPED;
+
+        /** As read from disk, where one still going was cut off by the app closing. */
+        fun kept() = if (this == FORMING || this == RUNNING) FAILED else this
+    }
 }
 
 /**
@@ -43,6 +48,8 @@ data class Entry(
     val seen: String = "",
     val files: List<Attached> = emptyList(),
     val at: Long = System.currentTimeMillis(),
+    /** Its number in the chat, from 1, given by [Chat.with]. It never changes, and one that's dropped isn't given again. */
+    val seq: Int = 0,
 ) {
     enum class Kind { OWNER, THINKING, SAY, TOOL, PROBLEM }
 }
@@ -72,6 +79,8 @@ data class Chat(
     val tokensOut: Long = 0,
     /** Tools the owner turned off here. */
     val off: Set<Tools.Group> = emptySet(),
+    /** The last [Entry.seq] given. */
+    val seqs: Int = 0,
 ) {
     private val byId by lazy { entries.associateBy { it.id } }
     private val children by lazy { entries.groupBy { it.parent } }
@@ -101,54 +110,57 @@ data class Chat(
     /** Everything kept beside the chats that this one needs: what the owner gave, what Helm saw, and how it left the app. */
     val uses: Set<String> by lazy { (entries.flatMap { e -> e.files.map { it.key } + e.tool?.pictures.orEmpty() } + listOfNotNull(pictureAt?.let { "left-$it" })).toSet() }
 
-    fun with(e: Entry): Chat = copy(entries = entries + e, leaf = e.id, updatedAt = maxOf(updatedAt, e.at))
+    fun with(e: Entry): Chat = copy(entries = entries + e.copy(seq = seqs + 1), seqs = seqs + 1, leaf = e.id, updatedAt = maxOf(updatedAt, e.at))
+
+    /** Numbers entries that came from elsewhere. */
+    fun numbered(): Chat {
+        if (entries.none { it.seq == 0 }) return this
+        var n = seqs
+        return copy(entries = entries.map { if (it.seq == 0) it.copy(seq = ++n) else it }, seqs = n)
+    }
 
     fun update(id: String, f: (Entry) -> Entry): Chat = copy(entries = entries.map { if (it.id == id) f(it) else it })
 
     /** A new chat holding this branch up to [id]. */
-    fun branch(id: String): Chat = Chat(newId(), title, pathTo(id), id, model, System.currentTimeMillis(), off = off)
+    fun branch(id: String): Chat = Chat(newId(), title, pathTo(id), id, model, System.currentTimeMillis(), off = off, seqs = seqs)
+
+    val head get() = Head(id, title, summary, updatedAt)
 }
+
+/** A chat as Home lists it, without what was said. */
+data class Head(val id: String, val title: String, val summary: String, val updatedAt: Long)
 
 fun newId(): String = UUID.randomUUID().toString().take(13)
 
-/** Chats as one JSON file each, plus the notes the agent keeps about the owner. */
+/** The chats, the files kept beside them, and the notes the agent keeps about the owner. */
 class Chats(ctx: Context) {
+    // It once held the chats too, as a JSON file each.
     private val dir = File(ctx.filesDir, "chats2").apply { mkdirs() }
     private val notesFile = File(ctx.filesDir, "notes.json")
+    val db = ChatDb(File(ctx.filesDir, "helm.db"), dir)
 
-    fun all(): List<Chat> = dir.listFiles { f -> f.extension == "json" }.orEmpty()
-        .mapNotNull { runCatching { decode(JSONObject(it.readText())) }.getOrNull() }
-        .sortedByDescending { it.updatedAt }
-
-    fun file(id: String) = File(dir, "$id.json")
-
-    @Synchronized
-    fun save(c: Chat) = write(file(c.id), encode(c).toString())
-
-    /** Deletes a chat and its files, but for those one of [others] uses: a branch shares them with the chat it came from. */
-    @Synchronized
-    fun delete(c: Chat, others: List<Chat>) {
-        file(c.id).delete()
-        val gone = c.uses - others.filter { it.id != c.id }.flatMap { it.uses }.toSet()
-        kept { it in gone }.forEach(File::delete)
+    /** Deletes those of [files], named as in [Chat.uses], that surely no chat uses: a branch shares them with the chat it came from. */
+    fun delete(files: Set<String>) {
+        val gone = db.unused(files)
+        if (gone.isNotEmpty()) kept { it in gone }.forEach(File::delete)
     }
 
     fun attachment(id: String) = File(dir, "att-$id")
 
-    /** Deletes a file that never became part of a chat. */
-    fun delete(a: Attached) = kept { it == a.key }.forEach(File::delete)
-
     /** Clears out files the owner gave, and full pictures, that belong to no chat and aren't [waiting] to be sent. */
-    fun sweep(all: List<Chat>, waiting: Set<String>) {
-        val used = all.flatMap { it.uses }.toSet() + waiting
+    fun sweep(waiting: Set<String>) {
         val old = System.currentTimeMillis() - 24 * 3600_000L
-        for (f in kept { it !in used }) if ((f.name.startsWith("att-") || f.name.endsWith(WHOLE)) && f.lastModified() < old) f.delete()
+        val lone = kept { it !in waiting }.filter { (it.name.startsWith("att-") || it.name.endsWith(WHOLE)) && it.lastModified() < old }
+        val gone = db.unused(lone.map(::key).toSet())
+        for (f in lone) if (key(f) in gone) f.delete()
     }
 
     /** The files beside the chats whose names, as [Chat.uses] has them, are [which]. */
     private fun kept(which: (String) -> Boolean) = dir.listFiles().orEmpty().filter { f ->
-        !f.name.endsWith(".json") && !f.name.endsWith(".tmp") && which(if (f.name.startsWith("att-")) f.name.substringBefore('.') else f.name.removeSuffix(".webp").removeSuffix(".full"))
+        !f.name.endsWith(".json") && !f.name.endsWith(".tmp") && which(key(f))
     }
+
+    private fun key(f: File) = if (f.name.startsWith("att-")) f.name.substringBefore('.') else f.name.removeSuffix(".webp").removeSuffix(".full")
 
     /** [id] is one of a tool call's (what it looked at), or left-<entry> (how the app was left after it). */
     fun savePicture(id: String, b: Bitmap) = File(dir, "$id.webp").outputStream().use { b.compress(Bitmap.CompressFormat.WEBP_LOSSY, 82, it) }
@@ -184,7 +196,6 @@ class Chats(ctx: Context) {
     companion object {
         const val NOTES_MAX = 100
         private const val WHOLE = ".full.webp"
-        private const val OUTPUT_KEPT = 20_000
 
         fun encode(c: Chat): JSONObject = JSONObject()
             .put("id", c.id).put("title", c.title).put("updatedAt", c.updatedAt).put("leaf", c.leaf ?: "")
@@ -202,7 +213,7 @@ class Chats(ctx: Context) {
                     put(
                         "tool",
                         JSONObject().put("callId", it.callId).put("name", it.name).put("args", it.args)
-                            .put("output", it.output.take(OUTPUT_KEPT)).put("pictures", JSONArray(it.pictures))
+                            .put("output", it.output).put("pictures", JSONArray(it.pictures))
                             // An older Helm, on the owner's other phone, doesn't know STOPPED.
                             .put("state", (if (stopped) ToolRun.State.DONE else it.state).name).apply { if (stopped) put("stopped", true) },
                     )
@@ -220,7 +231,7 @@ class Chats(ctx: Context) {
                 spent = o.optLong("spent"), tokensIn = o.optLong("tokensIn"), tokensOut = o.optLong("tokensOut"),
                 off = o.optJSONArray("off")?.let { x -> List(x.length()) { x.getString(it) } }.orEmpty().let { names -> Tools.Group.entries.filter { it.name in names }.toSet() },
                 entries = List(a.length()) { entry(a.getJSONObject(it)) },
-            )
+            ).numbered()
         }
 
         fun entry(o: JSONObject): Entry = Entry(
@@ -231,8 +242,7 @@ class Chats(ctx: Context) {
                 val state = ToolRun.State.valueOf(it.getString("state"))
                 ToolRun(
                     it.getString("callId"), it.getString("name"), it.optString("args"), it.optString("output"),
-                    // Cut off by the app closing.
-                    if (state == ToolRun.State.FORMING || state == ToolRun.State.RUNNING) ToolRun.State.FAILED else if (it.optBoolean("stopped")) ToolRun.State.STOPPED else state,
+                    if (it.optBoolean("stopped")) ToolRun.State.STOPPED else state.kept(),
                     // Chats from when a call could take only one named it after the entry.
                     it.optJSONArray("pictures")?.let { p -> List(p.length()) { i -> p.getString(i) } } ?: if (it.optBoolean("picture")) listOf(o.getString("id")) else emptyList(),
                 )

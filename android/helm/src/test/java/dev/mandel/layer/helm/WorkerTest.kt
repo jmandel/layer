@@ -1,6 +1,7 @@
 package dev.mandel.layer.helm
 
 import android.content.ContextWrapper
+import android.database.sqlite.SQLiteDatabase
 import dev.mandel.layer.client.inference.ChatMessage
 import dev.mandel.layer.client.inference.InferenceError
 import dev.mandel.layer.client.inference.InferenceErrorCode
@@ -28,18 +29,25 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
 import java.io.File
 import java.nio.file.Files
 import java.util.Collections
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.random.Random
 
 /** What becomes of what the owner says to a chat that's working. */
+@RunWith(RobolectricTestRunner::class)
 class WorkerTest {
     private val roots = ArrayList<File>()
     private val scopes = ArrayList<CoroutineScope>()
+    private val dbs = ArrayList<ChatDb>()
 
-    @After fun done() { runBlocking { scopes.forEach { it.coroutineContext.job.cancelAndJoin() } }; roots.forEach { it.deleteRecursively() } }
+    private val holds = ArrayList<CountDownLatch>()
+
+    @After fun done() { holds.forEach { it.countDown() }; runBlocking { scopes.forEach { it.coroutineContext.job.cancelAndJoin() } }; dbs.forEach { runCatching { it.close() } }; roots.forEach { it.deleteRecursively() } }
 
     private fun folder(): File = Files.createTempDirectory("helm").toFile().also { roots += it }
 
@@ -47,7 +55,7 @@ class WorkerTest {
     private inner class Helm(val root: File = folder()) : World {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default).also { scopes += it }
         val chats = Chats(object : ContextWrapper(null) { override fun getFilesDir(): File = root })
-        val store = Store(chats::save)
+        val store = Store(chats.db.also { dbs += it })
         val deleted: MutableList<String> = Collections.synchronizedList(ArrayList())
         val drafts = Drafts(File(root, "drafts.json"), scope, { false }, { deleted += it.id })
         val unread = Unread(File(root, "unread.json"))
@@ -64,7 +72,7 @@ class WorkerTest {
         val left = AtomicInteger()
         var leaving: suspend () -> Unit = {}
 
-        init { store.list.value = chats.all(); worker.recover() }
+        init { chats.db.import {}; store.found { chats.db.heads() }; worker.recover() }
 
         override suspend fun arrive(id: String) {}
         override fun ask(id: String, nudge: String?): Flow<InferenceEvent> { asked += history.of(store.chat(id)!!).first; return model(asked.size) }
@@ -79,7 +87,7 @@ class WorkerTest {
 
         fun say(text: String, how: How = How.NEXT, files: List<Attached> = emptyList(), at: Int? = null): String {
             val a = Ask(newId(), text, files, how)
-            worker.say(C, a, "", at) { if (store.chat(C) == null) store.list.value = listOf(Chat(C, "")) + store.list.value.orEmpty() }
+            worker.say(C, a, "", at) { if (store.list.value!!.none { it.id == C }) store.add(Chat(C, "")) }
             return a.id
         }
         val queued get() = store.run(C)?.queued.orEmpty()
@@ -89,7 +97,12 @@ class WorkerTest {
         val results get() = chat.path.mapNotNull { it.tool?.output }
         suspend fun over() { withTimeout(20_000) { store.runs.first { it.isEmpty() } } }
         /** Killed, and started again. On a copy of its files, since nothing here can really be killed. */
-        fun again() = Helm(folder().also { root.copyRecursively(it, overwrite = true) }).also { scope.cancel() }
+        fun again(): Helm { chats.db.on {}; return Helm(copied()).also { end() } }
+        /** Its files as they are now. What's being written just then is tried again. */
+        fun copied(): File {
+            while (true) folder().let { to -> try { root.copyRecursively(to, overwrite = true); return to } catch (e: java.io.IOException) { /* a file went or changed meanwhile */ } }
+        }
+        fun end() { scope.cancel(); runBlocking { scope.coroutineContext.job.join() }; chats.db.close(); dbs -= chats.db }
     }
 
     private fun says(text: String) = flow { emit(InferenceEvent.Delta(text)); emit(InferenceEvent.Completed(Usage())) }
@@ -178,7 +191,7 @@ class WorkerTest {
         val again = h.again()
         for (n in listOf("gone", "kept", "editing")) again.chats.attachment(n).setLastModified(System.currentTimeMillis() - 25 * 3600_000L)
         assertEquals(setOf("att-kept", "att-editing"), again.drafts.files + again.unread.files)
-        again.chats.sweep(again.chats.all(), again.drafts.files + again.unread.files)
+        again.chats.sweep(again.drafts.files + again.unread.files)
         assertEquals(listOf(false, true, true), listOf("gone", "kept", "editing").map { again.chats.attachment(it).exists() })
     }
 
@@ -309,11 +322,12 @@ class WorkerTest {
 
     /** Killed at any moment while a message moves, it's in one place on the next start. */
     @Test fun aCrashAtAnyPointNeitherLosesNorDoublesIt() = test {
-        val chat = "chats2/$C.json"
-        fun disk(h: Helm) = listOf(chat, "drafts.json", "unread.json").associateWith { File(h.root, it).takeIf(File::exists)?.readText() }
-        fun check(files: Map<String, String?>, what: String) {
+        // The database's two files are as one: what a transaction leaves is all there or not at all.
+        val chat = "helm.db"
+        fun disk(h: Helm): Map<String, Map<String, ByteArray>> { h.chats.db.on {}; return listOf(listOf(chat, "$chat-wal"), listOf("drafts.json"), listOf("unread.json")).associate { l -> l[0] to l.map { File(h.root, it) }.filter(File::exists).associate { it.name to it.readBytes() } } }
+        fun check(files: Map<String, Map<String, ByteArray>>, what: String) {
             val root = folder()
-            for ((n, s) in files) if (s != null) File(root, n).apply { parentFile!!.mkdirs(); writeText(s) }
+            for ((n, b) in files.values.flatMap { it.entries }) File(root, n).writeBytes(b)
             var h = Helm(root)
             repeat(2) {
                 val all = h.told + h.drafts[C].text.lines()
@@ -322,8 +336,8 @@ class WorkerTest {
             }
         }
         /** [order] is that in which they're written. */
-        fun moments(before: Map<String, String?>, after: Map<String, String?>, order: List<String>, what: String) {
-            for (n in 0..order.size) check(before + order.take(n).associateWith { after[it] }, "$what, $n written")
+        fun moments(before: Map<String, Map<String, ByteArray>>, after: Map<String, Map<String, ByteArray>>, order: List<String>, what: String) {
+            for (n in 0..order.size) check(before + order.take(n).associateWith { after.getValue(it) }, "$what, $n written")
         }
         for (what in listOf("stop", "edit", "read")) {
             val (h, go) = busy()
@@ -341,6 +355,125 @@ class WorkerTest {
         moments(before, disk(h.again()), listOf("drafts.json", "unread.json"), "starting")
     }
 
+    // ---- saving ----
+
+    private fun outside(h: Helm, sql: String) = h.chats.db.on { SQLiteDatabase.openDatabase(h.chats.db.file.path, null, 0).use { it.execSQL(sql) } }
+    private fun full(h: Helm) = outside(h, "create trigger full before insert on entries begin select raise(abort, 'full'); end")
+
+    /** Has the database busy until it's told, or the test ends. */
+    private fun hold(h: Helm) = CountDownLatch(1).also { go -> holds += go; h.chats.db.later { go.await() } }
+
+    /** Its draft is gone the moment it's sent, however long the database is busy with something else. */
+    @Test fun oneSentWhileTheDatabaseIsBusyIsSafeAtOnce() = test {
+        for (what in listOf("a new chat", "an idle one", "one that works")) {
+            val h = when (what) {
+                "one that works" -> busy().first
+                "an idle one" -> Helm().also { it.say("start"); it.over() }
+                else -> Helm().also { it.model = { flow { awaitCancellation() } } }
+            }
+            h.chats.db.on {}
+            val go = hold(h)
+            val at = System.nanoTime()
+            h.say("precious", How.NOW, listOf(file("f"))); h.say("another")
+            assertTrue("$what waited", System.nanoTime() - at < 1_000_000_000)
+            delay(100)
+            val root = h.copied() // killed here
+            val again = Helm(root)
+            val where = if (what == "a new chat") null else C
+            assertEquals(what, Draft("precious\nanother", listOf(file("f"))), again.drafts[where])
+            assertEquals(Draft("precious\nanother", listOf(file("f"))), again.again().drafts[where])
+            go.countDown()
+            h.worker.stop(C); h.over(); h.chats.db.on {}
+            assertEquals(1, h.chats.db.read(C)!!.entries.count { it.text == "precious" })
+            assertTrue(h.deleted.isEmpty())
+        }
+    }
+
+    /** It's in the chat, and only there; and if Helm is killed before that can be saved, only in the draft. */
+    @Test fun oneThatCantBeSavedIsInOnePlace() = test {
+        for (how in How.entries) {
+            val (h, go) = busy()
+            h.chats.db.on {}; full(h)
+            h.say("precious", how); go.complete(Unit); h.over(); h.chats.db.on {}
+            assertTrue("full" in h.store.problem.value!!)
+            assertEquals(1, h.told.count { it == "precious" }); assertEquals(Draft(), h.drafts[C])
+            val again = h.again() // h goes on no more
+            assertEquals(0, again.told.count { it == "precious" }); assertEquals("precious", again.drafts[C].text)
+            outside(again, "drop trigger full")
+            assertEquals(1, again.again().drafts[C].text.lines().size)
+        }
+        // Healed instead, it's on disk, and nowhere else.
+        val (h, go) = busy()
+        h.chats.db.on {}; full(h); h.say("precious"); go.complete(Unit); h.over()
+        outside(h, "drop trigger full"); h.store.save(C); h.chats.db.on {}
+        assertNull(h.store.problem.value)
+        val again = h.again()
+        assertEquals(1, again.told.count { it == "precious" }); assertEquals(Draft(), again.drafts[C]); assertEquals("{}", File(again.root, "unread.json").readText())
+    }
+
+    @Test fun severalSaidAsItEndsAreAllKeptThoughNothingCanBeSaved() = test {
+        val (h, _) = busy()
+        val ending = CompletableDeferred<Unit>(); val go = CompletableDeferred<Unit>()
+        h.leaving = { ending.complete(Unit); go.await() }
+        h.worker.stop(C); ending.await(); h.chats.db.on {}; full(h)
+        h.model = { flow { awaitCancellation() } }
+        h.say("a"); h.say("b", How.AFTER); h.leaving = {}; go.complete(Unit)
+        while (h.told != listOf("start", "a")) delay(5)
+        assertEquals(listOf("b"), h.order)
+        assertEquals("a\nb", h.again().drafts[C].text)
+    }
+
+    /** The chat was never saved, or can't be read. */
+    @Test fun oneWhoseChatIsMissingGoesToHomesDraftWithItsFiles() = test {
+        val root = folder()
+        File(root, "unread.json").writeText("""{"nochat":[{"id":"w","text":"waiting words","files":[${file("f").encode()}],"how":"NEXT"}]}""")
+        val h = Helm(root)
+        assertEquals(Draft("waiting words", listOf(file("f"))), h.drafts[null])
+        assertEquals("{}", File(root, "unread.json").readText()); assertTrue(h.deleted.isEmpty())
+        assertEquals(Draft("waiting words", listOf(file("f"))), h.again().drafts[null])
+    }
+
+    @Test fun oneSentToAChatThatCantBeReadGoesToHomesDraft() = test {
+        val h = Helm()
+        h.say("start"); h.over(); h.chats.db.on {}
+        outside(h, "update entries set kind = 'nonsense'")
+        val again = h.again()
+        again.say("precious")
+        assertEquals("precious", again.drafts[null].text); assertTrue(again.store.runs.value.isEmpty())
+        assertEquals("precious", again.again().drafts[null].text)
+    }
+
+    @Test fun allThatWaitsComesBackIfTheChatWentAsTheRunEnded() = test {
+        val h = Helm()
+        h.leaving = { h.say("one"); h.say("two"); h.say("three"); h.store.delete(C); h.chats.db.on {} }
+        h.say("start"); h.over()
+        assertEquals(listOf("one", "two", "three"), h.drafts[null].text.lines())
+        assertEquals(listOf("one", "two", "three"), h.again().drafts[null].text.lines())
+    }
+
+    /** As Agent does it when the database had to be replaced. */
+    @Test fun whatWasWrittenOutlivesADamagedDatabase() = test {
+        val (h, _) = busy()
+        h.say("waiting", files = listOf(file("f"))); h.drafts.write(C, "half-written"); h.drafts.save()
+        h.chats.db.on {} // "start" is in the chat
+        val next = h.copied()
+        File(next, "helm.db").writeText("no database".repeat(1000)); File(next, "helm.db-wal").delete()
+        val again = Helm(next)
+        assertTrue(again.chats.db.unsure)
+        again.drafts.rescue { id -> again.store.list.value!!.none { it.id == id } }
+        assertEquals(setOf("waiting", "half-written"), again.drafts[null].text.lines().toSet())
+        assertEquals(listOf(file("f")), again.drafts[null].files)
+    }
+
+    @Test fun oneAskedAgainInOtherWordsIsSafeAtOnce() = test {
+        val h = Helm(); h.say("start"); h.over(); h.chats.db.on {}
+        val go = hold(h)
+        h.worker.rewrite(C, Entry(parent = null, kind = Entry.Kind.OWNER, text = "start over"))
+        val root = h.copied()
+        assertEquals("start over", Helm(root).drafts[C].text)
+        go.countDown(); h.over()
+    }
+
     // ---- races ----
 
     @Test fun oneSentAsTheRunEndsIsAnswered() = test {
@@ -352,7 +485,7 @@ class WorkerTest {
             h.over()
             assertEquals(listOf("start", "late"), h.told)
             assertEquals(Entry.Kind.SAY, h.chat.path.last().kind)
-            h.scope.cancel()
+            h.end()
         }
     }
 
@@ -364,7 +497,7 @@ class WorkerTest {
             h.over()
             assertEquals(listOf("a", "b", "start"), h.told.sorted())
             h.asked.forEach(::paired)
-            h.scope.cancel()
+            h.end()
         }
     }
 
@@ -376,7 +509,7 @@ class WorkerTest {
             h.worker.stop(C); h.over()
             assertEquals(1, h.told.count { it == "a" } + h.drafts[C].text.lines().count { it == "a" })
             paired(h.history.of(h.chat).first)
-            h.scope.cancel()
+            h.end()
         }
     }
 
@@ -393,7 +526,7 @@ class WorkerTest {
             assertEquals(1, told + h.drafts[C].text.lines().count { it == "a" })
             assertTrue(h.unread.files.isEmpty() && h.queued.isEmpty())
             read += told
-            h.scope.cancel()
+            h.end()
         }
         assertTrue("both happened: $read", read in 1..299)
     }
@@ -405,7 +538,7 @@ class WorkerTest {
             assertEquals(listOf("start", "new"), h.told)
             assertEquals("old", h.drafts[C].text)
             assertEquals("done", h.chat.path.last().text)
-            h.scope.cancel()
+            h.end()
         }
     }
 
@@ -418,7 +551,7 @@ class WorkerTest {
             val got = h.worker.take(C, a); h.over()
             assertEquals(if (got == null) listOf("start", "a") else listOf("start"), h.told)
             assertEquals(if (got == null) "" else "a", h.drafts[C].text)
-            h.scope.cancel()
+            h.end()
         }
     }
 
@@ -458,7 +591,7 @@ class WorkerTest {
             paired(h.history.of(h.chat).first)
             assertEquals("seed $seed", said.sorted(), (h.told - "start" + h.drafts[C].text.lines().filter { it.isNotEmpty() }).sorted())
             assertTrue(h.chat.entries.none { it.tool?.state == ToolRun.State.FORMING || it.tool?.state == ToolRun.State.RUNNING })
-            h.scope.cancel()
+            h.end()
             slowest = maxOf(slowest, (System.nanoTime() - began) / 1_000_000 to seed, compareBy { it.first })
         }
         println("slowest: ${slowest.first} ms, seed ${slowest.second}") // a stall would show here before it fails
@@ -477,7 +610,7 @@ class WorkerTest {
 
     @Test fun aGuestHearsWithItsNextResult() = test {
         val h = Helm()
-        h.store.list.value = listOf(Chat(C, ""))
+        h.store.add(Chat(C, ""))
         val said = CompletableDeferred<String>()
         val made = List(2) { Entry(parent = null, kind = Entry.Kind.TOOL, turn = "t", tool = ToolRun("c$it", "js", "{}")) }
         for (e in made) h.store.edit(C) { it.with(e.copy(parent = it.leaf)) }

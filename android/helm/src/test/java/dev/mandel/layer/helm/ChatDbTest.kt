@@ -1,0 +1,540 @@
+package dev.mandel.layer.helm
+
+import android.database.sqlite.SQLiteDatabase
+import org.json.JSONArray
+import org.json.JSONObject
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeFalse
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import java.io.File
+import java.io.RandomAccessFile
+import java.nio.file.Files
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import kotlin.concurrent.thread
+import kotlin.random.Random
+
+/** Random chats, with everything one can hold. */
+internal object Made {
+    private val WORDS = listOf("battery", "drain", "Café", "naïve", "日本", "🙂", "\u0000", "\n", "\"quoted\"", "'it''s'", "%s", "\\", "-- not", "error:", "x\ty", "")
+    fun text(r: Random, most: Int = 12) = List(r.nextInt(most)) { WORDS.random(r) }.joinToString(" ")
+
+    fun entry(r: Random, parent: String?, at: Long): Entry {
+        val kind = Entry.Kind.entries.random(r)
+        return Entry(
+            newId(), parent, kind, text(r),
+            tool = if (kind == Entry.Kind.TOOL) ToolRun(newId(), listOf("js", "shell", "linux").random(r), text(r), text(r, 200), listOf(ToolRun.State.DONE, ToolRun.State.FAILED, ToolRun.State.STOPPED).random(r), List(r.nextInt(3)) { "p${r.nextInt(50)}.$it" }) else null,
+            turn = if (r.nextBoolean()) "t${r.nextInt(5)}" else "", model = text(r, 2), carry = if (r.nextInt(3) == 0) "[\"${newId()}\"]" else null, seen = text(r),
+            files = List(maxOf(0, r.nextInt(6) - 3)) { Attached("f${r.nextInt(50)}", text(r, 3), "image/png", r.nextLong(1L shl 40), r.nextInt(5), r.nextInt(9)) }, at = at,
+        )
+    }
+
+    fun chat(r: Random, id: String = newId(), size: Int = r.nextInt(30)): Chat {
+        var c = Chat(id, text(r), model = ModelChoice("M" + text(r, 2), listOf(null, "local", "a").random(r), listOf(null, "m").random(r)), updatedAt = r.nextLong(1L shl 41),
+            lastApp = listOf(null, "com.app").random(r), spent = r.nextLong(1L shl 40), tokensIn = r.nextLong(1 shl 30), tokensOut = 7, off = Tools.Group.entries.filter { r.nextBoolean() }.toSet())
+        repeat(size) { c = c.with(entry(r, c.entries.randomOrNull(r)?.id, r.nextLong(1L shl 41))) }
+        return if (size == 0) c else c.copy(leaf = c.entries.random(r).id, pictureAt = listOf(null, c.entries.random(r).id).random(r))
+    }
+
+    /** Something that can happen to a chat. */
+    fun change(r: Random, c: Chat): Chat = when (r.nextInt(8)) {
+        0, 1 -> c.with(entry(r, c.leaf, r.nextLong(1L shl 41)))
+        2 -> if (c.entries.isEmpty()) c else c.update(c.entries.random(r).id) { e -> e.copy(text = text(r), tool = e.tool?.copy(output = text(r, 200), state = ToolRun.State.DONE)) }
+        3 -> c.entries.randomOrNull(r)?.turn?.takeIf { it.isNotEmpty() }?.let { t -> c.copy(entries = c.entries.filter { it.turn != t }) } ?: c // a retry
+        4 -> c.path.lastOrNull { it.turn.isNotEmpty() }?.let { c.withoutCalls(it.turn) } ?: c
+        5 -> c.copy(title = text(r), leaf = c.entries.randomOrNull(r)?.id, spent = c.spent + 1, off = emptySet())
+        6 -> Sync.merge(c, JSONObject().put("updatedAt", c.updatedAt + r.nextLong(-5, 5)).put("title", "theirs").put("entries", JSONArray(List(r.nextInt(3)) { Chats.encode(entry(r, c.leaf, r.nextLong(1L shl 41))) })))
+        else -> c.update(c.leaf.orEmpty()) { it.copy(carry = "[]") }
+    }
+}
+
+@RunWith(RobolectricTestRunner::class)
+class ChatDbTest {
+    private val roots = ArrayList<File>()
+    private val dbs = ArrayList<ChatDb>()
+
+    @After fun done() { dbs.forEach { runCatching { it.close() } }; roots.forEach { it.deleteRecursively() } }
+
+    private fun folder() = Files.createTempDirectory("db").toFile().also { roots += it; old(it).mkdirs() }
+    private fun old(root: File) = File(root, "chats2")
+    private fun db(root: File = folder()) = ChatDb(File(root, "helm.db"), old(root)).also { dbs += it }
+
+    /** The words found are those of the rows, by SQLite's own check, and so is all the rest. */
+    private fun sound(db: ChatDb) = db.on {
+        SQLiteDatabase.openDatabase(db.file.path, null, 0).use { d ->
+            d.execSQL("insert into entries_fts(entries_fts) values('integrity-check')")
+            d.rawQuery("pragma integrity_check", null).use { it.moveToFirst(); assertEquals("ok", it.getString(0)) }
+        }
+    }
+
+    private fun one(db: ChatDb, sql: String, vararg a: String) = SQLiteDatabase.openDatabase(db.file.path, null, SQLiteDatabase.OPEN_READONLY).use { d -> d.rawQuery(sql, a).use { it.moveToFirst(); it.getString(0) } }
+
+    // ---- saving ----
+
+    @Test fun everythingComesBackHoweverAChatChanges() {
+        for (seed in 0 until 60) {
+            val r = Random(seed)
+            val db = db().apply { import {} }
+            val chats = List(3) { Made.chat(r) }.associateBy { it.id }.toMutableMap()
+            for (c in chats.values) { db.write(null, c); assertEquals(c, db.read(c.id)) }
+            val seqs = HashMap<Pair<String, Int>, String>()
+            repeat(25) {
+                val was = chats.values.random(r)
+                val now = Made.change(r, was)
+                db.write(was, now)
+                chats[was.id] = now
+                assertEquals("seed $seed", now, db.read(was.id))
+                for (e in now.entries) assertEquals("a number was given twice", e.id, seqs.getOrPut(now.id to e.seq) { e.id })
+                assertEquals(now.entries.size, now.entries.map { it.seq }.toSet().size)
+            }
+            for (c in chats.values) assertEquals(emptySet<String>(), db.unused(c.uses))
+            assertEquals(setOf("nobodys"), db.unused(chats.values.flatMap { it.uses }.toSet() + "nobodys"))
+            assertEquals(chats.values.map { it.head }.sortedByDescending { it.updatedAt }.map { it.updatedAt }, db.heads().map { it.updatedAt })
+            assertEquals(chats.values.map { it.head }.toSet(), db.heads().toSet())
+            sound(db)
+            val gone = chats.keys.first()
+            db.delete(gone)
+            assertNull(db.read(gone))
+            assertEquals("0", one(db, "select count(*) from entries where chat_id = ?", gone))
+            sound(db)
+            db.close()
+        }
+    }
+
+    @Test fun aStepWritesOnlyItself() {
+        val db = db()
+        val c = Made.chat(Random(1), size = 500)
+        db.write(null, c)
+        val before = one(db, "select max(n) from entries")
+        val next = c.with(Entry("new", c.leaf, Entry.Kind.SAY, "hello there"))
+        // What isn't new isn't touched, so a row changed behind its back stays so.
+        db.on { SQLiteDatabase.openDatabase(db.file.path, null, 0).use { it.execSQL("update entries set model = 'mark'") } }
+        db.write(c, next)
+        assertEquals("500", one(db, "select count(*) from entries where model = 'mark'"))
+        assertEquals("${before.toInt() + 1}", one(db, "select max(n) from entries"))
+    }
+
+    @Test fun largeOutputsStayWhole() {
+        val db = db()
+        val big = "line é\n".repeat(3_000_000) // 24 MB
+        val c = Chat("c", "").with(Entry("x", null, Entry.Kind.TOOL, tool = ToolRun("1", "js", "{}", big, ToolRun.State.DONE)))
+        db.write(null, c)
+        assertEquals(c, db.read("c"))
+    }
+
+    @Test fun halfACharacterDoesNoHarm() {
+        val db = db()
+        db.write(null, Chat("c", "🙂".take(1)).with(Entry("x", null, Entry.Kind.SAY, "a🙂b" + "🙂".drop(1))))
+        assertEquals("a🙂b?", db.read("c")!!.entries[0].text)
+    }
+
+    @Test fun oneStillGoingWhenHelmWasClosedReadsAsFailed() {
+        val db = db()
+        db.write(null, Chat("c", "").with(Entry("x", null, Entry.Kind.TOOL, tool = ToolRun("1", "js", "{}", state = ToolRun.State.RUNNING))))
+        assertEquals(ToolRun.State.FAILED, db.read("c")!!.entries[0].tool!!.state)
+    }
+
+    @Test fun theNewestIsWhatStaysWhateverOrderItsSavedIn() {
+        repeat(20) {
+            val db = db()
+            val store = Store(db)
+            store.add(Chat("c", "").with(Entry("a", null, Entry.Kind.SAY, "")))
+            val threads = List(4) { t -> thread {
+                repeat(100) { n ->
+                    // One streams words while the others change and save.
+                    if (t == 0) store.edit("c", save = false) { c -> c.update("a") { it.copy(text = it.text + "w") } }
+                    else store.edit("c", save = n % 3 == 0) { c -> c.with(Entry("$t-$n", c.leaf, Entry.Kind.SAY, "$t $n")) }
+                }
+            } }
+            threads.forEach { it.join() }
+            db.on {}
+            assertEquals(301, store.chat("c")!!.entries.size)
+            assertEquals("w".repeat(100), store.chat("c")!!.entry("a")!!.text)
+            assertEquals(store.chat("c"), db.read("c"))
+            sound(db)
+            db.close()
+        }
+    }
+
+    @Test fun deletedWhileItsChangedItStaysGone() {
+        repeat(50) {
+            val db = db()
+            val store = Store(db)
+            store.add(Chat("c", "")); store.save("c")
+            val writing = thread { repeat(50) { n -> store.edit("c") { c -> c.with(Entry("$n", c.leaf, Entry.Kind.SAY, "x")) } } }
+            store.delete("c")
+            writing.join(); db.on {}
+            assertNull(store.chat("c")); assertNull(db.read("c")); assertEquals(emptyList<Head>(), store.list.value)
+            db.close()
+        }
+    }
+
+    @Test fun aChatWithTheSameIdIsNeverWrittenOver() {
+        val db = db()
+        val c = Made.chat(Random(3), "c", 9)
+        db.write(null, c)
+        assertTrue(runCatching { db.write(null, Chat("c", "")) }.isFailure)
+        assertEquals(c, db.read("c"))
+    }
+
+    @Test fun aDamagedOneIsPutAside() {
+        val root = folder()
+        File(root, "helm.db").writeText("this is no database, though it once was one".repeat(100))
+        write(root, Made.chat(Random(1), "a"))
+        val db = db(root)
+        db.import {}
+        assertEquals(listOf("a"), db.heads().map { it.id })
+        assertEquals(1, db.aside.size); assertTrue(db.unsure)
+        assertEquals(1, root.list()!!.count { it.startsWith("helm.db.damaged") && !it.endsWith("-wal") && !it.endsWith("-shm") })
+    }
+
+    // ---- bringing over the old files ----
+
+    private fun write(root: File, c: Chat) = File(old(root), "${c.id}.json").writeText(Chats.encode(c).toString())
+    private fun texts(root: File) = old(root).listFiles()!!.filter { it.extension == "json" }.associate { it.name to it.readText() }
+
+    /** Killed at any moment, as far as its files are concerned: they're copied while it goes on. */
+    @Test fun itGoesOnFromWhereverItWasKilled() {
+        val chats = List(25) { Made.chat(Random(it), "c$it") }
+        for (seed in 0 until 12) {
+            val r = Random(seed)
+            var root = folder()
+            chats.forEach { write(root, it) }
+            val files = texts(root)
+            repeat(4) {
+                val db = db(root)
+                val at = r.nextInt(8)
+                var n = 0
+                val next = folder()
+                // In its thread and so between two chats, or in the middle of one, from outside.
+                fun copy() = root.copyRecursively(next, overwrite = true)
+                if (r.nextBoolean()) { runCatching { db.import { if (n++ == at) { copy(); error("killed") } } }; if (n <= at) copy() }
+                else { val t = thread { db.import {} }; Thread.sleep(r.nextLong(30)); crash(root, next); t.join() }
+                root = next
+            }
+            val db = db(root)
+            db.import {}
+            for (c in chats) assertEquals(c, db.read(c.id))
+            assertEquals(chats.size, db.heads().size)
+            assertTrue(db.unread.isEmpty())
+            assertEquals(files, texts(root)) // as they were
+            assertEquals("a kill is no damage", emptyList<String>(), db.aside)
+            sound(db)
+            db.import { error("again") }
+        }
+    }
+
+    /** What a kill leaves: the log as far as it got, perhaps in the middle of a page. The database file changes only when the log is folded into it, which this keeps out of. */
+    private fun crash(from: File, to: File) {
+        old(from).copyRecursively(old(to), overwrite = true)
+        for (i in 0 until 200) {
+            val main = File(from, "helm.db")
+            if (!main.exists()) return
+            val before = main.lastModified() to main.length()
+            val wal = File(from, "helm.db-wal").takeIf { it.exists() }?.readBytes()
+            val all = main.readBytes()
+            if (before != main.lastModified() to main.length()) continue
+            // A kill can't leave a log that's half from before it was begun anew and half from after, as reading it slowly can.
+            if (wal != null && !File(from, "helm.db-wal").readBytes().copyOf(wal.size).contentEquals(wal)) continue
+            File(to, "helm.db").writeBytes(all)
+            if (wal != null) File(to, "helm.db-wal").writeBytes(wal.copyOf(maxOf(0, wal.size - (i * 37 + 11) % 5000)))
+            return
+        }
+    }
+
+    @Test fun oneThatWontParseIsKeptAndStopsNothing() {
+        val root = folder()
+        write(root, Made.chat(Random(1), "a")); write(root, Made.chat(Random(2), "b"))
+        File(old(root), "bad.json").writeText("{\"id\":\"bad\",\"entries\":[{")
+        File(old(root), "worse.json").writeText(Chats.encode(Made.chat(Random(4), "worse", 4)).toString().replace(Regex("OWNER|SAY|TOOL|THINKING|PROBLEM"), "NEW"))
+        val db = db(root)
+        db.import {}
+        assertEquals(setOf("a", "b"), db.heads().map { it.id }.toSet())
+        assertEquals(setOf("bad.json", "worse.json"), db.unread)
+        age(db); db.import {}
+        assertEquals(setOf("bad.json", "worse.json"), texts(root).keys)
+        // The other phone's copy of it can be deleted, and then the file goes too.
+        db.write(null, Chat("bad", "")); db.delete("bad")
+        assertEquals(setOf("worse.json"), db.unread); assertEquals(setOf("worse.json"), texts(root).keys)
+    }
+
+    /** As many days on which Helm was started. */
+    private fun age(db: ChatDb, days: Int = 15) = repeat(days) { clock(db, -DAY); db.import {} }
+    private fun clock(db: ChatDb, ms: Long) = db.on { SQLiteDatabase.openDatabase(db.file.path, null, 0).use { it.execSQL("update imports set at = at + $ms") } }
+
+    @Test fun theOldFilesGoAfterTwoWeeksOfUseAndThePicturesStay() {
+        val root = folder()
+        val c = Made.chat(Random(1), "a"); write(root, c)
+        File(old(root), "att-x").writeText("x")
+        val db = db(root)
+        db.import {}; db.import {}
+        age(db, 12)
+        clock(db, -3000 * DAY); db.import {} // it was wrong, and is set right
+        assertEquals(setOf("a.json", "att-x"), old(root).list()!!.toSet())
+        clock(db, 3000 * DAY); db.import {}
+        assertEquals(setOf("att-x"), old(root).list()!!.toSet())
+        assertEquals(c, db.read("a"))
+    }
+
+    @Test fun oneWantedBeforeItsTurnIsBroughtOverThen() {
+        val root = folder()
+        val c = Made.chat(Random(1), "a", 5); write(root, c)
+        val store = Store(db(root))
+        assertEquals(c, store.chat("a"))
+    }
+
+    @Test fun aDeletedOneNeverComesBack() {
+        val root = folder()
+        val chats = List(6) { Made.chat(Random(it), "c$it") }.onEach { write(root, it) }
+        val db = db(root)
+        // While it's under way: one that's over, and one still to come.
+        var n = 0
+        runCatching { db.import { if (n++ == 2) error("stop") } }
+        val over = db.heads().first().id
+        val toCome = chats.first { c -> db.heads().none { it.id == c.id } }.id
+        db.delete(over); db.delete(toCome)
+        assertFalse(File(old(root), "$over.json").exists() || File(old(root), "$toCome.json").exists())
+        db.import {}
+        assertEquals(chats.map { it.id }.toSet() - over - toCome, db.heads().map { it.id }.toSet())
+        // After it. Then the database is lost, and it's all brought over again.
+        val later = db.heads().first().id
+        db.delete(later)
+        db.close()
+        for (f in root.listFiles()!!) if (f.name.startsWith("helm.db")) f.delete()
+        val again = db(root); again.import {}
+        assertEquals(chats.map { it.id }.toSet() - over - toCome - later, again.heads().map { it.id }.toSet())
+    }
+
+    // ---- an older Helm, for a while ----
+
+    @Test fun whatAnOlderHelmDidMeanwhileIsPutWithWhatsHere() {
+        for (seed in 0 until 40) {
+            val r = Random(seed)
+            val root = folder()
+            val a = Made.chat(r, "a", 8); write(root, a)
+            var db = db(root); db.import {}
+            var here = db.read("a")!!
+            repeat(3) { here = here.with(Made.entry(r, here.leaf, r.nextLong(1L shl 41))) }
+            db.write(db.read("a"), here)
+            db.close()
+            var there = a
+            repeat(3) { there = there.with(Made.entry(r, there.leaf, r.nextLong(1L shl 41))) }
+            write(root, there)
+            val new = Made.chat(r, "z"); write(root, new)
+            db = db(root); db.import {}
+            assertEquals(setOf("a", "z"), db.heads().map { it.id }.toSet())
+            assertEquals(new, db.read("z"))
+            val now = db.read("a")!!
+            fun Chat.said() = entries.map { it.copy(seq = 0) }.toSet()
+            assertEquals(here.said() + there.said(), now.said())
+            for (e in here.entries) assertEquals("its number changed", e.seq, now.entry(e.id)!!.seq)
+            assertEquals(now.entries.size, now.entries.map { it.seq }.toSet().size)
+            assertEquals(if (there.updatedAt > here.updatedAt) there.leaf else here.leaf, now.leaf)
+            sound(db)
+            // Nothing more to do, and later their files go like any other.
+            db.import { error("again") }
+            age(db, 13); assertEquals(setOf("a.json", "z.json"), texts(root).keys)
+            age(db, 1); assertEquals(emptySet<String>(), texts(root).keys)
+            db.close()
+        }
+    }
+
+    @Test fun oneThatCouldntBeReadOnceIsTriedAgain() {
+        val root = folder()
+        val c = Made.chat(Random(1), "a"); write(root, c)
+        val f = File(old(root), "a.json"); f.setReadable(false)
+        assumeFalse(f.canRead())
+        var db = db(root); db.import {}
+        assertEquals(setOf("a.json"), db.unread); assertTrue(db.unsure)
+        db.close(); f.setReadable(true)
+        db = db(root); db.import {}
+        assertEquals(emptySet<String>(), db.unread); assertFalse(db.unsure)
+        assertEquals(c, db.read("a"))
+    }
+
+    // ---- damage ----
+
+    /** Writes over whole pages of the database, those that have [what] in them. */
+    private fun damage(f: File, what: String): Int {
+        SQLiteDatabase.openDatabase(f.path, null, 0).use { d -> d.rawQuery("pragma wal_checkpoint(truncate)", null).use { it.moveToFirst() } }
+        var n = 0
+        RandomAccessFile(f, "rw").use { r ->
+            val page = ByteArray(4096)
+            for (i in 1 until r.length() / 4096) {
+                r.seek(i * 4096); r.readFully(page)
+                if (what.toByteArray().toList() !in page.toList().windowed(what.length)) continue
+                r.seek(i * 4096); r.write(ByteArray(4096) { (it * 31 + 7).toByte() }); n++
+            }
+        }
+        return n
+    }
+
+    private fun words(id: String) = (0 until 60).fold(Chat(id, "about $id", updatedAt = 5)) { c, i -> c.with(Entry("$i", c.leaf, Entry.Kind.OWNER, "$id-words ".repeat(300), at = i.toLong())) }
+
+    @Test fun oneUnreadableChatLeavesTheRest() {
+        val root = folder()
+        val chats = listOf("aaaa", "bbbb", "cccc").map(::words)
+        var db = db(root); chats.forEach { db.write(null, it) }; db.close()
+        SQLiteDatabase.openDatabase(File(root, "helm.db").path, null, 0).use { it.execSQL("update entries set kind = 'NEWS' where chat_id = 'bbbb' and seq = 9") } // from a newer Helm
+        db = db(root); db.import {}
+        val store = Store(db); store.found { db.heads() }
+        assertEquals(3, store.list.value!!.size)
+        assertNull(store.chat("bbbb")); assertNull(db.skeleton("bbbb"))
+        assertEquals(setOf("bbbb"), db.lost.value); assertTrue(db.unsure)
+        assertEquals(chats[0], store.chat("aaaa"))
+        // Nothing takes its place: not a message, nor what the other phone has of it.
+        store.add(Chat("bbbb", "")); store.edit("bbbb") { it.copy(title = "x") }
+        assertEquals("about bbbb", one(db, "select title from chats where id = 'bbbb'"))
+        store.edit("aaaa") { it.with(Entry("new", it.leaf, Entry.Kind.SAY, "more")) }; db.on {}
+        assertEquals(61, db.read("aaaa")!!.entries.size); assertNull(store.problem.value)
+        store.delete("bbbb"); db.on {}
+    }
+
+    /** What can't be read stays in the damaged file, all else goes on in a new one, and what's saved then is there. */
+    @Test fun aWriteThatMeetsDamageGetsANewDatabase() {
+        val root = folder()
+        val chats = listOf("aaaa", "bbbb", "cccc").map(::words)
+        write(root, chats[2]) // its old file is still there
+        var db = db(root); db.import {}; chats.take(2).forEach { db.write(null, it) }
+        Store(db).run { chat("aaaa"); printed("aaaa", "3", "all of it") }; db.on {}; db.close()
+        // The words' index, which every save goes through, and two chats.
+        val f = File(root, "helm.db")
+        assertTrue(damage(f, "bbbb-words") > 0); assertTrue(damage(f, "cccc-words") > 0)
+        val roots = SQLiteDatabase.openDatabase(f.path, null, SQLiteDatabase.OPEN_READONLY).use { d -> d.rawQuery("select rootpage from sqlite_master where name in ('entries_fts_segdir', 'entries_fts_docsize')", null).use { c -> List(c.count) { c.moveToNext(); c.getLong(0) } } }
+        RandomAccessFile(f, "rw").use { r -> for (p in roots) { r.seek((p - 1) * 4096); r.write(ByteArray(4096) { 0x5a }) } }
+        db = db(root)
+        val store = Store(db); store.found { db.heads() }
+        store.edit("aaaa") { it.with(Entry("new", it.leaf, Entry.Kind.SAY, "more")) }; db.on {}
+        assertNull(store.problem.value)
+        assertEquals("new", db.read("aaaa")!!.leaf)
+        assertEquals("all of it", one(db, "select printed from entries where chat_id = 'aaaa' and id = '3'"))
+        assertEquals(1, db.aside.count { !it.endsWith("-wal") && !it.endsWith("-shm") })
+        sound(db)
+        val now = db.read("aaaa"); db.close()
+        db = db(root); db.import {}
+        assertEquals(now, db.read("aaaa")); assertEquals(chats[2].path.map { it.copy(seq = 0) }, db.read("cccc")!!.path.map { it.copy(seq = 0) })
+        assertTrue(db.read("bbbb")!!.path.single().standsIn)
+        assertTrue(db.unsure)
+    }
+
+    @Test fun withoutTheListWhatWasSaidIsStillThere() {
+        val root = folder()
+        val chats = listOf("aaaa", "bbbb", "cccc").map(::words)
+        var db = db(root); chats.forEach { db.write(null, it) }; db.close()
+        assertEquals(1, damage(File(root, "helm.db"), "about bbbb"))
+        db = db(root)
+        assertEquals(setOf("aaaa", "bbbb", "cccc"), db.heads().map { it.id }.toSet())
+        for (c in chats) assertEquals(c.path, db.read(c.id)!!.path)
+    }
+
+    @Test fun replacingADamagedOneCanBeCutShortAnywhere() {
+        // As it stood when the mended one was whole, with 0 to 3 of the old one's files put aside.
+        for (n in 0..3) {
+            val root = folder()
+            val mended = folder().let { r -> db(r).let { it.write(null, words("aaaa")); it.close() }; File(r, "helm.db") }.copyTo(File(root, "helm.db.mended"))
+            val stamp = mended.lastModified()
+            for ((i, end) in listOf("", "-wal", "-shm").withIndex()) File(root, if (i < n) "helm.db.damaged-$stamp$end" else "helm.db$end").writeText("damaged$end")
+            val db = db(root)
+            assertEquals(words("aaaa"), db.read("aaaa"))
+            assertEquals("damaged-wal", File(root, "helm.db.damaged-$stamp-wal").readText())
+            assertEquals(3, db.aside.size)
+        }
+    }
+
+    // ---- those open ----
+
+    @Test fun onlyAFewStayOpen() {
+        val db = db().apply { import {} }
+        val store = Store(db)
+        store.add(Chat("shown", "")); store.shown = "shown"; store.save("shown")
+        store.add(Chat("works", "")); store.begin(Run("works", 0, "")); store.save("works")
+        repeat(300) { store.add(Chat("c$it", "$it")); store.save("c$it") }
+        db.on {}
+        assertTrue("${store.open.value.size}", store.open.value.size <= 10)
+        assertTrue(store.open.value.keys.containsAll(listOf("shown", "works", "c299")))
+        assertEquals(302, store.list.value!!.size)
+        // Let go again and again while they're changed, nothing goes missing.
+        val threads = List(4) { t -> thread { repeat(200) { n -> store.edit("c${(n * 7 + t) % 40}") { c -> c.with(Entry("$t-$n", c.leaf, Entry.Kind.SAY, "x")) } } } }
+        threads.forEach { it.join() }; db.on {}
+        assertEquals(800, (0 until 40).sumOf { db.read("c$it")!!.entries.size })
+    }
+
+    @Test fun theNoticeGoesOnceItsSaved() {
+        val db = db().apply { import {} }
+        val store = Store(db)
+        store.add(Chat("a", "")); store.save("a"); db.on {}
+        outside(db, "create trigger full before insert on entries begin select raise(abort, 'full'); end")
+        store.edit("a") { it.with(Entry("x", null, Entry.Kind.SAY, "x")) }; db.on {}
+        assertTrue("full" in store.problem.value!!)
+        outside(db, "drop trigger full")
+        val end = System.currentTimeMillis() + 20_000
+        while (store.problem.value != null && System.currentTimeMillis() < end) Thread.sleep(50) // by itself
+        assertNull(store.problem.value)
+        assertEquals("x", db.read("a")!!.leaf)
+    }
+
+    private fun outside(db: ChatDb, sql: String) = db.on { SQLiteDatabase.openDatabase(db.file.path, null, 0).use { it.execSQL(sql) } }
+
+    @Test fun allThatWasPrintedStaysWhateverHappensToTheEntry() {
+        val db = db().apply { import {} }
+        val c = Chat("c", "").with(Entry("x", null, Entry.Kind.TOOL, tool = ToolRun("1", "js", "{}", state = ToolRun.State.RUNNING)))
+        val store = Store(db); store.add(c); store.save("c")
+        store.printed("c", "x", "all of it")
+        store.edit("c") { c -> c.update("x") { it.copy(tool = it.tool!!.copy(output = "ends", state = ToolRun.State.DONE)) } }
+        val b = store.chat("c")!!.branch("x"); store.branch("c", b); db.on {}
+        for (id in listOf("c", b.id)) assertEquals("all of it", one(db, "select printed from entries where chat_id = ?", id))
+        assertEquals("ends", db.read("c")!!.entries[0].tool!!.output)
+        sound(db)
+    }
+
+    // ---- what the other phone gets ----
+
+    @Test fun whatsSharedIsTheSameFromDisk() {
+        for (seed in 0 until 100) {
+            val db = db()
+            var c = Made.chat(Random(seed), size = if (seed % 10 == 0) 450 else 20)
+            db.write(null, c)
+            repeat(5) { val was = c; c = Made.change(Random(seed * 10 + it), c); db.write(was, c) }
+            assertEquals(Sync.shared(c), Sync.shared(db.skeleton(c.id)!!))
+            assertEquals(Before.shared(c), Sync.shared(db.skeleton(c.id)!!))
+            db.close()
+        }
+    }
+}
+
+private const val DAY = 24 * 3600_000L
+
+/** What a Helm from before the database sends, copied from it. The owner's other phone may still be one. */
+private object Before {
+    fun shared(c: Chat): String = JSONObject().put("title", c.title).put("updatedAt", c.updatedAt).put("leaf", c.leaf ?: "")
+        .put(
+            "entries",
+            JSONArray().apply {
+                for (e in c.entries.takeLast(400)) if (e.kind != Entry.Kind.THINKING || c.entries.any { it.parent == e.id }) {
+                    put(encode(e.copy(text = if (e.kind == Entry.Kind.THINKING) "" else e.text, carry = null, seen = "", tool = e.tool?.copy(output = "", pictures = emptyList()))))
+                }
+            },
+        ).toString()
+
+    private fun encode(e: Entry): JSONObject = JSONObject()
+        .put("id", e.id).put("parent", e.parent ?: "").put("kind", e.kind.name).put("text", e.text).put("turn", e.turn)
+        .put("model", e.model).put("at", e.at).put("seen", e.seen).put("carry", e.carry ?: "")
+        .apply {
+            if (e.files.isNotEmpty()) put("files", JSONArray().apply { for (f in e.files) put(f.encode()) })
+            e.tool?.let {
+                val stopped = it.state == ToolRun.State.STOPPED
+                put(
+                    "tool",
+                    JSONObject().put("callId", it.callId).put("name", it.name).put("args", it.args)
+                        .put("output", it.output.take(20_000)).put("pictures", JSONArray(it.pictures))
+                        .put("state", (if (stopped) ToolRun.State.DONE else it.state).name).apply { if (stopped) put("stopped", true) },
+                )
+            }
+        }
+}

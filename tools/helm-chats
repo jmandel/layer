@@ -3,7 +3,7 @@
 
   helm-chats                 lists them, newest first
   helm-chats show <n|id>     one as a transcript, with what each tool returned
-  helm-chats json <n|id>     the same, as stored
+  helm-chats json <n|id>     the same, as JSON
   helm-chats ask <text> [id] starts a chat, or goes on with one, and waits for the end
   helm-chats picture <id>    writes a picture it took to <id>.webp
 

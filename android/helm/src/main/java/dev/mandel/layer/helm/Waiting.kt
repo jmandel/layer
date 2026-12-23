@@ -129,7 +129,7 @@ internal fun Waiting(chatId: String, asks: List<Ask>, room: Dp, gutter: Dp, onEd
     var shown by remember(asks) { mutableStateOf(asks) }
     var removed by remember { mutableStateOf<Removed?>(null) }
     var late by remember { mutableStateOf(false) }
-    fun forget() { removed?.ask?.files?.forEach(agent.chats::delete); removed = null }
+    fun forget() { removed?.ask?.files?.forEach(agent::discard); removed = null }
     // If the chat has finished meanwhile, it's asked now, as it would have been.
     fun undo() { removed?.let { agent.send(chatId, it.ask.text, files = it.ask.files, how = it.ask.how, at = it.at) }; removed = null }
     LaunchedEffect(late) { if (late) { delay(UNDO_MS); late = false } }

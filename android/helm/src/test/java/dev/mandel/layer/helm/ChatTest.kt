@@ -14,7 +14,7 @@ class ChatTest {
             e("a1b", "q1", Entry.Kind.SAY, 5, turn = "t3"), // q1 answered again
             e("q1b", null, Entry.Kind.OWNER, 6), // q1 edited
         ), leaf = "a2", updatedAt = 6,
-    )
+    ).numbered()
 
     @Test fun showsOneBranchAndCountsTheOthers() {
         assertEquals(listOf("q1", "a1", "q2", "a2"), chat.path.map { it.id })
@@ -74,7 +74,10 @@ class ChatTest {
         assertTrue("ui.open" in Tools.offered(emptySet()).single().description)
         assertTrue("ui." !in Tools.offered(noScreens).single().description)
         assertTrue("browser" !in Tools.system("- g: x", emptyList(), "Pixel", off = noScreens))
-        assertTrue(Tools.offered(Tools.Group.entries.toSet()).isEmpty())
+        // Looking things up in this chat is always there.
+        val none = Tools.offered(Tools.Group.entries.toSet()).single().description
+        assertTrue("db(" in none && "this chat:" in none && "ui." !in none && "learn(" !in none)
+        assertTrue("earlier ones" in Tools.offered(noScreens).single().description)
         val c = chat.copy(off = noScreens)
         assertEquals(c, Chats.decode(Chats.encode(c)))
     }
@@ -96,7 +99,7 @@ class ChatTest {
         val told = Regex("(?<![.\\w])(ui\\.)?([a-z][A-Za-z]+)\\(").findAll(Tools.offered(emptySet()).single().description).map { it.groupValues[1] + it.groupValues[2] }.toSet()
         for (f in told) assertTrue(f, if (f.startsWith("ui.")) Regex("\\b${f.drop(3)}\\b[:,]").containsMatchIn(prelude) else "const $f =" in prelude || Regex("\\n    $f\\(").containsMatchIn(prelude))
         val calls = Regex("_op\\('(\\w+)'").findAll(prelude).map { it.groupValues[1] }.toSet()
-        assertEquals(setOf("apps", "guide", "lookAt"), calls - Tools.Group.entries.flatMap { it.calls }.toSet())
+        assertEquals(setOf("apps", "db", "guide", "lookAt"), calls - Tools.Group.entries.flatMap { it.calls }.toSet())
     }
 
     @Test fun whatsDescribedTakesWhatItsSaidTo() {

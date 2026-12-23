@@ -34,6 +34,16 @@ class JsSessionTest {
         assertFalse(js.halted)
     }
 
+    /** What the model gets is as it was before there was somewhere to keep the rest. */
+    @Test fun allThatsPrintedIsKeptAndTheModelGetsItsEnds() {
+        val all = (0 until 5000).joinToString("\n") { "line $it" }
+        val said = run("for (let i = 0; i < 5000; i++) print('line ' + i)")
+        assertEquals(all.take(9333) + "\n… ${all.length - 14000} characters left out …\n" + all.takeLast(4666), said)
+        assertEquals(all, js.whole())
+        run("print('x'.repeat(14000))"); assertEquals(null, js.whole())
+        run("print('x'.repeat(3000000))"); assertEquals(1_000_000, js.whole()!!.length)
+    }
+
     @Test fun haltingEndsAProgramThatCatchesEverything() {
         after = 3
         val said = run("keep.n = 0; for (;;) { try { sh('go'); keep.n++; print('did ' + keep.n) } catch (e) { print('caught ' + e) } finally { print('') } }")

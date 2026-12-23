@@ -14,13 +14,18 @@ object Tools {
         COMMANDS("Commands", "Settings, files, data and web pages", setOf("sh", "shs", "read", "write", "http")),
         LINUX("Linux", "Python, documents, media, code and a scriptable browser", setOf("linux", "copy")),
         SCREENS("App screens", "Opening and using apps on a hidden screen", setOf("open", "see", "nodes", "item", "again", "act", "tapAt", "point", "drag", "scale", "scroll", "keys", "key", "back", "look", "ocr")),
-        MEMORY("Memory", "Saving facts about you and new skills", setOf("learn", "note")),
+        MEMORY("Memory", "Saving facts about you and new skills, and looking in your other chats", setOf("learn", "note")),
     }
 
     private const val JS = """
 Runs a JavaScript program on the phone, and returns what it prints. It's how you do everything. Every function below finishes before the next line, so write plain code from top to bottom. Do as much in one program as you can be sure of: loop, branch, and check as you go. Stop and look when you can't tell what comes next. A failed call throws. What you store on keep is there in your next program; other variables aren't. Printed text over 14,000 characters is cut in the middle, so print what you need. Dates and numbers have no locale or time zone support: use sh("date") for that.
 
-print(...); sleep(seconds); apps("word") finds installed apps as "Name = package"; guide("name") returns a guide to read."""
+print(...); sleep(seconds); apps("word") finds installed apps as "Name = package"; guide("name") returns a guide to read.
+db("select ...", value, ...) looks things up in """
+
+    /** What db reads depends on MEMORY, but it's always there. */
+    private const val EVERY_CHAT = """this chat and all earlier ones: what was said, and everything programs printed. It returns rows as objects. guide("chat-history") has the tables and queries that work."""
+    private const val THIS_CHAT = """this chat: what was said, and everything programs printed. It returns rows as objects. guide("chat-history") has the tables and queries that work."""
 
     private const val COMMANDS = """
 
@@ -55,12 +60,9 @@ linux("bash script", seconds) runs as root in Debian: Python with pandas, ffmpeg
 Memory:
 learn("name", "text") keeps something you worked out as a guide: its first line says when to use it, then the steps and working code. note("fact") remembers a lasting fact about the owner, their people or this phone."""
 
-    private fun works(off: Set<Group>) = (Group.entries.toSet() - off).any { it != Group.MEMORY }
-
     /** [off] includes what this phone hasn't got. */
     fun offered(off: Set<Group>): List<ToolDef> {
-        if (!works(off)) return emptyList()
-        val about = JS + listOf(Group.COMMANDS to COMMANDS, Group.SCREENS to SCREENS, Group.LINUX to LINUX, Group.MEMORY to MEMORY).filter { it.first !in off }.joinToString("") { it.second }
+        val about = JS + (if (Group.MEMORY in off) THIS_CHAT else EVERY_CHAT) + listOf(Group.COMMANDS to COMMANDS, Group.SCREENS to SCREENS, Group.LINUX to LINUX, Group.MEMORY to MEMORY).filter { it.first !in off }.joinToString("") { it.second }
         fun p(type: String, about: String) = JSONObject().put("type", type).put("description", about)
         val parameters = JSONObject().put("type", "object")
             .put("properties", JSONObject()
@@ -91,9 +93,9 @@ learn("name", "text") keeps something you worked out as a guide: its first line 
      * do a particular one is in the guides, and installed apps are looked up.
      */
     fun system(skills: String, notes: List<String>, device: String, functions: String = "", off: Set<Group> = emptySet(), missing: Set<Group> = emptySet()): String {
-        val commands = Group.COMMANDS !in off
-        val screens = Group.SCREENS !in off
-        val linux = Group.LINUX !in off && Group.LINUX !in missing
+        val commands = Group.COMMANDS !in off + missing
+        val screens = Group.SCREENS !in off + missing
+        val linux = Group.LINUX !in off + missing
         val ways = listOfNotNull(
             if (commands) "The phone itself (settings, battery, storage, notifications, calendar, files), and anything to count or compare: sh." else null,
             if (commands && functions.isNotEmpty()) "Something in an app that has functions of its own ($functions): call them; the app-functions guide shows how." else null,

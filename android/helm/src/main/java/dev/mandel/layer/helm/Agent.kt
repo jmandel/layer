@@ -44,6 +44,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.update
@@ -89,15 +90,19 @@ internal fun printed(said: String, saw: String?, now: String) = saw != null && s
 class Agent(private val app: Context) {
     val chats = Chats(app)
     val skills = Skills(app)
-    private val sync = Sync(app, chats, skills)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val inference = LayerInference(app)
     val linux = Linux(app)
     private val prefs = app.getSharedPreferences("helm", Context.MODE_PRIVATE)
 
-    private val store = Store(chats::save)
+    private val store = Store(chats.db)
     /** Null until read from disk. */
-    val list: StateFlow<List<Chat>?> = store.list.asStateFlow()
+    val list: StateFlow<List<Head>?> = store.list.asStateFlow()
+    /** The chats in use, whole. */
+    val open: StateFlow<Map<String, Chat>> = store.open.asStateFlow()
+    /** What the owner should know about how their chats are kept. */
+    private val _trouble = MutableStateFlow<String?>(null)
+    val trouble: Flow<String?> = _trouble.combine(store.problem) { a, b -> b ?: a }
     val runs: StateFlow<Map<String, Run>> = store.runs.asStateFlow()
 
     private val _models = MutableStateFlow<List<ModelChoice>>(emptyList())
@@ -112,25 +117,74 @@ class Agent(private val app: Context) {
     /** Set when the Layer app is from before conversations with tools. */
     val needsLayerUpdate = MutableStateFlow(false)
 
-    val drafts = Drafts(File(app.filesDir, "drafts.json"), scope, gone = { id -> store.list.value?.none { it.id == id } == true }, delete = chats::delete)
+    val drafts = Drafts(File(app.filesDir, "drafts.json"), scope, gone = { !chats.db.unsure && store.absent(it) }, delete = ::discard)
     private val unread = Unread(File(app.filesDir, "unread.json"))
     private val history = History(chats, sees = { (it.accountId to it.modelId) !in blind }, linux = { linux.ready })
-    private val worker = Worker(scope, store, drafts, unread, OnPhone(), SystemClock::elapsedRealtime, chats::delete, began = { RunService.start(app) }, ended = { id ->
+    private val worker = Worker(scope, store, drafts, unread, OnPhone(), SystemClock::elapsedRealtime, ::discard, began = { RunService.start(app) }, ended = { id ->
         if (!guests.containsKey(id)) {
             RunService.finished(app, chat(id))
             syncNow()
         }
     })
 
+    private val sync: Sync = Sync(app, chats, store, skills, idle = { id, f -> worker.idle(id, go = false, f) }, drop = ::remove)
+
+    /** Every chat is in the list. Until then, one that isn't may only be yet to come. */
+    private val ready = CompletableDeferred<Unit>()
+
     init {
         scope.launch {
             val waiting = drafts.files + unread.files // before the chats, or one sent meanwhile would be in neither
-            val disk = chats.all()
-            chats.sweep(disk, waiting)
-            // One may have been started already, by a share or the power button.
-            store.list.update { mine -> mine.orEmpty() + disk.filter { d -> mine.orEmpty().none { it.id == d.id } } }
+            while (true) {
+                try {
+                    // One may have been started already, by a share or the power button.
+                    store.found { chats.db.heads() }
+                    chats.db.import { h -> store.found { listOf(h) } }
+                    break
+                } catch (e: Exception) {
+                    _trouble.value = "Helm can't read all your chats yet: ${e.message ?: e}"
+                    delay(30_000)
+                }
+            }
+            store.found { chats.db.heads() }
+            ready.complete(Unit)
+            val news = notRead() - prefs.getStringSet("told", emptySet()).orEmpty()
+            _trouble.value = when {
+                news.isEmpty() -> null
+                news.any { it in chats.db.aside } -> "Helm's chats were damaged. Those that could still be read are here, and the damaged file is kept."
+                news.size == 1 -> "One old chat couldn't be read. Its file is kept."
+                else -> "${news.size} old chats couldn't be read. Their files are kept."
+            }
+            chats.sweep(waiting)
             worker.recover()
+            if (chats.db.aside.isNotEmpty()) drafts.rescue(store::absent)
             drafts.prune()
+        }
+    }
+
+    private fun notRead(): Set<String> = chats.db.unread + chats.db.aside
+
+    /** The owner has read [trouble]. */
+    fun understood() {
+        _trouble.value = null
+        store.problem.value = null // it's back if it goes on
+        prefs.edit().putStringSet("told", notRead()).apply()
+    }
+
+    /** Has the chat on screen read from disk, for [open]. */
+    fun load(id: String?) {
+        store.shown = id
+        if (id != null) scope.launch { store.chat(id) }
+    }
+
+    /** Chats that can't be read. */
+    val lost: StateFlow<Set<String>> = chats.db.lost.asStateFlow()
+
+    /** Deletes a file that nobody will send now, unless something after all has it. */
+    fun discard(a: Attached) {
+        scope.launch {
+            ready.await()
+            if (a.key !in drafts.files + unread.files) chats.delete(store.unused(setOf(a.key)))
         }
     }
 
@@ -138,13 +192,9 @@ class Agent(private val app: Context) {
 
     /** Exchanges chats, notes and skills with the owner's other phone, through Layer. */
     fun syncNow() = scope.launch {
-        store.list.first { it != null }
+        ready.await()
         if (sync.run(store.runs.value.keys)) {
-            val disk = chats.all()
-            store.list.update { l ->
-                val live = l.orEmpty().filter { it.id in store.runs.value } // newer in memory
-                (live + disk.filter { d -> live.none { it.id == d.id } }).sortedByDescending { it.updatedAt }
-            }
+            store.sort()
             drafts.prune()
         }
         sync.describe()
@@ -214,13 +264,12 @@ class Agent(private val app: Context) {
      */
     fun send(chatId: String?, text: String, seen: String? = null, files: List<Attached> = emptyList(), how: How = How.NEXT, at: Int? = null): String {
         val id = chatId ?: newId()
+        if (chatId != null) chat(chatId) // so that nobody waits for the disk in there
         worker.say(id, Ask(newId(), text, files, how), seen.orEmpty(), at) {
-            if (chat(id) == null) {
-                val c = Chat(id, text.lineSequence().first().ifBlank { files.firstOrNull()?.name.orEmpty() }.take(60), model = _model.value, updatedAt = System.currentTimeMillis(), off = _off.value)
-                store.list.update { listOf(c) + it.orEmpty() }
-            }
+            if (chatId == null || chat(id) == null)
+                store.add(Chat(id, text.lineSequence().first().ifBlank { files.firstOrNull()?.name.orEmpty() }.take(60), model = _model.value, updatedAt = System.currentTimeMillis(), off = _off.value))
         }
-        store.list.update { l -> l?.sortedByDescending { it.updatedAt } }
+        store.sort()
         return id
     }
 
@@ -246,9 +295,7 @@ class Agent(private val app: Context) {
     /** Asks [entryId] differently, on a branch of its own. */
     fun rewrite(chatId: String, entryId: String, text: String) {
         val old = chat(chatId)?.entry(entryId) ?: return
-        worker.idle(chatId, go = true) {
-            store.edit(chatId) { it.with(Entry(parent = old.parent, kind = Entry.Kind.OWNER, text = text, seen = old.seen, files = old.files)) }
-        }
+        worker.rewrite(chatId, Entry(parent = old.parent, kind = Entry.Kind.OWNER, text = text, seen = old.seen, files = old.files))
     }
 
     /** Shows the branch through [entryId]. */
@@ -258,23 +305,29 @@ class Agent(private val app: Context) {
     fun branch(chatId: String, entryId: String): String? {
         val from = chat(chatId) ?: return null
         val c = from.branch(entryId)
-        store.list.update { listOf(c) + it.orEmpty() }
-        chats.save(c)
+        store.branch(chatId, c)
         if (from.entries.any { it.tool?.name == "linux" }) scope.launch { linux.copy(chatId, c.id) }
         return c.id
     }
 
     fun delete(id: String) {
         stop(id)
-        val c = chat(id)
         store.list.update { l -> l?.filter { it.id != id } }
         drafts.drop(id)
         scope.launch {
-            c?.let { chats.delete(it, store.list.value.orEmpty()) }
+            val c = chat(id)
             sync.deleted(Sync.CHAT, id)
+            remove(id)
             if (c?.entries?.any { it.tool?.name == "linux" } == true) linux.drop(id)
             syncNow()
         }
+    }
+
+    private fun remove(id: String) {
+        val files = store.delete(id)
+        unread.forget(id)
+        // One that hasn't been brought over yet may share them.
+        scope.launch { ready.await(); chats.delete(files) }
     }
 
     fun stop(id: String) = worker.stop(id)
@@ -316,9 +369,9 @@ class Agent(private val app: Context) {
             if (server != null) handOver(id, server)
             val chat = store.chat(id)!!
             val model = chat.model
-            val system = system(id) + (if (model.onPhone) Tools.SMALL_MODEL else "") + if (server == null) "\n\nPhone control is off right now, so you have no tools. If the goal needs the phone, say that control needs starting." else ""
+            val system = system(id, phone = server != null) + (if (model.onPhone) Tools.SMALL_MODEL else "") + if (server == null) "\n\nPhone control is off right now, so you can't use the phone. If the goal needs it, say that control needs starting." else ""
             val (messages, pictures) = history.of(chat)
-            val asked = Conversation(system, messages + listOfNotNull(nudge?.let { ChatMessage.User(it) }), if (server != null) Tools.offered(without(id)) else emptyList())
+            val asked = Conversation(system, messages + listOfNotNull(nudge?.let { ChatMessage.User(it) }), Tools.offered(without(id) + if (server == null) NEED_PHONE else emptySet()))
             val request = InferenceRequest(
                 target = model.modelId?.let { Target.Model(model.accountId.orEmpty(), it) } ?: Target.TierTarget(Tier.SMART_CLOUD),
                 parts = listOf(textPart(asked.encode())) + pictures.mapNotNull { chats.picture(it)?.let(::imagePart) },
@@ -337,7 +390,7 @@ class Agent(private val app: Context) {
         /** Leaves the app behind as if the owner had used it and switched away. */
         override suspend fun leave(id: String, leaf: String?) {
             guests[id]?.work?.cancel()
-            desks.remove(id)?.let { d -> scope.launch { d.session.close() } }
+            desks.remove(id)?.let { d -> scope.launch { d.close(); if (desks.isEmpty()) lookup.rest() } }
             val server = servers.remove(id)
             val screen = store.run(id)?.screen ?: return
             if (server == null) return
@@ -350,12 +403,13 @@ class Agent(private val app: Context) {
         }
 
         override suspend fun perform(id: String, call: Entry): String = try {
-            servers[id]?.let { program(id, call, it) } ?: "error: phone control is off"
+            program(id, call, servers[id])
         } finally { keepWholes(id) }
 
         override suspend fun cut(id: String): String {
             val desk = desks.remove(id) ?: return ""
-            desk.session.close()
+            desk.close()
+            desk.session.whole()?.let { store.printed(id, desk.entry, it) }
             return Told.cutOff(desk.doing, desk.did, desk.session.said())
         }
 
@@ -377,13 +431,13 @@ class Agent(private val app: Context) {
         functionsAt = SystemClock.elapsedRealtime()
     }
 
-    private fun system(id: String) = Tools.system(
+    private fun system(id: String, phone: Boolean = true) = Tools.system(
         skills = skills.index(if (Tools.Group.LINUX in without(id)) setOf("linux") else emptySet()),
         notes = chats.notes(),
         device = "${Build.MODEL}, Android ${Build.VERSION.RELEASE}",
         functions = functions,
         off = chat(id)?.off.orEmpty(),
-        missing = missing(),
+        missing = missing() + if (phone) emptySet() else NEED_PHONE,
     )
 
     // ---- guests ----
@@ -406,7 +460,7 @@ class Agent(private val app: Context) {
         findFunctions(server)
         val id = newId()
         val c = Chat(id, text.lineSequence().first().take(60), model = ModelChoice(name), updatedAt = System.currentTimeMillis(), off = off)
-        store.list.update { listOf(c) + it.orEmpty() }
+        store.add(c)
         store.edit(id) { it.with(Entry(parent = null, kind = Entry.Kind.OWNER, text = text)) }
         val g = Guest()
         guests[id] = g
@@ -431,7 +485,7 @@ class Agent(private val app: Context) {
             val made = List(calls.length()) { i ->
                 val (name, args) = calls.getJSONArray(i).let { it.getString(0) to it.getJSONObject(1).toString() }
                 Entry(parent = store.chat(id)?.leaf, kind = Entry.Kind.TOOL, turn = turn, model = store.chat(id)?.model?.label.orEmpty(), tool = ToolRun(newId(), name, args))
-                    .also { e -> store.edit(id, save = false) { it.with(e) } }
+                    .also { e -> store.edit(id) { it.with(e) } }
             }
             val a = Asked(made)
             val said = try { g.work.send(a); a.said.await() } catch (e: CancellationException) { null } catch (e: IllegalStateException) { null }
@@ -495,7 +549,7 @@ class Agent(private val app: Context) {
     // ---- tools ----
 
     /** Where a chat's programs run, and what the one running now has done to the screen. */
-    private class Desk(val session: JsSession) {
+    private class Desk(val session: JsSession, /** What db reads where the chat's memory is off. */ val one: Lookup.One) {
         var entry = ""
         var usedScreen = false
         /** The screen as the program last read it, if it did nothing since. */
@@ -507,6 +561,8 @@ class Agent(private val app: Context) {
         val wholes = java.util.concurrent.ConcurrentLinkedQueue<Whole>()
         /** What they're read from, which can go after that. */
         val fetched = java.util.concurrent.ConcurrentLinkedQueue<File>()
+
+        suspend fun close() { session.close(); one.close() }
     }
 
     /** [read] gives picture [id] at its full size, if that's more than [than]. */
@@ -528,11 +584,11 @@ class Agent(private val app: Context) {
 
     private val desks = java.util.concurrent.ConcurrentHashMap<String, Desk>()
 
-    private suspend fun program(id: String, e: Entry, server: IHelmServer): String {
+    private suspend fun program(id: String, e: Entry, server: IHelmServer?): String {
         val t = e.tool!!
         if (t.name != "js") return "error: there's no tool called ${t.name}; use js"
         val a = runCatching { JSONObject(t.args.ifBlank { "{}" }) }.getOrElse { return "error: the arguments weren't valid JSON" }
-        val desk = desks.getOrPut(id) { Desk(JsSession({ app.assets.open("prelude.js").bufferedReader().use { it.readText() } }, nap = { worker.nap(id, it) }) { what, args -> call(id, server, what, args) }) }
+        val desk = desks.getOrPut(id) { Desk(JsSession({ app.assets.open("prelude.js").bufferedReader().use { it.readText() } + "\ndb.chat = ${JSONObject.quote(id)};" }, nap = { worker.nap(id, it) }) { what, args -> call(id, server, what, args) }, Lookup.One(chats.db, id, File(lookups, "$id.db"))) }
         desk.entry = e.id
         desk.usedScreen = false
         desk.saw = null
@@ -541,9 +597,10 @@ class Agent(private val app: Context) {
         val ran = desk.session.run(a.optString("code"), a.optInt("seconds", 120).coerceIn(1, 3600) * 1000L) { printed ->
             store.tool(id, e.id) { it.copy(output = printed.takeLast(LIVE_TAIL)) }
         }
+        desk.session.whole()?.let { store.printed(id, e.id, it) }
         val said = if (desk.session.halted) (Told.halted(desk.did) + "\n" + ran).trim() else ran
-        val screen = store.run(id)?.screen?.takeIf { desk.usedScreen } ?: return said.ifEmpty { "(It printed nothing.)" }
-        val now = server.see(screen)
+        val screen = store.run(id)?.screen?.takeIf { desk.usedScreen && server != null } ?: return said.ifEmpty { "(It printed nothing.)" }
+        val now = server!!.see(screen)
         // A picture is the only way to know a screen without words, so one may be shown; the rest only say whether anything changed.
         val wordless = server.wordless(screen)
         val whole = if (wordless) server.picture(screen, 10_000) else null
@@ -560,7 +617,7 @@ class Agent(private val app: Context) {
     }
 
     /** One call from a chat's program (assets/prelude.js). */
-    private suspend fun call(id: String, server: IHelmServer, what: String, a: JSONObject): String {
+    private suspend fun call(id: String, server: IHelmServer?, what: String, a: JSONObject): String {
         worker.check(id)
         chat(id)?.off?.firstOrNull { what in it.calls }?.let { return "error: the owner turned off ${it.label.lowercase()} for this chat" }
         val desk = desks.getValue(id)
@@ -570,12 +627,36 @@ class Agent(private val app: Context) {
             desk.usedScreen = true
             if (what !in setOf("nodes", "item", "again", "look", "ocr", "scale")) desk.saw = null
         }
-        val step = Told.step(what, a) ?: return act(id, server, desk, what, a)
+        suspend fun act() = if (what in NO_PHONE) act(id, desk, what, a) else if (server == null) "error: phone control is off" else act(id, server, desk, what, a)
+        val step = Told.step(what, a) ?: return act()
         desk.doing = step
-        val r = try { act(id, server, desk, what, a) } catch (e: CancellationException) { throw e } catch (e: Exception) { desk.doing = null; throw e }
+        val r = try { act() } catch (e: CancellationException) { throw e } catch (e: Exception) { desk.doing = null; throw e }
         if (!r.startsWith("error: ")) desk.did = step
         desk.doing = null
         return r
+    }
+
+    /** Those of [NO_PHONE]. */
+    private suspend fun act(id: String, desk: Desk, what: String, a: JSONObject): String = when (what) {
+        "http" -> http(a)
+        "apps" -> Apps.find(app, a.optString("query")).joinToString("\n")
+        "guide" -> skills.read(a.optString("name")) ?: "error: there's no guide called ${a.optString("name")}"
+        "learn" -> skills.save(a.optString("name"), a.optString("text")).let { if (it == "saved") "" else it }
+        "note" -> { chats.addNote(a.optString("text")); "" }
+        "db" -> {
+            val c = chat(id) ?: return "error: this chat was deleted"
+            val file = withContext(Dispatchers.IO) {
+                chats.db.on { /* what was just said and done is on its way there */ }
+                if (Tools.Group.MEMORY in c.off) desk.one.fresh() else chats.db.file
+            }
+            lookup.ask(file, a.optString("sql"), a.optJSONArray("params") ?: JSONArray())
+        }
+        "linux" -> {
+            handOverToLinux(id)
+            val limit = a.optInt("seconds", 60).coerceIn(1, 3600)
+            stream(linux.run(id, a.optString("command"), limit), limit)
+        }
+        else -> "error: there's no $what"
     }
 
     private suspend fun act(id: String, server: IHelmServer, desk: Desk, what: String, a: JSONObject): String {
@@ -597,16 +678,6 @@ class Agent(private val app: Context) {
                     if (r == "ok" && path.startsWith("/sdcard/")) index(server, path)
                     ok(r)
                 } finally { f.delete() }
-            }
-            "http" -> http(a)
-            "apps" -> Apps.find(app, a.optString("query")).joinToString("\n")
-            "guide" -> skills.read(a.optString("name")) ?: "error: there's no guide called ${a.optString("name")}"
-            "learn" -> skills.save(a.optString("name"), a.optString("text")).let { if (it == "saved") "" else it }
-            "note" -> { chats.addNote(a.optString("text")); "" }
-            "linux" -> {
-                handOverToLinux(id)
-                val limit = a.optInt("seconds", 60).coerceIn(1, 3600)
-                stream(linux.run(id, a.optString("command"), limit), limit)
             }
             "copy" -> copyFile(id, server, a.optString("from").trim(), a.optString("to").trim())
             "lookAt" -> {
@@ -664,6 +735,10 @@ class Agent(private val app: Context) {
             }
         }
     }
+
+    private val lookup = Lookup(app)
+    /** The chats that db reads alone. Not in the cache, which Android may clear at any moment. Whatever is there now was left when Helm was killed. */
+    private val lookups = File(app.noBackupFilesDir, "lookup").apply { deleteRecursively() }
 
     private val sight = Sight()
 
@@ -888,6 +963,9 @@ class Agent(private val app: Context) {
 
     companion object {
         const val STOPPED = Worker.STOPPED
+        /** Calls that work without phone control, and the tools that don't. */
+        private val NO_PHONE = setOf("http", "apps", "guide", "learn", "note", "db", "linux")
+        private val NEED_PHONE = setOf(Tools.Group.COMMANDS, Tools.Group.SCREENS)
         private const val OVER = "this chat is over: the owner stopped it"
         private const val BROWSER = "com.chrome.canary" // signed in only where the owner chose to
         private const val LIVE_TAIL = 2_000

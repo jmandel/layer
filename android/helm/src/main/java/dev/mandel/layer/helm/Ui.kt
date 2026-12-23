@@ -147,6 +147,8 @@ fun HelmUi(host: Host, posture: Posture, chatId: String?, onChat: (String?) -> U
     val agent = LocalContext.current.agent
     val runs by agent.runs.collectAsState()
     val list by agent.list.collectAsState()
+    val open by agent.open.collectAsState()
+    val lost by agent.lost.collectAsState()
     var grown by remember { mutableStateOf<Grown?>(null) }
     var knows by rememberSaveable { mutableStateOf(false) }
     var viewing by remember(chatId) { mutableStateOf<Viewing?>(null) }
@@ -161,7 +163,8 @@ fun HelmUi(host: Host, posture: Posture, chatId: String?, onChat: (String?) -> U
         val split = wide || posture.tabletop
         val window = maxWidth
         val gutter = if (wide) 24.dp else screenGutter(maxWidth)
-        val chat = chatId?.let { id -> list?.firstOrNull { it.id == id } }
+        val chat = chatId?.let { open[it] }
+        LaunchedEffect(chatId, list == null) { agent.load(chatId) }
 
         LaunchedEffect(opened, runs) {
             val run = runs.values.firstOrNull { it.screen != null && it.screen == opened } ?: return@LaunchedEffect
@@ -179,6 +182,8 @@ fun HelmUi(host: Host, posture: Posture, chatId: String?, onChat: (String?) -> U
                     BackHandler { onChat(null) }
                     ChatPane(host, chat, runs[chat.id], gutter, m, showLive = !split, { onChat(null) }, { onChat(it) }, { viewing = it }) { grown = Grown(chat.id, it) }
                 }
+                // It's still being read, or can't be.
+                chatId != null && list?.any { it.id == chatId } == true -> { BackHandler { onChat(null) }; Unread(chatId in lost, gutter, m) { onChat(null) } }
                 knows -> {
                     BackHandler { knows = false }
                     Knows(gutter, m) { knows = false }
@@ -216,7 +221,7 @@ fun HelmUi(host: Host, posture: Posture, chatId: String?, onChat: (String?) -> U
 
 /** What Helm is doing, large and live: this chat's screen, or every running job's when no chat is open. */
 @Composable
-private fun Stage(chat: Chat?, list: List<Chat>?, runs: Map<String, Run>, host: Host, onChat: (String) -> Unit, modifier: Modifier) {
+private fun Stage(chat: Chat?, list: List<Head>?, runs: Map<String, Run>, host: Host, onChat: (String) -> Unit, modifier: Modifier) {
     val agent = LocalContext.current.agent
     BoxWithConstraints(modifier.padding(8.dp), contentAlignment = Alignment.Center) {
         val room = Shape.filling(maxWidth.value, (maxHeight - CAPTION).value)
@@ -262,7 +267,7 @@ private fun Caption(text: String) = Text(
 )
 
 @Composable
-private fun Wall(live: List<Run>, list: List<Chat>, alone: Boolean, onChat: (String) -> Unit) = BoxWithConstraints(Modifier.fillMaxSize()) {
+private fun Wall(live: List<Run>, list: List<Head>, alone: Boolean, onChat: (String) -> Unit) = BoxWithConstraints(Modifier.fillMaxSize()) {
     // As many columns as show the screens largest.
     val n = live.size
     val columns = (1..n).maxByOrNull { c ->
@@ -322,7 +327,7 @@ private fun rememberPicture(chat: Chat): ImageBitmap? {
 
 @Composable
 private fun Home(
-    host: Host, list: List<Chat>?, runs: Map<String, Run>, gutter: Dp, modifier: Modifier, live: Boolean,
+    host: Host, list: List<Head>?, runs: Map<String, Run>, gutter: Dp, modifier: Modifier, live: Boolean,
     onChat: (String) -> Unit, onGrow: (String, Rect) -> Unit, onKnows: () -> Unit,
 ) {
     val agent = LocalContext.current.agent
@@ -330,6 +335,7 @@ private fun Home(
     val shell by LayerShell.state.collectAsState()
     val needsModel by agent.needsModelAccess.collectAsState()
     val needsUpdate by agent.needsLayerUpdate.collectAsState()
+    val trouble by agent.trouble.collectAsState(null)
     Column(modifier.statusBarsPadding().navigationBarsPadding().imePadding()) {
         LayerTopBar("Helm", gutter, trailing = { Menu(host, connected != null, onKnows) })
         val working = list.orEmpty().filter { it.id in runs }
@@ -348,6 +354,7 @@ private fun Home(
                     host.startControl,
                 )
             }
+            trouble?.let { t -> item("trouble") { Notice(t, "OK", agent::understood) } }
             if (working.isNotEmpty()) {
                 item("working") { SectionTitle("Working", Modifier.padding(top = 8.dp, bottom = 4.dp)) }
                 items(working, key = { "w" + it.id }) { c -> WorkingRow(c, runs.getValue(c.id), live, { onChat(c.id) }) { onGrow(c.id, it) } }
@@ -402,7 +409,7 @@ private fun Notice(text: String, action: String?, onClick: () -> Unit) = Row(
 }
 
 @Composable
-private fun WorkingRow(c: Chat, run: Run, live: Boolean, onClick: () -> Unit, onGrow: (Rect) -> Unit) = Row(
+private fun WorkingRow(c: Head, run: Run, live: Boolean, onClick: () -> Unit, onGrow: (Rect) -> Unit) = Row(
     Modifier.fillMaxWidth().clickable(onClick = onClick).padding(vertical = 8.dp),
     verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp),
 ) {
@@ -414,7 +421,7 @@ private fun WorkingRow(c: Chat, run: Run, live: Boolean, onClick: () -> Unit, on
 }
 
 @Composable
-private fun DoneRow(c: Chat, onClick: () -> Unit) = Column(
+private fun DoneRow(c: Head, onClick: () -> Unit) = Column(
     Modifier.fillMaxWidth().heightIn(min = 64.dp).clickable(onClick = onClick).padding(vertical = 10.dp),
     verticalArrangement = Arrangement.Center,
 ) {
@@ -458,6 +465,14 @@ private fun KnownRow(title: String, about: String?, onDelete: (() -> Unit)?) = R
 }
 
 // ---- a chat ----
+
+/** In place of a chat that isn't open. */
+@Composable
+private fun Unread(lost: Boolean, gutter: Dp, modifier: Modifier, onBack: () -> Unit) = Column(modifier.statusBarsPadding()) {
+    if (!lost) return@Column
+    LayerTopBar("", gutter, leadingIcon = LayerIcons.Back, leadingDescription = "Back", onLeadingClick = onBack)
+    Text("This chat can't be read. Its part of Helm's file may be damaged. Your other chats still work.", Modifier.padding(horizontal = gutter), style = MaterialTheme.typography.bodyLarge)
+}
 
 @Composable
 private fun ChatPane(

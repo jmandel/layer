@@ -55,7 +55,7 @@ import java.util.concurrent.TimeUnit;
  */
 @SuppressLint({"PrivateApi", "SoonBlockedPrivateApi", "BlockedPrivateApi"})
 public final class HelmServer extends IHelmServer.Stub {
-    public static final int VERSION = 17;
+    public static final int VERSION = 18;
     public static final int PORT = 28417;
     static final String PKG = "dev.mandel.layer.helm";
     static final String AUTHORITY = PKG + ".server";
@@ -1198,14 +1198,35 @@ public final class HelmServer extends IHelmServer.Stub {
     /** Finds a run's processes by the variable they inherit, so detached ones are caught too. */
     @Override public void stopRun(String run) {
         checkCaller();
-        byte[] want = ("HELM_RUN=" + run + "\0").getBytes(StandardCharsets.UTF_8);
         File[] procs = new File("/proc").listFiles((d, n) -> n.matches("\\d+"));
         if (procs == null) return;
         for (File d : procs) {
-            try (FileInputStream in = new FileInputStream(new File(d, "environ"))) {
-                String env = "\0" + new String(in.readAllBytes(), StandardCharsets.ISO_8859_1) + "\0";
-                if (env.contains("\0" + new String(want, StandardCharsets.ISO_8859_1))) android.os.Process.killProcess(Integer.parseInt(d.getName()));
-            } catch (Exception ignored) {} // not ours to read, or gone
+            int pid = Integer.parseInt(d.getName());
+            if (run.equals(runOf(pid))) android.os.Process.killProcess(pid);
+        }
+    }
+
+    /** Whether a run started this process, or one it comes from: it may have dropped the variable since. */
+    @Override public boolean fromRun(int pid) {
+        checkCaller();
+        for (int p = pid; p > 1 && p != android.os.Process.myPid(); p = parent(p)) if (runOf(p) != null) return true;
+        return false;
+    }
+
+    /** The run a process has in its variables, or null. */
+    private static String runOf(int pid) {
+        try (FileInputStream in = new FileInputStream("/proc/" + pid + "/environ")) {
+            for (String v : new String(in.readAllBytes(), StandardCharsets.UTF_8).split("\0")) if (v.startsWith("HELM_RUN=")) return v.substring(9);
+        } catch (Exception ignored) {} // not ours to read, or gone
+        return null;
+    }
+
+    private static int parent(int pid) {
+        try (FileInputStream in = new FileInputStream("/proc/" + pid + "/stat")) {
+            String s = new String(in.readAllBytes(), StandardCharsets.UTF_8);
+            return Integer.parseInt(s.substring(s.lastIndexOf(')') + 2).split(" ")[1]); // the name before it can hold anything
+        } catch (Exception e) {
+            return 0;
         }
     }
 

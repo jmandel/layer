@@ -21,6 +21,8 @@ const write = (path, text) => { _op('write', { path, text: _str(text) }); };
 const http = (url, more = {}) => _op('http', { url, ...more, body: more.body == null ? undefined : _str(more.body) });
 const apps = (query = '') => _op('apps', { query });
 const guide = name => _op('guide', { name });
+// Every row, as an object. What was left out is printed.
+const db = (sql, ...params) => { const r = JSON.parse(_op('db', { sql: String(sql), params: params.flat() })); if (r.note) print(r.note); return r.rows; };
 const learn = (name, text) => { _op('learn', { name, text }); };
 const note = text => { _op('note', { text }); };
 const linux = (command, seconds = 60) => _op('linux', { command, seconds });

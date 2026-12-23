@@ -64,6 +64,8 @@ dependencies {
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")
+    // Android's own database code and SQLite, on a desktop.
+    testImplementation("org.robolectric:robolectric:4.16")
     // The engine as built for a desktop, to run programs in tests.
     testRuntimeOnly("io.github.dokar3:quickjs-kt-jvm:1.1.4")
 }
