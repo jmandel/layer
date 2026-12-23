@@ -14,7 +14,10 @@ typealias LayerRecords = dev.mandel.layer.vault.LayerRecords
  * test: true (prototype: test data only).
  */
 class Vault(private val r: Records, private val crypto: PassCrypto, private val now: () -> Long = System::currentTimeMillis) {
-    data class Snapshot(val entries: List<Entry>, val access: Access)
+    data class Snapshot(val entries: List<Entry>, val access: Access) {
+        // Prepare complete browse sections with the local read, before publishing the snapshot.
+        internal val sections = folders(entries)
+    }
 
     val members = Membership(PassSpec, r, crypto, now)
 

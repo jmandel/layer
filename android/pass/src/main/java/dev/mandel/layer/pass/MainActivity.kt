@@ -1,9 +1,6 @@
 package dev.mandel.layer.pass
 
 import android.content.BroadcastReceiver
-import android.content.ClipData
-import android.content.ClipDescription
-import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -11,7 +8,6 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
-import android.os.PersistableBundle
 import android.view.MotionEvent
 import android.view.WindowManager
 import androidx.activity.compose.setContent
@@ -38,7 +34,7 @@ import java.util.concurrent.Executors
  * ([VaultController], android/vault), the same as Codes'.
  */
 class MainActivity : FragmentActivity(), PassHost {
-    private val io = Executors.newSingleThreadExecutor()
+    private val io get() = st.io
     private val main = Handler(Looper.getMainLooper())
     private lateinit var session: LayerSession
     val client by lazy { LayerClient(this) }
@@ -64,7 +60,12 @@ class MainActivity : FragmentActivity(), PassHost {
         var screen by mutableStateOf<Screen>(Screen.List)
         var message by mutableStateOf<String?>(null)
         var undo by mutableStateOf<Entry?>(null)
-        var revealed by mutableStateOf<Map<String, Body>>(emptyMap()) // decrypted bodies, cleared on lock
+        val memory = PassMemory()
+        val io = Executors.newSingleThreadExecutor()
+        override fun onCleared() {
+            memory.clear()
+            io.shutdown()
+        }
         var syncStatus by mutableStateOf<LayerClient.SyncStatus?>(null)
         val vault = VaultState(Session.unlocked)
     }
@@ -76,7 +77,7 @@ class MainActivity : FragmentActivity(), PassHost {
     override val unlocked: Boolean get() = st.vault.unlocked
     override var message: String? get() = st.message; set(v) { st.message = v }
     override var undo: Entry? get() = st.undo; set(v) { st.undo = v }
-    override var revealed: Map<String, Body> get() = st.revealed; set(v) { st.revealed = v }
+    override val memory get() = st.memory
     override var syncStatus: LayerClient.SyncStatus? get() = st.syncStatus; set(v) { st.syncStatus = v }
 
     private val screenOff = object : BroadcastReceiver() {
@@ -93,7 +94,10 @@ class MainActivity : FragmentActivity(), PassHost {
         access = VaultController(
             this, st.vault, vault.members, passIdentity(this), Session, PassTexts,
             background = ::background, post = { main.post(it) }, message = { m -> main.post { message = m } },
-            onLock = { revealed = emptyMap() },
+            onLock = {
+                memory.clear()
+                (screen as? Screen.Edit)?.let { screen = it.id?.let(Screen::View) ?: Screen.List }
+            },
         )
         // From the layer app's "Waiting for you": unlock, then that member's Allow dialog.
         if (savedInstanceState == null) access.allowFrom(intent)
@@ -112,11 +116,12 @@ class MainActivity : FragmentActivity(), PassHost {
         tick()
     }
 
-    /** Re-checks the unlock window every few seconds so the UI locks on time. */
+    /** Only this activity’s ticker is cancelled on recreation. Pending writes still reach the ViewModel. */
+    private val ticker = Runnable { tick() }
     private fun tick() {
         val now = Session.unlocked
         if (unlocked && !now) lock() else st.vault.unlocked = now
-        main.postDelayed(::tick, 5_000)
+        main.postDelayed(ticker, 1_000)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -141,33 +146,35 @@ class MainActivity : FragmentActivity(), PassHost {
 
     override fun onDestroy() {
         unregisterReceiver(screenOff)
-        main.removeCallbacksAndMessages(null)
+        main.removeCallbacks(ticker)
         super.onDestroy()
     }
 
     override fun lock() = access.lock()
 
-    @Volatile private var refreshing = false
-    @Volatile private var again = false
+    override var refreshing by mutableStateOf(false)
+        private set
+    private var again = false
 
     /** Reload from the local layer copy: on resume and whenever pass.* changes. */
     override fun refresh() {
         if (refreshing) { again = true; return }
+        again = false
         refreshing = true
         io.execute {
-            do {
-                again = false
-                runCatching { vault.load(access.identity.memberId) }
-                    .onSuccess { s -> main.post { snapshot = s; loadError = null; access.afterLoad(s.access) } }
-                    .onFailure { e -> main.post { loadError = e.message } }
-            } while (again)
-            refreshing = false
+            runCatching { vault.load(access.identity.memberId) }
+                .onSuccess { s -> main.post { snapshot = s; loadError = null; access.afterLoad(s.access) } }
+                .onFailure { main.post { loadError = "Couldn’t read entries." } }
+            main.post {
+                refreshing = false
+                if (again && !isDestroyed) refresh()
+            }
         }
     }
 
     private fun background(f: () -> Unit) = io.execute {
-        runCatching(f).onFailure { e -> main.post { message = e.message ?: e.toString() } }
-        runCatching { vault.load(access.identity.memberId) }.onSuccess { s -> main.post { snapshot = s; access.afterLoad(s.access) } }
+        runCatching(f).onFailure { main.post { message = "Couldn’t complete the request. Try again." } }
+        runCatching { vault.load(access.identity.memberId) }.onSuccess { s -> main.post { snapshot = s; loadError = null; access.afterLoad(s.access) } }
     }
 
     /** Run [then] with the vault key, prompting if the window has closed. */
@@ -175,27 +182,61 @@ class MainActivity : FragmentActivity(), PassHost {
 
     override fun revoke(w: Wrap) {
         val s = snapshot ?: return
-        access.revoke(w, reseal = { old, new -> vault.resealWrites(old, new, s.entries) }, done = { main.post { revealed = emptyMap() } })
+        access.revoke(w, reseal = { old, new -> vault.resealWrites(old, new, s.entries) }, done = { main.post { memory.clear() } })
     }
 
     // ---- entries ----
 
-    override fun reveal(e: Entry) = withKey { k ->
-        background {
-            val b = vault.reveal(k, e)
-            main.post { revealed = revealed + (e.id to b) }
+    override fun reveal(e: Entry) {
+        val ticket = memory.generation
+        withKey { key ->
+            // Both the unlock callback and the recomposed pane can request the same body.
+            if (!memory.beginReveal(ticket, e.id)) return@withKey
+            io.execute {
+                val result = runCatching { vault.reveal(key, e) }
+                main.post {
+                    if (!memory.finishReveal(ticket, e.id) || Session.key() !== key) return@post
+                    result.onSuccess { memory.publish(ticket, true, e.id, it) }
+                        .onFailure { message = "Couldn’t open this entry. Try again." }
+                }
+            }
         }
     }
 
-    override fun save(existing: Entry?, path: String, url: String, text: String) = withKey { k ->
-        background {
-            val e = vault.put(k, existing, path, url, text)
-            main.post { revealed = revealed + (e.id to Body(text)); screen = Screen.View(e.id) }
+    override fun save(existing: Entry?, path: String, url: String, text: String) {
+        if (memory.saving) return
+        val ticket = memory.generation
+        val draft = memory.draft
+        withKey { key ->
+            if (memory.generation != ticket || draft !== memory.draft) return@withKey
+            val before = snapshot ?: return@withKey
+            memory.saving = true
+            draft?.error = null
+            io.execute {
+                val result = runCatching {
+                    check(Session.key() === key)
+                    val entry = vault.put(key, existing, path, url, text)
+                    entry to before.withEntry(entry)
+                }
+                main.post {
+                    if (ticket != memory.generation) return@post
+                    memory.saving = false
+                    result.onSuccess { (entry, updated) ->
+                        // An earlier queued refresh may have delivered other edits during the write.
+                        snapshot = if (snapshot === before) updated else snapshot?.withEntry(entry) ?: updated
+                        if (memory.publish(ticket, Session.key() === key, entry.id, Body(text)) && memory.draft === draft) {
+                            memory.draft = null
+                            screen = Screen.View(entry.id)
+                        }
+                    }.onFailure { draft?.error = "Couldn’t save this entry. Try again." }
+                }
+            }
         }
     }
 
     override fun delete(e: Entry) {
         background { vault.delete(e) }
+        memory.forget(e.id)
         undo = e
         screen = Screen.List
     }
@@ -221,20 +262,12 @@ class MainActivity : FragmentActivity(), PassHost {
 
     override fun openTrash() {
         runCatching { LayerClient.openTrash(this, listOf(Colls.ENTRY)) }
-            .onFailure { message = "Couldn't open Trash: ${it.message}" }
+            .onFailure { message = "Couldn’t open Trash. Try again." }
     }
 
     /** Copy as sensitive (hidden from clipboard previews); cleared after 45 s if still ours. */
     override fun copy(label: String, value: String) {
-        val cm = getSystemService(ClipboardManager::class.java)
-        val clip = ClipData.newPlainText("Pass", value)
-        clip.description.extras = PersistableBundle().apply { putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true) }
-        cm.setPrimaryClip(clip)
+        SensitiveClipboard.copy(this, value)
         if (Build.VERSION.SDK_INT < 33) message = "Copied $label"
-        main.postDelayed({
-            runCatching {
-                if (cm.primaryClip?.getItemAt(0)?.text?.toString() == value) cm.clearPrimaryClip()
-            }
-        }, 45_000)
     }
 }

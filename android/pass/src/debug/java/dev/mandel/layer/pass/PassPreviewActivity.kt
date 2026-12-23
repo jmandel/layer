@@ -4,6 +4,8 @@ import android.content.res.Configuration
 import android.graphics.Color
 import android.os.Bundle
 import androidx.activity.SystemBarStyle
+import androidx.activity.viewModels
+import androidx.lifecycle.ViewModel
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.runtime.getValue
@@ -23,16 +25,24 @@ import org.json.JSONObject
  * It never reads the layer, the vault or this phone's key.
  *
  *   adb shell am start -S -n dev.mandel.layer.pass/.PassPreviewActivity \
- *       --es state list|view|locked|edit|empty|waiting|asking|devices --ez dark true|false
+ *       --es state list|large|view|locked|edit|empty|waiting|asking|devices --ez dark true|false
  */
 class PassPreviewActivity : FragmentActivity(), PassHost {
     override lateinit var access: VaultController
-    override var snapshot by mutableStateOf<Vault.Snapshot?>(null)
+    class PreviewState : ViewModel() {
+        val memory = PassMemory()
+        var screen by mutableStateOf<MainActivity.Screen>(MainActivity.Screen.List)
+        var snapshot by mutableStateOf<Vault.Snapshot?>(null)
+        var unlocked by mutableStateOf(true)
+    }
+
+    private val model by viewModels<PreviewState>()
+    override var snapshot: Vault.Snapshot? get() = model.snapshot; set(value) { model.snapshot = value }
     override val loadError: String? = null
-    override var unlocked by mutableStateOf(true)
-    override var revealed by mutableStateOf<Map<String, Body>>(emptyMap())
+    override var unlocked: Boolean get() = model.unlocked; set(value) { model.unlocked = value }
+    override val memory get() = model.memory
     override val syncStatus: LayerClient.SyncStatus? = null
-    override var screen by mutableStateOf<MainActivity.Screen>(MainActivity.Screen.List)
+    override var screen: MainActivity.Screen get() = model.screen; set(value) { model.screen = value }
     override var message by mutableStateOf<String?>(null)
     override var undo by mutableStateOf<Entry?>(null)
 
@@ -52,29 +62,37 @@ class PassPreviewActivity : FragmentActivity(), PassHost {
         )
         access.state.hasIdentity = true
         access.state.access = vaultAccess
-        unlocked = state != "locked" && state != "waiting"
-        val entries = if (state == "empty") emptyList() else samples.keys.sortedBy { it.path.lowercase() }
-        snapshot = Vault.Snapshot(entries, vaultAccess)
-        screen = when (state) {
-            "view", "locked" -> MainActivity.Screen.View(SHOWN)
-            "edit" -> MainActivity.Screen.Edit(SHOWN)
-            "devices" -> MainActivity.Screen.Devices
-            else -> MainActivity.Screen.List
+        if (snapshot == null) {
+            unlocked = state != "locked" && state != "waiting"
+            val entries = when (state) {
+                "empty" -> emptyList()
+                "large" -> List(512) { i -> Entry("demo-$i", "examples/item-$i", "site$i.example.org") }
+                else -> samples.keys.sortedBy { it.path.lowercase() }
+            }
+            snapshot = Vault.Snapshot(entries, vaultAccess)
+            if (state == "view" || state == "edit") reveal(entries.first { it.id == SHOWN })
+            screen = when (state) {
+                "view", "locked" -> MainActivity.Screen.View(SHOWN)
+                "edit" -> MainActivity.Screen.Edit(SHOWN)
+                "devices" -> MainActivity.Screen.Devices
+                else -> MainActivity.Screen.List
+            }
         }
+        access.state.unlocked = unlocked
         setContent { PassApp(this, dark) }
     }
 
     private val samples: Map<Entry, Body> = listOf(
-        Triple("personal/example-bank", "bank.example.com", "sample-Password-1\nlogin: casey"),
+        Triple("personal/bank", "bank.example.com", "sample-Password-1\nlogin: casey"),
         // RFC 6238's test secret.
-        Triple("personal/example-mail", "mail.example.com", "sample-Password-2\nlogin: casey@example.com\nrecovery: sample note\notpauth://totp/Example:casey?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&issuer=Example"),
-        Triple("personal/example-shop", "shop.example.org", "sample-Password-3\nlogin: casey"),
-        Triple("social/example-chat", "chat.example.net", "sample-Password-4\nusername: casey"),
-        Triple("social/example-photos", "photos.example.net", "sample-Password-5\nemail: casey@example.net"),
-        Triple("travel/example-airline", "air.example.com", "sample-Password-6\nlogin: casey"),
-        Triple("wifi/example-home", "", "sample-Password-7\nssid: EXAMPLE-NET"),
-        Triple("work/example-vpn", "vpn.example.com", "sample-Password-8\nlogin: casey"),
-        Triple("work/example-wiki", "wiki.example.com", "sample-Password-9\nlogin: casey"),
+        Triple("personal/mail", "mail.example.com", "sample-Password-2\nlogin: casey@example.com\nrecovery: sample note\notpauth://totp/Example:casey?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&issuer=Example"),
+        Triple("personal/shop", "shop.example.org", "sample-Password-3\nlogin: casey"),
+        Triple("social/chat", "chat.example.net", "sample-Password-4\nusername: casey"),
+        Triple("social/photos", "photos.example.net", "sample-Password-5\nemail: casey@example.net"),
+        Triple("travel/airline", "air.example.com", "sample-Password-6\nlogin: casey"),
+        Triple("wifi/home", "", "sample-Password-7\nssid: EXAMPLE-NET"),
+        Triple("work/vpn", "vpn.example.com", "sample-Password-8\nlogin: casey"),
+        Triple("work/wiki", "wiki.example.com", "sample-Password-9\nlogin: casey"),
     ).associate { (path, url, text) -> Entry(path.substringAfterLast('/'), path, url, changed = 1_750_000_000_000L) to Body(text) }
 
     private fun sampleAccess(state: String): Access {
@@ -87,17 +105,23 @@ class PassPreviewActivity : FragmentActivity(), PassHost {
         return Access("7c4d2f00c0de", wraps, members, me.id)
     }
 
-    override fun lock() { unlocked = false; revealed = emptyMap() }
+    override fun lock() {
+        unlocked = false
+        memory.clear()
+        if (screen is MainActivity.Screen.Edit) screen = MainActivity.Screen.List
+    }
     override fun refresh() = Unit
     override fun revoke(w: Wrap) = Unit
     override fun reveal(e: Entry) {
         unlocked = true
-        samples.entries.firstOrNull { it.key.id == e.id }?.let { revealed = revealed + (e.id to it.value) }
+        val body = samples.entries.firstOrNull { it.key.id == e.id }?.value ?: Body("sample")
+        memory.publish(memory.generation, true, e.id, body)
     }
     override fun save(existing: Entry?, path: String, url: String, text: String) {
         val e = Entry(existing?.id ?: "new-${System.currentTimeMillis()}", path, url, changed = System.currentTimeMillis())
         edit { l -> (l.filter { it.id != e.id } + e) }
-        revealed = revealed + (e.id to Body(text))
+        memory.publish(memory.generation, true, e.id, Body(text))
+        memory.draft = null
         screen = MainActivity.Screen.View(e.id)
     }
     override fun delete(e: Entry) { edit { l -> l.filter { it.id != e.id } }; undo = e; screen = MainActivity.Screen.List }
@@ -134,6 +158,6 @@ class PassPreviewActivity : FragmentActivity(), PassHost {
     }
 
     private companion object {
-        const val SHOWN = "example-mail"
+        const val SHOWN = "mail"
     }
 }
