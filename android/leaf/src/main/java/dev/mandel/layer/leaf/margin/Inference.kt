@@ -20,6 +20,13 @@ fun Capabilities.preferred(): ModelInfo? {
         ?: ready.firstOrNull { !it.provider.local } ?: local
 }
 
+// A cloud suggestion is only a picker shortcut. Restore it only after an explicit choice.
+fun Capabilities.initialModel(model: String?, account: String?): ModelInfo? {
+    val local = preferred()?.takeIf { it.provider.local }
+    if (localGranted && local != null) return local
+    return ready().firstOrNull { it.id == model && it.accountId == account } ?: local
+}
+
 fun Capabilities.granted(model: ModelInfo) = model in ready() && if (model.provider.local) localGranted else cloudGranted
 
 sealed interface Answer {

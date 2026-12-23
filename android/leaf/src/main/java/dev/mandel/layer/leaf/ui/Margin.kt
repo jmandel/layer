@@ -1,6 +1,5 @@
 package dev.mandel.layer.leaf.ui
 
-import android.content.Context
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -28,20 +27,13 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.flowOn
 
 @Composable
-fun CloudPreference(c: LeafController) {
-    val prefs by produceState<android.content.SharedPreferences?>(null) {
-        value = withContext(Dispatchers.IO) { c.app.getSharedPreferences("margin", Context.MODE_PRIVATE).also { it.all } }
-    }
-    prefs?.let { store ->
-        var confirm by remember { mutableStateOf(store.getBoolean("confirm", true)) }
-        Toggle("Confirm before each cloud request", confirm) {
-            confirm = it
-            store.edit().putBoolean("confirm", it).apply()
-        }
-        Text(if (confirm) "Review the excerpts before sending." else
-            "Remember cloud approval for Leaf. Tapping Explain sends excerpts to the selected cloud provider outside Layer’s encrypted sync.",
-            style = MaterialTheme.typography.bodySmall)
-    }
+internal fun CloudPreference(route: ModelInfo?, confirm: Boolean, change: (Boolean) -> Unit) {
+    if (route == null || route.provider.local) return
+    val provider = route.provider.label
+    Toggle("Ask before sending excerpts to $provider", confirm, change)
+    Text(if (confirm) "Tap Explain to review the excerpts before you send them."
+        else "Tap Explain to send excerpts to $provider outside Layer’s encrypted sync. Leaf skips review for all cloud models.",
+        style = MaterialTheme.typography.bodySmall)
 }
 
 @Composable
@@ -75,18 +67,20 @@ internal fun MarginTasks(question: Question, choose: (Question) -> Unit) {
 internal fun ModelRow(caps: Capabilities?, route: ModelInfo?, choose: (ModelInfo) -> Unit,
                       access: () -> Unit, settings: () -> Unit) {
     val granted = route != null && caps?.granted(route) == true
+    val choices = caps?.ready().orEmpty()
     val padding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
     fun label(model: ModelInfo) = (if (model.provider.local) "On device · " else "Cloud · ") + model.label
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        if (route == null) {
+        if (choices.isEmpty()) {
             Text("No model ready", Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
         } else Box(Modifier.weight(1f)) {
             var picking by remember { mutableStateOf(false) }
             TextButton({ picking = true }, contentPadding = PaddingValues(horizontal = 4.dp)) {
-                Text(label(route), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(route?.let(::label) ?: "Choose a model", maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
             DropdownMenu(picking, { picking = false }) {
-                caps?.ready()?.forEach { choice ->
+                val preferred = caps?.preferred()
+                choices.sortedBy { it != preferred }.forEach { choice ->
                     DropdownMenuItem(text = { Text(label(choice)) }, onClick = {
                         picking = false
                         choose(choice)
@@ -95,13 +89,13 @@ internal fun ModelRow(caps: Capabilities?, route: ModelInfo?, choose: (ModelInfo
                 DropdownMenuItem(text = { Text("Layer models") }, onClick = { picking = false; settings() })
             }
         }
-        if (route == null && caps?.cloudGranted == true) {
+        if (choices.isEmpty() && caps?.cloudGranted == true) {
             FilledTonalButton(settings, contentPadding = padding) { Text("Layer models") }
-        } else if (!granted || !caps.cloudGranted) {
+        } else if (caps?.cloudGranted != true || route != null && !granted) {
             FilledTonalButton(access, contentPadding = padding) {
                 Text(if (granted) "Allow cloud" else "Allow in Layer")
             }
-            if (route == null) LayerIconButton(LayerIcons.Settings, "Layer models", settings)
+            if (choices.isEmpty()) LayerIconButton(LayerIcons.Settings, "Layer models", settings)
         }
     }
 }
@@ -169,11 +163,7 @@ fun Margin(activity: MainActivity, c: LeafController, open: Open, cut: Boundary,
         available = withContext(Dispatchers.IO) { LayerInference.isAvailable(activity) }
         val current = if (available) client.capabilities() else null
         caps = current
-        val preferred = current?.preferred()
-        val remembered = current?.ready()?.firstOrNull {
-            it.id == store.getString("model", "") && it.accountId == store.getString("account", "")
-        }
-        model = if (preferred?.provider?.local == true && current.localGranted) preferred else remembered ?: preferred
+        model = current?.initialModel(store.getString("model", null), store.getString("account", null))
         initialized = true
     }
     LaunchedEffect(cut) {
@@ -268,15 +258,10 @@ fun Margin(activity: MainActivity, c: LeafController, open: Open, cut: Boundary,
                 prefs.value.edit().putString("model", choice.id).putString("account", choice.accountId).apply()
             }, access = { runCatching { activity.startActivity(client.requestAccessIntent()) } },
                 settings = { runCatching { activity.startActivity(client.settingsIntent()) } })
-            if (cloud) {
-                Text("Excerpts leave Layer’s encrypted sync and go to ${route.provider.label}.",
-                    style = MaterialTheme.typography.bodySmall)
-                Toggle("Confirm before each cloud request", confirm) {
-                    invalidate()
-                    confirm = it
-                    prefs.value.edit().putBoolean("confirm", it).apply()
-                }
-                if (!confirm) Text("Remember cloud approval for Leaf", style = MaterialTheme.typography.labelMedium)
+            CloudPreference(route, confirm) {
+                invalidate()
+                confirm = it
+                prefs.value.edit().putBoolean("confirm", it).apply()
             }
             if (granted && job == null && review == null) {
                 Button({ invalidate(); request() }, enabled = quotes != null &&
@@ -291,11 +276,12 @@ fun Margin(activity: MainActivity, c: LeafController, open: Open, cut: Boundary,
             TextButton(::invalidate) { Text("Cancel") }
         }
         if (error.isNotEmpty()) Text(error)
-        review?.let { packet ->
-            SectionTitle("Review cloud request")
+        if (cloud) review?.let { packet ->
+            SectionTitle("Review excerpts for ${route.provider.label}")
+            Text("These excerpts will go outside Layer’s encrypted sync.", style = MaterialTheme.typography.bodySmall)
             Text(packet.body)
             Row {
-                Button({ request(packet) }) { Text("Send to cloud") }
+                Button({ request(packet) }) { Text("Send to ${route.provider.label}") }
                 TextButton(::invalidate) { Text("Cancel") }
             }
             TextButton({

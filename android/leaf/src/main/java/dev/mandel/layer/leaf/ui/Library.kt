@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.*
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -22,6 +23,7 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.window.layout.FoldingFeature
@@ -129,13 +131,14 @@ fun Root(activity: MainActivity, c: LeafController, fold: FoldingFeature?, resto
         confirmButton = { TextButton({ c.sync.enable(true) }) { Text("Connect") } },
         dismissButton = { TextButton({ c.sync.enable(false) }) { Text("Keep local") } })
     if (settings) Sheet("Settings", { settings = false }) {
-        Text("Books stay on this device. Reading settings are in Appearance.")
+        VolumePreference(c)
+        Text("Volume up goes back one page. Volume down goes forward.", style = MaterialTheme.typography.bodySmall)
+        Text("Books stay on this device.")
         if (mode != Mode.Absent) {
             Toggle("Connect to Layer", mode == Mode.Connected, c.sync::enable)
             Text(disclosure)
             if (mode == Mode.Connected) TextButton({ LayerClient.openTrash(activity, collections) }) { Text("Layer Trash") }
         } else Text("Install Layer to sync across devices.")
-        CloudPreference(c)
         val licenses by produceState("") {
             value = withContext(Dispatchers.IO) { activity.assets.open("notices.txt").bufferedReader().use { it.readText() } }
         }
@@ -287,10 +290,15 @@ private fun Library(c: LeafController, all: List<Book>?, grid: LazyGridState, fi
     }
 }
 
+@Composable internal fun VolumePreference(c: LeafController) {
+    Toggle("Volume buttons turn pages", c.volumeTurns) { c.volumeTurns = it }
+}
+
 @Composable fun Toggle(label: String, value: Boolean, change: (Boolean) -> Unit) {
-    Row(Modifier.fillMaxWidth().heightIn(min = TouchMin), verticalAlignment = Alignment.CenterVertically) {
+    Row(Modifier.fillMaxWidth().heightIn(min = TouchMin)
+        .toggleable(value, role = Role.Switch, onValueChange = change), verticalAlignment = Alignment.CenterVertically) {
         Text(label, Modifier.weight(1f))
-        Switch(value, change)
+        Switch(value, onCheckedChange = null)
     }
 }
 

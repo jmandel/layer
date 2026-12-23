@@ -7,9 +7,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.unit.dp
+import dev.mandel.layer.client.inference.*
 import dev.mandel.layer.design.LayerTheme
 import dev.mandel.layer.design.PillSearch
 import dev.mandel.layer.leaf.core.Question
+import dev.mandel.layer.leaf.margin.initialModel
+import dev.mandel.layer.leaf.ui.CloudPreference
 import dev.mandel.layer.leaf.ui.MarginTasks
 import dev.mandel.layer.leaf.ui.ModelRow
 import org.junit.Assert.assertEquals
@@ -24,6 +27,33 @@ import org.robolectric.annotation.Config
 @Config(sdk = [35])
 class PolishTest {
     @get:Rule val ui = createComposeRule()
+
+    @Test fun onlyAnExplicitCloudChoiceShowsTheProviderSwitch() {
+        val cloud = ModelInfo("cloud", Provider.OPENROUTER, "account", "Atlas", setOf(InputModality.TEXT))
+        val local = ModelInfo("local", Provider.GEMMA, "local", "Gemma", setOf(InputModality.TEXT))
+        val caps = Capabilities(1, listOf(cloud), emptyList(), emptyMap(), false, true)
+        var route by mutableStateOf(caps.initialModel(null, null))
+        ui.setContent {
+            var confirm by remember { mutableStateOf(true) }
+            LayerTheme {
+                Column {
+                    ModelRow(caps, route, { route = it }, {}, {})
+                    CloudPreference(route, confirm) { confirm = it }
+                }
+            }
+        }
+        val ask = ui.onNodeWithText("Ask before sending excerpts to OpenRouter")
+        ask.assertDoesNotExist()
+        ui.onNodeWithText("Choose a model").performClick()
+        ui.onNodeWithText("Cloud · Atlas").performClick()
+        ask.assertIsOn().performClick().assertIsOff()
+        ui.runOnIdle { route = local }
+        ask.assertDoesNotExist()
+        assertEquals(cloud, caps.initialModel(cloud.id, cloud.accountId))
+        assertEquals(null, caps.initialModel(cloud.id, "different account"))
+        assertEquals(local, caps.copy(models = listOf(local, cloud), localGranted = true)
+            .initialModel(cloud.id, cloud.accountId))
+    }
 
     @Test fun catalogOnlySubmitsExplicitSearches() {
         val queries = mutableListOf<String>()

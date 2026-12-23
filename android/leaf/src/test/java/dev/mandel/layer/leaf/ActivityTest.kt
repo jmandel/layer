@@ -4,12 +4,9 @@ import android.content.Intent
 import android.net.Uri
 import android.view.KeyEvent
 import android.view.View
-import androidx.compose.ui.test.onNodeWithText
-import androidx.compose.ui.test.performClick
-import androidx.compose.ui.test.assertIsDisplayed
-import androidx.compose.ui.test.assertIsNotDisplayed
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
-import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.core.view.WindowCompat
 import dev.mandel.layer.leaf.core.Book
 import dev.mandel.layer.leaf.reader.Books
@@ -30,6 +27,54 @@ import org.robolectric.annotation.Config
 @Config(sdk = [35])
 class ActivityTest {
     @get:Rule val ui = createEmptyComposeRule()
+
+    @Test fun settingsAndAppearanceShareVolumeTurnsAcrossParkedReader() {
+        val host = Robolectric.buildActivity(MainActivity::class.java).setup()
+        val activity = host.get()
+        host.windowFocusChanged(true)
+        val controller = activity.controller
+        val book = Book("river", "River", "", "epub", 0L, true, false, emptySet(), emptyList())
+        val reader = runBlocking { Books(activity).open(epub(activity.cacheDir)).reader() }
+        val volume = ui.onNodeWithText("Volume buttons turn pages")
+        try {
+            controller.opened.value = Open(book, reader, emptyMap())
+            ui.runOnIdle {
+                assertNull(activity.volume)
+                controller.close(keepPage = true)
+            }
+            ui.onNodeWithContentDescription("Settings").performClick()
+            ui.onNodeWithText("Confirm before each cloud request").assertDoesNotExist()
+            volume.assertIsDisplayed().assertIsOff().performClick().assertIsOn()
+            ui.onNode(SemanticsMatcher.keyIsDefined(SemanticsActions.Dismiss))
+                .performSemanticsAction(SemanticsActions.Dismiss)
+            ui.runOnIdle {
+                assertTrue(controller.readingPreferences.getBoolean("volume", false))
+                assertNull(activity.volume)
+                controller.open(book)
+            }
+            ui.runOnIdle {
+                assertSame(reader, controller.opened.value!!.reader)
+                assertNotNull(activity.volume)
+                reader.tap(.5f)
+            }
+            ui.onNodeWithText("Aa").performClick()
+            volume.performScrollTo().assertIsOn().performClick().assertIsOff()
+            ui.onNodeWithContentDescription("Close").performClick()
+            ui.runOnIdle {
+                assertNull(activity.volume)
+                assertFalse(controller.readingPreferences.getBoolean("volume", true))
+                controller.close(keepPage = true)
+            }
+            ui.onNodeWithContentDescription("Settings").performClick()
+            volume.assertIsOff()
+        } finally {
+            host.pause().stop().destroy()
+            ui.waitForIdle()
+            runBlocking { controller.io.coroutineContext.job.cancelAndJoin() }
+            reader.book.close()
+            controller.db.close()
+        }
+    }
 
     @Test fun lightboxKeepsDarkSystemBarsAndRestoresReadingPalette() {
         val host = Robolectric.buildActivity(MainActivity::class.java).setup()
@@ -159,14 +204,17 @@ class ActivityTest {
         val activity = host.get()
         assertEquals(listOf(uri),activity.incoming)
         host.windowFocusChanged(true)
-        var turns = 0
+        val turns = mutableListOf<Int>()
         activity.volume = { turns += it }
+        val up = KeyEvent.KEYCODE_VOLUME_UP
+        assertTrue(activity.onKeyDown(up, KeyEvent(KeyEvent.ACTION_DOWN, up)))
+        assertTrue(activity.onKeyUp(up, KeyEvent(KeyEvent.ACTION_UP, up)))
         val key = KeyEvent.KEYCODE_VOLUME_DOWN
         assertTrue(activity.onKeyDown(key,KeyEvent(KeyEvent.ACTION_DOWN,key)))
         assertTrue(activity.onKeyDown(key,KeyEvent(0,0,KeyEvent.ACTION_DOWN,key,1)))
         activity.volume = null
         assertTrue(activity.onKeyUp(key,KeyEvent(KeyEvent.ACTION_UP,key)))
-        assertEquals(1,turns)
+        assertEquals(listOf(-1, 1), turns)
         val controller = activity.controller
         host.pause().stop().destroy()
         ui.waitForIdle()

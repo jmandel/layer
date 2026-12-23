@@ -34,6 +34,14 @@ class LeafController(val app: Application) {
     private val publications = Books(app)
     val importer = Importer(app, db, publications)
     val readingPreferences = app.getSharedPreferences("reading", 0)
+    private val volumeSetting by lazy { mutableStateOf(readingPreferences.getBoolean("volume", false)) }
+    var volumeTurns: Boolean
+        get() = volumeSetting.value
+        set(value) {
+            volumeSetting.value = value
+            readingPreferences.edit().putBoolean("volume", value).apply()
+        }
+
     val io = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     val sync = dev.mandel.layer.leaf.sync.LeafSync(app, db, io)
     private val writes = Dispatchers.IO.limitedParallelism(1)

@@ -51,7 +51,7 @@ private const val publisherLine = 1.4f
 
 internal data class Look(val palette: Int, val font: String = "Publisher", val size: Float = 1f,
     val margins: Float = 1f, val line: Float = publisherLine, val single: Boolean = false,
-    val volume: Boolean = false, val width: Boolean = false, val hyphens: Boolean = false,
+    val width: Boolean = false, val hyphens: Boolean = false,
     val alignment: String = "Default") {
     val paper get() = listOf(0xfffdfbf6, 0xfff4e6cb, 0xff1b1d20, 0xff000000)[palette].toInt()
     fun preferences(paired: Boolean): EpubPreferences {
@@ -86,14 +86,14 @@ private fun rememberLook(c: LeafController): MutableState<Look> {
     val state = remember {
         mutableStateOf(Look(prefs.getInt("palette", initial.palette), prefs.getString("font", null) ?: "Publisher",
             prefs.getFloat("size", 1f), prefs.getFloat("margin", 1f), prefs.getFloat("line", publisherLine),
-            prefs.getBoolean("single", false), prefs.getBoolean("volume", false), prefs.getBoolean("width", false),
+            prefs.getBoolean("single", false), prefs.getBoolean("width", false),
             prefs.getBoolean("hyphens", false), prefs.getString("alignment", null) ?: "Default"))
     }
     LaunchedEffect(Unit) {
         snapshotFlow { state.value }.collect { look ->
             prefs.edit().putInt("palette", look.palette).putString("font", look.font).putFloat("size", look.size)
                 .putFloat("margin", look.margins).putFloat("line", look.line).putBoolean("single", look.single)
-                .putBoolean("volume", look.volume).putBoolean("width", look.width).putBoolean("hyphens", look.hyphens).putString("alignment", look.alignment).apply()
+                .putBoolean("width", look.width).putBoolean("hyphens", look.hyphens).putString("alignment", look.alignment).apply()
         }
     }
     return state
@@ -235,8 +235,9 @@ private fun ReadingSurface(activity: MainActivity, c: LeafController, current: O
         r.markTapped = { id -> entries.find { it.mark?.id == id }?.let { show(Panel.Mark, it) } }
         r.selected = { position, range -> show(Panel.Mark, Target(position, range)) }
     }
-    if (!current.parked) DisposableEffect(panel, look.volume, touch, look.volume && r.chrome, origin) {
-        activity.volume = if (look.volume && !touch && panel == null && !r.chrome && origin == null) r::turn else null
+    val volume = !current.parked && c.volumeTurns && !touch && panel == null && origin == null && !r.chrome
+    if (!current.parked) DisposableEffect(panel, volume, origin) {
+        activity.volume = if (volume) r::turn else null
         activity.keyboard = if (panel == null && origin == null) r::turn else null
         onDispose { activity.volume = null; activity.keyboard = null }
     }
@@ -382,7 +383,7 @@ private fun ReadingSurface(activity: MainActivity, c: LeafController, current: O
                     })
                     when (active) {
                         null -> Tools(::tool)
-                        Panel.Appearance -> Appearance(look, r, updateLook)
+                        Panel.Appearance -> Appearance(c, look, r, updateLook)
                         Panel.Contents -> Contents(toc, entries, ::jump, { show(Panel.Mark, it) })
                         Panel.Search -> Search(r, query, { query = it }, hits, { hits = it }, ::jump)
                         Panel.Mark -> chosen?.let { target ->
@@ -433,7 +434,7 @@ private fun ReadingSurface(activity: MainActivity, c: LeafController, current: O
     }
 }
 
-@Composable private fun Appearance(look: Look, reader: Reader, update: (Look) -> Unit) {
+@Composable private fun Appearance(c: LeafController, look: Look, reader: Reader, update: (Look) -> Unit) {
     Column(Modifier.verticalScroll(rememberScrollState()).padding(bottom = 24.dp)) {
         val palettes = listOf("Paper", "Sepia", "Dark", "AMOLED")
         Text("Page", style = MaterialTheme.typography.labelLarge)
@@ -466,7 +467,7 @@ private fun ReadingSurface(activity: MainActivity, c: LeafController, current: O
             Toggle("Hyphenation", look.hyphens) { update(look.copy(hyphens = it)) }
         }
         Toggle("Always one page", look.single) { update(look.copy(single = it)) }
-        Toggle("Turn with volume keys", look.volume) { update(look.copy(volume = it)) }
+        VolumePreference(c)
         TextButton({ update(Look(look.palette)) }) { Text("Reset layout") }
     }
 }
