@@ -39,14 +39,14 @@ class Reader(val book: OpenBook, val positions: List<Locator>, initial: Locator?
     val pub = book.publication
     val pdf = book.pdf?.let(::PdfEngine)
     var location by mutableStateOf(initial ?: positions.first())
-    // The displayed locator can change when the viewport shrinks for a panel. Only
-    // accepted turns and jumps replace the reading place used to rebuild a spread.
+    // Only accepted turns and jumps replace the anchor used after physical layout changes.
     var place by mutableStateOf(location)
     var navigator by mutableStateOf<OverflowableNavigator?>(null)
     var paired = false
+    internal var viewport = Viewport.Full
     var chrome by mutableStateOf(false)
     internal var image by mutableStateOf<ImageHit?>(null)
-    internal var selected: (SelectionAction, Target, Boundary?) -> Unit = { _, _, _ -> }
+    internal var selected: suspend (SelectionAction, Target, suspend () -> Boundary?) -> Unit = { _, _, _ -> }
     var moved: (Locator) -> Unit = {}
     var external: (String) -> Unit = {}
     var markTapped: (String) -> Unit = {}
@@ -143,10 +143,11 @@ internal fun Reader.epubMenu(
 ) = SelectionMenu(scope) { action ->
     val epub = navigator as? EpubNavigatorFragment ?: return@SelectionMenu
     val locator = read(epub) ?: return@SelectionMenu
-    val cut = if (action == SelectionAction.Ask) runCatching { verify(locator) }.getOrNull() else null
-    if (currentCoroutineContext().isActive && navigator === epub) {
-        epub.clearSelection()
-        selected(action, Target(locator), cut)
+    if (!currentCoroutineContext().isActive || navigator !== epub) return@SelectionMenu
+    try {
+        selected(action, Target(locator)) { verify(locator) }
+    } finally {
+        if (currentCoroutineContext().isActive && navigator === epub) epub.clearSelection()
     }
 }
 
@@ -160,7 +161,7 @@ internal fun PdfLayout.epubCss(vertical: Boolean) = RsProperties(
     ) else emptyMap(),
 )
 
-enum class Viewport { Full, Panel }
+enum class Viewport { Full, Tabletop }
 
 @Composable
 fun Reader.PageHost(activity: FragmentActivity, layout: PdfLayout, prefs: EpubPreferences, start: Locator,
@@ -181,13 +182,14 @@ fun Reader.PageHost(activity: FragmentActivity, layout: PdfLayout, prefs: EpubPr
     }, modifier)
     // Resizing a loaded multi-chapter XHTML resource can jump many columns. Restore
     // the anchor once per mode change, never on intermediate keyboard animation frames.
-    DisposableEffect(reader, layout.paired, layout.gap, jumpId, viewport.takeIf { pdf == null }) {
+    DisposableEffect(reader, layout.paired, layout.gap, jumpId, viewport) {
         paired = layout.paired
+        reader.viewport = viewport
         val fragment = if (pdf != null) {
             pdf.tap = ::tap
             pdf.activate = { markTapped(it) }
             pdf.select = { action, passage, cut ->
-                selected(action, Target(positions[passage.page], passage), cut)
+                selected(action, Target(positions[passage.page], passage)) { cut }
             }
             PdfNavigatorFactory(pub, pdf).createFragmentFactory(start, layout)
                 .instantiate(activity.classLoader, PdfNavigatorFragment::class.java.name)

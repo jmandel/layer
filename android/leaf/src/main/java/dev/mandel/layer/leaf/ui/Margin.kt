@@ -133,29 +133,46 @@ fun Margin(activity: MainActivity, c: LeafController, open: Open, cut: Boundary,
             submit = { client.generate(it).flowOn(Dispatchers.IO) })
     }
     DisposableEffect(activity, session) {
+        var loading: Job? = null
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
-                Lifecycle.Event.ON_RESUME -> foreground = true
-                Lifecycle.Event.ON_PAUSE -> { foreground = false; initialized = false; session.clear() }
+                Lifecycle.Event.ON_RESUME -> {
+                    foreground = true
+                    loading = scope.launch {
+                        val store = withContext(Dispatchers.IO) { prefs.value.also { it.all } }
+                        confirm = store.getBoolean("confirm", true)
+                        available = withContext(Dispatchers.IO) { LayerInference.isAvailable(activity) }
+                        val current = if (available) client.capabilities() else null
+                        caps = current
+                        model = current?.initialModel(store.getString("model", null), store.getString("account", null))
+                        initialized = true
+                    }
+                }
+                Lifecycle.Event.ON_PAUSE -> {
+                    foreground = false
+                    initialized = false
+                    loading?.cancel()
+                    session.clear()
+                }
                 else -> Unit
             }
         }
         activity.lifecycle.addObserver(observer)
         onDispose {
             activity.lifecycle.removeObserver(observer)
+            loading?.cancel()
             session.clear()
-            client.unbind()
         }
     }
-    LaunchedEffect(foreground) {
-        if (!foreground) return@LaunchedEffect
-        val store = withContext(Dispatchers.IO) { prefs.value.also { it.all } }
-        confirm = store.getBoolean("confirm", true)
-        available = withContext(Dispatchers.IO) { LayerInference.isAvailable(activity) }
-        val current = if (available) client.capabilities() else null
-        caps = current
-        model = current?.initialModel(store.getString("model", null), store.getString("account", null))
-        initialized = true
+    // Composition cancels loading and generation. Wait for callbackFlow to
+    // finish its remote cancel before unbinding, entirely off the UI thread.
+    DisposableEffect(scope) {
+        onDispose {
+            c.io.launch {
+                scope.coroutineContext.job.join()
+                client.unbind()
+            }
+        }
     }
     val route = model?.takeIf { initialized }
     MarginForm(session, route?.takeIf { caps?.granted(it) == true }, confirm,
@@ -176,6 +193,19 @@ fun Margin(activity: MainActivity, c: LeafController, open: Open, cut: Boundary,
             }, access = { runCatching { activity.startActivity(client.requestAccessIntent()) } },
                 settings = { runCatching { activity.startActivity(client.settingsIntent()) } })
             CloudPreference(route, confirm, ::confirmation)
+        }
+    }
+}
+
+@Composable
+internal fun SelectionQuote(quote: String) {
+    if (quote.isNotEmpty()) {
+        Surface(Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.medium,
+            color = MaterialTheme.colorScheme.surfaceContainerHigh) {
+            Column(Modifier.padding(12.dp)) {
+                Text("Selected text", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                Text(quote, Modifier.heightIn(max = 112.dp).verticalScroll(rememberScrollState()))
+            }
         }
     }
 }
@@ -219,15 +249,7 @@ internal fun MarginForm(session: MarginSession, model: ModelInfo?, confirm: Bool
             }) { Text("Send and remember cloud approval for Leaf") }
             return@Column
         }
-        if (quote.isNotEmpty()) {
-            Surface(Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.medium,
-                color = MaterialTheme.colorScheme.surfaceContainerHigh) {
-                Column(Modifier.padding(12.dp)) {
-                    Text("Selected text", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
-                    Text(quote, Modifier.heightIn(max = 112.dp).verticalScroll(rememberScrollState()))
-                }
-            }
-        }
+        SelectionQuote(quote)
         OutlinedTextField(draft.question, { session.edit(draft.edit(it)) }, Modifier.fillMaxWidth(),
             readOnly = running, minLines = 2, maxLines = 5,
             label = { Text(if (quote.isEmpty()) "Ask a question…" else "Ask about this passage…") },

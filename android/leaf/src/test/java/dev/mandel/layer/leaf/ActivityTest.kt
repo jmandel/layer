@@ -1,9 +1,14 @@
 package dev.mandel.layer.leaf
 
 import android.content.ClipboardManager
+import android.content.ComponentName
+import android.content.Context
 import android.content.Intent
 import android.graphics.Rect
 import android.net.Uri
+import android.os.Bundle
+import android.os.Looper
+import android.os.ParcelFileDescriptor
 import android.view.ActionMode
 import android.view.KeyEvent
 import android.view.View
@@ -11,7 +16,11 @@ import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.core.view.WindowCompat
+import androidx.fragment.app.Fragment
+import androidx.fragment.app.FragmentManager
 import androidx.lifecycle.lifecycleScope
+import dev.mandel.layer.client.LayerClient
+import dev.mandel.layer.client.inference.*
 import dev.mandel.layer.leaf.core.Book
 import dev.mandel.layer.leaf.core.Boundary
 import dev.mandel.layer.leaf.core.Passage
@@ -19,9 +28,13 @@ import dev.mandel.layer.leaf.reader.Books
 import dev.mandel.layer.leaf.reader.ImageHit
 import dev.mandel.layer.leaf.reader.PdfSelection
 import dev.mandel.layer.leaf.reader.SelectionAction
+import dev.mandel.layer.leaf.reader.Target
+import dev.mandel.layer.leaf.reader.Viewport
 import dev.mandel.layer.leaf.reader.epubMenu
 import dev.mandel.layer.leaf.reader.reader
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.job
 import kotlinx.coroutines.runBlocking
 import org.junit.Rule
@@ -30,7 +43,10 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35])
@@ -210,7 +226,38 @@ class ActivityTest {
         controller.db.close()
     }
 
-    @Test fun togglingReaderChromeKeepsNavigatorAndPageBounds() {
+    // Exercise the real LayerInference callbackFlow with a remote cancel that cannot
+    // finish until after the activity has proved that the sheet is already gone.
+    private class SlowCancel : ILayerInference.Stub() {
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        @Volatile var onMain = false
+        @Volatile var timedOut = false
+        override fun getProtocolVersion() = InferenceWire.PROTOCOL_VERSION
+        override fun getCapabilities(callback: IInferenceCallback) {
+            val local = ModelInfo("gemma", Provider.GEMMA, "local", "Gemma", setOf(InputModality.TEXT))
+            callback.onEvent(InferenceWire.encodeCapabilities(
+                Capabilities(1, listOf(local), emptyList(), emptyMap(), true, false)))
+        }
+        override fun submit(requestId: String, request: Bundle, fds: Array<ParcelFileDescriptor>?, callback: IInferenceCallback) {
+            callback.onEvent(InferenceWire.encodeEvent(InferenceEvent.Progress("Opening Gemma…")))
+        }
+        override fun cancel(requestId: String) {
+            onMain = Looper.myLooper() == Looper.getMainLooper()
+            entered.countDown()
+            timedOut = !release.await(5, TimeUnit.SECONDS)
+        }
+        override fun reprioritize(requestId: String, anchorMs: Long) {}
+    }
+
+    @Test @Config(qualifiers = "w360dp-h800dp-mdpi")
+    fun foldedPanelsKeepTheLivePage() = checkReaderPanels(360, false)
+
+    @Test @Config(qualifiers = "w673dp-h840dp-mdpi")
+    fun unfoldedPanelsKeepTheLivePage() = checkReaderPanels(673, true)
+
+    @OptIn(org.readium.r2.shared.ExperimentalReadiumApi::class)
+    private fun checkReaderPanels(width: Int, paired: Boolean) {
         val host = Robolectric.buildActivity(MainActivity::class.java).setup()
         val activity = host.get()
         host.windowFocusChanged(true)
@@ -228,39 +275,117 @@ class ActivityTest {
         val original = fragment()
         val page = original.requireView()
         val initial = bounds()
-        assertTrue(page.width > 0 && page.height > 0)
-        repeat(2) {
-            ui.runOnIdle { reader.tap(.5f) }
-            val menu = ui.onNodeWithContentDescription("Add bookmark")
-            if (it == 0) menu.assertIsDisplayed() else menu.assertIsNotDisplayed()
-            ui.runOnIdle {
-                assertSame(original, fragment())
-                assertSame(page, fragment().requireView())
-                assertEquals(initial, bounds())
+        val manager = activity.supportFragmentManager
+        var recreations = 0
+        val lifecycle = object : FragmentManager.FragmentLifecycleCallbacks() {
+            override fun onFragmentPreAttached(fm: FragmentManager, f: Fragment, context: Context) {
+                if (f.javaClass == original.javaClass) recreations++
             }
         }
-        for (tool in listOf("Contents", "Search", "Aa")) {
-            ui.runOnIdle { reader.tap(.5f) }
-            ui.onNodeWithText(tool).performClick()
-            ui.onNodeWithContentDescription("Close").assertIsDisplayed()
-            ui.runOnIdle {
-                assertSame(original, fragment())
-                assertEquals(initial, bounds())
-            }
-            ui.onNodeWithContentDescription("Close").performClick()
-        }
-        ui.runOnIdle { controller.close(keepPage = true) }
-        ui.runOnIdle { controller.open(book) }
-        ui.runOnIdle {
+        manager.registerFragmentLifecycleCallbacks(lifecycle, false)
+        val close = ui.onNodeWithContentDescription("Close")
+        fun unchanged() = ui.runOnIdle {
+            assertEquals(0, recreations)
             assertSame(original, fragment())
+            assertSame(page, fragment().requireView())
+            assertSame(original, reader.navigator)
             assertEquals(initial, bounds())
-            assertFalse(controller.opened.value!!.parked)
+            assertEquals(paired, reader.paired)
+            assertEquals(Viewport.Full, reader.viewport)
         }
-        host.pause().stop().destroy()
-        ui.waitForIdle()
-        runBlocking { controller.io.coroutineContext.job.cancelAndJoin() }
-        reader.book.close()
-        controller.db.close()
+        fun oneFrame(visible: Boolean, input: () -> Unit) {
+            ui.mainClock.autoAdvance = false
+            try {
+                val before = ui.mainClock.currentTime
+                input()
+                // Drain input and snapshot notifications with the frame clock paused.
+                ui.waitForIdle()
+                assertEquals(before, ui.mainClock.currentTime)
+                ui.mainClock.advanceTimeByFrame()
+                if (visible) close.assertIsDisplayed() else close.assertDoesNotExist()
+                unchanged()
+            } finally { ui.mainClock.autoAdvance = true }
+        }
+        fun dismiss(back: Boolean = false) {
+            close.assertIsDisplayed()
+            unchanged()
+            oneFrame(visible = false) {
+                if (back) ui.runOnUiThread { activity.onBackPressedDispatcher.onBackPressed() }
+                else close.performSemanticsAction(SemanticsActions.OnClick)
+            }
+        }
+        val quote = "diddle diddle"
+        fun select(action: SelectionAction, verify: suspend () -> Boundary?) = oneFrame(visible = true) {
+            ui.runOnUiThread {
+                val loc = reader.location
+                val target = Target(loc.copy(text = loc.text.copy(highlight = quote)))
+                activity.lifecycleScope.launch { reader.selected(action, target, verify) }
+            }
+        }
+        try {
+            assertEquals(width, initial[2])
+            assertTrue(page.width > 0 && page.height > 0)
+            unchanged()
+            repeat(2) {
+                ui.runOnIdle { reader.tap(.5f) }
+                val menu = ui.onNodeWithContentDescription("Add bookmark")
+                if (it == 0) menu.assertIsDisplayed() else menu.assertIsNotDisplayed()
+                unchanged()
+            }
+            for (tool in listOf("Contents", "Search", "Aa")) {
+                ui.runOnIdle { reader.tap(.5f) }
+                oneFrame(visible = true) { ui.onNodeWithText(tool).performSemanticsAction(SemanticsActions.OnClick) }
+                dismiss()
+            }
+            select(SelectionAction.Highlight) { error("Highlight should not need context") }
+            ui.onNodeWithText("Save highlight").assertExists()
+            dismiss()
+            val pending = CompletableDeferred<Boundary?>()
+            select(SelectionAction.Ask) { pending.await() }
+            ui.onNodeWithText(quote).assertIsDisplayed()
+            ui.onNodeWithText("Checking reading position…").assertIsDisplayed()
+            dismiss()
+            val cut = Boundary(0, selection = quote)
+            ui.runOnIdle { pending.complete(cut) }
+            close.assertDoesNotExist()
+            select(SelectionAction.Ask) { cut }
+            ui.onNodeWithText("Ask about this passage…").assertExists()
+            dismiss(back = !paired)
+
+            val service = SlowCancel()
+            val name = ComponentName(LayerClient.LAYER_PACKAGE, LayerInference.SERVICE_CLASS)
+            shadowOf(activity.packageManager).addServiceIfNotPresent(name)
+            val app = shadowOf(activity.application)
+            app.setComponentNameAndServiceForBindService(name, service)
+            assertTrue(LayerInference.isAvailable(activity))
+            fun awaitText(text: String) = ui.waitUntil(5000) {
+                ui.onAllNodesWithText(text).fetchSemanticsNodes().isNotEmpty()
+            }
+            try {
+                select(SelectionAction.Ask) { cut }
+                awaitText("On device · Gemma")
+                ui.onNodeWithText("Explain").performScrollTo().performClick()
+                ui.onNodeWithText("Ask").performScrollTo().performClick()
+                awaitText("Opening Gemma…")
+                dismiss(back = paired)
+                assertTrue(service.entered.await(2, TimeUnit.SECONDS))
+                assertFalse(service.onMain)
+                assertFalse(service.timedOut)
+                assertTrue(app.boundServiceConnections.isNotEmpty())
+            } finally { service.release.countDown() }
+            ui.waitUntil(5000) { app.boundServiceConnections.isEmpty() }
+            ui.runOnIdle { controller.close(keepPage = true) }
+            ui.runOnIdle { controller.open(book) }
+            unchanged()
+            assertFalse(controller.opened.value!!.parked)
+        } finally {
+            manager.unregisterFragmentLifecycleCallbacks(lifecycle)
+            host.pause().stop().destroy()
+            ui.waitForIdle()
+            runBlocking { controller.io.coroutineContext.job.cancelAndJoin() }
+            reader.book.close()
+            controller.db.close()
+        }
     }
 
     @Test fun turnsCoalesceAndFlushWithoutInvalidatingLibraryOrMarks() {

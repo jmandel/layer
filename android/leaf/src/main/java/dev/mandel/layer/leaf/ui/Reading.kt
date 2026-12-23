@@ -108,15 +108,19 @@ fun Reading(activity: MainActivity, c: LeafController, current: Open, fold: Fold
     val paper = Color(look.paper)
     val dark = look.palette >= 2
     val darkBars = dark || hit != null
-    if (!current.parked) DisposableEffect(darkBars) {
-        val bars = WindowCompat.getInsetsController(activity.window, activity.window.decorView)
-        val status = bars.isAppearanceLightStatusBars
-        val navigation = bars.isAppearanceLightNavigationBars
-        bars.isAppearanceLightStatusBars = !darkBars
-        bars.isAppearanceLightNavigationBars = !darkBars
-        onDispose {
-            bars.isAppearanceLightStatusBars = status
-            bars.isAppearanceLightNavigationBars = navigation
+    if (!current.parked) {
+        val bars = remember(activity) { WindowCompat.getInsetsController(activity.window, activity.window.decorView) }
+        DisposableEffect(bars) {
+            val status = bars.isAppearanceLightStatusBars
+            val navigation = bars.isAppearanceLightNavigationBars
+            onDispose {
+                bars.isAppearanceLightStatusBars = status
+                bars.isAppearanceLightNavigationBars = navigation
+            }
+        }
+        LaunchedEffect(bars, darkBars) {
+            bars.isAppearanceLightStatusBars = !darkBars
+            bars.isAppearanceLightNavigationBars = !darkBars
         }
     }
     Box(Modifier.fillMaxSize().layout { child, constraints ->
@@ -159,8 +163,13 @@ private fun ReadingSurface(activity: MainActivity, c: LeafController, current: O
     val loc = r.location
     val all by c.books.collectAsState()
     val places = remember(all) { all?.find { it.id == current.item.id }?.places.orEmpty() }
-    val others = places.filter { it.writer != c.db.writer && !current.clock.dominates(it.vector) &&
-        current.clock != it.vector && it.value != loc.toJSON().toString() }
+    val writer = c.localWriter
+    val clock = current.clock
+    val others = remember(places, writer, clock, loc) {
+        if (writer == null) emptyList() else places.filter {
+            it.writer != writer && !clock.dominates(it.vector) && clock != it.vector && it.value != loc.toJSON().toString()
+        }
+    }
     var dismissed by remember { mutableStateOf<List<Branch>>(emptyList()) }
     if (!current.parked && others.isNotEmpty() && dismissed != others && nav != null && origin == null && panel == null) {
         Sheet("Another reading place", { dismissed = others }) {
@@ -182,21 +191,32 @@ private fun ReadingSurface(activity: MainActivity, c: LeafController, current: O
     }
     val page = (loc.locations.position ?: 1) - 1
     fun show(next: Panel?, target: Target? = null) {
+        cut = null
         chosen = target
         panel = next
         r.chrome = false
+        if (next != null) r.userNavigation = false
+    }
+    suspend fun ask(target: Target, selection: Boolean, verify: suspend () -> Boundary?) {
+        if (origin != null) {
+            c.message("Choose Read here before asking about a preview.")
+            return
+        }
+        show(Panel.Margin, target)
+        val boundary = runCatching { verify() }.getOrNull()
+        // A late WebView response must never reopen or populate a different sheet.
+        if (panel != Panel.Margin || chosen !== target || current.parked) return
+        if (boundary == null || r.location != loc || !currentCoroutineContext().isActive ||
+            selection && (boundary.selection.isBlank() || boundary.selection.trim() != target.quote.trim())) {
+            show(null)
+            c.message(if (selection) "Couldn’t verify the passage. Select it again to ask."
+                else "Couldn’t verify this place. Select text to ask.")
+        } else cut = boundary
     }
     fun tool(next: Panel) {
-        if (next != Panel.Margin) { show(next); return }
-        if (origin != null) return
-        scope.launch {
-            val boundary = runCatching { r.boundary() }.getOrNull()
-            if (boundary == null || r.location != loc || origin != null) {
-                c.message("Couldn’t verify this place. Select text to ask.")
-            } else {
-                cut = boundary
-                show(Panel.Margin, Target(loc))
-            }
+        if (next != Panel.Margin) show(next)
+        else scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            ask(Target(loc), selection = false) { r.boundary() }
         }
     }
     fun jump(to: Target) {
@@ -233,19 +253,11 @@ private fun ReadingSurface(activity: MainActivity, c: LeafController, current: O
         }
         r.external = { if (it.startsWith("https://") || it.startsWith("http://")) external = it }
         r.markTapped = { id -> entries.find { it.mark?.id == id }?.let { show(Panel.Mark, it) } }
-        r.selected = { action, target, boundary ->
+        r.selected = { action, target, verify ->
             when (action) {
                 SelectionAction.Copy -> copyPassage(activity, c, target.quote)
                 SelectionAction.Highlight -> show(Panel.Mark, target)
-                SelectionAction.Ask -> when {
-                    origin != null -> c.message("Choose Read here before asking about a preview.")
-                    boundary == null || boundary.selection.isBlank() || boundary.selection.trim() != target.quote.trim() ->
-                        c.message("Couldn’t verify the passage. Select it again to ask.")
-                    else -> {
-                        cut = boundary
-                        show(Panel.Margin, target)
-                    }
-                }
+                SelectionAction.Ask -> ask(target, selection = true, verify)
             }
         }
     }
@@ -261,12 +273,19 @@ private fun ReadingSurface(activity: MainActivity, c: LeafController, current: O
             it.decoration(it.mark!!.id, inks[it.mark.ink].second)
         }, "marks")
     }
-    LaunchedEffect(preview, nav, chosen, marked) {
-        val temporary = listOfNotNull(preview?.takeIf { it.quote.isNotBlank() }, chosen?.takeIf { it.mark == null && it.quote.isNotBlank() })
+    // Avoid mutating the DOM while the selection probe reads its live range.
+    val decorate = chosen.takeUnless { panel == Panel.Margin && cut == null }
+    val temporary: List<Target> = if (preview == null && decorate == null) emptyList() else listOfNotNull(
+        preview?.takeIf { it.quote.isNotBlank() },
+        decorate?.takeIf { it.mark == null && it.quote.isNotBlank() },
+    )
+    LaunchedEffect(nav, temporary) {
         (nav as? DecorableNavigator)?.applyDecorations(temporary.mapIndexed { i, target ->
             target.decoration("hit$i", inks[0].second)
         }, "search")
-        r.pdf?.marks = (marked + temporary).mapNotNull { entry ->
+    }
+    if (r.pdf != null) LaunchedEffect(marked, temporary) {
+        r.pdf.marks = (marked + temporary).mapNotNull { entry ->
             entry.passage?.let { Ink(it, inks[entry.mark?.ink ?: 0].second, entry.mark?.id) }
         }
     }
@@ -285,29 +304,16 @@ private fun ReadingSurface(activity: MainActivity, c: LeafController, current: O
         val plan = layout(maxWidth.value.toInt(), maxHeight.value.toInt(), density.fontScale, hinge, look.single)
         val split = plan.split.dp
         val half = plan.gap.dp / 2
-        val tools = panel != null || plan.table || (hinge != null && !plan.spread)
-        val side = tools && plan.side
-        val bottom = tools && !side
-        val right = side && hinge != null && split < maxWidth / 2
-        val pageWidth = if (side) ((if (right) maxWidth - split else split) - half).coerceAtLeast(1.dp) else maxWidth
-        val pageX = if (right) split + half else 0.dp
-        val overlay = bottom && !plan.table && panel != Panel.Mark && panel != Panel.Margin
-        val pageHeight = when {
-            plan.table -> (split - half).coerceAtLeast(1.dp)
-            bottom && !overlay -> maxHeight * .43f
-            else -> maxHeight
-        }
-        val paired = plan.spread && !tools
-        val arrangement = PdfLayout(paired, look.width, plan.gap)
-        // Folded navigation and appearance sheets float above the page.
-        LaunchedEffect(arrangement, pageWidth, pageHeight, look) {
-            r.userNavigation = false
-        }
-        val anchor = preview?.locator ?: chosen?.takeIf { it.mark == null }?.locator ?: r.place
-        val viewport = if (tools && !overlay) Viewport.Panel else Viewport.Full
-        r.PageHost(activity, arrangement, look.preferences(paired), anchor, viewport,
-            Modifier.absoluteOffset(x = pageX).size(pageWidth, pageHeight).background(Color(look.paper))
-            .pointerInput(panel, origin) {
+        // Only a physical hinge can reserve part of the reading surface for tools.
+        val viewport = if (plan.table) Viewport.Tabletop else Viewport.Full
+        val pageHeight = if (plan.table) (split - half).coerceAtLeast(1.dp) else maxHeight
+        val surface = Modifier.fillMaxWidth().height(pageHeight)
+        val arrangement = PdfLayout(plan.spread, look.width, plan.gap)
+        val preferences = remember(look, plan.spread) { look.preferences(plan.spread) }
+        LaunchedEffect(arrangement, maxWidth, pageHeight, look) { r.userNavigation = false }
+        val anchor = preview?.locator ?: r.place
+        r.PageHost(activity, arrangement, preferences, anchor, viewport,
+            surface.background(Color(look.paper)).pointerInput(r) {
                 awaitPointerEventScope {
                     while (true) {
                         val event = awaitPointerEvent(androidx.compose.ui.input.pointer.PointerEventPass.Initial)
@@ -316,9 +322,9 @@ private fun ReadingSurface(activity: MainActivity, c: LeafController, current: O
                     }
                 }
             })
-        if (overlay || panel == Panel.Margin || panel == Panel.Mark) {
+        if (panel != null) {
             // Freeze the live anchor while reviewing excerpts or editing the selected passage.
-            Box(Modifier.absoluteOffset(x = pageX).size(pageWidth, pageHeight).pointerInput(Unit) {
+            Box(surface.pointerInput(Unit) {
                 awaitPointerEventScope { while (true) awaitPointerEvent().changes.forEach { it.consume() } }
             })
         }
@@ -326,69 +332,68 @@ private fun ReadingSurface(activity: MainActivity, c: LeafController, current: O
         // primes HWUI's glyph and shader caches before the first center tap.
         var opening by remember { mutableStateOf(true) }
         LaunchedEffect(Unit) { withFrameNanos { opening = false } }
-        if (panel == null) {
-            // Read visibility only during placement. Hidden bars stay measured but
-            // unplaced, so a tap neither recomposes nor resizes the navigator.
-            Box(Modifier.absoluteOffset(x = pageX).size(pageWidth, pageHeight).layout { child, constraints ->
-                val bars = child.measure(constraints)
-                layout(bars.width, bars.height) {
-                    if (r.chrome || touch || preview != null) bars.place(0, 0)
-                    else if (opening) bars.place(0, 0, zIndex = -1f)
-                }
-            }) {
-                Surface(Modifier.align(Alignment.TopCenter).statusBarsPadding()) {
-                    LayerTopBar(current.item.title, 16.dp, leadingIcon = LayerIcons.Back, leadingDescription = "Library", onLeadingClick = { c.close(keepPage = origin == null) }, trailing = {
-                        val place = if (preview != null && r.userNavigation) loc else preview?.locator ?: r.place
-                        val saved = entries.any { it.bookmarks(place) }
-                        LayerIconButton(
-                            if (saved) R.drawable.ic_leaf_bookmark_filled else R.drawable.ic_leaf_bookmark,
-                            if (saved) "Remove bookmark" else "Add bookmark",
-                            { c.toggleBookmark(current, place) },
-                            tint = if (saved) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    })
-                }
-                Surface(Modifier.align(Alignment.BottomCenter).navigationBarsPadding()) {
-                    Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
-                        if (origin != null) {
-                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
-                                TextButton({ finishPreview(false) }) { Text("Return") }
-                                TextButton({ finishPreview(true) }) { Text("Read here") }
-                                val i = hits.indexOf(preview)
-                                if (i >= 0) {
-                                    TextButton({ jump(hits[i - 1]) }, enabled = i > 0) { Text("Prev") }
-                                    TextButton({ jump(hits[i + 1]) }, enabled = i < hits.lastIndex) { Text("Next") }
-                                }
+        // Read visibility only during placement. Hidden bars stay measured but
+        // unplaced, so a tap neither recomposes nor resizes the navigator.
+        Box(surface.layout { child, constraints ->
+            val bars = child.measure(constraints)
+            layout(bars.width, bars.height) {
+                if (panel == null && (r.chrome || touch || preview != null)) bars.place(0, 0)
+                else if (opening) bars.place(0, 0, zIndex = -1f)
+            }
+        }) {
+            Surface(Modifier.align(Alignment.TopCenter).statusBarsPadding()) {
+                LayerTopBar(current.item.title, 16.dp, leadingIcon = LayerIcons.Back, leadingDescription = "Library", onLeadingClick = { c.close(keepPage = origin == null) }, trailing = {
+                    val place = if (preview != null && r.userNavigation) loc else preview?.locator ?: r.place
+                    val saved = entries.any { it.bookmarks(place) }
+                    LayerIconButton(
+                        if (saved) R.drawable.ic_leaf_bookmark_filled else R.drawable.ic_leaf_bookmark,
+                        if (saved) "Remove bookmark" else "Add bookmark",
+                        { c.toggleBookmark(current, place) },
+                        tint = if (saved) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                })
+            }
+            Surface(Modifier.align(Alignment.BottomCenter).navigationBarsPadding()) {
+                Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
+                    if (origin != null) {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+                            TextButton({ finishPreview(false) }) { Text("Return") }
+                            TextButton({ finishPreview(true) }) { Text("Read here") }
+                            val i = hits.indexOf(preview)
+                            if (i >= 0) {
+                                TextButton({ jump(hits[i - 1]) }, enabled = i > 0) { Text("Prev") }
+                                TextButton({ jump(hits[i + 1]) }, enabled = i < hits.lastIndex) { Text("Next") }
                             }
-                        } else {
-                            var scrub by remember { mutableStateOf<Float?>(null) }
-                            val index = scrub?.toInt() ?: page
-                            val progress = ((loc.locations.totalProgression ?: 0.0) * 100).toInt()
-                            Text(if (r.pdf != null) "Page ${index + 1} of ${r.positions.size}"
-                                else "${loc.title ?: "Position ${index + 1}"} · $progress%",
-                                style = MaterialTheme.typography.labelMedium, maxLines = 1)
-                            if (r.positions.size > 1) PositionSlider(scrub ?: page.toFloat(),
-                                r.positions.lastIndex, { scrub = it }) {
-                                scrub?.let { jump(Target(r.positions[it.toInt()])) }
-                                scrub = null
-                            }
-                            if (!tools) Tools(::tool)
-                            if (touch) Row {
-                                TextButton({ r.turn(-1) }) { Text("Previous") }
-                                TextButton({ r.turn(1) }) { Text("Next") }
-                            }
+                        }
+                    } else {
+                        var scrub by remember { mutableStateOf<Float?>(null) }
+                        val index = scrub?.toInt() ?: page
+                        val progress = ((loc.locations.totalProgression ?: 0.0) * 100).toInt()
+                        Text(if (r.pdf != null) "Page ${index + 1} of ${r.positions.size}"
+                            else "${loc.title ?: "Position ${index + 1}"} · $progress%",
+                            style = MaterialTheme.typography.labelMedium, maxLines = 1)
+                        if (r.positions.size > 1) PositionSlider(scrub ?: page.toFloat(),
+                            r.positions.lastIndex, { scrub = it }) {
+                            scrub?.let { jump(Target(r.positions[it.toInt()])) }
+                            scrub = null
+                        }
+                        if (!plan.table) Tools(::tool)
+                        if (touch) Row {
+                            TextButton({ r.turn(-1) }) { Text("Previous") }
+                            TextButton({ r.turn(1) }) { Text("Next") }
                         }
                     }
                 }
             }
         }
-        if (tools) {
-            val x = if (side && !right) split + half else 0.dp
+        if (panel != null || plan.table) {
+            val left = plan.side && hinge != null && split < maxWidth / 2
+            val x = if (plan.side && !left) split + half else 0.dp
             // The keyboard moves only the tools. It must never reflow the WebView.
             val keyboard = WindowInsets.ime.exclude(WindowInsets.systemBars).getBottom(density)
             val available = (maxHeight - with(density) { keyboard.toDp() }).coerceAtLeast(1.dp)
-            val y = if (plan.table) split + half else if (bottom) available * .43f else 0.dp
-            Surface(Modifier.absoluteOffset(x, y).size((if (right) split - half else maxWidth - x).coerceAtLeast(1.dp),
+            val y = if (plan.table) split + half else if (plan.side) 0.dp else available * .43f
+            Surface(Modifier.absoluteOffset(x, y).size((if (left) split - half else maxWidth - x).coerceAtLeast(1.dp),
                 (available - y).coerceAtLeast(1.dp)), color = MaterialTheme.colorScheme.surfaceContainerLow) {
                 Column(Modifier.padding(horizontal = 16.dp)) {
                     val active = panel
@@ -403,8 +408,12 @@ private fun ReadingSurface(activity: MainActivity, c: LeafController, current: O
                         Panel.Mark -> chosen?.let { target ->
                             EditMark(activity, c, current, target, { show(null) }, { jump(target) })
                         }
-                        Panel.Margin -> cut?.let { boundary ->
-                            Margin(activity, c, current, boundary, chosen!!) { show(null) }
+                        Panel.Margin -> {
+                            val boundary = cut
+                            if (boundary == null) {
+                                SelectionQuote(chosen?.quote.orEmpty())
+                                Text("Checking reading position…", style = MaterialTheme.typography.bodyMedium)
+                            } else Margin(activity, c, current, boundary, chosen!!) { show(null) }
                         }
                     }
                 }
@@ -554,7 +563,7 @@ private fun copyPassage(activity: MainActivity, c: LeafController, quote: String
 @Composable private fun EditMark(activity: MainActivity, c: LeafController, open: Open, target: Target,
                                   dismiss: () -> Unit, jump: () -> Unit) {
     val old = target.mark
-    val draftKey = old?.id ?: target.locator.toJSON().toString() + target.passage?.start
+    val draftKey = remember(target) { old?.id ?: target.locator.toJSON().toString() + target.passage?.start }
     var note by rememberSaveable(target) {
         mutableStateOf(open.drafts[draftKey] ?: old?.notes?.firstOrNull()?.value.orEmpty())
     }

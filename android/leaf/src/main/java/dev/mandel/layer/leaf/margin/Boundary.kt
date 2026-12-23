@@ -5,11 +5,13 @@ package dev.mandel.layer.leaf.margin
 import android.net.Uri
 import dev.mandel.layer.leaf.core.Boundary
 import dev.mandel.layer.leaf.reader.Reader
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import org.readium.r2.navigator.epub.EpubNavigatorFragment
 import org.readium.r2.shared.publication.Locator
 
-// Capture before ActionMode closes or the second column reflows. The DOM Range supplies
+// Capture before ActionMode closes. The DOM Range supplies
 // both endpoints even for a name repeated several times in the same paragraph.
 private const val probe = """
 (function () {
@@ -64,18 +66,21 @@ suspend fun Reader.boundary(selected: Locator? = null): Boundary? {
     val at = nav.currentLocator.value
     if (pdf != null) return at.locations.position?.let { Boundary(it - 1) }
     val epub = nav as? EpubNavigatorFragment ?: return null
-    val links = pub.readingOrder.map { it.url().removeFragment() }
-    val href = at.href.removeFragment()
-    val unit = links.indexOf(href)
-    if (unit < 0 || links.lastIndexOf(href) != unit || selected != null && selected.href != at.href) return null
-    val raw = epub.evaluateJavascript(probe)
-    if (navigator != nav || at != nav.currentLocator.value) return null
-    val data = raw?.let { runCatching { JSONObject(it) }.getOrNull() } ?: return null
-    val path = data.getString("path")
-    if (!path.startsWith("/publication/") || Uri.decode(path.removePrefix("/publication/")) != Uri.decode(href.toString()))
-        return null
-    val quote = data.getString("selection")
-    if (quote.trim() != selected?.text?.highlight.orEmpty().trim()) return null
-    val chapter = data.getString("chapter").ifBlank { at.title.orEmpty() }
-    return Boundary(unit, data.getString("earlier"), quote, chapter, data.getString("nearby"))
+    if (selected != null && selected.href != at.href) return null
+    val raw = epub.evaluateJavascript(probe) ?: return null
+    val result = withContext(Dispatchers.Default) {
+        val href = at.href.removeFragment()
+        val links = pub.readingOrder.map { it.url().removeFragment() }
+        val unit = links.indexOf(href)
+        if (unit < 0 || links.lastIndexOf(href) != unit) return@withContext null
+        val data = runCatching { JSONObject(raw) }.getOrNull() ?: return@withContext null
+        val path = data.getString("path")
+        if (!path.startsWith("/publication/") || Uri.decode(path.removePrefix("/publication/")) != Uri.decode(href.toString()))
+            return@withContext null
+        val quote = data.getString("selection")
+        if (quote.trim() != selected?.text?.highlight.orEmpty().trim()) return@withContext null
+        val chapter = data.getString("chapter").ifBlank { at.title.orEmpty() }
+        Boundary(unit, data.getString("earlier"), quote, chapter, data.getString("nearby"))
+    }
+    return result.takeIf { navigator === nav && at == nav.currentLocator.value }
 }

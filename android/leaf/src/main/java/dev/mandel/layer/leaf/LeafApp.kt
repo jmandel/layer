@@ -47,6 +47,8 @@ class LeafController(val app: Application) {
     val sync = dev.mandel.layer.leaf.sync.LeafSync(app, db, io)
     private val writes = Dispatchers.IO.limitedParallelism(1)
     private val covers = LruCache<String, Bitmap>(32)
+    @Volatile internal var localWriter: String? = null
+        private set
     val books = MutableStateFlow<List<Book>?>(null)
     val marks = MutableStateFlow<List<Mark>>(emptyList())
     val opened = MutableStateFlow<Open?>(null)
@@ -62,7 +64,10 @@ class LeafController(val app: Application) {
         io.launch {
             var first = true
             db.libraryChanges.collect {
-                books.value = db.library()
+                // The first access to writer can synchronously commit a new device ID.
+                val library = db.library()
+                if (library.isNotEmpty()) localWriter = db.writer
+                books.value = library
                 if (first) {
                     first = false
                     db.reconcileCopies()
@@ -114,9 +119,10 @@ class LeafController(val app: Application) {
     // Prepare only the first Continue tile, and only after this device has read it.
     fun prepareRecent() {
         if (opened.value != null || opening.value != null) return
+        val writer = localWriter ?: return
         val recent = books.value?.filter { it.status == "Reading" }
             ?.maxByOrNull { it.current!!.time } ?: return
-        if (recent.local && recent.format == "EPUB" && recent.places.singleOrNull()?.writer == db.writer)
+        if (recent.local && recent.format == "EPUB" && recent.places.singleOrNull()?.writer == writer)
             open(recent, prepare = true)
     }
 
@@ -182,7 +188,7 @@ class LeafController(val app: Application) {
         current.reader.userNavigation = false
         current.reader.chrome = false
         current.parked = true
-        if (!keepPage || current.reader.pdf != null) releaseParked()
+        if (!keepPage) releaseParked()
     }
 
     fun releaseParked() {

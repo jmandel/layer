@@ -24,9 +24,11 @@ to the same name, a book can import successfully but fail to open. The script co
   tags. Note versions live on the mark. The local copy table and FTS index never go to Layer.
   Files match by SHA-256. To recover a missing copy, locate the matching file or acquire it
   again from Catalogs. Layer Trash restores records. Local copy removal is separate.
-- `Reader` hosts a fresh navigator fragment when switching between one and two leaves.
-  EPUB jumps (including search preview and Return) also start a fresh pager at the requested
-  locator. Readium 3.1.1 can otherwise load a locator on a page whose view has been destroyed.
+- Reader panels overlay the current page or spread. The keyboard moves only the panel.
+  In tabletop posture the horizontal hinge reserves the lower screen for tools. Switching
+  spread or posture can rebuild the navigator. Jumps try the attached navigator first and
+  rebuild only if it rejects the locator. Normal trips to Library keep one reader mounted for
+  up to a minute, until switching books or leaving the app.
   The PDF adapter renders bounded page bitmaps, with native text rectangles and Compose zoom.
   PDF search scans pages incrementally. EPUB search uses the publication service.
 - EPUB typography defaults to the publisher. Changing the palette, size, margins or spread
@@ -38,6 +40,9 @@ to the same name, a book can import successfully but fail to open. The script co
   local publication, inline SVG and image data URIs are eligible. AndroidSVG has no external
   resolver. Encoded images are limited to 32 MiB (4 MiB for SVG and inline data). Large rasters
   are subsampled when their decoded size exceeds the bitmap budget.
+- Margin shows the selected quote while checking the live range. Closing the panel cancels
+  generation and releases the Layer service on a worker after the request finishes cleanup.
+  The folded and unfolded activity tests hold cancellation open while checking dismissal.
 - Margin accepts editable questions. With **Include book & chapter** on, Leaf adds the title,
   author and section heading or number. For EPUB selections, `Boundary` captures the exact
   live range and up to 240 preceding UTF-16 units from the same visible paragraph. PDF uses

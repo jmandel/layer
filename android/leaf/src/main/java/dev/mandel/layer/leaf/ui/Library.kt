@@ -85,7 +85,7 @@ fun Root(activity: MainActivity, c: LeafController, fold: FoldingFeature?, resto
             current?.let { open ->
                 key(open) {
                     Reading(activity, c, open, fold)
-                    // Keep one live EPUB for quick round trips to Library.
+                    // Keep one live reader for quick round trips to Library.
                     if (open.parked) LaunchedEffect(Unit) {
                         delay(60_000)
                         c.releaseParked()

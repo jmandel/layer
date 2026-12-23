@@ -85,7 +85,7 @@ internal class PdfBitmaps(
 class PdfEngine(val file: PdfFile) : PdfEngineProvider<PdfLayout, PdfLayout, PdfEditor> {
     internal val bitmaps = PdfBitmaps(render = file::render)
     var marks by mutableStateOf(listOf<Ink>())
-    internal var select: (SelectionAction, Passage, Boundary?) -> Unit = { _, _, _ -> }
+    internal var select: suspend (SelectionAction, Passage, Boundary?) -> Unit = { _, _, _ -> }
     var activate: (String) -> Unit = {}
     var tap: (Float) -> Unit = {}
     override fun createEmptyPreferences() = PdfLayout()
@@ -164,7 +164,7 @@ internal suspend fun PointerInputScope.pdfTaps(
 internal class PdfSelection(val passage: Passage, raw: String, private val bounds: Rect) {
     private val cut = Boundary.pdf(passage.page, raw, passage)
 
-    fun menu(scope: CoroutineScope, select: (SelectionAction, Passage, Boundary?) -> Unit, dismiss: () -> Unit) =
+    fun menu(scope: CoroutineScope, select: suspend (SelectionAction, Passage, Boundary?) -> Unit, dismiss: () -> Unit) =
         SelectionMenu(scope, bounds, dismiss) { action ->
             select(action, passage, if (action == SelectionAction.Ask) cut else null)
         }
