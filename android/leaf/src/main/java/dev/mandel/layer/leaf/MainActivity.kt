@@ -1,59 +1,78 @@
-@file:OptIn(org.readium.r2.shared.ExperimentalReadiumApi::class)
-
 package dev.mandel.layer.leaf
 
+import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
-import androidx.activity.compose.rememberLauncherForActivityResult
+import android.view.KeyEvent
 import androidx.activity.compose.setContent
-import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.layout.*
-import androidx.compose.material3.*
+import androidx.activity.enableEdgeToEdge
 import androidx.compose.runtime.*
-import androidx.compose.ui.Modifier
 import androidx.fragment.app.FragmentActivity
+import androidx.window.layout.FoldingFeature
+import androidx.window.layout.WindowInfoTracker
 import dev.mandel.layer.design.LayerTheme
-import dev.mandel.layer.design.TwoPaneMin
-import dev.mandel.layer.leaf.reader.*
-import kotlinx.coroutines.*
-import org.readium.r2.navigator.epub.EpubPreferences
-import org.readium.r2.navigator.preferences.ColumnCount
-import java.io.File
+import dev.mandel.layer.leaf.ui.Root
 
 class MainActivity : FragmentActivity() {
+    val controller get() = (application as LeafApp).controller
+    var incoming by mutableStateOf<List<Uri>>(emptyList())
+    var volume: ((Int) -> Unit)? = null
+    private val held = mutableSetOf<Int>()
+
     override fun onCreate(savedInstanceState: Bundle?) {
-        // Readium navigator constructors need a live publication. Reopen rather than restore fragments.
+        // Publication-backed fragments cannot be restored before asynchronous file opening.
         super.onCreate(null)
+        enableEdgeToEdge()
+        if (savedInstanceState == null) receive(intent)
         setContent {
-            LayerTheme {
-                val scope = rememberCoroutineScope()
-                var reader by remember { mutableStateOf<Reader?>(null) }
-                var status by remember { mutableStateOf("Open EPUB or PDF") }
-                val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-                    if (uri != null) scope.launch {
-                        status = "Opening…"
-                        reader = runCatching {
-                            withContext(Dispatchers.IO) {
-                                val file = File(cacheDir, "preview")
-                                contentResolver.openInputStream(uri)!!.use { input -> file.outputStream().use(input::copyTo) }
-                                Books(applicationContext).open(file).reader()
-                            }
-                        }.getOrNull()
-                        status = "Couldn’t open this book. Try another"
-                    }
+            val layout by remember { WindowInfoTracker.getOrCreate(this).windowLayoutInfo(this) }
+                .collectAsState(null)
+            val fold = layout?.displayFeatures?.filterIsInstance<FoldingFeature>()?.firstOrNull {
+                it.isSeparating || it.state == FoldingFeature.State.HALF_OPENED ||
+                    it.occlusionType == FoldingFeature.OcclusionType.FULL
+            }
+            LayerTheme { Root(this, controller, fold, savedInstanceState?.getString("book")) }
+        }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        outState.putString("book", controller.opened.value?.item?.id)
+        super.onSaveInstanceState(outState)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        receive(intent)
+    }
+
+    @Suppress("DEPRECATION")
+    private fun receive(intent: Intent) {
+        if (intent.action !in listOf(Intent.ACTION_SEND, Intent.ACTION_VIEW, Intent.ACTION_SEND_MULTIPLE)) return
+        incoming = runCatching {
+            buildList {
+                intent.data?.let(::add)
+                if (intent.action == Intent.ACTION_SEND_MULTIPLE) {
+                    addAll(intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM).orEmpty())
+                } else intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)?.let(::add)
+                intent.clipData?.let { clip -> repeat(clip.itemCount) { clip.getItemAt(it).uri?.let(::add) } }
+            }.distinct().filter { it.scheme == "content" }
+        }.getOrDefault(emptyList())
+        if (incoming.isEmpty()) controller.message("Choose an EPUB or PDF from Files.")
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        val key = event.keyCode
+        if (event.action == KeyEvent.ACTION_UP && held.remove(key)) return true
+        if (event.action == KeyEvent.ACTION_DOWN && hasWindowFocus() &&
+            (key == KeyEvent.KEYCODE_VOLUME_DOWN || key == KeyEvent.KEYCODE_VOLUME_UP)) {
+            volume?.let {
+                if (event.repeatCount == 0) {
+                    held.add(key)
+                    it(if (key == KeyEvent.KEYCODE_VOLUME_DOWN) 1 else -1)
                 }
-                Surface(Modifier.fillMaxSize()) {
-                    BoxWithConstraints {
-                        val paired = maxWidth >= TwoPaneMin
-                        val r = reader
-                        if (r == null) {
-                            Button({ picker.launch(arrayOf("application/pdf", "application/epub+zip")) }) { Text(status) }
-                        } else {
-                            r.PageHost(this@MainActivity, PdfLayout(paired),
-                                EpubPreferences(columnCount = if (paired) ColumnCount.TWO else ColumnCount.ONE), Modifier.fillMaxSize())
-                        }
-                    }
-                }
+                return true
             }
         }
+        return super.dispatchKeyEvent(event)
     }
 }

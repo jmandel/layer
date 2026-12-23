@@ -1,0 +1,383 @@
+@file:OptIn(org.readium.r2.shared.ExperimentalReadiumApi::class)
+
+package dev.mandel.layer.leaf.ui
+
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.*
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.window.layout.FoldingFeature
+import dev.mandel.layer.design.*
+import dev.mandel.layer.leaf.*
+import dev.mandel.layer.leaf.core.*
+import dev.mandel.layer.leaf.db.*
+import dev.mandel.layer.leaf.reader.*
+import dev.mandel.layer.leaf.reader.Target
+import kotlinx.coroutines.*
+import org.json.JSONObject
+import org.readium.r2.navigator.DecorableNavigator
+import org.readium.r2.navigator.epub.EpubPreferences
+import org.readium.r2.navigator.preferences.*
+import org.readium.r2.navigator.preferences.Color as InkColor
+import org.readium.r2.shared.publication.Locator
+import org.readium.r2.shared.publication.epub.EpubLayout
+import org.readium.r2.shared.publication.presentation.presentation
+
+private data class Look(val palette: Int, val font: String = "Publisher", val size: Float = 1f,
+    val margins: Float = 1f, val line: Float = 1.4f, val single: Boolean = false,
+    val volume: Boolean = false, val width: Boolean = false, val hyphens: Boolean = false) {
+    val paper get() = listOf(0xfffdfbf6, 0xfff4e6cb, 0xff1b1d20, 0xff000000)[palette].toInt()
+    fun preferences(paired: Boolean) = EpubPreferences(
+        columnCount = if (paired) ColumnCount.TWO else ColumnCount.ONE,
+        spread = if (paired) Spread.ALWAYS else Spread.NEVER,
+        fontFamily = when (font) { "Serif" -> FontFamily.SERIF; "Sans" -> FontFamily.SANS_SERIF; else -> null },
+        fontSize = size.toDouble(), pageMargins = margins.toDouble(), lineHeight = line.toDouble(),
+        publisherStyles = false, hyphens = hyphens, scroll = false,
+        theme = when (palette) { 0 -> Theme.LIGHT; 1 -> Theme.SEPIA; else -> Theme.DARK },
+        backgroundColor = InkColor(paper), textColor = InkColor(if (palette >= 2) 0xffdddcd9.toInt() else 0xff28251f.toInt()),
+    )
+}
+
+@Composable
+private fun rememberLook(c: LeafController): MutableState<Look> {
+    val initial = Look(if (isSystemInDarkTheme()) 2 else 0)
+    val state = remember { mutableStateOf(initial) }
+    LaunchedEffect(Unit) {
+        val prefs = withContext(Dispatchers.IO) { c.app.getSharedPreferences("reading", Context.MODE_PRIVATE).also {
+            it.all
+        } }
+        state.value = Look(prefs.getInt("palette", initial.palette), prefs.getString("font", null) ?: "Publisher",
+            prefs.getFloat("size", 1f), prefs.getFloat("margin", 1f), prefs.getFloat("line", 1.4f),
+            prefs.getBoolean("single", false), prefs.getBoolean("volume", false), prefs.getBoolean("width", false),
+            prefs.getBoolean("hyphens", false))
+        snapshotFlow { state.value }.collect { look ->
+            prefs.edit().putInt("palette", look.palette).putString("font", look.font).putFloat("size", look.size)
+                .putFloat("margin", look.margins).putFloat("line", look.line).putBoolean("single", look.single)
+                .putBoolean("volume", look.volume).putBoolean("width", look.width).putBoolean("hyphens", look.hyphens).apply()
+        }
+    }
+    return state
+}
+
+private enum class Panel { Contents, Search, Appearance, Mark, Margin }
+
+@Composable
+fun Reading(activity: MainActivity, c: LeafController, current: Open, fold: FoldingFeature?) {
+    val r = current.reader
+    val scope = rememberCoroutineScope()
+    var look by rememberLook(c)
+    val marks by c.marks.collectAsState()
+    var panel by remember { mutableStateOf<Panel?>(null) }
+    var chosen by remember { mutableStateOf<Target?>(null) }
+    var origin by remember { mutableStateOf<Locator?>(null) }
+    var preview by remember { mutableStateOf<Target?>(null) }
+    var query by rememberSaveable { mutableStateOf("") }
+    var hits by remember { mutableStateOf(listOf<Target>()) }
+    var external by remember { mutableStateOf<String?>(null) }
+    var suppressUntil by remember { mutableLongStateOf(0L) }
+    val touch = rememberTouchExploration()
+    val entries by produceState<List<Target>>(emptyList(), marks) {
+        value = withContext(Dispatchers.Default) { marks.mapNotNull(r::target) }
+    }
+    val nav = r.navigator
+    val loc = r.location
+    val page = (loc.locations.position ?: 1) - 1
+    fun show(next: Panel?, target: Target? = null) {
+        chosen = target
+        panel = next
+        r.chrome = false
+    }
+    fun jump(to: Target) {
+        origin = origin ?: loc
+        preview = to
+        show(null)
+        nav?.go(to.locator)
+    }
+    fun finishPreview(stay: Boolean) {
+        if (stay) c.save(current, loc) else origin?.let { nav?.go(it) }
+        suppressUntil = android.os.SystemClock.uptimeMillis() + 600
+        preview = null
+        origin = null
+    }
+    fun back() {
+        when {
+            panel != null -> show(null)
+            origin != null -> finishPreview(false)
+            r.chrome -> r.chrome = false
+            else -> c.close()
+        }
+    }
+    BackHandler { back() }
+    SideEffect {
+        r.moved = {
+            if (origin == null && panel == null && android.os.SystemClock.uptimeMillis() > suppressUntil) c.save(current, it)
+        }
+        r.external = { if (it.startsWith("https://") || it.startsWith("http://")) external = it }
+        r.markTapped = { id -> entries.find { it.mark?.id == id }?.let { show(Panel.Mark, it) } }
+        r.selected = { position, range -> show(Panel.Mark, Target(position, range)) }
+    }
+    DisposableEffect(panel, look.volume, touch, r.chrome, origin) {
+        activity.volume = if (look.volume && !touch && panel == null && !r.chrome && origin == null) r::turn else null
+        onDispose { activity.volume = null }
+    }
+    LaunchedEffect(entries, preview, nav, chosen) {
+        val marked = entries.filter { it.mark?.ink in inks.indices && it.quote.isNotBlank() }
+        (nav as? DecorableNavigator)?.applyDecorations(marked.map {
+            it.decoration(it.mark!!.id, inks[it.mark.ink].second)
+        }, "marks")
+        val temporary = listOfNotNull(preview, chosen?.takeIf { it.mark == null && it.quote.isNotBlank() })
+        (nav as? DecorableNavigator)?.applyDecorations(temporary.mapIndexed { i, target ->
+            target.decoration("hit$i", inks[0].second)
+        }, "search")
+        r.pdf?.marks = (marked + temporary).mapNotNull { entry ->
+            entry.passage?.let { Ink(it, inks[entry.mark?.ink ?: 0].second) }
+        }
+    }
+    val toc by produceState(listOf<Target>(), r) { value = withContext(Dispatchers.Default) { r.contents() } }
+    val density = LocalDensity.current
+    var offset by remember { mutableStateOf(androidx.compose.ui.geometry.Offset.Zero) }
+    BoxWithConstraints(Modifier.fillMaxSize().background(Color(look.paper))
+        .onGloballyPositioned { offset = it.boundsInWindow().topLeft }) {
+        val hinge = fold?.let { feature ->
+            val vertical = feature.orientation == FoldingFeature.Orientation.VERTICAL
+            val bounds = feature.bounds
+            val start = if (vertical) bounds.left - offset.x else bounds.top - offset.y
+            val end = if (vertical) bounds.right - offset.x else bounds.bottom - offset.y
+            Hinge(vertical, (start / density.density).toInt(), (end / density.density).toInt())
+        }
+        val plan = layout(maxWidth.value.toInt(), maxHeight.value.toInt(), density.fontScale, hinge, look.single)
+        val split = plan.split.dp
+        val half = plan.gap.dp / 2
+        val tools = panel != null || plan.table || (hinge != null && !plan.spread)
+        val side = tools && plan.side
+        val bottom = tools && !side
+        val pageWidth = if (side) (split - half).coerceAtLeast(1.dp) else maxWidth
+        val pageHeight = when {
+            plan.table -> (split - half).coerceAtLeast(1.dp)
+            bottom -> maxHeight * .43f
+            else -> maxHeight
+        }
+        val paired = plan.spread && !tools
+        val arrangement = PdfLayout(paired, look.width, plan.gap)
+        LaunchedEffect(arrangement, pageWidth, pageHeight, look) {
+            suppressUntil = android.os.SystemClock.uptimeMillis() + 750
+        }
+        r.PageHost(activity, arrangement, look.preferences(paired), Modifier.size(pageWidth, pageHeight))
+        if (r.chrome || touch || preview != null) {
+            Box(Modifier.size(pageWidth, pageHeight)) {
+                Surface(Modifier.align(Alignment.TopCenter)) {
+                    LayerTopBar(current.item.title, 16.dp, leadingIcon = LayerIcons.Back, leadingDescription = "Library", onLeadingClick = c::close, trailing = {
+                        LayerIconButton(LayerIcons.Add, "Bookmark", {
+                            c.mark(current, loc, null, -1, "")
+                            c.message("Bookmark saved")
+                        })
+                    })
+                }
+                Surface(Modifier.align(Alignment.BottomCenter)) {
+                    Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp)) {
+                        if (origin != null) {
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+                                TextButton({ finishPreview(false) }) { Text("Return") }
+                                TextButton({ finishPreview(true) }) { Text("Read here") }
+                                val i = hits.indexOf(preview)
+                                if (i >= 0) {
+                                    TextButton({ jump(hits[i - 1]) }, enabled = i > 0) { Text("Prev") }
+                                    TextButton({ jump(hits[i + 1]) }, enabled = i < hits.lastIndex) { Text("Next") }
+                                }
+                            }
+                        } else {
+                            var scrub by remember { mutableStateOf<Float?>(null) }
+                            val index = scrub?.toInt() ?: page
+                            val progress = ((loc.locations.totalProgression ?: 0.0) * 100).toInt()
+                            Text(if (r.pdf != null) "Page ${index + 1} of ${r.positions.size}"
+                                else "${loc.title ?: "Position ${index + 1}"} · $progress%",
+                                style = MaterialTheme.typography.labelMedium, maxLines = 1)
+                            if (r.positions.size > 1) Slider(scrub ?: page.toFloat(), { scrub = it },
+                                valueRange = 0f..r.positions.lastIndex.toFloat(), onValueChangeFinished = {
+                                    scrub?.let { jump(Target(r.positions[it.toInt()])) }; scrub = null
+                                })
+                            Tools { show(it) }
+                            if (touch) Row {
+                                TextButton({ r.turn(-1) }) { Text("Previous") }
+                                TextButton({ r.turn(1) }) { Text("Next") }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (tools) {
+            val x = if (side) split + half else 0.dp
+            val y = if (plan.table) split + half else if (bottom) pageHeight else 0.dp
+            Surface(Modifier.absoluteOffset(x, y).size((maxWidth - x).coerceAtLeast(1.dp),
+                (maxHeight - y).coerceAtLeast(1.dp)), color = MaterialTheme.colorScheme.surfaceContainerLow) {
+                Column(Modifier.padding(horizontal = 16.dp)) {
+                    val active = panel
+                    if (active != null) LayerTopBar(active.name, 0.dp, trailing = {
+                        LayerIconButton(LayerIcons.Close, "Close", { show(null) })
+                    })
+                    when (active) {
+                        null -> Tools { show(it) }
+                        Panel.Appearance -> Appearance(look, r, { look = it })
+                        Panel.Contents -> Contents(toc, entries, ::jump, { show(Panel.Mark, it) })
+                        Panel.Search -> Search(r, query, { query = it }, hits, { hits = it }, ::jump)
+                        Panel.Mark -> chosen?.let { target ->
+                            EditMark(activity, c, current, target, { show(null) }, { jump(target) })
+                        }
+                        Panel.Margin -> Text("Select text to look up a passage.")
+                    }
+                }
+            }
+        }
+    }
+    external?.let { link ->
+        AlertDialog({ external = null }, title = { Text("Open in browser?") }, text = { Text(link, maxLines = 4) },
+            confirmButton = { TextButton({
+                runCatching { activity.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(link))) }
+                external = null
+            }) { Text("Open") } })
+    }
+}
+
+@Composable private fun Tools(show: (Panel) -> Unit) {
+    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.SpaceEvenly) {
+        for (panel in Panel.entries.filter { it != Panel.Mark }) {
+            TextButton({ show(panel) }, contentPadding = PaddingValues(horizontal = 8.dp)) {
+                Text(if (panel == Panel.Appearance) "Aa" else panel.name)
+            }
+        }
+    }
+}
+
+@Composable private fun Appearance(look: Look, reader: Reader, update: (Look) -> Unit) {
+    Column(Modifier.verticalScroll(rememberScrollState()).padding(bottom = 24.dp)) {
+        val palettes = listOf("Paper", "Sepia", "Dark", "AMOLED")
+        Options("Page", palettes, palettes[look.palette]) { update(look.copy(palette = palettes.indexOf(it))) }
+        if (reader.pdf != null) Toggle("Fit width", look.width) { update(look.copy(width = it)) }
+        else if (reader.pub.metadata.presentation.layout != EpubLayout.FIXED) {
+            Options("Typeface", listOf("Publisher", "Serif", "Sans"), look.font) { update(look.copy(font = it)) }
+            Text("Size · ${(look.size * 100).toInt()}%")
+            Slider(look.size, { update(look.copy(size = it)) }, valueRange = .75f..2.25f)
+            Text("Line height · %.1f".format(look.line))
+            Slider(look.line, { update(look.copy(line = it)) }, valueRange = 1f..2f)
+            Text("Margins · %.1f".format(look.margins))
+            Slider(look.margins, { update(look.copy(margins = it)) }, valueRange = .5f..2f)
+            Toggle("Hyphenation", look.hyphens) { update(look.copy(hyphens = it)) }
+        }
+        Toggle("Always one page", look.single) { update(look.copy(single = it)) }
+        Toggle("Turn with volume keys", look.volume) { update(look.copy(volume = it)) }
+        TextButton({ update(Look(look.palette)) }) { Text("Reset layout") }
+    }
+}
+
+@Composable private fun Contents(toc: List<Target>, marks: List<Target>, jump: (Target) -> Unit, edit: (Target) -> Unit) {
+    var tab by remember { mutableStateOf("Chapters") }
+    var ink by remember { mutableStateOf("") }
+    Options("Go to", listOf("Chapters", "Bookmarks", "Highlights"), tab) { tab = it }
+    if (tab == "Highlights") Options("Color", listOf("") + inks.map { it.first }, ink) { ink = it }
+    val list = if (tab == "Chapters") toc else marks.filter {
+        if (tab == "Bookmarks") it.mark!!.ink == -1
+        else it.mark!!.ink >= 0 && (ink.isEmpty() || inks.getOrNull(it.mark.ink)?.first == ink)
+    }
+    LazyColumn {
+        if (list.isEmpty()) item { Text("Nothing here yet.", Modifier.padding(vertical = 16.dp)) }
+        items(list) { item ->
+            Column(Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable {
+                if (item.mark == null) jump(item) else edit(item)
+            }.padding(start = (item.depth * 12).dp, top = 12.dp, bottom = 12.dp)) {
+                Text(item.label.ifEmpty { item.locator.href.toString() })
+                if (item.quote.isNotEmpty()) Text(item.quote, maxLines = 3, style = MaterialTheme.typography.bodySmall)
+                item.mark?.notes?.firstOrNull()?.let { Text(it.value, color = MaterialTheme.colorScheme.primary) }
+            }
+        }
+    }
+}
+
+@Composable private fun Search(reader: Reader, query: String, change: (String) -> Unit, hits: List<Target>,
+                               found: (List<Target>) -> Unit, jump: (Target) -> Unit) {
+    var info by remember { mutableStateOf("") }
+    PillSearch(query, change, "Search this book")
+    LaunchedEffect(query) {
+        found(emptyList())
+        info = ""
+        if (query.isBlank()) return@LaunchedEffect
+        delay(220)
+        info = "Searching…"
+        try {
+            withContext(Dispatchers.IO) {
+                reader.find(query.trim()) { values, count ->
+                    found(values)
+                    info = if (count == 0) "${values.size} matches" else "Searching… ${values.size} matches"
+                }
+            }
+        } catch (e: CancellationException) { throw e }
+        catch (_: Exception) { info = "Couldn’t search this book." }
+    }
+    Text(info, Modifier.padding(vertical = 8.dp))
+    LazyColumn {
+        items(hits) { target ->
+            Text(target.label, Modifier.fillMaxWidth().heightIn(min = TouchMin).clickable { jump(target) }.padding(vertical = 12.dp))
+        }
+    }
+}
+
+@Composable private fun EditMark(activity: MainActivity, c: LeafController, open: Open, target: Target,
+                                  dismiss: () -> Unit, jump: () -> Unit) {
+    val old = target.mark
+    var note by rememberSaveable(target) { mutableStateOf(old?.notes?.firstOrNull()?.value.orEmpty()) }
+    var ink by remember(target) { mutableIntStateOf(old?.ink ?: 0) }
+    Column(Modifier.verticalScroll(rememberScrollState()).padding(bottom = 16.dp)) {
+        if (old != null) TextButton(jump) { Text("Go to ${old.label}") }
+        if (target.quote.isNotEmpty()) {
+            Text(target.quote, maxLines = 5)
+            Row {
+                TextButton({
+                    activity.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("Passage", target.quote))
+                    c.message("Copied")
+                }) { Text("Copy") }
+                val lookup = remember(target) { Intent(Intent.ACTION_PROCESS_TEXT).setType("text/plain")
+                    .putExtra(Intent.EXTRA_PROCESS_TEXT, target.quote).putExtra(Intent.EXTRA_PROCESS_TEXT_READONLY, true) }
+                val available by produceState(false, target) {
+                    value = withContext(Dispatchers.IO) { lookup.resolveActivity(activity.packageManager) != null }
+                }
+                if (available) TextButton({ activity.startActivity(Intent.createChooser(lookup, "Look up")) }) { Text("Look up") }
+            }
+            Options("Highlight", inks.map { it.first }, inks.getOrNull(ink)?.first.orEmpty()) { name ->
+                ink = inks.indexOfFirst { it.first == name }
+            }
+        }
+        if (old != null && old.notes.size > 1) {
+            Text("Edited on another device. Combine both versions before saving.")
+            old.notes.drop(1).forEach { choice ->
+                Text(choice.value)
+                TextButton({ note += "\n" + choice.value }) { Text("Append") }
+            }
+        }
+        OutlinedTextField(note, { note = it }, Modifier.fillMaxWidth(), label = { Text("Margin note") }, minLines = 2)
+        Row(Modifier.padding(top = 8.dp)) {
+            Button({
+                if (old == null) c.mark(open, target.locator, target.passage, ink, note)
+                else c.edit { saveMark(old.copy(ink = ink), note, old.notes.size > 1) }
+                dismiss()
+            }) { Text(if (old == null) "Save highlight" else "Save") }
+            if (old != null) TextButton({ c.remove(Key(MARK, old.id)); dismiss() }) { Text("Delete") }
+        }
+    }
+}
