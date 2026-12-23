@@ -10,8 +10,10 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotDisplayed
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.core.view.WindowCompat
 import dev.mandel.layer.leaf.core.Book
 import dev.mandel.layer.leaf.reader.Books
+import dev.mandel.layer.leaf.reader.ImageHit
 import dev.mandel.layer.leaf.reader.reader
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.job
@@ -28,6 +30,39 @@ import org.robolectric.annotation.Config
 @Config(sdk = [35])
 class ActivityTest {
     @get:Rule val ui = createEmptyComposeRule()
+
+    @Test fun lightboxKeepsDarkSystemBarsAndRestoresReadingPalette() {
+        val host = Robolectric.buildActivity(MainActivity::class.java).setup()
+        val activity = host.get()
+        host.windowFocusChanged(true)
+        val controller = activity.controller
+        val bars = WindowCompat.getInsetsController(activity.window, activity.window.decorView)
+        val book = Book("river", "River", "", "epub", 0L, true, false, emptySet(), emptyList())
+        val reader = runBlocking { Books(activity).open(epub(activity.cacheDir)).reader() }
+        fun checkBars(light: Boolean) = ui.runOnIdle {
+            assertEquals(light, bars.isAppearanceLightStatusBars)
+            assertEquals(light, bars.isAppearanceLightNavigationBars)
+        }
+        for (palette in 0..3) {
+            ui.runOnIdle {
+                controller.readingPreferences.edit().putInt("palette", palette).apply()
+                controller.opened.value = Open(book, reader, emptyMap())
+            }
+            checkBars(palette < 2)
+            ui.runOnIdle { reader.image = ImageHit("one.xhtml", "images/map.svg", alt = "Map") }
+            ui.onNodeWithContentDescription("Map").assertIsDisplayed()
+            checkBars(false)
+            ui.runOnIdle { activity.onBackPressedDispatcher.onBackPressed() }
+            ui.onNodeWithContentDescription("Map").assertDoesNotExist()
+            checkBars(palette < 2)
+            ui.runOnIdle { controller.opened.value = null }
+        }
+        host.pause().stop().destroy()
+        ui.waitForIdle()
+        runBlocking { controller.io.coroutineContext.job.cancelAndJoin() }
+        reader.book.close()
+        controller.db.close()
+    }
 
     @Test fun togglingReaderChromeKeepsNavigatorAndPageBounds() {
         val host = Robolectric.buildActivity(MainActivity::class.java).setup()

@@ -2,6 +2,7 @@ package dev.mandel.layer.leaf
 
 import android.graphics.Color
 import android.graphics.drawable.ColorDrawable
+import android.view.View
 import androidx.activity.OnBackPressedDispatcher
 import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
 import androidx.compose.foundation.clickable
@@ -11,12 +12,16 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color as ComposeColor
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.core.view.drawToBitmap
 import dev.mandel.layer.leaf.core.Zoom
 import dev.mandel.layer.leaf.core.fitScale
 import dev.mandel.layer.leaf.reader.*
 import dev.mandel.layer.leaf.ui.Lightbox
+import dev.mandel.layer.leaf.ui.Look
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Rule
@@ -69,6 +74,28 @@ class ZoomTest {
 class LightboxTest {
     @get:Rule val ui = createComposeRule()
 
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    @Test fun transparentImagesKeepReaderPaperAcrossPalettes() {
+        var palette by mutableIntStateOf(0)
+        lateinit var view: View
+        ui.setContent {
+            view = LocalView.current
+            Lightbox("Map", ComposeColor(Look(palette).paper), palette >= 2, {}) {
+                object : ColorDrawable(Color.TRANSPARENT) {
+                    override fun getIntrinsicWidth() = 900
+                    override fun getIntrinsicHeight() = 200
+                }
+            }
+        }
+        val papers = listOf(0xfffdfbf6, 0xfff4e6cb, 0xff1b1d20, 0xff000000)
+        for ((index, paper) in papers.withIndex()) {
+            ui.runOnIdle { palette = index }
+            val pixels = ui.runOnIdle { view.drawToBitmap() }
+            assertEquals(paper.toInt(), pixels.getPixel(pixels.width / 2, pixels.height / 2))
+            assertEquals(if (index < 2) Color.BLACK else paper.toInt(), pixels.getPixel(1, 1))
+        }
+    }
+
     @Test fun longPressAndBackCloseWithoutPageTaps() {
         var showing by mutableStateOf(true)
         var taps = 0
@@ -76,7 +103,7 @@ class LightboxTest {
         ui.setContent {
             back = LocalOnBackPressedDispatcherOwner.current!!.onBackPressedDispatcher
             Box(Modifier.fillMaxSize().clickable { taps++ })
-            if (showing) Lightbox("Map", { showing = false }) {
+            if (showing) Lightbox("Map", ComposeColor.Black, true, { showing = false }) {
                 object : ColorDrawable(Color.BLUE) {
                     override fun getIntrinsicWidth() = 900
                     override fun getIntrinsicHeight() = 400

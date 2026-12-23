@@ -105,13 +105,15 @@ private enum class Panel { Contents, Search, Appearance, Mark, Margin }
 fun Reading(activity: MainActivity, c: LeafController, current: Open, fold: FoldingFeature?) {
     var look by rememberLook(c)
     val hit = current.reader.image
-    val dark = look.palette >= 2 || hit != null
-    if (!current.parked) DisposableEffect(dark) {
+    val paper = Color(look.paper)
+    val dark = look.palette >= 2
+    val darkBars = dark || hit != null
+    if (!current.parked) DisposableEffect(darkBars) {
         val bars = WindowCompat.getInsetsController(activity.window, activity.window.decorView)
         val status = bars.isAppearanceLightStatusBars
         val navigation = bars.isAppearanceLightNavigationBars
-        bars.isAppearanceLightStatusBars = !dark
-        bars.isAppearanceLightNavigationBars = !dark
+        bars.isAppearanceLightStatusBars = !darkBars
+        bars.isAppearanceLightNavigationBars = !darkBars
         onDispose {
             bars.isAppearanceLightStatusBars = status
             bars.isAppearanceLightNavigationBars = navigation
@@ -121,15 +123,15 @@ fun Reading(activity: MainActivity, c: LeafController, current: Open, fold: Fold
         val page = child.measure(constraints)
         layout(page.width, page.height) { if (!current.parked) page.place(0, 0) }
     }) {
-        LayerTheme(dark = look.palette >= 2) {
-            Surface(Modifier.fillMaxSize(), color = Color(look.paper)) {
+        LayerTheme(dark = dark) {
+            Surface(Modifier.fillMaxSize(), color = paper) {
                 Box(Modifier.windowInsetsPadding(WindowInsets.systemBars.union(WindowInsets.displayCutout))) {
                     ReadingSurface(activity, c, current, fold, look) { look = it }
                 }
             }
         }
         if (hit != null) key(hit) {
-            Lightbox(hit.alt, { current.reader.image = null }) { current.reader.pub.image(hit) }
+            Lightbox(hit.alt, paper, dark, { current.reader.image = null }) { current.reader.pub.image(hit) }
         }
     }
 }

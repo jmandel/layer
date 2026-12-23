@@ -30,7 +30,7 @@ import dev.mandel.layer.leaf.core.fitScale
 import kotlinx.coroutines.CancellationException
 
 @Composable
-internal fun Lightbox(alt: String, close: () -> Unit, load: suspend () -> Drawable) {
+internal fun Lightbox(alt: String, paper: Color, dark: Boolean, close: () -> Unit, load: suspend () -> Drawable) {
     BackHandler(onBack = close)
     var image by remember { mutableStateOf<Drawable?>(null) }
     var failed by remember { mutableStateOf(false) }
@@ -47,7 +47,7 @@ internal fun Lightbox(alt: String, close: () -> Unit, load: suspend () -> Drawab
     } ?: Size.Zero)
     var zoom by remember { mutableStateOf(Zoom()) }
     val dismissImage by rememberUpdatedState(close)
-    Box(Modifier.fillMaxSize().background(Color.Black)
+    Box(Modifier.fillMaxSize().background(if (dark) paper else Color.Black)
         .onSizeChanged { zoom = Zoom() }
         .semantics {
             paneTitle = "Image viewer"
@@ -71,8 +71,8 @@ internal fun Lightbox(alt: String, close: () -> Unit, load: suspend () -> Drawab
             else -> Canvas(Modifier.fillMaxSize()) {
                 val scale = fitScale(size, original) * zoom.scale
                 val middle = center + zoom.pan
-                // Transparent maps often have black ink. Keep paper behind just the image.
-                drawRect(Color.White, middle - Offset(original.width, original.height) * (scale / 2),
+                // Light paper keeps black ink legible. Dark paper already fills the window.
+                if (!dark) drawRect(paper, middle - Offset(original.width, original.height) * (scale / 2),
                     original * scale)
                 drawIntoCanvas { canvas ->
                     canvas.nativeCanvas.withSave {
