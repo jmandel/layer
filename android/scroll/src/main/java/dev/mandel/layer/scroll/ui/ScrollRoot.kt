@@ -106,7 +106,7 @@ internal fun ReadingWindow(controller: ScrollController, images: ImageCache, act
     val profileList = remember(profile?.actorKey) { LazyListState() }
     Box(Modifier.fillMaxSize()) {
         // The measured host never leaves composition during navigation or a fold change.
-        if (bridge != null) XHost(bridge, controller, xOpen, xState, actions::closeX)
+        if (bridge != null || xOpen) XHost(bridge, controller, xOpen, xState, actions::closeX)
         BoxWithConstraints(Modifier.fillMaxSize().background(scheme.surface).safeDrawingPadding()) {
             val wide = splitFeed(maxWidth.value)
             val gutter = if (wide) 24.dp else 16.dp
@@ -128,7 +128,10 @@ internal fun ReadingWindow(controller: ScrollController, images: ImageCache, act
                     when {
                         person != null -> ProfilePane(
                             profileList, person, savedKeys, images, gutter, now, !wide, actions::backDetail,
-                            controller.mutations::toggleFollow,
+                            onToggleFollow = {
+                                if (controller.feed.bskySession.value == null) actions.accounts = true
+                                else controller.mutations.toggleFollow()
+                            },
                             onOpenInXProfile = {
                                 val handle = person.profile.handle.removePrefix("@")
                                 actions.showRoute(handle, "https://x.com/$handle")
@@ -193,7 +196,7 @@ internal fun Modifier.covered(hidden: Boolean): Modifier =
     if (hidden) clearAndSetSemantics { invisibleToUser() } else this
 
 @Composable
-internal fun XHost(bridge: XWebViewBridge, controller: ScrollController, visible: Boolean, state: XBridgeState, close: () -> Unit) {
+internal fun XHost(bridge: XWebViewBridge?, controller: ScrollController, visible: Boolean, state: XBridgeState, close: () -> Unit) {
     Column(
         Modifier.fillMaxSize().zIndex(if (visible) 3f else -1f)
             .background(MaterialTheme.colorScheme.surface).safeDrawingPadding().covered(!visible),
@@ -203,11 +206,13 @@ internal fun XHost(bridge: XWebViewBridge, controller: ScrollController, visible
                 title = controller.x.xOverlayTitle.collectAsState().value, gutter = 16.dp,
                 leadingIcon = ScrollIcons.Back, leadingDescription = "Return to Scroll",
                 onLeadingClick = close,
-                trailing = { LayerIconButton(ScrollIcons.Refresh, "Reload X", onClick = bridge::reloadActive) },
+                trailing = {
+                    if (bridge != null) LayerIconButton(ScrollIcons.Refresh, "Reload X", onClick = bridge::reloadActive)
+                },
             )
-            BusyLine(busy = state == XBridgeState.SYNCING)
+            BusyLine(busy = bridge == null || state == XBridgeState.SYNCING)
         }
-        AndroidView(
+        if (bridge != null) AndroidView(
             factory = { bridge.hostView },
             update = {
                 it.importantForAccessibility = if (visible) android.view.View.IMPORTANT_FOR_ACCESSIBILITY_AUTO

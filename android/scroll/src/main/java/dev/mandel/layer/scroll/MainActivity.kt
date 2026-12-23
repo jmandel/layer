@@ -64,15 +64,22 @@ class MainActivity : ComponentActivity() {
                 // Keep the first two frames independent of Chromium startup.
                 withFrameNanos { }
                 withFrameNanos { }
-                // A signed-out reader never needs Chromium. Restore a previous session on cold launch.
+                // Keep Chromium out of the startup path until the user has opened X.
                 val previouslyUsed = withContext(Dispatchers.IO) {
                     controller.repo.getMeta("x_used") == "1"
                 }
-                if (!previouslyUsed) snapshotFlow { actions.needsBrowser }.first { it }
+                if (!previouslyUsed) {
+                    snapshotFlow { actions.needsBrowser }.first { it }
+                    withContext(Dispatchers.IO) { controller.repo.setMeta("x_used", "1") }
+                    withFrameNanos { }
+                    withFrameNanos { }
+                }
                 val bridge = createBridge(script)
-                val signedIn = withContext(Dispatchers.IO) {
-                    if (!previouslyUsed) controller.repo.setMeta("x_used", "1")
-                    bridge.hasSessionCookie()
+                val signedIn = try {
+                    bridge.restoreSession()
+                } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                    bridge.destroy()
+                    throw cancelled
                 }
                 controller.x.onXSessionDetected(signedIn)
                 actions.attach(bridge)

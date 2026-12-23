@@ -48,6 +48,7 @@ internal class PostActions(
     }
 
     fun closeX() {
+        if (bridge == null) deferred = null
         if (controller.x.xOverlayRoute.value && controller.x.activeXRouteTarget == null) {
             bridge?.closeRoute()
         }

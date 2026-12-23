@@ -22,9 +22,7 @@ import dev.mandel.layer.scroll.BuildConfig
  * - `homeWebView`: dedicated to `https://x.com/home` so home timeline scroll & JS state stay intact.
  * - `routeWebView`: dedicated to single-post threads (`x.com/.../status/...`) and profiles (`x.com/<handle>`).
  *
- * Keeps `homeWebView` at `alpha = 1f` behind the opaque Compose surface so Chromium's
- * `IntersectionObserver` & `rAF` fire reliably during active read-ahead paging, then calls
- * `homeWebView.onPause()` after a short idle grace period so reading/scrolling has 0% GPU/CPU cost.
+ * A measured host keeps DOM observation working during read-ahead. Pause it when idle.
  */
 class XWebViewBridge(
     context: Context,
@@ -38,6 +36,7 @@ class XWebViewBridge(
     private val onHomePumpState: (pumping: Boolean, yieldedNew: Boolean, manual: Boolean) -> Unit,
     private val onExternalUrl: (String) -> Unit,
 ) {
+    private val session = XSession()
     private val mainHandler = Handler(Looper.getMainLooper())
     val hostView: FrameLayout = FrameLayout(context).apply {
         layoutParams = ViewGroup.LayoutParams(
@@ -173,11 +172,11 @@ class XWebViewBridge(
                 if (!WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT) && isXUrl(u)) {
                     view.evaluateJavascript(observer, null)
                 }
-                if (!isRoute && isXHomeUrl(u) && hasSessionCookie()) {
+                if (!isRoute && isXHomeUrl(u)) {
                     // X's first HomeTimeline GraphQL fetch delivers ~25-35 tweets immediately;
                     // jump to bottom once right after so Page 2 (~60 total) is ready before you scroll.
                     mainHandler.postDelayed({
-                        if (started && !routeActive && hasSessionCookie()) {
+                        if (started && !routeActive && session.signedIn) {
                             pumpHomeMore(manual = false, targetNew = 15, maxSteps = 4)
                         }
                     }, 700L)
@@ -191,10 +190,7 @@ class XWebViewBridge(
         return wv
     }
 
-    fun hasSessionCookie(): Boolean {
-        val cookie = CookieManager.getInstance().getCookie("https://x.com").orEmpty()
-        return cookie.contains("auth_token=") || cookie.contains("twid=")
-    }
+    suspend fun restoreSession() = session.restore()
 
     fun refreshHome() {
         homeLoadedOnce = true
@@ -262,7 +258,7 @@ class XWebViewBridge(
      */
     fun pumpHomeMore(manual: Boolean, targetNew: Int = 12, maxSteps: Int = 7) {
         val run = {
-            if (routeActive || !hasSessionCookie()) {
+            if (routeActive || !session.signedIn) {
                 if (manual) onHomePumpState(false, false, true)
             } else if (!homeLoadedOnce) {
                 refreshHome()
@@ -299,7 +295,7 @@ class XWebViewBridge(
     }
 
     private fun runPumpStep(token: Int, step: Int, maxSteps: Int) {
-        if (token != pumpToken || !pumping || routeActive || !hasSessionCookie()) return
+        if (token != pumpToken || !pumping || routeActive || !session.signedIn) return
         if (step >= maxSteps) {
             stopPump(notify = true)
             return
@@ -336,7 +332,7 @@ class XWebViewBridge(
 
     /** Gently advances `routeWebView` to load additional replies or profile posts when user nears bottom. */
     fun scrollRouteMore() {
-        if (!routeActive || !hasSessionCookie()) return
+        if (!routeActive || !session.signedIn) return
         val now = System.currentTimeMillis()
         if (now - lastRouteScrollAt < ROUTE_SCROLL_COOLDOWN_MS) return
         lastRouteScrollAt = now
@@ -386,6 +382,7 @@ class XWebViewBridge(
     }
 
     fun clearSession() {
+        session.invalidate()
         stopPump(notify = true)
         mainHandler.removeCallbacks(idlePauseHomeRunnable)
         CookieManager.getInstance().removeAllCookies(null)
@@ -399,6 +396,7 @@ class XWebViewBridge(
     }
 
     fun destroy() {
+        session.close()
         stopPump(notify = false)
         mainHandler.removeCallbacks(idlePauseHomeRunnable)
         homeWebView.stopLoading()
@@ -430,9 +428,10 @@ class XWebViewBridge(
         val path = runCatching { Uri.parse(url).path.orEmpty() }.getOrDefault("")
         if (path.startsWith("/i/flow/") || path.startsWith("/i/jf/onboarding") || path.startsWith("/login") || path.startsWith("/account/access")) {
             stopPump(notify = true)
+            session.invalidate()
             onAuthRequired()
-        } else if (path.startsWith("/home") && hasSessionCookie()) {
-            onAuthCleared()
+        } else if (isXHomeUrl(url)) {
+            session.refresh(onAuthCleared)
         }
     }
 
