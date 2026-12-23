@@ -55,7 +55,7 @@ import java.util.concurrent.TimeUnit;
  */
 @SuppressLint({"PrivateApi", "SoonBlockedPrivateApi", "BlockedPrivateApi"})
 public final class HelmServer extends IHelmServer.Stub {
-    public static final int VERSION = 16;
+    public static final int VERSION = 17;
     public static final int PORT = 28417;
     static final String PKG = "dev.mandel.layer.helm";
     static final String AUTHORITY = PKG + ".server";
@@ -818,11 +818,19 @@ public final class HelmServer extends IHelmServer.Stub {
             try { px = Float.parseFloat(far); } catch (NumberFormatException e) { px = 0; }
             if (!(px > 0)) return "error: how far to scroll is a number of pixels, not " + far;
             float by = px;
-            return scrolled(s, r, () -> pan(s, r, way, by));
+            return scrolled(s, r, () -> { if (!atTop(n, way)) pan(s, r, way, by); });
         }
         // The app's own page turn where it has one: exact, and nothing is skipped.
         int page = way.equals("down") || way.equals("right") ? AccessibilityNodeInfo.ACTION_SCROLL_FORWARD : AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD;
-        return scrolled(s, r, () -> { if (!n.performAction(page)) pan(s, r, way, most(r, way)); });
+        return scrolled(s, r, () -> { if (!n.performAction(page) && !atTop(n, way)) pan(s, r, way, most(r, way)); });
+    }
+
+    /** Going up from the top: a drag there is a pull to refresh, which loads the page afresh and loses the place. */
+    private static boolean atTop(AccessibilityNodeInfo n, String way) {
+        if (!way.equals("up")) return false;
+        n.refresh();
+        List<AccessibilityNodeInfo.AccessibilityAction> can = n.getActionList();
+        return !can.contains(AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_BACKWARD) && !can.contains(AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_UP);
     }
 
     /** A page, less some to keep the place by. */
