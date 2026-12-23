@@ -125,6 +125,25 @@
     return { text: text.trim(), links: links };
   }
 
+  function tweetMedia(leg) {
+    var mediaOut = [];
+    var rawMedia = (leg.extended_entities && leg.extended_entities.media) || (leg.entities && leg.entities.media) || [];
+    for (var i = 0; i < rawMedia.length; i++) {
+      var m = rawMedia[i];
+      if (!m || !m.media_url_https) continue;
+      var oi = m.original_info || {};
+      var aspect = (oi.width > 0 && oi.height > 0) ? (oi.width / oi.height) : 0;
+      var isVid = m.type === 'video' || m.type === 'animated_gif';
+      mediaOut.push({
+        url: m.media_url_https,
+        alt: m.ext_alt_text || (isVid ? 'Video' : ''),
+        aspect: aspect,
+        isVideo: isVid
+      });
+    }
+    return mediaOut;
+  }
+
   function tweetObjToItem(outerRaw) {
     var outer = unwrapTweet(outerRaw);
     if (!outer || !outer.legacy) return null;
@@ -148,22 +167,6 @@
     var noteText = tw.note_tweet && tw.note_tweet.note_tweet_results && tw.note_tweet.note_tweet_results.result && tw.note_tweet.note_tweet_results.result.text;
     var parsedText = cleanTweetText(noteText || leg.full_text || '', leg);
 
-    var mediaOut = [];
-    var rawMedia = (leg.extended_entities && leg.extended_entities.media) || (leg.entities && leg.entities.media) || [];
-    for (var i = 0; i < rawMedia.length; i++) {
-      var m = rawMedia[i];
-      if (!m || !m.media_url_https) continue;
-      var oi = m.original_info || {};
-      var aspect = (oi.width > 0 && oi.height > 0) ? (oi.width / oi.height) : 0;
-      var isVid = m.type === 'video' || m.type === 'animated_gif';
-      mediaOut.push({
-        url: m.media_url_https,
-        alt: m.ext_alt_text || (isVid ? 'Video' : ''),
-        aspect: aspect,
-        isVideo: isVid
-      });
-    }
-
     var quote = null;
     var qTw = tw.quoted_status_result && unwrapTweet(tw.quoted_status_result.result);
     if (qTw && qTw.legacy) {
@@ -173,6 +176,10 @@
         var qText = cleanTweetText(qNote || qTw.legacy.full_text || '', qTw.legacy).text;
         var qId = String(qTw.rest_id || qTw.legacy.id_str || '');
         quote = {
+          id: qId,
+          createdAt: toIso(qTw.legacy.created_at),
+          media: tweetMedia(qTw.legacy),
+          avatarUrl: qAuthor.avatarUrl,
           name: qAuthor.name,
           handle: qAuthor.handle,
           text: qText,
@@ -202,7 +209,7 @@
       replyTo: leg.in_reply_to_screen_name || '',
       text: parsedText.text,
       links: parsedText.links,
-      media: mediaOut,
+      media: tweetMedia(leg),
       quote: quote,
       card: null,
       counts: counts

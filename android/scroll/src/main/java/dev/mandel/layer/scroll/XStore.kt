@@ -123,7 +123,6 @@ internal class XStore(
     val xOverlayTitle: StateFlow<String> = _xOverlayTitle.asStateFlow()
 
     companion object {
-        private val X_STATUS_ID_REGEX = Regex("""/status/(\d+)""")
         private val X_RESERVED_ROOTS = setOf(
             "home",
             "explore",
@@ -138,10 +137,10 @@ internal class XStore(
         )
 
         internal fun extractXStatusId(path: String): String? =
-            X_STATUS_ID_REGEX.find(path)?.groupValues?.getOrNull(1)
+            dev.mandel.layer.scroll.model.extractXStatusId(path)
 
         internal fun extractXProfileHandle(path: String): String? {
-            if (X_STATUS_ID_REGEX.containsMatchIn(path)) return null
+            if (extractXStatusId(path) != null) return null
             val first = path.trim().removePrefix("/").substringBefore('/').substringBefore('?')
             if (first.isBlank() || first.lowercase() in X_RESERVED_ROOTS) return null
             return first

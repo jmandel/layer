@@ -138,11 +138,18 @@
       if (qContainer) {
         var qUser = parseUserBlock(quoteBox);
         var qTextEl = qContainer.querySelector('[data-testid="tweetText"]');
+        // Only trust the quoted post's own timestamp/permalink, never a link in its body.
+        var qTime = qContainer.querySelector('time[datetime]');
+        var qAnchor = qTime && qTime.closest('a[href*="/status/"]');
+        var qHref = (qAnchor && qContainer.contains(qAnchor) && qAnchor.getAttribute('href')) ||
+          qContainer.getAttribute('href') || '';
+        if (/^\/[^/]/.test(qHref)) qHref = 'https://x.com' + qHref;
         quote = {
+          createdAt: qTime ? qTime.getAttribute('datetime') : '',
           name: qUser.name,
           handle: qUser.handle,
           text: qTextEl ? (qTextEl.innerText || qTextEl.textContent || '').trim() : '',
-          url: ''
+          url: qHref
         };
       }
     }

@@ -74,6 +74,7 @@ data class QuotePost(
     val text: String,
     val url: String = "",
     val media: List<MediaItem> = emptyList(),
+    val createdAtMs: Long = 0L,
 )
 
 data class LinkCard(

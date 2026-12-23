@@ -8,7 +8,9 @@ import dev.mandel.layer.scroll.ScrollController
 import dev.mandel.layer.scroll.model.Author
 import dev.mandel.layer.scroll.model.Network
 import dev.mandel.layer.scroll.model.Post
+import dev.mandel.layer.scroll.model.QuotePost
 import dev.mandel.layer.scroll.model.ReadingPosition
+import dev.mandel.layer.scroll.model.resolve
 import dev.mandel.layer.scroll.net.XWebViewBridge
 
 /** Activity-bound UI actions. Stores have no Activity or WebView references. */
@@ -80,6 +82,12 @@ internal class PostActions(
     }
     fun onToggleRepost(post: Post) {
         if (controller.feed.bskySession.value == null) accounts = true else controller.mutations.toggleRepost(post)
+    }
+
+    fun onOpenQuote(quote: QuotePost, open: (Post) -> Unit) {
+        val target = quote.resolve(controller.posts.value)
+        if (target != null) open(target)
+        else if (quote.url.isNotBlank()) onOpenUrl(quote.url)
     }
 
     fun onOpenPost(post: Post) {

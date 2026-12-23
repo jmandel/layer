@@ -10,6 +10,9 @@ import dev.mandel.layer.scroll.model.Post
 import dev.mandel.layer.scroll.model.QuotePost
 import dev.mandel.layer.scroll.model.Span
 import dev.mandel.layer.scroll.model.SpanKind
+import dev.mandel.layer.scroll.model.extractXStatusId
+import dev.mandel.layer.scroll.model.statusNumber
+import dev.mandel.layer.scroll.model.xStatusUrl
 import java.time.Instant
 import org.json.JSONObject
 
@@ -101,40 +104,26 @@ object XDomParser {
                     }
                 }
             }.sortedBy { it.start }
-            val media = buildList {
-                val imgs = o.optJSONArray("media")
-                if (imgs != null) {
-                    for (j in 0 until imgs.length()) {
-                        val m = imgs.optJSONObject(j) ?: continue
-                        val src = m.optString("url")
-                        if (!src.startsWith("http")) continue
-                        val aspect = if (m.has("aspect")) m.optDouble("aspect", 0.0).toFloat().takeIf { it > 0.1f } else null
-                        add(
-                            MediaItem(
-                                url = src,
-                                thumbUrl = src,
-                                alt = m.optString("alt").takeIf { it.isNotBlank() && it != "Image" },
-                                aspect = aspect,
-                                isVideo = m.optBoolean("isVideo", false),
-                            ),
-                        )
-                    }
-                }
-            }
+            val media = parseMedia(o)
             val quote = o.optJSONObject("quote")?.let { q ->
                 val qHandle = q.optString("handle").trim().removePrefix("@")
                 val qText = q.optString("text").trim()
-                if (qHandle.isBlank() && qText.isBlank()) null
+                val link = q.optString("url").trim()
+                val id = extractXStatusId(link) ?: q.optString("id").statusNumber()
+                if (qHandle.isBlank() && qText.isBlank() && id == null) null
                 else QuotePost(
-                    postKey = "x:quote:$qHandle:${qText.hashCode()}",
+                    postKey = if (id != null) "x:$id" else "x:quote:$qHandle:${qText.hashCode()}",
                     author = Author(
                         network = Network.X,
                         id = qHandle.lowercase(),
                         handle = qHandle,
                         name = q.optString("name").ifBlank { qHandle },
+                        avatarUrl = q.optString("avatarUrl").takeIf { it.startsWith("http") },
                     ),
                     text = qText,
-                    url = q.optString("url"),
+                    url = link.ifBlank { id?.let { xStatusUrl(qHandle, it) }.orEmpty() },
+                    createdAtMs = parseTimestampMs(q.optString("createdAt")),
+                    media = parseMedia(q),
                 )
             }
             val card = o.optJSONObject("card")?.let { c ->
@@ -182,6 +171,27 @@ object XDomParser {
             scrollY = scrollY,
             profile = profile,
         )
+    }
+
+    private fun parseMedia(o: JSONObject): List<MediaItem> = buildList {
+        val imgs = o.optJSONArray("media")
+        if (imgs != null) {
+            for (j in 0 until imgs.length()) {
+                val m = imgs.optJSONObject(j) ?: continue
+                val src = m.optString("url")
+                if (!src.startsWith("http")) continue
+                val aspect = if (m.has("aspect")) m.optDouble("aspect", 0.0).toFloat().takeIf { it > 0.1f } else null
+                add(
+                    MediaItem(
+                        url = src,
+                        thumbUrl = src,
+                        alt = m.optString("alt").takeIf { it.isNotBlank() && it != "Image" },
+                        aspect = aspect,
+                        isVideo = m.optBoolean("isVideo", false),
+                    ),
+                )
+            }
+        }
     }
 
     private fun parseTimestampMs(raw: String): Long {

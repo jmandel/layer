@@ -13,7 +13,7 @@ internal fun Post.withXContext(old: Post?): Post {
         author = if (excerpt && old.author.following) author.copy(following = true) else author,
         text = if (keepBody) old.text else text,
         spans = if (keepBody) old.spans else spans,
-        quote = quote ?: old.quote,
+        quote = if (excerpt && old.quote?.xStatusId != null) old.quote else quote ?: old.quote,
         card = card ?: old.card,
         media = media.ifEmpty { old.media },
     )

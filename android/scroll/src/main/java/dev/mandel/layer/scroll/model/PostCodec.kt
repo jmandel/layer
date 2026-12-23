@@ -41,6 +41,7 @@ object PostCodec {
                 put("author", authorToJson(q.author))
                 put("text", q.text)
                 put("url", q.url)
+                if (q.createdAtMs > 0) put("createdAtMs", q.createdAtMs)
                 if (q.media.isNotEmpty()) put("media", mediaToJson(q.media))
             })
         }
@@ -86,6 +87,7 @@ object PostCodec {
                 text = q.optString("text"),
                 url = q.optString("url"),
                 media = mediaFromJson(q.optJSONArray("media")),
+                createdAtMs = q.optLong("createdAtMs", 0L),
             )
         }
         val card = o.optJSONObject("card")?.let { c ->

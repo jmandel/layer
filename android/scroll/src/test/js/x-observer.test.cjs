@@ -121,3 +121,39 @@ test('a previous SPA route and unrelated home payload cannot populate a status',
   await b.fetch({ data: item('103') }, { url: 'https://x.com/i/api/graphql/demo/HomeTimeline' });
   assert.equal(b.batches.length, 0);
 });
+
+test('TweetDetail gives the quote its own identity, note, image and timestamp', async () => {
+  const b = browser();
+  const outer = item('102');
+  const inner = item('9007199254740993123').item.itemContent.tweet_results;
+  inner.result.tweet.legacy.extended_entities = { media: [{ media_url_https: 'https://example.test/photo' }] };
+  outer.item.itemContent.tweet_results.result.tweet.quoted_status_result = inner;
+  await b.fetch({ data: outer });
+  assert.equal(b.batches[0].posts.length, 1);
+  const quote = b.batches[0].posts[0].quote;
+  assert.equal(quote.id, '9007199254740993123');
+  assert.equal(quote.url, 'https://x.com/ink/status/9007199254740993123');
+  assert.equal(quote.createdAt, '2026-01-01T00:00:00.000Z');
+  assert.equal(quote.text, 'long-form note');
+  assert.equal(quote.media[0].url, 'https://example.test/photo');
+});
+
+test('a DOM quote uses only its own timestamp link, never the enclosing post', () => {
+  for (const inside of [true, false]) {
+    const row = cell('102');
+    const art = row.querySelector('article');
+    const query = art.querySelector;
+    const anchor = { getAttribute: () => '/lin/status/88' };
+    const container = {
+      contains: node => inside && node === anchor,
+      getAttribute: () => null,
+      querySelector: s => s.startsWith('time') ?
+        { closest: () => anchor, getAttribute: () => '2026-01-01T00:00:00Z' } : { innerText: 'Quote' }
+    };
+    art.querySelector = s => s.startsWith('div[role') ?
+      { closest: () => container, querySelectorAll: () => [] } : query(s);
+    const b = browser([row]);
+    b.flush();
+    assert.equal(b.batches[0].posts[0].quote.url, inside ? 'https://x.com/lin/status/88' : '');
+  }
+});

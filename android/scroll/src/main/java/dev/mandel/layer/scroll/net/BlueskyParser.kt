@@ -293,6 +293,7 @@ object BlueskyParser {
             author = author,
             text = value.optString("text"),
             url = webUrlFor(author.handle, uri),
+            createdAtMs = parseIsoMs(value.optString("createdAt")),
             media = media,
         )
     }

@@ -216,9 +216,7 @@ internal fun PostRow(
                         quote = post.quote,
                         images = images,
                         onOpenAuthor = { actions.onOpenAuthor(post.quote.author) },
-                        onClick = {
-                            if (post.quote.url.isNotBlank()) actions.onOpenUrl(post.quote.url)
-                        },
+                        onClick = { actions.onOpenQuote(post.quote, open) },
                     )
                 }
 
