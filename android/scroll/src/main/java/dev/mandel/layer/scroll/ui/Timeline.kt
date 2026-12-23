@@ -164,7 +164,8 @@ internal fun SourceFeed(
     busy: Boolean,
     connected: Boolean,
 ) {
-    val posts by controller.posts.collectAsState()
+    val threads by controller.feed.threads.collectAsState()
+    val posts = threads.posts
     val visible = remember(posts, filter) {
         when (filter) {
             FeedFilter.ALL -> posts
@@ -181,11 +182,11 @@ internal fun SourceFeed(
     val global by controller.caughtUpMs.collectAsState()
     val anchor = anchors[filter.name]
     var restored by remember { mutableStateOf(list.canScrollBackward) }
-    val wantsAnchor = !restored && anchor != null && visible.none { it.postKey == anchor.topPostId }
+    val wantsAnchor = !restored && anchor != null && visible.none { it.postKey == threads.anchor(anchor.topPostId) }
     val nearEnd by remember(list, visible.size) {
         derivedStateOf { (list.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0) >= visible.size - 25 }
     }
-    LaunchedEffect(more, loaded, posts.size, wantsAnchor, nearEnd) {
+    LaunchedEffect(more, loaded, threads.source.size, wantsAnchor, nearEnd) {
         if (loaded && more && (wantsAnchor || nearEnd)) withContext(Dispatchers.IO) { controller.repo.loadOlder() }
     }
     val bsky = session != null && filter != FeedFilter.X
@@ -195,10 +196,10 @@ internal fun SourceFeed(
     val bskyLoading by feed.bskyLoadingMore.collectAsState()
     val drift by controller.x.xDriftWarning.collectAsState()
     FeedList(
-        selected, list, visible, savedKeys, anchor?.caughtUpMs?.takeIf { it > 0 } ?: global,
+        selected?.let(threads::anchor), list, visible, threads, savedKeys, anchor?.caughtUpMs?.takeIf { it > 0 } ?: global,
         loaded, filter.name,
-        gapsByAfterPostId = remember(gaps, bsky) {
-            if (bsky) gaps.filter { it.cursor.isNotBlank() }.associateBy { it.afterPostId } else emptyMap()
+        gapsByAfterPostId = remember(gaps, bsky, threads) {
+            if (bsky) gaps.filter { it.cursor.isNotBlank() }.groupBy { threads.anchor(it.afterPostId) } else emptyMap()
         },
         fillingGapIds = feed.fillingGapIds.collectAsState().value,
         onFillGap = feed::fillGap,

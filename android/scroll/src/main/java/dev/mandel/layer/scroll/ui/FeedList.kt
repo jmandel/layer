@@ -48,6 +48,7 @@ import dev.mandel.layer.design.TouchMin
 import dev.mandel.layer.scroll.FeedGap
 import dev.mandel.layer.scroll.ReadingAnchor
 import dev.mandel.layer.scroll.model.Post
+import dev.mandel.layer.scroll.model.ThreadIndex
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 
@@ -57,11 +58,12 @@ internal fun FeedList(
     selectedKey: String?,
     listState: LazyListState,
     posts: List<Post>,
+    threads: ThreadIndex,
     savedKeys: Set<String>,
     caughtUpMs: Long,
     loaded: Boolean,
     tabKey: String,
-    gapsByAfterPostId: Map<String, FeedGap>,
+    gapsByAfterPostId: Map<String, List<FeedGap>>,
     fillingGapIds: Set<String>,
     onFillGap: (FeedGap) -> Unit,
     restorePending: Boolean,
@@ -185,14 +187,14 @@ internal fun FeedList(
             listState.firstVisibleItemIndex == 0 &&
             listState.firstVisibleItemScrollOffset == 0
         if (anchor != null && untouched) {
-            val exact = displayedPosts.indexOfFirst { it.postKey == anchor.topPostId }
+            val exact = displayedPosts.indexOfFirst { it.postKey == threads.anchor(anchor.topPostId) }
                 .takeIf { it >= 0 }?.plus(banner)
             if (exact == null && cachedMore) return@LaunchedEffect
             val target = exact
                 // Anchor post aged out of the cache: land on the newest post the user had already read.
                 ?: displayedPosts.indexOfFirst { it.sortAtMs <= anchor.caughtUpMs }.takeIf { it >= 0 }?.plus(banner)
             if (target != null && (target > 0 || (exact != null && anchor.offsetPx > 0))) {
-                listState.scrollToItem(target, if (exact != null) anchor.offsetPx.coerceAtLeast(0) else 0)
+                listState.scrollToItem(target, if (exact != null && threads.anchor(anchor.topPostId) == anchor.topPostId) anchor.offsetPx.coerceAtLeast(0) else 0)
             }
         }
         onAnchorRestored(tabKey)
@@ -275,13 +277,14 @@ internal fun FeedList(
             PostRow(
                 post = post,
                 selected = post.postKey == selectedKey,
+                threadCount = threads.count(post.postKey),
                 saved = post.postKey in savedKeys,
                 images = images,
                 gutter = gutter,
                 nowMs = nowMs,
                 actions = actions,
             )
-            gapsByAfterPostId[post.postKey]?.let { gap ->
+            gapsByAfterPostId[post.postKey]?.forEach { gap ->
                 GapRow(
                     filling = gap.afterPostId in fillingGapIds,
                     gutter = gutter,
