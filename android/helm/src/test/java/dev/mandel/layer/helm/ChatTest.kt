@@ -122,12 +122,33 @@ class ChatTest {
         assertTrue(!printed("done", s, s))
     }
 
+    @Test fun fencedCodeKeepsRawContentAndOnlyTheLanguageLabel() {
+        val raw = "\r\n  echo 'café'  \r\n\t# **literal** and `ticks`\n\n\tend\r\n"
+        val blocks = parseMarkdown("Intro\n  ``` bash title=example\r\n$raw\r\n  ```  \r\nDone")
+        assertEquals(listOf(Block.Paragraph("Intro"), Block.Code(raw, "bash"), Block.Paragraph("Done")), blocks)
+    }
+
+    @Test fun adjacentBlocksCanBeUnlabelledEmptyOrStillStreaming() {
+        assertEquals(
+            listOf(Block.Code(""), Block.Code("  abc  "), Block.Code("{\n", "json")),
+            parseMarkdown("```\n```\n```\n  abc  \n```\n```json\n{\n"),
+        )
+        assertEquals(listOf(Block.Code("", "sh")), parseMarkdown("```sh"))
+    }
+
+    @Test fun aMarkdownExampleCanContainShorterFences() {
+        val raw = "```bash\necho hi\n```"
+        for (fence in listOf("````", "~~~")) {
+            assertEquals(listOf(Block.Code(raw, "markdown")), parseMarkdown("${fence}markdown\n$raw\n$fence"))
+        }
+    }
+
     @Test fun markdown() {
         val b = parseMarkdown("# Hi\n\nOne\ntwo\n- a\n  more\n1. b\n\n| x | y |\n|---|---|\n| 1 | 2 |\n\n```sh\nls\nstill writing")
         assertEquals(
             listOf(
                 Block.Heading(1, "Hi"), Block.Paragraph("One\ntwo"), Block.Item("•", 0, "a more"), Block.Item("1.", 0, "b"),
-                Block.Table(listOf(listOf("x", "y"), listOf("1", "2"))), Block.Code("ls\nstill writing"),
+                Block.Table(listOf(listOf("x", "y"), listOf("1", "2"))), Block.Code("ls\nstill writing", "sh"),
             ),
             b,
         )

@@ -564,9 +564,9 @@ private fun ChatPane(
                                     when (e.kind) {
                                         Entry.Kind.OWNER -> if (rewriting == e.id) {
                                             Rewrite(e.text, onCancel = { rewriting = null }) { rewriting = null; follow = true; agent.rewrite(chat.id, e.id, it) }
-                                        } else Asked(e, idle, onView, onCopy = { host.copy(e.text) }) { rewriting = e.id }
+                                        } else Asked(e, idle, onView, onCopy = host.copy) { rewriting = e.id }
                                         Entry.Kind.THINKING -> Thought(e.text, live = run != null && next == null)
-                                        Entry.Kind.SAY -> SelectionContainer { Markdown(e.text, Modifier.padding(vertical = 8.dp).widthIn(max = 600.dp)) }
+                                        Entry.Kind.SAY -> SelectionContainer { Markdown(e.text, host.copy, Modifier.padding(vertical = 8.dp).widthIn(max = 600.dp)) }
                                         Entry.Kind.COMPACTION -> StepLine(R.drawable.ic_helm_guide, "Shortened its own memory of the chat up to here", Tone.PAST)
                                         Entry.Kind.TOOL -> if (e.tool?.name != Compactor.NAME) ToolRow(agent, e, e.id == current, onView)
                                         Entry.Kind.PROBLEM -> if (e.text == Agent.STOPPED) {
@@ -676,16 +676,20 @@ private fun asText(agent: Agent, chat: Chat) = chat.path.mapNotNull { e ->
 }.joinToString("\n\n")
 
 @Composable
-private fun Asked(e: Entry, canEdit: Boolean, onView: (Viewing) -> Unit, onCopy: () -> Unit, onEdit: () -> Unit) {
+private fun Asked(e: Entry, canEdit: Boolean, onView: (Viewing) -> Unit, onCopy: (String) -> Unit, onEdit: () -> Unit) {
     var menu by remember { mutableStateOf(false) }
     Column(Modifier.fillMaxWidth().padding(start = 48.dp, top = 12.dp, bottom = 4.dp), Arrangement.spacedBy(6.dp), Alignment.End) {
         if (e.files.isNotEmpty()) FileRow(e.files, null, onView, Alignment.End)
         if (e.text.isNotBlank()) Surface(
             onClick = { menu = true }, shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.secondaryContainer,
-        ) { Markdown(e.text, Modifier.padding(horizontal = 16.dp, vertical = 10.dp), bubble = true) }
+        ) {
+            SelectionContainer {
+                Markdown(e.text, onCopy, Modifier.padding(horizontal = 16.dp, vertical = 10.dp), bubble = true)
+            }
+        }
         DropdownMenu(menu, { menu = false }) {
             if (canEdit) DropdownMenuItem(text = { Text("Edit and ask again") }, onClick = { menu = false; onEdit() })
-            DropdownMenuItem(text = { Text("Copy") }, onClick = { menu = false; onCopy() })
+            DropdownMenuItem(text = { Text("Copy") }, onClick = { menu = false; onCopy(e.text) })
         }
     }
 }

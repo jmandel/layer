@@ -4,21 +4,30 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.DisableSelection
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithCache
@@ -27,6 +36,10 @@ import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
@@ -38,29 +51,45 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withLink
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.em
+import dev.mandel.layer.design.LayerIcons
+import dev.mandel.layer.design.TouchMin
+import kotlinx.coroutines.delay
 
 /** The Markdown models write: headings, lists, tables, code, emphasis and links. */
 sealed interface Block {
     data class Heading(val level: Int, val text: String) : Block
     data class Paragraph(val text: String) : Block
     data class Item(val marker: String, val depth: Int, val text: String) : Block
-    data class Code(val text: String) : Block
+    data class Code(val text: String, val language: String? = null) : Block
     data class Table(val rows: List<List<String>>) : Block
     data object Rule : Block
 }
 
 private val ITEM = Regex("^(\\s*)([-*+•]|\\d+[.)])\\s+(.*)$")
 private val HEADING = Regex("^(#{1,6})\\s+(.*)$")
+private val FENCE = Regex("""^\s*(`{3,}|~{3,})\s*(\S*).*""")
 private val TABLE_RULE = Regex("^\\s*\\|?[\\s:|-]*-[\\s:|-]*$")
 
 /** Works on text that's still arriving: an unclosed code block runs to the end. */
 fun parseMarkdown(text: String): List<Block> {
     val out = ArrayList<Block>()
     val lines = text.lines()
+    // Slice fenced content from the source. Joining lines would normalize CRLF and mixed endings.
+    val starts by lazy {
+        var offset = 0
+        IntArray(lines.size) { i ->
+            val start = offset
+            offset += lines[i].length
+            if (text.getOrNull(offset) == '\r') offset++
+            if (text.getOrNull(offset) == '\n') offset++
+            start
+        }
+    }
     val para = StringBuilder()
     fun flush() { if (para.isNotBlank()) out += Block.Paragraph(para.toString().trim()); para.clear() }
     var i = 0
@@ -68,12 +97,20 @@ fun parseMarkdown(text: String): List<Block> {
         val l = lines[i]
         val item = ITEM.find(l)
         val heading = HEADING.find(l)
+        val fence = FENCE.matchEntire(l)
         when {
-            l.trimStart().startsWith("```") -> {
+            fence != null -> {
                 flush()
-                val code = lines.drop(i + 1).takeWhile { !it.trimStart().startsWith("```") }
-                out += Block.Code(code.joinToString("\n"))
-                i += code.size + 1
+                val (marker, language) = fence.destructured
+                val first = ++i
+                while (i < lines.size) {
+                    val line = lines[i].trim()
+                    if (line.length >= marker.length && line.all { it == marker.first() }) break
+                    i++
+                }
+                // Omit only the delimiter line breaks. An open fence includes everything so far.
+                val code = if (first == i) "" else text.substring(starts[first], starts[i - 1] + lines[i - 1].length)
+                out += Block.Code(code, language.ifEmpty { null })
             }
             l.isBlank() -> flush()
             heading != null -> { flush(); out += Block.Heading(heading.groupValues[1].length, heading.groupValues[2]) }
@@ -241,7 +278,7 @@ private fun RichText(text: String, colors: MarkdownColors, style: TextStyle, mod
 }
 
 @Composable
-fun Markdown(text: String, modifier: Modifier = Modifier, bubble: Boolean = false) {
+fun Markdown(text: String, onCopy: (String) -> Unit, modifier: Modifier = Modifier, bubble: Boolean = false) {
     val scheme = MaterialTheme.colorScheme
     val paper = if (bubble) scheme.secondaryContainer else scheme.surface
     val colors = remember(paper, bubble) { markdownColors(paper, bubble) }
@@ -255,7 +292,9 @@ fun Markdown(text: String, modifier: Modifier = Modifier, bubble: Boolean = fals
                 Text(b.marker, Modifier.widthIn(min = 20.dp), style = type.bodyLarge, color = scheme.onSurfaceVariant)
                 RichText(b.text, colors, type.bodyLarge)
             }
-            is Block.Code -> CodeBox(b.text, colors = colors)
+            is Block.Code -> CodeBox(b.text, colors = colors) {
+                CodeHeader(b.language, colors) { onCopy(b.text) }
+            }
             is Block.Table -> Column(Modifier.horizontalScroll(rememberScrollState())) {
                 val columns = b.rows.maxOf { it.size }
                 val width = List(columns) { c -> (b.rows.maxOf { it.getOrElse(c) { "" }.length } * 8 + 20).coerceIn(56, 220) }
@@ -276,15 +315,49 @@ fun Markdown(text: String, modifier: Modifier = Modifier, bubble: Boolean = fals
 }
 
 @Composable
+private fun CodeHeader(language: String?, colors: MarkdownColors, onCopy: () -> Unit) {
+    var copies by remember { mutableIntStateOf(0) }
+    val copied = copies > 0
+    LaunchedEffect(copies) {
+        if (copies > 0) {
+            delay(1_500)
+            copies = 0
+        }
+    }
+    Row(Modifier.fillMaxWidth().padding(start = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text(
+            language.orEmpty(), Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis,
+            style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace, color = colors.code.copy(alpha = 0.8f),
+        )
+        val tint = if (copied) colors.link else colors.code
+        TextButton(
+            onClick = { onCopy(); copies++ },
+            modifier = Modifier.heightIn(min = TouchMin).semantics { liveRegion = LiveRegionMode.Polite },
+            contentPadding = PaddingValues(horizontal = 12.dp),
+        ) {
+            Icon(painterResource(if (copied) LayerIcons.Check else LayerIcons.Copy), null, Modifier.size(18.dp), tint)
+            Text(if (copied) "Copied" else "Copy", Modifier.padding(start = 6.dp), color = tint)
+        }
+    }
+}
+
+@Composable
 internal fun CodeBox(
     text: String,
     modifier: Modifier = Modifier,
     maxLines: Int = Int.MAX_VALUE,
     colors: MarkdownColors = markdownColors(MaterialTheme.colorScheme.surface, bubble = false),
-) = Text(
-    text,
-    modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(colors.chip)
-        .then(if (maxLines == Int.MAX_VALUE) Modifier.horizontalScroll(rememberScrollState()) else Modifier).padding(12.dp),
-    style = MaterialTheme.typography.bodyMedium, color = colors.code,
-    fontFamily = FontFamily.Monospace, maxLines = maxLines, softWrap = false,
-)
+    header: (@Composable () -> Unit)? = null,
+) {
+    Column(modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(colors.chip)) {
+        if (header != null) DisableSelection { header() }
+        Text(
+            text,
+            Modifier.fillMaxWidth()
+                .then(if (maxLines == Int.MAX_VALUE) Modifier.horizontalScroll(rememberScrollState()) else Modifier)
+                .padding(start = 12.dp, end = 12.dp, top = if (header == null) 12.dp else 0.dp, bottom = 12.dp),
+            style = MaterialTheme.typography.bodyMedium, color = colors.code,
+            fontFamily = FontFamily.Monospace, maxLines = maxLines, softWrap = false,
+        )
+    }
+}
