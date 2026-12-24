@@ -15,21 +15,33 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextLinkStyles
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.withLink
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.em
 
 /** The Markdown models write: headings, lists, tables, code, emphasis and links. */
 sealed interface Block {
@@ -104,23 +116,55 @@ private val INLINE = Regex(
     ).joinToString("|"),
 ).toPattern()
 
-fun inline(text: String, code: Color, link: Color): AnnotatedString = buildAnnotatedString {
+internal data class MarkdownColors(val link: Color, val code: Color, val chip: Color)
+
+/** Use the actual paper behind the text, including a Material You question bubble. */
+internal fun markdownColors(paper: Color, bubble: Boolean): MarkdownColors {
+    val luminance = paper.luminance()
+    val dark = luminance < 0.179f
+    val blue = if (dark) Color(0xFF9CC6FF) else Color(0xFF1449B5)
+    // High-contrast system palettes can change the container tone. Keep as much blue
+    // as possible while meeting 4.5:1 against this particular background.
+    val link = (0..10).firstNotNullOf { step ->
+        val ink = if (step == 0) blue else lerp(blue, if (dark) Color.White else Color.Black, step / 10f)
+        val other = ink.luminance()
+        ink.takeIf { (maxOf(luminance, other) + 0.05f) / (minOf(luminance, other) + 0.05f) >= 4.5f }
+    }
+    return if (dark) MarkdownColors(link, Color(0xFFC9D9FF), if (bubble) Color(0xFF20283B) else Color(0xFF293246))
+    else MarkdownColors(link, Color(0xFF334979), if (bubble) Color(0xFFF5F7FF) else Color(0xFFE4EBFA))
+}
+
+internal fun inline(text: String, code: Color, link: Color, inLink: Boolean = false): AnnotatedString = buildAnnotatedString {
     var at = 0
     val m = INLINE.matcher(text)
     fun part(name: String): String? = m.group(name)
     while (m.find()) {
         append(text.substring(at, m.start()))
-        fun linked(label: AnnotatedString, to: String) = withLink(LinkAnnotation.Url(to, TextLinkStyles(SpanStyle(color = link)))) { append(label) }
+        fun linked(label: AnnotatedString, to: String) {
+            val style = SpanStyle(color = link, textDecoration = TextDecoration.Underline, fontWeight = FontWeight.Medium)
+            withLink(LinkAnnotation.Url(to, TextLinkStyles(style))) { append(label) }
+        }
         val to = part("to")
+        val url = part("url")
         val bold = part("stars") ?: part("lines")
         val italic = part("star") ?: part("line")
         when {
-            part("code") != null -> withStyle(SpanStyle(fontFamily = FontFamily.Monospace, background = code)) { append(part("code")) }
+            part("code") != null -> withStyle(
+                SpanStyle(fontFamily = FontFamily.Monospace, fontSize = 0.94.em, color = if (inLink) link else code),
+            ) { append(part("code")) }
             part("literal") != null -> append(part("literal"))
-            to != null -> inline(part("label")!!, code, link).let { if (to.startsWith("http")) linked(it, to) else append(it) }
-            part("url") != null -> linked(AnnotatedString(part("url")!!), part("url")!!)
-            bold != null -> withStyle(SpanStyle(fontWeight = FontWeight.SemiBold)) { append(inline(bold, code, link)) }
-            italic != null -> withStyle(SpanStyle(fontStyle = FontStyle.Italic)) { append(inline(italic, code, link)) }
+            to != null -> {
+                val clickable = !inLink && (to.startsWith("https://") || to.startsWith("http://"))
+                val label = inline(part("label")!!, code, link, inLink || clickable)
+                if (clickable && label.isNotEmpty()) linked(label, to) else append(label)
+            }
+            url != null -> {
+                val target = url.trimEnd('.', ',', ';', ':', '!', '?')
+                if (inLink) append(target) else linked(AnnotatedString(target), target)
+                append(url.substring(target.length))
+            }
+            bold != null -> withStyle(SpanStyle(fontWeight = FontWeight.SemiBold)) { append(inline(bold, code, link, inLink)) }
+            italic != null -> withStyle(SpanStyle(fontStyle = FontStyle.Italic)) { append(inline(italic, code, link, inLink)) }
         }
         at = m.end()
     }
@@ -145,30 +189,82 @@ fun plain(text: String): String {
     }.flatMap { it.lines() }.filter { it.isNotBlank() }.joinToString("\n") { it.trim() }
 }
 
+/** Draw one rounded backdrop per visual line. Keep real text in the paragraph so
+ * wrapping, link hit testing and selection all use the same character offsets. */
+private fun TextLayoutResult.chips(padding: Float, inset: Float) = buildList {
+    for (span in layoutInput.text.spanStyles) {
+        if (span.item.fontFamily != FontFamily.Monospace || span.start == span.end) continue
+        for (line in getLineForOffset(span.start)..getLineForOffset(span.end - 1)) {
+            val start = maxOf(span.start, getLineStart(line))
+            val end = minOf(span.end, getLineEnd(line, visibleEnd = true))
+            if (start >= end) continue
+            // Android's selection path can extend to the next line at a soft wrap.
+            // Bound the chip to the glyphs here and keep adjacent punctuation clear.
+            val first = getBoundingBox(start)
+            val last = getBoundingBox(end - 1)
+            val before = if (start == getLineStart(line) || layoutInput.text.getOrNull(start - 1)?.isWhitespace() == true) padding else 0f
+            val after = if (end == getLineEnd(line, visibleEnd = true) || layoutInput.text.getOrNull(end)?.isWhitespace() == true) padding else 0f
+            val rtl = first.left > last.left
+            val left = minOf(first.left, last.left) - if (rtl) after else before
+            val right = maxOf(first.right, last.right) + if (rtl) before else after
+            add(Rect(left, getLineTop(line) + inset, right, getLineBottom(line) - inset))
+        }
+    }
+}
+
 @Composable
-fun Markdown(text: String, modifier: Modifier = Modifier) {
+private fun RichText(text: String, colors: MarkdownColors, style: TextStyle, modifier: Modifier = Modifier) {
+    val content = remember(text, colors) {
+        val styled = inline(text, colors.code, colors.link)
+        // Give the chip room by widening existing spaces. Never insert padding into copied text.
+        if (styled.spanStyles.none { it.item.fontFamily == FontFamily.Monospace }) styled
+        else buildAnnotatedString {
+            append(styled)
+            val gap = SpanStyle(letterSpacing = 0.16.em)
+            for (span in styled.spanStyles) if (span.item.fontFamily == FontFamily.Monospace) {
+                if (styled.getOrNull(span.start - 1) == ' ') addStyle(gap, span.start - 1, span.start)
+                if (styled.getOrNull(span.end) == ' ') addStyle(gap, span.end, span.end + 1)
+            }
+        }
+    }
+    var layout by remember { mutableStateOf<TextLayoutResult?>(null) }
+    Text(
+        content, style = style, onTextLayout = { layout = it },
+        modifier = modifier.drawWithCache {
+            val boxes = layout?.chips(3.dp.toPx(), 1.dp.toPx()).orEmpty()
+            val radius = CornerRadius(4.dp.toPx())
+            onDrawBehind {
+                for (box in boxes) drawRoundRect(colors.chip, box.topLeft, box.size, radius)
+            }
+        },
+    )
+}
+
+@Composable
+fun Markdown(text: String, modifier: Modifier = Modifier, bubble: Boolean = false) {
     val scheme = MaterialTheme.colorScheme
+    val paper = if (bubble) scheme.secondaryContainer else scheme.surface
+    val colors = remember(paper, bubble) { markdownColors(paper, bubble) }
     val type = MaterialTheme.typography
     val blocks = remember(text) { parseMarkdown(text) }
-    @Composable
-    fun styled(s: String) = remember(s, scheme) { inline(s, scheme.surfaceContainerHighest, scheme.primary) }
     Column(modifier, verticalArrangement = Arrangement.spacedBy(10.dp)) {
         for (b in blocks) when (b) {
-            is Block.Heading -> Text(styled(b.text), style = if (b.level <= 2) type.titleMedium else type.titleSmall, modifier = Modifier.padding(top = 4.dp))
-            is Block.Paragraph -> Text(styled(b.text), style = type.bodyLarge)
+            is Block.Heading -> RichText(b.text, colors, if (b.level <= 2) type.titleMedium else type.titleSmall, Modifier.padding(top = 4.dp))
+            is Block.Paragraph -> RichText(b.text, colors, type.bodyLarge)
             is Block.Item -> Row(Modifier.padding(start = (b.depth * 16).dp)) {
                 Text(b.marker, Modifier.widthIn(min = 20.dp), style = type.bodyLarge, color = scheme.onSurfaceVariant)
-                Text(styled(b.text), style = type.bodyLarge)
+                RichText(b.text, colors, type.bodyLarge)
             }
-            is Block.Code -> CodeBox(b.text)
+            is Block.Code -> CodeBox(b.text, colors = colors)
             is Block.Table -> Column(Modifier.horizontalScroll(rememberScrollState())) {
                 val columns = b.rows.maxOf { it.size }
                 val width = List(columns) { c -> (b.rows.maxOf { it.getOrElse(c) { "" }.length } * 8 + 20).coerceIn(56, 220) }
                 b.rows.forEachIndexed { i, r ->
                     Row {
-                        for (c in 0 until columns) Text(
-                            styled(r.getOrElse(c) { "" }), Modifier.width(width[c].dp).padding(end = 12.dp, top = 6.dp, bottom = 6.dp),
-                            style = type.bodyMedium, fontWeight = if (i == 0) FontWeight.Medium else null,
+                        for (c in 0 until columns) RichText(
+                            r.getOrElse(c) { "" }, colors,
+                            if (i == 0) type.bodyMedium.copy(fontWeight = FontWeight.Medium) else type.bodyMedium,
+                            Modifier.width(width[c].dp).padding(end = 12.dp, top = 6.dp, bottom = 6.dp),
                         )
                     }
                     if (i == 0) HorizontalDivider(Modifier.width(width.sum().dp), color = scheme.outlineVariant)
@@ -180,9 +276,15 @@ fun Markdown(text: String, modifier: Modifier = Modifier) {
 }
 
 @Composable
-fun CodeBox(text: String, modifier: Modifier = Modifier, maxLines: Int = Int.MAX_VALUE) = Text(
+internal fun CodeBox(
+    text: String,
+    modifier: Modifier = Modifier,
+    maxLines: Int = Int.MAX_VALUE,
+    colors: MarkdownColors = markdownColors(MaterialTheme.colorScheme.surface, bubble = false),
+) = Text(
     text,
-    modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).background(MaterialTheme.colorScheme.surfaceContainerHigh)
+    modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(colors.chip)
         .then(if (maxLines == Int.MAX_VALUE) Modifier.horizontalScroll(rememberScrollState()) else Modifier).padding(12.dp),
-    style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace, maxLines = maxLines, softWrap = false,
+    style = MaterialTheme.typography.bodyMedium, color = colors.code,
+    fontFamily = FontFamily.Monospace, maxLines = maxLines, softWrap = false,
 )

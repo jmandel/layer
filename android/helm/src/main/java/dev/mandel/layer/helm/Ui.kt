@@ -682,7 +682,7 @@ private fun Asked(e: Entry, canEdit: Boolean, onView: (Viewing) -> Unit, onCopy:
         if (e.files.isNotEmpty()) FileRow(e.files, null, onView, Alignment.End)
         if (e.text.isNotBlank()) Surface(
             onClick = { menu = true }, shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.secondaryContainer,
-        ) { Text(e.text, Modifier.padding(horizontal = 16.dp, vertical = 10.dp), style = MaterialTheme.typography.bodyLarge) }
+        ) { Markdown(e.text, Modifier.padding(horizontal = 16.dp, vertical = 10.dp), bubble = true) }
         DropdownMenu(menu, { menu = false }) {
             if (canEdit) DropdownMenuItem(text = { Text("Edit and ask again") }, onClick = { menu = false; onEdit() })
             DropdownMenuItem(text = { Text("Copy") }, onClick = { menu = false; onCopy() })
