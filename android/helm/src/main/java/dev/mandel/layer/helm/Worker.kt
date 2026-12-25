@@ -65,7 +65,9 @@ class Worker(
 
     init { store.wrote = unread::saved }
 
-    private class Busy {
+    private class Busy(val scheduled: JobSpec? = null) {
+        var remaining = scheduled?.maxSteps
+        var outcome: Outcome? = null
         lateinit var job: Job
         var turn: Turn? = null
         /** Said to be read this moment, while the turn it cut short winds up. */
@@ -92,6 +94,7 @@ class Worker(
         val b = busy[id]
         when {
             b == null -> { make(); if (read(id, listOf(ask), seen)) start(id) }
+            b.scheduled != null -> queue(id) { it.put(ask.copy(how = How.AFTER)) }
             ask.how == How.NOW -> interrupt(id, b, ask)
             else -> queue(id) { it.put(ask, at) }
         }
@@ -121,6 +124,7 @@ class Worker(
     fun move(id: String, ask: String, to: Int) = synchronized(lock) { queue(id) { it.move(ask, to) } }
 
     fun hasten(id: String, ask: String, how: How): Unit = synchronized(lock) {
+        if (busy[id]?.scheduled != null) return
         if (how != How.NOW) return queue(id) { it.hasten(ask, how) }
         val a = waiting(id, ask) ?: return
         store.change(id) { it.copy(queued = it.queued - a) }
@@ -247,28 +251,60 @@ class Worker(
         }
     }
 
+    internal fun scheduledSpec(id: String) = synchronized(lock) { busy[id]?.scheduled }
+
+    /** Claim the chat and append in the same critical section as interactive sends. */
+    internal suspend fun scheduled(id: String, spec: JobSpec, prompt: String): Outcome {
+        val ask = Ask(newId(), prompt, emptyList(), How.NEXT)
+        if (spec.chatId != null) check(store.chat(id) != null) { "The scheduled chat is gone" }
+        val run = synchronized(lock) {
+            check(id !in busy) { "The scheduled chat is busy" }
+            if (spec.chatId == null) store.add(Chat(id, spec.name, model = spec.model, off = spec.off))
+            check(store.open.value[id] != null && read(id, listOf(ask))) { "The scheduled chat is gone" }
+            launchRun(id, emptyList(), spec) { work(id) }
+        }
+        store.sort()
+        try {
+            run.job.join()
+        } catch (e: CancellationException) {
+            synchronized(lock) { if (busy[id] === run) stop(id) }
+            withContext(NonCancellable) { run.job.join() }
+            throw e
+        }
+        return checkNotNull(run.outcome).copy(chat = id)
+    }
+
     /** [doing] stands in for a model of Helm's own. Only for a chat nothing is working in. */
-    @OptIn(ExperimentalCoroutinesApi::class)
     fun start(id: String, queued: List<Ask> = emptyList(), doing: suspend () -> Unit = { work(id) }): Unit = synchronized(lock) {
-        val b = Busy()
+        launchRun(id, queued, null, doing)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private fun launchRun(id: String, queued: List<Ask>, spec: JobSpec?, doing: suspend () -> Unit): Busy {
+        val b = Busy(spec)
         busy[id] = b
         store.begin(Run(id, System.currentTimeMillis(), "Thinking", queued = queued))
         keep(id)
-        began()
+        if (spec == null) began()
         // Even one stopped at once has to run its ending.
         b.job = scope.launch(start = CoroutineStart.ATOMIC) {
             try {
                 currentCoroutineContext().ensureActive()
                 doing()
+                if (spec != null) b.outcome = Outcome(ResultKind.Success, store.chat(id)?.summary.orEmpty())
             } catch (e: CancellationException) {
+                b.outcome = Outcome(ResultKind.Stopped, STOPPED)
                 withContext(NonCancellable) { over(id, b, STOPPED) }
                 throw e
             } catch (e: Exception) {
-                over(id, b, e.message ?: "Something went wrong")
+                val why = e.message ?: "Something went wrong"
+                b.outcome = Outcome(ResultKind.Failed, why)
+                over(id, b, why)
             } finally {
                 withContext(NonCancellable) { finish(id, b) }
             }
         }
+        return b
     }
 
     private fun over(id: String, b: Busy, why: String) = synchronized(lock) {
@@ -288,7 +324,7 @@ class Worker(
             store.end(id)
             unread.hold(id, emptyList())
         }
-        ended(id)
+        if (b.scheduled == null) ended(id)
     }
 
     private suspend fun work(id: String) {
@@ -304,7 +340,7 @@ class Worker(
             nudge = null
             val calls = turn(id) { t -> answer(id, t, told); steps(id, t) } ?: continue
             if (calls.isEmpty()) {
-                if (!readNext(id, done = true)) return
+                if (scheduledSpec(id) != null || !readNext(id, done = true)) return
                 continue
             }
             // The same calls giving the same results, over and over: say so once, then give up.
@@ -391,6 +427,11 @@ class Worker(
     private suspend fun answer(id: String, t: Turn, nudge: String?) {
         var tries = 0
         var failingSince = 0L
+        val scheduled = synchronized(lock) { busy[id]?.takeIf { it.scheduled != null } }
+        scheduled?.remaining?.let {
+            check(it > 0) { "Reached the scheduled step limit" }
+            scheduled.remaining = it - 1
+        }
         var offlineSince = 0L
         while (true) {
             val before = store.chat(id) ?: throw CancellationException("deleted")
@@ -457,7 +498,9 @@ class Worker(
             if (tries++ == 0) failingSince = at
             val offline = f.error.code == InferenceErrorCode.NETWORK && !world.online()
             if (offline && offlineSince == 0L) offlineSince = at
-            if (f.error.code !in RETRY || (if (offline) at - offlineSince > OFFLINE_MS else at - failingSince > FAILING_MS)) throw IllegalStateException(f.error.message)
+            val offlineLimit = if (scheduled == null) OFFLINE_MS else 30_000L
+            val expired = if (offline) at - offlineSince >= offlineLimit else at - failingSince > FAILING_MS
+            if (f.error.code !in RETRY || expired) throw IllegalStateException(f.error.message)
             // Start the turn over; what arrived of it is dropped.
             store.edit(id, save = false) { c -> c.copy(entries = c.entries.filter { it.turn != t.id }, leaf = before.leaf) }
             store.change(id) { it.copy(status = if (offline) "Waiting for a connection" else "Trying again") }

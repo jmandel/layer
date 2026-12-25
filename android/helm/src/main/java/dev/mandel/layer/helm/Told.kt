@@ -23,6 +23,8 @@ internal object Told {
     /** One of a program's calls, much as the program wrote it. Null for those that only read. */
     fun step(what: String, a: JSONObject): String? = when (what) {
         "nodes", "item", "again", "scale", "see", "look", "ocr", "lookAt", "read", "apps", "guide", "db" -> null
+        "schedule" -> if (a.optString("action") in setOf("list", "get")) null else call("schedule." + a.optString("action"), a.optString("id"))
+        "notify", "ask" -> what
         "sh" -> call("sh", a.optString("command"))
         "shs" -> call("sh", a.optJSONArray("commands")?.join(", ").orEmpty())
         "linux" -> call("linux", a.optString("command"))

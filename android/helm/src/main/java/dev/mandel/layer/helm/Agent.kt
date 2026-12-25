@@ -34,6 +34,7 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.map
@@ -248,7 +249,11 @@ class Agent(private val app: Context) {
     /** What this phone hasn't got. */
     private fun missing(): Set<Tools.Group> = if (linux.ready) emptySet() else setOf(Tools.Group.LINUX)
 
-    private fun without(id: String) = chat(id)?.off.orEmpty() + missing()
+    private val scripts = java.util.concurrent.ConcurrentHashMap<String, Pair<JobSpec, ScriptEffects>>()
+    private fun scheduled(id: String) = scripts[id]?.first ?: worker.scheduledSpec(id)
+    private fun disabled(id: String) = scripts[id]?.first?.off
+        ?: (chat(id)?.off.orEmpty() + worker.scheduledSpec(id)?.off.orEmpty())
+    private fun without(id: String) = disabled(id) + missing()
 
     private val _off = MutableStateFlow(Tools.Group.entries.filter { it.name in prefs.getStringSet("off", emptySet()).orEmpty() }.toSet())
     /** What new chats start without. */
@@ -361,6 +366,43 @@ class Agent(private val app: Context) {
         store.change(run.chatId) { it.copy(driving = driving) }
     }
 
+    internal val scheduledRunner = ScheduledRunner(::script) { spec, prompt ->
+        ready.await()
+        val id = spec.chatId ?: newId()
+        try { worker.scheduled(id, spec, prompt) } finally { syncNow() }
+    }
+
+    /** A transient Run lets scripts use the exact same display, Linux and tool dispatcher as chats. */
+    private suspend fun script(spec: JobSpec, effects: ScriptEffects): Outcome = coroutineScope {
+        val id = newId()
+        val world = OnPhone()
+        scripts[id] = spec to effects
+        store.begin(Run(id, System.currentTimeMillis(), spec.name))
+        val kill = launch(Dispatchers.IO, start = CoroutineStart.UNDISPATCHED) {
+            try { awaitCancellation() } finally { withContext(NonCancellable + Dispatchers.IO) { world.kill(id) } }
+        }
+        try {
+            if (Tools.Group.SCREENS !in spec.off || Tools.Group.COMMANDS !in spec.off || Tools.Group.LINUX !in spec.off) {
+                if (Phone.connect(app)) Phone.server.value?.let { servers[id] = it }
+            }
+            val desk = desk(id, servers[id])
+            val text = desk.session.run(checkNotNull(spec.code), 3_600_000L) {}
+            Outcome(if (desk.session.failed) ResultKind.Failed else ResultKind.Success, text)
+        } finally {
+            withContext(NonCancellable) {
+                kill.cancelAndJoin()
+                desks.remove(id)?.let { d ->
+                    d.fetched.forEach(File::delete)
+                    runCatching { d.close() }
+                }
+                val server = servers.remove(id)
+                store.run(id)?.screen?.let { runCatching { server?.releaseScreen(it) } }
+                store.end(id)
+                scripts.remove(id)
+            }
+        }
+    }
+
     // ---- one run, as Worker has it ----
 
     /** The phone each run began with. */
@@ -369,9 +411,10 @@ class Agent(private val app: Context) {
     private inner class OnPhone : World {
         override suspend fun arrive(id: String) {
             if (limits.isEmpty()) withTimeoutOrNull(5_000) { refreshModels().join() }
+            if (scheduled(id) != null && Tools.Group.LINUX !in disabled(id)) linux.refresh()
             val server = (if (Phone.connect(app)) Phone.server.value else null) ?: return
             servers[id] = server
-            linux.refresh()
+            if (scheduled(id) == null) linux.refresh()
             findFunctions(server)
         }
 
@@ -380,9 +423,9 @@ class Agent(private val app: Context) {
         override fun ask(id: String, nudge: String?): Flow<InferenceEvent> = flow {
             servers[id]?.let { handOver(id, it) }
             val chat = store.chat(id)!!
-            val model = chat.model
+            val model = scheduled(id)?.model ?: chat.model
             val (system, tools) = told(id)
-            val (messages, pictures) = history.of(chat)
+            val (messages, pictures) = history.of(chat.copy(model = model))
             val asked = Conversation(system, messages + listOfNotNull(nudge?.let { ChatMessage.User(it) }), tools)
             val request = InferenceRequest(
                 target = model.modelId?.let { Target.Model(model.accountId.orEmpty(), it) } ?: Target.TierTarget(Tier.SMART_CLOUD),
@@ -438,13 +481,22 @@ class Agent(private val app: Context) {
     }
 
     /** A model on the phone holds too little for that, and what a guest holds isn't Helm's to change. */
-    private fun compacts(id: String) = chat(id)?.model?.onPhone == false && !guests.containsKey(id)
+    private fun compacts(id: String) = (scheduled(id)?.model ?: chat(id)?.model)?.onPhone == false && !guests.containsKey(id)
 
     /** What every request of a chat carries: the instructions, and the tools. */
     private fun told(id: String): Pair<String, List<ToolDef>> {
         val phone = servers.containsKey(id)
-        val system = system(id, phone) + (if (chat(id)?.model?.onPhone == true) Tools.SMALL_MODEL else "") + if (phone) "" else "\n\nPhone control is off right now, so you can't use the phone. If the goal needs it, say that control needs starting."
-        return system to Tools.offered(without(id) + if (phone) emptySet() else NEED_PHONE) + if (compacts(id)) listOf(Compactor.TOOL) else emptyList()
+        val interactive = scheduled(id) == null && !guests.containsKey(id)
+        val system = buildString {
+            append(system(id, phone))
+            if ((scheduled(id)?.model ?: chat(id)?.model)?.onPhone == true) append(Tools.SMALL_MODEL)
+            if (!interactive) append("\nThis run cannot create or change scheduled jobs.")
+            if (!phone) {
+                append("\nPhone control is off. If the goal needs shell or app screens, say that control needs starting.")
+                if (Tools.Group.COMMANDS !in disabled(id)) append(" Direct http(url) requests still work.")
+            }
+        }
+        return system to Tools.offered(without(id) + if (phone) emptySet() else NEED_PHONE, scheduling = interactive) + if (compacts(id)) listOf(Compactor.TOOL) else emptyList()
     }
 
     /** Which apps publish functions of their own, so that looking takes no step. */
@@ -460,13 +512,19 @@ class Agent(private val app: Context) {
     }
 
     private fun system(id: String, phone: Boolean = true) = Tools.system(
-        skills = skills.index(if (Tools.Group.LINUX in without(id)) setOf("linux") else emptySet()),
-        notes = chats.notes(),
+        skills = skills.index(buildSet {
+            if (Tools.Group.LINUX in without(id)) add("linux")
+            if (scheduled(id) != null || guests.containsKey(id)) add("scheduled-jobs")
+            if (privateMemory(id)) addAll(skills.own().keys)
+        }),
+        notes = if (privateMemory(id)) emptyList() else chats.notes(),
         device = "${Build.MODEL}, Android ${Build.VERSION.RELEASE}",
         functions = functions,
-        off = chat(id)?.off.orEmpty(),
+        off = disabled(id),
         missing = missing() + if (phone) emptySet() else NEED_PHONE,
     )
+
+    private fun privateMemory(id: String) = scheduled(id) != null && Tools.Group.MEMORY in disabled(id)
 
     // ---- guests ----
 
@@ -501,7 +559,7 @@ class Agent(private val app: Context) {
             }
         }
         val tools = JSONArray()
-        for (t in Tools.offered(without(id))) tools.put(JSONObject().put("name", t.name).put("description", t.description).put("inputSchema", JSONObject(t.parameters)))
+        for (t in Tools.offered(without(id), scheduling = false)) tools.put(JSONObject().put("name", t.name).put("description", t.description).put("inputSchema", JSONObject(t.parameters)))
         return JSONObject().put("chat", id).put("system", system(id)).put("tools", tools).put("server", server.version())
     }
 
@@ -612,11 +670,18 @@ class Agent(private val app: Context) {
 
     private val desks = java.util.concurrent.ConcurrentHashMap<String, Desk>()
 
+    private fun desk(id: String, server: IHelmServer?) = desks.getOrPut(id) {
+        val js = JsSession({
+            app.assets.open("prelude.js").bufferedReader().use { it.readText() } + "\ndb.chat = ${JSONObject.quote(id)};"
+        }, nap = { worker.nap(id, it) }) { what, args -> call(id, server, what, args) }
+        Desk(js, Lookup.One(chats.db, id, File(lookups, "$id.db")))
+    }
+
     private suspend fun program(id: String, e: Entry, server: IHelmServer?): String {
         val t = e.tool!!
         if (t.name != "js") return "error: there's no tool called ${t.name}; use js"
         val a = runCatching { JSONObject(t.args.ifBlank { "{}" }) }.getOrElse { return "error: the arguments weren't valid JSON" }
-        val desk = desks.getOrPut(id) { Desk(JsSession({ app.assets.open("prelude.js").bufferedReader().use { it.readText() } + "\ndb.chat = ${JSONObject.quote(id)};" }, nap = { worker.nap(id, it) }) { what, args -> call(id, server, what, args) }, Lookup.One(chats.db, id, File(lookups, "$id.db"))) }
+        val desk = desk(id, server)
         desk.entry = e.id
         desk.usedScreen = false
         desk.saw = null
@@ -647,7 +712,14 @@ class Agent(private val app: Context) {
     /** One call from a chat's program (assets/prelude.js). */
     private suspend fun call(id: String, server: IHelmServer?, what: String, a: JSONObject): String {
         worker.check(id)
-        chat(id)?.off?.firstOrNull { what in it.calls }?.let { return "error: the owner turned off ${it.label.lowercase()} for this chat" }
+        disabled(id).firstOrNull { what in it.calls }?.let { return "error: the owner turned off ${it.label.lowercase()} for this chat" }
+        if (what == "schedule") {
+            val action = a.getString("action")
+            checkScheduling(action, scheduled(id) != null, guests.containsKey(id))
+            return app.jobs.bridge(id, action, a, disabled(id), chat(id)?.model ?: model.value)
+        }
+        if (what == "notify" || what == "ask") return scripts[id]?.second?.call(what, a)
+            ?: "error: only available in a scheduled script"
         val desk = desks.getValue(id)
         if (what in Tools.Group.SCREENS.calls) {
             waitWhileDriving(id)
@@ -655,7 +727,7 @@ class Agent(private val app: Context) {
             desk.usedScreen = true
             if (what !in setOf("nodes", "item", "again", "look", "ocr", "scale")) desk.saw = null
         }
-        suspend fun act() = if (what in NO_PHONE) act(id, desk, what, a) else if (server == null) "error: phone control is off" else act(id, server, desk, what, a)
+        suspend fun act() = if (what in NO_PHONE) act(id, desk, what, a) else if (server == null) "error: phone control is off. Start phone control in Layer" else act(id, server, desk, what, a)
         val step = Told.step(what, a) ?: return act()
         desk.doing = step
         val r = try { act() } catch (e: CancellationException) { throw e } catch (e: Exception) { desk.doing = null; throw e }
@@ -668,14 +740,15 @@ class Agent(private val app: Context) {
     private suspend fun act(id: String, desk: Desk, what: String, a: JSONObject): String = when (what) {
         "http" -> http(a)
         "apps" -> Apps.find(app, a.optString("query")).joinToString("\n")
-        "guide" -> skills.read(a.optString("name")) ?: "error: there's no guide called ${a.optString("name")}"
+        "guide" -> (if (privateMemory(id)) skills.builtin(a.optString("name")) else skills.read(a.optString("name"))) ?: "error: there's no guide called ${a.optString("name")}"
         "learn" -> skills.save(a.optString("name"), a.optString("text")).let { if (it == "saved") "" else it }
         "note" -> { chats.addNote(a.optString("text")); "" }
         "db" -> {
-            val c = chat(id) ?: return "error: this chat was deleted"
+            if (!scripts.containsKey(id) && chat(id) == null) return "error: this chat was deleted"
+            if (scripts.containsKey(id) && privateMemory(id)) return "error: this script has no chat history"
             val file = withContext(Dispatchers.IO) {
                 chats.db.on { /* what was just said and done is on its way there */ }
-                if (Tools.Group.MEMORY in c.off) desk.one.fresh() else chats.db.file
+                if (Tools.Group.MEMORY in disabled(id)) desk.one.fresh() else chats.db.file
             }
             lookup.ask(file, a.optString("sql"), a.optJSONArray("params") ?: JSONArray())
         }
@@ -798,6 +871,7 @@ class Agent(private val app: Context) {
 
     /** Puts a picture with a call's result. [whole] is it at full size, where [b] had to be made smaller. */
     private fun show(id: String, desk: Desk, b: Bitmap, whole: (() -> Bitmap?)? = null): String {
+        if (scripts.containsKey(id)) return ""
         val entry = desk.entry
         val n = chat(id)?.entry(entry)?.tool?.pictures?.size ?: return ""
         if (n >= PER_PROGRAM) return "error: $PER_PROGRAM pictures are the most for one program"

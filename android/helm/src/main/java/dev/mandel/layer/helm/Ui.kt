@@ -148,13 +148,22 @@ private data class Grown(val chatId: String, val from: Rect)
 data class Posture(val tabletop: Boolean = false)
 
 @Composable
-fun HelmUi(host: Host, posture: Posture, chatId: String?, onChat: (String?) -> Unit) {
+fun HelmUi(
+    host: Host, posture: Posture, chatId: String?, onChat: (String?) -> Unit,
+    scheduled: String?, onScheduled: (String?) -> Unit,
+) {
     val agent = LocalContext.current.agent
     val runs by agent.runs.collectAsState()
     val list by agent.list.collectAsState()
     val open by agent.open.collectAsState()
     val lost by agent.lost.collectAsState()
     var grown by remember { mutableStateOf<Grown?>(null) }
+    val jobs = LocalContext.current.jobs
+    val problem by jobs.problem.collectAsState()
+    val ctx = LocalContext.current
+    LaunchedEffect(problem) {
+        problem?.let { android.widget.Toast.makeText(ctx, it, android.widget.Toast.LENGTH_LONG).show(); jobs.problem.value = null }
+    }
     var knows by rememberSaveable { mutableStateOf(false) }
     var viewing by remember(chatId) { mutableStateOf<Viewing?>(null) }
     val opened by Phone.openedByOwner.collectAsState()
@@ -190,12 +199,15 @@ fun HelmUi(host: Host, posture: Posture, chatId: String?, onChat: (String?) -> U
                 }
                 // It's still being read, or can't be.
                 chatId != null && list?.any { it.id == chatId } == true -> { BackHandler { onChat(null) }; Unread(chatId in lost, gutter, m) { onChat(null) } }
+                scheduled != null -> home.SaveableStateProvider("scheduled") {
+                    Scheduled(scheduled, gutter, m, onScheduled, onChat)
+                }
                 knows -> {
                     BackHandler { knows = false }
                     Knows(gutter, m) { knows = false }
                 }
                 else -> home.SaveableStateProvider("home") {
-                    Home(host, list, runs, gutter, m, live = !split, onChat, { id, r -> grown = Grown(id, r) }) { knows = true }
+                    Home(host, list, runs, gutter, m, live = !split, onChat, { id, r -> grown = Grown(id, r) }, { onScheduled("") }) { knows = true }
                 }
             }
         }
@@ -336,7 +348,7 @@ private fun rememberPicture(chat: Chat): ImageBitmap? {
 @Composable
 private fun Home(
     host: Host, list: List<Head>?, runs: Map<String, Run>, gutter: Dp, modifier: Modifier, live: Boolean,
-    onChat: (String) -> Unit, onGrow: (String, Rect) -> Unit, onKnows: () -> Unit,
+    onChat: (String) -> Unit, onGrow: (String, Rect) -> Unit, onScheduled: () -> Unit, onKnows: () -> Unit,
 ) {
     val agent = LocalContext.current.agent
     val connected by Phone.server.collectAsState()
@@ -366,7 +378,7 @@ private fun Home(
             ) {
                 PillSearch(query, { query = it }, placeholder = "Search chats",
                     modifier = Modifier.weight(1f).onFocusChanged { focused = it.hasFocus })
-                Menu(host, connected != null, onKnows)
+                Menu(host, connected != null, onScheduled, onKnows)
             }
         }) { top ->
             LazyColumn(Modifier.fillMaxSize(), state, contentPadding = PaddingValues(start = gutter, top = top, end = gutter)) {
@@ -412,7 +424,7 @@ private fun Home(
 }
 
 @Composable
-private fun Menu(host: Host, control: Boolean, onKnows: () -> Unit) {
+private fun Menu(host: Host, control: Boolean, onScheduled: () -> Unit, onKnows: () -> Unit) {
     var open by remember { mutableStateOf(false) }
     var asking by remember { mutableStateOf(false) }
     val linux by LocalContext.current.agent.linux.state.collectAsState()
@@ -426,6 +438,7 @@ private fun Menu(host: Host, control: Boolean, onKnows: () -> Unit) {
     Box {
         LayerIconButton(LayerIcons.More, "More", onClick = { open = true })
         DropdownMenu(open, { open = false }) {
+                DropdownMenuItem(text = { Text("Scheduled") }, onClick = { open = false; onScheduled() })
                 DropdownMenuItem(text = { Text("What Helm knows") }, onClick = { open = false; onKnows() })
                 DropdownMenuItem(text = { Text("Open with the power button") }, onClick = { open = false; host.usePowerButton() })
                 if (linux == Linux.State.READY) DropdownMenuItem(text = { Text("Start Linux over") }, onClick = { open = false; asking = true })
@@ -535,10 +548,12 @@ private fun ChatPane(
             if (!more) follow = true else if (moving) follow = false
         }
     }
-    val end = path.size // the item after them, "now"; past it, a list goes to the top of its last one instead
+    val jobs by LocalContext.current.jobs.list.collectAsState()
+    val approvals = jobs.pending.filter { it.plan.source == chat.id }
+    val end = path.size + approvals.size // the item after them, "now"; past it, a list goes to the top of its last one instead
     val grown = path.lastOrNull()?.let { it.text.length + (it.tool?.let { t -> t.args.length + t.output.length } ?: 0) } ?: 0
     val interrupting = run?.status == "Interrupting"
-    LaunchedEffect(chat.id, chat.leaf, grown, run?.screen, run?.queued, interrupting) { if (follow) state.scrollToItem(end, Int.MAX_VALUE / 2) }
+    LaunchedEffect(chat.id, chat.leaf, end, grown, run?.screen, run?.queued, interrupting) { if (follow) state.scrollToItem(end, Int.MAX_VALUE / 2) }
     // The keyboard and the messages waiting take room from below, where the newest line is.
     val last by rememberUpdatedState(end)
     LaunchedEffect(state) { snapshotFlow { state.layoutInfo.viewportSize.height }.collect { if (follow) state.scrollToItem(last, Int.MAX_VALUE / 2) } }
@@ -592,6 +607,7 @@ private fun ChatPane(
                                     }
                                 }
                             }
+                            items(approvals, key = { it.token }) { JobCard(it) }
                             item("now") {
                                 if (run != null) Column(Modifier.padding(vertical = 4.dp).semantics { liveRegion = LiveRegionMode.Polite }) {
                                     val last = path.lastOrNull()

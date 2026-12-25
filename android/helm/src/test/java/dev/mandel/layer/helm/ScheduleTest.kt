@@ -1,0 +1,59 @@
+package dev.mandel.layer.helm
+
+import org.json.JSONObject
+import org.junit.Assert.*
+import org.junit.Test
+import java.time.Instant
+import java.time.ZoneId
+
+internal fun reading(iso: String, zone: String = "America/Chicago") =
+    ClockReading(Instant.parse(iso).toEpochMilli(), ZoneId.of(zone), 50_000, 7)
+
+internal fun spec(whenJson: String, body: String = """ "js":{"code":"print(42)"} """) =
+    JobSpec.parse(JSONObject("""{"name":"Test","when":$whenJson,$body}"""))
+
+class ScheduleTest {
+    private fun next(whenJson: String, now: String) = Instant.ofEpochMilli(spec(whenJson).schedule.next(reading(now))).toString()
+
+    @Test fun springGapSkipsTheDay() {
+        assertEquals("2027-03-15T07:49:00Z", next("""{"daily":"02:49"}""", "2027-03-14T06:00:00Z"))
+    }
+
+    @Test fun repeatedHourChoosesTheEarlierInstantOnly() {
+        val daily = """{"daily":"01:30"}"""
+        assertEquals("2027-11-07T06:30:00Z", next(daily, "2027-11-07T05:00:00Z"))
+        assertEquals("2027-11-08T07:30:00Z", next(daily, "2027-11-07T06:45:00Z"))
+    }
+
+    @Test fun weekdaysAndSelectedDays() {
+        val friday = "2027-03-12T20:00:00Z"
+        assertEquals("2027-03-15T12:00:00Z", next("""{"weekdays":"07:00"}""", friday))
+        assertEquals("2027-03-14T12:00:00Z", next("""{"weekly":{"days":["SU","TU"],"time":"07:00"}}""", friday))
+    }
+
+    @Test fun absoluteAndRelative() {
+        val start = reading("2027-03-14T06:00:00Z")
+        assertEquals(start.now, spec("""{"at":"2027-03-14T00:00:00-06:00"}""").schedule.next(start))
+        assertEquals(start.now, spec("""{"at":${start.now}}""").schedule.next(start))
+        val p = Plan("a", "b", spec("""{"inSeconds":90}"""), 1, JobState.Active, 0).armed(start)
+        val shifted = start.copy(now = start.now - 900_000, elapsed = start.elapsed + 20_000)
+        assertEquals(shifted.now + 70_000, p.adjusted(shifted).next)
+        assertEquals(start.now + 90_000, p.adjusted(shifted.copy(boot = 8)).next)
+    }
+
+    @Test fun travelRecomputesWallTimeWithoutRepeatingConsumedDates() {
+        val t = reading("2027-03-14T06:00:00Z")
+        val p = Plan("a", "b", spec("""{"daily":"09:00"}"""), 1, JobState.Active, 0).armed(t)
+        val west = t.copy(zone = ZoneId.of("America/Los_Angeles"))
+        assertEquals("2027-03-14T16:00:00Z", Instant.ofEpochMilli(p.adjusted(west).next).toString())
+        val done = p.copy(consumed = t.date(p.next).toEpochDay())
+        assertEquals("2027-03-15T16:00:00Z", Instant.ofEpochMilli(done.adjusted(west).next).toString())
+    }
+
+    @Test fun invalidTimesAndToolGroupsFailClosed() {
+        for (time in listOf("""{"everySeconds":899}""", """{"inSeconds":0}""", """{"daily":"25:30"}""",
+            """{"weekly":{"days":[],"time":"06:00"}}""", """{"at":"2027-03-12T20:00:00"}""",
+            """{"at":3,"inSeconds":5}""")) assertTrue(time, runCatching { spec(time) }.isFailure)
+        assertTrue(runCatching { spec("""{"everySeconds":900}""", """"ask":{"prompt":"a","off":["unknown"]}""") }.isFailure)
+    }
+}

@@ -93,4 +93,37 @@ class JsSessionTest {
         assertTrue(run("for (;;) {}", 300).startsWith("error: still running after"))
         assertEquals("fine", run("print('fine')"))
     }
+
+    @Test fun scriptResultsDistinguishLogsFromUncaughtErrors() {
+        assertEquals("error: a logged message", run("print('error: a logged message')"))
+        assertFalse(js.failed)
+        run("throw new Error('failed check')")
+        assertTrue(js.failed)
+        run("print('recovered')")
+        assertFalse(js.failed)
+    }
+
+    @Test fun scheduleBridgeSendsTheWholeDefinitionAndTheFollowUpData() = runBlocking {
+        val requests = mutableListOf<Pair<String, org.json.JSONObject>>()
+        val engine = JsSession({ File("src/main/assets/prelude.js").readText() }) { op, args ->
+            requests += op to args
+            """{"id":"job"}"""
+        }
+        try {
+            val code = """
+                const q = schedule.add({name:"Test",when:{daily:"07:00"},js:{code:"print(1)"}})
+                schedule.list(); schedule.get(q.id); schedule.pause(q.id); schedule.resume(q.id)
+                schedule.runNow(q.id); schedule.remove(q.id)
+                notify("Finished","All done"); ask("Explain",{count:5})
+            """.trimIndent()
+            engine.run(code, 3000) {}
+            assertFalse(engine.failed)
+            assertEquals(listOf("add","list","get","pause","resume","runNow","remove"),
+                requests.filter { it.first == "schedule" }.map { it.second.getString("action") })
+            assertEquals("print(1)", requests.first().second.getJSONObject("spec").getJSONObject("js").getString("code"))
+            assertEquals("job", requests[2].second.getString("id"))
+            assertEquals("All done", requests[7].second.getString("body"))
+            assertEquals(5, requests.last().second.getJSONObject("data").getInt("count"))
+        } finally { engine.close() }
+    }
 }

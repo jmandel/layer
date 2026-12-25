@@ -164,11 +164,13 @@ abstract class HelmActivity : ComponentActivity() {
 
 class MainActivity : HelmActivity() {
     private var chat by mutableStateOf<String?>(null)
+    private var scheduled by mutableStateOf<String?>(null)
     private var posture by mutableStateOf(Posture())
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
+        scheduled = savedInstanceState?.getString("scheduled")
         chat = savedInstanceState?.getString("chat")
         if (savedInstanceState == null) take(intent)
         session = LayerSession(this, listOf(Sync.CHAT, Sync.NOTE, Sync.SKILL)) { agent.syncNow() }
@@ -183,7 +185,7 @@ class MainActivity : HelmActivity() {
         setContent {
             LayerTheme {
                 Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.surface) {
-                    HelmUi(host, posture, chat, ::show)
+                    HelmUi(host, posture, chat, ::show, scheduled) { scheduled = it }
                 }
             }
         }
@@ -206,7 +208,8 @@ class MainActivity : HelmActivity() {
     }
 
     private fun take(i: Intent) {
-        i.getStringExtra(CHAT)?.let(::show)
+        i.getStringExtra(RunService.JOB)?.let { show(null); scheduled = it }
+        i.getStringExtra(CHAT)?.let { scheduled = null; show(it) }
         if (i.hasExtra("screen")) Phone.openedByOwner.value = i.getIntExtra("screen", -1)
         // Reopened from recents with the share that first started it, which was taken then.
         if (i.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0) return
@@ -230,11 +233,13 @@ class MainActivity : HelmActivity() {
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
         outState.putString("chat", chat)
+        outState.putString("scheduled", scheduled)
     }
 
     override fun onResume() {
         super.onResume()
         showing = chat
+        jobs.repair()
         agent.refreshModels()
         agent.syncNow()
         lifecycleScope.launch { if (Phone.connect(this@MainActivity)) agent.linux.refresh() }

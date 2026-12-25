@@ -23,6 +23,8 @@ class Skills(private val ctx: Context) {
     /** [without]: guides to something this chat can't use. */
     fun index(without: Set<String> = emptySet()): String = all().filter { it.name !in without }.joinToString("\n") { "- ${it.name}: ${it.about}" }
 
+    fun builtin(name: String): String? = runCatching { asset(clean(name)) }.getOrNull()
+
     fun read(name: String): String? {
         val n = clean(name)
         val f = File(dir, "$n.md")

@@ -23,6 +23,10 @@ Runs a JavaScript program on the phone, and returns what it prints. It's how you
 print(...); sleep(seconds); apps("word") finds installed apps as "Name = package"; guide("name") returns a guide to read.
 db("select ...", value, ...) looks things up in """
 
+    private const val SCHEDULE = """
+
+For work later on this phone, read guide("scheduled-jobs"). schedule.add(spec) proposes a job. Only the owner can approve the card in this chat. Never claim it is armed while pending. schedule.list(), schedule.get(id), schedule.pause(id), schedule.resume(id), schedule.remove(id), schedule.runNow(id)."""
+
     /** What db reads depends on MEMORY, but it's always there. */
     private const val EVERY_CHAT = """this chat and all earlier ones: what was said, and everything programs printed. It returns rows as objects. guide("chat-history") has the tables and queries that work."""
     private const val THIS_CHAT = """this chat: what was said, and everything programs printed. It returns rows as objects. guide("chat-history") has the tables and queries that work."""
@@ -61,8 +65,8 @@ Memory:
 learn("name", "text") keeps something you worked out as a guide: its first line says when to use it, then the steps and working code. note("fact") remembers a lasting fact about the owner, their people or this phone."""
 
     /** [off] includes what this phone hasn't got. */
-    fun offered(off: Set<Group>): List<ToolDef> {
-        val about = JS + (if (Group.MEMORY in off) THIS_CHAT else EVERY_CHAT) + listOf(Group.COMMANDS to COMMANDS, Group.SCREENS to SCREENS, Group.LINUX to LINUX, Group.MEMORY to MEMORY).filter { it.first !in off }.joinToString("") { it.second }
+    fun offered(off: Set<Group>, scheduling: Boolean = true): List<ToolDef> {
+        val about = JS + (if (scheduling) SCHEDULE else "") + (if (Group.MEMORY in off) THIS_CHAT else EVERY_CHAT) + listOf(Group.COMMANDS to COMMANDS, Group.SCREENS to SCREENS, Group.LINUX to LINUX, Group.MEMORY to MEMORY).filter { it.first !in off }.joinToString("") { it.second }
         fun p(type: String, about: String) = JSONObject().put("type", type).put("description", about)
         val parameters = JSONObject().put("type", "object")
             .put("properties", JSONObject()

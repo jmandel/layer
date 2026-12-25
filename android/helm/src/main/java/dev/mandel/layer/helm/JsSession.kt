@@ -36,6 +36,10 @@ class JsSession(
     @Volatile var halted = false
         private set
 
+    /** Separate engine errors from output that just happens to start with "error". */
+    @Volatile var failed = false
+        private set
+
     /** What the program printed, after "error: …" if it failed. */
     suspend fun run(code: String, timeoutMs: Long, onPrint: (String) -> Unit): String = withContext(thread) {
         halted = false
@@ -95,6 +99,7 @@ class JsSession(
         } catch (e: Exception) {
             if (halted) "" else "error: ${e.message}"
         }
+        failed = ended.isNotEmpty() || halted
         listOf(if (halted) "" else ended, said()).filter { it.isNotEmpty() }.joinToString("\n")
     }
 

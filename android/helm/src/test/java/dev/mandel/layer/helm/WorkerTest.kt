@@ -711,5 +711,27 @@ class WorkerTest {
         assertEquals("Skipped: the owner sent a message.", h.chat.entry(made[1].id)!!.tool!!.output)
     }
 
+    @Test fun scheduledTurnLimitsAreExplicitAndScopedToTheRun() = test {
+        val h = Helm()
+        h.model = { calls("one") }
+        val request = spec("""{"inSeconds":10}""", """"ask":{"prompt":"work","maxSteps":1}""")
+        val result = h.worker.scheduled(C, request, "work")
+        assertEquals(ResultKind.Failed, result.kind)
+        assertEquals(1, h.asked.size)
+        assertNull(h.worker.scheduledSpec(C))
+        h.model = { says("done") }
+        assertEquals(ResultKind.Success, h.worker.scheduled(C, request.copy(chatId = C), "try again").kind)
+        assertEquals(listOf("work", "try again"), h.told)
+    }
+
+    @Test fun scheduledAdmissionNeverAppendsToABusyChat() = test {
+        val (h, go) = busy()
+        val request = spec("""{"inSeconds":10}""", """"ask":{"prompt":"later","chatId":"chat"}""")
+        assertTrue(runCatching { h.worker.scheduled(C, request, "later") }.isFailure)
+        go.complete(Unit)
+        h.over()
+        assertEquals(listOf("start"), h.told)
+    }
+
     private companion object { const val C = "chat" }
 }

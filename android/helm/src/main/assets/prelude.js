@@ -15,6 +15,15 @@ const print = (...a) => { _print(a.map(_str).join(' ')); };
 globalThis.console = { log: print, info: print, warn: print, error: print };
 const sleep = s => _nap(Math.round(s * 1000));
 
+const schedule = {
+  add: spec => JSON.parse(_op('schedule', {action: 'add', spec})),
+  list: () => JSON.parse(_op('schedule', {action: 'list'})),
+  ...Object.fromEntries(['get', 'pause', 'resume', 'remove', 'runNow'].map(action =>
+    [action, id => JSON.parse(_op('schedule', {action, id}))])),
+};
+const notify = (title, body) => { _op('notify', {title, body}); };
+const ask = (prompt, data) => { _op('ask', {prompt, data}); };
+
 const sh = c => Array.isArray(c) ? JSON.parse(_op('shs', { commands: c.map(String) })) : _op('sh', { command: String(c) });
 const read = path => _op('read', { path });
 const write = (path, text) => { _op('write', { path, text: _str(text) }); };

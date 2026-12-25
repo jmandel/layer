@@ -9,7 +9,9 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.IBinder
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.MainScope
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
@@ -24,22 +26,35 @@ class RunService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == STOP) intent.getStringExtra(CHAT)?.let(agent::stop)
-        manager(this) // makes the channels, which a new install hasn't got
-        startForeground(ID, working(), ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+        val token = intent?.getStringExtra(TOKEN)
+        try {
+            manager(this)
+            val initial = if (token == null) working() else Notification.Builder(this, WORKING)
+                .setSmallIcon(R.drawable.ic_helm_status).setContentTitle("Starting scheduled job").setOngoing(true).build()
+            startForeground(ID, initial, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+            if (!following) awake.acquire(6 * 60 * 60_000L)
+        } catch (e: Exception) {
+            if (token != null) jobs.scope.launch { jobs.rejected(token, e) } else jobs.failed(e)
+            stopSelfResult(startId)
+            return START_NOT_STICKY
+        } finally {
+            JobReceiver.release(intent?.getStringExtra(HANDOFF))
+        }
+        if (intent?.action == STOP) {
+            intent.getStringExtra(CHAT)?.let(agent::stop)
+            intent.getStringExtra(JOB)?.let(jobs::stop)
+        }
+        if (token != null) jobs.foreground.value[token]?.let { task ->
+            scope.launch(Dispatchers.IO) { jobs.execute(task) }
+        }
         if (!following) {
             following = true
-            awake.acquire(6 * 60 * 60_000L)
             scope.launch {
-                // A run may start just as the last one ends; give it a moment.
                 while (true) {
-                    agent.runs.first { it.isEmpty() || shown != text() }
-                    if (agent.runs.value.isEmpty()) {
-                        delay(400)
-                        if (agent.runs.value.isEmpty()) break
-                    }
                     manager(this@RunService).notify(ID, working())
-                    delay(700)
+                    agent.runs.combine(jobs.foreground) { _, _ -> idle() || shown != text() }.first { it }
+                    delay(if (idle()) 400 else 700)
+                    if (idle()) break
                 }
                 following = false
                 if (awake.isHeld) awake.release()
@@ -50,6 +65,8 @@ class RunService : Service() {
         return START_NOT_STICKY
     }
 
+    private fun idle() = jobs.foreground.value.isEmpty() && agent.runs.value.isEmpty()
+
     override fun onDestroy() {
         scope.cancel()
         if (awake.isHeld) awake.release()
@@ -58,7 +75,7 @@ class RunService : Service() {
 
     private var shown = ""
 
-    private fun text(): String = agent.runs.value.values.sortedBy { it.startedAt }.joinToString("\n") { r ->
+    private fun text(): String = jobs.foreground.value.values.joinToString("") { it.plan.spec.name + "\n" } + agent.runs.value.values.sortedBy { it.startedAt }.joinToString("\n") { r ->
         "${title(r)}: ${r.status}"
     }
 
@@ -75,7 +92,20 @@ class RunService : Service() {
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setContentIntent(open(this, one?.chatId))
-        if (one == null) b.setStyle(Notification.BigTextStyle().bigText(shown))
+        val tasks = jobs.foreground.value.values
+        if (tasks.isNotEmpty()) {
+            val task = tasks.first()
+            val p = task.plan
+            b.setContentTitle(if (tasks.size == 1) p.spec.name else "Working on ${tasks.size} scheduled jobs")
+                .setContentText(one?.status ?: "Scheduled work")
+                .setContentIntent(openJob(this, p.id))
+            if (tasks.size == 1) {
+                val stop = PendingIntent.getService(this, task.id.hashCode(),
+                    Intent(this, RunService::class.java).setAction(STOP).putExtra(JOB, p.id),
+                    PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+                b.addAction(Notification.Action.Builder(null, "Stop", stop).build())
+            }
+        } else if (one == null) b.setStyle(Notification.BigTextStyle().bigText(shown))
         else {
             b.setUsesChronometer(true).setWhen(one.startedAt)
             val stop = PendingIntent.getService(
@@ -94,8 +124,37 @@ class RunService : Service() {
         private const val STOP = "stop"
         private const val CHAT = "chat"
 
+        private const val TOKEN = "scheduled"
+        private const val HANDOFF = "handoff"
+        const val JOB = "job"
+
+        internal fun startJob(ctx: Context, token: String, key: String?) {
+            checkNotNull(ctx.startForegroundService(Intent(ctx, RunService::class.java)
+                .putExtra(TOKEN, token).putExtra(HANDOFF, key))) { "Run service unavailable" }
+        }
+
+        private fun openJob(ctx: Context, id: String) = PendingIntent.getActivity(
+            ctx, id.hashCode(), MainActivity.intent(ctx, null).setAction("open-job").putExtra(JOB, id),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+
+        internal fun report(ctx: Context, p: Plan, outcome: Outcome) {
+            if (outcome.kind == ResultKind.Stopped) return
+            if (outcome.kind == ResultKind.Success && outcome.chat == null && outcome.notice == null) return
+            val paused = p.failures >= 3 && p.state == JobState.Paused
+            val notice = outcome.notice.takeIf { outcome.kind == ResultKind.Success }
+            val title = if (paused) "Paused · " + p.spec.name else notice?.substringBefore('\n') ?: p.spec.name
+            val text = notice?.substringAfter('\n') ?: outcome.text.ifBlank { outcome.kind.name }
+            runCatching {
+                manager(ctx).notify(p.id, 3, Notification.Builder(ctx, DONE)
+                    .setSmallIcon(R.drawable.ic_helm_status).setContentTitle(title).setContentText(text)
+                    .setStyle(Notification.BigTextStyle().bigText(text)).setVisibility(Notification.VISIBILITY_PRIVATE)
+                    .setAutoCancel(true).setContentIntent(outcome.chat?.let { open(ctx, it) } ?: openJob(ctx, p.id)).build())
+            }.onFailure(ctx.jobs::failed)
+        }
+
         fun start(ctx: Context) {
-            runCatching { ctx.startForegroundService(Intent(ctx, RunService::class.java)) }
+            runCatching { ctx.startForegroundService(Intent(ctx, RunService::class.java)) }.onFailure(ctx.jobs::failed)
         }
 
         private fun manager(ctx: Context) = ctx.getSystemService(NotificationManager::class.java).also {
