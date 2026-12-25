@@ -13,14 +13,42 @@ object Tools {
     enum class Group(val label: String, val about: String, val calls: Set<String>) {
         COMMANDS("Commands", "Settings, files, data and web pages", setOf("sh", "shs", "read", "write", "http")),
         LINUX("Linux", "Python, documents, media, code and a scriptable browser", setOf("linux", "copy")),
-        SCREENS("App screens", "Opening and using apps on a hidden screen", setOf("open", "see", "nodes", "item", "again", "act", "tapAt", "point", "drag", "scale", "scroll", "keys", "key", "back", "look", "ocr")),
+        SCREENS("App screens", "Opening and using apps on a hidden screen", setOf("open", "see", "nodes", "item", "again", "act", "tapAt", "point", "drag", "scale", "scroll", "keys", "key", "setText", "paste", "report", "back", "look", "ocr")),
         MEMORY("Memory", "Saving facts about you and new skills, and looking in your other chats", setOf("learn", "note")),
     }
 
-    private const val JS = """
-Runs a JavaScript program on the phone, and returns what it prints. It's how you do everything. Every function below finishes before the next line, so write plain code from top to bottom. Do as much in one program as you can be sure of: loop, branch, and check as you go. Stop and look when you can't tell what comes next. A failed call throws. What you store on keep is there in your next program; other variables aren't. Printed text over 14,000 characters is cut in the middle, so print what you need. Dates and numbers have no locale or time zone support: use sh("date") for that.
+    internal fun capabilities(
+        off: Set<Group>, phone: Boolean, linux: Linux.State, job: JobSpec? = null, guest: Boolean = false, script: Boolean = false, chatId: String = "",
+    ): JSONObject {
+        val scratch = ScratchStore.allowed(chatId, job, guest, script)
+        val tools = buildList {
+            if (scratch) add("scratch")
+            addAll(listOf("guide", "guideInfo", "apps", "print", "capabilities", "timeLeft", "sleep", "schedule.list", "schedule.get"))
+            if (!script || Group.MEMORY !in off) add("db")
+            if (script) addAll(listOf("notify", "ask"))
+            if (!guest && job == null) addAll(listOf("schedule.add", "schedule.pause", "schedule.resume", "schedule.remove", "schedule.runNow"))
+            if (!guest && (job == null || job.waitHop in 1 until MAX_WAIT_HOPS)) addAll(listOf("schedule.wait", "schedule.cancelWait"))
+            if (Group.MEMORY !in off) addAll(listOf("learn", "note"))
+            if (Group.COMMANDS !in off) {
+                add("http")
+                if (phone) addAll(listOf("sh", "read", "write", "http.saveTo"))
+            }
+            if (phone) add("look")
+            if (phone && Group.SCREENS !in off) add("ui")
+            if (Group.LINUX !in off && linux == Linux.State.READY) {
+                add("linux")
+                if (phone) add("copy")
+            }
+        }
+        return JSONObject().put("tools", JSONArray(tools)).put("phoneControl", phone)
+            .put("linux", if (Group.LINUX in off) "DISABLED" else linux.name).put("scratch", scratch)
+    }
 
-print(...); sleep(seconds); apps("word") finds installed apps as "Name = package"; guide("name") returns a guide to read.
+    private const val JS = """
+Runs a JavaScript program on the phone, and returns what it prints. It's how you do everything. Every function below finishes before the next line, so write plain code from top to bottom. Make one verifiable change at a time. Check the result before continuing. Stop and look when you can't tell what comes next. A failed call throws. keep lasts across programs in this run only. Store live functions directly, e.g. keep.fmt = rows => rows.join(", "). A new run or interruption can clear keep. Never evaluate code recovered from history. capabilities() lists available tools, phoneControl, linux state (READY, SETTING_UP, NOT_ALLOWED, NONE or DISABLED) and scratch support. timeLeft() gives remaining milliseconds. Omit seconds ordinarily. Use 120–3600 only to extend long work. On timeout check what changed before retrying. Printed text over 14,000 characters is cut in the middle, so print what you need. Dates and numbers have no locale or time zone support: use sh("date") for that.
+
+print(...); sleep(seconds); apps("word") finds installed apps as "Name = package"; guideInfo(name) returns {revision,source,about}. Read guide(name) once per revision or guide(name, {section:"Docs"}) for one heading.
+When capabilities().scratch, scratch.put(key, json), scratch.get(key), scratch.keys(), scratch.remove(key) keep plain JSON checkpoints on this branch across runs and check-ins. Missing gives undefined. Local only. Keep secrets out. Up to 64 keys, 128 KiB each, 512 KiB live, 4 MiB history.
 db("select ...", value, ...) looks things up in """
 
     private const val SCHEDULE = """
@@ -35,18 +63,20 @@ For work later on this phone, read guide("scheduled-jobs"). schedule.wait(second
 
 The phone:
 sh("script") runs as the adb shell user and returns the output. sh([a, b]) runs several at the same time and returns an array, so only for reading. It reaches dumpsys, settings, cmd, pm, am, appops, content, logcat and /sdcard. No root, so other apps' private files can't be read. It has awk and the toybox tools; no python, sqlite3, curl or jq. It starts in /data/local/tmp/helm, which is yours and is kept. It can't touch, open or capture any screen; ui does that on yours.
-read(path) and write(path, text) for files. http(url) returns the body as text; http(url, {method, headers, body}) for the rest.
+read(path) and write(path, text) for files. http(url) returns the body as text; http(url, {method, headers, body}) for other text requests. With phone control, http(url, {saveTo, expectedType, maxBytes, overwrite}) saves an HTTPS GET and returns {status,contentType,bytes,path}. A simple name goes under /data/local/tmp/helm/downloads/ or give /sdcard/Download/name. Defaults to 25 MiB, at most 64 MiB, no overwrite.
 look(path, page) shows you a picture or a page of a PDF from the phone."""
 
     private const val SCREENS = """
 
 Apps, on your own hidden screen:
 ui.open(target): an app's name or package, a link (a web link opens in Chrome Canary, your browser; for the site's own app name it: {app: "YouTube"}), a file's path, a settings page such as "android.settings.BLUETOOTH_SETTINGS", or "package/.Activity". ui.open(target, {app, action, type, extras: {name: value}}) to choose the app or send an exact intent.
-ui.see() returns the screen as text, with a [number] for each control. After a program that used the screen you're shown it anyway: don't print it.
+ui.see() returns the screen as text, with a [number] for each control. After screen work you get a view automatically. ui.report("auto") shortens identical screens, "full" keeps them, "summary" requests highlights for this program. Print ui.see() for details.
 In what follows x is words on the control, "id:foo", a number from the last ui.see(), or an element. Words are waited for, up to 6 s. Numbers are only for the screen you last saw.
 ui.tap(x), ui.hold(x), ui.set(x, true) for a box or switch. ui.tap(px, py) taps a spot in your last picture.
 ui.type(x, "text", enter) replaces what's in a field, and throws if it didn't take it.
-ui.keys("text") types into whatever has the cursor, listed or not. ui.key("enter") presses a key: tab, escape, backspace, page_down, "ctrl+a", "shift+tab".
+ui.setText(x, text, {mode:"selection",verify:"exact"}) splices a known plain selection. Default mode "replace" sets the whole field. Unicode, no clipboard. Returns verified, unsupported or uncertain. Check before retrying.
+ui.paste(options) with {text,html?} pastes into the focused field. Shared clipboard, best-effort restore of simple text only. Use only when needed and verify the result.
+For ordinary keyboard characters ui.keys("text") types at the cursor. ui.key("enter") presses a key: tab, escape, backspace, page_down, "ctrl+a", "shift+tab".
 ui.scroll("down") moves the largest list, or the page where there's none, and is false when nothing moved. ui.drag(x, x, seconds); [px, py] is a spot in your last picture. ui.back().
 ui.wait(x, seconds) returns the element once it's there. ui.find(x) returns it or null, ui.findAll(x) all of them; x can also be a regular expression or a test such as e => e.edit.
 An element has label, words (all the text inside it), checked, selected, edit, id, at [left, top, right, bottom], up, kids; and tap(), hold(), type(text, enter), set(on), scroll("down"), and do("name") for any other action it offers.
@@ -72,7 +102,7 @@ learn("name", "text") keeps something you worked out as a guide: its first line 
             .put("properties", JSONObject()
                 .put("about", p("string", "What this does, in 3 to 8 words, for the owner to read. Like: Reading last night's battery history"))
                 .put("code", p("string", "The program."))
-                .put("seconds", p("integer", "Time limit. 120 if left out, 3600 at most.")))
+                .put("seconds", p("integer", "Optional extension in seconds. Omit ordinarily. Pass 120–3600 only for work needing over two minutes.")))
             .put("required", JSONArray(listOf("about", "code")))
             .put("additionalProperties", false)
         return listOf(ToolDef("js", about.trim(), parameters.toString()))

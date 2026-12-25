@@ -68,4 +68,8 @@ interface IHelmServer {
     /** Whether a run started this process, however far back. */
     boolean fromRun(int pid);
     oneway void quit();
+
+    String publishFile(String path, in ParcelFileDescriptor data, long bytes, boolean overwrite);
+    String setText(int screen, int ref, String text, String mode);
+    String paste(int screen, String text, @nullable String html);
 }

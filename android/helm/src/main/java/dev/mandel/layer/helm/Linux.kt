@@ -22,6 +22,12 @@ import java.io.IOException
 class Linux(ctx: Context) {
     private val app = ctx.applicationContext
     private val lock = Mutex()
+    // The history only sees "js", including calls made through helpers and copy().
+    private val folders = app.getSharedPreferences("linux-folders", Context.MODE_PRIVATE)
+    private fun mark(chat: String) {
+        if (chat != "setup" && !used(chat)) folders.edit().putBoolean(chat, true).apply()
+    }
+    fun used(chat: String) = folders.getBoolean(chat, false)
     @Volatile private var service: ILayerLinux? = null
     @Volatile private var bound: ServiceConnection? = null
 
@@ -57,7 +63,7 @@ class Linux(ctx: Context) {
 
     private suspend fun <T> ask(f: (ILayerLinux) -> T): T = withContext(Dispatchers.IO) { f(connect()) }
 
-    suspend fun run(chat: String, script: String, seconds: Int): ParcelFileDescriptor = ask { it.run(chat, chat, script, seconds) }
+    suspend fun run(chat: String, script: String, seconds: Int): ParcelFileDescriptor = ask { mark(chat); it.run(chat, chat, script, seconds) }
     suspend fun stop(chat: String) { runCatching { if (service != null) ask { it.stop(chat) } } }
 
     /** [path] as given, or in the chat's folder. */
@@ -66,19 +72,28 @@ class Linux(ctx: Context) {
     suspend fun put(chat: String, from: File, path: String) = put(chat, ParcelFileDescriptor.open(from, ParcelFileDescriptor.MODE_READ_ONLY), from.length(), path)
 
     suspend fun put(chat: String, from: ParcelFileDescriptor, size: Long, path: String) {
-        val r = from.use { fd -> ask { it.put(at(chat, path), fd, size) } }
+        val r = from.use { fd -> ask { mark(chat); it.put(at(chat, path), fd, size) } }
         if (r.isNotEmpty()) throw IOException(r)
     }
 
-    suspend fun get(chat: String, path: String): ParcelFileDescriptor = ask { it.get(at(chat, path)) } ?: throw IOException("there's no $path in Linux")
+    suspend fun get(chat: String, path: String): ParcelFileDescriptor = ask { mark(chat); it.get(at(chat, path)) } ?: throw IOException("there's no $path in Linux")
 
     suspend fun reset(): String = runCatching { ask { it.reset() } }.getOrElse { it.message ?: "Layer didn't answer" }
 
     /** A chat's folder goes with it, and a chat branched off gets a copy. */
-    suspend fun drop(chat: String) = quietly("rm -rf /work/$chat")
-    suspend fun copy(chat: String, to: String) = quietly("cp -a /work/$chat/. .", to)
-
-    private suspend fun quietly(script: String, folder: String = "") {
-        runCatching { ParcelFileDescriptor.AutoCloseInputStream(ask { it.run(folder, folder, script, 60) }).use { it.readBytes() } }
+    suspend fun drop(chat: String) {
+        if (quietly("rm -rf /work/${quoted(chat)}")) folders.edit().remove(chat).apply()
     }
+
+    suspend fun copy(chat: String, to: String) {
+        mark(to)
+        quietly("cp -a /work/${quoted(chat)}/. .", to)
+    }
+
+    private suspend fun quietly(script: String, folder: String = "") =
+        runCatching {
+            ParcelFileDescriptor.AutoCloseInputStream(ask { it.run(folder, folder, script, 60) }).use {
+                String(it.readBytes()).substringAfter('\u001e', "").trim() == "0"
+            }
+        }.getOrDefault(false)
 }

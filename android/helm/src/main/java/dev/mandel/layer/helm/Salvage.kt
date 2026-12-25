@@ -86,11 +86,12 @@ private fun <T> readable(f: () -> T): T? = try { f() } catch (e: SQLiteDatabaseC
 
 /** Copies the rows of [table], going round those that can't be read, or whose [name] isn't one. False if there were any. [ways] are those to its last [key]; without any it's at [most]. */
 private fun SQLiteDatabase.copy(table: String, key: String, name: String, ways: List<String>, most: Long): Boolean {
+    val columns = if (table == "entries" && readable { all("pragma h.table_info(entries)") { getString(1) } }?.contains("shown") == false) "*, null" else "*"
     var whole = true
     fun some(from: Long, to: Long) {
         // To see the end of a range it looks at the row after it, which for one row alone mustn't matter.
         val which = if (from == to) "$key = ?1" else "$key between ?1 and ?2"
-        if (readable { transact { execSQL("insert into main.$table select * from h.$table not indexed where $which and typeof($name) = 'text'", if (from == to) arrayOf(from) else arrayOf(from, to)) } } != null) return
+        if (readable { transact { execSQL("insert into main.$table select $columns from h.$table not indexed where $which and typeof($name) = 'text'", if (from == to) arrayOf(from) else arrayOf(from, to)) } } != null) return
         whole = false
         if (from == to) return
         val half = (from + to) / 2
@@ -104,7 +105,7 @@ private fun SQLiteDatabase.copy(table: String, key: String, name: String, ways: 
 
 /** Makes text and numbers of what in entries should be, so that no row makes it fail to read another. Gives the chats they were in. */
 private fun SQLiteDatabase.retyped(): Set<String> {
-    val words = "id parent kind turn model tool call_id state files pictures text thought args seen carry output printed".split(' ')
+    val words = "id parent kind turn model tool call_id state files pictures text thought args seen carry output printed shown".split(' ')
     val numbers = listOf("seq", "place", "at")
     execSQL("update entries set output = '' where output is null and tool is not null")
     val odd = all("select n, chat_id from entries where " + (words.map { "typeof($it) = 'blob'" } + numbers.map { "typeof($it) <> 'integer'" }).joinToString(" or ")) { getLong(0) to getString(1) }

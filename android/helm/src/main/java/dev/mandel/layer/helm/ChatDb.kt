@@ -136,7 +136,11 @@ class ChatDb(val file: File, private val old: File) {
         val d = SQLiteDatabase.openDatabase(f, how.build())
         try {
             if (d.version == 0 && f == file && made.exists()) throw SQLiteDatabaseCorruptException("the chats are gone from it")
-            if (d.version == 0) d.transact { tables.forEach(::execSQL); version = 1 }
+            if (d.version == 0) d.transact { tables.forEach(::execSQL); version = 2 }
+            if (d.version == 1) d.transact {
+                if ("shown" !in all("pragma table_info(entries)") { getString(1) }) execSQL("alter table entries add column shown text")
+                version = 2
+            }
             d.count("select count(*) from chats")
         } catch (e: Exception) { d.close(); throw e }
         return d
@@ -348,7 +352,7 @@ class ChatDb(val file: File, private val old: File) {
                 tokens_out integer not null, tools_off text not null, seqs integer not null)""",
             """create table entries(n integer primary key, chat_id text not null, seq integer not null, place integer not null, id text not null, parent text,
                 kind text not null, turn text not null, model text not null, at integer not null, tool text, call_id text, state text, files text, pictures text,
-                text text not null, thought text, args text, seen text not null, carry text, output text, printed text, unique(chat_id, seq))""",
+                text text not null, thought text, args text, seen text not null, carry text, output text, printed text, shown text, unique(chat_id, seq))""",
             "create index entries_id on entries(chat_id, id)",
             // It keeps only where the words are, and reads the text out of entries. So a row has to leave it before it changes there.
             "create virtual table entries_fts using fts4(content=\"entries\", text, output, printed, tokenize=unicode61)",
@@ -359,7 +363,7 @@ class ChatDb(val file: File, private val old: File) {
         )
 
         /** The columns of entries after n. */
-        private const val REST = "chat_id, seq, place, id, parent, kind, turn, model, at, tool, call_id, state, files, pictures, text, thought, args, seen, carry, output, printed"
+        private const val REST = "chat_id, seq, place, id, parent, kind, turn, model, at, tool, call_id, state, files, pictures, text, thought, args, seen, carry, output, printed, shown"
 
         /** The files each chat uses, from [Chat.uses]; and those that chats came from, as each was then, with the days since and when one was last counted. */
         private val BESIDE = listOf(
@@ -406,11 +410,11 @@ internal fun SQLiteDatabase.chat(id: String, whole: Boolean): Chat? {
         )
     }
     // Sorted here, for there it would drag every output along.
-    val entries = large("select ${entry(whole)}, place from entries where chat_id = ? order by seq", id) { getInt(17) to entry() }
+    val entries = large("select ${entry(whole)}, place from entries where chat_id = ? order by seq", id) { getInt(columnCount - 1) to entry() }
     return c.copy(entries = entries.sortedBy { it.first }.map { it.second })
 }
 
-private fun entry(whole: Boolean) = "seq, id, parent, kind, turn, model, at, tool, call_id, state, files, pictures, coalesce(thought, text), args, " + if (whole) "seen, carry, output" else "'', null, ''"
+private fun entry(whole: Boolean) = "seq, id, parent, kind, turn, model, at, tool, call_id, state, files, pictures, coalesce(thought, text), args, " + if (whole) "seen, carry, output, shown" else "'', null, '', null"
 
 /** The state of a problem that is really one of those. An older Helm, gone back to, doesn't know the kind, and couldn't open the chat. */
 private const val COMPACTION = "COMPACTION"
@@ -418,7 +422,7 @@ private const val COMPACTION = "COMPACTION"
 private fun Cursor.entry() = Entry(
     id = getString(1), parent = getString(2), kind = if (getString(9) == COMPACTION) Entry.Kind.COMPACTION else Entry.Kind.valueOf(getString(3)), text = getString(12), turn = getString(4), model = getString(5), at = getLong(6),
     tool = getString(7)?.let { name ->
-        ToolRun(getString(8), name, getString(13), getString(16), ToolRun.State.valueOf(getString(9)).kept(), JSONArray(getString(11)).let { p -> List(p.length()) { p.getString(it) } })
+        ToolRun(getString(8), name, getString(13), getString(16), ToolRun.State.valueOf(getString(9)).kept(), JSONArray(getString(11)).let { p -> List(p.length()) { p.getString(it) } }, getString(17))
     },
     seen = getString(14), carry = getString(15), files = Attached.decode(getString(10)?.let(::JSONArray)), seq = getInt(0),
 )
@@ -471,12 +475,12 @@ private fun Entry.row(chat: String, place: Int) = ContentValues().also { v ->
     v.put("text", if (kind == Entry.Kind.THINKING) "" else text.sound()); v.put("thought", if (kind == Entry.Kind.THINKING) text.sound() else null)
     v.put("seen", seen.sound()); v.put("carry", carry?.sound())
     v.put("files", if (files.isEmpty()) null else JSONArray(files.map { it.encode() }).toString().sound())
-    v.put("tool", tool?.name); v.put("call_id", tool?.callId); v.put("state", if (kind == Entry.Kind.COMPACTION) COMPACTION else tool?.state?.name); v.put("args", tool?.args?.sound()); v.put("output", tool?.output?.sound())
+    v.put("tool", tool?.name); v.put("call_id", tool?.callId); v.put("state", if (kind == Entry.Kind.COMPACTION) COMPACTION else tool?.state?.name); v.put("args", tool?.args?.sound()); v.put("output", tool?.output?.sound()); v.put("shown", tool?.shown?.sound())
     v.put("pictures", tool?.let { JSONArray(it.pictures).toString() })
 }
 
 /** Without halves of characters, which a cut can leave and a database can't hold. */
-private fun String.sound(): String {
+internal fun String.sound(): String {
     var i = 0
     while (i < length) {
         if (this[i].isSurrogate() && !(this[i].isHighSurrogate() && i + 1 < length && this[i + 1].isLowSurrogate())) return String(toByteArray())

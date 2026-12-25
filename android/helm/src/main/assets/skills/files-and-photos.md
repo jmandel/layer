@@ -9,3 +9,6 @@ Finding, sorting and changing files, photos and downloads.
 - To see what's in a photo or a PDF page: look("/sdcard/...", page). To open a file in an app: ui.open("/sdcard/...").
 - Bursts and near-duplicates: group by time (under 3 s apart) and size, then look at each group before choosing.
 Move rather than delete, unless told to delete.
+
+- With Commands and phone control, http(url, {saveTo:"/sdcard/Download/photo.png", expectedType:"image/png"}) saves a complete HTTPS file and indexes shared downloads. A simple filename goes under /data/local/tmp/helm/downloads/. The default limit is 25 MiB. Optional maxBytes goes up to 64 MiB. Choose a new name unless replacement is intended (overwrite:true). Check file type, size and contents before insertion. Never pass binary through strings.
+- In a document use Insert → Image and the picker. Avoid copying through the shared clipboard. Verify the saved document before removing only temporary files you created.

@@ -1,6 +1,7 @@
 package dev.mandel.layer.helm
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 
@@ -43,20 +44,24 @@ internal class ScheduledRunner(
     private val script: suspend (JobSpec, ScriptEffects) -> Outcome,
     private val chat: suspend (JobSpec, String) -> Outcome,
 ) {
+    private suspend fun execute(spec: JobSpec): Outcome {
+        val effects = ScriptEffects()
+        val result = if (spec.code != null) script(spec, effects) else null
+        val prompt = spec.prompt ?: effects.followUp
+        return when {
+            result != null && result.kind != ResultKind.Success -> result
+            prompt != null -> {
+                val reply = chat(spec, prompt)
+                val output = listOfNotNull(result?.text, reply.text).filter { it.isNotBlank() }.joinToString("\n")
+                reply.copy(text = output, notice = effects.notice)
+            }
+            else -> checkNotNull(result).copy(notice = effects.notice)
+        }
+    }
+
     suspend fun run(spec: JobSpec, timeoutMs: Long = 60 * 60_000L): Outcome = try {
         withTimeoutOrNull(timeoutMs) {
-            val effects = ScriptEffects()
-            val result = if (spec.code != null) script(spec, effects) else null
-            val prompt = spec.prompt ?: effects.followUp
-            when {
-                result != null && result.kind != ResultKind.Success -> result
-                prompt != null -> {
-                    val reply = chat(spec, prompt)
-                    val output = listOfNotNull(result?.text, reply.text).filter { it.isNotBlank() }.joinToString("\n")
-                    reply.copy(text = output, notice = effects.notice)
-                }
-                else -> checkNotNull(result).copy(notice = effects.notice)
-            }
+            withContext(ProgramBudget(timeoutMs)) { execute(spec) }
         } ?: Outcome(ResultKind.Failed, "Scheduled job timed out")
     } catch (e: CancellationException) {
         throw e

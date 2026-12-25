@@ -1,8 +1,8 @@
 Schedule Helm to do work later on this phone. For a ringing alarm or timer use alarms-and-timers.
 
-Use print(schedule.list()) first. Don't duplicate an existing job. Use sleep only for brief pauses within a step.
+Use print(schedule.list()) first. Don't duplicate an existing job. Use sleep only for brief pauses within a step. Omit JS seconds ordinarily. Check timeLeft() in milliseconds before starting another change. The job deadline still applies. Verify any partial changes before retrying.
 
-For a short check-in, print(schedule.wait(120, "Check the build and report back")) and end this turn. Helm releases the chat and returns with the latest conversation once it's idle. This keeps the model and tool restrictions, including the chat's memory setting. It requires alarm access and no approval. A new wait replaces this chat's pending wait. print(schedule.cancelWait()) cancels it.
+For a short check-in, print(schedule.wait(120, "Check the build and report back")) and end this turn. Helm releases the chat and returns with the latest conversation once it's idle. This keeps the model and tool restrictions, including the chat's memory setting. It requires alarm access and no approval. A new run starts with a fresh keep. Include enough context to find and verify progress without evaluating old programs. A new wait replaces this chat's pending wait. print(schedule.cancelWait()) cancels it.
 
 Use whole seconds from 5 to 1800 and a nonblank prompt. Android may delay delivery. The default late window is 300 seconds. Override it with a third argument {lateSeconds:600} or use schedule.wait({seconds:120,prompt:"Check again",lateSeconds:600}). Check hop and maxHops in the result. A check-in may wait again or cancel a wait until the fifth check-in, which must finish.
 

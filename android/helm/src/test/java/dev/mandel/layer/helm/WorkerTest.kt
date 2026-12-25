@@ -814,6 +814,22 @@ class WorkerTest {
         assertTrue(h.drafts[null].text.isEmpty())
     }
 
+    @Test fun aScheduledChatKeepsItsOuterDeadlineInTheIndependentWorkerScope() = test {
+        val h = Helm()
+        val remaining = CompletableDeferred<Long>()
+        h.model = { if (it == 1) calls("budget") else says("done") }
+        h.tool = {
+            remaining.complete(kotlinx.coroutines.currentCoroutineContext()[ProgramBudget]?.left() ?: -1)
+            "ok"
+        }
+        val runner = ScheduledRunner({ _, _ -> error("unexpected") }) { spec, prompt ->
+            h.worker.scheduled(C, spec, prompt)
+        }
+        val outcome = runner.run(spec("""{"inSeconds":5}""", """"ask":{"prompt":"check"}"""), timeoutMs = 5000)
+        assertEquals(ResultKind.Success, outcome.kind)
+        assertTrue(remaining.await() in 1..5000)
+    }
+
     @Test fun scheduledAdmissionNeverAppendsToABusyChat() = test {
         val (h, go) = busy()
         val request = spec("""{"inSeconds":10}""", """"ask":{"prompt":"later","chatId":"chat"}""")

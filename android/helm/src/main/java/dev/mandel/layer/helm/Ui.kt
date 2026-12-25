@@ -202,8 +202,7 @@ fun HelmUi(
                 scheduled != null -> home.SaveableStateProvider("scheduled") {
                     Scheduled(scheduled, gutter, m, onScheduled, onChat)
                 }
-                knows -> {
-                    BackHandler { knows = false }
+                knows -> home.SaveableStateProvider("skills") {
                     Knows(gutter, m) { knows = false }
                 }
                 else -> home.SaveableStateProvider("home") {
@@ -477,43 +476,6 @@ private fun DoneRow(c: Head, onClick: () -> Unit) = Column(
     Text(c.summary, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
 }
 
-/** Notes and skills the agent has kept, each of which the owner can remove. */
-@Composable
-private fun Knows(gutter: Dp, modifier: Modifier, onBack: () -> Unit) {
-    val agent = LocalContext.current.agent
-    val scope = androidx.compose.runtime.rememberCoroutineScope()
-    var notes by remember { mutableStateOf<List<String>>(emptyList()) }
-    var skills by remember { mutableStateOf<List<Skills.Skill>>(emptyList()) }
-    suspend fun load() = withContext(Dispatchers.IO) { notes = agent.chats.notes(); skills = agent.skills.all() }
-    LaunchedEffect(Unit) { load() }
-    fun change(f: () -> Unit) { scope.launch { withContext(Dispatchers.IO) { f() }; load() } }
-    val state = rememberLazyListState()
-    ScrollAwayScaffold(state, modifier.navigationBarsPadding(), header = {
-        LayerTopBar("What Helm knows", gutter, height = 56.dp, leadingIcon = LayerIcons.Back, leadingDescription = "Back", onLeadingClick = onBack)
-    }) { top ->
-        LazyColumn(Modifier.fillMaxSize(), state, contentPadding = PaddingValues(start = gutter, top = top, end = gutter)) {
-            if (notes.isNotEmpty()) item { SectionTitle("About you", Modifier.padding(top = 8.dp)) }
-            items(notes) { n -> KnownRow(n, null) { change { agent.forgetNote(n) } } }
-            val own = skills.filter { it.own }
-            if (own.isNotEmpty()) item { SectionTitle("Learned", Modifier.padding(top = 16.dp)) }
-            items(own, key = { "o" + it.name }) { s -> KnownRow(s.name.replace('-', ' '), s.about) { change { agent.forgetSkill(s.name) } } }
-            item { SectionTitle("Built in", Modifier.padding(top = 16.dp)) }
-            items(skills.filter { !it.own }, key = { it.name }) { s -> KnownRow(s.name.replace('-', ' '), s.about, null) }
-        }
-    }
-}
-
-@Composable
-private fun KnownRow(title: String, about: String?, onDelete: (() -> Unit)?) = Row(
-    Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically,
-) {
-    Column(Modifier.weight(1f)) {
-        Text(title.replaceFirstChar { it.uppercase() }, style = MaterialTheme.typography.bodyLarge)
-        if (about != null) Text(about, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-    }
-    if (onDelete != null) LayerIconButton(LayerIcons.Trash, "Forget", onClick = onDelete)
-}
-
 // ---- a chat ----
 
 /** In place of a chat that isn't open. */
@@ -666,6 +628,14 @@ private fun ChatPane(
 private fun ChatHeader(host: Host, chat: Chat, gutter: Dp, onBack: () -> Unit) {
     val agent = LocalContext.current.agent
     var menu by remember(chat.id) { mutableStateOf(false) }
+    var clear by remember(chat.id) { mutableStateOf(false) }
+    if (clear) androidx.compose.material3.AlertDialog(
+        onDismissRequest = { clear = false },
+        title = { Text("Clear working data?") },
+        text = { Text("Erase saved working values on every branch of this chat. Messages and files stay.") },
+        confirmButton = { TextButton({ clear = false; agent.clearWorkingData(chat.id) }) { Text("Clear") } },
+        dismissButton = { TextButton({ clear = false }) { Text("Cancel") } },
+    )
     LayerTopBar(
         chat.title, gutter, height = 56.dp, leadingIcon = LayerIcons.Back, leadingDescription = "Back", onLeadingClick = onBack,
         trailing = {
@@ -673,6 +643,7 @@ private fun ChatHeader(host: Host, chat: Chat, gutter: Dp, onBack: () -> Unit) {
                 LayerIconButton(LayerIcons.More, "More", onClick = { menu = true })
                 DropdownMenu(menu, { menu = false }) {
                     DropdownMenuItem(text = { Text("Copy chat") }, onClick = { menu = false; host.copy(asText(agent, chat)) })
+                    DropdownMenuItem(text = { Text("Clear working data") }, onClick = { menu = false; clear = true })
                     DropdownMenuItem(text = { Text("Delete chat") }, onClick = { menu = false; onBack(); agent.delete(chat.id) })
                 }
             }

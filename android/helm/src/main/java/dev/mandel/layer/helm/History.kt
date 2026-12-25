@@ -41,7 +41,7 @@ class History(private val chats: Chats, private val sees: (ModelChoice) -> Boole
                 ))
             }
             // One still being written when Helm was closed was never made, and what goes with the turn would name it.
-            val calls = r.calls.filter { !(it.tool!!.output.isEmpty() && !isJson(it.tool.args)) }
+            val calls = r.calls.filter { !(it.tool!!.result.isEmpty() && !isJson(it.tool.args)) }
             val whole = calls.size == r.calls.size
             val said = ChatMessage.Assistant(
                 r.entries.filter { it.kind == Entry.Kind.SAY }.joinToString("\n\n") { it.text },
@@ -50,7 +50,7 @@ class History(private val chats: Chats, private val sees: (ModelChoice) -> Boole
             )
             if (said.text.isEmpty() && said.calls.isEmpty()) return emptyList()
             val results = calls.map { k ->
-                val full = k.tool!!.output.ifEmpty { "Cut off before it finished." }
+                val full = k.tool!!.result.ifEmpty { "Cut off before it finished." }
                 val o = if (small && full.length > SMALL_RESULT) full.take(SMALL_RESULT) + "\n(the rest is left out)" else full
                 ChatMessage.ToolResult(k.tool.callId, k.tool.name, when {
                     k.id in trimmed -> Compactor.leftOut(c.id, k)
@@ -71,11 +71,11 @@ class History(private val chats: Chats, private val sees: (ModelChoice) -> Boole
         var size = 0
         var from = 0 // everything before this is cleared
         for (i in tools.indices) {
-            size += tools[i].tool!!.output.length
+            size += tools[i].tool!!.result.length
             if (size > max) {
                 val keep = (i - from) / 2
                 from = i - keep
-                size = tools.subList(from, i + 1).sumOf { it.tool!!.output.length }
+                size = tools.subList(from, i + 1).sumOf { it.tool!!.result.length }
             }
         }
         return tools.take(from).map { it.id }.toSet()

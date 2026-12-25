@@ -1,4 +1,4 @@
-// What the agent's programs can call. Loaded once into each chat's session.
+// keep lasts for this run only. Store functions directly, e.g. keep.fmt = rows => rows.join(', ').
 globalThis.keep = {};
 const _str = v => {
   if (typeof v === 'string') return v;
@@ -13,6 +13,8 @@ const _op = (what, a = {}) => {
 };
 const print = (...a) => { _print(a.map(_str).join(' ')); };
 globalThis.console = { log: print, info: print, warn: print, error: print };
+const timeLeft = () => _timeLeft();
+const capabilities = () => JSON.parse(_op('capabilities'));
 const sleep = s => _nap(Math.round(s * 1000));
 
 const schedule = {
@@ -32,9 +34,50 @@ const ask = (prompt, data) => { _op('ask', {prompt, data}); };
 const sh = c => Array.isArray(c) ? JSON.parse(_op('shs', { commands: c.map(String) })) : _op('sh', { command: String(c) });
 const read = path => _op('read', { path });
 const write = (path, text) => { _op('write', { path, text: _str(text) }); };
-const http = (url, more = {}) => _op('http', { url, ...more, body: more.body == null ? undefined : _str(more.body) });
+const http = (url, more = {}) => {
+  const r = _op('http', { url, ...more, body: more.body == null ? undefined : _str(more.body) });
+  return more.saveTo === undefined ? r : JSON.parse(r);
+};
 const apps = (query = '') => _op('apps', { query });
-const guide = name => _op('guide', { name });
+const guide = (name, {section} = {}) => _op('guide', { name, section });
+const guideInfo = name => JSON.parse(_op('guideInfo', { name }));
+
+// Inspect data descriptors first. JSON.stringify alone invokes getters and silently loses values.
+const scratch = (() => {
+  const encode = (v, path = new Set(), size = {left:131072}) => {
+    // Bound expansion of shared subtrees here. Native checks the exact UTF-8 byte count.
+    const count = n => { if ((size.left -= n) < 0) throw new Error('Working value exceeds 128 KiB'); };
+    if (v === null || ['boolean', 'string'].includes(typeof v) || Number.isFinite(v)) {
+      const s = JSON.stringify(v);
+      count(s.length);
+      return s;
+    }
+    const bad = () => { throw new Error('scratch needs plain finite JSON'); };
+    if (typeof v !== 'object' || path.has(v) || path.size > 64) bad();
+    const array = Array.isArray(v), proto = Object.getPrototypeOf(v);
+    if (!array && proto !== null && proto !== Object.prototype) bad();
+    const keys = Reflect.ownKeys(v).filter(k => !array || k !== 'length');
+    if (array && keys.length !== v.length) bad();
+    count(2 + Math.max(0, keys.length - 1));
+    path.add(v);
+    const parts = keys.map((k, i) => {
+      if (typeof k !== 'string' || (array && k !== String(i))) bad();
+      const d = Object.getOwnPropertyDescriptor(v, k);
+      if (!d.enumerable || !Object.hasOwn(d, 'value')) bad();
+      const prefix = array ? '' : JSON.stringify(k) + ':';
+      count(prefix.length);
+      return prefix + encode(d.value, path, size);
+    });
+    path.delete(v);
+    return array ? '[' + parts.join(',') + ']' : '{' + parts.join(',') + '}';
+  };
+  return {
+    keys: () => JSON.parse(_op('scratch', {action:'keys'})),
+    get: key => { const s = _op('scratch', {action:'get', key}); return s === '' ? undefined : JSON.parse(s); },
+    put: (key, value) => { _op('scratch', {action:'put', key, json:encode(value)}); },
+    remove: key => { _op('scratch', {action:'remove', key}); },
+  };
+})();
 // Every row, as an object. What was left out is printed.
 const db = (sql, ...params) => { const r = JSON.parse(_op('db', { sql: String(sql), params: params.flat() })); if (r.note) print(r.note); return r.rows; };
 const learn = (name, text) => { _op('learn', { name, text }); };
@@ -103,12 +146,12 @@ const ui = (() => {
     return findAll(q).sort((a, b) => rank(a) - rank(b) || a.label.length - b.label.length)[0] ?? null;
   };
   const wait = (q, seconds = 10) => {
-    const end = Date.now() + seconds * 1000;
+    const end = timeLeft() - seconds * 1000;
     for (;;) {
       const e = find(q);
       if (e) return e;
-      if (Date.now() > end) throw new Error('not on the screen after ' + seconds + ' s: ' + q);
-      _nap(300);
+      if (timeLeft() <= end) throw new Error('not on the screen after ' + seconds + ' s: ' + q);
+      _nap(Math.min(300, timeLeft() - end));
     }
   };
   // Anything with a place will do, such as a line from ocr.
@@ -128,6 +171,12 @@ const ui = (() => {
 
   return {
     open: (target, more = {}) => { _op('open', { target, ...more }); },
+    report: mode => { _op('report', {mode}); },
+    setText: (q, text, options = {}) => {
+      const field = (typeof q === 'string' && findAll(q).find(e => e.edit)) || el(q);
+      return _op('setText', {ref:field.ref, text, mode:options.mode, verify:options.verify});
+    },
+    paste: options => _op('paste', {text:options.text, html:options.html}),
     see: () => _op('see'),
     look: q => { _op('look', q == null ? {} : { at: el(q).at }); },
     ocr: q => ocr(q == null ? null : Array.isArray(q) ? q : el(q).at),

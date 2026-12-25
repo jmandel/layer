@@ -33,6 +33,8 @@ android {
 
     testOptions {
         unitTests.isReturnDefaultValues = true
+        // Robolectric's Android IoBridge accesses FileDescriptor.fd when closing a ParcelFileDescriptor.
+        unitTests.all { it.jvmArgs("--add-opens=java.base/java.io=ALL-UNNAMED") }
     }
 }
 

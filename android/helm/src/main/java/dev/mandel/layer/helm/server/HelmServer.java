@@ -3,6 +3,7 @@ package dev.mandel.layer.helm.server;
 import android.annotation.SuppressLint;
 import android.app.UiAutomation;
 import android.content.AttributionSource;
+import android.content.ClipData;
 import android.content.Context;
 import android.content.ContextWrapper;
 import android.graphics.Bitmap;
@@ -55,7 +56,7 @@ import java.util.concurrent.TimeUnit;
  */
 @SuppressLint({"PrivateApi", "SoonBlockedPrivateApi", "BlockedPrivateApi"})
 public final class HelmServer extends IHelmServer.Stub {
-    public static final int VERSION = 18;
+    public static final int VERSION = 19;
     public static final int PORT = 28417;
     static final String PKG = "dev.mandel.layer.helm";
     static final String AUTHORITY = PKG + ".server";
@@ -998,24 +999,71 @@ public final class HelmServer extends IHelmServer.Stub {
         Screen s = screen(id);
         return act(() -> {
             String r = keys(id, text, () -> {});
-            AccessibilityNodeInfo f = r.startsWith("error: can't type") ? focusedField(id) : null;
-            // A password can't be read, so it can't be added to.
-            if (f != null && !f.isPassword()) {
-                String before = held(f);
-                if (set(f, before + text) && took(f, before + text, before)) r = "ok";
-            }
             settle(s, 1500);
             return r;
         });
     }
 
+    @Override public String setText(int id, int ref, String text, String mode) {
+        Screen s = screen(id);
+        return act(() -> {
+            AccessibilityNodeInfo f = s.kept(ref);
+            if (f == null || !f.refresh() || !f.isEditable() || !f.isEnabled() || f.isPassword() || !f.isVisibleToUser()) return "unsupported";
+            AccessibilityWindowInfo window = f.getWindow();
+            if (window == null || window.getDisplayId() != id) return "unsupported";
+            String value = ExactText.change(f.isShowingHintText() ? "" : f.getText(),
+                    f.getTextSelectionStart(), f.getTextSelectionEnd(), text, mode);
+            if (value == null || !set(f, value)) return "unsupported";
+            settle(s, 1500);
+            if (!f.refresh() || f.isPassword()) return "uncertain";
+            return ExactText.verify(value, f.isShowingHintText() ? "" : f.getText());
+        });
+    }
+
+    @Override public String paste(int id, String text, String html) {
+        screen(id);
+        return act(() -> {
+            AccessibilityNodeInfo field = focus(id);
+            if (field == null || field.isPassword()) return "error: focus a non-password field first";
+            return ClipboardPaste.run(new ClipboardPaste.Port() {
+                private final String pkg = ctx.getOpPackageName();
+                private final Class<?> api = Class.forName("android.content.IClipboard");
+                private final Object clipboard = service("clipboard", api.getName());
+
+                public ClipData read() throws Exception {
+                    return (ClipData) api.getMethod("getPrimaryClip", String.class, String.class, int.class, int.class)
+                            .invoke(clipboard, pkg, null, 0, 0);
+                }
+                public void write(ClipData clip) throws Exception {
+                    api.getMethod("setPrimaryClip", ClipData.class, String.class, String.class, int.class, int.class)
+                            .invoke(clipboard, clip, pkg, null, 0, 0);
+                }
+                public void clear() throws Exception {
+                    api.getMethod("clearPrimaryClip", String.class, String.class, int.class, int.class)
+                            .invoke(clipboard, pkg, null, 0, 0);
+                }
+                public boolean paste() throws Exception {
+                    if (!field.refresh() || !field.isFocused() || field.isPassword() || !field.equals(focus(id))) return false;
+                    if (field.performAction(AccessibilityNodeInfo.ACTION_PASTE)) return true;
+                    return field.equals(focus(id)) && press(id, "ctrl+v");
+                }
+                public void waitForReader() { SystemClock.sleep(200); }
+            }, text, html);
+        });
+    }
+
     private AccessibilityNodeInfo focusedField(int display) throws Exception {
+        AccessibilityNodeInfo f = focus(display);
+        return f != null && f.isEditable() ? f : null;
+    }
+
+    private AccessibilityNodeInfo focus(int display) throws Exception {
         List<AccessibilityWindowInfo> ws = ui().getWindowsOnAllDisplays().get(display);
         if (ws == null) return null;
         for (AccessibilityWindowInfo w : ws) {
             AccessibilityNodeInfo root = w.getRoot();
             AccessibilityNodeInfo f = root == null ? null : root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
-            if (f != null && f.isEditable()) return f;
+            if (f != null) return f;
         }
         return null;
     }
@@ -1158,6 +1206,18 @@ public final class HelmServer extends IHelmServer.Stub {
             throw new IllegalStateException(e.toString());
         } finally {
             Binder.restoreCallingIdentity(me);
+        }
+    }
+
+    @Override public String publishFile(String path, ParcelFileDescriptor data, long bytes, boolean overwrite) {
+        checkCaller();
+        try (InputStream in = new ParcelFileDescriptor.AutoCloseInputStream(data)) {
+            Publish.save(path, in, bytes, overwrite);
+            return "ok";
+        } catch (java.nio.file.FileAlreadyExistsException e) {
+            return "error: file already exists";
+        } catch (Exception e) {
+            return "error: couldn't publish download";
         }
     }
 

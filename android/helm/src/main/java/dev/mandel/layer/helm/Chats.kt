@@ -18,7 +18,11 @@ data class ToolRun(
     val state: State = State.FORMING,
     /** What it looked at, in order: each is kept beside the chat as <id>.webp. */
     val pictures: List<String> = emptyList(),
+    /** Frozen receipt for the model. The owner and db always have the original. */
+    val shown: String? = null,
 ) {
+    val result get() = if (state == State.DONE) shown ?: output else output
+
     /** STOPPED: the owner cut it off or it was never begun, as [output] says. */
     enum class State {
         FORMING, RUNNING, DONE, FAILED, STOPPED;
@@ -213,7 +217,7 @@ class Chats(ctx: Context) {
                     put(
                         "tool",
                         JSONObject().put("callId", it.callId).put("name", it.name).put("args", it.args)
-                            .put("output", it.output).put("pictures", JSONArray(it.pictures))
+                            .put("output", it.output).put("shown", it.shown).put("pictures", JSONArray(it.pictures))
                             // An older Helm, on the owner's other phone, doesn't know STOPPED.
                             .put("state", (if (stopped) ToolRun.State.DONE else it.state).name).apply { if (stopped) put("stopped", true) },
                     )
@@ -245,6 +249,7 @@ class Chats(ctx: Context) {
                     if (it.optBoolean("stopped")) ToolRun.State.STOPPED else state.kept(),
                     // Chats from when a call could take only one named it after the entry.
                     it.optJSONArray("pictures")?.let { p -> List(p.length()) { i -> p.getString(i) } } ?: if (it.optBoolean("picture")) listOf(o.getString("id")) else emptyList(),
+                    it.opt("shown") as? String,
                 )
             },
         )

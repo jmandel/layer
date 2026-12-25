@@ -6,6 +6,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.job
@@ -32,6 +33,19 @@ class JsSession(
     private var out = StringBuilder()
     private var problem: String? = null
 
+    @Volatile private var doing: String? = null
+    @Volatile internal var did: String? = null
+        private set
+
+    internal fun cutOff() = Told.cutOff(doing, did, said())
+
+    internal suspend fun model(args: JSONObject, onPrint: (String) -> Unit): String {
+        val seconds = ProgramBudget.modelSeconds(args)
+        val result = run(args.optString("code"), seconds.coerceAtLeast(120) * 1000L, onPrint)
+        return if (seconds >= 120) result else
+            (result + "\nTime limit raised to 120 s within the job budget. Omit seconds for ordinary work.").trim()
+    }
+
     /** Whether the last program was ended by [Halt]. */
     @Volatile var halted = false
         private set
@@ -43,6 +57,8 @@ class JsSession(
     /** What the program printed, after "error: …" if it failed. */
     suspend fun run(code: String, timeoutMs: Long, onPrint: (String) -> Unit): String = withContext(thread) {
         halted = false
+        doing = null
+        did = null
         // The program itself. Everything it calls belongs to this, so once it's cancelled no call gets through, and the engine stops at its next chance.
         lateinit var job: Job
         out = StringBuilder()
@@ -54,16 +70,26 @@ class JsSession(
             it.maxStackSize = STACK / 2
         }
         // Set again each time, to belong to this program's job. A failure comes back as "\u0000<reason>" and is thrown inside the program.
+        lateinit var budget: ProgramBudget
+        js.function("_timeLeft") { budget.left().toDouble() }
         js.function("_call") { a ->
             try {
-                runBlocking(job) {
+                runBlocking(job + budget) {
                     try {
-                        does(a[0] as String, JSONObject(a[1] as String)).let { if (it.startsWith("error: ")) "\u0000" + it.drop(7) else it }
+                        if (budget.left() == 0L) awaitCancellation()
+                        val what = a[0] as String
+                        val args = JSONObject(a[1] as String)
+                        doing = Told.step(what, args)
+                        val result = does(what, args)
+                        if (!result.startsWith("error: ")) doing?.let { did = it }
+                        doing = null
+                        if (result.startsWith("error: ")) "\u0000" + result.drop(7) else result
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Halt) {
                         halt(job)
                     } catch (e: Exception) {
+                        doing = null
                         "\u0000${e.message ?: e}"
                     }
                 }
@@ -72,7 +98,14 @@ class JsSession(
             }
         }
         js.function("_nap") { a ->
-            runCatching { runBlocking(job) { try { nap((a[0] as Number).toLong().coerceIn(0, 60_000)) } catch (e: Halt) { halt(job) } } }
+            runCatching {
+                runBlocking(job + budget) {
+                    val wanted = (a[0] as Number).toLong().coerceIn(0, 60_000)
+                    val left = budget.left()
+                    try { nap(minOf(wanted, left)) } catch (e: Halt) { halt(job) }
+                    if (wanted >= left) awaitCancellation()
+                }
+            }
             null
         }
         js.function("_done") { a -> if (!halted) problem = a[0] as String; null }
@@ -88,10 +121,13 @@ class JsSession(
                 js.evaluate<Any?>(prelude())
                 started = true
             }
-            withTimeoutOrNull(timeoutMs) {
+            val parent = currentCoroutineContext()[ProgramBudget]
+            budget = ProgramBudget(minOf(timeoutMs, parent?.left() ?: timeoutMs))
+            withTimeoutOrNull(budget.ms) {
                 job = currentCoroutineContext().job
                 js.evaluate<Any?>("_run(${JSONObject.quote(code)})"); problem ?: "error: it ended early, waiting for something that never came"
-            } ?: "error: still running after ${timeoutMs / 1000} s, so it was stopped"
+            } ?: "error: still running after ${budget.ms} ms, so it was stopped. Earlier changes may stand." +
+                Told.progress(doing, did)
         } catch (e: CancellationException) {
             if (!halted) throw e
             currentCoroutineContext().ensureActive()

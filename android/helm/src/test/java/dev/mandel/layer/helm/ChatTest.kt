@@ -99,11 +99,11 @@ class ChatTest {
         val told = Regex("(?<![.\\w])(ui\\.)?([a-z][A-Za-z]+)\\(").findAll(Tools.offered(emptySet()).single().description).map { it.groupValues[1] + it.groupValues[2] }.toSet()
         for (f in told) assertTrue(f, if (f.startsWith("ui.")) Regex("\\b${f.drop(3)}\\b[:,]").containsMatchIn(prelude) else "const $f =" in prelude || Regex("\\n    $f\\(").containsMatchIn(prelude))
         val calls = Regex("_op\\('(\\w+)'").findAll(prelude).map { it.groupValues[1] }.toSet()
-        assertEquals(setOf("apps", "db", "guide", "lookAt", "schedule", "notify", "ask"), calls - Tools.Group.entries.flatMap { it.calls }.toSet())
+        assertEquals(setOf("apps", "db", "guide", "guideInfo", "scratch", "lookAt", "schedule", "notify", "ask", "capabilities"), calls - Tools.Group.entries.flatMap { it.calls }.toSet())
     }
 
     @Test fun whatsDescribedTakesWhatItsSaidTo() {
-        val prelude = java.io.File("src/main/assets/prelude.js").readText()
+        val prelude = java.io.File("src/main/assets/prelude.js").readText().substringAfter("const ui =")
         for (m in Regex("ui\\.(\\w+)\\(((?:\"[^\"]*\"|\\[[^]]*]|\\{(?:[^{}]|\\{[^}]*\\})*\\}|[^()\"\\[{])*)\\)").findAll(Tools.offered(emptySet()).single().description)) {
             val (f, given) = m.destructured
             val args = given.replace(Regex("\\[[^]]*]|\"[^\"]*\""), "_").replace(Regex("\\{.*\\}"), "{}").split(',').map { it.trim() }.filter { it.isNotEmpty() }

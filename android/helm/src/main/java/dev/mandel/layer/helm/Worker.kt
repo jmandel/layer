@@ -266,7 +266,10 @@ class Worker(
                     if (spec.chatId == null) store.add(Chat(id, spec.name, model = spec.model, off = spec.off))
                     val ask = Ask(newId(), prompt, emptyList(), How.NEXT)
                     if (store.open.value[id] == null || !read(id, listOf(ask))) return null
-                    return launchRun(id, emptyList(), spec) { work(id) }
+                    val budget = context[ProgramBudget]
+                    return launchRun(id, emptyList(), spec) {
+                        if (budget == null) work(id) else withContext(budget) { work(id) }
+                    }
                 }
                 check(spec.waitHop > 0) { "The scheduled chat is busy" }
                 active.job
@@ -458,7 +461,7 @@ class Worker(
             var talking: String? = null
             var talkingAs: Entry.Kind? = null
             var carry: String? = null
-            var name = before.model.label
+            var name = (scheduled?.scheduled?.model ?: before.model).label
             var failure: InferenceEvent.Failed? = null
 
             fun say(kind: Entry.Kind, text: String) {

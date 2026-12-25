@@ -1,0 +1,224 @@
+package dev.mandel.layer.helm
+
+import org.junit.After
+import org.junit.Assert.*
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import java.io.File
+import java.nio.file.Files
+
+@RunWith(RobolectricTestRunner::class)
+class SkillsTest {
+    private val dir = Files.createTempDirectory("skills").toFile()
+    private val assets = mapOf("web" to "Original\nExample\n", "linux" to "Debian\n")
+    private var time = 20L
+    private fun open() = Skills(dir, { assets }) { time }
+    private var skills = open()
+    private fun create(name: String, text: String = "First") = skills.save(null, name, text, null)
+    private fun edit(name: String, text: String) = skills.save(name, name, text, skills.detail(name)!!.revision)
+    private fun remove(name: String, reset: Boolean = false) = skills.remove(name, skills.detail(name)!!.revision, reset)
+    private fun rejected(block: () -> Unit) = assertTrue(runCatching(block).isFailure)
+
+    @After fun done() { dir.deleteRecursively() }
+
+    @Test fun guideInfoAndSectionsRespectPrivateMemory() {
+        fun info(privateMemory: Boolean) = org.json.JSONObject(skills.guide("web", privateMemory, true))
+        val original = info(true).getString("revision")
+        edit("web", "Personal\n## One\nFirst\n### Sub\nBody\n## Two\nLast")
+        assertEquals("CUSTOMIZED", info(false).getString("source"))
+        assertEquals("Personal", info(false).getString("about"))
+        assertNotEquals(original, info(false).getString("revision"))
+        assertEquals(original, info(true).getString("revision"))
+        assertEquals("Original", info(true).getString("about"))
+        assertEquals("## One\nFirst\n### Sub\nBody", skills.guide("web", false, false, "one"))
+        assertTrue(skills.guide("web", true, false, "One").startsWith("error:"))
+        create("mine", "Personal\nDocs\n- foo\n\nSheets\n- bar")
+        assertEquals("Docs\n- foo", skills.guide("mine", false, false, "Docs"))
+        assertTrue(skills.guide("mine", true, true).startsWith("error:"))
+    }
+
+    @Test fun canonicalNamesAndLimitsAreSharedAcrossMutations() {
+        assertEquals("my-guide", create(" My  Guide! ", "  Purpose \nExample \n\n"))
+        assertEquals("Purpose \nExample\n", skills.read("my-guide"))
+        rejected { create("my guide") }
+        rejected { create("Web!") }
+        rejected { create("___") }
+        rejected { create("a".repeat(49)) }
+        rejected { create("x", "\t") }
+        rejected { create("x", "a".repeat(12001)) }
+        rejected { skills.learn("x", "😀".repeat(6001)) }
+        rejected { skills.learn("x".repeat(49), "valid") }
+        create("x".repeat(48), "😀".repeat(6000))
+        assertEquals("a".repeat(199), Skills.first("a".repeat(199) + "😀"))
+        assertEquals(200, Skills.first("a".repeat(198) + "😀").length)
+    }
+
+    @Test fun assetsStayReadableAndPrivateEvenWhenOverridden() {
+        val old = skills.detail("web")!!
+        assertEquals(SkillSource.BUILT_IN, old.source)
+        rejected { skills.learn("web", "shadow") }
+        rejected { skills.save("web", "new", "text", old.revision) }
+        edit("web", "Personal")
+        skills.learn("mine", "Secret")
+        val item = skills.detail("web")!!
+        assertEquals(SkillSource.CUSTOMIZED, item.source)
+        assertEquals(old.text, item.original)
+        assertEquals("Personal\n", item.text)
+        assertEquals(1, skills.all().count { it.name == "web" })
+        assertEquals("- web: Original", skills.index(setOf("linux"), privateMemory = true))
+        assertEquals(old.text, skills.builtin("web"))
+        assertNull(skills.builtin("mine"))
+        assertTrue(skills.index().contains("Personal"))
+        rejected { skills.remove("web", old.revision, true) }
+        rejected { remove("web") }
+        remove("web", true)
+        assertEquals(old.text, open().read("web"))
+        assertFalse(File(dir, "web.md").exists())
+        rejected { remove("web", true) }
+    }
+
+    @Test fun agentMayReviseItsOwnWorkUntilOwnerEditsIt() {
+        val before = skills.revision.value
+        skills.learn("a", "one")
+        assertTrue(skills.revision.value > before)
+        val rev = skills.detail("a")!!.revision
+        skills.learn("a", "two")
+        rejected { skills.save("a", "a", "stale", rev) }
+        rejected { skills.learn("A!", "collision") }
+        edit("a", "mine")
+        skills = open()
+        rejected { skills.learn("a", "overwrite") }
+        assertEquals("mine\n", skills.read("a"))
+    }
+
+    @Test fun renameAndBothPendingWritesSurviveInterruption() {
+        create("old")
+        create("taken")
+        val rev = skills.detail("old")!!.revision
+        rejected { skills.save("old", "taken", "changed", rev) }
+        assertEquals("new", skills.save("old", "New", "changed", rev))
+        File(dir, "old.md").writeText("interrupted")
+        File(dir, "new.md").delete()
+        skills = open()
+        assertNull(skills.read("old"))
+        assertEquals("changed\n", skills.read("new"))
+        assertFalse(File(dir, "old.md").exists())
+        assertEquals("changed\n", File(dir, "new.md").readText())
+        val writes = skills.reconcile(emptyMap())
+        assertNull(writes.getValue("old").text)
+        assertEquals("changed\n", writes.getValue("new").text)
+        rejected { skills.remove("old", rev, false) }
+    }
+
+    @Test fun recreateSupersedesPendingDeleteAndLegacyGoneAcrossRestart() {
+        create("a")
+        val old = skills.reconcile(emptyMap()).getValue("a")
+        skills.sent("a", old)
+        remove("a")
+        time = 1
+        create("a", "recreated")
+        skills = open()
+        skills.migrateDeletes(setOf("a", "b"))
+        val writes = skills.reconcile(mapOf("a" to old))
+        assertTrue(writes.getValue("a").at > old.at)
+        assertEquals("recreated\n", writes.getValue("a").text)
+        assertNull(writes.getValue("b").text)
+        assertTrue(skills.conflicts().isEmpty())
+    }
+
+    @Test fun recreationBeatsTombstoneEvenWhenDeleteWasAlreadyInFlight() {
+        create("a")
+        remove("a")
+        val deleting = skills.reconcile(emptyMap()).getValue("a")
+        create("a", "again")
+        assertFalse(skills.stillPending("a", deleting))
+        skills.sent("a", deleting)
+        val tomb = mapOf("a" to SkillVersion(null, 5000))
+        val send = open().reconcile(tomb).getValue("a")
+        assertEquals(5001, send.at)
+        assertEquals("again\n", send.text)
+        skills = open()
+        skills.sent("a", send)
+        assertTrue(skills.reconcile(mapOf("a" to send)).isEmpty())
+    }
+
+    @Test fun remoteDeletionThenOfflineRecreationUsesLogicalClock() {
+        skills.reconcile(mapOf("a" to SkillVersion(null, 500)))
+        skills = open()
+        create("a", "recreated")
+        assertEquals(501, skills.reconcile(emptyMap()).getValue("a").at)
+    }
+
+    @Test fun saveDuringNetworkWriteRemainsPending() {
+        create("a")
+        val first = skills.reconcile(emptyMap()).getValue("a")
+        edit("a", "second")
+        skills.sent("a", first)
+        val retry = open().reconcile(mapOf("a" to first))
+        assertEquals("second\n", retry.getValue("a").text)
+    }
+
+    @Test fun divergentEditRequiresAnExplicitChoiceAndRejectsStaleResolution() {
+        val before = skills.revision.value
+        skills.reconcile(mapOf("a" to SkillVersion("base\n", 10)))
+        assertTrue(skills.revision.value > before)
+        edit("a", "local")
+        assertTrue(skills.reconcile(mapOf("a" to SkillVersion("other\n", 21))).isEmpty())
+        skills = open()
+        val stale = skills.conflicts().single()
+        assertEquals("local\n", skills.read("a"))
+        rejected { edit("a", "overwrite") }
+        val newer = SkillVersion("newer\n", 22)
+        assertTrue(skills.reconcile(mapOf("a" to newer)).isEmpty())
+        rejected { skills.resolve(stale, true) }
+        skills.resolve(skills.conflicts().single(), true)
+        val send = skills.reconcile(mapOf("a" to newer)).getValue("a")
+        assertTrue(send.at > newer.at)
+        assertEquals("local\n", send.text)
+        skills.sent("a", send)
+        remove("a")
+        skills.reconcile(mapOf("a" to SkillVersion("remote\n", 99)))
+        skills.resolve(skills.conflicts().single(), false)
+        assertEquals("remote\n", open().read("a"))
+    }
+
+    @Test fun recreatedLegacyFileWinsOverQueuedGoneAndRemoteTombstone() {
+        File(dir, "old.md").apply { writeText("new content\n"); setLastModified(1000) }
+        skills.migrateDeletes(setOf("old"))
+        val writes = open().reconcile(mapOf("old" to SkillVersion(null, 2000)))
+        assertEquals(SkillVersion("new content\n", 2001), writes.getValue("old"))
+    }
+
+    @Test fun legacyFileMustNotResurrectANewerRemoteDeletion() {
+        File(dir, "old.md").apply { writeText("legacy\n"); setLastModified(1000) }
+        val remote = mapOf("old" to SkillVersion(null, 2000))
+        assertTrue(skills.reconcile(remote).isEmpty())
+        assertNull(skills.read("old"))
+        create("old", "restored")
+        assertEquals(2001, skills.reconcile(remote).getValue("old").at)
+    }
+
+    @Test fun remoteOverrideAndResetInvalidateReaderButLeaveTheBundledIndexIntact() {
+        val before = skills.revision.value
+        skills.reconcile(mapOf("web" to SkillVersion("remote\n", 500)))
+        val after = skills.revision.value
+        assertTrue(after > before)
+        assertEquals(SkillSource.CUSTOMIZED, skills.detail("web")!!.source)
+        assertTrue(skills.index(privateMemory = true).contains("Original"))
+        skills.reconcile(mapOf("web" to SkillVersion(null, 600)))
+        assertTrue(skills.revision.value > after)
+        assertEquals(SkillSource.BUILT_IN, open().detail("web")!!.source)
+    }
+
+    @Test fun syncReadsLegacyFilesChecksWireShapeAndRejectsUnsafeKeys() {
+        File(dir, "old.md").writeText("legacy\n")
+        val wire = skills.reconcile(emptyMap()).getValue("old").json()
+        assertEquals(setOf("at", "text"), wire.keys().asSequence().toSet())
+        skills.reconcile(mapOf("../x" to SkillVersion("bad", 40), "empty" to SkillVersion(" ", 40),
+            "too-big" to SkillVersion("x".repeat(12001), 40)))
+        assertNull(skills.read("x"))
+        assertNull(skills.read("empty"))
+        assertNull(skills.read("too-big"))
+    }
+}

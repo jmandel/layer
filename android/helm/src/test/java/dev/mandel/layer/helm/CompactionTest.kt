@@ -70,6 +70,59 @@ class CompactionTest {
         }
     }
 
+    @Test fun earlyNudgeRequiresOldResultsAndProtectsPrefixesAndTail() {
+        val id = open()
+        val metrics = mutableListOf<Compactor.Sample>()
+        compactor.measure = { metrics += it }
+        repeat(9) { turn(id, much(10_000)) }
+        compactor.prepare(id); assertTrue(nudges(id).isEmpty())
+        turn(id, much(6_000))
+        val prefix = sent(id)
+        compactor.prepare(id)
+        assertTrue(metrics.single().soft)
+        assertEquals(prefix, sent(id).take(prefix.size))
+        assertTrue("20,000 tokens" in nudges(id).single())
+        assertTrue(made(id).isEmpty())
+        turn(id, much(22_000)); compactor.prepare(id); assertEquals(1, nudges(id).size)
+        turn(id, much(2_000)); compactor.prepare(id); assertEquals(2, nudges(id).size)
+        ask(id, """{"action":"skip"}""")
+        turn(id, much(26_000)); compactor.prepare(id); assertEquals(2, nudges(id).size)
+        turn(id, much(23_000)); compactor.prepare(id); assertEquals(3, nudges(id).size)
+        val other = open()
+        turn(other, much(23_000)); owner(other, much(80_000))
+        compactor.prepare(other); assertTrue(nudges(other).isEmpty())
+    }
+
+    @Test fun frozenReceiptsSurviveReopeningAndDetermineReclaimableSize() {
+        val id = open()
+        val a = turn(id, much(70_000)).single()
+        store.tool(id, a.id, save = true) { it.copy(shown = "screen unchanged") }
+        owner(id, much(98_000))
+        compactor.prepare(id)
+        assertTrue(nudges(id).isEmpty())
+        val before = sent(id)
+        assertEquals("screen unchanged", before.filterIsInstance<ChatMessage.ToolResult>().single().output)
+        val reopened = chats.db.read(id)!!
+        assertEquals(much(70_000), reopened.path.first().tool!!.output)
+        assertEquals(before, history.of(reopened).first)
+    }
+
+    @Test fun scheduledModelSizesTheRequestAndToolWithoutChangingTheChat() {
+        val local = ModelChoice("Phone", "local", "tiny")
+        val cloud = ModelChoice("Cloud", "account", "large")
+        val id = open(local)
+        repeat(6) { turn(id, much(10_000)) }
+        val effective = Compactor(store, history, { assertEquals(cloud, it); 300_000 }) { "" to emptyList() }
+        val request = Conversation("", history.of(chat(id).copy(model = cloud)).first, emptyList())
+        effective.reported(id, cloud, request, 100_000)
+        effective.prepare(id); assertTrue(nudges(id).isEmpty())
+        effective.prepare(id, cloud)
+        assertTrue("100,000 tokens" in nudges(id).single())
+        val call = turn(id, "", name = Compactor.NAME, args = """{"action":"index"}""").single()
+        assertTrue("20,000 tokens" in effective.run(id, call, cloud))
+        assertEquals(local, chat(id).model)
+    }
+
     // ---- when ----
 
     @Test fun thresholdsFollowTheModel() {
@@ -88,19 +141,19 @@ class CompactionTest {
     @Test fun toldAtEachThresholdOnceAndAgainAfterFalling() {
         val id = open()
         owner(id, "do it")
-        repeat(20) { turn(id, much(9_900)) }
+        repeat(20) { owner(id, much(9_906)) } // no reclaimable tool output before the hard line
         compactor.prepare(id); assertEquals(0, nudges(id).size)
         turn(id, much(9_900)); compactor.prepare(id); assertEquals(1, nudges(id).size)
         assertTrue(nudges(id)[0], nudges(id)[0].startsWith("(From Helm, not the owner.) This chat now takes about 208,"))
         assertEquals("Nothing was changed.", ask(id, "{\"action\":\"skip\"}"))
-        repeat(3) { compactor.prepare(id); turn(id, much(9_900)); compactor.prepare(id) }
+        repeat(3) { compactor.prepare(id); owner(id, much(9_900)); compactor.prepare(id) }
         assertEquals(1, nudges(id).size)
-        turn(id, much(12_000)); compactor.prepare(id); assertEquals(2, nudges(id).size)
+        owner(id, much(12_000)); compactor.prepare(id); assertEquals(2, nudges(id).size)
         // Now it makes room, and it's all from the start again.
         assertTrue(compact(id, notes = arrayOf(Triple(1, 19, "The owner said: do it."))).startsWith("Done."))
         assertEquals(0, sent(id).count { it is ChatMessage.User && "From Helm" in it.text })
         var more = 0
-        while (nudges(id).size == 2 && more < 40) { more++; turn(id, much(9_900)); compactor.prepare(id) }
+        while (nudges(id).size == 2 && more < 40) { more++; owner(id, much(9_900)); compactor.prepare(id) }
         assertTrue("$more", more > 10 && "takes about 20" in nudges(id).last())
         assertEquals(1, sent(id).count { it is ChatMessage.User && "From Helm" in it.text })
         assertTrue("your note*" in nudges(id).last())
@@ -109,11 +162,11 @@ class CompactionTest {
     @Test fun theProvidersCountIsWhatCounts() {
         val id = open()
         owner(id, "do it")
-        repeat(10) { turn(id, much(10_000)) }
+        repeat(10) { owner(id, much(10_000)) }
         fun request() = Conversation("", sent(id), emptyList())
         compactor.reported(id, chat(id).model, request(), 190_000)
-        turn(id, much(9_000)); compactor.prepare(id); assertEquals(0, nudges(id).size)
-        turn(id, much(1_500)); compactor.prepare(id); assertEquals(1, nudges(id).size) // 100,000 here, 190,000 there, and 10,500 since
+        owner(id, much(9_000)); compactor.prepare(id); assertEquals(0, nudges(id).size)
+        owner(id, much(1_500)); compactor.prepare(id); assertEquals(1, nudges(id).size) // 100,000 here, 190,000 there, and 10,500 since
         // It wavers around the line, and that's no news. Then it does fall, and comes back.
         for (n in listOf(198_000L, 202_000L, 199_000L)) { compactor.reported(id, chat(id).model, request(), n); compactor.prepare(id) }
         assertEquals(1, nudges(id).size)
@@ -124,7 +177,7 @@ class CompactionTest {
         assertTrue(said, Regex("Done. This chat went from about 20\\d,\\d+ to (9\\d|10\\d|11\\d),\\d+ tokens.*").matches(said))
         // Another model counts for itself.
         store.edit(id) { it.copy(model = ModelChoice("B", "b", "b")) }
-        repeat(9) { turn(id, much(10_000)) }
+        repeat(9) { owner(id, much(10_000)) }
         compactor.prepare(id); assertEquals(2, nudges(id).size)
         // Pictures, and one that says nothing.
         assertEquals(1_200, Compactor.tokens(listOf(ChatMessage.User("", listOf(0)))))

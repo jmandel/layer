@@ -9,6 +9,7 @@ import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
+import android.util.Log
 import dev.mandel.layer.client.inference.Availability
 import dev.mandel.layer.client.inference.InputModality
 import dev.mandel.layer.client.inference.Capabilities
@@ -26,6 +27,7 @@ import dev.mandel.layer.client.inference.Tier
 import dev.mandel.layer.client.inference.ToolDef
 import dev.mandel.layer.helm.server.IHelmServer
 import dev.mandel.layer.helm.server.Light
+import dev.mandel.layer.helm.server.Publish
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -41,6 +43,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -98,6 +101,15 @@ class Agent(private val app: Context) {
     private val prefs = app.getSharedPreferences("helm", Context.MODE_PRIVATE)
 
     private val store = Store(chats.db)
+    private val scratch = ScratchStore(File(app.noBackupFilesDir, "scratch.db"))
+
+    // Serialize with transcript saves, forks and deletes, off the main thread.
+    private fun workingData(f: ScratchStore.() -> Unit) = chats.db.later {
+        runCatching { scratch.f() }.onFailure { _trouble.value = "Couldn't update working data." }
+    }
+
+    fun clearWorkingData(id: String) = workingData { clear(id) }
+
     /** Null until read from disk. */
     val list: StateFlow<List<Head>?> = store.list.asStateFlow()
     /** The chats in use, whole. */
@@ -122,7 +134,9 @@ class Agent(private val app: Context) {
     val drafts = Drafts(File(app.filesDir, "drafts.json"), scope, gone = { !chats.db.unsure && store.absent(it) }, delete = ::discard)
     private val unread = Unread(File(app.filesDir, "unread.json"))
     private val history = History(chats, sees = { (it.accountId to it.modelId) !in blind }, linux = { linux.ready })
-    private val compactor = Compactor(store, history, limit = { limits[it.accountId to it.modelId] }, told = ::told)
+    private val compactor = Compactor(store, history, limit = { limits[it.accountId to it.modelId] }, told = ::told).apply {
+        measure = { if (Log.isLoggable("HelmCompaction", Log.DEBUG)) Log.d("HelmCompaction", it.toString()) }
+    }
     private val worker = Worker(scope, store, drafts, unread, OnPhone(), SystemClock::elapsedRealtime, ::discard, began = { RunService.start(app) }, ended = { id ->
         if (!guests.containsKey(id)) {
             RunService.finished(app, chat(id))
@@ -209,9 +223,21 @@ class Agent(private val app: Context) {
         syncNow()
     }
 
-    fun forgetSkill(name: String) {
-        skills.delete(name)
-        sync.deleted(Sync.SKILL, name)
+    fun saveSkill(originalName: String?, name: String, text: String, expectedRevision: String?) =
+        skills.save(originalName, name, text, expectedRevision).also { syncNow() }
+
+    fun forgetSkill(name: String, revision: String) {
+        skills.remove(name, revision, reset = false)
+        syncNow()
+    }
+
+    fun resetSkill(name: String, revision: String) {
+        skills.remove(name, revision, reset = true)
+        syncNow()
+    }
+
+    internal fun resolveSkill(conflict: SkillConflict, keepLocal: Boolean) {
+        skills.resolve(conflict, keepLocal)
         syncNow()
     }
 
@@ -321,7 +347,8 @@ class Agent(private val app: Context) {
         val from = chat(chatId) ?: return null
         val c = from.branch(entryId)
         store.branch(chatId, c)
-        if (from.entries.any { it.tool?.name == "linux" }) scope.launch { linux.copy(chatId, c.id) }
+        workingData { this.branch(chatId, c) }
+        if (linux.used(chatId)) scope.launch { linux.copy(chatId, c.id) }
         return c.id
     }
 
@@ -330,16 +357,17 @@ class Agent(private val app: Context) {
         store.list.update { l -> l?.filter { it.id != id } }
         drafts.drop(id)
         scope.launch {
-            val c = chat(id)
             sync.deleted(Sync.CHAT, id)
             remove(id)
-            if (c?.entries?.any { it.tool?.name == "linux" } == true) linux.drop(id)
             syncNow()
         }
     }
 
     private fun remove(id: String) {
         val files = store.delete(id)
+        workingData { this.delete(id) }
+        compactor.forget(id)
+        if (linux.used(id)) scope.launch { linux.drop(id) }
         runCatching { app.jobs.chatDeleted(id) }.onFailure(app.jobs::failed)
         unread.forget(id)
         // One that hasn't been brought over yet may share them.
@@ -400,6 +428,7 @@ class Agent(private val app: Context) {
                 store.run(id)?.screen?.let { runCatching { server?.releaseScreen(it) } }
                 store.end(id)
                 scripts.remove(id)
+                if (linux.used(id)) linux.drop(id)
             }
         }
     }
@@ -412,14 +441,13 @@ class Agent(private val app: Context) {
     private inner class OnPhone : World {
         override suspend fun arrive(id: String) {
             if (limits.isEmpty()) withTimeoutOrNull(5_000) { refreshModels().join() }
-            if (scheduled(id) != null && Tools.Group.LINUX !in disabled(id)) linux.refresh()
+            if (Tools.Group.LINUX !in disabled(id)) linux.refresh()
             val server = (if (Phone.connect(app)) Phone.server.value else null) ?: return
             servers[id] = server
-            if (scheduled(id) == null) linux.refresh()
             findFunctions(server)
         }
 
-        override fun prepare(id: String) = compactor.prepare(id)
+        override fun prepare(id: String) = compactor.prepare(id, scheduled(id)?.model)
 
         override fun ask(id: String, nudge: String?): Flow<InferenceEvent> = flow {
             servers[id]?.let { handOver(id, it) }
@@ -436,7 +464,7 @@ class Agent(private val app: Context) {
                 conversation = true,
             )
             emitAll((scripted(asked) ?: inference.generate(request)).map {
-                if (it is InferenceEvent.Completed) compactor.reported(id, model, asked, it.usage.inputTokens)
+                if (it is InferenceEvent.Completed) compactor.reported(id, model, asked, it.usage.inputTokens, chat.leaf)
                 val why = (it as? InferenceEvent.Failed)?.error
                 if (why?.code == InferenceErrorCode.ACCESS_REQUIRED) needsModelAccess.value = true
                 val tooLong = why?.code == InferenceErrorCode.CONTEXT_TOO_LARGE || why?.code == InferenceErrorCode.PROVIDER_ERROR && compactor.full(id)
@@ -465,14 +493,14 @@ class Agent(private val app: Context) {
         }
 
         override suspend fun perform(id: String, call: Entry): String = try {
-            if (call.tool!!.name == Compactor.NAME && compacts(id)) compactor.run(id, call) else program(id, call, servers[id])
+            if (call.tool!!.name == Compactor.NAME && compacts(id)) compactor.run(id, call, scheduled(id)?.model) else program(id, call, servers[id])
         } finally { keepWholes(id) }
 
         override suspend fun cut(id: String): String {
             val desk = desks.remove(id) ?: return ""
             desk.close()
             desk.session.whole()?.let { store.printed(id, desk.entry, it) }
-            return Told.cutOff(desk.doing, desk.did, desk.session.said())
+            return desk.session.cutOff()
         }
 
         override fun online(): Boolean {
@@ -520,8 +548,7 @@ class Agent(private val app: Context) {
         skills = skills.index(buildSet {
             if (Tools.Group.LINUX in without(id)) add("linux")
             if (scheduled(id) != null || guests.containsKey(id)) add("scheduled-jobs")
-            if (privateMemory(id)) addAll(skills.own().keys)
-        }),
+        }, privateMemory = privateMemory(id)),
         notes = if (privateMemory(id)) emptyList() else chats.notes(),
         device = "${Build.MODEL}, Android ${Build.VERSION.RELEASE}",
         functions = functions,
@@ -529,7 +556,7 @@ class Agent(private val app: Context) {
         missing = missing() + if (phone) emptySet() else NEED_PHONE,
     )
 
-    private fun privateMemory(id: String) = scheduled(id) != null && Tools.Group.MEMORY in disabled(id)
+    private fun privateMemory(id: String) = Tools.Group.MEMORY in disabled(id)
 
     // ---- guests ----
 
@@ -642,12 +669,10 @@ class Agent(private val app: Context) {
     /** Where a chat's programs run, and what the one running now has done to the screen. */
     private class Desk(val session: JsSession, /** What db reads where the chat's memory is off. */ val one: Lookup.One) {
         var entry = ""
+        var report = ScreenReport()
         var usedScreen = false
         /** The screen as the program last read it, if it did nothing since. */
         var saw: String? = null
-        /** The step it's on that may change something, and the last it finished. */
-        @Volatile var doing: String? = null
-        @Volatile var did: String? = null
         /** Pictures to keep for the owner as they were before the model's copy was made. */
         val wholes = java.util.concurrent.ConcurrentLinkedQueue<Whole>()
         /** What they're read from, which can go after that. */
@@ -688,15 +713,14 @@ class Agent(private val app: Context) {
         val a = runCatching { JSONObject(t.args.ifBlank { "{}" }) }.getOrElse { return "error: the arguments weren't valid JSON" }
         val desk = desk(id, server)
         desk.entry = e.id
+        desk.report = ScreenReport()
         desk.usedScreen = false
         desk.saw = null
-        desk.doing = null
-        desk.did = null
-        val ran = desk.session.run(a.optString("code"), a.optInt("seconds", 120).coerceIn(1, 3600) * 1000L) { printed ->
+        val ran = desk.session.model(a) { printed ->
             store.tool(id, e.id) { it.copy(output = printed.takeLast(LIVE_TAIL)) }
         }
         desk.session.whole()?.let { store.printed(id, e.id, it) }
-        val said = if (desk.session.halted) (Told.halted(desk.did) + "\n" + ran).trim() else ran
+        val said = if (desk.session.halted) (Told.halted(desk.session.did) + "\n" + ran).trim() else ran
         val screen = store.run(id)?.screen?.takeIf { desk.usedScreen && server != null } ?: return said.ifEmpty { "(It printed nothing.)" }
         val now = server!!.see(screen)
         // A picture is the only way to know a screen without words, so one may be shown; the rest only say whether anything changed.
@@ -706,11 +730,14 @@ class Agent(private val app: Context) {
         val looks = b?.let(Light::of)
         val run = store.run(id)
         val same = now == run?.read
-        val still = same && looks != null && run?.looked?.let(looks::differs) == false
+        val still = same && looks != null && run.looked?.let(looks::differs) == false
         if (whole != null && b != null && run?.pictured?.let(looks!!::differs) != false && chat(id)?.entry(e.id)?.tool?.pictures.orEmpty().size < PER_PROGRAM) give(id, desk, b, whole)
         store.change(id) { it.copy(read = now, looked = looks) }
         val popped = server.messages(screen).lines().filter { it.isNotBlank() }.joinToString("") { "\nA message popped up: $it" }
         if (printed(said, desk.saw, now)) return (said + popped).trim()
+        desk.report.receipt(said, run?.read.orEmpty(), now, still, popped, desk.session.failed)?.let { shown ->
+            store.tool(id, e.id) { it.copy(shown = shown) }
+        }
         return (said + popped + "\n\n" + (if (still) "Your screen reads the same as before:\n" else if (same) "The words are the same as before, but the picture changed.\n" else "Your screen now:\n") + now).trim()
     }
 
@@ -718,6 +745,16 @@ class Agent(private val app: Context) {
     private suspend fun call(id: String, server: IHelmServer?, what: String, a: JSONObject): String {
         worker.check(id)
         disabled(id).firstOrNull { what in it.calls }?.let { return "error: the owner turned off ${it.label.lowercase()} for this chat" }
+        if (what == "http" && a.has("saveTo")) {
+            check(server != null && server.asBinder().isBinderAlive) { "Saving downloads needs phone control" }
+            return Download(app.cacheDir).save(a) { path, file, overwrite ->
+                val status = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use {
+                    server.publishFile(path, it, file.length(), overwrite)
+                }
+                check(status == "ok") { status.removePrefix("error: ") }
+                if (path.startsWith(Publish.SHARED)) index(server, path)
+            }
+        }
         if (what == "schedule") {
             val action = a.getString("action")
             return app.jobs.bridge(id, action, a, disabled(id), chat(id)?.model ?: model.value, scheduled(id), guests.containsKey(id))
@@ -725,27 +762,46 @@ class Agent(private val app: Context) {
         if (what == "notify" || what == "ask") return scripts[id]?.second?.call(what, a)
             ?: "error: only available in a scheduled script"
         val desk = desks.getValue(id)
+        if (what == "report") {
+            desk.report.mode(a.getString("mode"))
+            return ""
+        }
         if (what in Tools.Group.SCREENS.calls) {
             waitWhileDriving(id)
             worker.check(id)
             desk.usedScreen = true
+            if (what == "open" || what == "back" || what == "key" && a.optString("name") in setOf("back", "enter") ||
+                what == "act" && a.optString("action") == "enter") desk.report.full = true
             if (what !in setOf("nodes", "item", "again", "look", "ocr", "scale")) desk.saw = null
         }
-        suspend fun act() = if (what in NO_PHONE) act(id, desk, what, a) else if (server == null) "error: phone control is off. Start phone control in Layer" else act(id, server, desk, what, a)
-        val step = Told.step(what, a) ?: return act()
-        desk.doing = step
-        val r = try { act() } catch (e: CancellationException) { throw e } catch (e: Exception) { desk.doing = null; throw e }
-        if (!r.startsWith("error: ")) desk.did = step
-        desk.doing = null
-        return r
+        if (what == "capabilities") {
+            val off = disabled(id)
+            if (Tools.Group.LINUX !in off) linux.refresh()
+            return Tools.capabilities(off, server?.asBinder()?.isBinderAlive == true, linux.state.value,
+                scheduled(id), guests.containsKey(id), scripts.containsKey(id), id).toString()
+        }
+        return if (what in NO_PHONE) act(id, desk, what, a)
+        else if (server == null) "error: phone control is off. Start phone control in Layer"
+        else try {
+            act(id, server, desk, what, a).also { if (it.startsWith("error:") || it in setOf("uncertain", "unsupported")) desk.report.full = true }
+        } catch (e: Exception) { desk.report.full = true; throw e }
     }
 
     /** Those of [NO_PHONE]. */
     private suspend fun act(id: String, desk: Desk, what: String, a: JSONObject): String = when (what) {
         "http" -> http(a)
         "apps" -> Apps.find(app, a.optString("query")).joinToString("\n")
-        "guide" -> (if (privateMemory(id)) skills.builtin(a.optString("name")) else skills.read(a.optString("name"))) ?: "error: there's no guide called ${a.optString("name")}"
-        "learn" -> skills.save(a.optString("name"), a.optString("text")).let { if (it == "saved") "" else it }
+        "guide", "guideInfo" -> skills.guide(a.getString("name"), privateMemory(id), what == "guideInfo", a.opt("section") as? String)
+        "scratch" -> {
+            check(ScratchStore.allowed(id, scheduled(id), guests.containsKey(id), scripts.containsKey(id))) { "No working data in this run" }
+            val entry = desk.entry
+            chats.db.on { scratch.call(chat(id) ?: error("Chat deleted"), entry, a) }
+        }
+        "learn" -> {
+            skills.learn(a.getString("name"), a.getString("text"))
+            syncNow()
+            ""
+        }
         "note" -> { chats.addNote(a.optString("text")); "" }
         "db" -> {
             if (!scripts.containsKey(id) && chat(id) == null) return "error: this chat was deleted"
@@ -758,7 +814,8 @@ class Agent(private val app: Context) {
         }
         "linux" -> {
             handOverToLinux(id)
-            val limit = a.optInt("seconds", 60).coerceIn(1, 3600)
+            val available = currentCoroutineContext()[ProgramBudget]?.left() ?: 3_600_000L
+            val limit = a.optInt("seconds", 60).coerceIn(1, (available / 1000).coerceIn(1, 3600).toInt())
             stream(linux.run(id, a.optString("command"), limit), limit)
         }
         else -> "error: there's no $what"
@@ -766,7 +823,8 @@ class Agent(private val app: Context) {
 
     private suspend fun act(id: String, server: IHelmServer, desk: Desk, what: String, a: JSONObject): String {
         fun ok(r: String) = if (r == "ok" || r == "opened") "" else r
-        fun output(command: String) = ParcelFileDescriptor.AutoCloseInputStream(server.shellStream(id, "(\n$command\n) 2>&1", 3_600_000)).use { String(it.readAllBytes()) }
+        val budget = currentCoroutineContext()[ProgramBudget]
+        fun output(command: String) = ParcelFileDescriptor.AutoCloseInputStream(server.shellStream(id, "(\n$command\n) 2>&1", budget?.limit(3_600_000) ?: 3_600_000)).use { String(it.readAllBytes()) }
         val path = a.optString("path")
         return when (what) {
             "sh" -> runInterruptible(Dispatchers.IO) { output(a.optString("command")) }.trimEnd()
@@ -810,6 +868,11 @@ class Agent(private val app: Context) {
                     }
                     "scale" -> store.run(id)?.pictureScale?.toString() ?: "error: take a picture with ui.look() first"
                     "scroll" -> ok(server.scroll(s, a.optString("direction")))
+                    "setText" -> {
+                        require(a.optString("verify", "exact") == "exact") { "Use exact verification" }
+                        server.setText(s, a.getInt("ref"), a.get("text") as String, a.optString("mode", "replace"))
+                    }
+                    "paste" -> server.paste(s, a.get("text") as String, if (a.has("html")) a.get("html") as String else null)
                     "keys" -> ok(server.keys(s, a.optString("text")))
                     "key" -> ok(server.key(s, a.optString("name")))
                     "back" -> ok(server.key(s, "back"))
@@ -858,7 +921,6 @@ class Agent(private val app: Context) {
         return Rect(left, top, right, bottom)
     }
 
-    private fun quoted(s: String) = "'" + s.replace("'", "'\\''") + "'"
 
     /** Shows the model its whole screen. Places it gives next are in this picture. */
     private fun give(id: String, desk: Desk, b: Bitmap, whole: Bitmap): String {
@@ -990,12 +1052,12 @@ class Agent(private val app: Context) {
         val c = java.net.URL(a.getString("url")).openConnection() as java.net.HttpURLConnection
         // Closing it is the only way to end a read that's waiting.
         val ends = launch(start = CoroutineStart.UNDISPATCHED) { try { awaitCancellation() } finally { withContext(NonCancellable + Dispatchers.IO) { c.disconnect() } } }
-        try { withContext(Dispatchers.IO) { fetch(c, a) } } finally { ends.cancel() }
+        try { withContext(Dispatchers.IO) { fetch(c, a, currentCoroutineContext()[ProgramBudget]) } } finally { ends.cancel() }
     }
 
-    private fun fetch(c: java.net.HttpURLConnection, a: JSONObject): String {
-        c.connectTimeout = 15_000
-        c.readTimeout = 30_000
+    private fun fetch(c: java.net.HttpURLConnection, a: JSONObject, budget: ProgramBudget?): String {
+        c.connectTimeout = budget?.limit(15_000) ?: 15_000
+        c.readTimeout = budget?.limit(30_000) ?: 30_000
         c.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android) Helm")
         a.optJSONObject("headers")?.let { h -> for (k in h.keys()) c.setRequestProperty(k, h.getString(k)) }
         a.optString("method").takeIf { it.isNotEmpty() }?.let { c.requestMethod = it.uppercase(Locale.ROOT) }
@@ -1070,7 +1132,7 @@ class Agent(private val app: Context) {
     companion object {
         const val STOPPED = Worker.STOPPED
         /** Calls that work without phone control, and the tools that don't. */
-        private val NO_PHONE = setOf("http", "apps", "guide", "learn", "note", "db", "linux")
+        private val NO_PHONE = setOf("http", "apps", "guide", "guideInfo", "scratch", "learn", "note", "db", "linux")
         private val NEED_PHONE = setOf(Tools.Group.COMMANDS, Tools.Group.SCREENS)
         private const val TOO_LONG = "This chat seems to have grown too long for the model, even with old results left out. Choose one that takes more, or go on in a new chat. What it said: "
         private const val OVER = "this chat is over: the owner stopped it"
@@ -1137,3 +1199,5 @@ object Apps {
         return hit?.activityInfo?.let { "${it.packageName}/${it.name}" }
     }
 }
+
+internal fun quoted(s: String) = "'" + s.replace("'", "'\\''") + "'"

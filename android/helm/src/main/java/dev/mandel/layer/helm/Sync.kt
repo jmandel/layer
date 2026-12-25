@@ -28,7 +28,7 @@ class Sync(ctx: Context, private val chats: Chats, private val store: Store, pri
         return runCatching { syncChats(running) or syncNotes() or syncSkills() }.getOrDefault(false)
     }
 
-    fun deleted(coll: String, id: String) {
+    @Synchronized fun deleted(coll: String, id: String) {
         // Remembered until Layer has it, so the next pass doesn't bring it back.
         prefs.edit().putStringSet("gone", gone() + "$coll/$id").apply()
     }
@@ -87,25 +87,28 @@ class Sync(ctx: Context, private val chats: Chats, private val store: Store, pri
     }
 
     private fun syncSkills(): Boolean {
-        pushDeletes(SKILL)
-        val remote = layer.listAllPaged(SKILL)
-        val removed = layer.deleted(SKILL).associate { it.id to it.deletedAt }
-        var changed = false
-        val own = skills.own()
-        for ((name, at) in own) {
-            val r = remote.optJSONObject(name)
-            when {
-                r == null && (removed[name] ?: 0) > at -> { skills.delete(name); changed = true }
-                r == null || r.optLong("at") < at -> layer.set(SKILL, name, JSONObject().put("text", skills.read(name)).put("at", at))
-                r.optLong("at") > at -> { skills.put(name, r.optString("text"), r.optLong("at")); changed = true }
-            }
+        val before = skills.revision.value
+        val legacy = gone().filter { it.startsWith("$SKILL/") }
+        if (legacy.isNotEmpty()) {
+            skills.migrateDeletes(legacy.map { it.substringAfter('/') }.toSet())
+            prefs.edit().putStringSet("gone", gone() - legacy.toSet()).commit()
         }
-        for (name in remote.keys()) if (name !in own) {
-            val r = remote.getJSONObject(name)
-            skills.put(name, r.optString("text"), r.optLong("at"))
-            changed = true
+        val records = layer.listAllPaged(SKILL)
+        val remote = layer.deleted(SKILL).associate { it.id to SkillVersion(null, it.deletedAt) }.toMutableMap()
+        for (name in records.keys()) {
+            val r = records.getJSONObject(name)
+            val text = r.opt("text") as? String ?: continue
+            remote[name] = SkillVersion(text, r.optLong("at"))
         }
-        return changed
+        // Network IO never holds the editor's lock. Acknowledge only the revision sent.
+        // Publish a renamed guide before dropping the old name, even on older Layer versions.
+        for ((name, value) in skills.reconcile(remote).entries.sortedBy { it.value.text == null }) {
+            if (!skills.stillPending(name, value)) continue
+            if (value.text == null) layer.delete(SKILL, name)
+            else layer.set(SKILL, name, value.json())
+            skills.sent(name, value)
+        }
+        return skills.revision.value != before
     }
 
     fun describe() {
@@ -139,7 +142,7 @@ class Sync(ctx: Context, private val chats: Chats, private val store: Store, pri
                 "entries",
                 JSONArray().apply {
                     for (e in c.entries.takeLast(ENTRIES_MAX)) if (e.kind != Entry.Kind.THINKING || c.entries.any { it.parent == e.id }) {
-                        put(Chats.encode(e.copy(text = if (e.kind == Entry.Kind.THINKING) "" else e.text, carry = null, seen = "", tool = e.tool?.copy(output = "", pictures = emptyList()))))
+                        put(Chats.encode(e.copy(text = if (e.kind == Entry.Kind.THINKING) "" else e.text, carry = null, seen = "", tool = e.tool?.copy(output = "", pictures = emptyList(), shown = null))))
                     }
                 },
             ).toString() }
@@ -148,7 +151,7 @@ class Sync(ctx: Context, private val chats: Chats, private val store: Store, pri
         fun merge(local: Chat, remote: JSONObject): Chat {
             val a = remote.optJSONArray("entries") ?: JSONArray()
             val have = local.entries.associateBy { it.id }
-            val theirs = List(a.length()) { Chats.entry(a.getJSONObject(it)) }.filter { e -> have[e.id]?.let { it.standsIn && !e.standsIn } ?: true }
+            val theirs = List(a.length()) { Chats.entry(a.getJSONObject(it)).let { e -> e.copy(tool = e.tool?.copy(shown = null)) } }.filter { e -> have[e.id]?.let { it.standsIn && !e.standsIn } ?: true }
             val ids = theirs.map { it.id }.toSet()
             val newer = remote.optLong("updatedAt") > local.updatedAt
             return local.copy(

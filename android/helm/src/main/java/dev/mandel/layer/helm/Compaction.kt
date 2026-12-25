@@ -141,7 +141,7 @@ class Room(limit: Int) {
  */
 class Compactor(private val store: Store, private val history: History, private val limit: (ModelChoice) -> Int?, private val told: (String) -> Pair<String, List<ToolDef>>) {
     /** What the provider counted in the last request, and what it was taken for here. */
-    private class Report(val model: ModelChoice, val tokens: Int, val estimate: Int)
+    private class Report(val model: ModelChoice, val leaf: String?, val tokens: Int, val estimate: Int)
     private val reports = ConcurrentHashMap<String, Report>()
     /** The lowest level a chat has fallen to since the compaction with this id. */
     private val lowest = ConcurrentHashMap<String, Pair<String, Int>>()
@@ -150,15 +150,15 @@ class Compactor(private val store: Store, private val history: History, private 
     private fun room(c: Chat) = Room(limit(c.model)?.takeIf { it > 0 } ?: Room.UNKNOWN)
 
     /** The provider counted [tokens] in the request [asked]. */
-    fun reported(id: String, model: ModelChoice, asked: Conversation, tokens: Long?) {
-        if (tokens != null && tokens > 0) reports[id] = Report(model, tokens.coerceAtMost(Int.MAX_VALUE / 2L).toInt(), estimate(asked))
+    fun reported(id: String, model: ModelChoice, asked: Conversation, tokens: Long?, leaf: String? = store.chat(id)?.leaf) {
+        if (tokens != null && tokens > 0) reports[id] = Report(model, leaf, tokens.coerceAtMost(Int.MAX_VALUE / 2L).toInt(), estimate(asked))
     }
 
     private fun size(c: Chat): Size {
         val (system, tools) = told(c.id)
         val asked = Conversation(system, history.of(c).first, tools)
         val now = estimate(asked)
-        val r = reports[c.id]?.takeIf { it.model == c.model }
+        val r = reports[c.id]?.takeIf { r -> r.model == c.model && (r.leaf == null || c.path.any { it.id == r.leaf }) }
         val tokens = if (r == null) now else if (now >= r.estimate) r.tokens + now - r.estimate else (r.tokens.toLong() * now / r.estimate).toInt()
         return Size(tokens, bytes(asked.encode()))
     }
@@ -166,10 +166,22 @@ class Compactor(private val store: Store, private val history: History, private 
     /** Whether a chat was still about too much for its model when it was last asked, with all left out that could be. */
     fun full(id: String) = id in full
 
+    internal fun forget(id: String) {
+        reports.remove(id)
+        lowest.remove(id)
+        full.remove(id)
+    }
+
+    /** Numeric diagnostics only. No chat ids, prompts or tool data. */
+    internal data class Sample(val tokens: Int, val bytes: Int, val limit: Int, val soft: Boolean, val shed: Boolean)
+    internal var measure: ((Sample) -> Unit)? = null
+
+    private fun effective(id: String, model: ModelChoice?) = store.chat(id)?.let { if (model == null) it else it.copy(model = model) }
+
     /** Before a request: tells the model if it's time to make room. */
-    fun prepare(id: String) {
+    fun prepare(id: String, model: ModelChoice? = null) {
         full -= id
-        val c = store.chat(id) ?: return
+        val c = effective(id, model) ?: return
         if (c.model.onPhone) return
         val room = room(c)
         val size = size(c)
@@ -179,9 +191,22 @@ class Compactor(private val store: Store, private val history: History, private 
         // One that only wavers around a line isn't told twice.
         if (room.levelAbove(size) < told) lowest[id] = last!!.id to room.levelAbove(size)
         val shed = room.over(size) && shed(c, room, size)
-        if (room.level(size) <= told && !shed) return
-        val view = view(store.chat(id)!!, room)
+        // An early invitation only. Neither the protected tail nor emergency shedding moves.
+        val soft = room.level(size) < 0
+        if (soft) {
+            if (size.tokens < 96_000) return
+            if (was != null && was.first == room.tokens.first) {
+                val skipped = c.path.asReversed().takeWhile { it !== last }.any {
+                    it.tool?.name == NAME && runCatching { JSONObject(it.tool.args).optString("action") == "skip" }.getOrDefault(false)
+                }
+                val growth = if (skipped) 48_000 else 24_000
+                if (size.tokens - was.size.tokens < growth) return
+            }
+        } else if (room.level(size) <= told && !shed) return
+        val view = view(if (shed) effective(id, model) ?: return else c, room)
         if (view.old.isEmpty()) return
+        if (soft && view.old.sumOf { r -> view.bulky(r).sumOf { (it.tool!!.result.length - BULKY) / CHARS } } < 24_000) return
+        measure?.invoke(Sample(size.tokens, size.bytes, room.tokens.most, soft, shed))
         val said = "(From Helm, not the owner.) This chat now takes about ${n(size.tokens)} tokens. If there's much in it you no longer need, make room with $NAME once you're between steps, and then go on with the job.\n\n" + index(view, room, if (shed) null else was?.until)
         add(id, Compaction(nudge = said, until = view.recent.firstOrNull()?.from?.id, size = size, first = room.tokens.first))
     }
@@ -191,7 +216,7 @@ class Compactor(private val store: Store, private val history: History, private 
         val v = view(c, room)
         var left = size
         val gone = v.old.flatMap { v.bulky(it) }.takeWhile { e ->
-            (room.level(left) >= 0).also { left = Size(left.tokens - e.tool!!.output.length / CHARS, left.bytes - bytes(JSONObject.quote(e.tool.output))) }
+            (room.level(left) >= 0).also { left = Size(left.tokens - e.tool!!.result.length / CHARS, left.bytes - bytes(JSONObject.quote(e.tool.result))) }
         }
         val e = Compaction(trim = gone.map { it.id }).entry().copy(parent = c.leaf)
         val after = if (gone.isEmpty()) size else size(c.with(e))
@@ -207,8 +232,8 @@ class Compactor(private val store: Store, private val history: History, private 
     // ---- the tool ----
 
     /** Does a [call] of it. If the chat stays as it is, what this gives says so. */
-    fun run(id: String, call: Entry): String {
-        val c = store.chat(id) ?: return "error: this chat was deleted"
+    fun run(id: String, call: Entry, model: ModelChoice? = null): String {
+        val c = effective(id, model) ?: return "error: this chat was deleted"
         val a = runCatching { JSONObject(call.tool!!.args.ifBlank { "{}" }) }.getOrElse { return "error: the arguments weren't valid JSON" }
         val room = room(c)
         val view = view(c, room)
@@ -243,7 +268,7 @@ class Compactor(private val store: Store, private val history: History, private 
     /** What can be compacted, and what's too recent. */
     private class View(val old: List<Row>, val recent: List<Row>, val trimmed: Set<String>, val tokens: Map<Row, Int>) {
         /** Those of its calls with a result worth leaving out. */
-        fun bulky(r: Row) = r.calls.filter { it.id !in trimmed && it.tool!!.name != NAME && it.tool.output.length > BULKY }
+        fun bulky(r: Row) = r.calls.filter { it.id !in trimmed && it.tool!!.name != NAME && it.tool.result.length > BULKY }
 
         private fun find(id: Any?) = old.indexOfFirst { "${it.seqs.first}" == "$id" }
 
@@ -320,7 +345,7 @@ class Compactor(private val store: Store, private val history: History, private 
         val said = r.entries.filter { it.kind == Entry.Kind.SAY }.map { start(it.text) }
         return (said + r.calls.map { e ->
             val t = e.tool!!
-            Tools.partial(t.args, "about").ifEmpty { t.name + " " + start(t.args) } + " → " + if (e.id in v.trimmed) "left out" else n(t.output.length / CHARS)
+            Tools.partial(t.args, "about").ifEmpty { t.name + " " + start(t.args) } + " → " + if (e.id in v.trimmed) "left out" else n(t.result.length / CHARS)
         }).joinToString("; ")
     }
 

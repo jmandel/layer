@@ -98,6 +98,38 @@ class ChatDbTest {
         assertEquals(listOf(title, summary), db.search(heads, "café rec"))
     }
 
+    @Test fun legacyEntriesMigrateOnceAndKeepOwnerAndModelResultsSeparate() {
+        val root = folder()
+        val file = File(root, "helm.db")
+        val tool = ToolRun("call", "js", "{}", "full tree", ToolRun.State.DONE)
+        val c = Chat("test", "").with(Entry("one", null, Entry.Kind.TOOL, turn = "first", tool = tool))
+        SQLiteDatabase.openOrCreateDatabase(file, null).use { d ->
+            ChatDb.TABLES.forEach { d.execSQL(it.replace("printed text, shown text,", "printed text,")) }
+            d.version = 1
+            d.execSQL("""insert into chats values('test','','',${c.updatedAt},'one','Auto',null,null,null,null,0,0,0,'',1)""")
+            d.execSQL("""insert into entries(chat_id, seq, place, id, kind, turn, model, at, tool, call_id, state, pictures, text, args, seen, output)
+                values('test',1,0,'one','TOOL','first','',1,'js','call','DONE','[]','','{}','','full tree')""")
+        }
+        val db = db(root)
+        val old = db.read("test")!!
+        assertEquals("full tree", old.path.single().tool!!.result)
+        val changed = old.update("one") { it.copy(tool = tool.copy(shown = "short receipt")) }
+        db.write(old, changed)
+        db.close()
+        val opened = db(root)
+        val back = opened.read("test")!!
+        assertEquals(changed, back)
+        assertEquals("full tree", back.path.single().tool!!.output)
+        assertEquals("short receipt", back.path.single().tool!!.result)
+        assertFalse(Sync.shared(back).contains("short receipt"))
+        val copy = File(root, "only.db")
+        opened.only("test", copy)
+        SQLiteDatabase.openDatabase(copy.path, null, SQLiteDatabase.OPEN_READONLY).use {
+            assertEquals(2, it.version)
+            assertEquals(back, it.chat("test", true))
+        }
+    }
+
     // ---- saving ----
 
     @Test fun everythingComesBackHoweverAChatChanges() {
