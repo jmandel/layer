@@ -887,7 +887,7 @@ private fun ChatPane(
                                         } else Asked(e, idle, onView, onCopy = host.copy) { rewriting = e.id }
                                         Entry.Kind.THINKING -> Thought(e.text, live = run != null && next == null)
                                         Entry.Kind.SAY -> SelectionContainer { Markdown(e.text, host.copy, Modifier.padding(vertical = 8.dp).widthIn(max = 600.dp)) }
-                                        Entry.Kind.COMPACTION -> StepLine(R.drawable.ic_helm_guide, "Shortened its own memory of the chat up to here", Tone.PAST)
+                                        Entry.Kind.COMPACTION -> CompactionRow(e, path, i)
                                         Entry.Kind.TOOL -> if (e.tool?.name != Compactor.NAME) ToolRow(agent, e, e.id == current, onView)
                                         Entry.Kind.PROBLEM -> if (e.text == Agent.STOPPED) {
                                             // The step that was cut off already says so.
@@ -1087,6 +1087,68 @@ private fun Thought(text: String, live: Boolean) {
         if (open || live) {
             val shown = if (open) text else text.trimEnd().takeLast(240).let { if (it.length < text.trimEnd().length) "…" + it.substringAfter(' ') else it }
             Text(shown.replace("**", ""), Modifier.padding(start = 30.dp, bottom = 8.dp), style = MaterialTheme.typography.bodyMedium, color = scheme.onSurfaceVariant)
+        }
+    }
+}
+
+/** Expandable compaction entry: tap to inspect trimmed calls, collapsed notes, size, and raw compaction tool details. */
+@Composable
+private fun CompactionRow(e: Entry, path: List<Entry>, index: Int) {
+    val c = remember(e.id, e.carry) { Compaction.of(e) }
+    val compactorTool = remember(e.id, index, path) {
+        (index - 1 downTo (index - 3).coerceAtLeast(0))
+            .mapNotNull { path.getOrNull(it) }
+            .firstOrNull { it.kind == Entry.Kind.TOOL && it.tool?.name == Compactor.NAME }
+            ?.tool
+    }
+    val isNudge = c?.nudge != null && c.trim.isEmpty() && c.collapse.isEmpty()
+    val title = if (isNudge) "Noticed the chat was getting long" else "Shortened its own memory of the chat up to here"
+    val summaryNote = remember(c, isNudge) {
+        when {
+            c == null -> null
+            isNudge -> if (c.size.tokens > 0) "${c.size.tokens / 1000}k tokens" else null
+            else -> buildList {
+                if (c.trim.isNotEmpty()) add("${c.trim.size} trimmed")
+                if (c.collapse.isNotEmpty()) add("${c.collapse.size} summarized")
+                if (c.size.tokens > 0) add("at ${c.size.tokens / 1000}k tokens")
+            }.joinToString(" · ").ifEmpty { null }
+        }
+    }
+    var open by rememberSaveable(e.id) { mutableStateOf(false) }
+    val byId = remember(open, path) { if (open) path.associateBy { it.id } else emptyMap() }
+    Column(Modifier.fillMaxWidth().clickable { open = !open }) {
+        StepLine(R.drawable.ic_helm_guide, title, Tone.PAST, note = if (open) null else summaryNote)
+        if (open) {
+            val pad = Modifier.padding(start = 30.dp, bottom = 8.dp)
+            SelectionContainer {
+                Column(pad, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (c != null) {
+                        val meta = buildList {
+                            if (c.size.tokens > 0) add("Context size: ${c.size.tokens} tokens (${c.size.bytes / 1024} KB)")
+                            if (c.trim.isNotEmpty()) add("Trimmed tool outputs (${c.trim.size}): " + c.trim.joinToString(", ") { id ->
+                                byId[id]?.tool?.let { Tools.title(it) } ?: id
+                            })
+                        }.joinToString("\n")
+                        if (meta.isNotEmpty()) CodeBox(meta)
+                        for ((idx, span) in c.collapse.withIndex()) {
+                            val header = if (c.collapse.size > 1) "Summary ${idx + 1}:\n" else "Summary:\n"
+                            CodeBox(header + span.note)
+                        }
+                        if (!c.nudge.isNullOrBlank()) {
+                            CodeBox(c.nudge.take(6_000))
+                        }
+                    }
+                    if (compactorTool != null) {
+                        val toolText = buildList {
+                            if (compactorTool.args.isNotBlank()) add("${compactorTool.name} ${compactorTool.args}")
+                            if (compactorTool.output.isNotBlank()) add(compactorTool.output)
+                        }.joinToString("\n\n").take(6_000)
+                        if (toolText.isNotEmpty()) CodeBox(toolText)
+                    } else if (c == null && e.carry != null) {
+                        CodeBox(e.carry.take(6_000))
+                    }
+                }
+            }
         }
     }
 }
