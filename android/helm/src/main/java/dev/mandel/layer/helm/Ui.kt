@@ -1,12 +1,28 @@
 package dev.mandel.layer.helm
 
+import android.app.NotificationManager
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.rememberModalBottomSheetState
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneId
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -164,9 +180,18 @@ fun HelmUi(
     LaunchedEffect(problem) {
         problem?.let { android.widget.Toast.makeText(ctx, it, android.widget.Toast.LENGTH_LONG).show(); jobs.problem.value = null }
     }
-    var knows by rememberSaveable { mutableStateOf(false) }
+    var tab by rememberSaveable { mutableStateOf(HomeTab.CHATS) }
+    var skillScreen by rememberSaveable { mutableStateOf<String?>(null) }
     var viewing by remember(chatId) { mutableStateOf<Viewing?>(null) }
     val opened by Phone.openedByOwner.collectAsState()
+
+    // Deep link to Scheduled list switches directly to the Scheduled tab.
+    LaunchedEffect(scheduled) {
+        if (scheduled == "") {
+            tab = HomeTab.SCHEDULED
+            onScheduled(null)
+        }
+    }
 
     // Coming back shouldn't bring the keyboard, or a cursor nobody is typing at.
     val focus = LocalFocusManager.current
@@ -184,7 +209,7 @@ fun HelmUi(
         LaunchedEffect(opened, runs) {
             val run = runs.values.firstOrNull { it.screen != null && it.screen == opened } ?: return@LaunchedEffect
             Phone.openedByOwner.value = null
-            knows = false
+            skillScreen = null
             onChat(run.chatId)
             if (!split) grown = Grown(run.chatId, Rect.Zero)
         }
@@ -199,14 +224,29 @@ fun HelmUi(
                 }
                 // It's still being read, or can't be.
                 chatId != null && list?.any { it.id == chatId } == true -> { BackHandler { onChat(null) }; Unread(chatId in lost, gutter, m) { onChat(null) } }
-                scheduled != null -> home.SaveableStateProvider("scheduled") {
-                    Scheduled(scheduled, gutter, m, onScheduled, onChat)
+                !scheduled.isNullOrEmpty() -> home.SaveableStateProvider("scheduled-detail") {
+                    Scheduled(
+                        scheduled, gutter, m,
+                        navigate = { next ->
+                            if (next.isNullOrEmpty()) {
+                                tab = HomeTab.SCHEDULED
+                                onScheduled(null)
+                            } else onScheduled(next)
+                        },
+                        openChat = onChat,
+                    )
                 }
-                knows -> home.SaveableStateProvider("skills") {
-                    Knows(gutter, m) { knows = false }
+                skillScreen != null -> home.SaveableStateProvider("skill-detail") {
+                    SkillDetailScreen(skillScreen!!, gutter, m) { skillScreen = null }
                 }
                 else -> home.SaveableStateProvider("home") {
-                    Home(host, list, runs, gutter, m, live = !split, onChat, { id, r -> grown = Grown(id, r) }, { onScheduled("") }) { knows = true }
+                    Home(
+                        host, list, runs, tab, { tab = it }, gutter, m, live = !split,
+                        onChat = onChat,
+                        onGrow = { id, r -> grown = Grown(id, r) },
+                        onOpenJob = { onScheduled(it) },
+                        onOpenSkill = { skillScreen = it },
+                    )
                 }
             }
         }
@@ -344,104 +384,338 @@ private fun rememberPicture(chat: Chat): ImageBitmap? {
 
 // ---- home ----
 
+internal enum class HomeTab(val title: String, val searchHint: String) {
+    CHATS("Chats", "Search chats"),
+    SCHEDULED("Scheduled", "Search scheduled"),
+    SKILLS("Skills", "Search skills"),
+}
+
+internal val CHAT_BUCKETS = listOf("Today", "Yesterday", "This week", "Earlier")
+
+internal fun chatBucket(updatedAt: Long, today: LocalDate = LocalDate.now(), zone: ZoneId = ZoneId.systemDefault()): String {
+    val date = Instant.ofEpochMilli(updatedAt).atZone(zone).toLocalDate()
+    return when {
+        !date.isBefore(today) -> "Today"
+        date == today.minusDays(1) -> "Yesterday"
+        !date.isBefore(today.minusDays(6)) -> "This week"
+        else -> "Earlier"
+    }
+}
+
 @Composable
 private fun Home(
-    host: Host, list: List<Head>?, runs: Map<String, Run>, gutter: Dp, modifier: Modifier, live: Boolean,
-    onChat: (String) -> Unit, onGrow: (String, Rect) -> Unit, onScheduled: () -> Unit, onKnows: () -> Unit,
+    host: Host, list: List<Head>?, runs: Map<String, Run>, tab: HomeTab, onTab: (HomeTab) -> Unit,
+    gutter: Dp, modifier: Modifier, live: Boolean,
+    onChat: (String) -> Unit, onGrow: (String, Rect) -> Unit, onOpenJob: (String) -> Unit, onOpenSkill: (String) -> Unit,
 ) {
-    val agent = LocalContext.current.agent
+    val ctx = LocalContext.current
+    val agent = ctx.agent
+    val jobs = ctx.jobs
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
     val connected by Phone.server.collectAsState()
     val shell by LayerShell.state.collectAsState()
     val needsModel by agent.needsModelAccess.collectAsState()
     val needsUpdate by agent.needsLayerUpdate.collectAsState()
     val trouble by agent.trouble.collectAsState(null)
+    val jobList by jobs.list.collectAsState()
+    val alarmAccess by jobs.access.collectAsState()
+    val skillRev by agent.skills.revision.collectAsState()
+    var skillReload by remember { mutableIntStateOf(0) }
+    var skillError by remember { mutableStateOf<String?>(null) }
+    var library by remember { mutableStateOf<SkillLibrary?>(null) }
+    LaunchedEffect(skillRev, skillReload) {
+        runCatching {
+            withContext(Dispatchers.IO) {
+                SkillLibrary(agent.chats.notes(), agent.skills.all(), agent.skills.conflicts())
+            }
+        }.onSuccess { library = it }.onFailure { skillError = it.message }
+    }
+    fun mutateSkills(block: () -> Unit) {
+        scope.launch {
+            runCatching { withContext(Dispatchers.IO) { block() } }
+                .onSuccess { skillReload++ }
+                .onFailure { skillError = it.message ?: "Couldn't update skills" }
+        }
+    }
+    skillError?.let { msg ->
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { skillError = null },
+            title = { Text("Skills") },
+            text = { Text(msg) },
+            confirmButton = { TextButton({ skillError = null }) { Text("OK") } },
+        )
+    }
+
     var query by rememberSaveable { mutableStateOf("") }
     var focused by remember { mutableStateOf(false) }
+    var settingsOpen by remember { mutableStateOf(false) }
     val focus = LocalFocusManager.current
-    BackHandler(focused || query.isNotEmpty()) { focus.clearFocus(); query = "" }
+    BackHandler(focused || query.isNotEmpty() || tab != HomeTab.CHATS) {
+        if (focused || query.isNotEmpty()) {
+            focus.clearFocus()
+            query = ""
+        } else {
+            onTab(HomeTab.CHATS)
+        }
+    }
 
-    // Keep the unfiltered position when clearing search. A new query starts at its first hit.
-    val home = rememberLazyListState()
+    val chatsState = rememberLazyListState()
+    val scheduledState = rememberLazyListState()
+    val skillsState = rememberLazyListState()
     val term = query.trim()
-    // Keep the previous rows painted until the latest query finishes off the main thread.
-    val (shownTerm, results) = if (term.isEmpty() || list == null) "" to list else {
+    val (shownTerm, results) = if (tab != HomeTab.CHATS || term.isEmpty() || list == null) "" to list else {
         produceState("" to list, list, term) { value = term to agent.chats.db.search(list, term) }.value
     }
-    val state = if (shownTerm.isEmpty()) home else key(shownTerm) { rememberLazyListState() }
+    val state = when (tab) {
+        HomeTab.CHATS -> if (shownTerm.isEmpty()) chatsState else key(shownTerm) { rememberLazyListState() }
+        HomeTab.SCHEDULED -> scheduledState
+        HomeTab.SKILLS -> skillsState
+    }
     val (working, done) = remember(results, runs.keys) { results.orEmpty().partition { it.id in runs } }
+    val activeJobs = remember(jobList.plans) { jobList.plans.count { it.active } }
+    val skillConflicts = library?.conflicts?.size ?: 0
+    val notificationsOn = ctx.getSystemService(NotificationManager::class.java).areNotificationsEnabled()
+
+    if (settingsOpen) {
+        SettingsSheet(host, connected != null, shell) { settingsOpen = false }
+    }
+
     Column(modifier.navigationBarsPadding().imePadding()) {
         ScrollAwayScaffold(state, Modifier.weight(1f), pinned = focused || query.isNotEmpty(), header = {
-            Row(
-                Modifier.fillMaxWidth().padding(start = gutter, end = gutter - 12.dp, top = 8.dp, bottom = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                PillSearch(query, { query = it }, placeholder = "Search chats",
-                    modifier = Modifier.weight(1f).onFocusChanged { focused = it.hasFocus })
-                Menu(host, connected != null, onScheduled, onKnows)
-            }
-        }) { top ->
-            LazyColumn(Modifier.fillMaxSize(), state, contentPadding = PaddingValues(start = gutter, top = top, end = gutter)) {
-                if (needsUpdate) item("update") { Notice("Helm needs the newer Layer app to work.", null) {} }
-                else if (needsModel) item("model") { Notice("Helm needs a model to think with.", "Allow in Layer", host.allowModels) }
-                if (connected == null && shell != LayerShell.State.UNKNOWN) item("control") {
-                    Notice(
-                        when (shell) {
-                            LayerShell.State.HELPER_STOPPED -> "Phone control stops when the phone restarts. Start it again in Layer."
-                            LayerShell.State.OLD_LAYER -> "Update Layer to let Helm start phone control."
-                            else -> "Helm can answer, but it can't use the phone yet."
-                        },
-                        if (shell == LayerShell.State.OLD_LAYER) null else "Start",
-                        host.startControl,
+            Column(Modifier.fillMaxWidth()) {
+                Row(
+                    Modifier.fillMaxWidth().padding(start = gutter, end = gutter - 12.dp, top = 8.dp, bottom = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    PillSearch(query, { query = it }, placeholder = tab.searchHint,
+                        modifier = Modifier.weight(1f).onFocusChanged { focused = it.hasFocus })
+                    if (tab == HomeTab.SKILLS) {
+                        LayerIconButton(LayerIcons.Add, "New skill", onClick = { onOpenSkill("") })
+                    }
+                    LayerIconButton(LayerIcons.Settings, "Settings", onClick = { settingsOpen = true })
+                }
+                SegPill(
+                    options = HomeTab.entries,
+                    selected = tab,
+                    onSelect = { next ->
+                        if (next != tab) {
+                            query = ""
+                            focus.clearFocus()
+                            onTab(next)
+                        }
+                    },
+                    label = { t ->
+                        when (t) {
+                            HomeTab.CHATS -> t.title
+                            HomeTab.SCHEDULED -> if (activeJobs > 0) "${t.title} ($activeJobs active)" else t.title
+                            HomeTab.SKILLS -> if (skillConflicts > 0) "${t.title} ($skillConflicts conflicts)" else t.title
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth().padding(start = gutter, end = gutter, bottom = 8.dp),
+                    fill = true,
+                ) { t, sel ->
+                    val text = when (t) {
+                        HomeTab.CHATS -> t.title
+                        HomeTab.SCHEDULED -> if (activeJobs > 0) "${t.title} · $activeJobs" else t.title
+                        HomeTab.SKILLS -> if (skillConflicts > 0) "${t.title} · $skillConflicts" else t.title
+                    }
+                    Text(
+                        text,
+                        style = MaterialTheme.typography.labelLarge,
+                        color = if (sel) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
-                trouble?.let { t -> item("trouble") { Notice(t, "OK", agent::understood) } }
-                if (working.isNotEmpty()) {
-                    item("working") { SectionTitle("Working", Modifier.padding(top = 8.dp, bottom = 4.dp)) }
-                    items(working, key = { "w" + it.id }) { c -> WorkingRow(c, runs.getValue(c.id), live, { onChat(c.id) }) { onGrow(c.id, it) } }
-                }
-                if (term.isNotEmpty() && shownTerm == term && results?.isEmpty() == true) item("no matches") {
-                    Text("No chats found", Modifier.fillMaxWidth().padding(vertical = 24.dp),
-                        style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        textAlign = TextAlign.Center)
-                }
-                if (live && term.isEmpty() && list?.isEmpty() == true) item("ideas") { Ideas(Modifier.padding(top = 8.dp)) { onChat(agent.send(null, it)) } }
-                if (done.isNotEmpty()) {
-                    item("done") { SectionTitle("Done", Modifier.padding(top = 16.dp, bottom = 4.dp)) }
-                    items(done, key = { it.id }) { c -> DoneRow(c) { onChat(c.id) } }
+            }
+        }) { top ->
+            LazyColumn(Modifier.fillMaxSize(), state, contentPadding = PaddingValues(start = gutter, top = top, end = gutter, bottom = 24.dp)) {
+                when (tab) {
+                    HomeTab.CHATS -> {
+                        if (needsUpdate) item("update") { Notice("Helm needs the newer Layer app to work.", null) {} }
+                        else if (needsModel) item("model") { Notice("Helm needs a model to think with.", "Allow in Layer", host.allowModels) }
+                        if (connected == null && shell != LayerShell.State.UNKNOWN) item("control") {
+                            Notice(
+                                when (shell) {
+                                    LayerShell.State.HELPER_STOPPED -> "Phone control stops when the phone restarts. Start it again in Layer."
+                                    LayerShell.State.OLD_LAYER -> "Update Layer to let Helm start phone control."
+                                    else -> "Helm can answer, but it can't use the phone yet."
+                                },
+                                if (shell == LayerShell.State.OLD_LAYER) null else "Start",
+                                host.startControl,
+                            )
+                        }
+                        trouble?.let { t -> item("trouble") { Notice(t, "OK", agent::understood) } }
+                        if (working.isNotEmpty()) {
+                            item("working") { SectionTitle("Working", Modifier.padding(top = 8.dp, bottom = 4.dp)) }
+                            items(working, key = { "w" + it.id }) { c -> WorkingRow(c, runs.getValue(c.id), live, { onChat(c.id) }) { onGrow(c.id, it) } }
+                        }
+                        if (term.isNotEmpty() && shownTerm == term && results?.isEmpty() == true) item("no matches") {
+                            Text("No chats found", Modifier.fillMaxWidth().padding(vertical = 24.dp),
+                                style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                textAlign = TextAlign.Center)
+                        }
+                        if (live && term.isEmpty() && list?.isEmpty() == true) item("ideas") { Ideas(Modifier.padding(top = 8.dp)) { onChat(agent.send(null, it)) } }
+                        if (done.isNotEmpty()) {
+                            if (term.isNotEmpty()) {
+                                item("matches") { SectionTitle("Matches", Modifier.padding(top = 12.dp, bottom = 4.dp)) }
+                                items(done, key = { it.id }) { c -> DoneRow(c) { onChat(c.id) } }
+                            } else {
+                                val today = LocalDate.now()
+                                val zone = ZoneId.systemDefault()
+                                val grouped = done.groupBy { chatBucket(it.updatedAt, today, zone) }
+                                for (bucket in CHAT_BUCKETS) {
+                                    val items = grouped[bucket].orEmpty()
+                                    if (items.isEmpty()) continue
+                                    item("bucket-$bucket") { SectionTitle(bucket, Modifier.padding(top = 16.dp, bottom = 4.dp)) }
+                                    items(items, key = { it.id }) { c -> DoneRow(c) { onChat(c.id) } }
+                                }
+                            }
+                        }
+                    }
+                    HomeTab.SCHEDULED -> {
+                        scheduledListItems(notificationsOn, alarmAccess, jobList, query, onOpenJob)
+                    }
+                    HomeTab.SKILLS -> {
+                        val data = library
+                        if (data != null) {
+                            skillsListItems(
+                                data, query,
+                                onSelect = onOpenSkill,
+                                onForgetNote = { note -> mutateSkills { agent.forgetNote(note) } },
+                                onResolveConflict = { conflict, keep -> mutateSkills { agent.resolveSkill(conflict, keep) } },
+                            )
+                        }
+                    }
                 }
             }
         }
-        val model by agent.model.collectAsState()
-        val off by agent.off.collectAsState()
-        var picking by remember { mutableStateOf(false) }
-        if (picking) ModelSheet(model, "Model", { picking = false }) { picking = false; agent.choose(it, null) }
-        Composer(
-            host, null, "What do you want done?", Modifier.padding(horizontal = gutter).padding(bottom = 12.dp),
-            model = model.label, onModel = { picking = true }, off = off, onAllow = { g, on -> agent.allow(g, on, null) },
-        ) { d, _ -> onChat(agent.send(null, d.text.trim(), files = d.files)) }
+        if (tab == HomeTab.CHATS) {
+            val model by agent.model.collectAsState()
+            val off by agent.off.collectAsState()
+            var picking by remember { mutableStateOf(false) }
+            if (picking) ModelSheet(model, "Model", { picking = false }) { picking = false; agent.choose(it, null) }
+            Composer(
+                host, null, "What do you want done?", Modifier.padding(horizontal = gutter).padding(bottom = 12.dp),
+                model = model.label, onModel = { picking = true }, off = off, onAllow = { g, on -> agent.allow(g, on, null) },
+            ) { d, _ -> onChat(agent.send(null, d.text.trim(), files = d.files)) }
+        }
     }
 }
 
+/** A row of segments in one rounded track; the selected one fills with secondaryContainer (VISUAL_LANGUAGE.md §3). */
 @Composable
-private fun Menu(host: Host, control: Boolean, onScheduled: () -> Unit, onKnows: () -> Unit) {
-    var open by remember { mutableStateOf(false) }
-    var asking by remember { mutableStateOf(false) }
+private fun <T> SegPill(
+    options: List<T>, selected: T, onSelect: (T) -> Unit, label: (T) -> String,
+    modifier: Modifier = Modifier, fill: Boolean = false,
+    content: @Composable (T, Boolean) -> Unit,
+) {
+    val trackColor = MaterialTheme.colorScheme.surfaceContainerHigh
+    Row(
+        modifier.heightIn(min = 48.dp)
+            .drawBehind {
+                val trackH = 42.dp.toPx().coerceAtMost(size.height)
+                drawRoundRect(
+                    color = trackColor,
+                    topLeft = Offset(0f, (size.height - trackH) / 2f),
+                    size = Size(size.width, trackH),
+                    cornerRadius = CornerRadius(trackH / 2f),
+                )
+            }
+            .padding(horizontal = 3.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        for (o in options) {
+            val sel = o == selected
+            val bg by animateColorAsState(if (sel) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent, tween(180), label = "seg")
+            Box(
+                (if (fill) Modifier.weight(1f) else Modifier.widthIn(min = 48.dp))
+                    .heightIn(min = 48.dp)
+                    .clip(CircleShape)
+                    .selectable(selected = sel, role = Role.Tab, onClick = { onSelect(o) })
+                    .semantics { contentDescription = label(o) },
+                contentAlignment = Alignment.Center,
+            ) {
+                Row(
+                    (if (fill) Modifier.fillMaxWidth() else Modifier)
+                        .heightIn(min = 36.dp)
+                        .clip(CircleShape)
+                        .background(bg)
+                        .padding(horizontal = 12.dp),
+                    horizontalArrangement = Arrangement.Center,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) { content(o, sel) }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun SettingsSheet(host: Host, control: Boolean, shell: LayerShell.State, onDismiss: () -> Unit) {
+    var askingLinux by remember { mutableStateOf(false) }
     val linux by LocalContext.current.agent.linux.state.collectAsState()
-    if (asking) androidx.compose.material3.AlertDialog(
-        onDismissRequest = { asking = false },
+    if (askingLinux) androidx.compose.material3.AlertDialog(
+        onDismissRequest = { askingLinux = false },
         title = { Text("Start Linux over?") },
         text = { Text("Removes what Helm has installed in Linux and stops what's running there. Your chats' files stay.") },
-        confirmButton = { TextButton({ asking = false; host.startLinuxOver() }) { Text("Start over") } },
-        dismissButton = { TextButton({ asking = false }) { Text("Cancel") } },
+        confirmButton = { TextButton({ askingLinux = false; onDismiss(); host.startLinuxOver() }) { Text("Start over") } },
+        dismissButton = { TextButton({ askingLinux = false }) { Text("Cancel") } },
     )
-    Box {
-        LayerIconButton(LayerIcons.More, "More", onClick = { open = true })
-        DropdownMenu(open, { open = false }) {
-                DropdownMenuItem(text = { Text("Scheduled") }, onClick = { open = false; onScheduled() })
-                DropdownMenuItem(text = { Text("What Helm knows") }, onClick = { open = false; onKnows() })
-                DropdownMenuItem(text = { Text("Open with the power button") }, onClick = { open = false; host.usePowerButton() })
-                if (linux == Linux.State.READY) DropdownMenuItem(text = { Text("Start Linux over") }, onClick = { open = false; asking = true })
-                if (control) DropdownMenuItem(text = { Text("Turn off phone control") }, onClick = { open = false; host.stopControl() })
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+    ) {
+        Column(Modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = 24.dp, vertical = 8.dp)) {
+            SectionTitle("Settings", Modifier.padding(bottom = 8.dp))
+            Row(
+                Modifier.fillMaxWidth().heightIn(min = 60.dp).padding(vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text("Phone control", style = MaterialTheme.typography.bodyLarge)
+                    Text(
+                        when {
+                            control -> "Connected"
+                            shell == LayerShell.State.HELPER_STOPPED -> "Stopped after restart"
+                            shell == LayerShell.State.OLD_LAYER -> "Update Layer to enable"
+                            else -> "Off"
+                        },
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                if (control) {
+                    TextButton({ onDismiss(); host.stopControl() }) { Text("Turn off") }
+                } else if (shell != LayerShell.State.OLD_LAYER) {
+                    FilledTonalButton({ onDismiss(); host.startControl() }) { Text("Start") }
+                }
+            }
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            Row(
+                Modifier.fillMaxWidth().clickable { onDismiss(); host.usePowerButton() }.heightIn(min = 60.dp).padding(vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text("Power button shortcut", style = MaterialTheme.typography.bodyLarge)
+                    Text("Open Helm by holding the power button", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+            if (linux == Linux.State.READY) {
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                Row(
+                    Modifier.fillMaxWidth().clickable { askingLinux = true }.heightIn(min = 60.dp).padding(vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Start Linux over", style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.error)
+                        Text("Removes installed packages; chat files stay", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+            }
+            Spacer(Modifier.height(12.dp))
         }
     }
 }

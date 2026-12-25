@@ -143,6 +143,57 @@ internal fun JobCard(request: Proposal) {
     }
 }
 
+internal fun androidx.compose.foundation.lazy.LazyListScope.scheduledListItems(
+    notificationsOn: Boolean, access: Boolean, list: JobList, query: String, onOpen: (String) -> Unit,
+) {
+    if (!notificationsOn) item("sched-notify") {
+        Detail("Notifications are off. Check results here.")
+    }
+    val term = query.trim()
+    val matched = if (term.isEmpty()) list.plans else list.plans.filter { plan ->
+        plan.spec.name.contains(term, true) || plan.spec.schedule.label.contains(term, true) ||
+            plan.spec.prompt.orEmpty().contains(term, true) || plan.spec.code.orEmpty().contains(term, true)
+    }
+    if (list.plans.isEmpty()) {
+        item("sched-empty") {
+            Text(
+                "Ask Helm in a chat to check back later or run something on a schedule.",
+                Modifier.padding(vertical = 16.dp),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        return
+    }
+    if (matched.isEmpty()) {
+        item("sched-no-match") {
+            Text(
+                "No scheduled jobs match",
+                Modifier.fillMaxWidth().padding(vertical = 24.dp),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        return
+    }
+    if (!access && matched.any { it.active && it.timed }) item("sched-access") { AlarmAccess() }
+    for (group in JobState.entries) {
+        val plans = matched.filter { it.state == group }
+        if (plans.isEmpty()) continue
+        item("sched-sec-${group.name}") { SectionTitle(group.name, Modifier.padding(top = 12.dp)) }
+        items(plans, key = { "job:${it.id}" }) { plan ->
+            val last = list.history.firstOrNull { it.job == plan.id }
+            Column(Modifier.fillMaxWidth().clickable { onOpen(plan.id) }.padding(vertical = 12.dp)) {
+                Text(plan.spec.name, style = MaterialTheme.typography.titleMedium)
+                Detail(if (!plan.active) plan.spec.schedule.label else if (plan.timed && !access) "Needs alarm access"
+                    else "Next · " + localTime(plan.next) + if (plan.timed) "" else " (approx.)")
+                if (last != null) Text(last.result.kind.name + " · " + last.result.text.ifBlank { localTime(last.at) },
+                    maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium)
+            }
+        }
+    }
+}
+
 @Composable
 internal fun Scheduled(
     selected: String, gutter: Dp, modifier: Modifier, navigate: (String?) -> Unit, openChat: (String) -> Unit,
@@ -151,6 +202,7 @@ internal fun Scheduled(
     val jobs = ctx.jobs
     val list by jobs.list.collectAsState()
     val access by jobs.access.collectAsState()
+    val notificationsOn = ctx.getSystemService(NotificationManager::class.java).areNotificationsEnabled()
     val p = list.plans.find { it.id == selected }
     val home = rememberLazyListState()
     val state = if (p == null) home else key(p.id) { rememberLazyListState() }
@@ -161,28 +213,12 @@ internal fun Scheduled(
             leadingDescription = "Back", onLeadingClick = back)
     }) { top ->
         LazyColumn(Modifier.fillMaxWidth(), state, contentPadding = PaddingValues(gutter, top + 8.dp, gutter, 24.dp)) {
-            if (!ctx.getSystemService(NotificationManager::class.java).areNotificationsEnabled()) item {
-                Detail("Notifications are off. Check results here.")
-            }
             if (p == null) {
-                if (list.plans.isEmpty()) item { Text("Ask Helm in a chat to do something later.", Modifier.padding(vertical = 16.dp)) }
-                if (!access && list.plans.any { it.active && it.timed }) item { AlarmAccess() }
-                for (group in JobState.entries) {
-                    val plans = list.plans.filter { it.state == group }
-                    if (plans.isEmpty()) continue
-                    item { SectionTitle(group.name, Modifier.padding(top = 12.dp)) }
-                    items(plans, key = { it.id }) { plan ->
-                        val last = list.history.firstOrNull { it.job == plan.id }
-                        Column(Modifier.fillMaxWidth().clickable { navigate(plan.id) }.padding(vertical = 12.dp)) {
-                            Text(plan.spec.name, style = MaterialTheme.typography.titleMedium)
-                            Detail(if (!plan.active) plan.spec.schedule.label else if (plan.timed && !access) "Needs alarm access"
-                                else "Next · " + localTime(plan.next) + if (plan.timed) "" else " (approx.)")
-                            if (last != null) Text(last.result.kind.name + " · " + last.result.text.ifBlank { localTime(last.at) },
-                                maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium)
-                        }
-                    }
-                }
+                scheduledListItems(notificationsOn, access, list, "", navigate)
             } else {
+                if (!notificationsOn) item("sched-notify") {
+                    Detail("Notifications are off. Check results here.")
+                }
                 val records = list.history.filter { it.job == p.id }
                 item {
                     Definition(p.spec, p.next.takeIf { p.active })

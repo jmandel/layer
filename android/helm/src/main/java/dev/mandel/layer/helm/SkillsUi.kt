@@ -53,9 +53,118 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-private data class Library(
-    val notes: List<String>, val skills: List<Skills.Skill>, val conflicts: List<SkillConflict>, val detail: SkillDetail?,
+internal data class SkillLibrary(
+    val notes: List<String>, val skills: List<Skills.Skill>, val conflicts: List<SkillConflict>, val detail: SkillDetail? = null,
 )
+
+internal fun androidx.compose.foundation.lazy.LazyListScope.skillsListItems(
+    data: SkillLibrary, query: String, onSelect: (String) -> Unit,
+    onForgetNote: (String) -> Unit, onResolveConflict: (SkillConflict, Boolean) -> Unit,
+) {
+    val term = query.trim()
+    val rows = data.skills.filter {
+        term.isEmpty() || it.name.contains(term, true) || it.name.replace('-', ' ').contains(term, true) || it.about.contains(term, true)
+    }
+    items(data.conflicts, key = { "conflict:" + it.name }) { conflict ->
+        ConflictRow(conflict) { keep -> onResolveConflict(conflict, keep) }
+    }
+    if (term.isEmpty() && data.notes.isNotEmpty()) {
+        item("skills-about") { SectionTitle("About you", Modifier.padding(top = 12.dp)) }
+        items(data.notes, key = { "note:$it" }) { note ->
+            Row(Modifier.fillMaxWidth().heightIn(min = 56.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text(note, Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge)
+                LayerIconButton(LayerIcons.Trash, "Forget", onClick = { onForgetNote(note) })
+            }
+        }
+    }
+    if (rows.isEmpty()) {
+        item("skills-empty") {
+            Text(
+                "No matching skills",
+                Modifier.fillMaxWidth().padding(vertical = 24.dp),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        return
+    }
+    for (learned in listOf(true, false)) {
+        val group = rows.filter { (it.source == SkillSource.LEARNED) == learned }
+        if (group.isEmpty()) continue
+        item("skills-sec-$learned") { SectionTitle(if (learned) "Learned" else "Built in", Modifier.padding(top = 16.dp)) }
+        items(group, key = { "skill:${it.name}" }) { skill ->
+            Column(Modifier.fillMaxWidth().clickable { onSelect(skill.name) }.padding(vertical = 12.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(skill.name.replace('-', ' ').replaceFirstChar { it.uppercase() }, style = MaterialTheme.typography.titleMedium)
+                    if (skill.source == SkillSource.CUSTOMIZED) Badge(skill.source)
+                }
+                Text(skill.about, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
+    }
+}
+
+/** Focused reader/editor screen for one skill, or for creating a new one ([initial] == ""). */
+@Composable
+internal fun SkillDetailScreen(initial: String, gutter: Dp, modifier: Modifier, onBack: () -> Unit) {
+    val agent = LocalContext.current.agent
+    val revision by agent.skills.revision.collectAsState()
+    val scope = rememberCoroutineScope()
+    var selected by rememberSaveable(initial) { mutableStateOf(initial.ifEmpty { null }) }
+    var editing by rememberSaveable(initial) { mutableStateOf(initial.isEmpty()) }
+    var library by remember { mutableStateOf<SkillLibrary?>(null) }
+    var reload by remember { mutableStateOf(0) }
+    var error by remember { mutableStateOf<String?>(null) }
+    var busy by remember { mutableStateOf(false) }
+    val name = selected
+    LaunchedEffect(name, revision, reload) {
+        runCatching {
+            withContext(Dispatchers.IO) {
+                SkillLibrary(emptyList(), agent.skills.all(), emptyList(), name?.let(agent.skills::detail))
+            }
+        }.onSuccess { library = it }.onFailure { error = it.message }
+    }
+    fun change(block: () -> String?) {
+        if (busy) return
+        busy = true
+        scope.launch {
+            try {
+                runCatching { withContext(Dispatchers.IO) { block() } }
+                    .onSuccess { next ->
+                        if (next == null) onBack() else { selected = next; editing = false; reload++ }
+                    }
+                    .onFailure { error = it.message ?: "Couldn't save changes" }
+            } finally { busy = false }
+        }
+    }
+    error?.let { message ->
+        AlertDialog(onDismissRequest = { error = null }, title = { Text("Skills") },
+            text = { Text(message) }, confirmButton = { TextButton({ error = null }) { Text("OK") } })
+    }
+    val pane = modifier.navigationBarsPadding().imePadding()
+    val data = library ?: return
+    val detail = data.detail?.takeIf { it.name == name }
+    if (editing) {
+        SkillEditor(detail, data.skills.map { it.name }, gutter, pane, busy, { if (name == null) onBack() else editing = false }) { from, title, text, rev ->
+            change { agent.saveSkill(from, title, text, rev) }
+        }
+        return
+    }
+    BackHandler { onBack() }
+    key(name) {
+        SkillReader(detail, gutter, pane, onBack, { editing = true }) { item ->
+            change {
+                if (item.source == SkillSource.CUSTOMIZED) {
+                    agent.resetSkill(item.name, item.revision)
+                    item.name
+                } else {
+                    agent.forgetSkill(item.name, item.revision)
+                    null
+                }
+            }
+        }
+    }
+}
 
 @Composable
 internal fun Knows(gutter: Dp, modifier: Modifier, onBack: () -> Unit) {
@@ -65,7 +174,7 @@ internal fun Knows(gutter: Dp, modifier: Modifier, onBack: () -> Unit) {
     var selected by rememberSaveable { mutableStateOf<String?>(null) }
     var editing by rememberSaveable { mutableStateOf(false) }
     var filter by rememberSaveable { mutableStateOf("") }
-    var library by remember { mutableStateOf<Library?>(null) }
+    var library by remember { mutableStateOf<SkillLibrary?>(null) }
     var reload by remember { mutableStateOf(0) }
     var error by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
@@ -74,7 +183,7 @@ internal fun Knows(gutter: Dp, modifier: Modifier, onBack: () -> Unit) {
     LaunchedEffect(name, revision, reload) {
         runCatching {
             withContext(Dispatchers.IO) {
-                Library(agent.chats.notes(), agent.skills.all(), agent.skills.conflicts(), name?.let(agent.skills::detail))
+                SkillLibrary(agent.chats.notes(), agent.skills.all(), agent.skills.conflicts(), name?.let(agent.skills::detail))
             }
         }.onSuccess { library = it }.onFailure { error = it.message }
     }
@@ -124,7 +233,6 @@ internal fun Knows(gutter: Dp, modifier: Modifier, onBack: () -> Unit) {
     }
 
     val term = filter.trim()
-    val rows = data.skills.filter { it.name.contains(term, true) || it.name.replace('-', ' ').contains(term, true) || it.about.contains(term, true) }
     var focused by remember { mutableStateOf(false) }
     ScrollAwayScaffold(state, pane, pinned = focused || term.isNotEmpty(), header = {
         LayerTopBar("What Helm knows", gutter, height = 56.dp, leadingIcon = LayerIcons.Back,
@@ -134,31 +242,12 @@ internal fun Knows(gutter: Dp, modifier: Modifier, onBack: () -> Unit) {
     }) { top ->
         LazyColumn(Modifier.fillMaxSize(), state, contentPadding = PaddingValues(gutter, top + 8.dp, gutter, 24.dp)) {
             item { PillSearch(filter, { filter = it }, "Filter skills", Modifier.onFocusChanged { focused = it.hasFocus }) }
-            items(data.conflicts, key = { "conflict:" + it.name }) { conflict ->
-                ConflictRow(conflict) { keep -> change { agent.resolveSkill(conflict, keep); null } }
-            }
-            if (term.isEmpty() && data.notes.isNotEmpty()) {
-                item { SectionTitle("About you", Modifier.padding(top = 16.dp)) }
-                items(data.notes) { note ->
-                    Row(Modifier.fillMaxWidth().heightIn(min = 56.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Text(note, Modifier.weight(1f))
-                        LayerIconButton(LayerIcons.Trash, "Forget", onClick = { change { agent.forgetNote(note); null } })
-                    }
-                }
-            }
-            if (rows.isEmpty()) item { Text("No matching skills", Modifier.padding(vertical = 16.dp)) }
-            for (learned in listOf(true, false)) {
-                val group = rows.filter { (it.source == SkillSource.LEARNED) == learned }
-                if (group.isEmpty()) continue
-                item { SectionTitle(if (learned) "Learned" else "Built in", Modifier.padding(top = 16.dp)) }
-                items(group, key = { it.name }) { skill ->
-                    Column(Modifier.fillMaxWidth().clickable { selected = skill.name }.padding(vertical = 12.dp)) {
-                        Text(skill.name, style = MaterialTheme.typography.titleMedium)
-                        if (skill.source == SkillSource.CUSTOMIZED) Badge(skill.source)
-                        Text(skill.about, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                }
-            }
+            skillsListItems(
+                data, filter,
+                onSelect = { selected = it },
+                onForgetNote = { note -> change { agent.forgetNote(note); null } },
+                onResolveConflict = { conflict, keep -> change { agent.resolveSkill(conflict, keep); null } },
+            )
         }
     }
 }
