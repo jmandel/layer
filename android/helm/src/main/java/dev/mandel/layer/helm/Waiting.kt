@@ -118,9 +118,8 @@ private const val UNDO_MS = 6_000L
 private data class Removed(val ask: Ask, val at: Int)
 
 /**
- * The messages waiting in [chatId], in the order they'll be read, one line
- * each. A tap gives what can be done with one; the grip moves it. [room] is the
- * most height they take: past that they scroll.
+ * Messages waiting in [chatId], in the owner's order. Drag to move one,
+ * tap to change when it's read. Past [room] they scroll.
  */
 @Composable
 internal fun Waiting(chatId: String, asks: List<Ask>, room: Dp, gutter: Dp, onEdit: (Ask) -> Boolean) {
@@ -176,8 +175,7 @@ internal fun Waiting(chatId: String, asks: List<Ask>, room: Dp, gutter: Dp, onEd
                             if (from < 0) snap() else spring(stiffness = 900f), label = "aside",
                         )
                         WaitingRow(
-                            // Held, it says when it'd be read there.
-                            if (i == from) shown.move(a.id, to).first { it.id == a.id } else a, i, shown.size, gutter, tight,
+                            a, i, shown.size, gutter, tight,
                             Modifier.zIndex(if (i == from) 1f else 0f).offset { IntOffset(0, if (i == from) by.roundToInt() else aside) }.onSizeChanged { row = it.height },
                             lifted = i == from,
                             onGrab = { forget(); by = 0f; dragged = a.id },

@@ -67,7 +67,7 @@ internal class JobAlarms(private val app: Context) {
         else if (intervals.getPendingJob(jobNumber(p))?.extras?.getString("id") == p.id) intervals.cancel(jobNumber(p))
     }
 
-    private fun arm(p: Plan) {
+    private fun arm(p: Plan, requireAccess: Boolean = false) {
         if (!p.active) return
         val interval = p.spec.schedule as? Schedule.Interval
         if (interval != null) {
@@ -84,8 +84,9 @@ internal class JobAlarms(private val app: Context) {
                 }).build()
             check(intervals.schedule(info) == JobScheduler.RESULT_SUCCESS) { "Android refused the interval" }
         } else {
-            if (!alarms.canScheduleExactAlarms()) {
-                access.value = false
+            access.value = alarms.canScheduleExactAlarms()
+            if (!access.value) {
+                check(!requireAccess) { "Allow Alarms & reminders for Helm to check back" }
                 return
             }
             val elapsed = p.elapsed > 0 && p.boot == clock().boot
@@ -116,8 +117,37 @@ internal class JobAlarms(private val app: Context) {
         list.value = db.snapshot()
     }
 
-    /** Tool calls propose only. Neither a model nor an incoming intent can approve. */
-    @Synchronized fun bridge(source: String, action: String, args: JSONObject, off: Set<Tools.Group>, model: ModelChoice): String {
+    /** A check-in may already have fired and be waiting for the owner's turn to end. */
+    @Synchronized fun chatDeleted(source: String) {
+        for ((_, task) in foreground.value) {
+            if (task.plan.source == source && task.plan.spec.waitHop > 0) stop(task.plan.id)
+        }
+        cancelWait(source)
+    }
+
+    @Synchronized fun cancelWait(source: String, expected: String? = null): Boolean {
+        val old = db.cancelWait(source, expected) ?: return false
+        runCatching { disarm(old) }.onFailure(::failed)
+        list.value = db.snapshot()
+        return true
+    }
+
+    /** Only bounded check-ins can arm directly. A stale OS delivery can't claim a replaced id. */
+    private fun wait(source: String, spec: JobSpec): String {
+        val (old, next) = db.replaceWait(source, spec, clock()) { arm(it, requireAccess = true) }
+        if (old != null) runCatching { disarm(old) }.onFailure(::failed)
+        list.value = db.snapshot()
+        return JSONObject().put("id", next.id).put("state", "Waiting").put("next", localTime(next.next))
+            .put("hop", spec.waitHop).put("maxHops", MAX_WAIT_HOPS).toString()
+    }
+
+    @Synchronized fun bridge(
+        source: String, action: String, args: JSONObject, off: Set<Tools.Group>, model: ModelChoice,
+        scheduled: JobSpec?, guest: Boolean,
+    ): String {
+        checkScheduling(action, scheduled, guest)
+        if (action == "cancelWait") return JSONObject().put("cancelled", cancelWait(source)).toString()
+        if (action == "wait") return wait(source, JobSpec.wait(source, args, model, off, (scheduled?.waitHop ?: 0) + 1))
         val raw = args.optJSONObject("spec")
         val id = (raw ?: args).optString("id").ifBlank { null }
         fun summary(p: Plan) = JSONObject().put("id", p.id).put("name", p.spec.name).put("state", p.state.name)

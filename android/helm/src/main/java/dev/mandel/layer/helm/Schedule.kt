@@ -89,11 +89,26 @@ internal sealed interface Schedule {
     }
 }
 
+internal const val MAX_WAIT_HOPS = 5
+
 internal data class JobSpec(
     val name: String, val schedule: Schedule, val lateMs: Long, val code: String?, val prompt: String?,
     val model: ModelChoice, val off: Set<Tools.Group>, val chatId: String?, val maxSteps: Int?, val json: String,
+    val waitHop: Int = 0,
 ) {
     companion object {
+        /** Only timing and the prompt come from JS. The current run supplies everything else. */
+        fun wait(source: String, args: JSONObject, model: ModelChoice, off: Set<Tools.Group>, hop: Int): JobSpec {
+            require(hop in 1..MAX_WAIT_HOPS) { "At most $MAX_WAIT_HOPS check-ins in a row" }
+            val seconds = args.number("seconds", 5, 1800)
+            val prompt = args.get("prompt") as? String ?: error("Expected a check-in prompt")
+            val late = if (args.has("lateSeconds")) args.number("lateSeconds", 1, Int.MAX_VALUE.toLong()) else 300L
+            val spec = JSONObject().put("name", "Check back").put("waitHop", hop).put("lateSeconds", late)
+                .put("when", JSONObject().put("inSeconds", seconds))
+                .put("ask", JSONObject().put("prompt", prompt).put("chatId", source).put("memory", Tools.Group.MEMORY !in off))
+            return parse(spec, off, model)
+        }
+
         fun parse(raw: JSONObject, inherited: Set<Tools.Group> = emptySet(), default: ModelChoice = ModelChoice()): JobSpec {
             val spec = JSONObject(raw.toString())
             val name = spec.getString("name").trim()
@@ -101,10 +116,11 @@ internal data class JobSpec(
             val schedule = Schedule.parse(spec.getJSONObject("when"))
             val late = if (spec.has("lateSeconds")) spec.number("lateSeconds", 1, Int.MAX_VALUE.toLong()) else 60L
             require(spec.has("js") != spec.has("ask")) { "Supply either js or ask" }
+            val hop = if (spec.has("waitHop")) spec.number("waitHop", 0, MAX_WAIT_HOPS.toLong()).toInt() else 0
             val js = spec.has("js")
             val body = spec.getJSONObject(if (js) "js" else "ask")
             val text = body.get(if (js) "code" else "prompt") as? String ?: error("Expected text")
-            require(text.isNotBlank() && spec.toString().length <= 200_000) { "Empty or oversized job" }
+            require(text.isNotBlank()) { "Empty prompt or script" }
             val m = body.optJSONObject("model")
             val model = if (m == null) default else ModelChoice(m.optString("label").ifBlank { m.optString("modelId", "Auto") },
                 m.optString("accountId").ifBlank { null }, m.optString("modelId").ifBlank { null })
@@ -118,8 +134,10 @@ internal data class JobSpec(
             if (!body.optBoolean("memory", spec.optBoolean("memory", false))) off += Tools.Group.MEMORY
             body.put("off", JSONArray(off.map { it.name }))
             val max = if (body.has("maxSteps")) body.number("maxSteps", 1, Int.MAX_VALUE.toLong()).toInt() else null
+            val json = spec.toString()
+            require(json.length <= 200_000) { "Oversized job" }
             return JobSpec(name, schedule, late * 1000, text.takeIf { js }, text.takeUnless { js }, model, off,
-                body.optString("chatId").ifBlank { null }, max, spec.toString())
+                body.optString("chatId").ifBlank { null }, max, json, hop)
         }
     }
 }

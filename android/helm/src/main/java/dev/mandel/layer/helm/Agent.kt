@@ -81,7 +81,7 @@ data class Run(
     val pictured: Light? = null,
     /** Whether the app from the last answer has been looked for. */
     val lookedForApp: Boolean = false,
-    /** What the owner added meanwhile, in the order it will be read: before the next step, then once it's done. */
+    /** What the owner added meanwhile, in display order. Each message says when to read it. */
     val queued: List<Ask> = emptyList(),
 )
 
@@ -292,7 +292,7 @@ class Agent(private val app: Context) {
     fun editAsk(chatId: String, askId: String, text: String, files: List<Attached>) = worker.edit(chatId, askId, text, files)
     /** Takes one out. Its files are left, for it may be sent again after all. Null if it's been read already. */
     fun removeAsk(chatId: String, askId: String): Ask? = worker.remove(chatId, askId)
-    /** Past one that's read at another time, it's read when that is. */
+    /** Move a waiting message without changing when it's read. */
     fun moveAsk(chatId: String, askId: String, to: Int) = worker.move(chatId, askId, to)
     fun hasten(chatId: String, askId: String, how: How) = worker.hasten(chatId, askId, how)
     /** Takes one out into the draft, to be changed there. Null if it's been read already. */
@@ -340,6 +340,7 @@ class Agent(private val app: Context) {
 
     private fun remove(id: String) {
         val files = store.delete(id)
+        runCatching { app.jobs.chatDeleted(id) }.onFailure(app.jobs::failed)
         unread.forget(id)
         // One that hasn't been brought over yet may share them.
         scope.launch { ready.await(); chats.delete(files) }
@@ -486,11 +487,15 @@ class Agent(private val app: Context) {
     /** What every request of a chat carries: the instructions, and the tools. */
     private fun told(id: String): Pair<String, List<ToolDef>> {
         val phone = servers.containsKey(id)
-        val interactive = scheduled(id) == null && !guests.containsKey(id)
+        val job = scheduled(id)
+        val hop = job?.waitHop ?: 0
+        val interactive = job == null && !guests.containsKey(id)
         val system = buildString {
             append(system(id, phone))
-            if ((scheduled(id)?.model ?: chat(id)?.model)?.onPhone == true) append(Tools.SMALL_MODEL)
-            if (!interactive) append("\nThis run cannot create or change scheduled jobs.")
+            if ((job?.model ?: chat(id)?.model)?.onPhone == true) append(Tools.SMALL_MODEL)
+            if (hop in 1 until MAX_WAIT_HOPS) {
+                append("\nCheck-in $hop of $MAX_WAIT_HOPS. Only schedule.wait(seconds, prompt) for a further check in 5–1800 seconds or schedule.cancelWait() may change the schedule. End this turn after setting a wait.")
+            } else if (!interactive) append("\nThis run cannot create or change scheduled jobs.")
             if (!phone) {
                 append("\nPhone control is off. If the goal needs shell or app screens, say that control needs starting.")
                 if (Tools.Group.COMMANDS !in disabled(id)) append(" Direct http(url) requests still work.")
@@ -715,8 +720,7 @@ class Agent(private val app: Context) {
         disabled(id).firstOrNull { what in it.calls }?.let { return "error: the owner turned off ${it.label.lowercase()} for this chat" }
         if (what == "schedule") {
             val action = a.getString("action")
-            checkScheduling(action, scheduled(id) != null, guests.containsKey(id))
-            return app.jobs.bridge(id, action, a, disabled(id), chat(id)?.model ?: model.value)
+            return app.jobs.bridge(id, action, a, disabled(id), chat(id)?.model ?: model.value, scheduled(id), guests.containsKey(id))
         }
         if (what == "notify" || what == "ask") return scripts[id]?.second?.call(what, a)
             ?: "error: only available in a scheduled script"

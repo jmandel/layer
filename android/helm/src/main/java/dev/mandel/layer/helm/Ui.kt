@@ -550,7 +550,8 @@ private fun ChatPane(
     }
     val jobs by LocalContext.current.jobs.list.collectAsState()
     val approvals = jobs.pending.filter { it.plan.source == chat.id }
-    val end = path.size + approvals.size // the item after them, "now"; past it, a list goes to the top of its last one instead
+    val wait = jobs.plans.firstOrNull { it.active && it.source == chat.id && it.spec.waitHop > 0 }
+    val end = path.size + approvals.size + if (wait == null) 0 else 1 // index of "now"
     val grown = path.lastOrNull()?.let { it.text.length + (it.tool?.let { t -> t.args.length + t.output.length } ?: 0) } ?: 0
     val interrupting = run?.status == "Interrupting"
     LaunchedEffect(chat.id, chat.leaf, end, grown, run?.screen, run?.queued, interrupting) { if (follow) state.scrollToItem(end, Int.MAX_VALUE / 2) }
@@ -608,6 +609,7 @@ private fun ChatPane(
                                 }
                             }
                             items(approvals, key = { it.token }) { JobCard(it) }
+                            if (wait != null) item(wait.id) { WaitCard(wait) }
                             item("now") {
                                 if (run != null) Column(Modifier.padding(vertical = 4.dp).semantics { liveRegion = LiveRegionMode.Polite }) {
                                     val last = path.lastOrNull()
@@ -649,8 +651,7 @@ private fun ChatPane(
             off = chat.off, onAllow = { g, on -> agent.allow(g, on, chat.id) }, focus = changing,
         ) { d, how ->
             follow = true
-            // One that was being changed goes back where it was, unless it's now to be read at another time.
-            agent.send(chat.id, d.text.trim(), files = d.files, how = how, at = d.editing?.takeIf { it.ask.how == how }?.at)
+            agent.send(chat.id, d.text.trim(), files = d.files, how = how, at = d.editing?.at)
         }
     }
     picking?.let { p ->

@@ -5,9 +5,17 @@ import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 
 /** Checked in the native dispatcher, including calls made directly through _call. */
-internal fun checkScheduling(action: String, scheduled: Boolean, guest: Boolean) {
-    require(action in setOf("list", "get", "add", "pause", "resume", "remove", "runNow")) { "Unknown schedule action" }
-    if (action != "list" && action != "get") check(!scheduled && !guest) { "Only an interactive chat can propose changes" }
+internal fun checkScheduling(action: String, scheduled: JobSpec?, guest: Boolean) {
+    when (action) {
+        "list", "get" -> return
+        "wait", "cancelWait" -> {
+            check(!guest && (scheduled == null || scheduled.waitHop > 0)) { "Only an interactive chat or its check-in can wait" }
+            check((scheduled?.waitHop ?: 0) < MAX_WAIT_HOPS) { "Reached the limit of $MAX_WAIT_HOPS consecutive check-ins" }
+        }
+        "add", "pause", "resume", "remove", "runNow" ->
+            check(!guest && scheduled == null) { "Only an interactive chat can propose changes" }
+        else -> error("Unknown schedule action")
+    }
 }
 
 internal class ScriptEffects {

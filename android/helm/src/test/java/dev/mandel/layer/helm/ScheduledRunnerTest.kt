@@ -74,14 +74,46 @@ class ScheduledRunnerTest {
         assertEquals(ResultKind.Failed, runner.run(job, 20).kind)
     }
 
+    @Test fun onlyBoundedCheckInsMayWaitAgain() {
+        for (action in listOf("wait", "cancelWait")) {
+            checkScheduling(action, null, false)
+            for (hop in 1..4) checkScheduling(action, waitSpec("chat", hop), false)
+            assertTrue(runCatching { checkScheduling(action, waitSpec("chat", 5), false) }.isFailure)
+        }
+        for (action in listOf("add", "pause", "resume", "remove", "runNow")) {
+            assertTrue(runCatching { checkScheduling(action, waitSpec("chat"), false) }.isFailure)
+        }
+    }
+
+    @Test fun waitCallsAcceptBothFormsAndOnlyForwardTimingAndPrompt() = runBlocking {
+        val requests = mutableListOf<JSONObject>()
+        val engine = JsSession({ File("src/main/assets/prelude.js").readText() }) { _, args ->
+            requests.add(args)
+            args.toString()
+        }
+        try {
+            val js = """
+                print(schedule.wait(5, "go").seconds)
+                print(schedule.wait(10, "more", {lateSeconds:30}).lateSeconds)
+                print(schedule.wait({seconds:15,prompt:"later",lateSeconds:60,chatId:"other",waitHop:0}).prompt)
+                print(schedule.cancelWait().action)
+            """
+            assertEquals("5\n30\nlater\ncancelWait", engine.run(js, 3000) {})
+            assertEquals(listOf("wait", "wait", "wait", "cancelWait"), requests.map { it.getString("action") })
+            assertFalse(requests[0].has("lateSeconds"))
+            assertEquals(60, requests[2].getInt("lateSeconds"))
+            assertFalse(requests[2].has("chatId") || requests[2].has("waitHop"))
+        } finally { engine.close() }
+    }
+
     @Test fun nativeChecksApplyEvenToRawCallsAndGuests() = runBlocking {
         for (guest in listOf(false, true)) {
             val engine = JsSession({ File("src/main/assets/prelude.js").readText() }) { _, args ->
-                checkScheduling(args.getString("action"), !guest, guest)
+                checkScheduling(args.getString("action"), if (guest) null else job, guest)
                 "[]"
             }
             try {
-                for (action in listOf("add", "pause", "resume", "remove", "runNow")) {
+                for (action in listOf("add", "pause", "resume", "remove", "runNow", "wait", "cancelWait")) {
                     val direct = """print(_call("schedule", JSON.stringify({action:"$action"})))"""
                     assertTrue(engine.run(direct, 3000) {}.contains("interactive chat"))
                     assertTrue(engine.run("schedule.$action('id')", 3000) {}.contains("interactive chat"))

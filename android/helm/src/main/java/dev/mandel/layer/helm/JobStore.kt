@@ -95,7 +95,32 @@ internal class JobStore(file: File) : AutoCloseable {
     }
     @Synchronized fun snapshot() = JobList(plans(), proposals(), records())
 
+    private fun pendingWait(source: String) = rows("SELECT * FROM jobs WHERE source=? AND state='Active'", source) { plan() }
+        .firstOrNull { it.spec.waitHop > 0 }
+
+    private fun delete(id: String) {
+        db.execSQL("DELETE FROM jobs WHERE id=?", arrayOf(id))
+        db.execSQL("DELETE FROM runs WHERE job=?", arrayOf(id))
+        db.execSQL("DELETE FROM proposals WHERE id=?", arrayOf(id))
+    }
+
+    /** Register before committing so a failed alarm request leaves the previous wait intact. */
+    fun replaceWait(source: String, spec: JobSpec, clock: ClockReading, arm: (Plan) -> Unit): Pair<Plan?, Plan> = transaction {
+        require(spec.waitHop in 1..MAX_WAIT_HOPS && spec.chatId == source && spec.schedule is Schedule.Once)
+        val previous = pendingWait(source)
+        val plan = Plan(newId(), source, spec, 1, JobState.Active, 0).armed(clock)
+        previous?.let { delete(it.id) }
+        save(plan)
+        arm(plan)
+        previous to plan
+    }
+
+    fun cancelWait(source: String, expected: String? = null): Plan? = transaction {
+        pendingWait(source)?.takeIf { expected == null || it.id == expected }?.also { delete(it.id) }
+    }
+
     fun propose(source: String, action: String, id: String?, spec: JobSpec?, clock: ClockReading): Proposal = transaction {
+        require(spec == null || spec.waitHop == 0) { "Use schedule.wait for a check-in" }
         val old = id?.let { get(it)?.takeIf { p -> p.source == source } ?: error("No such job in this chat") }
         when (action) {
             "pause" -> check(old?.active == true) { "Job isn't active" }
@@ -134,11 +159,11 @@ internal class JobStore(file: File) : AutoCloseable {
             }
             "resume" -> {
                 check(old != null && old.state == JobState.Paused) { "Job isn't paused" }
+                if (old.spec.waitHop > 0) check(pendingWait(old.source) == null) { "This chat already has a check-in" }
                 old.copy(revision = rev).armed(clock)
             }
             "remove" -> {
-                db.execSQL("DELETE FROM jobs WHERE id=?", arrayOf(p.id))
-                db.execSQL("DELETE FROM runs WHERE job=?", arrayOf(p.id))
+                delete(p.id)
                 null
             }
             "runNow" -> requireNotNull(old)

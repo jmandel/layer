@@ -10,6 +10,8 @@ import dev.mandel.layer.client.inference.ToolUse
 import dev.mandel.layer.client.inference.Usage
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.awaitCancellation
@@ -153,23 +155,69 @@ class WorkerTest {
 
     // ---- those waiting ----
 
-    @Test fun theyWaitInReadingOrder() = test {
+    @Test fun timingStaysWithEachMessage() = test {
         val (h, _) = busy()
-        val a = h.say("a", How.AFTER); val b = h.say("b"); h.say("c"); h.say("d", How.AFTER)
-        assertEquals(listOf("b", "c", "a", "d"), h.order)
-        h.worker.hasten(C, b, How.AFTER)
-        assertEquals(listOf("c", "b", "a", "d"), h.order)
+        val a = h.say("a")
+        val b = h.say("b", How.AFTER)
+        h.worker.move(C, b, 0)
+        assertEquals(listOf("b", "a"), h.order)
+        assertEquals(listOf(How.AFTER, How.NEXT), h.queued.map { it.how })
+        assertTrue(h.worker.wanted(C))
+        h.worker.hasten(C, a, How.AFTER)
+        assertEquals(listOf("b", "a"), h.order)
+        assertFalse(h.worker.wanted(C))
+        h.worker.move(C, b, 99)
+        assertFalse(h.worker.wanted(C))
+        h.say("c", How.AFTER, at = -1)
+        h.say("d", How.NEXT, at = 99)
         h.worker.hasten(C, a, How.NEXT)
         assertEquals(listOf("c", "a", "b", "d"), h.order)
-        // Past the boundary it's read when its neighbours are; at it, as before.
-        h.worker.move(C, a, 3)
-        assertEquals(listOf("c", "b", "d", "a"), h.order)
-        assertEquals(listOf(How.NEXT, How.AFTER, How.AFTER, How.AFTER), h.queued.map { it.how })
-        h.worker.move(C, a, 0)
-        assertEquals(listOf("a", "c", "b", "d"), h.order)
-        assertEquals(listOf(How.NEXT, How.NEXT, How.AFTER, How.AFTER), h.queued.map { it.how })
-        h.say("e", How.AFTER, at = 0); h.say("f", How.NEXT, at = 0); h.say("g", How.NEXT, at = 99)
-        assertEquals(listOf("f", "a", "c", "g", "e", "b", "d"), h.order)
+        assertEquals(listOf(How.AFTER, How.NEXT, How.AFTER, How.NEXT), h.queued.map { it.how })
+        h.worker.take(C, a)
+        h.say("edited", How.AFTER, at = 1)
+        assertEquals(listOf("c", "edited", "b", "d"), h.order)
+    }
+
+    @Test fun onlyNextWakesANapEvenBehindLaterMessages() = test {
+        val (h, _) = busy()
+        h.say("first", How.AFTER)
+        val second = h.say("second", How.AFTER)
+        val nap = async(start = CoroutineStart.UNDISPATCHED) {
+            try { h.worker.nap(C, 60_000); false } catch (_: Halt) { true }
+        }
+        h.worker.move(C, second, 0)
+        kotlinx.coroutines.yield()
+        assertTrue(nap.isActive)
+        assertFalse(h.worker.wanted(C))
+        h.say("next")
+        assertEquals(listOf("second", "first", "next"), h.order)
+        assertTrue(withTimeout(5000) { nap.await() })
+    }
+
+    @Test fun mixedQueueReadsNextThenOneAfterEachAnswer() = test {
+        val (h, go) = busy()
+        h.say("a", How.AFTER); h.say("b"); h.say("c", How.AFTER)
+        val during = Collections.synchronizedList(ArrayList<Pair<List<String>, List<String>>>())
+        h.model = { during.add(h.told to h.order); says("done") }
+        go.complete(Unit)
+        h.over()
+        assertEquals(listOf(
+            listOf("start", "b") to listOf("a", "c"),
+            listOf("start", "b", "a") to listOf("c"),
+            listOf("start", "b", "a", "c") to emptyList<String>(),
+        ), during)
+    }
+
+    @Test fun mixedQueueArrivingDuringCleanupStartsWithNext() = test {
+        val h = Helm()
+        h.leaving = {
+            h.leaving = {}
+            h.say("later", How.AFTER)
+            h.say("next")
+        }
+        h.say("start")
+        h.over()
+        assertEquals(listOf("start", "next", "later"), h.told)
     }
 
     @Test fun changedAndRemoved() = test {
@@ -290,12 +338,12 @@ class WorkerTest {
         h.drafts.write(C, "half")
         h.say("b", How.AFTER, listOf(file("f2"))); h.say("a", files = listOf(file("f1")))
         h.worker.stop(C); h.over()
-        assertEquals(Draft("half\na\nb", listOf(file("f1"), file("f2"))), h.drafts[C])
+        assertEquals(Draft("half\nb\na", listOf(file("f2"), file("f1"))), h.drafts[C])
         assertEquals(listOf("start"), h.told)
         assertEquals(Worker.STOPPED, h.chat.path.last().text)
         assertEquals("Skipped: the owner stopped it.", h.results[1])
         assertTrue(h.deleted.isEmpty())
-        assertEquals("half\na\nb", h.again().drafts[C].text)
+        assertEquals("half\nb\na", h.again().drafts[C].text)
     }
 
     @Test fun stoppingAddsToOneBeingChanged() = test {
@@ -722,6 +770,48 @@ class WorkerTest {
         h.model = { says("done") }
         assertEquals(ResultKind.Success, h.worker.scheduled(C, request.copy(chatId = C), "try again").kind)
         assertEquals(listOf("work", "try again"), h.told)
+    }
+
+    @Test fun checkInWaitsForTheOwnerAndSeesTheLatestTurn() = test {
+        val (h, go) = busy()
+        val wait = waitSpec(C)
+        val later = async(start = CoroutineStart.UNDISPATCHED) { h.worker.scheduled(C, wait, wait.prompt!!) }
+        assertTrue(later.isActive)
+        assertTrue(h.queued.isEmpty())
+        h.say("more", How.AFTER)
+        go.complete(Unit)
+        val result = withTimeout(20_000) { later.await() }
+        assertEquals(ResultKind.Success, result.kind)
+        assertEquals(C, result.chat)
+        assertEquals(listOf("start", "more", "check"), h.told)
+        assertEquals(2, h.left.get())
+        assertNull(h.worker.scheduledSpec(C))
+    }
+
+    @Test fun stoppingOrTimingOutACheckInDoesNotStopTheOwner() = test {
+        val (h, go) = busy()
+        val runner = ScheduledRunner({ _, _ -> error("unexpected") }) { spec, text -> h.worker.scheduled(C, spec, text) }
+        val later = async(start = CoroutineStart.UNDISPATCHED) { runner.run(waitSpec(C)) }
+        assertTrue(later.isActive)
+        later.cancelAndJoin()
+        assertEquals(ResultKind.Failed, runner.run(waitSpec(C), timeoutMs = 50).kind)
+        assertEquals(0, h.kills.get())
+        assertEquals(0, h.left.get())
+        go.complete(Unit)
+        h.over()
+        assertEquals(listOf("start"), h.told)
+    }
+
+    @Test fun deletedCheckInTargetStaysDeleted() = test {
+        val h = Helm()
+        h.say("start")
+        h.over()
+        h.store.delete(C)
+        val result = h.worker.scheduled(C, waitSpec(C), "check")
+        assertEquals(ResultKind.Stopped, result.kind)
+        assertNull(result.chat)
+        assertNull(h.store.chat(C))
+        assertTrue(h.drafts[null].text.isEmpty())
     }
 
     @Test fun scheduledAdmissionNeverAppendsToABusyChat() = test {

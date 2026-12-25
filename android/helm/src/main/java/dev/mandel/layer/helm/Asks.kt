@@ -10,27 +10,19 @@ enum class How { AFTER, NEXT, NOW }
 /** What the owner said to a chat that's working, and any files that came with it. */
 data class Ask(val id: String, val text: String, val files: List<Attached>, val how: How)
 
-/** Puts [a] at [at] in reading order, as near as those read at another time allow; last of its kind with none. */
+/** Insert at the chosen position, or append. Timing belongs to each message. */
 internal fun List<Ask>.put(a: Ask, at: Int? = null): List<Ask> {
-    val next = count { it.how == How.NEXT }
-    val i = if (a.how == How.NEXT) (at ?: next).coerceIn(0, next) else (at ?: size).coerceIn(next, size)
+    val i = (at ?: size).coerceIn(0, size)
     return take(i) + a + drop(i)
 }
 
-/** Moves [id] to [to]. Among those read at another time, it's read when they are. */
 internal fun List<Ask>.move(id: String, to: Int): List<Ask> {
     val a = firstOrNull { it.id == id } ?: return this
-    val others = this - a
-    val i = to.coerceIn(0, others.size)
-    val how = if (others.getOrNull(i)?.how == How.NEXT) How.NEXT else if (others.getOrNull(i - 1)?.how == How.AFTER) How.AFTER else a.how
-    return others.take(i) + a.copy(how = how) + others.drop(i)
+    return (this - a).put(a, to)
 }
 
-/** Has [id] read [how] instead: after the others before the next step, or first of those once it's done. */
-internal fun List<Ask>.hasten(id: String, how: How): List<Ask> {
-    val a = firstOrNull { it.id == id }?.takeIf { it.how != how } ?: return this
-    return (this - a).put(a.copy(how = how), if (how == How.AFTER) 0 else null)
-}
+internal fun List<Ask>.hasten(id: String, how: How): List<Ask> =
+    map { if (it.id == id && it.how != how) it.copy(how = how) else it }
 
 /** What waits in each chat, and what was just read there, also in [file]: if Helm is killed before a chat on disk has it, it goes back to the owner's drafts when Helm next starts. */
 class Unread(private val file: File) {

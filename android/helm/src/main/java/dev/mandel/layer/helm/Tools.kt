@@ -25,7 +25,7 @@ db("select ...", value, ...) looks things up in """
 
     private const val SCHEDULE = """
 
-For work later on this phone, read guide("scheduled-jobs"). schedule.add(spec) proposes a job. Only the owner can approve the card in this chat. Never claim it is armed while pending. schedule.list(), schedule.get(id), schedule.pause(id), schedule.resume(id), schedule.remove(id), schedule.runNow(id)."""
+For work later on this phone, read guide("scheduled-jobs"). schedule.wait(seconds, prompt) checks back in this chat in 5–1800 seconds without approval. End this turn after setting it. schedule.cancelWait() cancels it. For other jobs schedule.add(spec) proposes a job. Only the owner can approve the card in this chat. Never claim it is armed while pending. schedule.list(), schedule.get(id), schedule.pause(id), schedule.resume(id), schedule.remove(id), schedule.runNow(id)."""
 
     /** What db reads depends on MEMORY, but it's always there. */
     private const val EVERY_CHAT = """this chat and all earlier ones: what was said, and everything programs printed. It returns rows as objects. guide("chat-history") has the tables and queries that work."""
@@ -66,7 +66,7 @@ learn("name", "text") keeps something you worked out as a guide: its first line 
 
     /** [off] includes what this phone hasn't got. */
     fun offered(off: Set<Group>, scheduling: Boolean = true): List<ToolDef> {
-        val about = JS + (if (scheduling) SCHEDULE else "") + (if (Group.MEMORY in off) THIS_CHAT else EVERY_CHAT) + listOf(Group.COMMANDS to COMMANDS, Group.SCREENS to SCREENS, Group.LINUX to LINUX, Group.MEMORY to MEMORY).filter { it.first !in off }.joinToString("") { it.second }
+        val about = JS + (if (Group.MEMORY in off) THIS_CHAT else EVERY_CHAT) + (if (scheduling) SCHEDULE else "") + listOf(Group.COMMANDS to COMMANDS, Group.SCREENS to SCREENS, Group.LINUX to LINUX, Group.MEMORY to MEMORY).filter { it.first !in off }.joinToString("") { it.second }
         fun p(type: String, about: String) = JSONObject().put("type", type).put("description", about)
         val parameters = JSONObject().put("type", "object")
             .put("properties", JSONObject()

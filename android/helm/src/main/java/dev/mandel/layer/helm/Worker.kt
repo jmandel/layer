@@ -133,7 +133,7 @@ class Worker(
 
     /** Whether something is to be read before [id]'s next step. */
     fun wanted(id: String) = wanted(store.run(id))
-    private fun wanted(r: Run?) = r?.queued?.firstOrNull()?.how == How.NEXT
+    private fun wanted(r: Run?) = r?.queued?.any { it.how == How.NEXT } == true
 
     /** Ends the program that's running if the owner has said something. For before each of its steps. */
     fun check(id: String) = synchronized(lock) {
@@ -253,16 +253,31 @@ class Worker(
 
     internal fun scheduledSpec(id: String) = synchronized(lock) { busy[id]?.scheduled }
 
-    /** Claim the chat and append in the same critical section as interactive sends. */
-    internal suspend fun scheduled(id: String, spec: JobSpec, prompt: String): Outcome {
-        val ask = Ask(newId(), prompt, emptyList(), How.NEXT)
-        if (spec.chatId != null) check(store.chat(id) != null) { "The scheduled chat is gone" }
-        val run = synchronized(lock) {
-            check(id !in busy) { "The scheduled chat is busy" }
-            if (spec.chatId == null) store.add(Chat(id, spec.name, model = spec.model, off = spec.off))
-            check(store.open.value[id] != null && read(id, listOf(ask))) { "The scheduled chat is gone" }
-            launchRun(id, emptyList(), spec) { work(id) }
+    /** A check-in may have to wait through several owner runs. Retry admission after each,
+     * joining outside the lock so cancellation never stops someone else's turn. */
+    private suspend fun admit(id: String, spec: JobSpec, prompt: String): Busy? {
+        val context = currentCoroutineContext()
+        while (true) {
+            if (spec.chatId != null && store.chat(id) == null) return null
+            val other = synchronized(lock) {
+                context.ensureActive()
+                val active = busy[id]
+                if (active == null) {
+                    if (spec.chatId == null) store.add(Chat(id, spec.name, model = spec.model, off = spec.off))
+                    val ask = Ask(newId(), prompt, emptyList(), How.NEXT)
+                    if (store.open.value[id] == null || !read(id, listOf(ask))) return null
+                    return launchRun(id, emptyList(), spec) { work(id) }
+                }
+                check(spec.waitHop > 0) { "The scheduled chat is busy" }
+                active.job
+            }
+            other.join()
         }
+    }
+
+    internal suspend fun scheduled(id: String, spec: JobSpec, prompt: String): Outcome {
+        val run = admit(id, spec, prompt) ?: return Outcome(
+            if (spec.waitHop > 0) ResultKind.Stopped else ResultKind.Failed, "The scheduled chat is gone")
         store.sort()
         try {
             run.job.join()
@@ -318,9 +333,13 @@ class Worker(
         synchronized(lock) {
             val left = b.now.map { it.copy(how = How.NEXT) } + store.run(id)?.queued.orEmpty()
             busy.remove(id)
-            // Said as it was ending: the start of another.
-            if (left.isNotEmpty() && read(id, left.take(1))) return start(id, left.drop(1))
-            if (left.size > 1) read(id, left.drop(1))
+            // Messages can arrive during leave(). Start with a Next step even behind a When done.
+            if (left.isNotEmpty()) {
+                val first = left.firstOrNull { it.how == How.NEXT } ?: left.first()
+                val rest = left - first
+                if (read(id, listOf(first))) return start(id, rest)
+                if (rest.isNotEmpty()) read(id, rest)
+            }
             store.end(id)
             unread.hold(id, emptyList())
         }

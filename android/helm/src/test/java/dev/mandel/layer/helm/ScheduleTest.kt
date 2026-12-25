@@ -12,7 +12,40 @@ internal fun reading(iso: String, zone: String = "America/Chicago") =
 internal fun spec(whenJson: String, body: String = """ "js":{"code":"print(42)"} """) =
     JobSpec.parse(JSONObject("""{"name":"Test","when":$whenJson,$body}"""))
 
+internal fun waitSpec(source: String, hop: Int = 1) =
+    JobSpec.wait(source, JSONObject().put("seconds", 120).put("prompt", "check"), ModelChoice(), emptySet(), hop)
+
 class ScheduleTest {
+    @Test fun waitsHaveBoundedDelaysPromptsAndHops() {
+        fun wait(seconds: Any?, prompt: Any? = "check", late: Any? = null) = JobSpec.wait("here",
+            JSONObject().put("seconds", seconds).put("prompt", prompt).put("lateSeconds", late), ModelChoice(), emptySet(), 1)
+        assertEquals(Schedule.Once(0, 5000), wait(5).schedule)
+        assertEquals(Schedule.Once(0, 1800000), wait(1800).schedule)
+        assertEquals(300000L, wait(5).lateMs)
+        assertEquals(1000L, wait(5, late = 1).lateMs)
+        for (s in listOf(null, 4, 1801, 5.1, "5")) assertTrue(runCatching { wait(s) }.isFailure)
+        for (p in listOf(null, true, 42, "  ", "x".repeat(200000))) assertTrue(runCatching { wait(5, p) }.isFailure)
+        for (l in listOf(0, -1, 1.5, "1")) assertTrue(runCatching { wait(5, late = l) }.isFailure)
+        for (hop in 1..5) assertEquals(hop, JobSpec.parse(JSONObject(waitSpec("here", hop).json)).waitHop)
+        for (hop in listOf(0, 6)) assertTrue(runCatching { waitSpec("here", hop) }.isFailure)
+        val legacy = spec("""{"inSeconds":5}""")
+        assertFalse(JSONObject(legacy.json).has("waitHop"))
+        assertEquals(0, JobSpec.parse(JSONObject(legacy.json)).waitHop)
+    }
+
+    @Test fun waitsKeepTheActualChatModelAndDisabledToolsIncludingMemory() {
+        val args = JSONObject("""{"seconds":10,"prompt":"check","chatId":"other","model":{},"off":[],"memory":true,"waitHop":1}""")
+        val model = ModelChoice("Chosen", "account", "model")
+        for (off in listOf(emptySet(), setOf(Tools.Group.LINUX), Tools.Group.entries.toSet())) {
+            val wait = JobSpec.wait("here", args, model, off, 3)
+            assertEquals("here", wait.chatId)
+            assertEquals(model, wait.model)
+            assertEquals(off, wait.off)
+            assertEquals(3, wait.waitHop)
+            assertEquals(wait, JobSpec.parse(JSONObject(wait.json)))
+        }
+    }
+
     private fun next(whenJson: String, now: String) = Instant.ofEpochMilli(spec(whenJson).schedule.next(reading(now))).toString()
 
     @Test fun springGapSkipsTheDay() {

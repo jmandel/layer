@@ -69,6 +69,7 @@ private fun Definition(spec: JobSpec, next: Long?, preview: Boolean = false) {
     var expanded by remember(spec) { mutableStateOf(false) }
     Detail(spec.schedule.label + if (spec.schedule is Schedule.Interval) " · flexible" else " · up to ${spec.lateMs / 1000} s late")
     next?.let { Text("Next · " + localTime(it)) }
+    if (spec.waitHop > 0) Detail("Check-in ${spec.waitHop} of $MAX_WAIT_HOPS")
     val tools = Tools.Group.entries.filter { it !in spec.off }.joinToString { it.label }.ifBlank { "No optional tools" }
     Detail(tools)
     val model = if (spec.code != null) "Script · can ask " else "Ask "
@@ -79,6 +80,23 @@ private fun Definition(spec: JobSpec, next: Long?, preview: Boolean = false) {
     TextButton({ expanded = !expanded }) { Text(if (expanded) "Hide details" else if (spec.code != null) "Show full script" else "Show full prompt") }
     if (expanded) SelectionContainer {
         if (spec.code != null) CodeBox(spec.code) else Text(spec.prompt.orEmpty())
+    }
+}
+
+@Composable
+internal fun WaitCard(plan: Plan) {
+    val jobs = LocalContext.current.jobs
+    val access by jobs.access.collectAsState()
+    Surface(Modifier.fillMaxWidth().padding(vertical = 8.dp), shape = MaterialTheme.shapes.large,
+        color = MaterialTheme.colorScheme.surfaceContainer) {
+        Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
+            Detail("Waiting · checks back at " + localTime(plan.next))
+            if (!access) AlarmAccess()
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FilledTonalButton({ jobs.change { jobs.approve(Proposal("", "runNow", plan)) } }) { Text("Run now") }
+                TextButton({ jobs.change { jobs.cancelWait(plan.source, plan.id) } }) { Text("Cancel") }
+            }
+        }
     }
 }
 

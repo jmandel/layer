@@ -16,6 +16,11 @@ globalThis.console = { log: print, info: print, warn: print, error: print };
 const sleep = s => _nap(Math.round(s * 1000));
 
 const schedule = {
+  wait: (seconds, prompt, more = {}) => {
+    const args = typeof seconds === 'object' ? seconds : {seconds, prompt, lateSeconds: more.lateSeconds};
+    return JSON.parse(_op('schedule', {action: 'wait', seconds: args.seconds, prompt: args.prompt, lateSeconds: args.lateSeconds}));
+  },
+  cancelWait: () => JSON.parse(_op('schedule', {action: 'cancelWait'})),
   add: spec => JSON.parse(_op('schedule', {action: 'add', spec})),
   list: () => JSON.parse(_op('schedule', {action: 'list'})),
   ...Object.fromEntries(['get', 'pause', 'resume', 'remove', 'runNow'].map(action =>
