@@ -11,6 +11,7 @@ import android.content.pm.ServiceInfo
 import android.os.IBinder
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.MainScope
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
@@ -21,19 +22,28 @@ import kotlinx.coroutines.launch
 class RunService : Service() {
     private val scope = MainScope()
     private var following = false
+    private val resuming = MutableStateFlow(false)
     private val awake by lazy { getSystemService(android.os.PowerManager::class.java).newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "helm:run") }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val token = intent?.getStringExtra(TOKEN)
+        val resume = intent?.action == RESUME
+        if (resume) resuming.value = true
         try {
             manager(this)
-            val initial = if (token == null) working() else Notification.Builder(this, WORKING)
-                .setSmallIcon(R.drawable.ic_helm_status).setContentTitle("Starting scheduled job").setOngoing(true).build()
+            val initial = when {
+                token != null -> Notification.Builder(this, WORKING)
+                    .setSmallIcon(R.drawable.ic_helm_status).setContentTitle("Starting scheduled job").setOngoing(true).build()
+                resume -> Notification.Builder(this, WORKING)
+                    .setSmallIcon(R.drawable.ic_helm_status).setContentTitle("Resuming work after update").setOngoing(true).build()
+                else -> working()
+            }
             startForeground(ID, initial, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
             if (!following) awake.acquire(6 * 60 * 60_000L)
         } catch (e: Exception) {
+            if (resume) resuming.value = false
             if (token != null) jobs.scope.launch { jobs.rejected(token, e) } else jobs.failed(e)
             stopSelfResult(startId)
             return START_NOT_STICKY
@@ -47,12 +57,21 @@ class RunService : Service() {
         if (token != null) jobs.foreground.value[token]?.let { task ->
             scope.launch(Dispatchers.IO) { jobs.execute(task) }
         }
+        if (resume) {
+            scope.launch(Dispatchers.IO) {
+                try {
+                    agent.awaitRecovered()
+                } finally {
+                    resuming.value = false
+                }
+            }
+        }
         if (!following) {
             following = true
             scope.launch {
                 while (true) {
                     manager(this@RunService).notify(ID, working())
-                    agent.runs.combine(jobs.foreground) { _, _ -> idle() || shown != text() }.first { it }
+                    combine(agent.runs, jobs.foreground, resuming) { _, _, _ -> idle() || shown != text() }.first { it }
                     delay(if (idle()) 400 else 700)
                     if (idle()) break
                 }
@@ -65,7 +84,7 @@ class RunService : Service() {
         return START_NOT_STICKY
     }
 
-    private fun idle() = jobs.foreground.value.isEmpty() && agent.runs.value.isEmpty()
+    private fun idle() = !resuming.value && jobs.foreground.value.isEmpty() && agent.runs.value.isEmpty()
 
     override fun onDestroy() {
         scope.cancel()
@@ -122,11 +141,17 @@ class RunService : Service() {
         private const val WORKING = "working"
         private const val DONE = "done"
         private const val STOP = "stop"
+        private const val RESUME = "resume"
         private const val CHAT = "chat"
 
         private const val TOKEN = "scheduled"
         private const val HANDOFF = "handoff"
         const val JOB = "job"
+
+        internal fun startResume(ctx: Context, key: String?) {
+            checkNotNull(ctx.startForegroundService(Intent(ctx, RunService::class.java)
+                .setAction(RESUME).putExtra(HANDOFF, key))) { "Run service unavailable" }
+        }
 
         internal fun startJob(ctx: Context, token: String, key: String?) {
             checkNotNull(ctx.startForegroundService(Intent(ctx, RunService::class.java)

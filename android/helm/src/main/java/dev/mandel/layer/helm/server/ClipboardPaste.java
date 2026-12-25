@@ -22,11 +22,20 @@ final class ClipboardPaste {
         return item.getText() != null && item.getIntent() == null && item.getUri() == null;
     }
 
-    private static boolean ours(ClipData clip, String mark, String text, String html) {
-        if (!simple(clip)) return false;
+    private static String mismatch(ClipData clip, String mark, String text, String html) {
+        if (clip == null) return "null clip";
+        if (clip.getItemCount() != 1) return "itemCount=" + clip.getItemCount();
+        ClipData.Item item = clip.getItemAt(0);
+        if (item.getText() == null || item.getIntent() != null || item.getUri() != null) return "non-text clip";
         PersistableBundle extras = clip.getDescription().getExtras();
-        return extras != null && mark.equals(extras.getString(MARK))
-            && text.contentEquals(clip.getItemAt(0).getText()) && java.util.Objects.equals(html, clip.getItemAt(0).getHtmlText());
+        if (extras == null || !mark.equals(extras.getString(MARK))) return "marker lost";
+        if (!text.contentEquals(item.getText())) return "text mismatch";
+        if (!java.util.Objects.equals(html, item.getHtmlText())) return "html mismatch";
+        return null;
+    }
+
+    private static boolean ours(ClipData clip, String mark, String text, String html) {
+        return mismatch(clip, mark, text, html) == null;
     }
 
     static synchronized String run(Port port, String text, String html) {
@@ -42,7 +51,8 @@ final class ClipboardPaste {
             extras.putString(MARK, mark);
             temp.getDescription().setExtras(extras);
             port.write(temp);
-            if (!ours(port.read(), mark, text, html)) return "error: couldn't confirm the temporary clip";
+            String why = mismatch(port.read(), mark, text, html);
+            if (why != null) return "error: couldn't confirm the temporary clip (" + why + ")";
             if (!port.paste()) return "error: the field didn't take paste";
             port.waitForReader();
             return "ok";

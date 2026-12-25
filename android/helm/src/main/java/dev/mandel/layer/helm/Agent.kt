@@ -133,6 +133,10 @@ class Agent(private val app: Context) {
 
     val drafts = Drafts(File(app.filesDir, "drafts.json"), scope, gone = { !chats.db.unsure && store.absent(it) }, delete = ::discard)
     private val unread = Unread(File(app.filesDir, "unread.json"))
+    private val activeRuns = ActiveRuns(File(app.filesDir, ActiveRuns.FILE_NAME))
+    private val appUpdateTime = runCatching {
+        app.packageManager.getPackageInfo(app.packageName, 0).lastUpdateTime
+    }.getOrDefault(0L)
     private val history = History(chats, sees = { (it.accountId to it.modelId) !in blind }, linux = { linux.ready })
     private val compactor = Compactor(store, history, limit = { limits[it.accountId to it.modelId] }, told = ::told).apply {
         measure = { if (Log.isLoggable("HelmCompaction", Log.DEBUG)) Log.d("HelmCompaction", it.toString()) }
@@ -142,12 +146,32 @@ class Agent(private val app: Context) {
             RunService.finished(app, chat(id))
             syncNow()
         }
-    })
+    }, active = activeRuns, appUpdateTime = appUpdateTime)
 
     private val sync: Sync = Sync(app, chats, store, skills, idle = { id, f -> worker.idle(id, go = false, f) }, drop = ::remove)
 
     /** Every chat is in the list. Until then, one that isn't may only be yet to come. */
     private val ready = CompletableDeferred<Unit>()
+    /** Startup recovery (including auto-resuming update-interrupted runs) has completed. */
+    private val recovered = CompletableDeferred<Unit>()
+    @Volatile private var packageReplaced = false
+
+    internal suspend fun awaitRecovered() = recovered.await()
+
+    internal fun notePackageReplaced() {
+        packageReplaced = true
+    }
+
+    private fun wasKilledByPackageUpdate(): Boolean {
+        if (packageReplaced) return true
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return false
+        return runCatching {
+            val am = app.getSystemService(android.app.ActivityManager::class.java) ?: return false
+            am.getHistoricalProcessExitReasons(app.packageName, 0, 5)
+                .firstOrNull { it.processName == app.packageName }
+                ?.reason == android.app.ApplicationExitInfo.REASON_PACKAGE_UPDATED
+        }.getOrDefault(false)
+    }
 
     init {
         scope.launch {
@@ -173,7 +197,8 @@ class Agent(private val app: Context) {
                 else -> "${news.size} old chats couldn't be read. Their files are kept."
             }
             chats.sweep(waiting)
-            worker.recover()
+            worker.recover(resumeActive = wasKilledByPackageUpdate())
+            recovered.complete(Unit)
             if (chats.db.aside.isNotEmpty()) drafts.rescue(store::absent)
             drafts.prune()
         }
@@ -370,6 +395,7 @@ class Agent(private val app: Context) {
         if (linux.used(id)) scope.launch { linux.drop(id) }
         runCatching { app.jobs.chatDeleted(id) }.onFailure(app.jobs::failed)
         unread.forget(id)
+        activeRuns.clear(id)
         // One that hasn't been brought over yet may share them.
         scope.launch { ready.await(); chats.delete(files) }
     }

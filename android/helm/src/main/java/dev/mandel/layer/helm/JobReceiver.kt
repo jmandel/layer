@@ -5,9 +5,10 @@ import android.content.Context
 import android.content.Intent
 import android.os.PowerManager
 import kotlinx.coroutines.launch
+import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 
-/** Repair broadcasts never run work themselves. Only an explicit alarm can carry a slot. */
+/** Repair broadcasts never run scheduled jobs themselves; on app update they also prompt RunService to resume interrupted owner chats. */
 class JobReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val app = context.applicationContext
@@ -17,9 +18,28 @@ class JobReceiver : BroadcastReceiver() {
                 setReferenceCounted(false)
                 acquire(10_000)
             }
+        // On package replacement, start RunService promptly inside the broadcast FGS exemption
+        // if any owner chat was mid-run when the update killed Helm.
+        var resumeHandedOff = false
+        if (intent.action == Intent.ACTION_MY_PACKAGE_REPLACED) {
+            app.agent.notePackageReplaced()
+            if (ActiveRuns.hasPending(File(app.filesDir, ActiveRuns.FILE_NAME))) {
+                val key = newId()
+                locks.entries.removeIf { !it.value.isHeld }
+                locks[key] = wake
+                resumeHandedOff = runCatching {
+                    RunService.startResume(app, key)
+                    true
+                }.getOrElse {
+                    locks.remove(key, wake)
+                    alarms.failed(it)
+                    false
+                }
+            }
+        }
         val pending = goAsync()
         alarms.scope.launch {
-            var handedOff = false
+            var handedOff = resumeHandedOff
             try {
                 if (intent.action == JobAlarms.FIRE) {
                     val uri = requireNotNull(intent.data)

@@ -58,6 +58,8 @@ class Worker(
     private val delete: (Attached) -> Unit,
     private val began: () -> Unit = {},
     private val ended: (String) -> Unit = {},
+    private val active: ActiveRuns? = null,
+    private val appUpdateTime: Long = 0L,
 ) {
     /** Held for anything that decides who reads a message: it's always in one place, and a run can't end unaware of one. */
     private val lock = Any()
@@ -193,14 +195,78 @@ class Worker(
         queue(id) { emptyList() }
     }
 
-    /** What waited when Helm was killed goes to the drafts, but for what had been read by then or had got there. If its chat isn't there or can't be read, that's Home's. */
-    fun recover() {
+    /**
+     * Recovers state after Helm restarts.
+     * When [resumeActive] is true (e.g. after an app update killed Helm mid-run), any eligible
+     * owner run recorded in [active] is reconciled (marking interrupted tool steps honestly so
+     * they aren't blindly replayed, keeping its queued messages) and automatically resumed.
+     * Unmatched messages for non-resumed chats go back to the owner's drafts.
+     */
+    fun recover(resumeActive: Boolean = false, nowMs: Long = System.currentTimeMillis()) {
+        val pendingRuns = active?.left.orEmpty()
+        val resumed = HashSet<String>()
+        if (resumeActive && pendingRuns.isNotEmpty()) {
+            for ((id, run) in pendingRuns) {
+                if (!ActiveRuns.eligible(run, nowMs, appUpdateTime)) continue
+                val c = store.chat(id) ?: continue
+                val leftAsks = unread.left[id].orEmpty().filter { c.entry(it.id) == null }
+                val reconciled = reconcileInterruptedTools(id, c)
+                val leaf = reconciled.path.lastOrNull()
+                val needsWork = leftAsks.isNotEmpty() || when (leaf?.kind) {
+                    Entry.Kind.OWNER, Entry.Kind.TOOL -> true
+                    else -> false
+                }
+                if (!needsWork) continue
+                val nextCount = if (appUpdateTime > 0L && run.appUpdateTime > 0L && run.appUpdateTime != appUpdateTime) 0 else run.resumeCount + 1
+                synchronized(lock) {
+                    if (id in busy) return@synchronized
+                    val queued = if (leaf?.kind == null || leaf.kind == Entry.Kind.SAY || leaf.kind == Entry.Kind.PROBLEM) {
+                        val first = leftAsks.firstOrNull { it.how == How.NOW }
+                            ?: leftAsks.firstOrNull { it.how == How.NEXT }
+                            ?: leftAsks.first()
+                        if (!read(id, listOf(first))) return@synchronized
+                        leftAsks - first
+                    } else {
+                        leftAsks
+                    }
+                    launchRun(id, queued, null, resumeCount = nextCount) { work(id) }
+                    resumed += id
+                }
+            }
+        }
         for ((id, asks) in unread.left) {
+            if (id in resumed) continue
             val c = store.chat(id)
             for (a in asks) if (c?.entry(a.id) == null && !drafts.has(a.id)) drafts.add(if (c == null) null else id, a.text, a.files, a.id)
         }
         drafts.save()
         unread.recovered()
+        active?.consumed()
+    }
+
+    /**
+     * If Helm was killed after saving tool calls in a turn and before all of them finished,
+     * `ChatDb` reads unfinished `FORMING`/`RUNNING` calls back as `FAILED` with empty output.
+     * Mark them `STOPPED` with an honest update-interruption result so the model can inspect state
+     * and continue without blindly replaying side-effecting steps.
+     */
+    private fun reconcileInterruptedTools(id: String, chat: Chat): Chat {
+        val last = chat.path.lastOrNull() ?: return chat
+        if (last.kind != Entry.Kind.TOOL || last.turn.isEmpty()) return chat
+        val turnTools = chat.path.filter { it.turn == last.turn && it.kind == Entry.Kind.TOOL }
+        val unfinished = turnTools.filter { it.tool != null && it.tool.state == ToolRun.State.FAILED && it.tool.output.isEmpty() }
+        if (unfinished.isEmpty()) return chat
+        store.edit(id, save = true) { c ->
+            unfinished.foldIndexed(c) { idx, acc, entry ->
+                val msg = if (idx == 0) {
+                    "Stopped here: Helm was updated while this step was running. Earlier actions may have taken effect; check current state before retrying."
+                } else {
+                    "Skipped: Helm was updated before this step started."
+                }
+                acc.update(entry.id) { e -> e.copy(tool = e.tool?.copy(output = msg, state = ToolRun.State.STOPPED)) }
+            }
+        }
+        return store.chat(id) ?: chat
     }
 
     /** The owner asks something again in other words, as [e]. */
@@ -225,6 +291,7 @@ class Worker(
     fun stop(id: String): Unit = synchronized(lock) {
         val b = busy[id] ?: return
         b.stopped = true
+        active?.clear(id)
         giveBack(id, b)
         b.job.cancel()
         kill(id, b, b.turn?.job)
@@ -294,14 +361,22 @@ class Worker(
 
     /** [doing] stands in for a model of Helm's own. Only for a chat nothing is working in. */
     fun start(id: String, queued: List<Ask> = emptyList(), doing: suspend () -> Unit = { work(id) }): Unit = synchronized(lock) {
-        launchRun(id, queued, null, doing)
+        launchRun(id, queued, null, doing = doing)
     }
 
     @OptIn(ExperimentalCoroutinesApi::class)
-    private fun launchRun(id: String, queued: List<Ask>, spec: JobSpec?, doing: suspend () -> Unit): Busy {
+    private fun launchRun(
+        id: String,
+        queued: List<Ask>,
+        spec: JobSpec?,
+        resumeCount: Int = 0,
+        doing: suspend () -> Unit,
+    ): Busy {
         val b = Busy(spec)
         busy[id] = b
-        store.begin(Run(id, System.currentTimeMillis(), "Thinking", queued = queued))
+        val startedAt = System.currentTimeMillis()
+        store.begin(Run(id, startedAt, "Thinking", queued = queued))
+        if (spec == null) active?.mark(id, startedAt, appUpdateTime, resumeCount)
         keep(id)
         if (spec == null) began()
         // Even one stopped at once has to run its ending.
@@ -345,6 +420,7 @@ class Worker(
             }
             store.end(id)
             unread.hold(id, emptyList())
+            if (b.scheduled == null) active?.clear(id)
         }
         if (b.scheduled == null) ended(id)
     }
@@ -463,6 +539,7 @@ class Worker(
             var carry: String? = null
             var name = (scheduled?.scheduled?.model ?: before.model).label
             var failure: InferenceEvent.Failed? = null
+            var remoteCancelled = false
 
             fun say(kind: Entry.Kind, text: String) {
                 val at = talking
@@ -501,13 +578,16 @@ class Worker(
                     is InferenceEvent.Completed -> store.edit(id, save = false) {
                         it.copy(spent = it.spent + (ev.usage.costMicrosUsd ?: 0), tokensIn = it.tokensIn + (ev.usage.inputTokens ?: 0), tokensOut = it.tokensOut + (ev.usage.outputTokens ?: 0))
                     }
-                    is InferenceEvent.Progress, InferenceEvent.Cancelled -> {}
+                    is InferenceEvent.Progress -> {}
+                    is InferenceEvent.Cancelled -> remoteCancelled = true
                 }
             }
             // A stream that was cut off can end without saying so. From here to its calls nothing can cut in.
             currentCoroutineContext().ensureActive()
 
-            val f = failure
+            val f = failure ?: if (remoteCancelled) {
+                InferenceEvent.Failed(dev.mandel.layer.client.inference.InferenceError(InferenceErrorCode.INTERRUPTED, "Inference was interrupted."))
+            } else null
             if (f == null) {
                 val made = store.chat(id)?.path.orEmpty().filter { it.turn == t.id }
                 if (made.isEmpty()) throw IllegalStateException("$name sent an empty answer.")
