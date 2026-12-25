@@ -888,7 +888,7 @@ private fun ChatPane(
                                         Entry.Kind.THINKING -> Thought(e.text, live = run != null && next == null)
                                         Entry.Kind.SAY -> SelectionContainer { Markdown(e.text, host.copy, Modifier.padding(vertical = 8.dp).widthIn(max = 600.dp)) }
                                         Entry.Kind.COMPACTION -> CompactionRow(e, path, i)
-                                        Entry.Kind.TOOL -> if (e.tool?.name != Compactor.NAME) ToolRow(agent, e, e.id == current, onView)
+                                        Entry.Kind.TOOL -> if (e.tool?.name != Compactor.NAME) ToolRow(agent, e, e.id == current, run?.takeIf { e.id == current }?.statusAt, onView)
                                         Entry.Kind.PROBLEM -> if (e.text == Agent.STOPPED) {
                                             // The step that was cut off already says so.
                                             if (path.getOrNull(i - 1)?.tool?.state != ToolRun.State.STOPPED) StepLine(R.drawable.ic_helm_stop, "You stopped it", Tone.PAST)
@@ -915,15 +915,16 @@ private fun ChatPane(
                             items(approvals, key = { it.token }) { JobCard(it) }
                             if (wait != null) item(wait.id) { WaitCard(wait) }
                             item("now") {
-                                if (run != null) Column(Modifier.padding(vertical = 4.dp).semantics { liveRegion = LiveRegionMode.Polite }) {
+                                if (run != null) Column(Modifier.padding(vertical = 4.dp)) {
                                     val last = path.lastOrNull()
-                                    // Say what's going on only when nothing above is visibly moving.
+                                    // Say what's going on only when nothing above in the current turn is visibly moving.
                                     val moving = last?.tool?.let { it.name != Compactor.NAME && (it.state == ToolRun.State.FORMING || it.state == ToolRun.State.RUNNING) } == true ||
-                                        (last?.kind == Entry.Kind.SAY && run.status == "Answering") || (last?.kind == Entry.Kind.THINKING)
-                                    if (!moving && !interrupting) StepLine(R.drawable.ic_helm_now, run.status, Tone.NOW)
+                                        (last?.kind == Entry.Kind.SAY && run.status == "Answering") ||
+                                        (last?.kind == Entry.Kind.THINKING && last.turn == run.turnId && run.status == "Thinking")
+                                    if (!moving && !interrupting) LivePhaseLine(run.chatId, run.status, run.statusAt)
                                     if (showLive && run.screen != null) Miniature(run.screen, run.shape, Modifier.padding(top = 12.dp).width(168.dp), onGrow)
                                     // A gesture under way finishes first, so an interruption can take some seconds. Last, where it's sure to show.
-                                    if (interrupting) StepLine(R.drawable.ic_helm_now, run.status, Tone.NOW)
+                                    if (interrupting) LivePhaseLine(run.chatId, run.status, run.statusAt)
                                 } else if (showLive) LeftBehind(host, chat)
                             }
                         }
@@ -1155,16 +1156,18 @@ private fun CompactionRow(e: Entry, path: List<Entry>, index: Int) {
 
 /** One tool call: what it's for, the code as it's written, its output as it comes, and all of it on a tap. */
 @Composable
-private fun ToolRow(agent: Agent, e: Entry, current: Boolean, onView: (Viewing) -> Unit) {
+private fun ToolRow(agent: Agent, e: Entry, current: Boolean, phaseAt: Long?, onView: (Viewing) -> Unit) {
     val t = e.tool ?: return
     var open by rememberSaveable(e.id) { mutableStateOf(false) }
     val body = remember(t.args) { Tools.body(t) }
     val busy = t.state == ToolRun.State.FORMING || t.state == ToolRun.State.RUNNING
+    val elapsed = if (current && busy && phaseAt != null) rememberElapsedLabel(e.id, phaseAt) else null
     val scheme = MaterialTheme.colorScheme
     val icon = if ("ui." in body) R.drawable.ic_helm_app else if ("guide(" in body || "learn(" in body || "note(" in body) R.drawable.ic_helm_guide else R.drawable.ic_helm_shell
     Column(Modifier.fillMaxWidth().clickable { open = !open }) {
         StepLine(
-            if (t.state == ToolRun.State.STOPPED) R.drawable.ic_helm_stop else icon, remember(t.args) { Tools.title(t) },
+            if (t.state == ToolRun.State.STOPPED) R.drawable.ic_helm_stop else icon,
+            remember(t.args) { Tools.title(t) },
             when { t.state == ToolRun.State.FAILED -> Tone.FAILED; current || t.state == ToolRun.State.RUNNING -> Tone.NOW; else -> Tone.PAST },
             note = when {
                 t.state == ToolRun.State.FAILED -> t.output.removePrefix("error: ").lineSequence().firstOrNull()?.take(120) ?: "Didn't finish"
@@ -1173,6 +1176,7 @@ private fun ToolRow(agent: Agent, e: Entry, current: Boolean, onView: (Viewing) 
                 else -> t.output.lineSequence().firstOrNull { it.isNotBlank() }?.trim()?.takeIf { !it.startsWith("Your screen") && !it.startsWith("(") }?.take(120)
             },
             quoted = t.state != ToolRun.State.STOPPED,
+            trailing = elapsed,
         )
         val pad = Modifier.padding(start = 30.dp, bottom = 8.dp)
         if (open) {
@@ -1217,7 +1221,44 @@ private fun Hairline(modifier: Modifier) = androidx.compose.material3.LinearProg
 private enum class Tone { NOW, PAST, FAILED }
 
 @Composable
-private fun StepLine(icon: Int, text: String, tone: Tone, note: String? = null, quoted: Boolean = true) = Row(
+private fun rememberElapsedLabel(key: Any, sinceMs: Long): String? {
+    var secs by remember(key, sinceMs) { mutableStateOf(((android.os.SystemClock.elapsedRealtime() - sinceMs) / 1000L).coerceAtLeast(0L)) }
+    LaunchedEffect(key, sinceMs) {
+        while (true) {
+            secs = ((android.os.SystemClock.elapsedRealtime() - sinceMs) / 1000L).coerceAtLeast(0L)
+            kotlinx.coroutines.delay(1_000L)
+        }
+    }
+    if (secs < 5L) return null
+    val m = secs / 60L
+    val s = secs % 60L
+    return if (m > 0L) "${m}m ${s.toString().padStart(2, '0')}s" else "${s}s"
+}
+
+@Composable
+private fun LivePhaseLine(chatId: String, status: String, statusAt: Long) {
+    val elapsed = rememberElapsedLabel(chatId, statusAt)
+    Row(Modifier.fillMaxWidth().heightIn(min = 40.dp).padding(vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+        val scheme = MaterialTheme.colorScheme
+        Icon(painterResource(R.drawable.ic_helm_now), null, Modifier.padding(top = 1.dp).size(18.dp), tint = scheme.primary)
+        Text(
+            status,
+            Modifier.weight(1f).semantics { liveRegion = LiveRegionMode.Polite },
+            style = MaterialTheme.typography.bodyMedium,
+            fontWeight = FontWeight.Medium,
+            color = scheme.onSurface,
+        )
+        if (elapsed != null) Text(
+            elapsed,
+            style = MaterialTheme.typography.labelSmall,
+            fontFamily = FontFamily.Monospace,
+            color = scheme.onSurfaceVariant,
+        )
+    }
+}
+
+@Composable
+private fun StepLine(icon: Int, text: String, tone: Tone, note: String? = null, quoted: Boolean = true, trailing: String? = null) = Row(
     Modifier.fillMaxWidth().heightIn(min = 40.dp).padding(vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(12.dp),
 ) {
     val scheme = MaterialTheme.colorScheme
@@ -1226,10 +1267,15 @@ private fun StepLine(icon: Int, text: String, tone: Tone, note: String? = null, 
         tint = when (tone) { Tone.NOW -> scheme.primary; Tone.PAST -> scheme.onSurfaceVariant; Tone.FAILED -> scheme.error },
     )
     Column(Modifier.weight(1f)) {
-        Text(
-            text, style = MaterialTheme.typography.bodyMedium, fontWeight = if (tone == Tone.NOW) FontWeight.Medium else null,
-            color = if (tone == Tone.NOW) scheme.onSurface else scheme.onSurfaceVariant,
-        )
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(
+                text, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium, fontWeight = if (tone == Tone.NOW) FontWeight.Medium else null,
+                color = if (tone == Tone.NOW) scheme.onSurface else scheme.onSurfaceVariant,
+            )
+            if (trailing != null) Text(
+                trailing, style = MaterialTheme.typography.labelSmall, fontFamily = FontFamily.Monospace, color = scheme.onSurfaceVariant,
+            )
+        }
         if (note != null) Text(
             note, style = MaterialTheme.typography.bodySmall, fontFamily = if (tone == Tone.FAILED || !quoted) null else FontFamily.Monospace,
             color = if (tone == Tone.FAILED) scheme.error else scheme.onSurfaceVariant, maxLines = if (tone == Tone.FAILED) 3 else 1, overflow = TextOverflow.Ellipsis,

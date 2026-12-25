@@ -64,8 +64,12 @@ class ActiveRuns(private val file: File) {
                 file.delete()
                 tmp.delete()
             } else {
-                tmp.writeText(o.toString())
-                tmp.renameTo(file)
+                val json = o.toString()
+                tmp.writeText(json)
+                if (!tmp.renameTo(file)) {
+                    file.writeText(json)
+                    tmp.delete()
+                }
             }
         }
     }
@@ -74,17 +78,18 @@ class ActiveRuns(private val file: File) {
         const val FILE_NAME = "active_runs.json"
         /** Ignore active-run markers older than 6 hours (e.g. phone was off for days). */
         const val STALE_MS = 6 * 60 * 60_000L
-        /** At most one automatic resume on the same build update timestamp (prevents crash-loops). */
-        const val MAX_SAME_BUILD_RESUMES = 1
+        /** At most two automatic resumes per original run (prevents crash-loops across restarts or repeated updates). */
+        const val MAX_RESUMES = 2
 
         fun hasPending(file: File): Boolean = read(file).isNotEmpty()
 
         fun eligible(run: ActiveRun, nowMs: Long, currentUpdateTime: Long): Boolean {
             if (nowMs - run.startedAt > STALE_MS) return false
+            if (run.resumeCount >= MAX_RESUMES) return false
             return if (currentUpdateTime > 0L && run.appUpdateTime > 0L && run.appUpdateTime != currentUpdateTime) {
                 true
             } else {
-                run.resumeCount < MAX_SAME_BUILD_RESUMES
+                run.resumeCount < 1
             }
         }
 

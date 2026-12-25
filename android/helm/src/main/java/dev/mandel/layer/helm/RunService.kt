@@ -17,6 +17,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 /** Keeps Helm alive while it works, and shows what it's doing. */
 class RunService : Service() {
@@ -60,7 +61,7 @@ class RunService : Service() {
         if (resume) {
             scope.launch(Dispatchers.IO) {
                 try {
-                    agent.awaitRecovered()
+                    withTimeoutOrNull(15_000) { runCatching { agent.awaitRecovered() } }
                 } finally {
                     resuming.value = false
                 }

@@ -1,6 +1,7 @@
 package dev.mandel.layer.helm
 
 import android.content.ContextWrapper
+import dev.mandel.layer.client.inference.FinishReason
 import dev.mandel.layer.client.inference.InferenceEvent
 import dev.mandel.layer.client.inference.ToolUse
 import dev.mandel.layer.client.inference.Usage
@@ -152,7 +153,8 @@ class ActiveRunsTest {
             old.store.add(Chat(id, "Doc"))
         }
         assertTrue(inTool.await(5, TimeUnit.SECONDS))
-        old.flush()
+        // Deliberately DO NOT call old.flush() here: Worker.answer must have flushed finalized
+        // tool calls to SQLite BEFORE dispatching JS, so SIGKILL mid-tool still sees them on disk.
 
         // Simulate SIGKILL while tool c1 is running and c2 is still FORMING:
         // close DB first while c1 is blocked on `holdTool` so nothing else commits.
@@ -170,7 +172,7 @@ class ActiveRunsTest {
             assertEquals(ToolRun.State.STOPPED, tools[0].tool!!.state)
             assertTrue(tools[0].tool!!.output.contains("Helm was updated"))
             assertEquals(ToolRun.State.STOPPED, tools[1].tool!!.state)
-            assertTrue(tools[1].tool!!.output.contains("Skipped"))
+            assertTrue(tools[1].tool!!.output.contains("Helm was updated"))
             assertEquals("Checked state and finished", fresh.store.chat(id)!!.path.last().text)
         } finally {
             old.scope.coroutineContext.job.cancel()
@@ -244,5 +246,138 @@ class ActiveRunsTest {
         inst.flush()
         assertEquals(2, inst.asks.get())
         assertEquals("recovered after cancel", inst.store.chat(id)!!.path.last().text)
+    }
+
+    @Test
+    fun guestSessionIsNotRecordedOrResumedAsOwnerChat() = runBlocking {
+        val root = folder()
+        val id = "chat-guest"
+        val entered = CountDownLatch(1)
+        val hold = CountDownLatch(1)
+        val old = Instance(root, updateTime = 1_000L)
+        old.store.add(Chat(id, "Guest"))
+        old.store.edit(id) { it.with(Entry(parent = null, kind = Entry.Kind.OWNER, text = "Guest task")) }
+        old.worker.start(id, resumable = false) {
+            entered.countDown()
+            hold.await(5, TimeUnit.SECONDS)
+        }
+        assertTrue(entered.await(5, TimeUnit.SECONDS))
+        old.flush()
+        assertFalse(ActiveRuns.hasPending(File(root, ActiveRuns.FILE_NAME)))
+        old.chats.db.close()
+        try {
+            val fresh = Instance(root, updateTime = 2_000L, resumeActive = true)
+            assertEquals(0, fresh.asks.get())
+        } finally {
+            old.scope.coroutineContext.job.cancel()
+            hold.countDown()
+        }
+    }
+
+    @Test
+    fun recoveredNowNextAfterOrderingRunsUrgentAskFirst() = runBlocking {
+        val root = folder()
+        val id = "chat-queue-order"
+        val entered = CountDownLatch(1)
+        val block = CountDownLatch(1)
+        val old = Instance(root, updateTime = 1_000L, model = {
+            flow {
+                entered.countDown()
+                block.await(5, TimeUnit.SECONDS)
+            }
+        })
+        old.worker.say(id, Ask("a1", "Initial request", emptyList(), How.NEXT), "", null) {
+            old.store.add(Chat(id, "Queue"))
+        }
+        assertTrue(entered.await(5, TimeUnit.SECONDS))
+        old.worker.say(id, Ask("a-after", "After done", emptyList(), How.AFTER), "", null) {}
+        old.worker.say(id, Ask("a-next", "Next step", emptyList(), How.NEXT), "", null) {}
+        old.worker.say(id, Ask("a-now", "Urgent stop", emptyList(), How.NOW), "", null) {}
+        old.flush()
+        old.chats.db.close()
+        try {
+            val seenOwnersPerAsk = ArrayList<List<String>>()
+            lateinit var fresh: Instance
+            fresh = Instance(root, updateTime = 2_000L, resumeActive = true, model = { n ->
+                seenOwnersPerAsk += fresh.store.chat(id)!!.path.filter { it.kind == Entry.Kind.OWNER }.map { it.text }
+                says("reply $n")
+            })
+            fresh.worker.join(id)
+            fresh.flush()
+
+            assertEquals(2, fresh.asks.get())
+            // On the first resumed model call, NOW was prioritized ahead of NEXT, while AFTER waited.
+            assertEquals(listOf("Initial request", "Urgent stop", "Next step"), seenOwnersPerAsk[0])
+            assertEquals(listOf("Initial request", "Urgent stop", "Next step", "After done"), seenOwnersPerAsk[1])
+        } finally {
+            old.scope.coroutineContext.job.cancel()
+            block.countDown()
+        }
+    }
+
+    @Test
+    fun incompleteSiblingAndEofRetryAndRunFinalToolOnce() = runBlocking {
+        val root = folder()
+        val id = "chat-incomplete"
+        val inst = Instance(
+            root,
+            updateTime = 1_000L,
+            model = { n ->
+                when (n) {
+                    // Valid sibling + delta-only incomplete sibling must NOT execute either tool.
+                    1 -> flow {
+                        emit(InferenceEvent.ToolCall(ToolUse("c1", "js", """{"code":"1"}""")))
+                        emit(InferenceEvent.ToolDelta("c2", "js", """{"code":"""))
+                        emit(InferenceEvent.Completed(Usage(5, 5)))
+                    }
+                    // Unexpected EOF without Completed must retry, not accept partial words/calls.
+                    2 -> flow {
+                        emit(InferenceEvent.ToolCall(ToolUse("c1", "js", """{"code":"1"}""")))
+                    }
+                    3 -> flow {
+                        emit(InferenceEvent.ToolCall(ToolUse("c1", "js", """{"code":"final"}""")))
+                        emit(InferenceEvent.Completed(Usage(5, 5)))
+                    }
+                    else -> says("all good")
+                }
+            },
+            tool = { "ok" },
+        )
+        inst.worker.say(id, Ask("a1", "Run once", emptyList(), How.NEXT), "", null) {
+            inst.store.add(Chat(id, "Incomplete"))
+        }
+        inst.worker.join(id)
+        inst.flush()
+
+        assertEquals(4, inst.asks.get())
+        assertEquals(listOf("""{"code":"final"}"""), inst.toolsRun)
+        assertEquals("all good", inst.store.chat(id)!!.path.last().text)
+    }
+
+    @Test
+    fun finishReasonLengthWithToolCallFailsCleanlyWithoutExecuting() = runBlocking {
+        val root = folder()
+        val id = "chat-length"
+        val inst = Instance(
+            root,
+            updateTime = 1_000L,
+            model = {
+                flow {
+                    emit(InferenceEvent.ToolCall(ToolUse("c1", "js", """{"code":"truncated"}""")))
+                    emit(InferenceEvent.Completed(Usage(5, 5), FinishReason.LENGTH))
+                }
+            },
+        )
+        inst.worker.say(id, Ask("a1", "Big step", emptyList(), How.NEXT), "", null) {
+            inst.store.add(Chat(id, "Length"))
+        }
+        inst.worker.join(id)
+        inst.flush()
+
+        assertEquals(1, inst.asks.get())
+        assertTrue(inst.toolsRun.isEmpty())
+        val last = inst.store.chat(id)!!.path.last()
+        assertEquals(Entry.Kind.PROBLEM, last.kind)
+        assertTrue(last.text.contains("output limit"))
     }
 }

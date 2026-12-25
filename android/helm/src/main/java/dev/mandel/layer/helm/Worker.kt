@@ -1,5 +1,7 @@
 package dev.mandel.layer.helm
 
+import dev.mandel.layer.client.inference.FinishReason
+import dev.mandel.layer.client.inference.InferenceError
 import dev.mandel.layer.client.inference.InferenceErrorCode
 import dev.mandel.layer.client.inference.InferenceEvent
 import dev.mandel.layer.client.inference.ToolUse
@@ -67,7 +69,7 @@ class Worker(
 
     init { store.wrote = unread::saved }
 
-    private class Busy(val scheduled: JobSpec? = null) {
+    private class Busy(val scheduled: JobSpec? = null, val resumable: Boolean = true) {
         var remaining = scheduled?.maxSteps
         var outcome: Outcome? = null
         lateinit var job: Job
@@ -208,28 +210,37 @@ class Worker(
         if (resumeActive && pendingRuns.isNotEmpty()) {
             for ((id, run) in pendingRuns) {
                 if (!ActiveRuns.eligible(run, nowMs, appUpdateTime)) continue
-                val c = store.chat(id) ?: continue
-                val leftAsks = unread.left[id].orEmpty().filter { c.entry(it.id) == null }
-                val reconciled = reconcileInterruptedTools(id, c)
-                val leaf = reconciled.path.lastOrNull()
-                val needsWork = leftAsks.isNotEmpty() || when (leaf?.kind) {
-                    Entry.Kind.OWNER, Entry.Kind.TOOL -> true
-                    else -> false
-                }
-                if (!needsWork) continue
-                val nextCount = if (appUpdateTime > 0L && run.appUpdateTime > 0L && run.appUpdateTime != appUpdateTime) 0 else run.resumeCount + 1
                 synchronized(lock) {
                     if (id in busy) return@synchronized
-                    val queued = if (leaf?.kind == null || leaf.kind == Entry.Kind.SAY || leaf.kind == Entry.Kind.PROBLEM) {
-                        val first = leftAsks.firstOrNull { it.how == How.NOW }
-                            ?: leftAsks.firstOrNull { it.how == How.NEXT }
-                            ?: leftAsks.first()
-                        if (!read(id, listOf(first))) return@synchronized
-                        leftAsks - first
-                    } else {
-                        leftAsks
+                    val c = store.chat(id) ?: return@synchronized
+                    val rawAsks = unread.left[id].orEmpty().filter { c.entry(it.id) == null && !drafts.has(it.id) }
+                    // Normalize NOW ahead of NEXT so urgent instructions always run before the next turn,
+                    // keeping NEXT in order and AFTER one-at-a-time on completion.
+                    val orderedAsks = rawAsks.filter { it.how == How.NOW }.map { it.copy(how = How.NEXT) } +
+                        rawAsks.filter { it.how == How.NEXT } +
+                        rawAsks.filter { it.how == How.AFTER }
+                    val reconciled = reconcileInterruptedTools(id, c)
+                    val leaf = reconciled.path.lastOrNull() ?: return@synchronized
+                    val needsWork = orderedAsks.isNotEmpty() || when (leaf.kind) {
+                        Entry.Kind.OWNER, Entry.Kind.TOOL -> true
+                        else -> false
                     }
-                    launchRun(id, queued, null, resumeCount = nextCount) { work(id) }
+                    if (!needsWork) return@synchronized
+                    val queued = if (leaf.kind == Entry.Kind.SAY || leaf.kind == Entry.Kind.PROBLEM) {
+                        val first = orderedAsks.first()
+                        if (!read(id, listOf(first))) return@synchronized
+                        orderedAsks.drop(1)
+                    } else {
+                        orderedAsks
+                    }
+                    launchRun(
+                        id,
+                        queued,
+                        null,
+                        resumable = true,
+                        startedAt = run.startedAt.takeIf { it > 0L } ?: nowMs,
+                        resumeCount = run.resumeCount + 1,
+                    ) { work(id) }
                     resumed += id
                 }
             }
@@ -247,8 +258,8 @@ class Worker(
     /**
      * If Helm was killed after saving tool calls in a turn and before all of them finished,
      * `ChatDb` reads unfinished `FORMING`/`RUNNING` calls back as `FAILED` with empty output.
-     * Mark them `STOPPED` with an honest update-interruption result so the model can inspect state
-     * and continue without blindly replaying side-effecting steps.
+     * Mark them `STOPPED` conservatively so the model inspects state rather than blindly replaying
+     * side-effecting steps.
      */
     private fun reconcileInterruptedTools(id: String, chat: Chat): Chat {
         val last = chat.path.lastOrNull() ?: return chat
@@ -257,15 +268,12 @@ class Worker(
         val unfinished = turnTools.filter { it.tool != null && it.tool.state == ToolRun.State.FAILED && it.tool.output.isEmpty() }
         if (unfinished.isEmpty()) return chat
         store.edit(id, save = true) { c ->
-            unfinished.foldIndexed(c) { idx, acc, entry ->
-                val msg = if (idx == 0) {
-                    "Stopped here: Helm was updated while this step was running. Earlier actions may have taken effect; check current state before retrying."
-                } else {
-                    "Skipped: Helm was updated before this step started."
-                }
+            unfinished.fold(c) { acc, entry ->
+                val msg = "Stopped here: Helm was updated while this turn was in progress. Earlier actions may have taken effect; check current state before retrying."
                 acc.update(entry.id) { e -> e.copy(tool = e.tool?.copy(output = msg, state = ToolRun.State.STOPPED)) }
             }
         }
+        runCatching { store.flush() }
         return store.chat(id) ?: chat
     }
 
@@ -303,7 +311,7 @@ class Worker(
         keep(id)
         val t = b.turn ?: return
         if (t.job.isCompleted || t.job.isCancelled) return
-        store.change(id) { it.copy(status = "Interrupting") }
+        store.phase(id, "Interrupting", clock())
         t.job.cancel()
         if (t.running != null) kill(id, b, t.job)
     }
@@ -360,8 +368,8 @@ class Worker(
     }
 
     /** [doing] stands in for a model of Helm's own. Only for a chat nothing is working in. */
-    fun start(id: String, queued: List<Ask> = emptyList(), doing: suspend () -> Unit = { work(id) }): Unit = synchronized(lock) {
-        launchRun(id, queued, null, doing = doing)
+    fun start(id: String, queued: List<Ask> = emptyList(), resumable: Boolean = true, doing: suspend () -> Unit = { work(id) }): Unit = synchronized(lock) {
+        launchRun(id, queued, null, resumable = resumable, doing = doing)
     }
 
     @OptIn(ExperimentalCoroutinesApi::class)
@@ -369,14 +377,15 @@ class Worker(
         id: String,
         queued: List<Ask>,
         spec: JobSpec?,
+        resumable: Boolean = spec == null,
+        startedAt: Long = System.currentTimeMillis(),
         resumeCount: Int = 0,
         doing: suspend () -> Unit,
     ): Busy {
-        val b = Busy(spec)
+        val b = Busy(spec, resumable = spec == null && resumable)
         busy[id] = b
-        val startedAt = System.currentTimeMillis()
-        store.begin(Run(id, startedAt, "Thinking", queued = queued))
-        if (spec == null) active?.mark(id, startedAt, appUpdateTime, resumeCount)
+        store.begin(Run(id, startedAt, "Starting", statusAt = clock(), queued = queued))
+        if (b.resumable) active?.mark(id, startedAt, appUpdateTime, resumeCount)
         keep(id)
         if (spec == null) began()
         // Even one stopped at once has to run its ending.
@@ -408,6 +417,7 @@ class Worker(
     private suspend fun finish(id: String, b: Busy) {
         synchronized(lock) { b.killer }?.join()
         runCatching { world.leave(id, store.chat(id)?.leaf) }
+        if (b.resumable) runCatching { store.flush() }
         synchronized(lock) {
             val left = b.now.map { it.copy(how = How.NEXT) } + store.run(id)?.queued.orEmpty()
             busy.remove(id)
@@ -420,7 +430,7 @@ class Worker(
             }
             store.end(id)
             unread.hold(id, emptyList())
-            if (b.scheduled == null) active?.clear(id)
+            if (b.resumable) active?.clear(id)
         }
         if (b.scheduled == null) ended(id)
     }
@@ -432,11 +442,15 @@ class Worker(
         var nudge: String? = null
         while (true) {
             readNext(id)
+            store.phase(id, "Preparing history", clock())
             world.prepare(id)
-            store.change(id) { it.copy(status = "Thinking") }
             val told = nudge
             nudge = null
-            val calls = turn(id) { t -> answer(id, t, told); steps(id, t) } ?: continue
+            val calls = turn(id) { t ->
+                store.change(id) { it.copy(turnId = t.id) }
+                answer(id, t, told)
+                steps(id, t)
+            } ?: continue
             if (calls.isEmpty()) {
                 if (scheduledSpec(id) != null || !readNext(id, done = true)) return
                 continue
@@ -510,7 +524,7 @@ class Worker(
                 !t.skip
             }
             if (!go) { stopped(id, e.id, Told.skipped(SPOKE)); continue }
-            store.change(id) { it.copy(status = Tools.title(e.tool!!)) }
+            store.phase(id, Tools.title(e.tool!!), clock())
             store.tool(id, e.id) { it.copy(state = ToolRun.State.RUNNING) }
             // Whatever goes wrong becomes the result, for the model to deal with.
             val said = try { world.perform(id, e) } catch (x: CancellationException) { throw x } catch (x: Exception) { "error: ${x.message ?: x}" }
@@ -534,11 +548,13 @@ class Worker(
         while (true) {
             val before = store.chat(id) ?: throw CancellationException("deleted")
             val open = LinkedHashMap<String, String>() // call id → entry id
+            val finalized = HashSet<String>()
             var talking: String? = null
             var talkingAs: Entry.Kind? = null
             var carry: String? = null
             var name = (scheduled?.scheduled?.model ?: before.model).label
             var failure: InferenceEvent.Failed? = null
+            var completed: InferenceEvent.Completed? = null
             var remoteCancelled = false
 
             fun say(kind: Entry.Kind, text: String) {
@@ -550,7 +566,7 @@ class Worker(
                     store.edit(id, save = false) { it.with(e) }
                     talking = e.id
                     talkingAs = kind
-                    store.change(id) { it.copy(status = if (kind == Entry.Kind.SAY) "Answering" else "Thinking") }
+                    store.phase(id, if (kind == Entry.Kind.SAY) "Answering" else "Thinking", clock())
                 }
             }
             fun call(u: ToolUse, more: Boolean) {
@@ -561,22 +577,30 @@ class Worker(
                     val e = Entry(parent = store.chat(id)?.leaf, kind = Entry.Kind.TOOL, turn = t.id, model = name, tool = ToolRun(u.id, u.name, u.arguments))
                     open[u.id] = e.id
                     store.edit(id, save = false) { it.with(e) }
+                    if (more) store.phase(id, "Preparing a step", clock())
                 } else store.tool(id, at) { it.copy(args = if (more) it.args + u.arguments else u.arguments) }
             }
 
+            store.phase(id, "Waiting for the model", clock())
             world.ask(id, nudge).collect { ev ->
                 currentCoroutineContext().ensureActive()
                 when (ev) {
                     is InferenceEvent.Started -> name = ev.route.displayName.substringBefore(" · ").substringAfter(": ")
-                    is InferenceEvent.Queued -> if (ev.ahead > 0) store.change(id) { it.copy(status = "Waiting for the model") }
+                    is InferenceEvent.Queued -> if (ev.ahead > 0) store.phase(id, "Waiting for the model (${ev.ahead} ahead)", clock())
                     is InferenceEvent.Delta -> say(Entry.Kind.SAY, ev.text)
                     is InferenceEvent.Thinking -> say(Entry.Kind.THINKING, ev.text)
                     is InferenceEvent.ToolDelta -> call(ToolUse(ev.id, ev.name, ev.arguments), more = true)
-                    is InferenceEvent.ToolCall -> call(ev.call, more = false)
+                    is InferenceEvent.ToolCall -> {
+                        finalized += ev.call.id
+                        call(ev.call, more = false)
+                    }
                     is InferenceEvent.Carry -> carry = ev.json
                     is InferenceEvent.Failed -> failure = ev
-                    is InferenceEvent.Completed -> store.edit(id, save = false) {
-                        it.copy(spent = it.spent + (ev.usage.costMicrosUsd ?: 0), tokensIn = it.tokensIn + (ev.usage.inputTokens ?: 0), tokensOut = it.tokensOut + (ev.usage.outputTokens ?: 0))
+                    is InferenceEvent.Completed -> {
+                        completed = ev
+                        store.edit(id, save = false) {
+                            it.copy(spent = it.spent + (ev.usage.costMicrosUsd ?: 0), tokensIn = it.tokensIn + (ev.usage.inputTokens ?: 0), tokensOut = it.tokensOut + (ev.usage.outputTokens ?: 0))
+                        }
                     }
                     is InferenceEvent.Progress -> {}
                     is InferenceEvent.Cancelled -> remoteCancelled = true
@@ -585,15 +609,27 @@ class Worker(
             // A stream that was cut off can end without saying so. From here to its calls nothing can cut in.
             currentCoroutineContext().ensureActive()
 
-            val f = failure ?: if (remoteCancelled) {
-                InferenceEvent.Failed(dev.mandel.layer.client.inference.InferenceError(InferenceErrorCode.INTERRUPTED, "Inference was interrupted."))
-            } else null
+            val done = completed
+            val incompleteTool = open.isNotEmpty() && open.keys.any { it !in finalized }
+            if (failure == null && !remoteCancelled && done != null && open.isNotEmpty() && done.finishReason == FinishReason.LENGTH) {
+                throw IllegalStateException("$name hit its output limit before finishing a step.")
+            }
+            val f = failure ?: when {
+                remoteCancelled -> InferenceEvent.Failed(InferenceError(InferenceErrorCode.INTERRUPTED, "Inference was interrupted."))
+                done == null -> InferenceEvent.Failed(InferenceError(InferenceErrorCode.INTERRUPTED, "The model connection ended early."))
+                incompleteTool -> InferenceEvent.Failed(InferenceError(InferenceErrorCode.INTERRUPTED, "A step was cut off before it finished."))
+                done.finishReason == FinishReason.ERROR || done.finishReason == FinishReason.CANCELLED ->
+                    InferenceEvent.Failed(InferenceError(InferenceErrorCode.INTERRUPTED, "Inference ended before completion."))
+                else -> null
+            }
             if (f == null) {
                 val made = store.chat(id)?.path.orEmpty().filter { it.turn == t.id }
                 if (made.isEmpty()) throw IllegalStateException("$name sent an empty answer.")
                 carry?.let { j -> store.edit(id, save = false) { c -> c.update(made.first().id) { it.copy(carry = j) } } }
                 store.save(id)
-                t.calls = store.chat(id)?.path.orEmpty().filter { it.turn == t.id && it.kind == Entry.Kind.TOOL }
+                val calls = store.chat(id)?.path.orEmpty().filter { it.turn == t.id && it.kind == Entry.Kind.TOOL }
+                if (calls.isNotEmpty()) runCatching { store.flush() }
+                t.calls = calls
                 return
             }
             val at = clock()
@@ -605,7 +641,7 @@ class Worker(
             if (f.error.code !in RETRY || expired) throw IllegalStateException(f.error.message)
             // Start the turn over; what arrived of it is dropped.
             store.edit(id, save = false) { c -> c.copy(entries = c.entries.filter { it.turn != t.id }, leaf = before.leaf) }
-            store.change(id) { it.copy(status = if (offline) "Waiting for a connection" else "Trying again") }
+            store.phase(id, if (offline) "Waiting for a connection" else if (tries <= 1) "Trying again" else "Trying again (attempt $tries)", clock())
             if (offline) {
                 withTimeoutOrNull(30_000) { while (!world.online()) delay(1_000) }
                 tries = 0

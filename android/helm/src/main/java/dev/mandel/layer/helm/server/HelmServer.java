@@ -56,7 +56,7 @@ import java.util.concurrent.TimeUnit;
  */
 @SuppressLint({"PrivateApi", "SoonBlockedPrivateApi", "BlockedPrivateApi"})
 public final class HelmServer extends IHelmServer.Stub {
-    public static final int VERSION = 19;
+    public static final int VERSION = 20;
     public static final int PORT = 28417;
     static final String PKG = "dev.mandel.layer.helm";
     static final String AUTHORITY = PKG + ".server";
@@ -1048,6 +1048,7 @@ public final class HelmServer extends IHelmServer.Stub {
                     return field.equals(focus(id)) && press(id, "ctrl+v");
                 }
                 public void waitForReader() { SystemClock.sleep(200); }
+                public void pauseForVerify() { SystemClock.sleep(25); }
             }, text, html);
         });
     }

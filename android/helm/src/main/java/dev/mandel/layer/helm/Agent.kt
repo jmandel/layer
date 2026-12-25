@@ -69,6 +69,10 @@ data class Run(
     val chatId: String,
     val startedAt: Long,
     val status: String,
+    /** Monotonic elapsedRealtime when [status] last changed, for subtle elapsed indicators. */
+    val statusAt: Long = SystemClock.elapsedRealtime(),
+    /** Current turn id, used to scope live streaming indicators in the chat view. */
+    val turnId: String = "",
     /** Its hidden screen, once it has opened something. */
     val screen: Int? = null,
     /** The owner has taken over the screen; the agent waits. */
@@ -154,13 +158,8 @@ class Agent(private val app: Context) {
     private val ready = CompletableDeferred<Unit>()
     /** Startup recovery (including auto-resuming update-interrupted runs) has completed. */
     private val recovered = CompletableDeferred<Unit>()
-    @Volatile private var packageReplaced = false
 
     internal suspend fun awaitRecovered() = recovered.await()
-
-    internal fun notePackageReplaced() {
-        packageReplaced = true
-    }
 
     private fun wasKilledByPackageUpdate(): Boolean {
         if (packageReplaced) return true
@@ -175,32 +174,35 @@ class Agent(private val app: Context) {
 
     init {
         scope.launch {
-            val waiting = drafts.files + unread.files // before the chats, or one sent meanwhile would be in neither
-            while (true) {
-                try {
-                    // One may have been started already, by a share or the power button.
-                    store.found { chats.db.heads() }
-                    chats.db.import { h -> store.found { listOf(h) } }
-                    break
-                } catch (e: Exception) {
-                    _trouble.value = "Helm can't read all your chats yet: ${e.message ?: e}"
-                    delay(30_000)
+            try {
+                val waiting = drafts.files + unread.files // before the chats, or one sent meanwhile would be in neither
+                while (true) {
+                    try {
+                        // One may have been started already, by a share or the power button.
+                        store.found { chats.db.heads() }
+                        chats.db.import { h -> store.found { listOf(h) } }
+                        break
+                    } catch (e: Exception) {
+                        _trouble.value = "Helm can't read all your chats yet: ${e.message ?: e}"
+                        delay(30_000)
+                    }
                 }
+                store.found { chats.db.heads() }
+                ready.complete(Unit)
+                val news = notRead() - prefs.getStringSet("told", emptySet()).orEmpty()
+                _trouble.value = when {
+                    news.isEmpty() -> null
+                    news.any { it in chats.db.aside } -> "Helm's chats were damaged. Those that could still be read are here, and the damaged file is kept."
+                    news.size == 1 -> "One old chat couldn't be read. Its file is kept."
+                    else -> "${news.size} old chats couldn't be read. Their files are kept."
+                }
+                chats.sweep(waiting)
+                worker.recover(resumeActive = wasKilledByPackageUpdate())
+                if (chats.db.aside.isNotEmpty()) drafts.rescue(store::absent)
+                drafts.prune()
+            } finally {
+                if (!recovered.isCompleted) recovered.complete(Unit)
             }
-            store.found { chats.db.heads() }
-            ready.complete(Unit)
-            val news = notRead() - prefs.getStringSet("told", emptySet()).orEmpty()
-            _trouble.value = when {
-                news.isEmpty() -> null
-                news.any { it in chats.db.aside } -> "Helm's chats were damaged. Those that could still be read are here, and the damaged file is kept."
-                news.size == 1 -> "One old chat couldn't be read. Its file is kept."
-                else -> "${news.size} old chats couldn't be read. Their files are kept."
-            }
-            chats.sweep(waiting)
-            worker.recover(resumeActive = wasKilledByPackageUpdate())
-            recovered.complete(Unit)
-            if (chats.db.aside.isNotEmpty()) drafts.rescue(store::absent)
-            drafts.prune()
         }
     }
 
@@ -467,16 +469,23 @@ class Agent(private val app: Context) {
     private inner class OnPhone : World {
         override suspend fun arrive(id: String) {
             if (limits.isEmpty()) withTimeoutOrNull(5_000) { refreshModels().join() }
-            if (Tools.Group.LINUX !in disabled(id)) linux.refresh()
+            val off = disabled(id)
+            if (Tools.Group.LINUX !in off) {
+                if (!linux.ready) store.phase(id, "Checking Linux")
+                linux.refresh()
+            }
+            if (Tools.Group.PHONE in off) return
+            if (Phone.server.value?.asBinder()?.isBinderAlive != true) store.phase(id, "Connecting phone")
             val server = (if (Phone.connect(app)) Phone.server.value else null) ?: return
             servers[id] = server
-            findFunctions(server)
+            findFunctions(server, id)
         }
 
         override fun prepare(id: String) = compactor.prepare(id, scheduled(id)?.model)
 
         override fun ask(id: String, nudge: String?): Flow<InferenceEvent> = flow {
-            servers[id]?.let { handOver(id, it) }
+            store.phase(id, "Preparing history")
+            if (Tools.Group.PHONE !in disabled(id)) servers[id]?.let { handOver(id, it) }
             val chat = store.chat(id)!!
             val model = scheduled(id)?.model ?: chat.model
             val (system, tools) = told(id)
@@ -489,6 +498,7 @@ class Agent(private val app: Context) {
                 maxOutputTokens = if (model.onPhone) 2_048 else 16_000,
                 conversation = true,
             )
+            store.phase(id, "Waiting for the model")
             emitAll((scripted(asked) ?: inference.generate(request)).map {
                 if (it is InferenceEvent.Completed) compactor.reported(id, model, asked, it.usage.inputTokens, chat.leaf)
                 val why = (it as? InferenceEvent.Failed)?.error
@@ -550,7 +560,7 @@ class Agent(private val app: Context) {
             if (hop in 1 until MAX_WAIT_HOPS) {
                 append("\nCheck-in $hop of $MAX_WAIT_HOPS. Only schedule.wait(seconds, prompt) for a further check in 5–1800 seconds or schedule.cancelWait() may change the schedule. End this turn after setting a wait.")
             } else if (!interactive) append("\nThis run cannot create or change scheduled jobs.")
-            if (!phone) {
+            if (!phone && Tools.Group.PHONE !in disabled(id)) {
                 append("\nPhone access via Layer isn't connected. If the goal needs shell, files, or app screens, say that phone access needs starting in Layer.")
             }
         }
@@ -561,8 +571,9 @@ class Agent(private val app: Context) {
     @Volatile private var functions = ""
     private var functionsAt = 0L
 
-    private fun findFunctions(server: IHelmServer) {
+    private fun findFunctions(server: IHelmServer, chatId: String? = null) {
         if (functionsAt != 0L && SystemClock.elapsedRealtime() - functionsAt < 6 * 60 * 60_000L) return
+        if (chatId != null) store.phase(chatId, "Finding app actions")
         val all = ParcelFileDescriptor.AutoCloseInputStream(server.shellStream(null, "cmd app_function list-app-functions", 20_000)).use { String(it.readAllBytes()) }.substringBefore('\u001e')
         val o = runCatching { JSONObject(all) }.getOrNull() ?: return
         functions = o.keys().asSequence().filter { p -> (o.optJSONArray(p)?.length() ?: 0) > 0 }.map { "${Apps.label(app, it)} = $it" }.sorted().joinToString("; ")
@@ -608,7 +619,7 @@ class Agent(private val app: Context) {
         val g = Guest()
         guests[id] = g
         servers[id] = server
-        worker.start(id) {
+        worker.start(id, resumable = false) {
             while (true) {
                 val next = withTimeoutOrNull(GUEST_IDLE_MS) { g.work.receiveCatching() } ?: throw IllegalStateException("$name went away.")
                 val a = next.getOrNull() ?: break
@@ -679,13 +690,17 @@ class Agent(private val app: Context) {
         File(app.filesDir, "asked.jsonl").appendText(JSONObject(asked.encode()).getJSONArray("messages").toString() + "\n")
         val a = org.json.JSONArray(lines[0])
         return flow {
+            var terminal = false
             for (i in 0 until a.length()) {
                 val e = a.getJSONArray(i)
+                val type = e.getString(0)
                 val text = e.getString(1)
-                if (e.getString(0) == InferenceWire.TYPE_DELTA || e.getString(0) == InferenceWire.TYPE_THINKING) {
-                    for (w in Regex("\\S+\\s*").findAll(text)) { emit(InferenceWire.decodeEventPayload(e.getString(0), w.value)!!); delay(40) }
-                } else { emit(InferenceWire.decodeEventPayload(e.getString(0), text)!!); delay(120) }
+                if (type == InferenceWire.TYPE_COMPLETED || type == InferenceWire.TYPE_FAILED || type == InferenceWire.TYPE_CANCELLED) terminal = true
+                if (type == InferenceWire.TYPE_DELTA || type == InferenceWire.TYPE_THINKING) {
+                    for (w in Regex("\\S+\\s*").findAll(text)) { emit(InferenceWire.decodeEventPayload(type, w.value)!!); delay(40) }
+                } else { emit(InferenceWire.decodeEventPayload(type, text)!!); delay(120) }
             }
+            if (!terminal) emit(InferenceEvent.Completed(dev.mandel.layer.client.inference.Usage()))
         }
     }
 
@@ -1157,6 +1172,8 @@ class Agent(private val app: Context) {
 
     companion object {
         const val STOPPED = Worker.STOPPED
+        @Volatile private var packageReplaced = false
+        internal fun notePackageReplaced() { packageReplaced = true }
         /** Calls that work without phone control, and the tools that don't. */
         private val NO_PHONE = setOf("http", "apps", "guide", "guideInfo", "scratch", "learn", "note", "db", "linux")
         private val NEED_PHONE = setOf(Tools.Group.PHONE)

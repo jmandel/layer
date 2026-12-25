@@ -76,6 +76,9 @@ class Store(private val db: ChatDb) {
         db.later { attempt(id) }
     }
 
+    /** Waits until all queued writes up to now have executed on the database thread. */
+    fun flush() = db.on {}
+
     /** Keeps all that a program printed in [entry]. */
     fun printed(id: String, entry: String, text: String) = db.later { also(id, listOf { printed(it, entry, text) }) }
 
@@ -133,6 +136,11 @@ class Store(private val db: ChatDb) {
     fun begin(r: Run) = runs.update { it + (r.chatId to r) }
     fun end(id: String) = runs.update { it - id }
     fun change(id: String, f: (Run) -> Run) = runs.update { m -> m[id]?.let { m + (id to f(it)) } ?: m }
+
+    /** Updates [Run.status] and resets [Run.statusAt] only when the phase text actually changed. */
+    fun phase(id: String, status: String, at: Long = android.os.SystemClock.elapsedRealtime()) = change(id) { r ->
+        if (r.status == status) r else r.copy(status = status, statusAt = at)
+    }
 
     fun tool(id: String, entry: String, save: Boolean = false, f: (ToolRun) -> ToolRun) =
         edit(id, save) { c -> c.update(entry) { e -> e.copy(tool = e.tool?.let(f)) } }

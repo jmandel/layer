@@ -12,9 +12,11 @@ final class ClipboardPaste {
         void clear() throws Exception;
         boolean paste() throws Exception;
         void waitForReader();
+        default void pauseForVerify() {}
     }
 
     private static final String MARK = "dev.mandel.layer.helm.paste";
+    private static final int VERIFY_READS = 3;
 
     private static boolean simple(ClipData clip) {
         if (clip == null || clip.getItemCount() != 1) return false;
@@ -38,6 +40,15 @@ final class ClipboardPaste {
         return mismatch(clip, mark, text, html) == null;
     }
 
+    private static boolean samePrior(ClipData seen, ClipData prior) {
+        if (seen == null || prior == null || seen.getItemCount() != 1 || prior.getItemCount() != 1) return false;
+        ClipData.Item a = seen.getItemAt(0);
+        ClipData.Item b = prior.getItemAt(0);
+        return java.util.Objects.equals(a.getText(), b.getText())
+                && java.util.Objects.equals(a.getHtmlText(), b.getHtmlText())
+                && java.util.Objects.equals(seen.getDescription().getLabel(), prior.getDescription().getLabel());
+    }
+
     static synchronized String run(Port port, String text, String html) {
         ClipData prior = null;
         try {
@@ -51,7 +62,18 @@ final class ClipboardPaste {
             extras.putString(MARK, mark);
             temp.getDescription().setExtras(extras);
             port.write(temp);
-            String why = mismatch(port.read(), mark, text, html);
+            String why = null;
+            for (int attempt = 0; attempt < VERIFY_READS; attempt++) {
+                ClipData seen = port.read();
+                why = mismatch(seen, mark, text, html);
+                if (why == null) break;
+                // Only retry a transient null or stale prior clip; never retry or overwrite a foreign clip.
+                if (attempt + 1 < VERIFY_READS && (seen == null || samePrior(seen, prior))) {
+                    port.pauseForVerify();
+                    continue;
+                }
+                break;
+            }
             if (why != null) return "error: couldn't confirm the temporary clip (" + why + ")";
             if (!port.paste()) return "error: the field didn't take paste";
             port.waitForReader();

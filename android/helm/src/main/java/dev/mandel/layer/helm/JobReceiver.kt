@@ -18,11 +18,11 @@ class JobReceiver : BroadcastReceiver() {
                 setReferenceCounted(false)
                 acquire(10_000)
             }
-        // On package replacement, start RunService promptly inside the broadcast FGS exemption
-        // if any owner chat was mid-run when the update killed Helm.
+        // On package replacement, publish the replacement flag BEFORE constructing lazy app.agent,
+        // then start RunService promptly inside the broadcast FGS exemption if any owner chat was mid-run.
         var resumeHandedOff = false
         if (intent.action == Intent.ACTION_MY_PACKAGE_REPLACED) {
-            app.agent.notePackageReplaced()
+            Agent.notePackageReplaced()
             if (ActiveRuns.hasPending(File(app.filesDir, ActiveRuns.FILE_NAME))) {
                 val key = newId()
                 locks.entries.removeIf { !it.value.isHeld }

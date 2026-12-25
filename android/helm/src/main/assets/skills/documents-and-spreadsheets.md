@@ -1,6 +1,6 @@
 Editing shared documents and spreadsheets in Android apps, including Google Docs and Sheets, or preparing a new deliverable.
 
-Confirm the account, file, tab and a distinctive heading or cell before changing anything. Deep links can land on a different tab. Check comments, collaborators' changes, links and images. Prefer a small edit. Before broad replacement verify a recoverable copy or version history. Recheck the target after switching apps.
+Confirm the intended destination (editing an existing shared doc, creating a new doc, or exporting a local file) before starting, and preserve the original link when editing in place. Confirm the account, file, tab and a distinctive heading or cell before changing anything. Deep links can land on a different tab. Check comments, collaborators' changes, links and images. Prefer a small edit. Before broad replacement verify a recoverable copy or version history. Recheck the target after switching apps.
 
 Make one change per checkpoint. Wait for the expected state, verify, tap Done, check for saved changes and reopen. If timeLeft() is low, finish verification and start a new program. Omit seconds ordinarily. A timeout may leave edits in place. Inspect before retrying. Save any reusable lesson in a separate program.
 
@@ -9,6 +9,7 @@ Check guideInfo("documents-and-spreadsheets").revision before rereading. Use gui
 Docs
 - For plain editable selections use ui.setText(field, text, {mode:"selection",verify:"exact"}). When the editor needs rich text, focus the exact range and try ui.paste({text:"Example", html:"<b>Example</b>"}). Apps may take only plain text. The clipboard is shared and restoration is best effort. Verify visually before continuing.
 - Change the selected passage in place. Selecting everything can destroy comments, images and anchors. Check formatting on ordinary text near the start, middle and end, especially after a link. An underline at the cursor doesn't tell you whether the whole tab is underlined. Correct only affected ranges and preserve intentional links.
+- For tables, keep one field per cell (separate columns for Item, Qty, Unit, Subtotal — never collapse columns into one cell to avoid mobile wrapping). After reopening, verify table dimensions, values, comments, and surrounding content.
 - For photos, confirm the file and insertion point, use Insert → Image and select the file in the picker. Verify the image, order, caption and size visually after reopening. A placeholder in the text alone proves little. Avoid clipboard transfers. If the picker can't reach the image, explain the limitation.
 
 Sheets

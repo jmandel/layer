@@ -81,4 +81,61 @@ class EditTest {
             tasks.forEach { assertEquals("ok", it.get(5, TimeUnit.SECONDS)) }
         } finally { pool.shutdownNow() }
     }
+
+    @Test fun transientNullAndStalePriorRecoverWithoutRewriting() {
+        val transientNull = object : Port() {
+            var writesBeforePaste = 0
+            var pasted = false
+            var verifyReads = 0
+            override fun write(value: ClipData) { if (!pasted) writesBeforePaste++; super.write(value) }
+            override fun paste(): Boolean { pasted = true; return super.paste() }
+            override fun read(): ClipData? {
+                if (writesBeforePaste > 0 && !pasted && verifyReads++ == 0) return null
+                return super.read()
+            }
+        }
+        assertEquals("ok", ClipboardPaste.run(transientNull, "hi", "<b>hi</b>"))
+        assertEquals(1, transientNull.writesBeforePaste)
+
+        val prior = ClipData.newPlainText("owner", "old")
+        val stalePrior = object : Port() {
+            var writesBeforePaste = 0
+            var pasted = false
+            var verifyReads = 0
+            init { clip = prior }
+            override fun write(value: ClipData) { if (!pasted) writesBeforePaste++; super.write(value) }
+            override fun paste(): Boolean { pasted = true; return super.paste() }
+            override fun read(): ClipData? {
+                if (writesBeforePaste > 0 && !pasted && verifyReads++ == 0) return prior
+                return super.read()
+            }
+        }
+        assertEquals("ok", ClipboardPaste.run(stalePrior, "hi", null))
+        assertEquals(1, stalePrior.writesBeforePaste)
+        assertSame(prior, stalePrior.clip)
+    }
+
+    @Test fun lostMarkerHtmlMismatchAndComplexPriorHandledSafely() {
+        val lostMarker = object : Port() {
+            override fun write(value: ClipData) { clip = ClipData.newPlainText("helm", value.getItemAt(0).text) }
+        }
+        assertTrue(ClipboardPaste.run(lostMarker, "hi", null).contains("marker lost"))
+        assertNull(lostMarker.during)
+
+        val badHtml = object : Port() {
+            override fun write(value: ClipData) {
+                val mutated = ClipData.newHtmlText("helm", value.getItemAt(0).text, "<i>mutated</i>")
+                mutated.description.extras = value.description.extras
+                clip = mutated
+            }
+        }
+        assertTrue(ClipboardPaste.run(badHtml, "hi", "<b>hi</b>").contains("html mismatch"))
+        assertNull(badHtml.during)
+
+        val complex = object : Port() {
+            init { clip = ClipData.newRawUri("img", android.net.Uri.parse("content://media/1")) }
+        }
+        assertEquals("ok", ClipboardPaste.run(complex, "hi", null))
+        assertNull(complex.clip) // temporary clip cleared rather than left behind
+    }
 }
