@@ -65,6 +65,12 @@ class BridgeTest {
         r.mode("full"); assertNull(receipt())
         r.mode("summary")
         assertTrue(receipt(now = text + "\n" + "changed\n".repeat(100))!!.contains("changed"))
+        // Words like "confirm" or "purchase" inside a long document field must not defeat summary mode.
+        val docBody = "[1] button Done\n[2] field id:viewport_view holds \"" + "Party plan notes. Confirm cake pickup and purchase plates. ".repeat(10) + "\""
+        val docChanged = docBody + "\n[3] button Saving…"
+        assertTrue(receipt(before = docBody, now = docChanged)!!.startsWith("printed\n\nScreen changed."))
+        // A real sensitive control label still forces the full receipt.
+        assertNull(receipt(before = docBody, now = "$docBody\n[3] button Delete row"))
         r.full = true
         assertNull(receipt())
         assertTrue(runCatching { r.mode("never") }.isFailure)

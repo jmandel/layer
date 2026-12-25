@@ -899,13 +899,22 @@ class Agent(private val app: Context) {
                     "item" -> server.item(s, a.optInt("item"))
                     "again" -> server.again(s, a.optInt("ref"))
                     "tapAt" -> {
-                        val k = store.run(id)?.pictureScale ?: return "error: take a picture with ui.look() first; x and y are places in it"
-                        ok(server.tapAt(s, (a.optDouble("x") * k).toFloat(), (a.optDouble("y") * k).toFloat(), false))
+                        val run = store.run(id)
+                        val k = run?.pictureScale ?: return "error: take a picture with ui.look() first; x and y are places in it"
+                        val r = ok(server.tapAt(s, (a.optDouble("x") * k).toFloat(), (a.optDouble("y") * k).toFloat(), false))
+                        if (r.startsWith("error: that's off the screen")) {
+                            "$r (last ui.look() picture is ${Math.round(run.shape.width / k)} by ${Math.round(run.shape.height / k)}; ui.tap(px, py) uses picture pixels, whereas ui.ocr() uses screen pixels)"
+                        } else r
                     }
                     "point" -> ok(server.tapAt(s, a.optDouble("x").toFloat(), a.optDouble("y").toFloat(), a.optBoolean("hold")))
                     "drag" -> {
                         fun at(name: String) = a.getDouble(name).toFloat()
-                        ok(server.drag(s, at("x1"), at("y1"), at("x2"), at("y2"), (a.optDouble("seconds", 0.5) * 1000).toInt()))
+                        val r = ok(server.drag(s, at("x1"), at("y1"), at("x2"), at("y2"), (a.optDouble("seconds", 0.5) * 1000).toInt()))
+                        val run = store.run(id)
+                        val k = run?.pictureScale
+                        if (k != null && r.startsWith("error: that's off the screen")) {
+                            "$r (last ui.look() picture is ${Math.round(run.shape.width / k)} by ${Math.round(run.shape.height / k)}; ui.drag([px, py], ...) uses picture pixels, whereas ui.ocr() uses screen pixels)"
+                        } else r
                     }
                     "scale" -> store.run(id)?.pictureScale?.toString() ?: "error: take a picture with ui.look() first"
                     "scroll" -> ok(server.scroll(s, a.optString("direction")))

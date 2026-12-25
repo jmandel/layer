@@ -11,7 +11,7 @@ internal class ScreenReport {
     }
 
     fun receipt(said: String, before: String, now: String, still: Boolean, popped: String, failed: Boolean): String? {
-        if (full || mode == "full" || before.isBlank() || failed || popped.isNotEmpty() || sensitive.containsMatchIn(now)) return null
+        if (full || mode == "full" || before.isBlank() || failed || popped.isNotEmpty() || hasSensitiveControl(now)) return null
         val notice = when {
             still && before == now -> "Your screen reads the same as before."
             mode == "summary" && before != now -> {
@@ -28,5 +28,11 @@ internal class ScreenReport {
 
     companion object {
         private val sensitive = Regex("""(?i)\b(error|failed|confirm|confirmation|allow|deny|permission|are you sure|cancel|approve|dialog|delete|pay|purchase)\b""")
+
+        /** Ignore long document bodies inside `holds "..."` so ordinary prose doesn't disable summary mode. */
+        private fun hasSensitiveControl(now: String): Boolean = now.lineSequence().any { line ->
+            val target = if (line.length > 200 && " holds \"" in line) line.substringBefore(" holds \"") else line
+            sensitive.containsMatchIn(target)
+        }
     }
 }
