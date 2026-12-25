@@ -233,7 +233,7 @@ class Chats(ctx: Context) {
                 model = ModelChoice(m.optString("label").ifEmpty { "Auto" }, m.optString("account").ifEmpty { null }, m.optString("id").ifEmpty { null }),
                 lastApp = o.optString("lastApp").ifEmpty { null }, pictureAt = o.optString("pictureAt").ifEmpty { null },
                 spent = o.optLong("spent"), tokensIn = o.optLong("tokensIn"), tokensOut = o.optLong("tokensOut"),
-                off = o.optJSONArray("off")?.let { x -> List(x.length()) { x.getString(it) } }.orEmpty().let { names -> Tools.Group.entries.filter { it.name in names }.toSet() },
+                off = Tools.Group.parse(o.optJSONArray("off")?.let { x -> List(x.length()) { x.getString(it) } }.orEmpty()),
                 entries = List(a.length()) { entry(a.getJSONObject(it)) },
             ).numbered()
         }

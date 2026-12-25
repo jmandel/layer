@@ -143,7 +143,6 @@ import kotlinx.coroutines.withContext
 /** What the activity can do that a composable can't. */
 class Host(
     val startControl: () -> Unit,
-    val stopControl: () -> Unit,
     val allowModels: () -> Unit,
     val allowLinux: () -> Unit,
     val startLinuxOver: () -> Unit,
@@ -476,10 +475,6 @@ private fun Home(
     val skillConflicts = library?.conflicts?.size ?: 0
     val notificationsOn = ctx.getSystemService(NotificationManager::class.java).areNotificationsEnabled()
 
-    if (settingsOpen) {
-        SettingsSheet(host, connected != null, shell) { settingsOpen = false }
-    }
-
     Column(modifier.navigationBarsPadding().imePadding()) {
         ScrollAwayScaffold(state, Modifier.weight(1f), pinned = focused || query.isNotEmpty(), header = {
             Column(Modifier.fillMaxWidth()) {
@@ -492,7 +487,7 @@ private fun Home(
                     if (tab == HomeTab.SKILLS) {
                         LayerIconButton(LayerIcons.Add, "New skill", onClick = { onOpenSkill("") })
                     }
-                    LayerIconButton(LayerIcons.Settings, "Settings", onClick = { settingsOpen = true })
+                    SettingsMenu(host, settingsOpen, onOpen = { settingsOpen = true }, onDismiss = { settingsOpen = false })
                 }
                 SegPill(
                     options = HomeTab.entries,
@@ -534,14 +529,14 @@ private fun Home(
                     HomeTab.CHATS -> {
                         if (needsUpdate) item("update") { Notice("Helm needs the newer Layer app to work.", null) {} }
                         else if (needsModel) item("model") { Notice("Helm needs a model to think with.", "Allow in Layer", host.allowModels) }
-                        if (connected == null && shell != LayerShell.State.UNKNOWN) item("control") {
+                        if (connected == null && shell != LayerShell.State.UNKNOWN && shell != LayerShell.State.READY) item("control") {
                             Notice(
                                 when (shell) {
-                                    LayerShell.State.HELPER_STOPPED -> "Phone control stops when the phone restarts. Start it again in Layer."
-                                    LayerShell.State.OLD_LAYER -> "Update Layer to let Helm start phone control."
-                                    else -> "Helm can answer, but it can't use the phone yet."
+                                    LayerShell.State.HELPER_STOPPED -> "Layer's phone bridge stops when the phone restarts. Start it again in Layer."
+                                    LayerShell.State.OLD_LAYER -> "Update Layer so Helm can connect to the phone."
+                                    else -> "Helm can answer, but Layer hasn't allowed phone access yet."
                                 },
-                                if (shell == LayerShell.State.OLD_LAYER) null else "Start",
+                                if (shell == LayerShell.State.OLD_LAYER) null else "Open Layer",
                                 host.startControl,
                             )
                         }
@@ -650,72 +645,31 @@ private fun <T> SegPill(
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+/** Compact top-anchored settings menu (VISUAL_LANGUAGE.md §4 spatial anchoring). */
 @Composable
-private fun SettingsSheet(host: Host, control: Boolean, shell: LayerShell.State, onDismiss: () -> Unit) {
+private fun SettingsMenu(host: Host, open: Boolean, onOpen: () -> Unit, onDismiss: () -> Unit) {
     var askingLinux by remember { mutableStateOf(false) }
     val linux by LocalContext.current.agent.linux.state.collectAsState()
     if (askingLinux) androidx.compose.material3.AlertDialog(
         onDismissRequest = { askingLinux = false },
         title = { Text("Start Linux over?") },
         text = { Text("Removes what Helm has installed in Linux and stops what's running there. Your chats' files stay.") },
-        confirmButton = { TextButton({ askingLinux = false; onDismiss(); host.startLinuxOver() }) { Text("Start over") } },
+        confirmButton = { TextButton({ askingLinux = false; host.startLinuxOver() }) { Text("Start over") } },
         dismissButton = { TextButton({ askingLinux = false }) { Text("Cancel") } },
     )
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-    ) {
-        Column(Modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = 24.dp, vertical = 8.dp)) {
-            SectionTitle("Settings", Modifier.padding(bottom = 8.dp))
-            Row(
-                Modifier.fillMaxWidth().heightIn(min = 60.dp).padding(vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                Column(Modifier.weight(1f)) {
-                    Text("Phone control", style = MaterialTheme.typography.bodyLarge)
-                    Text(
-                        when {
-                            control -> "Connected"
-                            shell == LayerShell.State.HELPER_STOPPED -> "Stopped after restart"
-                            shell == LayerShell.State.OLD_LAYER -> "Update Layer to enable"
-                            else -> "Off"
-                        },
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                if (control) {
-                    TextButton({ onDismiss(); host.stopControl() }) { Text("Turn off") }
-                } else if (shell != LayerShell.State.OLD_LAYER) {
-                    FilledTonalButton({ onDismiss(); host.startControl() }) { Text("Start") }
-                }
-            }
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-            Row(
-                Modifier.fillMaxWidth().clickable { onDismiss(); host.usePowerButton() }.heightIn(min = 60.dp).padding(vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Column(Modifier.weight(1f)) {
-                    Text("Power button shortcut", style = MaterialTheme.typography.bodyLarge)
-                    Text("Open Helm by holding the power button", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
-            }
+    Box {
+        LayerIconButton(LayerIcons.Settings, "Settings", onClick = onOpen)
+        DropdownMenu(open, onDismiss) {
+            DropdownMenuItem(
+                text = { Text("Open with the power button") },
+                onClick = { onDismiss(); host.usePowerButton() },
+            )
             if (linux == Linux.State.READY) {
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                Row(
-                    Modifier.fillMaxWidth().clickable { askingLinux = true }.heightIn(min = 60.dp).padding(vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(Modifier.weight(1f)) {
-                        Text("Start Linux over", style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.error)
-                        Text("Removes installed packages; chat files stay", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                }
+                DropdownMenuItem(
+                    text = { Text("Start Linux over", color = MaterialTheme.colorScheme.error) },
+                    onClick = { onDismiss(); askingLinux = true },
+                )
             }
-            Spacer(Modifier.height(12.dp))
         }
     }
 }
@@ -1226,11 +1180,27 @@ fun Composer(
                         Named(usual.label, "Choose when it's read", lines = 2) { choosing = true }
                         SendMenu(choosing, usual, { choosing = false }) { send(it) }
                     } else {
-                        // Coloured while something is off, so a chat that can't do everything says so.
-                        if (onAllow != null) LayerIconButton(
-                            R.drawable.ic_helm_tools, if (off.isEmpty()) "Tools" else "Tools, ${off.size} off", onClick = { allowing = true },
-                            tint = if (off.isEmpty()) scheme.onSurfaceVariant else scheme.primary,
-                        )
+                        // Coloured while something is off, or error-tinted when Phone is enabled but Layer can't connect.
+                        if (onAllow != null) {
+                            val connected by Phone.server.collectAsState()
+                            val shell by LayerShell.state.collectAsState()
+                            val phoneBlocked = Tools.Group.PHONE !in off && connected == null &&
+                                shell != LayerShell.State.UNKNOWN && shell != LayerShell.State.READY
+                            LayerIconButton(
+                                R.drawable.ic_helm_tools,
+                                when {
+                                    phoneBlocked -> "Tools, phone access unavailable"
+                                    off.isEmpty() -> "Tools"
+                                    else -> "Tools, ${off.size} off"
+                                },
+                                onClick = { allowing = true },
+                                tint = when {
+                                    phoneBlocked -> scheme.error
+                                    off.isNotEmpty() -> scheme.primary
+                                    else -> scheme.onSurfaceVariant
+                                },
+                            )
+                        }
                         Box(Modifier.weight(1f)) { if (model != null) Named(model.substringBefore(" · ").substringAfter(": "), "Change model", onClick = onModel) }
                     }
                     // Beside a narrow box's Stop and Send, the words matter more: the keyboard has a microphone too.
@@ -1249,7 +1219,7 @@ fun Composer(
             }
         }
     }
-    if (allowing && onAllow != null) ToolSheet(off, { allowing = false }, { allowing = false; host.allowLinux() }, onAllow)
+    if (allowing && onAllow != null) ToolSheet(off, { allowing = false }, { allowing = false; host.startControl() }, { allowing = false; host.allowLinux() }, onAllow)
     if (adding) AddSheet({ adding = false }) { adding = false; host.pick(chat, it) }
 }
 
@@ -1304,28 +1274,81 @@ private fun AddSheet(onDismiss: () -> Unit, onPick: (Pick) -> Unit) = androidx.c
 /** What Helm may use in this chat. */
 @OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
 @Composable
-private fun ToolSheet(off: Set<Tools.Group>, onDismiss: () -> Unit, onLinux: () -> Unit, onAllow: (Tools.Group, Boolean) -> Unit) = androidx.compose.material3.ModalBottomSheet(onDismiss) {
+private fun ToolSheet(
+    off: Set<Tools.Group>, onDismiss: () -> Unit, onPhoneFix: () -> Unit, onLinux: () -> Unit,
+    onAllow: (Tools.Group, Boolean) -> Unit,
+) = androidx.compose.material3.ModalBottomSheet(onDismiss, containerColor = MaterialTheme.colorScheme.surfaceContainerLow) {
     Column(Modifier.navigationBarsPadding().padding(bottom = 8.dp)) {
-        val agent = LocalContext.current.agent
+        val ctx = LocalContext.current
+        val agent = ctx.agent
         val linux by agent.linux.state.collectAsState()
-        LaunchedEffect(Unit) { agent.linux.refresh() }
-        for (g in Tools.Group.entries) if (g != Tools.Group.LINUX || linux != Linux.State.NONE) Row(
-            Modifier.fillMaxWidth()
-                .then(
-                    if (g == Tools.Group.LINUX && linux != Linux.State.READY) Modifier
-                    else Modifier.toggleable(g !in off, role = Role.Switch) { onAllow(g, it) },
-                ).heightIn(min = 64.dp).padding(horizontal = 24.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp),
-        ) {
-            Column(Modifier.weight(1f)) {
-                Text(g.label, style = MaterialTheme.typography.bodyLarge)
-                Text(
-                    if (g == Tools.Group.LINUX && linux == Linux.State.SETTING_UP) "Being set up. This takes some minutes, once." else g.about,
-                    style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+        val connected by Phone.server.collectAsState()
+        val shell by LayerShell.state.collectAsState()
+        LaunchedEffect(Unit) {
+            agent.linux.refresh()
+            if (connected == null) Phone.connect(ctx)
+        }
+        val phoneUnavailable = connected == null && shell != LayerShell.State.UNKNOWN && shell != LayerShell.State.READY
+        for (g in Tools.Group.entries) if (g != Tools.Group.LINUX || linux != Linux.State.NONE) {
+            val linuxBlocked = g == Tools.Group.LINUX && linux != Linux.State.READY
+            val phoneBlocked = g == Tools.Group.PHONE && phoneUnavailable
+            Row(
+                Modifier.fillMaxWidth()
+                    .then(
+                        if (linuxBlocked) Modifier
+                        else Modifier.toggleable(g !in off, role = Role.Switch) { onAllow(g, it) },
+                    ).heightIn(min = 64.dp).padding(horizontal = 24.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp),
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(g.label, style = MaterialTheme.typography.bodyLarge)
+                        if (g.needsLayer) {
+                            Icon(
+                                painterResource(LayerIcons.LayerMark),
+                                contentDescription = "Powered by Layer",
+                                modifier = Modifier.size(14.dp),
+                                tint = if (phoneBlocked) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                    Text(
+                        when {
+                            g == Tools.Group.LINUX && linux == Linux.State.SETTING_UP -> "Setting up Layer's Debian container. Takes a few minutes once."
+                            else -> g.about
+                        },
+                        style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    if (phoneBlocked) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.padding(top = 4.dp),
+                        ) {
+                            Text(
+                                when (shell) {
+                                    LayerShell.State.HELPER_STOPPED -> "Layer's phone bridge stopped after restart."
+                                    LayerShell.State.OLD_LAYER -> "Update Layer to connect."
+                                    else -> "Allow phone access in Layer to connect."
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error,
+                                modifier = Modifier.weight(1f, fill = false),
+                            )
+                            if (shell != LayerShell.State.OLD_LAYER) {
+                                TextButton(onPhoneFix, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)) {
+                                    Text("Open Layer")
+                                }
+                            }
+                        }
+                    }
+                }
+                if (g == Tools.Group.LINUX && linux == Linux.State.NOT_ALLOWED) {
+                    FilledTonalButton(onLinux, Modifier.heightIn(min = 48.dp)) { Text("Allow") }
+                } else if (!linuxBlocked) {
+                    androidx.compose.material3.Switch(g !in off, null)
+                }
             }
-            if (g == Tools.Group.LINUX && linux == Linux.State.NOT_ALLOWED) FilledTonalButton(onLinux, Modifier.heightIn(min = 48.dp)) { Text("Allow") }
-            else if (g != Tools.Group.LINUX || linux == Linux.State.READY) androidx.compose.material3.Switch(g !in off, null)
         }
     }
 }

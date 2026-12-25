@@ -281,7 +281,7 @@ class Agent(private val app: Context) {
         ?: (chat(id)?.off.orEmpty() + worker.scheduledSpec(id)?.off.orEmpty())
     private fun without(id: String) = disabled(id) + missing()
 
-    private val _off = MutableStateFlow(Tools.Group.entries.filter { it.name in prefs.getStringSet("off", emptySet()).orEmpty() }.toSet())
+    private val _off = MutableStateFlow(Tools.Group.parse(prefs.getStringSet("off", emptySet()).orEmpty()))
     /** What new chats start without. */
     val off: StateFlow<Set<Tools.Group>> = _off.asStateFlow()
 
@@ -411,7 +411,7 @@ class Agent(private val app: Context) {
             try { awaitCancellation() } finally { withContext(NonCancellable + Dispatchers.IO) { world.kill(id) } }
         }
         try {
-            if (Tools.Group.SCREENS !in spec.off || Tools.Group.COMMANDS !in spec.off || Tools.Group.LINUX !in spec.off) {
+            if (Tools.Group.PHONE !in spec.off || Tools.Group.LINUX !in spec.off) {
                 if (Phone.connect(app)) Phone.server.value?.let { servers[id] = it }
             }
             val desk = desk(id, servers[id])
@@ -525,8 +525,7 @@ class Agent(private val app: Context) {
                 append("\nCheck-in $hop of $MAX_WAIT_HOPS. Only schedule.wait(seconds, prompt) for a further check in 5–1800 seconds or schedule.cancelWait() may change the schedule. End this turn after setting a wait.")
             } else if (!interactive) append("\nThis run cannot create or change scheduled jobs.")
             if (!phone) {
-                append("\nPhone control is off. If the goal needs shell or app screens, say that control needs starting.")
-                if (Tools.Group.COMMANDS !in disabled(id)) append(" Direct http(url) requests still work.")
+                append("\nPhone access via Layer isn't connected. If the goal needs shell, files, or app screens, say that phone access needs starting in Layer.")
             }
         }
         return system to Tools.offered(without(id) + if (phone) emptySet() else NEED_PHONE, scheduling = interactive) + if (compacts(id)) listOf(Compactor.TOOL) else emptyList()
@@ -746,7 +745,8 @@ class Agent(private val app: Context) {
         worker.check(id)
         disabled(id).firstOrNull { what in it.calls }?.let { return "error: the owner turned off ${it.label.lowercase()} for this chat" }
         if (what == "http" && a.has("saveTo")) {
-            check(server != null && server.asBinder().isBinderAlive) { "Saving downloads needs phone control" }
+            if (Tools.Group.PHONE in disabled(id)) return "error: the owner turned off phone for this chat"
+            check(server != null && server.asBinder().isBinderAlive) { "Saving downloads needs phone access via Layer" }
             return Download(app.cacheDir).save(a) { path, file, overwrite ->
                 val status = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use {
                     server.publishFile(path, it, file.length(), overwrite)
@@ -766,7 +766,7 @@ class Agent(private val app: Context) {
             desk.report.mode(a.getString("mode"))
             return ""
         }
-        if (what in Tools.Group.SCREENS.calls) {
+        if (what in Tools.SCREEN_CALLS) {
             waitWhileDriving(id)
             worker.check(id)
             desk.usedScreen = true
@@ -1133,7 +1133,7 @@ class Agent(private val app: Context) {
         const val STOPPED = Worker.STOPPED
         /** Calls that work without phone control, and the tools that don't. */
         private val NO_PHONE = setOf("http", "apps", "guide", "guideInfo", "scratch", "learn", "note", "db", "linux")
-        private val NEED_PHONE = setOf(Tools.Group.COMMANDS, Tools.Group.SCREENS)
+        private val NEED_PHONE = setOf(Tools.Group.PHONE)
         private const val TOO_LONG = "This chat seems to have grown too long for the model, even with old results left out. Choose one that takes more, or go on in a new chat. What it said: "
         private const val OVER = "this chat is over: the owner stopped it"
         private const val BROWSER = "com.chrome.canary" // signed in only where the owner chose to

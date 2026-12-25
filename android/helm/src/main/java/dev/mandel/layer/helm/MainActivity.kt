@@ -115,10 +115,6 @@ abstract class HelmActivity : ComponentActivity() {
                     if (!Phone.connect(this@HelmActivity)) runCatching { startActivity(LayerShell.settingsIntent()) }
                 }
             },
-            stopControl = {
-                runCatching { Phone.server.value?.quit() }
-                runCatching { startActivity(LayerShell.settingsIntent().putExtra("off", true)) }
-            },
             allowModels = { runCatching { startActivity(agent.accessIntent()) } },
             allowLinux = { runCatching { startActivity(LayerShell.settingsIntent()) } },
             startLinuxOver = { lifecycleScope.launch { toast(agent.linux.reset().ifEmpty { "Linux is fresh again" }) } },
@@ -242,7 +238,8 @@ class MainActivity : HelmActivity() {
         jobs.repair()
         agent.refreshModels()
         agent.syncNow()
-        lifecycleScope.launch { if (Phone.connect(this@MainActivity)) agent.linux.refresh() }
+        lifecycleScope.launch { Phone.connect(this@MainActivity) }
+        lifecycleScope.launch { agent.linux.refresh() }
     }
 
     override fun onStop() {

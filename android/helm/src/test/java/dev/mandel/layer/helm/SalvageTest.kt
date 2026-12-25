@@ -314,8 +314,8 @@ class SalvageTest {
         // Turned off here, and then a newer file from an older Helm.
         root = folder(); file(root, a.copy(off = emptySet()))
         val h = Helm(root); h.store.edit("aaaa") { it.copy(off = setOf(Tools.Group.MEMORY)) }; h.db.on {}; h.close()
-        file(root, a.copy(off = setOf(Tools.Group.SCREENS), updatedAt = 999))
-        assertEquals(setOf(Tools.Group.MEMORY, Tools.Group.SCREENS), Helm(root).store.chat("aaaa")!!.off)
+        file(root, a.copy(off = setOf(Tools.Group.PHONE), updatedAt = 999))
+        assertEquals(setOf(Tools.Group.MEMORY, Tools.Group.PHONE), Helm(root).store.chat("aaaa")!!.off)
         // All of it lost, and only the old file left.
         root = folder(); file(root, a.copy(off = emptySet()))
         Helm(root).run { store.edit("aaaa") { it.copy(off = setOf(Tools.Group.MEMORY)) }; db.on {}; close() }

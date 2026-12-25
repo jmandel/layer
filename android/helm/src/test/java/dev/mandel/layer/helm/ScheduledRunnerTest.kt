@@ -22,7 +22,7 @@ class ScheduledRunnerTest {
         val narrow = JobSpec.parse(JSONObject(all.json).apply {
             getJSONObject("ask").put("off", org.json.JSONArray(listOf("SCREENS")))
         }, setOf(Tools.Group.LINUX))
-        assertEquals(setOf(Tools.Group.SCREENS, Tools.Group.LINUX), narrow.off)
+        assertEquals(setOf(Tools.Group.PHONE, Tools.Group.LINUX), narrow.off)
         assertEquals(narrow, JobSpec.parse(JSONObject(narrow.json)))
     }
 

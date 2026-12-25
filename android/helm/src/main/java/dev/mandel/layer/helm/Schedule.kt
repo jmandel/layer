@@ -129,7 +129,10 @@ internal data class JobSpec(
             val off = inherited.toMutableSet()
             for (o in listOf(spec, body)) if (o.has("off")) {
                 val a = o.getJSONArray("off")
-                repeat(a.length()) { off += Tools.Group.valueOf(a.getString(it)) }
+                repeat(a.length()) {
+                    val name = a.getString(it)
+                    off += Tools.Group.fromName(name) ?: throw IllegalArgumentException("Unknown tool group: $name")
+                }
             }
             if (!body.optBoolean("memory", spec.optBoolean("memory", false))) off += Tools.Group.MEMORY
             body.put("off", JSONArray(off.map { it.name }))

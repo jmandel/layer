@@ -70,16 +70,20 @@ class ChatTest {
     }
 
     @Test fun whatsOffIsNeitherOfferedNorMentioned() {
-        val noScreens = setOf(Tools.Group.SCREENS)
+        val noPhone = setOf(Tools.Group.PHONE)
         assertTrue("ui.open" in Tools.offered(emptySet()).single().description)
-        assertTrue("ui." !in Tools.offered(noScreens).single().description)
-        assertTrue("browser" !in Tools.system("- g: x", emptyList(), "Pixel", off = noScreens))
+        assertTrue("ui." !in Tools.offered(noPhone).single().description)
+        assertTrue("sh(" !in Tools.offered(noPhone).single().description)
+        assertTrue("http(" in Tools.offered(noPhone).single().description)
+        assertTrue("browser" !in Tools.system("- g: x", emptyList(), "Pixel", off = noPhone))
         // Looking things up in this chat is always there.
         val none = Tools.offered(Tools.Group.entries.toSet()).single().description
-        assertTrue("db(" in none && "this chat:" in none && "ui." !in none && "learn(" !in none)
-        assertTrue("earlier ones" in Tools.offered(noScreens).single().description)
-        val c = chat.copy(off = noScreens)
+        assertTrue("db(" in none && "this chat:" in none && "ui." !in none && "learn(" !in none && "http(" !in none)
+        assertTrue("earlier ones" in Tools.offered(noPhone).single().description)
+        val c = chat.copy(off = noPhone)
         assertEquals(c, Chats.decode(Chats.encode(c)))
+        // Legacy persisted group names map cleanly to PHONE.
+        assertEquals(setOf(Tools.Group.PHONE, Tools.Group.MEMORY), Tools.Group.parse(listOf("COMMANDS", "SCREENS", "MEMORY")))
     }
 
     @Test fun appsAreFoundByName() {

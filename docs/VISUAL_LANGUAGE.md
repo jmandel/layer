@@ -73,7 +73,7 @@ Prefer tonal stepping over borders or drop shadows. Most screens use only 2–3 
 |---|---|---|
 | −1 | `surfaceContainerLowest` | Rare recessed wells |
 | 0 | `surface` / `background` | Window, primary screen canvas, ordinary scrollable lists |
-| 1 | `surfaceContainerLow` | Modal bottom sheets (`PlayerSheet`, settings sheets), secondary panes |
+| 1 | `surfaceContainerLow` | Bottom-triggered modal sheets (`PlayerSheet`, composer tool/model sheets), secondary panes |
 | 2 | `surfaceContainer` | Persistent bottom bars (`MiniPlayer`, selection bar; optional `2 dp` tonal elevation) |
 | 3 | `surfaceContainerHigh` | Search pill, suggested rows (Codes), segmented control tracks |
 | 4 | `surfaceContainerHighest` | Progress hairline tracks, strongly differentiated nested controls |
@@ -185,6 +185,12 @@ roomier secondary screens. Heights are minima so larger type can fit.
 - Pass `pinned = focused || query.isNotEmpty()` for search. Touch exploration,
   a list that fits and a return to the top keep the header visible automatically.
   Keep streaming auto-follow steady and the composer outside the scaffold.
+- **Spatial anchoring:** A control triggered from the top bar (`More`,
+  `Settings`, overflow) opens either a compact anchored `DropdownMenu` at the
+  tap point or a pushed screen — never a `ModalBottomSheet` at the opposite
+  edge of the screen. Reserve `ModalBottomSheet` for bottom-triggered controls
+  (composer pickers, `MiniPlayer`, bottom action bars) and contextual list-item
+  sheets.
 
 ### Shape grammar
 

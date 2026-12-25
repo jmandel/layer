@@ -13,12 +13,18 @@ import android.util.Base64
 import dev.mandel.layer.helm.server.HelmServer
 import dev.mandel.layer.helm.server.IHelmListener
 import dev.mandel.layer.helm.server.IHelmServer
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
@@ -38,19 +44,30 @@ object Phone {
     /** The owner opened the app on a hidden screen: it's theirs until they're done with it. */
     val ownerTook = kotlinx.coroutines.flow.MutableSharedFlow<Int>(extraBufferCapacity = 8)
 
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val connectLock = Mutex()
+    @Volatile private var appContext: Context? = null
+    @Volatile private var staleEvicted: CompletableDeferred<Unit>? = null
+
     private val listener = object : IHelmListener.Stub() {
         override fun onOpenedByOwner(screen: Int) { openedByOwner.value = screen; ownerTook.tryEmit(screen) }
     }
 
     internal fun attach(binder: IBinder) {
         val s = IHelmServer.Stub.asInterface(binder)
-        // A server from before an update runs the old code: replace it.
+        // A server from before an update runs the old code: replace it immediately.
         if (runCatching { s.version() }.getOrNull() != HelmServer.VERSION) {
             runCatching { s.quit() }
+            staleEvicted?.complete(Unit)
             return
         }
         runCatching {
-            binder.linkToDeath({ if (_server.value?.asBinder() === binder) _server.value = null }, 0)
+            binder.linkToDeath({
+                if (_server.value?.asBinder() === binder) {
+                    _server.value = null
+                    appContext?.let { ctx -> scope.launch { connect(ctx) } }
+                }
+            }, 0)
             s.setListener(listener)
             _server.value = s
         }
@@ -58,9 +75,30 @@ object Phone {
 
     /** Asks a running server to introduce itself; starts one through Layer if there's none. */
     suspend fun connect(ctx: Context): Boolean = withContext(Dispatchers.IO) {
-        if (_server.value != null) return@withContext true
-        if (poke() && arrived(3_000)) return@withContext true
-        LayerShell.start(ctx) && arrived(8_000)
+        val app = ctx.applicationContext
+        appContext = app
+        if (_server.value?.asBinder()?.isBinderAlive == true) return@withContext true
+        connectLock.withLock {
+            if (_server.value?.asBinder()?.isBinderAlive == true) return@withLock true
+            val evicted = CompletableDeferred<Unit>()
+            staleEvicted = evicted
+            try {
+                if (poke()) {
+                    val arrivedOrEvicted = withTimeoutOrNull(3_000) {
+                        val waitServer = scope.launch { server.first { it != null } }
+                        val waitEvict = scope.launch { evicted.await() }
+                        kotlinx.coroutines.selects.select<Boolean> {
+                            waitServer.onJoin { true }
+                            waitEvict.onJoin { false }
+                        }.also { waitServer.cancel(); waitEvict.cancel() }
+                    }
+                    if (arrivedOrEvicted == true && _server.value != null) return@withLock true
+                }
+            } finally {
+                if (staleEvicted === evicted) staleEvicted = null
+            }
+            LayerShell.start(app) && arrived(8_000)
+        }
     }
 
     private fun poke() = runCatching {
@@ -94,7 +132,7 @@ class ServerProvider : ContentProvider() {
                 val r = runCatching {
                     runBlocking(Dispatchers.IO) {
                         when (a.getString("do")) {
-                            "admit" -> agent.admit(a.getString("text"), a.getString("name"), Tools.Group.entries.filter { it.name in a.optString("off").split(',') }.toSet())
+                            "admit" -> agent.admit(a.getString("text"), a.getString("name"), Tools.Group.parse(a.optString("off").split(',')))
                             "serve" -> agent.serve(a.getString("chat"), a.getJSONArray("calls"))
                             else -> JSONObject().also { agent.dismiss(a.getString("chat"), a.optString("answer"), a.optBoolean("keep")) }
                         }

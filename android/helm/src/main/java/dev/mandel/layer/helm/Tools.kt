@@ -9,12 +9,29 @@ import org.json.JSONObject
  * (assets/prelude.js), so one call can loop, branch and check as it goes.
  */
 object Tools {
+    /** Calls that drive apps on the hidden virtual display. */
+    internal val SCREEN_CALLS = setOf("open", "see", "nodes", "item", "again", "act", "tapAt", "point", "drag", "scale", "scroll", "keys", "key", "setText", "paste", "report", "back", "look", "ocr")
+
     /** What the owner can turn off in a chat, and the calls behind each. */
-    enum class Group(val label: String, val about: String, val calls: Set<String>) {
-        COMMANDS("Commands", "Settings, files, data and web pages", setOf("sh", "shs", "read", "write", "http")),
-        LINUX("Linux", "Python, documents, media, code and a scriptable browser", setOf("linux", "copy")),
-        SCREENS("App screens", "Opening and using apps on a hidden screen", setOf("open", "see", "nodes", "item", "again", "act", "tapAt", "point", "drag", "scale", "scroll", "keys", "key", "setText", "paste", "report", "back", "look", "ocr")),
-        MEMORY("Memory", "Saving facts about you and new skills, and looking in your other chats", setOf("learn", "note")),
+    enum class Group(val label: String, val about: String, val calls: Set<String>, val needsLayer: Boolean = false) {
+        PHONE("Phone", "Run shell commands, access shared files, and control apps via Layer", setOf("sh", "shs", "read", "write") + SCREEN_CALLS, needsLayer = true),
+        WEB("Web", "Send direct HTTP requests from Helm without phone access", setOf("http")),
+        LINUX("Linux", "Run commands in Layer's shared Debian container, isolated from Android", setOf("linux", "copy"), needsLayer = true),
+        MEMORY("Memory", "Read other chats and save notes or skills to Helm's memory", setOf("learn", "note")),
+        ;
+
+        companion object {
+            /** Parses persisted group names, mapping legacy COMMANDS/SCREENS to PHONE. */
+            fun fromName(name: String): Group? = when (name) {
+                "PHONE", "COMMANDS", "SCREENS" -> PHONE
+                "WEB" -> WEB
+                "LINUX" -> LINUX
+                "MEMORY" -> MEMORY
+                else -> null
+            }
+
+            fun parse(names: Iterable<String>): Set<Group> = names.mapNotNull(::fromName).toSet()
+        }
     }
 
     internal fun capabilities(
@@ -29,15 +46,14 @@ object Tools {
             if (!guest && job == null) addAll(listOf("schedule.add", "schedule.pause", "schedule.resume", "schedule.remove", "schedule.runNow"))
             if (!guest && (job == null || job.waitHop in 1 until MAX_WAIT_HOPS)) addAll(listOf("schedule.wait", "schedule.cancelWait"))
             if (Group.MEMORY !in off) addAll(listOf("learn", "note"))
-            if (Group.COMMANDS !in off) {
+            if (Group.WEB !in off) {
                 add("http")
-                if (phone) addAll(listOf("sh", "read", "write", "http.saveTo"))
+                if (phone && Group.PHONE !in off) add("http.saveTo")
             }
-            if (phone) add("look")
-            if (phone && Group.SCREENS !in off) add("ui")
+            if (phone && Group.PHONE !in off) addAll(listOf("sh", "read", "write", "look", "ui"))
             if (Group.LINUX !in off && linux == Linux.State.READY) {
                 add("linux")
-                if (phone) add("copy")
+                if (phone && Group.PHONE !in off) add("copy")
             }
         }
         return JSONObject().put("tools", JSONArray(tools)).put("phoneControl", phone)
@@ -45,7 +61,7 @@ object Tools {
     }
 
     private const val JS = """
-Runs a JavaScript program on the phone, and returns what it prints. It's how you do everything. Every function below finishes before the next line, so write plain code from top to bottom. Make one verifiable change at a time. Check the result before continuing. Stop and look when you can't tell what comes next. A failed call throws. keep lasts across programs in this run only. Store live functions directly, e.g. keep.fmt = rows => rows.join(", "). A new run or interruption can clear keep. Never evaluate code recovered from history. capabilities() lists available tools, phoneControl, linux state (READY, SETTING_UP, NOT_ALLOWED, NONE or DISABLED) and scratch support. timeLeft() gives remaining milliseconds. Omit seconds ordinarily. Use 120–3600 only to extend long work. On timeout check what changed before retrying. Printed text over 14,000 characters is cut in the middle, so print what you need. Dates and numbers have no locale or time zone support: use sh("date") for that.
+Runs a JavaScript program on the phone, and returns what it prints. It's how you do everything. Every function below finishes before the next line, so write plain code from top to bottom. Make one verifiable change at a time. Check the result before continuing. Stop and look when you can't tell what comes next. A failed call throws. keep lasts across programs in this run only. Store live functions directly, e.g. keep.fmt = rows => rows.join(", "). A new run or interruption can clear keep. Never evaluate code recovered from history. capabilities() lists available tools, phoneControl, linux state (READY, SETTING_UP, NOT_ALLOWED, NONE or DISABLED) and scratch support. timeLeft() gives remaining milliseconds. Omit seconds ordinarily. Use 120–3600 only to extend long work. On timeout check what changed before retrying. Printed text over 14,000 characters is cut in the middle, so print what you need.
 
 print(...); sleep(seconds); apps("word") finds installed apps as "Name = package"; guideInfo(name) returns {revision,source,about}. Read guide(name) once per revision or guide(name, {section:"Docs"}) for one heading.
 When capabilities().scratch, scratch.put(key, json), scratch.get(key), scratch.keys(), scratch.remove(key) keep plain JSON checkpoints on this branch across runs and check-ins. Missing gives undefined. Local only. Keep secrets out. Up to 64 keys, 128 KiB each, 512 KiB live, 4 MiB history.
@@ -59,14 +75,12 @@ For work later on this phone, read guide("scheduled-jobs"). schedule.wait(second
     private const val EVERY_CHAT = """this chat and all earlier ones: what was said, and everything programs printed. It returns rows as objects. guide("chat-history") has the tables and queries that work."""
     private const val THIS_CHAT = """this chat: what was said, and everything programs printed. It returns rows as objects. guide("chat-history") has the tables and queries that work."""
 
-    private const val COMMANDS = """
+    private const val PHONE = """
 
 The phone:
-sh("script") runs as the adb shell user and returns the output. sh([a, b]) runs several at the same time and returns an array, so only for reading. It reaches dumpsys, settings, cmd, pm, am, appops, content, logcat and /sdcard. No root, so other apps' private files can't be read. It has awk and the toybox tools; no python, sqlite3, curl or jq. It starts in /data/local/tmp/helm, which is yours and is kept. It can't touch, open or capture any screen; ui does that on yours.
-read(path) and write(path, text) for files. http(url) returns the body as text; http(url, {method, headers, body}) for other text requests. With phone control, http(url, {saveTo, expectedType, maxBytes, overwrite}) saves an HTTPS GET and returns {status,contentType,bytes,path}. A simple name goes under /data/local/tmp/helm/downloads/ or give /sdcard/Download/name. Defaults to 25 MiB, at most 64 MiB, no overwrite.
-look(path, page) shows you a picture or a page of a PDF from the phone."""
-
-    private const val SCREENS = """
+sh("script") runs as the adb shell user and returns the output. sh([a, b]) runs several at the same time and returns an array, so only for reading. It reaches dumpsys, settings, cmd, pm, am, appops, content, logcat and /sdcard. No root, so other apps' private files can't be read. It has awk and the toybox tools; no python, sqlite3, curl or jq. It starts in /data/local/tmp/helm, which is yours and is kept. It can't touch, open or capture any screen; ui does that on yours. Dates and numbers in JS have no locale or time zone support: use sh("date") for that.
+read(path) and write(path, text) for files.
+look(path, page) shows you a picture or a page of a PDF from the phone.
 
 Apps, on your own hidden screen:
 ui.open(target): an app's name or package, a link (a web link opens in Chrome Canary, your browser; for the site's own app name it: {app: "YouTube"}), a file's path, a settings page such as "android.settings.BLUETOOTH_SETTINGS", or "package/.Activity". ui.open(target, {app, action, type, extras: {name: value}}) to choose the app or send an exact intent.
@@ -84,6 +98,11 @@ ui.rows(x) reads a list from here down as an array, one text per row, and marks 
 ui.look() shows you a picture of the screen, ui.look(x) one control close up; 4 at most in a program. For images, maps, charts, or a tap that did nothing.
 ui.ocr() reads text off the picture, for what an app draws without saying: [{text, at}] in reading order. ui.ocr(x) reads one part. Its lines can be tapped like elements. A character may be wrong."""
 
+    private const val WEB = """
+
+Web:
+http(url) returns the body as text; http(url, {method, headers, body}) for other text requests. With phone access, http(url, {saveTo, expectedType, maxBytes, overwrite}) saves an HTTPS GET and returns {status,contentType,bytes,path}. A simple name goes under /data/local/tmp/helm/downloads/ or give /sdcard/Download/name. Defaults to 25 MiB, at most 64 MiB, no overwrite."""
+
     private const val LINUX = """
 
 Linux:
@@ -96,7 +115,7 @@ learn("name", "text") keeps something you worked out as a guide: its first line 
 
     /** [off] includes what this phone hasn't got. */
     fun offered(off: Set<Group>, scheduling: Boolean = true): List<ToolDef> {
-        val about = JS + (if (Group.MEMORY in off) THIS_CHAT else EVERY_CHAT) + (if (scheduling) SCHEDULE else "") + listOf(Group.COMMANDS to COMMANDS, Group.SCREENS to SCREENS, Group.LINUX to LINUX, Group.MEMORY to MEMORY).filter { it.first !in off }.joinToString("") { it.second }
+        val about = JS + (if (Group.MEMORY in off) THIS_CHAT else EVERY_CHAT) + (if (scheduling) SCHEDULE else "") + listOf(Group.PHONE to PHONE, Group.WEB to WEB, Group.LINUX to LINUX, Group.MEMORY to MEMORY).filter { it.first !in off }.joinToString("") { it.second }
         fun p(type: String, about: String) = JSONObject().put("type", type).put("description", about)
         val parameters = JSONObject().put("type", "object")
             .put("properties", JSONObject()
@@ -127,18 +146,18 @@ learn("name", "text") keeps something you worked out as a guide: its first line 
      * do a particular one is in the guides, and installed apps are looked up.
      */
     fun system(skills: String, notes: List<String>, device: String, functions: String = "", off: Set<Group> = emptySet(), missing: Set<Group> = emptySet()): String {
-        val commands = Group.COMMANDS !in off + missing
-        val screens = Group.SCREENS !in off + missing
+        val phone = Group.PHONE !in off + missing
+        val web = Group.WEB !in off + missing
         val linux = Group.LINUX !in off + missing
         val ways = listOfNotNull(
-            if (commands) "The phone itself (settings, battery, storage, notifications, calendar, files), and anything to count or compare: sh." else null,
-            if (commands && functions.isNotEmpty()) "Something in an app that has functions of its own ($functions): call them; the app-functions guide shows how." else null,
-            if (screens) "What only the app can show or do, or a site that needs the owner's sign-in (in Chrome Canary; see the web guide): ui. Slower, so open a link straight to the right page when there is one." else null,
+            if (phone) "The phone itself (settings, battery, storage, notifications, calendar, files), and anything to count or compare: sh." else null,
+            if (phone && functions.isNotEmpty()) "Something in an app that has functions of its own ($functions): call them; the app-functions guide shows how." else null,
+            if (phone) "What only the app can show or do, or a site that needs the owner's sign-in (in Chrome Canary; see the web guide): ui. Slower, so open a link straight to the right page when there is one." else null,
             if (linux) "Documents, spreadsheets, media, code, or serious data work: linux. Fetch what it needs from the phone, work there, bring back the result." else null,
             listOfNotNull(
-                if (commands) "http" else null,
+                if (web) "http" else null,
                 if (linux) "web in linux when the page needs scripts, or there are many to go through" else null,
-                if (screens && !linux) "a browser in ui when the page needs scripts or clicking" else null,
+                if (phone && !linux) "a browser in ui when the page needs scripts or clicking" else null,
             ).takeIf { it.isNotEmpty() }?.let { "Public web pages: " + it.joinToString("; ") + "." },
         )
         return """

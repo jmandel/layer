@@ -406,7 +406,7 @@ internal fun SQLiteDatabase.chat(id: String, whole: Boolean): Chat? {
         Chat(
             id, it.getString(0), updatedAt = it.getLong(1), leaf = it.getString(2), model = ModelChoice(it.getString(3), it.getString(4), it.getString(5)),
             lastApp = it.getString(6), pictureAt = it.getString(7), spent = it.getLong(8), tokensIn = it.getLong(9), tokensOut = it.getLong(10),
-            off = Tools.Group.entries.filter { g -> g.name in off }.toSet(), seqs = it.getInt(12),
+            off = Tools.Group.parse(off), seqs = it.getInt(12),
         )
     }
     // Sorted here, for there it would drag every output along.
