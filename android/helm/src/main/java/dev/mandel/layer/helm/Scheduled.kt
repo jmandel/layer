@@ -24,12 +24,15 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -101,45 +104,69 @@ private val JobState.label: String
     }
 
 @Composable
-private fun Definition(spec: JobSpec, next: Long?, preview: Boolean = false, state: JobState? = null) {
+private fun Definition(
+    spec: JobSpec,
+    next: Long?,
+    preview: Boolean = false,
+    state: JobState? = null,
+    boundChat: String? = null,
+    sourceChat: String? = null,
+    openChat: ((String) -> Unit)? = null,
+) {
     var expanded by rememberSaveable(spec) { mutableStateOf(false) }
+    val scheme = MaterialTheme.colorScheme
     val cadence = spec.cadenceSummary
-    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        StatusBadge(cadence.substringBefore(" · "))
-        if (state != null && state != JobState.Active) StatusBadge(state.label)
-    }
     val timing = when {
         spec.requiresExactAlarm -> "Up to ${spec.lateMs / 1000} s late"
         spec.time != null -> "Flexible"
         else -> ""
     }
-    val schedule = listOf(cadence.substringAfter(" · ", ""), timing).filter(String::isNotBlank)
-    if (schedule.isNotEmpty()) Detail(schedule.joinToString(" · "))
+    val headerParts = buildList {
+        if (state != null && state != JobState.Active) add(state.label)
+        add(cadence)
+        if (timing.isNotBlank()) add(timing)
+    }
+    Text(
+        headerParts.joinToString(" · "),
+        style = MaterialTheme.typography.labelLarge.tabular,
+        color = if (state == JobState.Paused) scheme.tertiary else scheme.primary,
+    )
     next?.let {
-        val timestamp = localTime(it)
-        Column(Modifier.semantics(mergeDescendants = true) {}) {
-            Detail("Next · " + timestamp.substringBefore(" · "))
-            Text(timestamp.substringAfter(" · "), style = MaterialTheme.typography.titleLarge.tabular)
-        }
+        Text("Next · " + localTime(it), style = MaterialTheme.typography.titleMedium.tabular)
     }
     if (spec.waitHop > 0) Detail("Check-in ${spec.waitHop} of $MAX_WAIT_HOPS")
-    val mode = when {
-        spec.triage -> "Triage"
-        spec.code != null -> "Script · can ask"
-        else -> "Ask"
+    val modelLabel = spec.model.label.ifBlank { spec.model.modelId ?: "Auto" }
+    val modelLine = when {
+        spec.triage -> "Script + $modelLabel"
+        spec.code != null -> "Script · $modelLabel"
+        else -> modelLabel
     }
-    val thread = when {
+    val tools = Tools.Group.entries.filter { it !in spec.off }.joinToString { it.label }
+    val threadText = when {
         spec.chatId != null -> "Linked chat"
         spec.threadMode == ConversationMode.SHARED -> "Shared routine chat"
-        else -> "New chat"
+        else -> "New chat per run"
     }
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        val model = spec.model.label.removeSuffix(" · On this phone")
-        val location = if (spec.model.onPhone) "on this phone" else "in the cloud"
-        Text("$mode $model $location", style = MaterialTheme.typography.bodyLarge)
-        Detail(thread + (spec.maxSteps?.let { " · $it turns" } ?: ""))
-        val tools = Tools.Group.entries.filter { it !in spec.off }.joinToString { it.label }
+        Text(modelLine, style = MaterialTheme.typography.bodyLarge)
         Detail(if (tools.isBlank()) "No optional tools" else "Tools · $tools")
+        val jumpChat = boundChat ?: sourceChat?.takeIf { it.isNotBlank() }
+        if (openChat != null && jumpChat != null) {
+            Row(
+                Modifier.fillMaxWidth().clickable { openChat(jumpChat) }.heightIn(min = 40.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Detail(threadText + (spec.maxSteps?.let { " · $it turns" } ?: ""))
+                Spacer(Modifier.weight(1f))
+                Text(
+                    if (boundChat != null) "Open chat" else "Source chat",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = scheme.primary,
+                )
+            }
+        } else {
+            Detail(threadText + (spec.maxSteps?.let { " · $it turns" } ?: ""))
+        }
     }
     spec.url?.let { Detail(it) }
     spec.until?.let { Detail("Expires " + localTime(it)) }
@@ -311,7 +338,12 @@ internal fun androidx.compose.foundation.lazy.LazyListScope.routineItems(
         item("section:$label") {
             Row(Modifier.fillMaxWidth().padding(top = 16.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                 SectionTitle(label, Modifier.weight(1f))
-                if (count != null) StatusBadge(count.toString())
+                if (count != null)
+                    Text(
+                        count.toString(),
+                        style = MaterialTheme.typography.labelLarge.tabular,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
             }
         }
     fun plans(rows: List<Plan>) {
@@ -522,7 +554,9 @@ internal fun Scheduled(
                 leadingDescription = "Back",
                 onLeadingClick = back,
                 trailing = {
-                    if (p != null && p.spec.waitHop == 0) DeleteRoutine(p, back)
+                    if (p != null && p.spec.waitHop == 0) {
+                        RoutineMenu(p, records.any { it.result.kind == ResultKind.Running }, back)
+                    }
                 })
         }) { top ->
             LazyColumn(Modifier.fillMaxWidth(), state, contentPadding = PaddingValues(gutter, top + 8.dp, gutter, 24.dp)) {
@@ -532,7 +566,14 @@ internal fun Scheduled(
                     val triggers = list.triggers.filter { it.job == p.id }
                     item("definition:${p.id}") {
                         RoutineCard {
-                            Definition(p.spec, p.next.takeIf { p.active && it > 0 }, state = p.state)
+                            Definition(
+                                p.spec,
+                                p.next.takeIf { p.active && it > 0 },
+                                state = p.state,
+                                boundChat = p.sharedChat ?: p.spec.chatId,
+                                sourceChat = p.source,
+                                openChat = openChat,
+                            )
                             records.firstOrNull()?.let { Detail("Last · " + localTime(it.at)) }
                             p.reason?.let { Detail(it) }
                             if (p.notification != null) Detail("${p.matches} matches · ${p.suppressed} suppressed")
@@ -563,13 +604,19 @@ internal fun Scheduled(
 }
 
 @Composable
-private fun DeleteRoutine(plan: Plan, back: () -> Unit) {
+private fun RoutineMenu(plan: Plan, running: Boolean, back: () -> Unit) {
     val jobs = LocalContext.current.jobs
     var menu by remember(plan.id) { mutableStateOf(false) }
     var deleting by remember(plan.id) { mutableStateOf(false) }
     Box {
         LayerIconButton(LayerIcons.More, "More routine options", onClick = { menu = true })
         DropdownMenu(menu, { menu = false }) {
+            if (plan.sharedChat != null && !running) {
+                DropdownMenuItem(
+                    text = { Text("Start fresh thread") },
+                    onClick = { menu = false; jobs.change { jobs.startFresh(plan.id) } },
+                )
+            }
             DropdownMenuItem(
                 text = { Text("Delete", color = MaterialTheme.colorScheme.error) },
                 onClick = { menu = false; deleting = true },
@@ -598,8 +645,10 @@ private fun DeleteRoutine(plan: Plan, back: () -> Unit) {
 private fun ChatLink(plan: Plan, openChat: (String) -> Unit) {
     val bound = plan.sharedChat ?: plan.spec.chatId
     val chat = bound ?: plan.source.takeIf { it.isNotBlank() } ?: return
-    OutlinedButton({ openChat(chat) }) { Text(if (bound != null) "Open chat" else "Source chat") }
+    TextButton({ openChat(chat) }) { Text(if (bound != null) "Open chat" else "Source chat") }
 }
+
+private val ActionShape = RoundedCornerShape(12.dp)
 
 @Composable
 private fun Actions(plan: Plan, running: Boolean, access: Boolean, openChat: (String) -> Unit) {
@@ -609,22 +658,26 @@ private fun Actions(plan: Plan, running: Boolean, access: Boolean, openChat: (St
         return
     }
     fun change(action: String) = jobs.change { jobs.approve(Proposal("", action, plan)) }
-    Column(Modifier.padding(top = 12.dp)) {
+    Column(Modifier.padding(top = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         if (plan.requiresExactAlarm && !access && plan.state != JobState.Finished) AlarmAccess()
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            if (running) Button({ jobs.change { jobs.stopRoutine(plan.id) } }) { Text("Stop") }
-            else if (plan.state != JobState.Finished && plan.reason != "Review access")
-                Button({ change("runNow") }) { Text("Run now") }
-            if (plan.active) FilledTonalButton({ change("pause") }) { Text("Pause") }
-            if (plan.state == JobState.Paused && (access || !plan.requiresExactAlarm))
-                AccessButton(plan) {
-                    FilledTonalButton({ change("resume") }) { Text(if (plan.reason == "Review access") "Approve and resume" else "Resume") }
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (running) {
+                FilledTonalButton({ jobs.change { jobs.stopRoutine(plan.id) } }, Modifier.weight(1f), shape = ActionShape) { Text("Stop") }
+            } else if (plan.state != JobState.Finished && plan.reason != "Review access") {
+                FilledTonalButton({ change("runNow") }, Modifier.weight(1f), shape = ActionShape) { Text("Run now") }
+            }
+            if (plan.active) {
+                OutlinedButton({ change("pause") }, Modifier.weight(1f), shape = ActionShape) { Text("Pause") }
+            }
+            if (plan.state == JobState.Paused && (access || !plan.requiresExactAlarm)) {
+                Box(Modifier.weight(1f)) {
+                    AccessButton(plan) {
+                        OutlinedButton({ change("resume") }, Modifier.fillMaxWidth(), shape = ActionShape) {
+                            Text(if (plan.reason == "Review access") "Approve & resume" else "Resume")
+                        }
+                    }
                 }
-        }
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            ChatLink(plan, openChat)
-            if (plan.sharedChat != null && !running)
-                TextButton({ jobs.change { jobs.startFresh(plan.id) } }) { Text("Start fresh") }
+            }
         }
     }
 }
