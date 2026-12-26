@@ -880,9 +880,9 @@ class WorkerTest {
         val run = Execution(spec("""{"everySeconds":900}""").copy(threadMode = ConversationMode.SHARED), input = "UNTRUSTED")
         for (model in listOf(ModelChoice(), ModelChoice("phone", "local", "id"))) {
             val view = c.copy(model = model)
-            val asked = h.history.request(view, "system", emptyList(), null, run, 100000).first
+            val asked = h.history.request(view, "system", emptyList(), null, run, 100000).conversation
             assertEquals(9, asked.messages.filterIsInstance<ChatMessage.User>().count { it.text.contains("prompt") })
-            val limited = h.history.request(view, "system", emptyList(), null, run, null).first
+            val limited = h.history.request(view, "system", emptyList(), null, run, null).conversation
             assertTrue(Compactor.estimate(limited) <= 4096 * 0.7)
             assertTrue(limited.encode().toByteArray().size <= 131072)
             assertTrue(limited.encode().contains("UNTRUSTED"))

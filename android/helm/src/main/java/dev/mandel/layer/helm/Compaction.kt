@@ -102,7 +102,7 @@ fun rows(path: List<Entry>, compact: Boolean): Pair<List<Row>, Set<String>> {
 data class Size(val tokens: Int, val bytes: Int)
 
 /** When a model that takes [limit] tokens is told to make room. */
-class Room(limit: Int) {
+class Room(limit: Int, wireLimit: Int = LAYER_MAX) {
     /**
      * Something a request has at most [most] of. At [ceiling] Helm leaves out old
      * results itself, for the next request might fail. The first nudge comes from
@@ -115,7 +115,7 @@ class Room(limit: Int) {
     }
 
     val tokens = limit.coerceAtLeast(1_000).let { Line(it, maxOf((it * 0.85).toInt(), it - 20_000), cap = 200_000) }
-    val bytes = Line(LAYER_MAX, 1_900_000)
+    val bytes = Line(wireLimit, (1_900_000L * wireLimit / LAYER_MAX).toInt())
     /** The newest part, which stays as it is, in tokens. */
     val tail = tokens.first / 10
 
@@ -131,6 +131,43 @@ class Room(limit: Int) {
         const val LAYER_MAX = 2 * 1024 * 1024
         const val UNKNOWN = 128_000
     }
+}
+
+enum class ContextLevel { QUIET, GETTING_FULL, TIGHT, FULL }
+enum class ContextConstraint { TOKENS, WIRE }
+
+/** A single request on the selected branch, independent of cumulative billing. */
+data class ContextUsage(
+    val activeTokens: Int, val tokenLimit: Int?, val wireBytes: Int, val wireLimit: Int,
+    val onPhone: Boolean = false, val sharedRoutine: Boolean = false,
+    val trimmedCount: Int = 0, val collapsedCount: Int = 0, val lastCompactionId: String? = null,
+) {
+    val tokenRatio = tokenLimit?.let { activeTokens.toFloat() / it }
+    val wireRatio = wireBytes.toFloat() / wireLimit
+    val limiting = if (tokenRatio != null && tokenRatio >= wireRatio) ContextConstraint.TOKENS else ContextConstraint.WIRE
+    val level: ContextLevel
+    val fill: Float?
+
+    init {
+        val room = Room(tokenLimit ?: Room.UNKNOWN, wireLimit)
+        // The fallback window is for internal nudges only.
+        val size = Size(if (tokenLimit == null) 0 else activeTokens, wireBytes)
+        level = when {
+            room.tooMuch(size) -> ContextLevel.FULL
+            room.over(size) -> ContextLevel.TIGHT
+            room.level(size) >= 0 -> ContextLevel.GETTING_FULL
+            else -> ContextLevel.QUIET
+        }
+        fill = if (tokenRatio == null && level == ContextLevel.QUIET) null
+            else maxOf(tokenRatio ?: 0f, wireRatio).coerceIn(0f, 1f)
+    }
+}
+
+/** The same caps used to assemble and display a shared routine request. */
+internal class ContextBudget(limit: Int?, val shared: Boolean) {
+    private val known = limit?.takeIf { it > 0 }
+    val tokens = if (shared) ((known ?: 4096) * 0.7).toInt().coerceAtLeast(1) else known
+    val bytes = if (shared) 128 * 1024 else Room.LAYER_MAX
 }
 
 /**
@@ -150,17 +187,33 @@ class Compactor(private val store: Store, private val history: History, private 
     private fun room(c: Chat) = Room(limit(c.model)?.takeIf { it > 0 } ?: Room.UNKNOWN)
 
     /** The provider counted [tokens] in the request [asked]. */
-    fun reported(id: String, model: ModelChoice, asked: Conversation, tokens: Long?, leaf: String? = store.chat(id)?.leaf) {
-        if (tokens != null && tokens > 0) reports[id] = Report(model, leaf, tokens.coerceAtMost(Int.MAX_VALUE / 2L).toInt(), estimate(asked))
+    fun reported(id: String, model: ModelChoice, asked: Conversation, tokens: Long?, leaf: String? = store.chat(id)?.leaf) =
+        reported(id, model, estimate(asked), tokens, leaf)
+
+    internal fun reported(id: String, model: ModelChoice, estimate: Int, tokens: Long?, leaf: String?) {
+        if (tokens != null && tokens > 0) reports[id] = Report(model, leaf, tokens.coerceAtMost(Int.MAX_VALUE / 2L).toInt(), estimate)
     }
 
     private fun size(c: Chat): Size {
         val (system, tools) = told(c.id)
-        val asked = Conversation(system, history.of(c).first, tools)
-        val now = estimate(asked)
+        return calibratedSize(c, history.request(c, system, tools, null, null, limit(c.model)))
+    }
+
+    private fun calibratedSize(c: Chat, asked: History.Request): Size {
+        val now = asked.estimate
         val r = reports[c.id]?.takeIf { r -> r.model == c.model && (r.leaf == null || c.path.any { it.id == r.leaf }) }
         val tokens = if (r == null) now else if (now >= r.estimate) r.tokens + now - r.estimate else (r.tokens.toLong() * now / r.estimate).toInt()
-        return Size(tokens, bytes(asked.encode()))
+        return Size(tokens, asked.encoded.size)
+    }
+
+    internal fun usage(c: Chat, asked: History.Request): ContextUsage {
+        val budget = asked.budget
+        val size = calibratedSize(c, asked)
+        val last = c.path.asReversed().firstNotNullOfOrNull { e ->
+            Compaction.of(e)?.takeIf { it.nudge == null }?.let { e.id to it }
+        }
+        return ContextUsage(size.tokens, budget.tokens, size.bytes, budget.bytes, c.model.onPhone, budget.shared,
+            last?.second?.trim?.size ?: 0, last?.second?.collapse?.size ?: 0, last?.first)
     }
 
     /** Whether a chat was still about too much for its model when it was last asked, with all left out that could be. */

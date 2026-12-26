@@ -32,6 +32,8 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.CoroutineStart
@@ -47,9 +49,14 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.transformLatest
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.update
@@ -201,6 +208,69 @@ class Agent(private val app: Context) {
     private val compactor = Compactor(store, history, limit = { limits[it.accountId to it.modelId] }, told = ::told).apply {
         measure = { if (Log.isLoggable("HelmCompaction", Log.DEBUG)) Log.d("HelmCompaction", it.toString()) }
     }
+    // One immutable snapshot per active run. Its identity is the committed revision,
+    // including tool results that replace an entry without moving the leaf.
+    private class Snapshot(val chat: Chat, val request: ContextUsage? = null)
+    private val activeContexts = MutableStateFlow<Map<String, Snapshot>>(emptyMap())
+    private val capabilityRevision = MutableStateFlow(0)
+
+    init {
+        store.onRunCommit = { id, chat ->
+            activeContexts.update { if (chat == null) it - id else it + (id to Snapshot(chat)) }
+        }
+    }
+
+    private val readings = mutableMapOf<String, StateFlow<ContextUsage?>>()
+
+    /** Share one measurement per observed thread and release it when Store evicts the chat. */
+    @Synchronized
+    fun observeContext(chatId: String): StateFlow<ContextUsage?> = readings.getOrPut(chatId) {
+        val job = Job(scope.coroutineContext.job)
+        val owner = CoroutineScope(scope.coroutineContext + job)
+        owner.launch {
+            open.first { chatId !in it }
+            synchronized(this@Agent) { readings.remove(chatId) }
+            job.cancel()
+        }
+        contextReadings(chatId).stateIn(owner, SharingStarted.WhileSubscribed(replayExpirationMillis = 0), null)
+    }
+
+    private data class ContextKey(
+        val snapshot: Snapshot?, val chat: Chat?, val capabilities: Int, val linuxReady: Boolean, val skills: Long,
+    )
+
+    /** During a stream, open changes but the snapshot stays put. */
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    private fun contextReadings(chatId: String): Flow<ContextUsage?> =
+        combine(open, activeContexts, capabilityRevision, linux.state, skills.revision) { chats, active, revision, linux, skills ->
+            val snapshot = active[chatId]
+            ContextKey(snapshot, snapshot?.chat ?: chats[chatId], revision, linux == Linux.State.READY, skills)
+        }.distinctUntilChanged().transformLatest { key ->
+            val (snapshot, chat) = key
+            if (chat == null) return@transformLatest emit(null)
+            val run = execution(chatId)
+            val model = run?.spec?.model ?: chat.model
+            val limit = limits[model.accountId to model.modelId]
+            val reading = snapshot?.request?.let {
+                // Limits can arrive mid-stream. Preserve the exact messages, including any nudge.
+                it.copy(tokenLimit = ContextBudget(limit, it.sharedRoutine).tokens)
+            } ?: try {
+                // Coalesce closely spaced saves and allow a prepared request to supersede this preview.
+                delay(75)
+                val view = if (chat.model == model) chat else chat.copy(model = model)
+                val (system, tools) = told(chatId)
+                compactor.usage(view, history.request(view, system, tools, null, run, limit))
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // A shared run may already exceed its budget. Keep the last valid reading.
+                return@transformLatest
+            }
+            if (key.capabilities == capabilityRevision.value && key.linuxReady == linux.ready &&
+                key.skills == skills.revision.value && activeContexts.value[chatId] === snapshot &&
+                (snapshot != null || open.value[chatId] === chat)) emit(reading)
+        }.distinctUntilChanged().flowOn(Dispatchers.Default)
+
     private val worker = Worker(scope, store, drafts, unread, OnPhone(), SystemClock::elapsedRealtime, ::discard, began = { RunService.start(app) }, ended = { id ->
         if (!guests.containsKey(id)) {
             RunService.finished(app, chat(id))
@@ -352,12 +422,16 @@ class Agent(private val app: Context) {
         val caps: Capabilities = inference.capabilities() ?: return@launch
         needsLayerUpdate.value = caps.protocolVersion < InferenceWire.CONVERSATION_PROTOCOL_VERSION
         needsModelAccess.value = !caps.cloudGranted
+        val previousBlind = blind
         blind = caps.models.filter { InputModality.IMAGE !in it.inputs }.map { it.accountId to it.id }.toSet()
         val known = HashMap<Pair<String?, String?>, Int>()
         for (m in caps.models) m.contextTokens?.let { known[m.accountId to m.id] = it }
         val cloud = caps.profiles.filter { !it.local }
         cloud.filter { it.id == caps.defaults[Tier.SMART_CLOUD] }.ifEmpty { cloud }.mapNotNull { known[it.accountId to it.modelId] }.minOrNull()?.let { known[null to null] = it }
-        limits = known
+        if (limits != known || blind != previousBlind) {
+            limits = known
+            capabilityRevision.update { it + 1 }
+        }
         _models.value = listOf(ModelChoice()) + caps.models.filter { !it.provider.local || it.availability == Availability.READY }
             .map { ModelChoice(if (it.provider.local) it.label + " · On this phone" else it.label, it.accountId, it.id) }
     }
@@ -647,20 +721,26 @@ class Agent(private val app: Context) {
             store.phase(id, "Preparing history")
             store.withHelm(id) { if (Tools.Group.PHONE !in disabled(id)) servers[id]?.let { handOver(id, it) } }
             val chat = store.chat(id)!!
-            val model = scheduled(id)?.model ?: chat.model
+            val run = execution(id)
+            val model = run?.spec?.model ?: chat.model
+            val view = if (chat.model == model) chat else chat.copy(model = model)
+            val limit = limits[model.accountId to model.modelId]
             val (system, tools) = told(id)
-            val (asked,pictures) = history.request(chat.copy(model = model),system,tools,nudge,execution(id),limits[model.accountId to model.modelId])
+            val asked = history.request(view, system, tools, nudge, run, limit)
+            val usage = compactor.usage(view, asked)
+            val estimate = asked.estimate
+            activeContexts.update { it + (id to Snapshot(view, usage)) }
             val request = InferenceRequest(
                 target = model.modelId?.let { Target.Model(model.accountId.orEmpty(), it) } ?: Target.TierTarget(Tier.SMART_CLOUD),
-                parts = listOf(textPart(asked.encode())) + pictures.mapNotNull { chats.picture(it)?.let(::imagePart) },
+                parts = listOf(textPart(asked.encoded)) + asked.pictures.mapNotNull { chats.picture(it)?.let(::imagePart) },
                 privacy = if (model.onPhone) Privacy.LOCAL_ONLY else Privacy.ALLOW_CLOUD,
                 maxOutputTokens = if (model.onPhone) 2_048 else 16_000,
                 conversation = true,
             )
             store.awaitHelm(id)
             store.phase(id, "Waiting for the model")
-            emitAll((scripted(asked) ?: inference.generate(request)).map {
-                if (it is InferenceEvent.Completed) compactor.reported(id, model, asked, it.usage.inputTokens, chat.leaf)
+            emitAll((scripted(asked.conversation) ?: inference.generate(request)).map {
+                if (it is InferenceEvent.Completed) compactor.reported(id, model, estimate, it.usage.inputTokens, chat.leaf)
                 val why = (it as? InferenceEvent.Failed)?.error
                 if (why?.code == InferenceErrorCode.ACCESS_REQUIRED) needsModelAccess.value = true
                 val tooLong = why?.code == InferenceErrorCode.CONTEXT_TOO_LARGE || why?.code == InferenceErrorCode.PROVIDER_ERROR && compactor.full(id)
@@ -1442,10 +1522,10 @@ class Agent(private val app: Context) {
         }
     }
 
-    private fun textPart(s: String): Part.TextFile {
+    private fun textPart(bytes: ByteArray): Part.TextFile {
         val f = File.createTempFile("chat", ".json", app.cacheDir)
-        f.writeText(s)
-        val size = f.length()
+        f.writeBytes(bytes)
+        val size = bytes.size.toLong()
         val fd = ParcelFileDescriptor.open(f, ParcelFileDescriptor.MODE_READ_ONLY)
         f.delete() // the descriptor keeps it readable
         return Part.TextFile(fd, size)

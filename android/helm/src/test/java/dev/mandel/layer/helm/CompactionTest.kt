@@ -70,6 +70,122 @@ class CompactionTest {
         }
     }
 
+    private fun usage(c: Chat, run: Execution? = null): ContextUsage {
+        val asked = history.request(c, "", emptyList(), null, run, limit)
+        return compactor.usage(c, asked)
+    }
+
+    @Test fun ringUsesTheFullerCeilingAndRegularRoomThresholds() {
+        val room = Room(128_000)
+        fun reading(tokens: Int, bytes: Int) = ContextUsage(tokens, 128_000, bytes, Room.LAYER_MAX)
+        val quiet = reading(64_000, 1024)
+        assertEquals(0.5f, quiet.fill)
+        assertEquals(ContextConstraint.TOKENS, quiet.limiting)
+        val wire = reading(64_000, 3 * Room.LAYER_MAX / 4)
+        assertEquals(0.75f, wire.fill)
+        assertEquals(ContextConstraint.WIRE, wire.limiting)
+        for (line in listOf(room.tokens, room.bytes)) {
+            fun at(n: Int) = if (line === room.tokens) reading(n, 0) else reading(0, n)
+            assertEquals(ContextLevel.QUIET, at(line.first - 1).level)
+            assertEquals(ContextLevel.GETTING_FULL, at(line.first).level)
+            assertEquals(ContextLevel.TIGHT, at(line.ceiling).level)
+            assertEquals(ContextLevel.FULL, at(line.most).level)
+            assertEquals(1f, at(line.most * 2).fill)
+        }
+        assertEquals(2f, reading(256_000, 0).tokenRatio)
+        assertEquals(ContextLevel.QUIET, quiet.copy(activeTokens = 96_000, tokenLimit = 1_000_000).level)
+    }
+
+    @Test fun unknownWindowOnlyWarnsForWirePressure() {
+        val first = Room(Room.UNKNOWN).bytes.first
+        val unknown = ContextUsage(500_000, null, first - 1, Room.LAYER_MAX)
+        assertEquals(null, unknown.fill)
+        assertEquals(ContextLevel.QUIET, unknown.level)
+        val warning = unknown.copy(wireBytes = first)
+        assertEquals(ContextLevel.GETTING_FULL, warning.level)
+        assertEquals(ContextConstraint.WIRE, warning.limiting)
+        assertEquals(warning.wireRatio, warning.fill)
+    }
+
+    @Test fun compactionAndBranchSelectionChangeOnlyActiveUsage() {
+        val id = open()
+        val root = owner(id, "start")
+        val call = turn(id, much(20_000)).single()
+        store.edit(id) { it.copy(tokensIn = 101_000L) }
+        val before = chat(id)
+        compactor.reported(id, before.model, Conversation("", sent(id), emptyList()), 30_000)
+        assertEquals(30_000, usage(before).activeTokens)
+        val compact = add(id, Compaction(trim = listOf(call.id)).entry())
+        add(id, Compaction(nudge = "make room").entry())
+        val after = usage(chat(id))
+        assertTrue(after.activeTokens < 1000)
+        assertTrue(after.wireBytes < usage(before).wireBytes)
+        assertEquals(compact.id, after.lastCompactionId)
+        assertEquals(1, after.trimmedCount)
+        assertEquals(101_000L, chat(id).tokensIn)
+        store.edit(id) { it.copy(leaf = root.id) }
+        owner(id, much(1000))
+        val sibling = usage(chat(id))
+        assertEquals(Compactor.tokens(sent(id)), sibling.activeTokens)
+        assertEquals(null, sibling.lastCompactionId)
+        store.edit(id) { it.copy(leaf = call.id) }
+        assertEquals(30_000, usage(chat(id)).activeTokens)
+    }
+
+    @Test fun phoneMeasuresShortenedResultsAndOnlyRetainedPictures() {
+        val id = open(ModelChoice("Phone", ModelChoice.ON_PHONE))
+        val call = turn(id, much(15_000)).single()
+        val pictures = listOf("one", "two")
+        pictures.forEach { chats.pictureFile(it).writeText("picture") }
+        store.tool(id, call.id, save = true) { it.copy(pictures = pictures) }
+        val shown = history.shown(chat(id))
+        assertEquals(listOf("two"), shown.pictures)
+        val reading = usage(chat(id))
+        assertTrue(reading.onPhone)
+        assertEquals(Compactor.tokens(shown.rows.flatMap { it.second }), reading.activeTokens)
+        assertTrue(reading.activeTokens in 2700..3000)
+        assertTrue(reading.wireBytes < 7000)
+    }
+
+    @Test fun sharedReadingMeasuresTheBudgetedRequestOnlyWhileRunning() {
+        val id = open()
+        val run = Execution(spec("""{"everySeconds":900}""").copy(threadMode = ConversationMode.SHARED))
+        repeat(12) { add(id, Entry(parent = null, kind = Entry.Kind.OWNER, text = much(500), routineRunId = "$it")) }
+        turn(id, much(40_000))
+        limit = null
+        val shared = usage(chat(id), run)
+        assertTrue(shared.sharedRoutine)
+        assertEquals(2867, shared.tokenLimit)
+        assertEquals(128 * 1024, shared.wireLimit)
+        assertTrue(shared.activeTokens <= shared.tokenLimit!!)
+        limit = 100_000
+        val known = usage(chat(id), run)
+        assertEquals(70_000, known.tokenLimit)
+        assertTrue(known.wireBytes < known.wireLimit)
+        val interactive = usage(chat(id))
+        assertFalse(interactive.sharedRoutine)
+        assertEquals(100_000, interactive.tokenLimit)
+        assertTrue(interactive.wireBytes > known.wireLimit)
+    }
+
+    @Test fun runSnapshotsIgnoreStreamingAndIncludeInPlaceToolCompletion() {
+        val id = open()
+        val snapshots = mutableListOf<Chat?>()
+        store.onRunCommit = { _, chat -> snapshots += chat }
+        store.begin(Run(id, 0, "Starting"))
+        val e = Entry(parent = null, kind = Entry.Kind.TOOL, turn = "t", tool = ToolRun("call", "js", ""))
+        store.edit(id, save = false) { it.with(e) }
+        repeat(100) { store.tool(id, e.id) { it.copy(args = it.args + " ") } }
+        assertEquals(1, snapshots.size)
+        store.save(id)
+        store.tool(id, e.id, save = true) { it.copy(output = "finished", state = ToolRun.State.DONE) }
+        store.end(id)
+        assertEquals(4, snapshots.size)
+        assertEquals(snapshots[1]!!.leaf, snapshots[2]!!.leaf)
+        assertEquals("finished", snapshots[2]!!.entry(e.id)!!.tool!!.output)
+        assertEquals(null, snapshots.last())
+    }
+
     @Test fun earlyNudgeRequiresOldResultsAndProtectsPrefixesAndTail() {
         val id = open()
         val metrics = mutableListOf<Compactor.Sample>()

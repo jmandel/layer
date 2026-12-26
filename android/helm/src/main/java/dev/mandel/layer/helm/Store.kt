@@ -20,6 +20,9 @@ class Store(private val db: ChatDb) {
     /** Told of a chat as it now is on disk. */
     var wrote: (Chat) -> Unit = {}
 
+    /** Stable run snapshots only, excluding streamed edits. Null when the run ends. */
+    internal var onRunCommit: (String, Chat?) -> Unit = { _, _ -> }
+
     // Only [db]'s thread uses these.
     /** The open ones as they are on disk, the last used at the end. */
     private val saved = LinkedHashMap<String, Chat>()
@@ -74,6 +77,7 @@ class Store(private val db: ChatDb) {
 
     /** Has it written, by and by. */
     fun save(id: String) {
+        if (run(id) != null) onRunCommit(id, open.value[id])
         open.value[id]?.head?.let { h -> list.update { l -> l?.map { if (it.id == id) h else it } } }
         db.later { attempt(id) }
     }
@@ -135,8 +139,14 @@ class Store(private val db: ChatDb) {
     /** Those of [files] that surely no chat uses, on disk or not. */
     fun unused(files: Set<String>): Set<String> = db.unused(files) - open.value.values.flatMap { it.uses }.toSet()
 
-    fun begin(r: Run) = runs.update { it + (r.chatId to r) }
-    fun end(id: String) = runs.update { it - id }
+    fun begin(r: Run) {
+        runs.update { it + (r.chatId to r) }
+        onRunCommit(r.chatId, open.value[r.chatId])
+    }
+    fun end(id: String) {
+        runs.update { it - id }
+        onRunCommit(id, null)
+    }
     fun change(id: String, f: (Run) -> Run) = runs.update { m -> m[id]?.let { m + (id to f(it)) } ?: m }
 
     /** Atomically reserve a transition before queuing any Binder work. */

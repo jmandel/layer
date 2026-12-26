@@ -4,6 +4,13 @@ import android.app.NotificationManager
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.luminance
+import java.util.Locale
+import kotlin.math.roundToInt
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -1064,8 +1071,15 @@ private fun ChatPane(
                 }
             }
         }
+        val scrollScope = androidx.compose.runtime.rememberCoroutineScope()
         Composer(
             host, chat.id, if (run != null) "Add something" else "Ask for more", Modifier.padding(horizontal = gutter).padding(bottom = 12.dp),
+            contextRing = {
+                ContextRing(agent, chat, path) { index ->
+                    follow = false
+                    scrollScope.launch { state.scrollToItem(index) }
+                }
+            },
             ownership = run?.ownership,
             onStop = if (run != null) ({ agent.stop(chat.id) }) else null,
             model = chat.model.label, onModel = { picking = Picking(null) },
@@ -1445,6 +1459,106 @@ private fun LeftBehind(host: Host, chat: Chat) {
 
 // ---- the box ----
 
+private val ContextUsage.title get() = if (sharedRoutine) "Routine context" else "Context"
+private val ContextUsage.percent get() = "${(maxOf(tokenRatio ?: 0f, wireRatio) * 100).roundToInt()}%"
+
+@Composable
+private fun ContextRing(agent: Agent, chat: Chat, path: List<Entry>, onView: (Int) -> Unit) = key(chat.id) {
+    val reading by remember(agent, chat.id) { agent.observeContext(chat.id) }.collectAsState()
+    val usage = reading
+    var details by remember { mutableStateOf(false) }
+    val scheme = MaterialTheme.colorScheme
+    val arc = when (usage?.level) {
+        ContextLevel.GETTING_FULL -> scheme.primary
+        ContextLevel.TIGHT -> if (scheme.surface.luminance() < 0.5f) Color(0xFFFFBF47) else Color(0xFF925500)
+        ContextLevel.FULL -> scheme.error
+        else -> scheme.onSurfaceVariant.copy(alpha = 0.55f)
+    }
+    val label = when {
+        usage == null -> "Measuring context"
+        usage.fill == null -> "${usage.title}, limit unknown. Tap for details"
+        else -> {
+            val resource = if (usage.limiting == ContextConstraint.WIRE) "request size" else "tokens"
+            "${usage.title} ${usage.percent} full, $resource. Tap for details"
+        }
+    }
+    IconButton({ details = true }, Modifier.size(48.dp).semantics { contentDescription = label }, enabled = usage != null) {
+        Canvas(Modifier.size(16.dp)) {
+            val width = if (usage?.level == ContextLevel.TIGHT) 2.5.dp.toPx() else 2.dp.toPx()
+            val radius = (size.minDimension - width) / 2
+            drawCircle(scheme.onSurfaceVariant.copy(alpha = 0.18f), radius, style = Stroke(width))
+            usage?.fill?.let {
+                drawArc(arc, -90f, 360f * it, false, Offset(width / 2, width / 2),
+                    Size(radius * 2, radius * 2), style = Stroke(width))
+            }
+        }
+    }
+    if (details && usage != null) {
+        val index = usage.lastCompactionId?.let { id -> path.indexOfFirst { it.id == id } } ?: -1
+        ContextSheet(usage, chat, { details = false }, if (index < 0) null else ({ details = false; onView(index) }))
+    }
+}
+
+private fun requestSize(bytes: Int) = when {
+    bytes < 1024 -> "$bytes B"
+    bytes < 1024 * 1024 -> "${(bytes / 1024f).roundToInt()} KiB"
+    bytes % (1024 * 1024) == 0 -> "${bytes / (1024 * 1024)} MiB"
+    else -> String.format(Locale.US, "%.2f MiB", bytes / 1048576f)
+}
+
+@Composable
+private fun ContextLine(name: String, value: String) {
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(name, Modifier.weight(1f))
+        Text(value)
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ContextSheet(usage: ContextUsage, chat: Chat, onDismiss: () -> Unit, onView: (() -> Unit)?) {
+    fun count(n: Number) = String.format(Locale.US, "%,d", n)
+    val scheme = MaterialTheme.colorScheme
+    ModalBottomSheet(onDismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        containerColor = scheme.surfaceContainerLow) {
+        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).navigationBarsPadding()
+            .padding(horizontal = 24.dp).padding(bottom = 24.dp), Arrangement.spacedBy(10.dp)) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text(usage.title, Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
+                if (usage.fill != null) Text(usage.percent, style = MaterialTheme.typography.titleLarge)
+            }
+            val active = "~${count(usage.activeTokens)}"
+            Text(usage.tokenLimit?.let { "$active of ${count(it)} tokens" } ?: "$active tokens · limit unknown")
+            usage.tokenRatio?.let { ratio ->
+                LinearProgressIndicator(progress = { ratio.coerceIn(0f, 1f) }, modifier = Modifier.fillMaxWidth())
+            }
+            if (usage.sharedRoutine || usage.wireRatio >= 0.5f || usage.limiting == ContextConstraint.WIRE) {
+                ContextLine("Request size", "${requestSize(usage.wireBytes)} / ${requestSize(usage.wireLimit)}")
+            }
+            Text(when {
+                usage.sharedRoutine -> "Helm can omit older runs to fit the routine budget."
+                usage.onPhone -> "On this phone, long tool results are shortened to fit."
+                else -> "Helm can shorten older context while keeping your chat intact."
+            }, style = MaterialTheme.typography.bodyMedium, color = scheme.onSurfaceVariant)
+            if (usage.lastCompactionId != null) {
+                Text("Last compaction", style = MaterialTheme.typography.titleSmall)
+                Text(buildList {
+                    val t = usage.trimmedCount
+                    val c = usage.collapsedCount
+                    if (t > 0) add(if (t == 1) "1 tool result trimmed" else "$t tool results trimmed")
+                    if (c > 0) add(if (c == 1) "1 section summarized" else "$c sections summarized")
+                }.joinToString(", "))
+                if (onView != null) TextButton(onView) { Text("View last compaction") }
+            }
+            HorizontalDivider()
+            Text("Whole chat", style = MaterialTheme.typography.titleMedium)
+            ContextLine("Input", "${count(chat.tokensIn)} tokens")
+            ContextLine("Output", "${count(chat.tokensOut)} tokens")
+            if (chat.spent > 0) ContextLine("Reported cost", String.format(Locale.US, "$%.2f", chat.spent / 1_000_000.0))
+        }
+    }
+}
+
 /**
  * What to do next, all within reach of a thumb: the message on top, and under
  * it what goes with it (files, tools, the model) and ways to send it. What's in
@@ -1456,7 +1570,8 @@ private fun LeftBehind(host: Host, chat: Chat) {
 fun Composer(
     host: Host, chat: String?, hint: String, modifier: Modifier = Modifier,
     ownership: ScreenOwnership? = null, listenAtOnce: Boolean = false, onStop: (() -> Unit)? = null, model: String? = null, onModel: () -> Unit = {},
-    off: Set<Tools.Group> = emptySet(), onAllow: ((Tools.Group, Boolean) -> Unit)? = null, focus: Int = 0, onSend: (Draft, How) -> Unit,
+    off: Set<Tools.Group> = emptySet(), onAllow: ((Tools.Group, Boolean) -> Unit)? = null, focus: Int = 0,
+    contextRing: (@Composable () -> Unit)? = null, onSend: (Draft, How) -> Unit,
 ) {
     val agent = LocalContext.current.agent
     val drafts = agent.drafts
@@ -1497,18 +1612,21 @@ fun Composer(
                 }
             }
             if (draft.files.isNotEmpty()) FileRow(draft.files, { drafts.remove(chat, it) }, {}, Alignment.Start, Modifier.padding(start = 12.dp, end = 12.dp, top = 12.dp))
-            TextField(
-                value = value,
-                onValueChange = { v -> typed = v; if (v.text != draft.text) { host.voice.stop(); drafts.write(chat, v.text) } },
-                modifier = Modifier.fillMaxWidth().focusRequester(cursor),
-                placeholder = { Text(if (host.voice.listening) "Listening" else hint) },
-                maxLines = 6,
-                keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
-                colors = TextFieldDefaults.colors(
-                    focusedContainerColor = Color.Transparent, unfocusedContainerColor = Color.Transparent,
-                    focusedIndicatorColor = Color.Transparent, unfocusedIndicatorColor = Color.Transparent,
-                ),
-            )
+            Box(Modifier.fillMaxWidth()) {
+                TextField(
+                    value = value,
+                    onValueChange = { v -> typed = v; if (v.text != draft.text) { host.voice.stop(); drafts.write(chat, v.text) } },
+                    modifier = Modifier.fillMaxWidth().padding(end = if (contextRing == null) 0.dp else 48.dp).focusRequester(cursor),
+                    placeholder = { Text(if (host.voice.listening) "Listening" else hint) },
+                    maxLines = 6,
+                    keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
+                    colors = TextFieldDefaults.colors(
+                        focusedContainerColor = Color.Transparent, unfocusedContainerColor = Color.Transparent,
+                        focusedIndicatorColor = Color.Transparent, unfocusedIndicatorColor = Color.Transparent,
+                    ),
+                )
+                if (contextRing != null) Box(Modifier.align(Alignment.BottomEnd).padding(bottom = 4.dp)) { contextRing() }
+            }
             BoxWithConstraints {
                 val narrow = maxWidth < 320.dp
                 Row(Modifier.fillMaxWidth().padding(start = 4.dp, end = 4.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
