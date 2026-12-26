@@ -1,6 +1,8 @@
 package dev.mandel.layer
 
 import androidx.compose.runtime.Immutable
+import dev.mandel.layer.notifications.CLIENT
+import dev.mandel.layer.notifications.Grant
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -17,6 +19,7 @@ data class AccessScreen(
     val apps: List<AccessApp> = emptyList(),
     /** Newest first, at most [RECENT_LIMIT]. */
     val recent: List<AccessLogRow> = emptyList(),
+    val notificationSystem: String = "OFF",
 ) {
     companion object {
         const val RECENT_LIMIT = 60
@@ -25,12 +28,12 @@ data class AccessScreen(
 }
 
 @Immutable
-data class AccessRequest(val principal: String, val prefix: String, val question: String, val reason: String?) {
+data class AccessRequest(val principal: String, val prefix: String, val question: String, val reason: String?, val notification: Grant? = null) {
     val key: String get() = "req:$principal\u0000$prefix"
 }
 
 @Immutable
-data class AccessGrant(val prefix: String, val text: String)
+data class AccessGrant(val prefix: String, val text: String, val notification: Grant? = null)
 
 @Immutable
 data class AccessApp(
@@ -124,6 +127,31 @@ object AccessModel {
         }
 
         return AccessScreen(requests, apps, recent)
+    }
+
+    internal fun merge(base: AccessScreen, snapshot: Triple<String,List<Grant>,List<JSONObject>>, meta: (String) -> AppMeta): AccessScreen {
+        val (system,grants,audit) = snapshot
+        val requests = base.requests.toMutableList()
+        val apps = base.apps.associateByTo(linkedMapOf()) { it.principal }
+        for (g in grants) {
+            if (g.state !in setOf("PENDING","ALLOWED")) continue
+            val recipient = meta(CLIENT)
+            val action = if (g.scope == "MATCH") "receive matching notifications" else "read currently active notifications"
+            val description = "$action from ${g.pkg} and send their text to the selected model"
+            val key = "notification/${g.scope}/${g.pkg}"
+            if (g.state == "PENDING") requests += AccessRequest(CLIENT,key,"Allow ${recipient.label} ($CLIENT) to $description?",g.reason.ifBlank { null },g)
+            else {
+                val app = apps[CLIENT] ?: AccessApp(CLIENT,recipient.label,null,emptyList(),!recipient.installed)
+                apps[CLIENT] = app.copy(grants = app.grants + AccessGrant(key,"May $description",g))
+            }
+        }
+        val recent = audit.mapIndexed { i,o ->
+            val at = o.getLong("at")
+            val state = o.getString("operation")
+            AccessLogRow("notifications:$at:$i","$CLIENT · ${o.getString("package")} · ${o.getString("scope")} · $state",state=="DENIED",at)
+        }
+        return AccessScreen(requests,apps.values.sortedBy { it.label.lowercase() },
+            (base.recent + recent).sortedByDescending { it.at }.take(AccessScreen.RECENT_LIMIT),system)
     }
 
     fun describe(prefix: String, write: Boolean, fields: JSONArray?): String {

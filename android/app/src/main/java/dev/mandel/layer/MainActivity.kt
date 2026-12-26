@@ -321,8 +321,10 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun readAccess(): Pair<Int?, Int> = runCatching {
-        val policy = JSONObject(Layer.access.snapshot())
-        (policy.optJSONObject("namespaces")?.length() ?: 0) to (policy.optJSONArray("requests")?.length() ?: 0)
+        val meta = { pkg: String -> AppMeta(pkg,true) }
+        val screen = AccessModel.merge(AccessModel.parse(Layer.access.snapshot(),meta),
+            dev.mandel.layer.notifications.Broker.of(this).call { snapshot() },meta)
+        screen.apps.size to screen.requests.size
     }.getOrDefault(null to 0)
 
     private fun readTestRecords(): List<TestRecordUi> = runCatching {

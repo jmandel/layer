@@ -54,6 +54,7 @@ data class Entry(
     val at: Long = System.currentTimeMillis(),
     /** Its number in the chat, from 1, given by [Chat.with]. It never changes, and one that's dropped isn't given again. */
     val seq: Int = 0,
+    val routineRunId: String? = null,
 ) {
     enum class Kind { OWNER, THINKING, SAY, TOOL, PROBLEM, COMPACTION }
 }
@@ -85,6 +86,7 @@ data class Chat(
     val off: Set<Tools.Group> = emptySet(),
     /** The last [Entry.seq] given. */
     val seqs: Int = 0,
+    val originRoutineId: String? = null, val originRunId: String? = null, val promotedAt: Long? = null,
 ) {
     private val byId by lazy { entries.associateBy { it.id } }
     private val children by lazy { entries.groupBy { it.parent } }
@@ -126,13 +128,16 @@ data class Chat(
     fun update(id: String, f: (Entry) -> Entry): Chat = copy(entries = entries.map { if (it.id == id) f(it) else it })
 
     /** A new chat holding this branch up to [id]. */
-    fun branch(id: String): Chat = Chat(newId(), title, pathTo(id), id, model, System.currentTimeMillis(), off = off, seqs = seqs)
+    fun branch(id: String): Chat = Chat(newId(), title, pathTo(id), id, model, System.currentTimeMillis(), off = off, seqs = seqs,
+        originRoutineId = originRoutineId, originRunId = originRunId, promotedAt = promotedAt ?: originRoutineId?.let { System.currentTimeMillis() })
 
-    val head get() = Head(id, title, summary, updatedAt)
+    val head get() = Head(id, title, summary, updatedAt, originRoutineId, originRunId, promotedAt)
 }
 
 /** A chat as Home lists it, without what was said. */
-data class Head(val id: String, val title: String, val summary: String, val updatedAt: Long)
+data class Head(val id: String, val title: String, val summary: String, val updatedAt: Long, val originRoutineId: String? = null, val originRunId: String? = null, val promotedAt: Long? = null) {
+    val personal get() = originRoutineId == null || promotedAt != null
+}
 
 fun newId(): String = UUID.randomUUID().toString().take(13)
 
@@ -202,12 +207,13 @@ class Chats(ctx: Context) {
         private const val WHOLE = ".full.webp"
 
         fun encode(c: Chat): JSONObject = JSONObject()
+            .put("originRoutineId", c.originRoutineId).put("originRunId", c.originRunId).put("promotedAt", c.promotedAt)
             .put("id", c.id).put("title", c.title).put("updatedAt", c.updatedAt).put("leaf", c.leaf ?: "")
             .put("model", JSONObject().put("label", c.model.label).put("account", c.model.accountId ?: "").put("id", c.model.modelId ?: ""))
             .put("lastApp", c.lastApp ?: "").put("pictureAt", c.pictureAt ?: "").put("spent", c.spent).put("tokensIn", c.tokensIn).put("tokensOut", c.tokensOut).put("off", JSONArray(c.off.map { it.name }))
             .put("entries", JSONArray().apply { for (e in c.entries) put(encode(e)) })
 
-        fun encode(e: Entry): JSONObject = JSONObject()
+        fun encode(e: Entry): JSONObject = JSONObject().put("routineRunId", e.routineRunId)
             .put("id", e.id).put("parent", e.parent ?: "").put("kind", e.kind.name).put("text", e.text).put("turn", e.turn)
             .put("model", e.model).put("at", e.at).put("seen", e.seen).put("carry", e.carry ?: "")
             .apply {
@@ -228,6 +234,8 @@ class Chats(ctx: Context) {
             val a = o.getJSONArray("entries")
             val m = o.optJSONObject("model") ?: JSONObject()
             return Chat(
+                originRoutineId = o.opt("originRoutineId") as? String, originRunId = o.opt("originRunId") as? String,
+                promotedAt = (o.opt("promotedAt") as? Number)?.toLong(),
                 id = o.getString("id"), title = o.optString("title"), updatedAt = o.optLong("updatedAt"),
                 leaf = o.optString("leaf").ifEmpty { null },
                 model = ModelChoice(m.optString("label").ifEmpty { "Auto" }, m.optString("account").ifEmpty { null }, m.optString("id").ifEmpty { null }),
@@ -241,7 +249,7 @@ class Chats(ctx: Context) {
         fun entry(o: JSONObject): Entry = Entry(
             id = o.getString("id"), parent = o.optString("parent").ifEmpty { null }, kind = Entry.Kind.valueOf(o.getString("kind")),
             text = o.optString("text"), turn = o.optString("turn"), model = o.optString("model"), at = o.optLong("at"),
-            seen = o.optString("seen"), files = Attached.decode(o.optJSONArray("files")), carry = o.optString("carry").ifEmpty { null },
+            routineRunId = o.opt("routineRunId") as? String, seen = o.optString("seen"), files = Attached.decode(o.optJSONArray("files")), carry = o.optString("carry").ifEmpty { null },
             tool = o.optJSONObject("tool")?.let {
                 val state = ToolRun.State.valueOf(it.getString("state"))
                 ToolRun(

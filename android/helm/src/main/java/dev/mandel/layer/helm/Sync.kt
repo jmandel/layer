@@ -137,7 +137,7 @@ class Sync(ctx: Context, private val chats: Chats, private val store: Store, pri
         }
 
         /** A chat as other phones see it: every branch, without what tools returned. */
-        fun shared(chat: Chat): String = common(chat).let { c -> JSONObject().put("title", c.title).put("updatedAt", c.updatedAt).put("leaf", c.leaf ?: "")
+        fun shared(chat: Chat): String = common(chat).let { c -> JSONObject().put("originRoutineId", c.originRoutineId).put("originRunId", c.originRunId).put("promotedAt", c.promotedAt).put("title", c.title).put("updatedAt", c.updatedAt).put("leaf", c.leaf ?: "")
             .put(
                 "entries",
                 JSONArray().apply {
@@ -151,12 +151,18 @@ class Sync(ctx: Context, private val chats: Chats, private val store: Store, pri
         fun merge(local: Chat, remote: JSONObject): Chat {
             val a = remote.optJSONArray("entries") ?: JSONArray()
             val have = local.entries.associateBy { it.id }
-            val theirs = List(a.length()) { Chats.entry(a.getJSONObject(it)).let { e -> e.copy(tool = e.tool?.copy(shown = null)) } }.filter { e -> have[e.id]?.let { it.standsIn && !e.standsIn } ?: true }
+            val incoming = List(a.length()) { Chats.entry(a.getJSONObject(it)).let { e -> e.copy(tool = e.tool?.copy(shown = null)) } }
+            val boundaries = incoming.associate { it.id to it.routineRunId }
+            val mine = local.entries.map { e -> boundaries[e.id]?.takeIf { e.routineRunId == null }?.let { e.copy(routineRunId = it) } ?: e }
+            val theirs = incoming.filter { e -> have[e.id]?.let { it.standsIn && !e.standsIn } ?: true }
             val ids = theirs.map { it.id }.toSet()
             val newer = remote.optLong("updatedAt") > local.updatedAt
             return local.copy(
+                originRoutineId = local.originRoutineId ?: remote.opt("originRoutineId") as? String,
+                originRunId = local.originRunId ?: remote.opt("originRunId") as? String,
+                promotedAt = listOfNotNull(local.promotedAt, (remote.opt("promotedAt") as? Number)?.toLong()).minOrNull(),
                 title = if (newer) remote.optString("title") else local.title,
-                entries = if (theirs.isEmpty()) local.entries else (local.entries.filter { it.id !in ids } + theirs).sortedBy { it.at },
+                entries = if (theirs.isEmpty()) mine else (mine.filter { it.id !in ids } + theirs).sortedBy { it.at },
                 leaf = if (newer) remote.optString("leaf").ifEmpty { local.leaf } else local.leaf,
                 updatedAt = maxOf(local.updatedAt, remote.optLong("updatedAt")),
             ).numbered()

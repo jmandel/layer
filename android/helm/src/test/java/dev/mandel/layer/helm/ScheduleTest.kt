@@ -13,7 +13,7 @@ internal fun spec(whenJson: String, body: String = """ "js":{"code":"print(42)"}
     JobSpec.parse(JSONObject("""{"name":"Test","when":$whenJson,$body}"""))
 
 internal fun waitSpec(source: String, hop: Int = 1) =
-    JobSpec.wait(source, JSONObject().put("seconds", 120).put("prompt", "check"), ModelChoice(), emptySet(), hop)
+    JobSpec.wait(source, JSONObject().put("seconds", 120).put("prompt", "check"), ModelChoice(), emptySet(), hop, reading("2027-03-12T20:00:00Z").now)
 
 class ScheduleTest {
     @Test fun waitsHaveBoundedDelaysPromptsAndHops() {
@@ -37,12 +37,13 @@ class ScheduleTest {
         val args = JSONObject("""{"seconds":10,"prompt":"check","chatId":"other","model":{},"off":[],"memory":true,"waitHop":1}""")
         val model = ModelChoice("Chosen", "account", "model")
         for (off in listOf(emptySet(), setOf(Tools.Group.LINUX), Tools.Group.entries.toSet())) {
-            val wait = JobSpec.wait("here", args, model, off, 3)
+            assertTrue(runCatching { JobSpec.wait("here",args,model,off,3) }.isFailure)
+            val wait = JobSpec.wait("here", JSONObject().put("seconds",10).put("prompt","check"), model, off, 3)
             assertEquals("here", wait.chatId)
             assertEquals(model, wait.model)
             assertEquals(off, wait.off)
             assertEquals(3, wait.waitHop)
-            assertEquals(wait, JobSpec.parse(JSONObject(wait.json)))
+            assertEquals(wait, JobSpec.parse(JSONObject(wait.json),source = "here"))
         }
     }
 
@@ -88,5 +89,55 @@ class ScheduleTest {
             """{"weekly":{"days":[],"time":"06:00"}}""", """{"at":"2027-03-12T20:00:00"}""",
             """{"at":3,"inSeconds":5}""")) assertTrue(time, runCatching { spec(time) }.isFailure)
         assertTrue(runCatching { spec("""{"everySeconds":900}""", """"ask":{"prompt":"a","off":["unknown"]}""") }.isFailure)
+    }
+
+    @Test
+    fun envelopesAreCanonicalAndAlarmAccessIsExplicit() {
+        val raw =
+            JSONObject(
+                """{"name":"Orders","threadMode":"SHARED","trigger":{"notification":{"packageName":"com.shop"}},"ask":{"prompt":"go"}}""")
+        val routine = JobSpec.parse(raw)
+        assertFalse(routine.requiresExactAlarm)
+        assertEquals(ConversationMode.SHARED, routine.threadMode)
+        assertEquals(routine, JobSpec.parse(JSONObject(routine.json)))
+        assertTrue((routine.trigger as Trigger.Notification).filter.ignoreOngoing)
+        for (key in listOf("lateSeconds", "chatId", "revision", "when", "hop", "token")) {
+            assertTrue(runCatching { JobSpec.parse(JSONObject(raw.toString()).put(key, 1)) }.isFailure)
+        }
+        val old = spec("""{"daily":"06:00"}""")
+        val json = JSONObject(old.json)
+        assertEquals("ROUTINE", json.getString("kind"))
+        assertTrue(old.requiresExactAlarm && json.getJSONObject("trigger").has("time"))
+        assertFalse(json.has("when"))
+        assertEquals(60, json.getInt("lateSeconds"))
+    }
+
+    @Test
+    fun watchAndNotificationCannotExpandAtResumption() {
+        val now = 4000L
+        val args = JSONObject("""{"prompt":"go","until":900000,"everySeconds":60,"check":"return false"}""")
+        fun watch(a: JSONObject, parent: JobSpec? = null) =
+            JobSpec.wait("chat", a, ModelChoice(), emptySet(), if (parent == null) 1 else 2, now, parent, "watch")
+        val w = watch(args)
+        assertFalse(w.requiresExactAlarm)
+        assertEquals(w.chain, watch(args, w).chain)
+        for ((key, value) in
+            listOf("until" to 900001, "check" to "return true", "everySeconds" to 61, "prompt" to "other", "model" to "cloud")) assertTrue(
+            runCatching { watch(JSONObject(args.toString()).put(key, value), w) }.isFailure)
+        assertTrue(runCatching { watch(args.put("until", now + 86400001)) }.isFailure)
+        val n =
+            JobSpec.wait(
+                "chat",
+                JSONObject("""{"app":"Store","prompt":"go","until":50000,"match":{"textContains":"box"}}"""),
+                ModelChoice(),
+                emptySet(),
+                1,
+                now,
+                null,
+                "waitForNotification") {
+                    "com.store"
+                }
+        assertEquals(n, JobSpec.parse(JSONObject(n.json), source = "chat"))
+        assertEquals(JobKind.NOTIFICATION_WAIT, n.kind)
     }
 }

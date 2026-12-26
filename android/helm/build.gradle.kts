@@ -46,6 +46,7 @@ kotlin {
 
 dependencies {
     implementation(project(":client"))
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation(project(":design"))
 
     val compose = platform("androidx.compose:compose-bom:2024.09.03")

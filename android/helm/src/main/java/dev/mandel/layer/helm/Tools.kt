@@ -40,11 +40,15 @@ object Tools {
         val scratch = ScratchStore.allowed(chatId, job, guest, script)
         val tools = buildList {
             if (scratch) add("scratch")
-            addAll(listOf("guide", "guideInfo", "apps", "print", "capabilities", "timeLeft", "sleep", "schedule.list", "schedule.get"))
+            addAll(listOf("guide", "guideInfo", "apps", "print", "capabilities", "timeLeft", "sleep"))
             if (!script || Group.MEMORY !in off) add("db")
             if (script) addAll(listOf("notify", "ask"))
             if (!guest && job == null) addAll(listOf("schedule.add", "schedule.pause", "schedule.resume", "schedule.remove", "schedule.runNow"))
-            if (!guest && (job == null || job.waitHop in 1 until MAX_WAIT_HOPS)) addAll(listOf("schedule.wait", "schedule.cancelWait"))
+            if (!guest && (job == null || job.waitHop > 0)) {
+                addAll(listOf("schedule.list","schedule.get","schedule.cancelWait"))
+                if (job == null) addAll(listOf("schedule.wait","schedule.watch","schedule.waitForNotification"))
+                else if (job.waitHop < MAX_WAIT_HOPS) add("schedule." + job.waitAction)
+            }
             if (Group.MEMORY !in off) addAll(listOf("learn", "note"))
             if (Group.WEB !in off) {
                 add("http")
@@ -69,7 +73,7 @@ db("select ...", value, ...) looks things up in """
 
     private const val SCHEDULE = """
 
-For work later on this phone, read guide("scheduled-jobs"). schedule.wait(seconds, prompt) checks back in this chat in 5–1800 seconds without approval. End this turn after setting it. schedule.cancelWait() cancels it. For other jobs schedule.add(spec) proposes a job. Only the owner can approve the card in this chat. Never claim it is armed while pending. schedule.list(), schedule.get(id), schedule.pause(id), schedule.resume(id), schedule.remove(id), schedule.runNow(id)."""
+For work later on this phone, read guide("scheduled-jobs"). schedule.wait(seconds, prompt) checks back in this chat in 5–1800 seconds without approval. End this turn after setting it. schedule.cancelWait() cancels it. schedule.watch({everySeconds,until,check,prompt,url?}) proposes a check for local approval. For other jobs schedule.add(spec) proposes a job. Only the owner can approve the card in this chat. Never claim it is armed while pending. schedule.list(), schedule.get(id), schedule.pause(id), schedule.resume(id), schedule.remove(id), schedule.runNow(id)."""
 
     /** What db reads depends on MEMORY, but it's always there. */
     private const val EVERY_CHAT = """this chat and all earlier ones: what was said, and everything programs printed. It returns rows as objects. guide("chat-history") has the tables and queries that work."""

@@ -126,4 +126,58 @@ class JsSessionTest {
             assertEquals(5, requests.last().second.getJSONObject("data").getInt("count"))
         } finally { engine.close() }
     }
+
+    @Test
+    fun probeCannotReachNormalBridgeOrReturnLossyData() = runBlocking {
+        suspend fun evaluate(body: String) =
+            WatchProbe.evaluate(
+                org.json
+                    .JSONObject()
+                    .put("check", body)
+                    .put("scratch", org.json.JSONObject())
+                    .put("sample", org.json.JSONObject())
+                    .put("now", 42))
+        assertTrue(
+            evaluate("return typeof _call==='undefined' && typeof schedule==='undefined' && Object.isFrozen(sample)")
+                .getBoolean("triggered"))
+        for (v in
+            listOf("Promise.resolve(1)", "{a:NaN}", "[undefined]", "new Date()", "1n", "(()=>{let a={}; a.x=a;return a})()")) assertTrue(
+            v, runCatching { evaluate("return " + v) }.isFailure)
+    }
+
+    @Test
+    fun parentWatchdogKillsAnUnresponsiveChild() = runBlocking {
+        val classpath = System.getProperty("java.class.path")
+        val child =
+            ProcessBuilder(File(System.getProperty("java.home"), "bin/java").path, "-cp", classpath, LoopingProbe::class.java.name)
+                .redirectErrorStream(true)
+                .start()
+        try {
+            assertEquals("ready", child.inputStream.bufferedReader().readLine())
+            assertTrue(
+                runCatching {
+                        WatchProbe.watchdog({ child.destroyForcibly() }) {
+                            child.waitFor()
+                            org.json.JSONObject()
+                        }
+                    }
+                    .isFailure)
+            assertTrue(child.waitFor(1, java.util.concurrent.TimeUnit.SECONDS))
+            assertFalse(child.isAlive)
+        } finally {
+            child.destroyForcibly()
+        }
+    }
+}
+
+object LoopingProbe {
+    @JvmStatic
+    fun main(args: Array<String>) {
+        runBlocking {
+            val input = org.json.JSONObject().put("scratch", org.json.JSONObject()).put("sample", org.json.JSONObject.NULL).put("now", 0)
+            WatchProbe.evaluate(input.put("check", "return false"))
+            println("ready")
+            WatchProbe.evaluate(input.put("check", "while(true){}"))
+        }
+    }
 }

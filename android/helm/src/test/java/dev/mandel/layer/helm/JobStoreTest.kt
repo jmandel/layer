@@ -84,8 +84,8 @@ class JobStoreTest {
         launch { jobs.execute(task) }.join()
         assertTrue(jobs.foreground.value.isEmpty())
         assertTrue(alarms.scheduledAlarms.isEmpty())
-        assertEquals(JobState.Finished, jobs.list.value.plans.single().state)
-        assertEquals(ResultKind.Stopped, jobs.list.value.history.single().result.kind)
+        assertTrue(jobs.list.value.plans.isEmpty())
+        assertTrue(jobs.list.value.history.isEmpty())
     }
 
     @Config(application = HelmApp::class)
@@ -128,15 +128,16 @@ class JobStoreTest {
         assertNotNull(claim(first))
     }
 
-    @Test fun runningCheckInKeepsItsHistoryWhenItWaitsAgain() {
+    @Test fun checkInSuccessorStaysOutsideRoutineHistory() {
         val p = db.replaceWait("origin", waitSpec("origin"), t) {}.second
         val task = claim(p, t.now, manual = true)!!
+        db.admit(Execution(p.spec,task.id,p.id,p.revision,fence = task.fence),p.source)
         val (old, next) = db.replaceWait("origin", waitSpec("origin", 2), t) {}
         assertNull(old)
         db.finish(task.id, Outcome(ResultKind.Success, "done", "origin"))
         reopen()
         assertEquals(next, db.plans().single { it.active })
-        assertEquals(p.id, db.snapshot().history.single().job)
+        assertTrue(db.snapshot().history.isEmpty())
         assertNull(claim(p))
         assertNotNull(claim(next))
     }
@@ -232,7 +233,8 @@ class JobStoreTest {
         assertNull(claim(p))
         db.change(Proposal("", "remove", p), t)
         assertNull(db.finish(task.id, Outcome(ResultKind.Success, "ok")))
-        assertEquals(JobList(), db.snapshot())
+        assertTrue(db.snapshot().plans.isEmpty())
+        assertEquals(ResultKind.Success,db.snapshot().history.single().result.kind)
     }
 
     @Test fun editAndTravelNeverRepeatAConsumedLocalDay() {
@@ -262,5 +264,190 @@ class JobStoreTest {
         assertEquals(monday.now - 12_000, latest.next)
         assertNotNull(db.claim(p.id, latest.revision, latest.next, monday))
         assertEquals(monday.date(monday.now).plusDays(1), monday.date(db.get(p.id)!!.next))
+    }
+
+    @Test
+    fun interruptedUpgradeBackfillsDuplicateAndDamagedLegacyRowsOnce() {
+        db.close()
+        file.delete()
+        android.database.sqlite.SQLiteDatabase.openOrCreateDatabase(file, null).use { d ->
+            d.execSQL(
+                """CREATE TABLE jobs(id TEXT PRIMARY KEY, source TEXT, spec TEXT, revision INTEGER, state TEXT,
+                due INTEGER, elapsed INTEGER, boot INTEGER, consumed INTEGER, failures INTEGER, zone TEXT,kind TEXT NOT NULL DEFAULT 'ROUTINE')""")
+            val old = """{"name":"old","when":{"inSeconds":120},"lateSeconds":300,"ask":{"chatId":"origin","prompt":"go","off":["WEB"]}}"""
+            fun insert(id: String, raw: String) =
+                d.execSQL(
+                    """INSERT INTO jobs(id,source,spec,revision,state,due,elapsed,boot,consumed,failures,zone)
+                VALUES(?,'origin',?,4,'Active',${t.now+120000},900,7,8,2,'UTC')""",
+                    arrayOf(id, raw))
+            insert("review", old)
+            insert("broken", "{")
+            for (id in listOf("first", "second")) insert(id, JSONObject(old).put("waitHop", 3).toString())
+            insert("routine", old.replace("\"chatId\":\"origin\",", ""))
+        }
+        db = JobStore(file) { t.now }
+        repeat(2) {
+            assertNull(db.get("broken"))
+            assertNull(db.get("first"))
+            assertEquals(JobState.Paused, db.get("review")!!.state)
+            val p = db.get("second")!!
+            assertEquals("second", p.spec.chain)
+            assertEquals(t.now + 420000, p.deadline)
+            assertEquals(900L, p.elapsed)
+            assertEquals(3, p.spec.waitHop)
+            assertEquals(4, p.revision)
+            assertEquals(8L, db.get("routine")!!.consumed)
+            reopen()
+        }
+        android.database.sqlite.SQLiteDatabase.openOrCreateDatabase(file, null).use {
+            assertEquals(1, it.version)
+            assertEquals(1L, it.count("select count(*) from quarantine"))
+        }
+    }
+
+    @Test
+    fun pauseAllFencesStaleCompletionWithoutTouchingTimers() {
+        val p = arm(interval)
+        val task = claim(p)!!
+        val timer = db.replaceWait("origin", waitSpec("origin"), t) {}.second
+        assertEquals(listOf(p.id), db.pauseAll().map { it.id })
+        assertNull(db.finish(task.id, Outcome(ResultKind.Failed, "stale")))
+        assertEquals(0, db.get(p.id)!!.failures)
+        assertEquals(timer, db.get(timer.id))
+    }
+
+    @Test
+    fun hundredFalsyQuickJsTicksCommitNoRunsAndErrorsRollBack() = runBlocking {
+        val args =
+            JSONObject()
+                .put("prompt", "ready")
+                .put("until", t.now + 86400000)
+                .put("everySeconds", 60)
+                .put("check", "scratch.put('count',(scratch.get('count') || 0)+1); return false")
+        val spec = JobSpec.wait("origin", args, ModelChoice(), emptySet(), 1, t.now, null, "watch")
+        val proposal = db.proposeWait("origin", "watch", spec, t)
+        var p = db.replaceWait("origin", spec, t, proposal) {}.second
+        repeat(100) {
+            val response =
+                WatchProbe.evaluate(
+                    JSONObject()
+                        .put("scratch", db.scratchInput(p))
+                        .put("check", spec.check)
+                        .put("now", p.next)
+                        .put("sample", JSONObject.NULL))
+            val at = p.next
+            db.tick(p, response, at)
+            assertNull(claim(p))
+            p = db.get(p.id)!!
+            assertEquals(at + 60000, p.next)
+            assertTrue(db.abandoned().isEmpty())
+        }
+        assertEquals("100", db.scratchInput(p).getString("count"))
+        val bad = JSONObject("""{"triggered":true,"value":"NaN","changes":[{"key":"count","json":"101"}]}""")
+        assertTrue(runCatching { db.tick(p, bad, p.next) }.isFailure)
+        assertEquals("100", db.scratchInput(p).getString("count"))
+        for (factor in listOf(2, 4)) {
+            val at = p.next
+            db.tick(p, null, at)
+            p = db.get(p.id)!!
+            assertEquals(at + factor * 60000, p.next)
+        }
+        db.tick(p, null, p.next)
+        assertNull(db.get(p.id))
+    }
+
+    @Test
+    fun staleApprovalAndFailureCannotReplaceALiveTimer() {
+        val first = db.replaceWait("origin", waitSpec("origin"), t) {}.second
+        val spec =
+            JobSpec.wait(
+                "origin",
+                JSONObject().put("prompt", "go").put("until", t.now + 100000).put("check", "return true").put("everySeconds", 60),
+                ModelChoice(),
+                emptySet(),
+                1,
+                t.now,
+                null,
+                "watch")
+        val request = db.proposeWait("origin", "watch", spec, t)
+        assertTrue(runCatching { db.replaceWait("origin", spec, t, request) { error("denied") } }.isFailure)
+        reopen()
+        assertEquals(first, db.get(first.id))
+        assertEquals(request.token, db.snapshot().pending.single().token)
+        val replacement = db.replaceWait("origin", waitSpec("origin"), t) {}.second
+        assertTrue(runCatching { db.replaceWait("origin", spec, t, request) {} }.isFailure)
+        assertEquals(replacement, db.plans().single())
+    }
+
+    @Test
+    fun expiryIsExclusiveAndSuccessorsWaitForParentCompletion() {
+        var now = t.now
+        db.close()
+        db = JobStore(file) { now }
+        val p = db.replaceWait("origin", waitSpec("origin"), t) {}.second
+        val task = claim(p)!!
+        val run = Execution(p.spec, task.id, p.id, p.revision, fence = task.fence, deadline = p.deadline)
+        now = p.deadline
+        assertTrue(runCatching { db.admit(run, p.source) }.isFailure)
+        assertTrue(db.expire(db.get(p.id)!!, now))
+        for (result in listOf(ResultKind.Failed, ResultKind.Stopped, ResultKind.Success)) {
+            val parent = db.replaceWait("origin", waitSpec("origin"), t) {}.second
+            val active = claim(parent)!!
+            val resumed = Execution(parent.spec, active.id, parent.id, parent.revision, fence = active.fence)
+            db.admit(resumed, parent.source)
+            val successor = db.replaceWait("origin", waitSpec("origin", 2), t, parent = resumed) {}.second
+            assertNull(claim(successor))
+            assertTrue(runCatching { db.replaceWait("origin", waitSpec("origin", 2), t, parent = resumed) {} }.isFailure)
+            db.finish(active.id, Outcome(result, "ended"))
+            assertEquals(result == ResultKind.Success, claim(successor) != null)
+        }
+    }
+
+    @Test
+    fun repeatedOpenQuarantinesBrokenV1RowsAndRefusesFutureVersions() {
+        val p = arm()
+        val survivor = arm(interval)
+        db.close()
+        android.database.sqlite.SQLiteDatabase.openOrCreateDatabase(file, null).use { d ->
+            d.execSQL("update jobs set spec='invalid' where id=?", arrayOf(p.id))
+        }
+        repeat(2) {
+            JobStore(file).use { store ->
+                assertEquals(listOf(survivor), store.plans())
+                assertEquals(p.id, store.snapshot().issues.single().id)
+            }
+        }
+        android.database.sqlite.SQLiteDatabase.openOrCreateDatabase(file, null).use { it.version = 2 }
+        assertTrue(runCatching { JobStore(file) }.isFailure)
+        android.database.sqlite.SQLiteDatabase.openOrCreateDatabase(file, null).use {
+            assertEquals(2, it.version)
+            assertEquals(1L, it.count("select count(*) from jobs"))
+            it.version = 1
+        }
+        db = JobStore(file)
+    }
+
+    @Test
+    fun failedRoutineInstallKeepsTheAlarmAndApprovalToken() {
+        val old = arm()
+        val request = pending(interval, old.id)
+        assertTrue(
+            runCatching {
+                    db.install(request, t) { candidate ->
+                        assertEquals(old.revision + 1, candidate.revision)
+                        assertEquals(old, db.get(old.id))
+                        assertTrue(db.snapshot().pending.isEmpty())
+                        error("scheduler unavailable")
+                    }
+                }
+                .isFailure)
+        reopen()
+        assertEquals(old, db.get(old.id))
+        val retry = db.snapshot().pending.single()
+        assertEquals(request.token, retry.token)
+        val next = db.install(retry, t) {}
+        assertEquals(old.revision + 1, next.revision)
+        assertNull(claim(old))
+        assertNotNull(claim(next))
     }
 }

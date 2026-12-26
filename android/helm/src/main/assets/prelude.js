@@ -19,9 +19,13 @@ const sleep = s => _nap(Math.round(s * 1000));
 
 const schedule = {
   wait: (seconds, prompt, more = {}) => {
+    if (typeof seconds !== "object" && Object.keys(more).some(k => k !== "lateSeconds")) throw new Error("Unknown wait option");
     const args = typeof seconds === 'object' ? seconds : {seconds, prompt, lateSeconds: more.lateSeconds};
+    if (Object.keys(args).some(k => !["seconds","prompt","lateSeconds"].includes(k))) throw new Error("Unknown wait field");
     return JSON.parse(_op('schedule', {action: 'wait', seconds: args.seconds, prompt: args.prompt, lateSeconds: args.lateSeconds}));
   },
+  watch: args => JSON.parse(_op("schedule", {...args, action:"watch"})),
+  waitForNotification: args => JSON.parse(_op("schedule", {...args, action:"waitForNotification"})),
   cancelWait: () => JSON.parse(_op('schedule', {action: 'cancelWait'})),
   add: spec => JSON.parse(_op('schedule', {action: 'add', spec})),
   list: () => JSON.parse(_op('schedule', {action: 'list'})),

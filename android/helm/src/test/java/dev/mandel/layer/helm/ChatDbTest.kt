@@ -57,6 +57,33 @@ internal object Made {
 
 @RunWith(RobolectricTestRunner::class)
 class ChatDbTest {
+    @Test fun partialV2UpgradeAndPeerOmissionsRetainProvenance() {
+        val root = folder()
+        val original = Chat("a","routine",originRoutineId="r",originRunId="one")
+            .with(Entry(parent=null,kind=Entry.Kind.OWNER,text="approved",routineRunId="one"))
+        val first = db(root)
+        first.write(null,original)
+        first.close()
+        SQLiteDatabase.openOrCreateDatabase(File(root,"helm.db"),null).use {
+            it.execSQL("DROP INDEX routine_chats")
+            it.execSQL("ALTER TABLE chats DROP COLUMN promoted_at")
+            it.version = 2
+        }
+        repeat(2) {
+            val opened = db(root)
+            assertEquals(original,opened.read("a"))
+            assertEquals(original,opened.skeleton("a"))
+            assertFalse(opened.heads().single().personal)
+            assertEquals(original,Chats.decode(Chats.encode(original)))
+            opened.close()
+        }
+        val promoted = original.copy(promotedAt=100)
+        assertEquals(promoted,Sync.merge(promoted,JSONObject()))
+        val merged = Sync.merge(promoted,JSONObject(Sync.shared(original.copy(promotedAt=90))))
+        assertEquals(90L,merged.promotedAt)
+        assertTrue(merged.head.personal)
+        assertTrue(original.branch(original.leaf!!).head.personal)
+    }
     private val roots = ArrayList<File>()
     private val dbs = ArrayList<ChatDb>()
 
@@ -104,7 +131,7 @@ class ChatDbTest {
         val tool = ToolRun("call", "js", "{}", "full tree", ToolRun.State.DONE)
         val c = Chat("test", "").with(Entry("one", null, Entry.Kind.TOOL, turn = "first", tool = tool))
         SQLiteDatabase.openOrCreateDatabase(file, null).use { d ->
-            ChatDb.TABLES.forEach { d.execSQL(it.replace("printed text, shown text,", "printed text,")) }
+            ChatDb.TABLES.filterNot { it.contains("routine_chats") }.forEach { d.execSQL(it.replace("printed text, shown text, routine_run_id text,", "printed text,").replace(", origin_routine_id text, origin_run_id text, promoted_at integer","")) }
             d.version = 1
             d.execSQL("""insert into chats values('test','','',${c.updatedAt},'one','Auto',null,null,null,null,0,0,0,'',1)""")
             d.execSQL("""insert into entries(chat_id, seq, place, id, kind, turn, model, at, tool, call_id, state, pictures, text, args, seen, output)
@@ -125,7 +152,7 @@ class ChatDbTest {
         val copy = File(root, "only.db")
         opened.only("test", copy)
         SQLiteDatabase.openDatabase(copy.path, null, SQLiteDatabase.OPEN_READONLY).use {
-            assertEquals(2, it.version)
+            assertEquals(3, it.version)
             assertEquals(back, it.chat("test", true))
         }
     }

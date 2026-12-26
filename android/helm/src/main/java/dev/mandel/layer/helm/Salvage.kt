@@ -86,7 +86,8 @@ private fun <T> readable(f: () -> T): T? = try { f() } catch (e: SQLiteDatabaseC
 
 /** Copies the rows of [table], going round those that can't be read, or whose [name] isn't one. False if there were any. [ways] are those to its last [key]; without any it's at [most]. */
 private fun SQLiteDatabase.copy(table: String, key: String, name: String, ways: List<String>, most: Long): Boolean {
-    val columns = if (table == "entries" && readable { all("pragma h.table_info(entries)") { getString(1) } }?.contains("shown") == false) "*, null" else "*"
+    val available = readable { all("pragma h.table_info($table)") { getString(1) } } ?: return false
+    val columns = all("pragma main.table_info($table)") { getString(1) }.joinToString { if (it in available) it else "null" }
     var whole = true
     fun some(from: Long, to: Long) {
         // To see the end of a range it looks at the row after it, which for one row alone mustn't matter.
@@ -105,7 +106,7 @@ private fun SQLiteDatabase.copy(table: String, key: String, name: String, ways: 
 
 /** Makes text and numbers of what in entries should be, so that no row makes it fail to read another. Gives the chats they were in. */
 private fun SQLiteDatabase.retyped(): Set<String> {
-    val words = "id parent kind turn model tool call_id state files pictures text thought args seen carry output printed shown".split(' ')
+    val words = "id parent kind turn model tool call_id state files pictures text thought args seen carry output printed shown routine_run_id".split(' ')
     val numbers = listOf("seq", "place", "at")
     execSQL("update entries set output = '' where output is null and tool is not null")
     val odd = all("select n, chat_id from entries where " + (words.map { "typeof($it) = 'blob'" } + numbers.map { "typeof($it) <> 'integer'" }).joinToString(" or ")) { getLong(0) to getString(1) }
@@ -119,7 +120,7 @@ private fun SQLiteDatabase.retyped(): Set<String> {
 
 /** Makes the row of [id] in chats anew if there's none or it makes no sense, with what in it does. Memory is off then. False if it was sound. */
 private fun SQLiteDatabase.rebuilt(id: String): Boolean {
-    val types = "title text summary text updated_at integer leaf text? model text account text? model_id text? last_app text? picture_at text? spent integer tokens_in integer tokens_out integer seqs integer"
+    val types = "title text summary text updated_at integer leaf text? model text account text? model_id text? last_app text? picture_at text? spent integer tokens_in integer tokens_out integer seqs integer origin_routine_id text? origin_run_id text? promoted_at integer?"
         .split(' ').chunked(2).associate { (c, t) -> c to t }
     val sound = all("select ${types.keys.joinToString { "typeof($it)" }} from chats where id = ?", id) {
         types.entries.filterIndexed { i, (_, t) -> getString(i) == t.removeSuffix("?") || t.endsWith("?") && getString(i) == "null" }.map { it.key }
@@ -139,7 +140,7 @@ private fun SQLiteDatabase.rebuilt(id: String): Boolean {
 
 /** A row of chats made from what was said, where that's all there is. */
 private const val WITHOUT = """insert into chats select ?1, coalesce((select substr(text, 1, 60) from entries where chat_id = ?1 and kind = 'OWNER' order by seq limit 1), ''), '', coalesce(max(at), 0),
-    (select id from entries where chat_id = ?1 order by seq desc limit 1), 'Auto', null, null, null, null, 0, 0, 0, 'MEMORY', coalesce(max(seq), 0) from entries where chat_id = ?1"""
+    (select id from entries where chat_id = ?1 order by seq desc limit 1), 'Auto', null, null, null, null, 0, 0, 0, 'MEMORY', coalesce(max(seq), 0), null, null, null from entries where chat_id = ?1"""
 
 /** Has every entry reachable again: what each missing one was followed by now comes after the nearest one from before it, and it says so there, or else at the end. [seqs] are their numbers, as far as they're known. */
 internal fun Chat.joined(seqs: Map<String, Int> = emptyMap()): Chat {

@@ -1,6 +1,11 @@
 package dev.mandel.layer
 
 import android.app.NotificationChannel
+import android.provider.Settings
+import android.content.ComponentName
+import dev.mandel.layer.notifications.Broker
+import dev.mandel.layer.notifications.CLIENT
+import dev.mandel.layer.notifications.LayerNotificationListener
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
@@ -89,6 +94,16 @@ class AccessActivity : ComponentActivity() {
         reload()
     }
 
+    private val notifications get() = Broker.of(this)
+    private fun openNotifications() {
+        val component = ComponentName(this,LayerNotificationListener::class.java)
+        runCatching {
+            startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_DETAIL_SETTINGS)
+                .putExtra(Settings.EXTRA_NOTIFICATION_LISTENER_COMPONENT_NAME,component.flattenToString()))
+        }.recoverCatching { startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)) }
+            .onFailure { errorText = "Open Notification access in Android settings." }
+    }
+
     private fun reload() = act(null)
 
     /** Run a policy change (if any) off the main thread, then rebuild the screen from a fresh snapshot. */
@@ -98,7 +113,7 @@ class AccessActivity : ComponentActivity() {
             val result = withContext(io) {
                 runCatching {
                     change?.invoke()
-                    AccessModel.parse(Layer.access.snapshot(), ::appMeta)
+                    AccessModel.merge(AccessModel.parse(Layer.access.snapshot(), ::appMeta),notifications.call { snapshot() },::appMeta)
                 }
             }
             loading = false
@@ -123,6 +138,12 @@ class AccessActivity : ComponentActivity() {
     @Composable
     private fun Screen() {
         val s = screen
+        androidx.compose.runtime.LaunchedEffect(s?.notificationSystem) {
+            while (screen?.notificationSystem == "CONNECTING") {
+                kotlinx.coroutines.delay(2000)
+                if (!loading) reload()
+            }
+        }
         val scheme = MaterialTheme.colorScheme
         val nowMs = System.currentTimeMillis()
         val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
@@ -173,6 +194,13 @@ class AccessActivity : ComponentActivity() {
                     ) {
                         if (s == null) return@LazyColumn
 
+                        item(key = "notifications") {
+                            Column(Modifier.fillMaxWidth().padding(horizontal = gutter,vertical = 8.dp)) {
+                                Text("Notification access · " + s.notificationSystem.lowercase().replaceFirstChar { it.uppercase() },style = MaterialTheme.typography.titleMedium)
+                                Text("Android lets Layer read notifications across apps. Choose which apps may receive text below.",style = MaterialTheme.typography.bodyMedium)
+                                TextButton(onClick = ::openNotifications) { Text(if (s.notificationSystem == "OFF") "Set up" else "Manage in Android") }
+                            }
+                        }
                         if (s.requests.isNotEmpty()) {
                             item(key = "h:requests") {
                                 SectionTitle("Asking for access", Modifier.padding(start = gutter, end = gutter, top = 12.dp, bottom = 8.dp))
@@ -202,12 +230,13 @@ class AccessActivity : ComponentActivity() {
                                             horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
                                         ) {
                                             TextButton(
-                                                onClick = { act { Layer.access.deny(r.principal, r.prefix) } },
+                                                onClick = { act { if (r.notification != null) notifications.call { decide(r.notification,"DENIED") } else Layer.access.deny(r.principal, r.prefix) } },
                                                 modifier = Modifier.heightIn(min = 48.dp),
                                                 colors = ButtonDefaults.textButtonColors(contentColor = scheme.onSecondaryContainer),
                                             ) { Text("Deny") }
                                             FilledTonalButton(
-                                                onClick = { act { Layer.access.allow(r.principal, r.prefix) } },
+                                                enabled = r.notification == null || s.notificationSystem != "OFF",
+                                                onClick = { act { if (r.notification != null) notifications.call { decide(r.notification,"ALLOWED") } else Layer.access.allow(r.principal, r.prefix) } },
                                                 modifier = Modifier.heightIn(min = 48.dp),
                                             ) { Text("Allow") }
                                         }
@@ -244,14 +273,14 @@ class AccessActivity : ComponentActivity() {
                                         Text(g.text, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
                                         Spacer(Modifier.width(8.dp))
                                         TextButton(
-                                            onClick = { act { Layer.access.revoke(app.principal, g.prefix) } },
+                                            onClick = { act { if (g.notification != null) notifications.call { decide(g.notification,"NONE") } else Layer.access.revoke(app.principal, g.prefix) } },
                                             modifier = Modifier.heightIn(min = 48.dp),
                                         ) { Text("Revoke") }
                                     }
                                 }
                                 if (app.notInstalled) {
                                     TextButton(
-                                        onClick = { act { Layer.access.forget(app.principal) } },
+                                        onClick = { act { Layer.access.forget(app.principal); if (app.principal == CLIENT) notifications.call { forget() } } },
                                         modifier = Modifier.heightIn(min = 48.dp),
                                         contentPadding = PaddingValues(horizontal = 0.dp),
                                     ) { Text("Not installed: forget") }

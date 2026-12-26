@@ -75,4 +75,43 @@ class BridgeTest {
         assertNull(receipt())
         assertTrue(runCatching { r.mode("never") }.isFailure)
     }
+
+    @Test
+    fun probeHasNoDispatcherAndFifthHopCanOnlyReadOrCancel() {
+        for (action in listOf("wait", "watch", "waitForNotification", "list", "get", "cancelWait")) {
+            assertTrue(runCatching { checkScheduling(action, null, false, probe = true) }.isFailure)
+            assertTrue(runCatching { checkScheduling(action, null, true) }.isFailure)
+            assertEquals(
+                action in listOf("list", "get", "cancelWait"), runCatching { checkScheduling(action, waitSpec("a", 5), false) }.isSuccess)
+        }
+    }
+
+    @Test
+    fun waitCallsForwardTheSelectorAndCheckOnly() = runBlocking {
+        val actions = mutableListOf<String>()
+        val js =
+            JsSession({ File("src/main/assets/prelude.js").readText() }) { op, args ->
+                assertEquals("schedule", op)
+                actions += args.getString("action")
+                "{}"
+            }
+        try {
+            js.run("""schedule.watch({check:"return false"});schedule.waitForNotification({app:"com.shop"})""", 2000) {}
+            assertEquals(listOf("watch", "waitForNotification"), actions)
+        } finally {
+            js.close()
+        }
+    }
+
+    @Test
+    fun publicGetRejectsNonPublicAddressesAndDisabledWeb() {
+        for (address in
+            listOf("127.0.0.1", "192.168.1.1", "10.2.3.4", "169.254.169.254", "100.64.0.1", "::1", "fe80::1", "fc00::a")) assertFalse(
+            WatchProbe.publicAddress(java.net.InetAddress.getByName(address)))
+        val args =
+            org.json.JSONObject("""{"url":"https://example.org","everySeconds":60,"until":80000,"prompt":"go","check":"return false"}""")
+        assertTrue(runCatching { JobSpec.wait("chat", args, ModelChoice(), setOf(Tools.Group.WEB), 1, 100, null, "watch") }.isFailure)
+        for (url in listOf("http://example.org", "https://user@example.org", "https://example.org/#x")) assertTrue(
+            runCatching { JobSpec.wait("chat", args.put("url", url), ModelChoice(), emptySet(), 1, 100, null, "watch") }.isFailure)
+    }
 }

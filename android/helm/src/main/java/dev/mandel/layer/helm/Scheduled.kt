@@ -67,15 +67,31 @@ private fun Detail(text: String) {
 @Composable
 private fun Definition(spec: JobSpec, next: Long?, preview: Boolean = false) {
     var expanded by remember(spec) { mutableStateOf(false) }
-    Detail(spec.schedule.label + if (spec.schedule is Schedule.Interval) " · flexible" else " · up to ${spec.lateMs / 1000} s late")
+    Detail(spec.label + if (spec.requiresExactAlarm) " · up to ${spec.lateMs / 1000} s late" else " · flexible")
     next?.let { Text("Next · " + localTime(it)) }
     if (spec.waitHop > 0) Detail("Check-in ${spec.waitHop} of $MAX_WAIT_HOPS")
     val tools = Tools.Group.entries.filter { it !in spec.off }.joinToString { it.label }.ifBlank { "No optional tools" }
     Detail(tools)
     val model = if (spec.code != null) "Script · can ask " else "Ask "
     val target = spec.model.modelId ?: "Auto (cloud)"
-    Detail(model + target + (spec.chatId?.let { " · chat $it" } ?: " · new chat") +
+    Detail(model + target + (spec.chatId?.let { " · chat $it" } ?: if (spec.threadMode == ConversationMode.SHARED) " · shared routine chat" else " · new chat") +
         (spec.maxSteps?.let { " · $it turns" } ?: ""))
+    spec.check?.let { CodeBox(it) }
+    spec.url?.let { Detail(it) }
+    spec.until?.let { Detail("Expires " + localTime(it)) }
+    val pins = LocalContext.current.jobs.bindings
+    spec.bindings.forEach { binding ->
+        Detail("Pinned ${binding.type} · ${binding.name} · ${binding.size} bytes")
+        if (expanded && binding.type == "skill") {
+            val body by produceState("", binding) {
+                value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    runCatching { pins.file(binding).readText() }.getOrDefault("Missing or damaged binding")
+                }
+            }
+            Text(body)
+        }
+    }
+    (spec.trigger as? Trigger.Notification)?.let { Detail(it.filter.json().toString()) }
     if (preview) Detail("Runs on this phone even while locked. Review what it can do.")
     TextButton({ expanded = !expanded }) { Text(if (expanded) "Hide details" else if (spec.code != null) "Show full script" else "Show full prompt") }
     if (expanded) SelectionContainer {
@@ -90,10 +106,10 @@ internal fun WaitCard(plan: Plan) {
     Surface(Modifier.fillMaxWidth().padding(vertical = 8.dp), shape = MaterialTheme.shapes.large,
         color = MaterialTheme.colorScheme.surfaceContainer) {
         Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
-            Detail("Waiting · checks back at " + localTime(plan.next))
-            if (!access) AlarmAccess()
+            Detail(if (plan.active) "Waiting · next check " + localTime(plan.next) else "Waiting for this chat")
+            if (plan.requiresExactAlarm && !access) AlarmAccess()
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                FilledTonalButton({ jobs.change { jobs.approve(Proposal("", "runNow", plan)) } }) { Text("Run now") }
+                if (plan.requiresExactAlarm && plan.active) FilledTonalButton({ jobs.change { jobs.approve(Proposal("", "runNow", plan)) } }) { Text("Run now") }
                 TextButton({ jobs.change { jobs.cancelWait(plan.source, plan.id) } }) { Text("Cancel") }
             }
         }
@@ -109,6 +125,7 @@ internal fun JobCard(request: Proposal) {
     val schedule = request.action == "add" || request.action == "resume"
     val label = when (request.action) {
         "add" -> if (p.revision == 0) "Schedule" else "Replace schedule"
+        "watch","waitForNotification" -> "Approve wait"
         "remove" -> "Delete"
         "runNow" -> "Run now"
         "resume" -> "Resume"
@@ -120,15 +137,16 @@ internal fun JobCard(request: Proposal) {
             value = System.currentTimeMillis()
         }
     }
-    val next = if (schedule) p.spec.schedule.next(ClockReading(now, ZoneId.systemDefault(),
+    val next = if (schedule) p.spec.time?.next(ClockReading(now, ZoneId.systemDefault(),
         SystemClock.elapsedRealtime(), 0), p.consumed) else null
     Surface(Modifier.fillMaxWidth().padding(vertical = 8.dp), shape = MaterialTheme.shapes.large,
         color = MaterialTheme.colorScheme.surfaceContainer) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text("$label · ${p.spec.name}", style = MaterialTheme.typography.titleMedium)
+            if (!request.expectedWait.isNullOrEmpty()) Detail("Replaces wait ${request.expectedWait}")
             Definition(p.spec, next, preview = true)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (schedule && p.timed && !access) AlarmAccess()
+                if (schedule && p.requiresExactAlarm && !access) AlarmAccess()
                 else FilledTonalButton({
                     jobs.change {
                         jobs.approve(request)
@@ -151,7 +169,7 @@ internal fun androidx.compose.foundation.lazy.LazyListScope.scheduledListItems(
     }
     val term = query.trim()
     val matched = if (term.isEmpty()) list.plans else list.plans.filter { plan ->
-        plan.spec.name.contains(term, true) || plan.spec.schedule.label.contains(term, true) ||
+        plan.spec.name.contains(term, true) || plan.spec.label.contains(term, true) ||
             plan.spec.prompt.orEmpty().contains(term, true) || plan.spec.code.orEmpty().contains(term, true)
     }
     if (list.plans.isEmpty()) {
@@ -176,7 +194,7 @@ internal fun androidx.compose.foundation.lazy.LazyListScope.scheduledListItems(
         }
         return
     }
-    if (!access && matched.any { it.active && it.timed }) item("sched-access") { AlarmAccess() }
+    if (!access && matched.any { it.active && it.requiresExactAlarm }) item("sched-access") { AlarmAccess() }
     for (group in JobState.entries) {
         val plans = matched.filter { it.state == group }
         if (plans.isEmpty()) continue
@@ -185,8 +203,8 @@ internal fun androidx.compose.foundation.lazy.LazyListScope.scheduledListItems(
             val last = list.history.firstOrNull { it.job == plan.id }
             Column(Modifier.fillMaxWidth().clickable { onOpen(plan.id) }.padding(vertical = 12.dp)) {
                 Text(plan.spec.name, style = MaterialTheme.typography.titleMedium)
-                Detail(if (!plan.active) plan.spec.schedule.label else if (plan.timed && !access) "Needs alarm access"
-                    else "Next · " + localTime(plan.next) + if (plan.timed) "" else " (approx.)")
+                Detail(if (!plan.active) plan.spec.label else if (plan.requiresExactAlarm && !access) "Needs alarm access"
+                    else "Next · " + localTime(plan.next) + if (plan.requiresExactAlarm) "" else " (approx.)")
                 if (last != null) Text(last.result.kind.name + " · " + last.result.text.ifBlank { localTime(last.at) },
                     maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium)
             }
@@ -242,21 +260,25 @@ internal fun Scheduled(
 @Composable
 private fun Actions(plan: Plan, running: Boolean, access: Boolean, back: () -> Unit) {
     val jobs = LocalContext.current.jobs
+    if (plan.spec.waitHop > 0) {
+        WaitCard(plan)
+        return
+    }
     var deleting by remember { mutableStateOf(false) }
     fun change(action: String) = jobs.change { jobs.approve(Proposal("", action, plan)) }
     if (deleting) AlertDialog(
         onDismissRequest = { deleting = false },
         title = { Text("Delete this job?") },
-        text = { Text("Stops the job and removes its schedule and run history. Chats stay.") },
+        text = { Text("Stops the job and removes its schedule. Chats and retained runs stay.") },
         confirmButton = { TextButton({ deleting = false; change("remove"); back() }) { Text("Delete") } },
         dismissButton = { TextButton({ deleting = false }) { Text("Cancel") } },
     )
-    if (plan.timed && !access && plan.state != JobState.Finished) AlarmAccess()
+    if (plan.requiresExactAlarm && !access && plan.state != JobState.Finished) AlarmAccess()
     Row {
         if (running) FilledTonalButton({ jobs.stop(plan.id) }) { Text("Stop") }
         else if (plan.state != JobState.Finished) FilledTonalButton({ change("runNow") }) { Text("Run now") }
         if (plan.active) TextButton({ change("pause") }) { Text("Pause") }
-        if (plan.state == JobState.Paused && (access || !plan.timed)) TextButton({ change("resume") }) { Text("Resume") }
+        if (plan.state == JobState.Paused && (access || !plan.requiresExactAlarm)) TextButton({ change("resume") }) { Text("Resume") }
         TextButton({ deleting = true }) { Text("Delete", color = MaterialTheme.colorScheme.error) }
     }
 }

@@ -78,6 +78,12 @@ class Linux(ctx: Context) {
 
     suspend fun get(chat: String, path: String): ParcelFileDescriptor = ask { mark(chat); it.get(at(chat, path)) } ?: throw IOException("there's no $path in Linux")
 
+    suspend fun pin(chat: String, file: File, path: String) {
+        check(quietly("rm -f " + quoted(path),chat))
+        put(chat,file,path)
+        check(quietly("chmod 400 " + quoted(path),chat))
+    }
+
     suspend fun reset(): String = runCatching { ask { it.reset() } }.getOrElse { it.message ?: "Layer didn't answer" }
 
     /** A chat's folder goes with it, and a chat branched off gets a copy. */

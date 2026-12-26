@@ -464,4 +464,17 @@ class SalvageTest {
         )
         const val ROW = "hex(id) || ',' || kind || ',' || hex(text) || ',' || coalesce(hex(thought), '') || ',' || coalesce(hex(args), '') || ',' || hex(seen) || ',' || coalesce(hex(carry), '') || ',' || coalesce(hex(output), '') || ',' || coalesce(hex(parent), '')"
     }
+
+    @Test fun damagedIndexPreservesOriginAndPromotedChats() {
+        val c = words("pinned").copy(originRoutineId="job",originRunId="first",promotedAt=50)
+            .update("pinned0") { it.copy(routineRunId="first") }
+        val root = with(c)
+        damage(root,"entries_fts_docsize")
+        val h = Helm(root)
+        h.say(c.id)
+        val recovered = h.again().db.read(c.id)!!
+        assertEquals(c.originRoutineId,recovered.originRoutineId)
+        assertEquals(c.promotedAt,recovered.promotedAt)
+        assertEquals("first",recovered.path.first().routineRunId)
+    }
 }

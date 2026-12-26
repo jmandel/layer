@@ -245,6 +245,7 @@ class MainActivity : HelmActivity() {
     override fun onResume() {
         super.onResume()
         showing = chat
+        agent.foreground(true)
         jobs.repair()
         agent.refreshModels()
         agent.syncNow()
@@ -259,6 +260,7 @@ class MainActivity : HelmActivity() {
 
     override fun onPause() {
         showing = null
+        agent.foreground(false)
         super.onPause()
     }
 

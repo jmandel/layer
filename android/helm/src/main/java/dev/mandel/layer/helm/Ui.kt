@@ -251,7 +251,7 @@ fun HelmUi(
                 }
                 else -> home.SaveableStateProvider("home") {
                     Home(
-                        host, list, runs, tab, { tab = it }, gutter, m, live = !split,
+                        host, list?.filter { it.personal }, runs, tab, { tab = it }, gutter, m, live = !split,
                         onChat = onChat,
                         onGrow = { id, r -> grown = Grown(id, r) },
                         onOpenJob = { onScheduled(it) },
@@ -910,8 +910,17 @@ private fun ChatPane(
     }
     val jobs by LocalContext.current.jobs.list.collectAsState()
     val approvals = jobs.pending.filter { it.plan.source == chat.id }
-    val wait = jobs.plans.firstOrNull { it.active && it.source == chat.id && it.spec.waitHop > 0 }
-    val end = path.size + approvals.size + if (wait == null) 0 else 1 // index of "now"
+    val pending = jobs.plans.firstOrNull { it.state in setOf(JobState.Active,JobState.Ready,JobState.Admitting) &&
+        it.source == chat.id && it.spec.waitHop > 0 }
+    val wait by produceState(pending,pending) {
+        value = pending
+        if (pending != null) {
+            kotlinx.coroutines.delay((pending.deadline - System.currentTimeMillis()).coerceAtLeast(0))
+            value = null
+        }
+    }
+    val issues = jobs.issues.filter { it.source == chat.id }
+    val end = path.size + approvals.size + issues.size + if (wait == null) 0 else 1 // index of "now"
     val grown = path.lastOrNull()?.let { it.text.length + (it.tool?.let { t -> t.args.length + t.output.length } ?: 0) } ?: 0
     val interrupting = run?.status == "Interrupting"
     LaunchedEffect(chat.id, chat.leaf, end, grown, run?.screen, run?.transfer, run?.queued, interrupting) { if (follow) state.scrollToItem(end, Int.MAX_VALUE / 2) }
@@ -969,7 +978,11 @@ private fun ChatPane(
                                 }
                             }
                             items(approvals, key = { it.token }) { JobCard(it) }
-                            if (wait != null) item(wait.id) { WaitCard(wait) }
+                            items(issues,key = { "issue-" + it.id }) { issue ->
+                                val alarms = LocalContext.current.jobs
+                                TextButton({ alarms.scope.launch { alarms.acknowledge(issue.id) } }) { Text(issue.reason + " · Dismiss") }
+                            }
+                            wait?.let { plan -> item(plan.id) { WaitCard(plan) } }
                             item("now") {
                                 if (run != null) Column(Modifier.padding(vertical = 4.dp)) {
                                     val last = path.lastOrNull()

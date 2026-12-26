@@ -47,18 +47,20 @@ class ScheduledRunnerTest {
 
     @Test fun oneEscalationAfterSuccessOnly() = runBlocking {
         val prompts = mutableListOf<String>()
+        var input: String? = null
         var success = false
         val runner = ScheduledRunner({ _, effects ->
             val args = JSONObject().put("prompt", "Explain").put("data", "test failed")
             effects.call("ask", args)
             assertTrue(runCatching { effects.call("ask", args) }.isFailure)
             Outcome(if (success) ResultKind.Success else ResultKind.Failed, "checked")
-        }, { _, text -> prompts.add(text); Outcome(ResultKind.Success, "answer", "chat") })
+        }, { execution, text -> input = execution.input; prompts.add(text); Outcome(ResultKind.Success, "answer", "chat") })
         assertEquals(ResultKind.Failed, runner.run(job).kind)
         assertTrue(prompts.isEmpty())
         success = true
         assertEquals("chat", runner.run(job).chat)
-        assertTrue(prompts.single().contains("test failed"))
+        assertEquals("Explain",prompts.single())
+        assertEquals("test failed",JSONObject(input!!).getString("script"))
     }
 
     @Test fun stopCancelsEvenWhileWaiting() = runBlocking {
@@ -78,7 +80,7 @@ class ScheduledRunnerTest {
         for (action in listOf("wait", "cancelWait")) {
             checkScheduling(action, null, false)
             for (hop in 1..4) checkScheduling(action, waitSpec("chat", hop), false)
-            assertTrue(runCatching { checkScheduling(action, waitSpec("chat", 5), false) }.isFailure)
+            assertEquals(action == "wait", runCatching { checkScheduling(action, waitSpec("chat", 5), false) }.isFailure)
         }
         for (action in listOf("add", "pause", "resume", "remove", "runNow")) {
             assertTrue(runCatching { checkScheduling(action, waitSpec("chat"), false) }.isFailure)
@@ -95,10 +97,11 @@ class ScheduledRunnerTest {
             val js = """
                 print(schedule.wait(5, "go").seconds)
                 print(schedule.wait(10, "more", {lateSeconds:30}).lateSeconds)
-                print(schedule.wait({seconds:15,prompt:"later",lateSeconds:60,chatId:"other",waitHop:0}).prompt)
+                print(schedule.wait({seconds:15,prompt:"later",lateSeconds:60}).prompt)
                 print(schedule.cancelWait().action)
             """
             assertEquals("5\n30\nlater\ncancelWait", engine.run(js, 3000) {})
+            assertTrue(engine.run("""schedule.wait({seconds:5,prompt:"go",hop:1})""",3000) {}.contains("Unknown wait field"))
             assertEquals(listOf("wait", "wait", "wait", "cancelWait"), requests.map { it.getString("action") })
             assertFalse(requests[0].has("lateSeconds"))
             assertEquals(60, requests[2].getInt("lateSeconds"))
@@ -118,7 +121,7 @@ class ScheduledRunnerTest {
                     assertTrue(engine.run(direct, 3000) {}.contains("interactive chat"))
                     assertTrue(engine.run("schedule.$action('id')", 3000) {}.contains("interactive chat"))
                 }
-                assertEquals("[]", engine.run("print(schedule.list())", 3000) {})
+                assertTrue(engine.run("print(schedule.list())", 3000) {}.contains("interactive chat"))
             } finally { engine.close() }
         }
     }

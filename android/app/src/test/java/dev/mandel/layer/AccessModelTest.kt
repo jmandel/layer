@@ -93,4 +93,12 @@ class AccessModelTest {
 
         assertEquals(AccessScreen.EMPTY, AccessModel.parse("{}", meta))
     }
+    @Test fun notificationPoliciesCannotCollideWithNamespaces() {
+        val g = dev.mandel.layer.notifications.Grant("com.shop","RECENT","PENDING",2,"check","signed")
+        val screen = AccessModel.merge(AccessScreen.EMPTY,Triple("ON",listOf(g,g.copy(scope="MATCH",state="ALLOWED")),emptyList()),meta)
+        assertEquals(g,screen.requests.single().notification)
+        assertTrue(screen.requests.single().question.contains("selected model"))
+        assertEquals("MATCH",screen.apps.single().grants.single().notification!!.scope)
+        assertEquals("ON",screen.notificationSystem)
+    }
 }

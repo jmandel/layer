@@ -1,4 +1,6 @@
 package dev.mandel.layer
+import dev.mandel.layer.notifications.Broker
+import dev.mandel.layer.notifications.verifyCaller
 
 import android.content.ContentProvider
 import android.content.ContentValues
@@ -69,6 +71,14 @@ class LayerProvider : ContentProvider() {
         if (method == LayerFeedback.PROVIDER_METHOD_FEEDBACK_ENABLED) {
             out.putBoolean(LayerFeedback.BUNDLE_KEY_ENABLED, FeedbackStore.isShakeEnabled(context!!))
             return out
+        }
+        if (method == "notificationStatus" || method == "requestNotificationAccess") {
+            context!!.verifyCaller()
+            return out.apply {
+                runCatching { Broker.of(context!!).call {
+                    status(requireNotNull(arg),requireNotNull(extras?.getString("scope")),extras?.getString("reason").orEmpty(),method == "requestNotificationAccess")
+                } }.onSuccess { putString("json",it) }.onFailure { putString("error","INVALID") }
+            }
         }
         val acl = Layer.access
         try {

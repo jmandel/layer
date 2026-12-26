@@ -12,6 +12,7 @@ class LayerApp : Application() {
         // device identity, or periodic sync schedulers (§12 process isolation).
         if (getProcessName() != packageName) return
         Layer.init(this)
+        dev.mandel.layer.notifications.Broker.of(this).repair()
         // No setup screen: the device key is created on first launch. The card
         // is public; it's written to files/card.txt so it can be added on
         // woodear over adb (`run-as dev.mandel.layer cat files/card.txt`).

@@ -64,12 +64,28 @@ class Worker(
     private val appUpdateTime: Long = 0L,
 ) {
     /** Held for anything that decides who reads a message: it's always in one place, and a run can't end unaware of one. */
+    internal var admitting: (Execution,String) -> Unit = { _,_ -> }
+    internal var linked: (Execution,String) -> Unit = { _,_ -> }
+    internal var promoted: (String) -> Unit = {}
     private val lock = Any()
     private val busy = HashMap<String, Busy>()
+    private val deferred = mutableMapOf<String,List<Ask>>()
+    @Volatile internal var foreground = true
+    internal fun forgetQueued(id: String) { synchronized(lock) { deferred.remove(id) } }
+
+    internal fun resumeQueued() = synchronized(lock) {
+        if (!foreground) return@synchronized
+        for ((id,asks) in deferred.toMap()) {
+            if (id in busy) continue
+            deferred.remove(id)
+            if (read(id,listOf(asks.first()))) start(id,asks.drop(1))
+        }
+    }
 
     init { store.wrote = unread::saved }
 
-    private class Busy(val scheduled: JobSpec? = null, val resumable: Boolean = true) {
+    private class Busy(val execution: Execution? = null, val resumable: Boolean = true) {
+        val scheduled get() = execution?.spec
         var remaining = scheduled?.maxSteps
         var outcome: Outcome? = null
         lateinit var job: Job
@@ -78,6 +94,7 @@ class Worker(
         var now: List<Ask> = emptyList()
         var killer: Job? = null
         var stopped = false
+        var armed = false
     }
 
     private class Turn(val id: String = newId()) {
@@ -96,12 +113,29 @@ class Worker(
     /** Starts [id] on [ask], or if it's working has it wait its turn. [make] makes the chat if there's none. */
     fun say(id: String, ask: Ask, seen: String, at: Int?, make: () -> Unit): Unit = synchronized(lock) {
         val b = busy[id]
+        promote(id)
+        val earlier = if (b == null) deferred.remove(id) else null
+        if (earlier != null) {
+            if (read(id,listOf(earlier.first()))) start(id,earlier.drop(1) + ask)
+            return@synchronized
+        }
         when {
             b == null -> { make(); if (read(id, listOf(ask), seen)) start(id) }
             b.scheduled != null -> queue(id) { it.put(ask.copy(how = How.AFTER)) }
             ask.how == How.NOW -> interrupt(id, b, ask)
             else -> queue(id) { it.put(ask, at) }
         }
+    }
+
+    private fun promote(id: String) {
+        val chat = store.open.value[id] ?: return
+        if (chat.originRoutineId == null || chat.promotedAt != null) return
+        store.edit(id) { it.copy(promotedAt = System.currentTimeMillis()) }
+        promoted(id)
+    }
+
+    internal fun armed(id: String) = synchronized(lock) {
+        busy[id]?.armed = true
     }
 
     fun edit(id: String, ask: String, text: String, files: List<Attached>) {
@@ -141,7 +175,7 @@ class Worker(
 
     /** Ends the program that's running if the owner has said something. For before each of its steps. */
     fun check(id: String) = synchronized(lock) {
-        if (wanted(id)) { busy[id]?.turn?.skip = true; throw Halt() }
+        if (busy[id]?.armed == true || wanted(id)) { busy[id]?.turn?.skip = true; throw Halt() }
     }
 
     /** Waits [ms], or until the owner says something. */
@@ -248,6 +282,7 @@ class Worker(
         for ((id, asks) in unread.left) {
             if (id in resumed) continue
             val c = store.chat(id)
+            if (asks.isNotEmpty()) promote(id)
             for (a in asks) if (c?.entry(a.id) == null && !drafts.has(a.id)) drafts.add(if (c == null) null else id, a.text, a.files, a.id)
         }
         drafts.save()
@@ -279,6 +314,7 @@ class Worker(
 
     /** The owner asks something again in other words, as [e]. */
     fun rewrite(id: String, e: Entry) = idle(id, go = true) {
+        promote(id)
         unread.read(id, listOf(Ask(e.id, e.text, e.files, How.NEXT)))
         store.edit(id) { it.with(e) }
     }
@@ -327,11 +363,13 @@ class Worker(
         }
     }
 
+    internal fun execution(id: String) = synchronized(lock) { busy[id]?.execution }
     internal fun scheduledSpec(id: String) = synchronized(lock) { busy[id]?.scheduled }
 
     /** A check-in may have to wait through several owner runs. Retry admission after each,
      * joining outside the lock so cancellation never stops someone else's turn. */
-    private suspend fun admit(id: String, spec: JobSpec, prompt: String): Busy? {
+    private suspend fun admit(id: String, run: Execution, prompt: String): Busy? {
+        val spec = run.spec
         val context = currentCoroutineContext()
         while (true) {
             if (spec.chatId != null && store.chat(id) == null) return null
@@ -339,11 +377,16 @@ class Worker(
                 context.ensureActive()
                 val active = busy[id]
                 if (active == null) {
-                    if (spec.chatId == null) store.add(Chat(id, spec.name, model = spec.model, off = spec.off))
-                    val ask = Ask(newId(), prompt, emptyList(), How.NEXT)
-                    if (store.open.value[id] == null || !read(id, listOf(ask))) return null
+                    val existing = store.open.value[id]
+                    if (run.shared && run.targetChatId != null && (existing?.originRoutineId != run.jobId || existing.promotedAt != null)) return null
+                    if (spec.waitHop > 0 && existing == null) return null
+                    admitting(run,id)
+                    if (existing == null) store.add(Chat(id,spec.name,model = spec.model,off = spec.off,
+                        originRoutineId = run.jobId,originRunId = run.claimId))
+                    store.edit(id) { chat -> chat.with(Entry(parent = chat.leaf,kind = Entry.Kind.OWNER,text = prompt,
+                        routineRunId = run.claimId.takeIf { spec.waitHop == 0 },model = if (spec.waitHop == 0) spec.name else "")) }
                     val budget = context[ProgramBudget]
-                    return launchRun(id, emptyList(), spec) {
+                    return launchRun(id, emptyList(), run) {
                         if (budget == null) work(id) else withContext(budget) { work(id) }
                     }
                 }
@@ -354,11 +397,18 @@ class Worker(
         }
     }
 
-    internal suspend fun scheduled(id: String, spec: JobSpec, prompt: String): Outcome {
-        val run = admit(id, spec, prompt) ?: return Outcome(
+    internal suspend fun scheduled(id: String, spec: JobSpec, prompt: String) = scheduled(id,Execution(spec),prompt)
+
+    internal suspend fun scheduled(id: String, execution: Execution, prompt: String): Outcome {
+        val spec = execution.spec
+        val run = admit(id, execution, prompt) ?: return Outcome(
             if (spec.waitHop > 0) ResultKind.Stopped else ResultKind.Failed, "The scheduled chat is gone")
         store.sort()
         try {
+            if (execution.shared) {
+                store.flush()
+                if (store.open.value[id]?.promotedAt == null) linked(execution,id)
+            }
             run.job.join()
         } catch (e: CancellationException) {
             synchronized(lock) { if (busy[id] === run) stop(id) }
@@ -377,7 +427,7 @@ class Worker(
     private fun launchRun(
         id: String,
         queued: List<Ask>,
-        spec: JobSpec?,
+        spec: Execution?,
         resumable: Boolean = spec == null,
         startedAt: Long = System.currentTimeMillis(),
         resumeCount: Int = 0,
@@ -426,6 +476,12 @@ class Worker(
             busy.remove(id)
             // Messages can arrive during leave(). Start with a Next step even behind a When done.
             if (left.isNotEmpty()) {
+                if (b.execution?.background == true && !foreground) {
+                    // Unread already holds these messages durably. No FGS launch from a JobService.
+                    deferred[id] = left
+                    store.end(id)
+                    return
+                }
                 val first = left.firstOrNull { it.how == How.NEXT } ?: left.first()
                 val rest = left - first
                 if (read(id, listOf(first))) return start(id, rest)
@@ -457,6 +513,7 @@ class Worker(
                 steps(id, t)
             } ?: continue
             store.awaitHelm(id)
+            if (synchronized(lock) { busy[id]?.armed == true }) return
             if (calls.isEmpty()) {
                 if (scheduledSpec(id) != null || !readNext(id, done = true)) return
                 continue
@@ -526,7 +583,7 @@ class Worker(
             store.awaitHelm(id)
             val go = synchronized(lock) {
                 t.job.ensureActive()
-                if (wanted(id)) t.skip = true
+                if (busy[id]?.armed == true || wanted(id)) t.skip = true
                 if (!t.skip) t.running = e.id
                 !t.skip
             }

@@ -75,4 +75,24 @@ class ScratchStoreTest {
         assertFalse(ScratchStore.allowed(chat.id, null, true, false))
         assertFalse(ScratchStore.allowed(chat.id, wait, false, true))
     }
+
+    @Test
+    fun legacyScratchSurvivesRestartWithoutCrossScopeReads() {
+        android.database.sqlite.SQLiteDatabase.openOrCreateDatabase(file, null).use {
+            it.execSQL("create table changes(chat text,entry text,k text,value text,primary key(chat,entry,k))")
+            it.execSQL("insert into changes(chat,entry,k,value) values('here','a','work','42')")
+        }
+        val args = JSONObject("""{"action":"put","key":"work","json":"true"}""")
+        store.routine("one", args)
+        args.put("action", "get")
+        repeat(2) {
+            store.close()
+            store = ScratchStore(file)
+            assertEquals("42", call("b"))
+            assertEquals("true", store.routine("one", args))
+            assertEquals("", store.routine("two", args))
+        }
+        store.sweep(emptySet())
+        assertEquals("", store.routine("one", args))
+    }
 }

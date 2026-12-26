@@ -1,0 +1,152 @@
+package dev.mandel.layer.notifications
+
+import java.nio.file.Files
+import org.json.JSONArray
+import org.json.JSONObject
+import org.junit.After
+import org.junit.Assert.*
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35], application = android.app.Application::class)
+class BrokerTest {
+    private val root = Files.createTempDirectory("broker").toFile()
+    private val file = root.resolve("notifications.db")
+    private var at = 5000L
+    private var store = NotificationStore(file) { at }
+    private val post = Post("com.shop", "private-key", "orders", "status", "  Cafe\u0301  sent  ", "Shipped   parcel", 1, false, false)
+    private val sub =
+        JSONObject(
+            """{"id":"12345678-abcd/1","epoch":2,"packageName":"com.shop","titleContains":"CAFÉ","textContains":"parcel","exclude":["advert"]}""")
+
+    private fun allow(scope: String = "MATCH") {
+        store.change(post.pkg, scope, "PENDING", "signed")
+        store.change(post.pkg, scope, "ALLOWED", "signed")
+    }
+
+    private fun replace(n: Long = 1) = store.replace(n, "[$sub]", "ON")
+
+    @After
+    fun close() {
+        store.close()
+        root.deleteRecursively()
+    }
+
+    @Test
+    fun sensitiveTextIsExcludedBeforeTruncation() {
+        for (term in
+            listOf(
+                "OTP",
+                "AUTHENTICATION",
+                "Sign-in",
+                "verification",
+                "passcode",
+                "password",
+                "security_code",
+                "2 3 4 5",
+                "123-456",
+                "１２３４５")) assertNull(term, post.copy(text = "x".repeat(1200) + " $term").safe())
+        for (pkg in
+            listOf(
+                CLIENT,
+                "dev.mandel.layer",
+                "dev.mandel.layer.totp",
+                "com.azure.authenticator",
+                "com.google.android.apps.authenticator2")) assertNull(post.copy(pkg = pkg).safe())
+        assertNull(post.copy(channel = "login").safe())
+        assertNull(post.copy(text = "x".repeat(16385)).safe())
+        assertNull(post.safe("code 9876"))
+        assertEquals("🙂".repeat(64), post.copy(title = "🙂".repeat(65)).safe()!!.title)
+    }
+
+    @Test
+    fun prospectiveLiteralMatchAndReconnectBaseline() {
+        val safe = post.safe()!!
+        assertEquals("Café sent", safe.title)
+        val s = Subscription(sub)
+        assertTrue(s.matches(safe, at))
+        assertFalse(s.matches(safe.copy(ongoing = true), at))
+        assertFalse(s.matches(safe.copy(summary = true), at))
+        assertFalse(s.matches(safe.copy(text = "parcel ADVERT"), at))
+        assertFalse(s.matches(safe.copy(text = "item"), at))
+        val baseline = Baseline()
+        repeat(2) {
+            baseline.connect(listOf(safe))
+            assertFalse(baseline.changed(safe))
+            assertTrue(baseline.changed(safe.copy(text = "changed")))
+            baseline.removed(safe.key)
+            assertTrue(baseline.changed(safe))
+        }
+    }
+
+    @Test
+    fun idempotentGenerationLostAckAndEpochInvalidation() {
+        allow()
+        assertTrue(replace().getBoolean("ok"))
+        assertTrue(store.post(post.safe()!!))
+        val first = store.drain(1).getJSONArray("events").getJSONObject(0)
+        assertFalse(first.toString().contains("private-key"))
+        store.close()
+        store = NotificationStore(file) { at }
+        assertTrue(replace().getBoolean("ok"))
+        assertEquals("STALE", store.replace(1, "[]", "ON").getString("error"))
+        assertEquals("STALE", replace(0).getString("error"))
+        val id = first.getString("eventId")
+        assertEquals(id, store.drain(1).getJSONArray("events").getJSONObject(0).getString("eventId"))
+        repeat(2) { store.ack(JSONArray(listOf(id)).toString()) }
+        assertFalse(store.pending())
+        store.post(post.safe()!!)
+        store.change(post.pkg, "MATCH", "NONE", "signed")
+        assertFalse(store.interested(post.pkg))
+        val control = store.drain(32).getJSONArray("events")
+        assertEquals(1, control.length())
+        assertEquals("REVOKED", control.getJSONObject(0).getString("kind"))
+        assertFalse(control.toString().contains("parcel"))
+        allow()
+        assertEquals("STALE", replace().getString("error"))
+        assertEquals(1, replace(2).getJSONArray("blocked").length())
+    }
+
+    @Test
+    fun recentNeedsItsOwnApprovalAndDenialSurvives() {
+        allow()
+        assertEquals("DENIED", store.recent(post.pkg, 1) { error("queried") }.getString("error"))
+        val pending = store.change(post.pkg, "RECENT", "PENDING", "signed")
+        assertEquals(pending, store.change(post.pkg, "RECENT", "PENDING", "signed"))
+        store.change(post.pkg, "RECENT", "DENIED", "signed")
+        assertEquals("DENIED", store.grant(post.pkg, "RECENT")!!.state)
+        allow("RECENT")
+        assertEquals(1, store.recent(post.pkg, 1) { listOf(post.safe()!!) }.getJSONArray("items").length())
+    }
+
+    @Test
+    fun expiryAndQueueBounds() {
+        allow()
+        sub.put("expiresAt", at + 500)
+        replace()
+        repeat(258) { store.post(post.safe()!!) }
+        var count = 0
+        var lost = 0
+        while (store.pending()) {
+            val reply = store.drain(32)
+            assertTrue(reply.toString().toByteArray().size <= MAX)
+            val batch = reply.getJSONArray("events")
+            val ids = JSONArray()
+            repeat(batch.length()) {
+                val item = batch.getJSONObject(it)
+                if (item.getString("kind") == "MATCH") count++ else lost += item.getInt("lost")
+                ids.put(item.getString("eventId"))
+            }
+            store.ack(ids.toString())
+        }
+        assertEquals(256, count)
+        assertEquals(2, lost)
+        store.post(post.safe()!!)
+        at += 500
+        assertFalse(store.pending())
+        assertFalse(store.post(post.safe()!!))
+    }
+}

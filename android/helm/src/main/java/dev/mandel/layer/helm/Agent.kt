@@ -326,8 +326,22 @@ class Agent(private val app: Context) {
     /** What this phone hasn't got. */
     private fun missing(): Set<Tools.Group> = if (linux.ready) emptySet() else setOf(Tools.Group.LINUX)
 
-    private val scripts = java.util.concurrent.ConcurrentHashMap<String, Pair<JobSpec, ScriptEffects>>()
-    private fun scheduled(id: String) = scripts[id]?.first ?: worker.scheduledSpec(id)
+    private val scripts = java.util.concurrent.ConcurrentHashMap<String, Pair<Execution, ScriptEffects>>()
+    private fun execution(id: String) = scripts[id]?.first ?: worker.execution(id)
+    private fun scheduled(id: String) = execution(id)?.spec
+    internal fun pin(items: JSONArray, source: String) = app.jobs.bindings.snapshot(items,requireNotNull(chat(source)),chats,skills)
+    internal fun clearRoutine(id: String) = chats.db.on { scratch.clearRoutine(id) }
+    internal fun sweepRoutines(ids: Set<String>) = chats.db.on { scratch.sweep(ids) }
+    init {
+        worker.foreground = false
+        worker.admitting = { run,id -> app.jobs.admit(run,id) }
+        worker.promoted = { id -> app.jobs.scope.launch { app.jobs.detach(id) } }
+        worker.linked = { run,id ->
+            val durable = chats.db.skeleton(id)
+            if (durable?.originRoutineId == run.jobId && durable.promotedAt == null &&
+                durable.entries.any { it.routineRunId == run.claimId }) app.jobs.link(run,id)
+        }
+    }
     private fun disabled(id: String) = scripts[id]?.first?.off
         ?: (chat(id)?.off.orEmpty() + worker.scheduledSpec(id)?.off.orEmpty())
     private fun without(id: String) = disabled(id) + missing()
@@ -349,6 +363,10 @@ class Agent(private val app: Context) {
     // ---- chats ----
 
     fun chat(id: String): Chat? = store.chat(id)
+    internal fun foreground(active: Boolean) {
+        worker.foreground = active
+        if (active) scope.launch { if (worker.foreground) worker.resumeQueued() }
+    }
 
     /**
      * Sends [text]. In a chat that's working it's read when [how] says, with [at]
@@ -408,8 +426,8 @@ class Agent(private val app: Context) {
         store.list.update { l -> l?.filter { it.id != id } }
         drafts.drop(id)
         scope.launch {
-            sync.deleted(Sync.CHAT, id)
             remove(id)
+            sync.deleted(Sync.CHAT, id)
             syncNow()
         }
     }
@@ -420,6 +438,7 @@ class Agent(private val app: Context) {
         compactor.forget(id)
         if (linux.used(id)) scope.launch { linux.drop(id) }
         runCatching { app.jobs.chatDeleted(id) }.onFailure(app.jobs::failed)
+        worker.forgetQueued(id)
         unread.forget(id)
         activeRuns.clear(id)
         // One that hasn't been brought over yet may share them.
@@ -509,17 +528,19 @@ class Agent(private val app: Context) {
         }
     }
 
-    internal val scheduledRunner = ScheduledRunner(::script) { spec, prompt ->
+    internal val scheduledRunner = ScheduledRunner(::script) { run, prompt ->
         ready.await()
-        val id = spec.chatId ?: newId()
-        try { worker.scheduled(id, spec, prompt) } finally { syncNow() }
+        val target = run.targetChatId?.takeIf { id -> !run.shared ||
+            chat(id)?.let { it.originRoutineId == run.jobId && it.promotedAt == null } == true }
+        try { worker.scheduled(target ?: newId(), run.copy(targetChatId = target), prompt) } finally { syncNow() }
     }
 
     /** A transient Run lets scripts use the exact same display, Linux and tool dispatcher as chats. */
-    private suspend fun script(spec: JobSpec, effects: ScriptEffects): Outcome = coroutineScope {
+    private suspend fun script(run: Execution, effects: ScriptEffects): Outcome = coroutineScope {
+        val spec = run.spec
         val id = newId()
         val world = OnPhone()
-        scripts[id] = spec to effects
+        scripts[id] = run to effects
         scriptJobs[id] = currentCoroutineContext()[kotlinx.coroutines.Job]!!
         store.begin(Run(id, System.currentTimeMillis(), spec.name))
         val kill = launch(Dispatchers.IO, start = CoroutineStart.UNDISPATCHED) {
@@ -529,6 +550,7 @@ class Agent(private val app: Context) {
             if (Tools.Group.PHONE !in spec.off || Tools.Group.LINUX !in spec.off) {
                 if (Phone.connect(app)) Phone.server.value?.let { servers[id] = it }
             }
+            if (Tools.Group.PHONE !in spec.off) servers[id]?.let { handOver(id,it) }
             val desk = desk(id, servers[id])
             val text = desk.session.run(checkNotNull(spec.code), 3_600_000L) {}
             store.finishWork(id)
@@ -570,7 +592,7 @@ class Agent(private val app: Context) {
             findFunctions(server, id)
         }
 
-        override fun prepare(id: String) = compactor.prepare(id, scheduled(id)?.model)
+        override fun prepare(id: String) { if (execution(id)?.shared != true) compactor.prepare(id, scheduled(id)?.model) }
 
         override fun ask(id: String, nudge: String?): Flow<InferenceEvent> = flow {
             store.phase(id, "Preparing history")
@@ -578,8 +600,7 @@ class Agent(private val app: Context) {
             val chat = store.chat(id)!!
             val model = scheduled(id)?.model ?: chat.model
             val (system, tools) = told(id)
-            val (messages, pictures) = history.of(chat.copy(model = model))
-            val asked = Conversation(system, messages + listOfNotNull(nudge?.let { ChatMessage.User(it) }), tools)
+            val (asked,pictures) = history.request(chat.copy(model = model),system,tools,nudge,execution(id),limits[model.accountId to model.modelId])
             val request = InferenceRequest(
                 target = model.modelId?.let { Target.Model(model.accountId.orEmpty(), it) } ?: Target.TierTarget(Tier.SMART_CLOUD),
                 parts = listOf(textPart(asked.encode())) + pictures.mapNotNull { chats.picture(it)?.let(::imagePart) },
@@ -640,7 +661,7 @@ class Agent(private val app: Context) {
     }
 
     /** A model on the phone holds too little for that, and what a guest holds isn't Helm's to change. */
-    private fun compacts(id: String) = (scheduled(id)?.model ?: chat(id)?.model)?.onPhone == false && !guests.containsKey(id)
+    private fun compacts(id: String) = execution(id)?.shared != true && (scheduled(id)?.model ?: chat(id)?.model)?.onPhone == false && !guests.containsKey(id)
 
     /** What every request of a chat carries: the instructions, and the tools. */
     private fun told(id: String): Pair<String, List<ToolDef>> {
@@ -651,8 +672,9 @@ class Agent(private val app: Context) {
         val system = buildString {
             append(system(id, phone))
             if ((job?.model ?: chat(id)?.model)?.onPhone == true) append(Tools.SMALL_MODEL)
-            if (hop in 1 until MAX_WAIT_HOPS) {
-                append("\nCheck-in $hop of $MAX_WAIT_HOPS. Only schedule.wait(seconds, prompt) for a further check in 5–1800 seconds or schedule.cancelWait() may change the schedule. End this turn after setting a wait.")
+            if (hop == MAX_WAIT_HOPS) append("\nFinal resumption. You may list routines or cancel a wait. No more check-ins.")
+            else if (hop in 1 until MAX_WAIT_HOPS) {
+                append("\nCheck-in $hop of $MAX_WAIT_HOPS. Only schedule.${job!!.waitAction} with the approved conditions or schedule.cancelWait() may change the schedule. End this turn after setting a wait.")
             } else if (!interactive) append("\nThis run cannot create or change scheduled jobs.")
             if (!phone && Tools.Group.PHONE !in disabled(id)) {
                 append("\nPhone access via Layer isn't connected. If the goal needs shell, files, or app screens, say that phone access needs starting in Layer.")
@@ -678,7 +700,8 @@ class Agent(private val app: Context) {
         skills = skills.index(buildSet {
             if (Tools.Group.LINUX in without(id)) add("linux")
             if (scheduled(id) != null || guests.containsKey(id)) add("scheduled-jobs")
-        }, privateMemory = privateMemory(id)),
+        }, privateMemory = privateMemory(id) || scheduled(id)?.kind == JobKind.ROUTINE) +
+            scheduled(id)?.bindings.orEmpty().joinToString("") { if (it.type == "skill") "\nPinned guide: ${it.name}" else "\nPinned file: ${it.attachment().path}" },
         notes = if (privateMemory(id)) emptyList() else chats.notes(),
         device = "${Build.MODEL}, Android ${Build.VERSION.RELEASE}",
         functions = functions,
@@ -758,10 +781,16 @@ class Agent(private val app: Context) {
 
     /** Puts the chat's files where the shell can reach them. */
     private fun handOver(id: String, server: IHelmServer) {
-        for (a in chat(id)?.path.orEmpty().flatMap { it.files }) {
-            val f = chats.attachment(a.id)
-            if (a.id in handedOver || !f.exists()) continue
+        val pins = scheduled(id)?.bindings.orEmpty().filter { it.type == "file" }.associateBy { it.attachment() }
+        for (a in chat(id)?.path.orEmpty().flatMap { it.files } + pins.keys) {
+            val f = pins[a]?.let { app.jobs.bindings.file(it) } ?: chats.attachment(a.id)
+            if (a !in pins && a.id in handedOver || !f.exists()) continue
+            if (a in pins) server.shell(null, "rm -f " + quoted(a.path), 10000)
             val r = ParcelFileDescriptor.open(f, ParcelFileDescriptor.MODE_READ_ONLY).use { server.writeFile(a.inShell, it) }
+            if (a in pins) {
+                check(r == "ok")
+                check(server.shell(null, "chmod 400 " + quoted(a.path) + " && echo ok", 10000).trim() == "ok")
+            }
             if (r == "ok") handedOver += a.id
         }
     }
@@ -833,7 +862,11 @@ class Agent(private val app: Context) {
 
     private fun desk(id: String, server: IHelmServer?) = desks.getOrPut(id) {
         val js = JsSession({
-            app.assets.open("prelude.js").bufferedReader().use { it.readText() } + "\ndb.chat = ${JSONObject.quote(id)};"
+            app.assets.open("prelude.js").bufferedReader().use { it.readText() } + "\ndb.chat = ${JSONObject.quote(id)};" +
+                (scripts[id]?.first?.let { run ->
+                    val data = JSONObject.quote(run.input ?: "null")
+                    "\nconst triggerData = (function freeze(x){if(x && typeof x==='object'){Object.values(x).forEach(freeze);Object.freeze(x)}return x})(JSON.parse($data));"
+                } ?: "")
         }, nap = { store.awaitHelm(id); worker.nap(id, it); store.awaitHelm(id) }) { what, args -> call(id, server, what, args) }
         Desk(js, Lookup.One(chats.db, id, File(lookups, "$id.db")))
     }
@@ -907,7 +940,11 @@ class Agent(private val app: Context) {
         }
         if (what == "schedule") {
             val action = a.getString("action")
-            return app.jobs.bridge(id, action, a, disabled(id), chat(id)?.model ?: model.value, scheduled(id), guests.containsKey(id))
+            val result = app.jobs.bridge(id, action, a, disabled(id), chat(id)?.model ?: model.value,
+                scheduled(id), guests.containsKey(id), execution(id))
+            if (action in setOf("wait","watch","waitForNotification") && JSONObject(result).optString("state") == "Waiting")
+                worker.armed(id)
+            return result
         }
         if (what == "notify" || what == "ask") return scripts[id]?.second?.call(what, a)
             ?: "error: only available in a scheduled script"
@@ -941,11 +978,22 @@ class Agent(private val app: Context) {
     private suspend fun act(id: String, desk: Desk, what: String, a: JSONObject): String = when (what) {
         "http" -> http(a)
         "apps" -> Apps.find(app, a.optString("query")).joinToString("\n")
-        "guide", "guideInfo" -> skills.guide(a.getString("name"), privateMemory(id), what == "guideInfo", a.opt("section") as? String)
+        "guide", "guideInfo" -> {
+            val name = a.text("name")
+            val job = scheduled(id)
+            val pin = job?.bindings?.firstOrNull { it.type == "skill" && it.name == name }
+            if (name == "scheduled-jobs" && (job != null || guests.containsKey(id))) "error: scheduling guide unavailable in this run"
+            else if (pin == null) skills.guide(name,privateMemory(id) || job?.kind == JobKind.ROUTINE,what == "guideInfo",a.opt("section") as? String)
+            else if (what == "guideInfo") pin.json().toString() else app.jobs.bindings.file(pin).readText()
+        }
         "scratch" -> {
             check(ScratchStore.allowed(id, scheduled(id), guests.containsKey(id), scripts.containsKey(id))) { "No working data in this run" }
             val entry = desk.entry
-            chats.db.on { scratch.call(chat(id) ?: error("Chat deleted"), entry, a) }
+            when (val scope = execution(id)?.scratchScope) {
+                is ScratchScope.Watch -> app.jobs.watchScratch(scope.chain,a)
+                is ScratchScope.Routine -> chats.db.on { scratch.routine(scope.id,a) }
+                else -> chats.db.on { scratch.call(chat(id) ?: error("Chat deleted"), entry, a) }
+            }
         }
         "learn" -> {
             skills.learn(a.getString("name"), a.getString("text"))
@@ -1254,10 +1302,11 @@ class Agent(private val app: Context) {
 
     /** Puts the chat's files where its Linux can reach them, the first time it's used. */
     private suspend fun handOverToLinux(id: String) {
-        for (a in chat(id)?.path.orEmpty().flatMap { it.files }) {
-            val f = chats.attachment(a.id)
+        val pins = scheduled(id)?.bindings.orEmpty().filter { it.type == "file" }.associateBy { it.attachment() }
+        for (a in chat(id)?.path.orEmpty().flatMap { it.files } + pins.keys) {
+            val f = pins[a]?.let { app.jobs.bindings.file(it) } ?: chats.attachment(a.id)
             if ("$id ${a.id}" in inLinux || !f.exists()) continue
-            linux.put(id, f, a.inShell)
+            if (a in pins) linux.pin(id,f,a.inShell) else linux.put(id, f, a.inShell)
             inLinux += "$id ${a.id}"
         }
     }

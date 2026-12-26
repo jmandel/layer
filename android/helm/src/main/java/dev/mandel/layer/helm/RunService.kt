@@ -198,8 +198,8 @@ class RunService : Service() {
         )
 
         internal fun report(ctx: Context, p: Plan, outcome: Outcome) {
+            if (outcome.kind == ResultKind.Success && outcome.notice == null && outcome.chat == null) return
             if (outcome.kind == ResultKind.Stopped) return
-            if (outcome.kind == ResultKind.Success && outcome.chat == null && outcome.notice == null) return
             val paused = p.failures >= 3 && p.state == JobState.Paused
             val notice = outcome.notice.takeIf { outcome.kind == ResultKind.Success }
             val title = if (paused) "Paused · " + p.spec.name else notice?.substringBefore('\n') ?: p.spec.name

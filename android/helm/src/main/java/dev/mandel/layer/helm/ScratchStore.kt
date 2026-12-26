@@ -12,11 +12,23 @@ import java.io.StringReader
 internal class ScratchStore(file: File) : AutoCloseable {
     private val db by lazy {
         SQLiteDatabase.openOrCreateDatabase(file, null).apply {
-            execSQL("create table if not exists changes(chat text, entry text, k text, value text, primary key(chat,entry,k))")
+            check(version in 0..1)
+            enableWriteAheadLogging()
+            transact {
+                execSQL("create table if not exists routine_values(job text,k text,value text,primary key(job,k))")
+                execSQL("create table if not exists changes(chat text, entry text, k text, value text, primary key(chat,entry,k))")
+                version = 1
+            }
         }
     }
     override fun close() = db.close()
     private val deleted = mutableSetOf<String>()
+
+    fun routine(id: String, args: JSONObject) = db.transact { scoped("routine_values","job",id,args) }
+    fun clearRoutine(id: String) { db.delete("routine_values","job=?", arrayOf(id)) }
+    fun sweep(live: Set<String>) {
+        db.all("SELECT DISTINCT job FROM routine_values") { getString(0) }.filterNot(live::contains).forEach(::clearRoutine)
+    }
 
     fun clear(id: String) { db.delete("changes", "chat=?", arrayOf(id)) }
     fun delete(id: String) { deleted += id; clear(id) }
@@ -27,7 +39,7 @@ internal class ScratchStore(file: File) : AutoCloseable {
         rawQuery("select distinct entry from changes where chat=?", arrayOf(from)).use {
             while (it.moveToNext()) {
                 val entry = it.getString(0)
-                if (entry in path) execSQL("insert into changes select ?,entry,k,value from changes where chat=? and entry=?", arrayOf(to.id, from, entry))
+                if (entry in path) execSQL("insert into changes(chat,entry,k,value) select ?,entry,k,value from changes where chat=? and entry=?", arrayOf(to.id, from, entry))
             }
         }
     }
@@ -66,7 +78,7 @@ internal class ScratchStore(file: File) : AutoCloseable {
         require(live.size <= 64) { "Working data exceeds 64 keys" }
         require(live.values.sumOf { it.value!!.toByteArray().size } <= 512 * 1024) { "Working data exceeds 512 KiB" }
         db.transact {
-            execSQL("insert or replace into changes values(?,?,?,?)", arrayOf(c.id, entry, key, value))
+            execSQL("insert or replace into changes(chat,entry,k,value) values(?,?,?,?)", arrayOf(c.id, entry, key, value))
             val size = rawQuery("""select sum(length(cast(k as blob))+length(cast(entry as blob))+
                 coalesce(length(cast(value as blob)),1)) from changes where chat=?""", arrayOf(c.id)).use { it.moveToFirst(); it.getLong(0) }
             require(size <= 4 * 1024 * 1024) { "Working history exceeds 4 MiB. Clear working data to reset." }
@@ -76,10 +88,10 @@ internal class ScratchStore(file: File) : AutoCloseable {
 
     companion object {
         fun allowed(id: String, job: JobSpec?, guest: Boolean, script: Boolean) =
-            !guest && !script && (job == null || job.waitHop > 0 && job.chatId == id)
+            !guest && (job?.kind == JobKind.ROUTINE || !script && (job == null || job.waitHop > 0 && job.chatId == id))
 
         // JSONObject is lenient and coerces numbers. Keep the original encoding, including JSON null.
-        private fun valid(json: String) = runCatching {
+        fun valid(json: String) = runCatching {
             require(json.sound() == json && json.none { it < ' ' && it !in "\r\n\t" })
             JsonReader(StringReader("[$json]")).use { r ->
                 fun value(depth: Int) {
@@ -104,4 +116,24 @@ internal class ScratchStore(file: File) : AutoCloseable {
             }
         }.getOrDefault(false)
     }
+}
+
+internal fun SQLiteDatabase.scoped(table: String, column: String, id: String, args: JSONObject): String {
+    val action = args.text("action")
+    if (action == "keys") return JSONArray(all("SELECT k FROM $table WHERE $column=? ORDER BY k",id) { getString(0) }).toString()
+    val key = args.text("key")
+    require(key.length <= 128 && key.none(Char::isISOControl) && key.sound() == key)
+    when (action) {
+        "get" -> return all("SELECT value FROM $table WHERE $column=? AND k=?",id,key) { getString(0) }.singleOrNull().orEmpty()
+        "remove" -> delete(table,"$column=? AND k=?",arrayOf(id,key))
+        "put" -> {
+            val json = args.text("json")
+            require(json.toByteArray().size <= 131072 && ScratchStore.valid(json))
+            execSQL("INSERT OR REPLACE INTO $table($column,k,value) VALUES(?,?,?)",arrayOf(id,key,json))
+            require(count("SELECT count(*) FROM $table WHERE $column=?",id) <= 64 &&
+                count("SELECT sum(length(cast(value as blob))) FROM $table WHERE $column=?",id) <= 524288)
+        }
+        else -> error("Unknown scratch operation")
+    }
+    return ""
 }

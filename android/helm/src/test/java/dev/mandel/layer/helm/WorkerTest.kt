@@ -832,7 +832,7 @@ class WorkerTest {
 
     @Test fun scheduledAdmissionNeverAppendsToABusyChat() = test {
         val (h, go) = busy()
-        val request = spec("""{"inSeconds":10}""", """"ask":{"prompt":"later","chatId":"chat"}""")
+        val request = spec("""{"inSeconds":10}""", """"ask":{"prompt":"later"}""")
         assertTrue(runCatching { h.worker.scheduled(C, request, "later") }.isFailure)
         go.complete(Unit)
         h.over()
@@ -840,4 +840,124 @@ class WorkerTest {
     }
 
     private companion object { const val C = "chat" }
+
+    @Test
+    fun sharedRunPromotesOnlyWhenOwnerQueuesAReply() = test {
+        val h = Helm()
+        val spec = spec("""{"everySeconds":900}""", """"ask":{"prompt":"go"}""").copy(threadMode = ConversationMode.SHARED)
+        val run = Execution(spec)
+        val go = CompletableDeferred<Unit>()
+        val asked = CompletableDeferred<Unit>()
+        h.model = {
+            flow {
+                asked.complete(Unit)
+                go.await()
+                emit(InferenceEvent.Delta("done"))
+                emit(InferenceEvent.Completed(Usage()))
+            }
+        }
+        val job = async { h.worker.scheduled(C, run, "go") }
+        asked.await()
+        assertFalse(h.chat.head.personal)
+        assertEquals(run.claimId, h.chat.path.first().routineRunId)
+        h.say("reply")
+        assertTrue(h.chat.head.personal)
+        go.complete(Unit)
+        job.await()
+        h.over()
+        assertEquals(run.claimId, h.chat.originRunId)
+        assertEquals(listOf("go", "reply"), h.told)
+        assertEquals(ResultKind.Failed, h.worker.scheduled(C, run.copy(targetChatId = C), "stale").kind)
+    }
+
+    @Test
+    fun sharedHistoryIsBoundedOnBothModelPaths() {
+        val h = Helm()
+        var c = Chat(C, "shared", originRoutineId = "job", originRunId = "0")
+        repeat(15) {
+            c = c.with(Entry(parent = c.leaf, kind = Entry.Kind.OWNER, text = "prompt $it " + "x".repeat(1500), routineRunId = "$it"))
+        }
+        val run = Execution(spec("""{"everySeconds":900}""").copy(threadMode = ConversationMode.SHARED), input = "UNTRUSTED")
+        for (model in listOf(ModelChoice(), ModelChoice("phone", "local", "id"))) {
+            val view = c.copy(model = model)
+            val asked = h.history.request(view, "system", emptyList(), null, run, 100000).first
+            assertEquals(9, asked.messages.filterIsInstance<ChatMessage.User>().count { it.text.contains("prompt") })
+            val limited = h.history.request(view, "system", emptyList(), null, run, null).first
+            assertTrue(Compactor.estimate(limited) <= 4096 * 0.7)
+            assertTrue(limited.encode().toByteArray().size <= 131072)
+            assertTrue(limited.encode().contains("UNTRUSTED"))
+            assertFalse(Chats.encode(view).toString().contains("UNTRUSTED"))
+            assertEquals(15, view.path.size)
+        }
+    }
+
+    @Test
+    fun pinnedBytesOutliveEditsAndDetectTampering() {
+        val h = Helm()
+        val skills = Skills(h.root.resolve("skills"), { mapOf("demo" to "original") })
+        val pins = Bindings(h.root.resolve("pins"))
+        val a = file("id")
+        val c = Chat(C, "test").with(Entry(parent = null, kind = Entry.Kind.OWNER, files = listOf(a)))
+        h.chats.attachment(a.id).writeText("A")
+        val saved = pins.snapshot(org.json.JSONArray("""[{"skill":"demo"},{"file":"id"}]"""), c, h.chats, skills)
+        val skill = Binding.parse(saved.getJSONObject(0))
+        val file = Binding.parse(saved.getJSONObject(1))
+        h.chats.attachment(a.id).writeText("B")
+        assertEquals("A", pins.file(file).readText())
+        val original = pins.file(skill)
+        assertEquals("original", original.readText())
+        original.writeText("tampered")
+        assertTrue(runCatching { pins.file(skill) }.isFailure)
+        pins.sweep(listOf(file))
+        assertFalse(original.exists())
+    }
+
+    @Test
+    fun backgroundCompletionLeavesQueuedOwnerWorkForForeground() = test {
+        val h = Helm()
+        val run = Execution(spec("""{"everySeconds":900}"""), background = true)
+        h.worker.foreground = false
+        val go = CompletableDeferred<Unit>()
+        val began = CompletableDeferred<Unit>()
+        h.model = {
+            flow {
+                began.complete(Unit)
+                go.await()
+                emit(InferenceEvent.Delta("ok"))
+                emit(InferenceEvent.Completed(Usage()))
+            }
+        }
+        val job = async { h.worker.scheduled(C, run, "routine") }
+        began.await()
+        h.say("owner")
+        go.complete(Unit)
+        assertEquals(ResultKind.Success, job.await().kind)
+        assertEquals(listOf("routine"), h.told)
+        h.worker.foreground = true
+        h.worker.resumeQueued()
+        h.over()
+        assertEquals(listOf("routine", "owner"), h.told)
+    }
+
+    @Test
+    fun failedSharedRunReturnsQueuedReplyToDraftsButKeepsPromotion() = test {
+        val h = Helm()
+        val go = CompletableDeferred<Unit>()
+        val began = CompletableDeferred<Unit>()
+        h.model = {
+            flow {
+                began.complete(Unit)
+                go.await()
+                emit(InferenceEvent.Completed(Usage()))
+            }
+        }
+        val run = Execution(spec("""{"everySeconds":900}""").copy(threadMode = ConversationMode.SHARED))
+        val job = async { h.worker.scheduled(C, run, "go") }
+        began.await()
+        val reply = h.say("owner")
+        go.complete(Unit)
+        assertEquals(ResultKind.Failed, job.await().kind)
+        assertTrue(h.drafts.has(reply))
+        assertTrue(h.chat.head.personal)
+    }
 }
