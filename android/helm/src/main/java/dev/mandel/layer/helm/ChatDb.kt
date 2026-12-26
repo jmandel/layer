@@ -136,8 +136,8 @@ class ChatDb(val file: File, private val old: File) {
         val d = SQLiteDatabase.openDatabase(f, how.build())
         try {
             if (d.version == 0 && f == file && made.exists()) throw SQLiteDatabaseCorruptException("the chats are gone from it")
-            check(d.version in 0..3) { "Unsupported chat database" }
-            if (d.version == 0) d.transact { tables.forEach(::execSQL); version = 3 }
+            check(d.version in 0..4) { "Unsupported chat database" }
+            if (d.version == 0) d.transact { tables.forEach(::execSQL); version = 4 }
             if (d.version < 3) d.transact {
                 if ("shown" !in all("pragma table_info(entries)") { getString(1) }) execSQL("alter table entries add column shown text")
                 for (column in listOf("origin_routine_id text", "origin_run_id text", "promoted_at integer")) {
@@ -146,6 +146,10 @@ class ChatDb(val file: File, private val old: File) {
                 if ("routine_run_id" !in all("pragma table_info(entries)") { getString(1) }) execSQL("alter table entries add column routine_run_id text")
                 execSQL("create index if not exists routine_chats on chats(origin_routine_id,promoted_at,updated_at desc)")
                 version = 3
+            }
+            if (d.version < 4) d.transact {
+                TRACE_SCHEMA.forEach(::execSQL)
+                version = 4
             }
             d.count("select count(*) from chats")
         } catch (e: Exception) { d.close(); throw e }
@@ -192,6 +196,26 @@ class ChatDb(val file: File, private val old: File) {
         db { chat(id, whole = true) }
     }
 
+    /** Reads a chat and its local per-turn traces in one serialized database turn. */
+    fun readWithTraces(id: String): Pair<Chat, List<TurnTrace>>? = on {
+        val chat = read(id) ?: return@on null
+        val traces = runCatching { db { traces(id) } }.getOrDefault(emptyList())
+        chat to traces
+    }
+
+    /** Local-only diagnostic traces for [id], oldest first. */
+    fun traces(id: String): List<TurnTrace> = db { traces(id) }
+
+    /** Idempotently writes one or more diagnostic traces if the chat still exists or is being created. */
+    fun recordTraces(traces: List<TurnTrace>) {
+        if (traces.isEmpty()) return
+        db {
+            transact {
+                for (t in traces) recordTrace(t)
+            }
+        }
+    }
+
     internal fun originChats(): Map<String,String> = db {
         all("""SELECT routine_run_id,chat_id FROM entries WHERE routine_run_id IS NOT NULL
             UNION ALL SELECT origin_run_id,id FROM chats WHERE origin_run_id IS NOT NULL""") {
@@ -228,7 +252,7 @@ class ChatDb(val file: File, private val old: File) {
         f.delete()
         db {
             transact {
-                for (t in listOf("entries where chat_id", "uses where chat_id", "chats where id")) execSQL("delete from $t = ?", arrayOf(id))
+                for (t in listOf("turn_traces where chat_id", "entries where chat_id", "uses where chat_id", "chats where id")) execSQL("delete from $t = ?", arrayOf(id))
                 if (f.exists()) record(f, f.length(), f.lastModified()) else execSQL("delete from imports where file = ?", arrayOf(f.name))
             }
         }
@@ -390,12 +414,26 @@ class ChatDb(val file: File, private val old: File) {
         /** The columns of entries after n. */
         private const val REST = "chat_id, seq, place, id, parent, kind, turn, model, at, tool, call_id, state, files, pictures, text, thought, args, seen, carry, output, printed, shown, routine_run_id"
 
+        private val TRACE_SCHEMA = listOf(
+            """create table if not exists turn_traces(
+                chat_id text not null, turn_id text not null, attempt integer not null, kind text not null,
+                entry_id text not null default '', started_at integer not null, duration_ms integer,
+                outcome text not null, provider text, model_id text, finish_reason text,
+                input_tokens integer, output_tokens integer, cached_tokens integer,
+                load_ms integer, prefill_ms integer, ttft_ms integer, total_ms integer,
+                prefill_tokens integer, prefill_tps real, decode_tps real, backend text,
+                kv_cache_hit integer, context_tokens_after integer, cache_miss_reason text,
+                primary key(chat_id, turn_id, attempt, kind, entry_id)
+            ) without rowid""",
+            "create index if not exists turn_traces_time on turn_traces(chat_id, started_at)",
+        )
+
         /** The files each chat uses, from [Chat.uses]; and those that chats came from, as each was then, with the days since and when one was last counted. */
         private val BESIDE = listOf(
             "create table uses(chat_id text not null, file text not null, primary key(chat_id, file)) without rowid",
             "create index uses_file on uses(file)",
             "create table imports(file text primary key not null, size integer not null, modified integer not null, days integer not null, at integer not null)",
-        )
+        ) + TRACE_SCHEMA
     }
 }
 
@@ -519,6 +557,75 @@ internal fun String.sound(): String {
 
 internal fun SQLiteDatabase.pragma(sql: String) {
     rawQuery(sql, null).use { it.moveToFirst() }
+}
+
+internal fun SQLiteDatabase.recordTrace(t: TurnTrace) {
+    val v = ContentValues().apply {
+        put("chat_id", t.chatId)
+        put("turn_id", t.turnId)
+        put("attempt", t.attempt)
+        put("kind", t.kind)
+        put("entry_id", t.entryId)
+        put("started_at", t.startedAt)
+        if (t.durationMs != null) put("duration_ms", t.durationMs) else putNull("duration_ms")
+        put("outcome", t.outcome)
+        put("provider", t.provider)
+        put("model_id", t.modelId)
+        put("finish_reason", t.finishReason)
+        if (t.inputTokens != null) put("input_tokens", t.inputTokens) else putNull("input_tokens")
+        if (t.outputTokens != null) put("output_tokens", t.outputTokens) else putNull("output_tokens")
+        if (t.cachedTokens != null) put("cached_tokens", t.cachedTokens) else putNull("cached_tokens")
+        if (t.loadMs != null) put("load_ms", t.loadMs) else putNull("load_ms")
+        if (t.prefillMs != null) put("prefill_ms", t.prefillMs) else putNull("prefill_ms")
+        if (t.ttftMs != null) put("ttft_ms", t.ttftMs) else putNull("ttft_ms")
+        if (t.totalMs != null) put("total_ms", t.totalMs) else putNull("total_ms")
+        if (t.prefillTokens != null) put("prefill_tokens", t.prefillTokens) else putNull("prefill_tokens")
+        val pTps = t.prefillTokPerSec?.takeIf { it.isFinite() }
+        val dTps = t.decodeTokPerSec?.takeIf { it.isFinite() }
+        if (pTps != null) put("prefill_tps", pTps) else putNull("prefill_tps")
+        if (dTps != null) put("decode_tps", dTps) else putNull("decode_tps")
+        put("backend", t.backend)
+        if (t.kvCacheHit != null) put("kv_cache_hit", if (t.kvCacheHit) 1 else 0) else putNull("kv_cache_hit")
+        if (t.contextTokensAfter != null) put("context_tokens_after", t.contextTokensAfter) else putNull("context_tokens_after")
+        put("cache_miss_reason", t.cacheMissReason)
+    }
+    insertWithOnConflict("turn_traces", null, v, SQLiteDatabase.CONFLICT_REPLACE)
+}
+
+internal fun SQLiteDatabase.traces(chatId: String): List<TurnTrace> = all(
+    """select chat_id, turn_id, attempt, kind, entry_id, started_at, duration_ms, outcome, provider, model_id, finish_reason,
+              input_tokens, output_tokens, cached_tokens, load_ms, prefill_ms, ttft_ms, total_ms, prefill_tokens,
+              prefill_tps, decode_tps, backend, kv_cache_hit, context_tokens_after, cache_miss_reason
+       from turn_traces where chat_id = ? order by started_at asc, attempt asc, kind asc, entry_id asc""",
+    chatId,
+) {
+    TurnTrace(
+        chatId = getString(0),
+        turnId = getString(1),
+        attempt = getInt(2),
+        kind = getString(3),
+        entryId = getString(4),
+        startedAt = getLong(5),
+        durationMs = if (isNull(6)) null else getLong(6),
+        outcome = getString(7),
+        provider = getString(8),
+        modelId = getString(9),
+        finishReason = getString(10),
+        inputTokens = if (isNull(11)) null else getLong(11),
+        outputTokens = if (isNull(12)) null else getLong(12),
+        cachedTokens = if (isNull(13)) null else getLong(13),
+        loadMs = if (isNull(14)) null else getLong(14),
+        prefillMs = if (isNull(15)) null else getLong(15),
+        ttftMs = if (isNull(16)) null else getLong(16),
+        totalMs = if (isNull(17)) null else getLong(17),
+        prefillTokens = if (isNull(18)) null else getLong(18),
+        prefillTokPerSec = if (isNull(19)) null else getDouble(19),
+        decodeTokPerSec = if (isNull(20)) null else getDouble(20),
+        backend = getString(21),
+        kvCacheHit = if (isNull(22)) null else getInt(22) != 0,
+        contextTokensAfter = if (isNull(23)) null else getLong(23),
+        cacheMissReason = getString(24),
+    )
 }
 
 /** Overwrites freed pages, truncates the WAL, and compacts the database file so purged bytes do not linger on disk. */

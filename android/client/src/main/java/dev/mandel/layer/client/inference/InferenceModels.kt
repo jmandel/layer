@@ -137,6 +137,8 @@ data class InferenceRequest(
     val temperature: Float = 0.2f,
     /** The first part is a [Conversation]; the images after it are what its messages refer to. Protocol 3. */
     val conversation: Boolean = false,
+    /** Optional opaque, in-memory conversation scope used to qualify local KV-cache reuse. Never persisted by Layer. */
+    val cacheScope: String? = null,
 )
 
 data class ModelInfo(
@@ -192,12 +194,28 @@ data class Route(
     val upstream: String? = null,
 )
 
+/** Optional metadata-only execution diagnostics attached to [Usage]. */
+data class InferenceMetrics(
+    val loadMs: Long? = null,
+    val prefillMs: Long? = null,
+    val ttftMs: Long? = null,
+    val totalMs: Long? = null,
+    val prefillTokens: Long? = null,
+    val prefillTokPerSec: Double? = null,
+    val decodeTokPerSec: Double? = null,
+    val backend: String? = null,
+    val kvCacheHit: Boolean? = null,
+    val contextTokensAfter: Long? = null,
+    val cacheMissReason: String? = null,
+)
+
 data class Usage(
     val inputTokens: Long? = null,
     val outputTokens: Long? = null,
     val cachedTokens: Long? = null,
     val costMicrosUsd: Long? = null,
     val costSource: CostSource = CostSource.UNKNOWN,
+    val metrics: InferenceMetrics? = null,
 )
 
 data class InferenceError(
@@ -295,6 +313,7 @@ object InferenceWire {
             .put("temperature", req.temperature.toDouble())
             .put("parts", partsArr)
         if (req.conversation) root.put("conversation", true)
+        req.cacheScope?.takeIf { it.isNotBlank() && it.length <= 128 }?.let { root.put("cacheScope", it) }
         return root.toString() to fds.toTypedArray()
     }
 
@@ -332,6 +351,7 @@ object InferenceWire {
                 }
             }
         }
+        val cacheScope = if (root.isNull("cacheScope")) null else root.optString("cacheScope").takeIf { it.isNotBlank() && it.length <= 128 }
         return InferenceRequest(
             target = target,
             parts = parts,
@@ -339,6 +359,7 @@ object InferenceWire {
             maxOutputTokens = root.optInt("maxOutputTokens", 512).coerceIn(1, 32_000),
             temperature = root.optDouble("temperature", 0.2).toFloat().coerceIn(0f, 2f),
             conversation = root.optBoolean("conversation"),
+            cacheScope = cacheScope,
         )
     }
 
@@ -603,17 +624,60 @@ object InferenceWire {
         .put("cached", u.cachedTokens ?: JSONObject.NULL)
         .put("cost", u.costMicrosUsd ?: JSONObject.NULL)
         .put("source", u.costSource.wire)
+        .apply { u.metrics?.let { put("metrics", encodeMetrics(it)) } }
+
+    private fun encodeMetrics(m: InferenceMetrics): JSONObject = JSONObject().apply {
+        fun putLong(k: String, v: Long?) { if (v != null && v >= 0L) put(k, v) }
+        fun putRate(k: String, v: Double?) { if (v != null && v.isFinite() && v >= 0.0) put(k, v) }
+        putLong("loadMs", m.loadMs)
+        putLong("prefillMs", m.prefillMs)
+        putLong("ttftMs", m.ttftMs)
+        putLong("totalMs", m.totalMs)
+        putLong("prefillTokens", m.prefillTokens)
+        putRate("prefillTokPerSec", m.prefillTokPerSec)
+        putRate("decodeTokPerSec", m.decodeTokPerSec)
+        m.backend?.takeIf { it in ALLOWED_BACKENDS }?.let { put("backend", it) }
+        m.kvCacheHit?.let { put("kvCacheHit", it) }
+        putLong("contextTokensAfter", m.contextTokensAfter)
+        m.cacheMissReason?.takeIf { it in ALLOWED_MISS_REASONS }?.let { put("cacheMissReason", it) }
+    }
 
     private fun decodeUsage(o: JSONObject?): Usage {
         if (o == null) return Usage()
         return Usage(
-            inputTokens = if (o.isNull("in")) null else o.optLong("in"),
-            outputTokens = if (o.isNull("out")) null else o.optLong("out"),
-            cachedTokens = if (o.isNull("cached")) null else o.optLong("cached"),
+            inputTokens = if (o.isNull("in")) null else o.optLong("in").takeIf { it >= 0L },
+            outputTokens = if (o.isNull("out")) null else o.optLong("out").takeIf { it >= 0L },
+            cachedTokens = if (o.isNull("cached")) null else o.optLong("cached").takeIf { it >= 0L },
             costMicrosUsd = if (o.isNull("cost")) null else o.optLong("cost"),
             costSource = CostSource.fromWire(o.optString("source")),
+            metrics = decodeMetrics(o.optJSONObject("metrics")),
         )
     }
+
+    private fun decodeMetrics(o: JSONObject?): InferenceMetrics? {
+        if (o == null) return null
+        fun optNonNegLong(k: String): Long? = if (!o.has(k) || o.isNull(k)) null else o.optLong(k, -1L).takeIf { it >= 0L }
+        fun optRate(k: String): Double? = if (!o.has(k) || o.isNull(k)) null else o.optDouble(k, Double.NaN).takeIf { it.isFinite() && it >= 0.0 }
+        fun optBool(k: String): Boolean? = if (!o.has(k) || o.isNull(k)) null else o.optBoolean(k)
+        fun optEnum(k: String, allowed: Set<String>): String? = if (!o.has(k) || o.isNull(k)) null else o.optString(k).takeIf { it in allowed }
+        val m = InferenceMetrics(
+            loadMs = optNonNegLong("loadMs"),
+            prefillMs = optNonNegLong("prefillMs"),
+            ttftMs = optNonNegLong("ttftMs"),
+            totalMs = optNonNegLong("totalMs"),
+            prefillTokens = optNonNegLong("prefillTokens"),
+            prefillTokPerSec = optRate("prefillTokPerSec"),
+            decodeTokPerSec = optRate("decodeTokPerSec"),
+            backend = optEnum("backend", ALLOWED_BACKENDS),
+            kvCacheHit = optBool("kvCacheHit"),
+            contextTokensAfter = optNonNegLong("contextTokensAfter"),
+            cacheMissReason = optEnum("cacheMissReason", ALLOWED_MISS_REASONS),
+        )
+        return if (m == InferenceMetrics()) null else m
+    }
+
+    private val ALLOWED_BACKENDS = setOf("gpu", "cpu", "npu", "google_tensor")
+    private val ALLOWED_MISS_REASONS = setOf("cold", "scope", "history", "config", "channels", "evicted", "unsupported", "disabled")
 
     private fun parseInputs(arr: JSONArray?): Set<InputModality> {
         if (arr == null) return setOf(InputModality.TEXT)

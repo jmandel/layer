@@ -31,6 +31,8 @@ class Store(private val db: ChatDb) {
     private val gone = HashSet<String>()
     /** What's to be written of a chat, by its id, besides itself and along with it. */
     private val also = HashMap<String, List<SQLiteDatabase.(String) -> Unit>>()
+    /** Local-only diagnostic traces queued for persistence. Never copied by [branch]. */
+    private val pendingTraces = HashMap<String, MutableList<TurnTrace>>()
 
     init {
         db.replaced = {
@@ -88,6 +90,20 @@ class Store(private val db: ChatDb) {
     /** Keeps all that a program printed in [entry]. */
     fun printed(id: String, entry: String, text: String) = db.later { also(id, listOf { printed(it, entry, text) }) }
 
+    /** Persists a local diagnostic trace on the database thread. Never fails the run and never copies across branches. */
+    fun trace(t: TurnTrace) = db.later {
+        if (t.chatId in gone) return@later
+        if (t.chatId !in open.value && t.chatId !in saved && !runCatching { db.has(t.chatId) }.getOrDefault(false)) return@later
+        pendingTraces.getOrPut(t.chatId) { ArrayList() }.add(t)
+        flushTraces(t.chatId)
+    }
+
+    private fun flushTraces(id: String) {
+        val batch = pendingTraces.remove(id) ?: return
+        if (id in gone || batch.isEmpty()) return
+        runCatching { db.recordTraces(batch) }
+    }
+
     /** Adds [to], a branch of the chat [from], with all that was printed there. */
     fun branch(from: String, to: Chat) {
         add(to)
@@ -109,9 +125,12 @@ class Store(private val db: ChatDb) {
 
     /** What's written is the newest there is, and what it's compared with is what was written last. */
     private fun write(id: String) {
-        if (id in gone) { also -= id; db.delete(id); gone -= id; return }
-        val c = (if (id in also) chat(id) else open.value[id]) ?: run { also -= id; return }
-        if (c !== saved[id] || id in also) db.write(saved[id], c, also[id].orEmpty().map { f -> { f(id) } })
+        if (id in gone) { also -= id; pendingTraces -= id; db.delete(id); gone -= id; return }
+        val c = (if (id in also) chat(id) else open.value[id]) ?: run { also -= id; pendingTraces -= id; return }
+        val traces = pendingTraces.remove(id).orEmpty()
+        val extras = also[id].orEmpty().map { f -> { db: SQLiteDatabase -> db.f(id) } } +
+            traces.map { t -> { db: SQLiteDatabase -> runCatching { db.recordTrace(t) }; Unit } }
+        if (c !== saved[id] || extras.isNotEmpty()) db.write(saved[id], c, extras)
         also -= id
         keep(id, c)
         wrote(c)
@@ -132,7 +151,7 @@ class Store(private val db: ChatDb) {
         val files = chat(id)?.uses.orEmpty()
         fun forget() { open.update { it - id }; list.update { l -> l?.filter { it.id != id } } }
         forget()
-        db.later { forget(); saved.remove(id); gone += id; attempt(id) }
+        db.later { forget(); saved.remove(id); pendingTraces.remove(id); gone += id; attempt(id) }
         return files
     }
 

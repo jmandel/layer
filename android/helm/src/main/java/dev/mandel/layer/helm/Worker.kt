@@ -603,18 +603,26 @@ class Worker(
                 if (!t.skip && !mixed) t.running = e.id
                 !t.skip
             }
-            if (!go) { stopped(id, e.id, Told.skipped(SPOKE)); continue }
+            if (!go) {
+                stopped(id, e.id, Told.skipped(SPOKE))
+                store.trace(TurnTrace(id, t.id, 1, "tool", e.id, System.currentTimeMillis(), null, "skipped"))
+                continue
+            }
             if (mixed) {
                 store.tool(id, e.id, save = true) {
                     it.copy(state = ToolRun.State.FAILED, output = "error: ask_user must be the only tool call in a turn. No calls in this turn ran. Finish any necessary work first, then ask separately.")
                 }
+                store.trace(TurnTrace(id, t.id, 1, "tool", e.id, System.currentTimeMillis(), 0L, "failed"))
                 continue
             }
-            store.phase(id, Tools.title(e.tool!!), clock())
+            val toolWallStart = System.currentTimeMillis()
+            val toolMonoStart = clock()
+            store.phase(id, Tools.title(e.tool!!), toolMonoStart)
             store.tool(id, e.id) { it.copy(state = ToolRun.State.RUNNING) }
             // Whatever goes wrong becomes the result, for the model to deal with.
             store.awaitHelm(id)
             var presented: ToolRun? = null
+            var toolOutcome = "cancelled"
             val said = try {
                 if (e.tool.name == Questions.NAME) {
                     val done = e.tool.copy(output = Questions.RECEIPT, state = ToolRun.State.DONE)
@@ -625,9 +633,16 @@ class Worker(
                     presented = done
                 }
                 world.perform(id, e)
-            } catch (x: CancellationException) { throw x } catch (x: Exception) { "error: ${x.message ?: x}" }
+            } catch (x: CancellationException) {
+                store.trace(TurnTrace(id, t.id, 1, "tool", e.id, toolWallStart, (clock() - toolMonoStart).coerceAtLeast(0L), "cancelled"))
+                throw x
+            } catch (x: Exception) {
+                "error: ${x.message ?: x}"
+            }
+            val toolDurationMs = (clock() - toolMonoStart).coerceAtLeast(0L)
             store.awaitHelm(id)
             if (presented != null && !said.startsWith("error")) {
+                toolOutcome = "done"
                 synchronized(lock) {
                     t.job.ensureActive()
                     val text = checkNotNull(presented.questions).fallback
@@ -636,17 +651,21 @@ class Worker(
                     t.running = null
                 }
             } else {
+                val nextState = if (said.startsWith("error")) ToolRun.State.FAILED else if (synchronized(lock) { t.skip }) ToolRun.State.STOPPED else ToolRun.State.DONE
+                toolOutcome = nextState.name.lowercase()
                 store.tool(id, e.id, save = true) {
-                    it.copy(output = said, state = if (said.startsWith("error")) ToolRun.State.FAILED else if (synchronized(lock) { t.skip }) ToolRun.State.STOPPED else ToolRun.State.DONE)
+                    it.copy(output = said, state = nextState)
                 }
                 synchronized(lock) { t.running = null }
             }
+            store.trace(TurnTrace(id, t.id, 1, "tool", e.id, toolWallStart, toolDurationMs, toolOutcome))
         }
     }
 
     /** One turn of the model, written into the chat as it arrives. */
     private suspend fun answer(id: String, t: Turn, nudge: String?) {
         var tries = 0
+        var attempt = 0
         var failingSince = 0L
         val scheduled = synchronized(lock) { busy[id]?.takeIf { it.scheduled != null } }
         scheduled?.remaining?.let {
@@ -655,16 +674,42 @@ class Worker(
         }
         var offlineSince = 0L
         while (true) {
+            attempt++
             val before = store.chat(id) ?: throw CancellationException("deleted")
             val open = LinkedHashMap<String, String>() // call id → entry id
             val finalized = HashSet<String>()
             var talking: String? = null
             var talkingAs: Entry.Kind? = null
             var carry: String? = null
-            var name = (scheduled?.scheduled?.model ?: before.model).label
+            val chosen = scheduled?.scheduled?.model ?: before.model
+            var name = chosen.label
+            var routeProvider: String? = null
+            var routeModelId: String? = chosen.modelId
             var failure: InferenceEvent.Failed? = null
             var completed: InferenceEvent.Completed? = null
             var remoteCancelled = false
+            val attemptWallStart = System.currentTimeMillis()
+            val attemptMonoStart = clock()
+            var recordedTrace = false
+            fun recordModelTrace(outcome: String) {
+                if (recordedTrace) return
+                recordedTrace = true
+                val usage = completed?.usage ?: failure?.usage
+                store.trace(
+                    TurnTrace.model(
+                        chatId = id,
+                        turnId = t.id,
+                        attempt = attempt,
+                        startedAt = attemptWallStart,
+                        durationMs = (clock() - attemptMonoStart).coerceAtLeast(0L),
+                        outcome = outcome,
+                        provider = routeProvider,
+                        modelId = routeModelId,
+                        finishReason = completed?.finishReason?.wire,
+                        usage = usage,
+                    ),
+                )
+            }
 
             fun say(kind: Entry.Kind, text: String) {
                 val at = talking
@@ -692,30 +737,42 @@ class Worker(
 
             store.phase(id, "Waiting for the model", clock())
             store.awaitHelm(id)
-            world.ask(id, nudge).collect { ev ->
-                store.awaitHelm(id)
-                currentCoroutineContext().ensureActive()
-                when (ev) {
-                    is InferenceEvent.Started -> name = ev.route.displayName.substringBefore(" · ").substringAfter(": ")
-                    is InferenceEvent.Queued -> if (ev.ahead > 0) store.phase(id, "Waiting for the model (${ev.ahead} ahead)", clock())
-                    is InferenceEvent.Delta -> say(Entry.Kind.SAY, ev.text)
-                    is InferenceEvent.Thinking -> say(Entry.Kind.THINKING, ev.text)
-                    is InferenceEvent.ToolDelta -> call(ToolUse(ev.id, ev.name, ev.arguments), more = true)
-                    is InferenceEvent.ToolCall -> {
-                        finalized += ev.call.id
-                        call(ev.call, more = false)
-                    }
-                    is InferenceEvent.Carry -> carry = ev.json
-                    is InferenceEvent.Failed -> failure = ev
-                    is InferenceEvent.Completed -> {
-                        completed = ev
-                        store.edit(id, save = false) {
-                            it.copy(spent = it.spent + (ev.usage.costMicrosUsd ?: 0), tokensIn = it.tokensIn + (ev.usage.inputTokens ?: 0), tokensOut = it.tokensOut + (ev.usage.outputTokens ?: 0))
+            try {
+                world.ask(id, nudge).collect { ev ->
+                    store.awaitHelm(id)
+                    currentCoroutineContext().ensureActive()
+                    when (ev) {
+                        is InferenceEvent.Started -> {
+                            name = ev.route.displayName.substringBefore(" · ").substringAfter(": ")
+                            routeProvider = ev.route.provider.wire
+                            routeModelId = ev.route.modelId
                         }
+                        is InferenceEvent.Queued -> if (ev.ahead > 0) store.phase(id, "Waiting for the model (${ev.ahead} ahead)", clock())
+                        is InferenceEvent.Delta -> say(Entry.Kind.SAY, ev.text)
+                        is InferenceEvent.Thinking -> say(Entry.Kind.THINKING, ev.text)
+                        is InferenceEvent.ToolDelta -> call(ToolUse(ev.id, ev.name, ev.arguments), more = true)
+                        is InferenceEvent.ToolCall -> {
+                            finalized += ev.call.id
+                            call(ev.call, more = false)
+                        }
+                        is InferenceEvent.Carry -> carry = ev.json
+                        is InferenceEvent.Failed -> failure = ev
+                        is InferenceEvent.Completed -> {
+                            completed = ev
+                            store.edit(id, save = false) {
+                                it.copy(spent = it.spent + (ev.usage.costMicrosUsd ?: 0), tokensIn = it.tokensIn + (ev.usage.inputTokens ?: 0), tokensOut = it.tokensOut + (ev.usage.outputTokens ?: 0))
+                            }
+                        }
+                        is InferenceEvent.Progress -> {}
+                        is InferenceEvent.Cancelled -> remoteCancelled = true
                     }
-                    is InferenceEvent.Progress -> {}
-                    is InferenceEvent.Cancelled -> remoteCancelled = true
                 }
+            } catch (ce: CancellationException) {
+                recordModelTrace("cancelled")
+                throw ce
+            } catch (e: Throwable) {
+                recordModelTrace("error")
+                throw e
             }
             // A stream that was cut off can end without saying so. From here to its calls nothing can cut in.
             currentCoroutineContext().ensureActive()
@@ -723,6 +780,7 @@ class Worker(
             val done = completed
             val incompleteTool = open.isNotEmpty() && open.keys.any { it !in finalized }
             if (failure == null && !remoteCancelled && done != null && open.isNotEmpty() && done.finishReason == FinishReason.LENGTH) {
+                recordModelTrace("length")
                 throw IllegalStateException("$name hit its output limit before finishing a step.")
             }
             val f = failure ?: when {
@@ -735,7 +793,11 @@ class Worker(
             }
             if (f == null) {
                 val made = store.chat(id)?.path.orEmpty().filter { it.turn == t.id }
-                if (made.isEmpty()) throw IllegalStateException("$name sent an empty answer.")
+                if (made.isEmpty()) {
+                    recordModelTrace("empty")
+                    throw IllegalStateException("$name sent an empty answer.")
+                }
+                recordModelTrace("ok")
                 carry?.let { j -> store.edit(id, save = false) { c -> c.update(made.first().id) { it.copy(carry = j) } } }
                 store.save(id)
                 val calls = store.chat(id)?.path.orEmpty().filter { it.turn == t.id && it.kind == Entry.Kind.TOOL }
@@ -743,6 +805,7 @@ class Worker(
                 t.calls = calls
                 return
             }
+            recordModelTrace(if (remoteCancelled) "cancelled" else f.error.code.wire)
             val at = clock()
             if (tries++ == 0) failingSince = at
             val offline = f.error.code == InferenceErrorCode.NETWORK && !world.online()

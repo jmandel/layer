@@ -80,7 +80,7 @@ internal object GemmaChat {
     }
 
     internal fun plain(v: Any?): Any? = when (v) {
-        is JSONObject -> v.keys().asSequence().associateWith { plain(v.get(it)) }
+        is JSONObject -> v.keys().asSequence().toList().sorted().associateWith { plain(v.get(it)) }
         is JSONArray -> List(v.length()) { plain(v.get(it)) }
         JSONObject.NULL -> null
         else -> v

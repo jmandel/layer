@@ -74,8 +74,9 @@ class History(private val chats: Chats, private val sees: (ModelChoice) -> Boole
             val e = r.from
             if (e.kind == Entry.Kind.OWNER) {
                 val at = "(" + SimpleDateFormat("EEE d MMM yyyy, HH:mm zzz", Locale.US).format(Date(e.at)) + ") "
+                val visibleSeen = modelSeen(e.seen, small, e.text)
                 return listOf(ChatMessage.User(
-                    at + e.text + about(e.files, sees) + if (e.seen.isEmpty()) "" else "\n\n(On the owner's own screen when they asked this:\n" + e.seen + ")",
+                    at + e.text + about(e.files, sees) + if (visibleSeen.isEmpty()) "" else "\n\n(On the owner's own screen when they asked this:\n" + visibleSeen + ")",
                     given(e).map(pictures::indexOf).filter { it >= 0 },
                 ))
             }
@@ -142,12 +143,28 @@ class History(private val chats: Chats, private val sees: (ModelChoice) -> Boole
         "\n\n(Attached: ${a.name}, ${a.mime}, ${Attached.sizeText(a.size)}, saved for your tools as $places$shown)$text"
     }
 
-    private companion object {
+    internal companion object {
         const val SMALL_RESULTS_MAX = 20_000 // characters, for models on the phone
         const val SMALL_RESULT = 6_000
         const val OLD_RESULT = 400
         const val GIVEN_PICTURES = 7 // of the owner's: with the others and the chat, 12, the most Layer takes
         const val INLINE_TEXT = 8_000L
         const val PICTURES = Agent.PER_PROGRAM
+
+        private val LAUNCHER_HEADERS = setOf(
+            "App: com.google.android.apps.nexuslauncher",
+            "App: com.android.launcher3",
+            "App: com.sec.android.app.launcher",
+            "App: com.teslacoilsw.launcher",
+            "App: bitpit.launcher",
+        )
+        private val HOME_SCREEN_HINT = Regex("""(?i)\b(home\s*screen|launcher|widget|wallpaper|icon|folder|on\s+my\s+screen|this\s+screen|at\s+a\s+glance)\b""")
+
+        /** Omits noisy home-screen launcher icon dumps for local models unless the owner asks about the home screen. */
+        fun modelSeen(seen: String, local: Boolean, ownerText: String): String {
+            if (!local || seen.isEmpty() || HOME_SCREEN_HINT.containsMatchIn(ownerText)) return seen
+            val header = seen.lineSequence().firstOrNull()?.trim().orEmpty()
+            return if (header in LAUNCHER_HEADERS) "" else seen
+        }
     }
 }

@@ -291,7 +291,7 @@ object ModelCatalog {
             expectedBytes = 2_481_831_936L,
             sha256 = "3bbd6af6e175fec302cf1a0ebbbf13a0dd15a446215e20abec980042d9f27415",
             inputs = setOf(InputModality.TEXT, InputModality.IMAGE),
-            contextTokens = 4096,
+            contextTokens = 16_384,
             kind = ModelKind.GENERATION,
         ),
         LocalModelSpec(
@@ -302,7 +302,7 @@ object ModelCatalog {
             expectedBytes = 3_486_040_064L,
             sha256 = "5fe10535721076d52470ace26f54952b1648fbbaf5e56f707e5432a74dc5bd1d",
             inputs = setOf(InputModality.TEXT, InputModality.IMAGE),
-            contextTokens = 4096,
+            contextTokens = 16_384,
             kind = ModelKind.GENERATION,
         ),
     )

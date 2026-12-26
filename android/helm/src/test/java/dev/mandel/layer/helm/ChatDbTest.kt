@@ -152,7 +152,7 @@ class ChatDbTest {
         val copy = File(root, "only.db")
         opened.only("test", copy)
         SQLiteDatabase.openDatabase(copy.path, null, SQLiteDatabase.OPEN_READONLY).use {
-            assertEquals(3, it.version)
+            assertEquals(4, it.version)
             assertEquals(back, it.chat("test", true))
         }
     }

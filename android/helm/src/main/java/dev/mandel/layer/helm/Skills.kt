@@ -150,6 +150,12 @@ class Skills internal constructor(
         return rows.filter { it.name !in without }.joinToString("\n") { "- ${it.name}: ${it.about}" }
     }
 
+    /** Compact names-only guide list for on-device models with tighter prompt budgets. */
+    fun names(without: Set<String> = emptySet(), privateMemory: Boolean = false): String {
+        val rows = if (privateMemory) built.toSortedMap().map { (n, text) -> Skill(n, first(text), SkillSource.BUILT_IN) } else all()
+        return rows.filter { it.name !in without }.joinToString(", ") { it.name }
+    }
+
     private fun edit(name: String, text: String?, owner: Boolean): LocalSkill {
         val prior = local[name]
         check(prior?.conflict == null) { "Resolve the sync conflict first" }

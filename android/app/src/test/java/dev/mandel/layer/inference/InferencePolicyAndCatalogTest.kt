@@ -57,8 +57,8 @@ class InferencePolicyAndCatalogTest {
         assertEquals(setOf(InputModality.TEXT, InputModality.IMAGE), e4b.inputs)
         assertFalse(InputModality.AUDIO in e2b.inputs)
         assertFalse(InputModality.AUDIO in e4b.inputs)
-        assertEquals(GemmaEngine.MAX_NUM_TOKENS, e2b.contextTokens)
-        assertEquals(GemmaEngine.MAX_NUM_TOKENS, e4b.contextTokens)
+        assertEquals(GemmaEngine.CHAT_TOKENS, e2b.contextTokens)
+        assertEquals(GemmaEngine.CHAT_TOKENS, e4b.contextTokens)
     }
 
     @Test

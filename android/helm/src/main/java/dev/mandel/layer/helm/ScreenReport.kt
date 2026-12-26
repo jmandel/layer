@@ -5,6 +5,7 @@ internal class ScreenReport {
     var full = false
     private var navigated = false
     private var mode = "auto"
+    private var scrollEnd: String? = null
 
     fun mode(name: String) {
         require(name in setOf("auto", "full", "summary", "none")) { "Use auto, full, summary or none" }
@@ -13,7 +14,27 @@ internal class ScreenReport {
 
     fun action(what: String, key: String, action: String) {
         if (what == "open" || what == "back" || what == "key" && key in setOf("back", "enter") ||
-            what == "act" && action == "enter") navigated = true
+            what == "act" && action == "enter") {
+            navigated = true
+            scrollEnd = null
+        }
+    }
+
+    /** Records whether the latest scroll hit the end of its container, independent of ticking clocks or counters. */
+    fun scrolled(direction: String, result: String) {
+        scrollEnd = if (result == "end") direction else null
+    }
+
+    fun scrollStatus(): String = scrollEnd?.let { "Scroll $it reached the end. Nothing moved." }.orEmpty()
+
+    private fun prefix(said: String, popped: String): String = buildString {
+        if (said.isNotEmpty()) append(said)
+        val scrollNote = scrollStatus()
+        if (scrollNote.isNotEmpty()) {
+            if (isNotEmpty()) append("\n")
+            append(scrollNote)
+        }
+        if (popped.isNotEmpty()) append(popped)
     }
 
     fun output(said: String, before: String, now: String, still: Boolean, popped: String): String {
@@ -22,22 +43,23 @@ internal class ScreenReport {
             before == now -> "The words are the same as before, but the picture changed."
             else -> "Your screen now:"
         }
-        return "$said$popped\n\n$heading\n$now".trim()
+        return "${prefix(said, popped)}\n\n$heading\n$now".trim()
     }
 
     /** Null means use the stored output unchanged. */
     fun receipt(said: String, before: String, now: String, still: Boolean, popped: String, failed: Boolean): String? {
         val required = full || failed || popped.isNotEmpty() || hasSensitiveControl(now)
+        val lead = prefix(said, popped)
         if (!required && mode != "full" && !(mode == "auto" && navigated)) {
-            if (mode == "none") return said.ifEmpty { "(It printed nothing.)" }
-            if (before.isNotBlank() && still && before == now) return "$said\n\nYour screen reads the same as before.".trim()
+            if (mode == "none") return lead.ifEmpty { "(It printed nothing.)" }
+            if (before.isNotBlank() && still && before == now) return "$lead\n\nYour screen reads the same as before.".trim()
             if (mode == "summary" && before != now) {
                 val previous = before.lines().toSet()
                 val changes = now.lineSequence().filter { it.isNotBlank() && it !in previous }
                     .take(8).joinToString("\n", transform = ::clipField)
                 val heading = if (before.isBlank()) "Screen summary" else "Screen changed"
                 val summary = "$heading. Use ui.see() for the full view.\n$changes".take(800).dropLastWhile { it.isHighSurrogate() }
-                if (summary.length < now.length) return "$said\n\n$summary".trim()
+                if (summary.length < now.length) return "$lead\n\n$summary".trim()
             }
         }
         if (HOLDS !in now) return null

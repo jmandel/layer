@@ -30,6 +30,55 @@ def find(which):
     return chats()[int(which) - 1][0] if which.isdigit() and len(which) < 5 else which
 
 
+def fmt_ms(ms):
+    if ms is None:
+        return None
+    return f"{ms / 1000:.2f}s" if ms >= 1000 else f"{ms}ms"
+
+
+def fmt_model_trace(tr):
+    parts = [f"wall {fmt_ms(tr.get('durationMs'))}" if tr.get("durationMs") is not None else "wall ?"]
+    if tr.get("totalMs") is not None:
+        parts.append(f"engine {fmt_ms(tr['totalMs'])}")
+    if tr.get("backend"):
+        parts.append(tr["backend"].upper())
+    if tr.get("kvCacheHit") is True:
+        parts.append("KV hit")
+    elif tr.get("kvCacheHit") is False:
+        reason = tr.get("cacheMissReason") or "miss"
+        parts.append(f"KV miss ({reason})")
+    if tr.get("outcome") and tr["outcome"] != "ok":
+        parts.append(f"outcome={tr['outcome']}")
+    line1 = "  TRACE MODEL  " + " · ".join(parts)
+    timings = []
+    if tr.get("loadMs") is not None:
+        timings.append(f"load {fmt_ms(tr['loadMs'])}")
+    if tr.get("prefillMs") is not None:
+        timings.append(f"prefill {fmt_ms(tr['prefillMs'])}")
+    if tr.get("ttftMs") is not None:
+        timings.append(f"TTFT {fmt_ms(tr['ttftMs'])}")
+    toks = []
+    if tr.get("inputTokens") is not None:
+        toks.append(f"{tr['inputTokens']} in")
+    if tr.get("cachedTokens") is not None:
+        toks.append(f"{tr['cachedTokens']} cached")
+    if tr.get("prefillTokens") is not None:
+        toks.append(f"{tr['prefillTokens']} prefilled")
+    if tr.get("outputTokens") is not None:
+        toks.append(f"{tr['outputTokens']} out")
+    rates = []
+    if tr.get("prefillTokPerSec") is not None:
+        rates.append(f"prefill {tr['prefillTokPerSec']:.1f} tok/s")
+    if tr.get("decodeTokPerSec") is not None:
+        rates.append(f"decode {tr['decodeTokPerSec']:.1f} tok/s")
+    lines = [line1]
+    if timings:
+        lines.append("    " + "  ".join(timings))
+    if toks or rates:
+        lines.append("    " + " · ".join(x for x in ["  ".join(toks), "  ".join(rates)] if x))
+    return "\n".join(lines)
+
+
 def show(c, limit):
     by = {e["id"]: e for e in c["entries"]}
     path, at = [], c.get("leaf")
@@ -37,18 +86,45 @@ def show(c, limit):
         path.append(by[at])
         at = by[at].get("parent")
     path.reverse()
+    traces = c.get("traces") or []
+    model_by_turn = {}
+    tool_by_entry = {}
+    for tr in traces:
+        if tr.get("kind") == "model":
+            model_by_turn.setdefault(tr["turnId"], []).append(tr)
+        elif tr.get("kind") == "tool" and tr.get("entryId"):
+            tool_by_entry[tr["entryId"]] = tr
     print(f"# {c['title']}\nmodel {c['model']['label']}, {len(path)} of {len(by)} entries on this branch, tools off: {c.get('off') or 'none'}, cost ${c.get('spent', 0) / 1e6:.3f}, tokens {c.get('tokensIn', 0)} in {c.get('tokensOut', 0)} out")
     last = None
+    shown_turns = set()
     for e in path:
+        turn = e.get("turn") or ""
+        if turn and turn not in shown_turns and turn in model_by_turn:
+            shown_turns.add(turn)
+            for tr in model_by_turn[turn]:
+                print("\n" + fmt_model_trace(tr))
         t = time.strftime("%H:%M:%S", time.localtime(e["at"] / 1000))
-        gap = f" +{(e['at'] - last) / 1000:.0f}s" if last else ""
+        gap = f" +{(e['at'] - last) / 1000:.1f}s" if last else ""
         last = e["at"]
         if tool := e.get("tool"):
-            print(f"\n[{t}{gap}] TOOL {tool['name']} {tool['state']}\n  args: {tool['args'][:limit]}\n  -> " + tool["output"][:limit].replace("\n", "\n     "))
+            ttr = tool_by_entry.get(e["id"])
+            tdur = f" ({fmt_ms(ttr['durationMs'])})" if ttr and ttr.get("durationMs") is not None else ""
+            print(f"\n[{t}{gap}] TOOL {tool['name']} {tool['state']}{tdur}\n  args: {tool['args'][:limit]}\n  -> " + tool["output"][:limit].replace("\n", "\n     "))
         else:
             print(f"\n[{t}{gap}] {e['kind']}: {e['text']}")
         for f in e.get("files", []):
             print("  file:", f["name"])
+    branch_turns = {e.get("turn") for e in path if e.get("turn")}
+    branch_entry_ids = {e["id"] for e in path}
+    m_traces = [tr for tr in traces if tr.get("kind") == "model" and (tr.get("turnId") in branch_turns or tr.get("outcome") != "ok")]
+    t_traces = [tr for tr in traces if tr.get("kind") == "tool" and tr.get("entryId") in branch_entry_ids]
+    if m_traces or t_traces:
+        m_ms = sum(tr.get("durationMs") or 0 for tr in m_traces)
+        t_ms = sum(tr.get("durationMs") or 0 for tr in t_traces)
+        hits = sum(1 for tr in m_traces if tr.get("kvCacheHit") is True)
+        eligible = sum(1 for tr in m_traces if tr.get("kvCacheHit") is not None)
+        kv_str = f" · KV hits {hits}/{eligible}" if eligible else ""
+        print(f"\n--- Trace summary: {len(m_traces)} model attempts ({fmt_ms(m_ms)}) · {len(t_traces)} tools ({fmt_ms(t_ms)}) · combined {fmt_ms(m_ms + t_ms)}{kv_str} ---")
 
 
 a = sys.argv[1:]

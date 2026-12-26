@@ -17,10 +17,56 @@ class AgentTest {
     @Test fun questionsDependOnWindowIndependentOfAccount() {
         for (account in listOf(ModelChoice.ON_PHONE, "cloud", null)) {
             val model = ModelChoice("model", account, if (account == null) null else "test")
-            for (size in listOf(null, -1, 0, 4096, 15999, 16000, 32768)) {
+            for (size in listOf(null, -1, 0, 4096, 16384, 31999, 32000, 128000)) {
                 val limits = if (size == null) emptyMap() else mapOf((model.accountId to model.modelId) to size)
-                assertEquals("$account $size", size == null || size <= 0 || size >= 16000, hasContextForQuestions(model, limits))
+                assertEquals("$account $size", size == null || size <= 0 || size >= 32000, hasContextForQuestions(model, limits))
             }
         }
+    }
+
+    @Test fun localPromptStaysCompactAndEnforcesSingleJsTool() {
+        val sys = Tools.localSystem(
+            guideNames = "alarms-and-timers, battery, calendar-and-people, chat-history, files-and-photos, notifications, scheduled-jobs, settings, using-apps, web",
+            notes = emptyList(),
+            device = "Pixel 11 Pro Fold, Android 16",
+        )
+        val tools = Tools.localOffered(emptySet(), scheduling = true)
+        assertEquals(1, tools.size)
+        assertEquals("js", tools.single().name)
+        assert(sys.contains("ONLY tool is js"))
+        assert(sys.contains("never call them as top-level tools"))
+        val totalChars = sys.length + tools.single().description.length + tools.single().parameters.length
+        assert(totalChars < 3400) { "Local static prompt too large: $totalChars chars" }
+
+        val noPhoneSys = Tools.localSystem("web", emptyList(), "Pixel", off = setOf(Tools.Group.PHONE))
+        val noPhoneTool = Tools.localOffered(setOf(Tools.Group.PHONE), scheduling = false).single()
+        assert(!noPhoneSys.contains("sh, ui"))
+        assert(!noPhoneTool.description.contains("ui.open"))
+    }
+
+    @Test fun launcherSeenFilteringOnlyStripsHomeScreenForLocalModels() {
+        val launcher = "App: com.google.android.apps.nexuslauncher\n[1] list id:workspace\n[2] button Gmail"
+        val clock = "App: com.google.android.deskclock\nTimers\n28:37"
+        assertEquals("", History.modelSeen(launcher, local = true, ownerText = "How much time is left on my timer"))
+        assertEquals(launcher, History.modelSeen(launcher, local = false, ownerText = "How much time is left on my timer"))
+        assertEquals(launcher, History.modelSeen(launcher, local = true, ownerText = "What widgets are on my home screen?"))
+        assertEquals(clock, History.modelSeen(clock, local = true, ownerText = "How much time is left on my timer"))
+    }
+
+    @Test fun screenReportSurfacesScrollEndEvenWhenTimerTicks() {
+        val report = ScreenReport()
+        report.scrolled("down", "end")
+        val before = "Timers\n2h Timer\n28:37"
+        val after = "Timers\n2h Timer\n28:17"
+        val out = report.output("", before, after, still = false, popped = "")
+        assert(out.startsWith("Scroll down reached the end. Nothing moved.")) { out }
+        assert(out.contains("28:17"))
+
+        report.mode("none")
+        val noneReceipt = report.receipt("", before, after, still = false, popped = "", failed = false)
+        assertEquals("Scroll down reached the end. Nothing moved.", noneReceipt)
+
+        report.action("open", "", "")
+        assertEquals("", report.scrollStatus())
     }
 }

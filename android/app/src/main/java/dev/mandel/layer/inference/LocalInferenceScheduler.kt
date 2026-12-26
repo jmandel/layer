@@ -218,16 +218,10 @@ class LocalInferenceScheduler(
     }
 
     private suspend fun unloadSlotLocked(slot: LocalModelSlot) {
-        try {
-            when (slot) {
-                LocalModelSlot.GEMMA -> unloadGemma()
-                LocalModelSlot.ASR -> unloadAsr()
-                LocalModelSlot.EMPTY -> Unit
-            }
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (_: Throwable) {
-            // Best-effort unload on non-cancellation errors.
+        when (slot) {
+            LocalModelSlot.GEMMA -> unloadGemma()
+            LocalModelSlot.ASR -> unloadAsr()
+            LocalModelSlot.EMPTY -> Unit
         }
     }
 

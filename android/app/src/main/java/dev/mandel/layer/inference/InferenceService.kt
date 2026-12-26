@@ -27,6 +27,7 @@ import dev.mandel.layer.client.inference.Profile
 import dev.mandel.layer.client.inference.Provider
 import dev.mandel.layer.client.inference.Target
 import dev.mandel.layer.client.inference.Tier
+import dev.mandel.layer.client.inference.Usage
 import dev.mandel.layer.client.inference.TranscriptionCapability
 import dev.mandel.layer.client.inference.TranscriptionEvent
 import dev.mandel.layer.client.inference.TranscriptionWire
@@ -266,6 +267,7 @@ class InferenceService : Service() {
             val job = scope.launch(start = CoroutineStart.LAZY) {
                 executeRequest(
                     scopedId = scopedId,
+                    callerUid = uid,
                     callerPkg = callerPkg,
                     req = req,
                     fds = fds,
@@ -453,13 +455,14 @@ class InferenceService : Service() {
         // ASR cancellation NEVER touches gemma.cancelActive(), and vice versa.
         activeTranscriptions.remove(scopedId)?.cancel()
         if (activeGemmaJobs.remove(scopedId) == true) {
-            gemma.cancelActive()
+            gemma.cancelActive(scopedId)
         }
         activeJobs.remove(scopedId)?.cancel()
     }
 
     private suspend fun executeRequest(
         scopedId: String,
+        callerUid: Int,
         callerPkg: String,
         req: InferenceRequest,
         fds: Array<ParcelFileDescriptor>?,
@@ -547,15 +550,23 @@ class InferenceService : Service() {
         }
 
         var outcome = "ok"
-        var finalIn: Long? = null
-        var finalOut: Long? = null
-        var finalCost: Long? = null
+        var finalUsage: Usage? = null
         var finalCostSrc = if (targetLocal) CostSource.LOCAL else CostSource.UNKNOWN
 
         suspend fun runGenerationFlow() {
             val chat = if (req.conversation) ResolvedConversation.from(parts) else null
             val flow = when (provider) {
-                Provider.GEMMA -> gemma.generate(modelId, parts, req.temperature, req.maxOutputTokens, chat)
+                Provider.GEMMA -> gemma.generate(
+                    modelId = modelId,
+                    parts = parts,
+                    temperature = req.temperature,
+                    maxOutputTokens = req.maxOutputTokens,
+                    chat = chat,
+                    callerUid = callerUid,
+                    callerPackage = callerPkg,
+                    cacheScope = req.cacheScope,
+                    scopedId = scopedId,
+                )
                 Provider.OPENROUTER -> openRouter.generate(account!!, modelId, parts, req.temperature, req.maxOutputTokens, displayLabel, chat)
                 Provider.OPENAI_API, Provider.CHATGPT -> openAi.generate(account!!, modelId, parts, req.temperature, req.maxOutputTokens, displayLabel, chat)
                 else -> {
@@ -615,15 +626,17 @@ class InferenceService : Service() {
                     }
                     is InferenceEvent.Completed -> {
                         flushDeltas()
-                        finalIn = ev.usage.inputTokens
-                        finalOut = ev.usage.outputTokens
-                        finalCost = ev.usage.costMicrosUsd
+                        finalUsage = ev.usage
                         finalCostSrc = ev.usage.costSource
                         sendEvent(callback, ev)
                     }
                     is InferenceEvent.Failed -> {
                         flushDeltas()
                         outcome = ev.error.code.wire
+                        ev.usage?.let { u ->
+                            finalUsage = u
+                            finalCostSrc = u.costSource
+                        }
                         sendEvent(callback, ev)
                     }
                     else -> {
@@ -667,7 +680,7 @@ class InferenceService : Service() {
             sendEvent(callback, InferenceEvent.Cancelled)
             throw ce
         } catch (t: Throwable) {
-            Log.w(TAG, "Inference execution failed", t)
+            Log.w(TAG, "Inference execution failed: ${t.javaClass.simpleName}")
             outcome = "error"
             sendEvent(
                 callback,
@@ -679,11 +692,13 @@ class InferenceService : Service() {
                     principal = callerPkg,
                     provider = provider,
                     modelId = modelId,
-                    inputTokens = finalIn,
-                    outputTokens = finalOut,
-                    costMicrosUsd = finalCost,
+                    inputTokens = finalUsage?.inputTokens,
+                    outputTokens = finalUsage?.outputTokens,
+                    costMicrosUsd = finalUsage?.costMicrosUsd,
                     costSource = finalCostSrc,
                     outcome = outcome,
+                    cachedTokens = finalUsage?.cachedTokens,
+                    metrics = finalUsage?.metrics,
                 )
             }
         }

@@ -159,7 +159,9 @@ class ServerProvider : ContentProvider() {
         val id = path.getOrNull(1)?.takeIf { it.matches(Regex("[A-Za-z0-9.-]+")) }
         val text = try { when {
             path == listOf("chats") -> agent.chats.db.listing()
-            path.size == 2 && path[0] == "chats" && id != null -> agent.chats.db.read(id)?.let { Chats.encode(it).toString() }
+            path.size == 2 && path[0] == "chats" && id != null -> agent.chats.db.readWithTraces(id)?.let { (chat, traces) ->
+                Chats.encode(chat).apply { if (traces.isNotEmpty()) put("traces", TurnTrace.encodeAll(traces)) }.toString()
+            }
             path.size == 2 && path[0] == "pictures" && id != null -> return ParcelFileDescriptor.open(agent.chats.pictureFile(id), ParcelFileDescriptor.MODE_READ_ONLY)
             else -> null
         } } catch (e: SQLiteException) { throw FileNotFoundException("$uri: ${e.message}") } ?: throw FileNotFoundException(uri.toString())

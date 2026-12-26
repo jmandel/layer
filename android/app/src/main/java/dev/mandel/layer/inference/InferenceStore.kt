@@ -8,6 +8,7 @@ import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
 import dev.mandel.layer.client.inference.CostSource
+import dev.mandel.layer.client.inference.InferenceMetrics
 import dev.mandel.layer.client.inference.Provider
 import dev.mandel.layer.client.inference.Tier
 import org.json.JSONArray
@@ -57,6 +58,8 @@ data class UsageRecord(
     val costMicrosUsd: Long?,
     val costSource: CostSource,
     val outcome: String,
+    val cachedTokens: Long? = null,
+    val metrics: InferenceMetrics? = null,
 )
 
 /**
@@ -425,6 +428,8 @@ class InferenceStore private constructor(context: Context) {
         costMicrosUsd: Long?,
         costSource: CostSource,
         outcome: String,
+        cachedTokens: Long? = null,
+        metrics: InferenceMetrics? = null,
     ) {
         val db = helper.writableDatabase
         val cv = ContentValues().apply {
@@ -437,6 +442,20 @@ class InferenceStore private constructor(context: Context) {
             if (costMicrosUsd != null) put("cost_micros", costMicrosUsd) else putNull("cost_micros")
             put("cost_source", costSource.wire)
             put("outcome", outcome)
+            if (cachedTokens != null) put("cached_tokens", cachedTokens) else putNull("cached_tokens")
+            if (metrics?.loadMs != null) put("load_ms", metrics.loadMs) else putNull("load_ms")
+            if (metrics?.prefillMs != null) put("prefill_ms", metrics.prefillMs) else putNull("prefill_ms")
+            if (metrics?.ttftMs != null) put("ttft_ms", metrics.ttftMs) else putNull("ttft_ms")
+            if (metrics?.totalMs != null) put("total_ms", metrics.totalMs) else putNull("total_ms")
+            if (metrics?.prefillTokens != null) put("prefill_tokens", metrics.prefillTokens) else putNull("prefill_tokens")
+            val prefillTps = metrics?.prefillTokPerSec?.takeIf { it.isFinite() && it >= 0.0 }
+            val decodeTps = metrics?.decodeTokPerSec?.takeIf { it.isFinite() && it >= 0.0 }
+            if (prefillTps != null) put("prefill_tps", prefillTps) else putNull("prefill_tps")
+            if (decodeTps != null) put("decode_tps", decodeTps) else putNull("decode_tps")
+            if (metrics?.backend != null) put("backend", metrics.backend) else putNull("backend")
+            if (metrics?.kvCacheHit != null) put("kv_cache_hit", if (metrics.kvCacheHit == true) 1 else 0) else putNull("kv_cache_hit")
+            if (metrics?.contextTokensAfter != null) put("context_tokens_after", metrics.contextTokensAfter) else putNull("context_tokens_after")
+            if (metrics?.cacheMissReason != null) put("cache_miss_reason", metrics.cacheMissReason) else putNull("cache_miss_reason")
         }
         db.beginTransaction()
         try {
@@ -453,10 +472,28 @@ class InferenceStore private constructor(context: Context) {
         val db = helper.readableDatabase
         val out = ArrayList<UsageRecord>()
         db.rawQuery(
-            "SELECT id, ts_ms, principal, provider, model_id, input_tokens, output_tokens, cost_micros, cost_source, outcome FROM usage_log ORDER BY id DESC LIMIT ?",
+            """
+            SELECT id, ts_ms, principal, provider, model_id, input_tokens, output_tokens, cost_micros, cost_source, outcome,
+                   cached_tokens, load_ms, prefill_ms, ttft_ms, total_ms, prefill_tokens, prefill_tps, decode_tps, backend,
+                   kv_cache_hit, context_tokens_after, cache_miss_reason
+            FROM usage_log ORDER BY id DESC LIMIT ?
+            """.trimIndent(),
             arrayOf(limit.toString()),
         ).use { c ->
             while (c.moveToNext()) {
+                val m = InferenceMetrics(
+                    loadMs = if (c.isNull(11)) null else c.getLong(11),
+                    prefillMs = if (c.isNull(12)) null else c.getLong(12),
+                    ttftMs = if (c.isNull(13)) null else c.getLong(13),
+                    totalMs = if (c.isNull(14)) null else c.getLong(14),
+                    prefillTokens = if (c.isNull(15)) null else c.getLong(15),
+                    prefillTokPerSec = if (c.isNull(16)) null else c.getDouble(16),
+                    decodeTokPerSec = if (c.isNull(17)) null else c.getDouble(17),
+                    backend = if (c.isNull(18)) null else c.getString(18),
+                    kvCacheHit = if (c.isNull(19)) null else c.getInt(19) != 0,
+                    contextTokensAfter = if (c.isNull(20)) null else c.getLong(20),
+                    cacheMissReason = if (c.isNull(21)) null else c.getString(21),
+                ).takeIf { it != InferenceMetrics() }
                 out += UsageRecord(
                     id = c.getLong(0),
                     tsMs = c.getLong(1),
@@ -468,6 +505,8 @@ class InferenceStore private constructor(context: Context) {
                     costMicrosUsd = if (c.isNull(7)) null else c.getLong(7),
                     costSource = CostSource.fromWire(c.getString(8)),
                     outcome = c.getString(9),
+                    cachedTokens = if (c.isNull(10)) null else c.getLong(10),
+                    metrics = m,
                 )
             }
         }
@@ -537,13 +576,51 @@ class InferenceStore private constructor(context: Context) {
                     output_tokens INTEGER,
                     cost_micros INTEGER,
                     cost_source TEXT NOT NULL,
-                    outcome TEXT NOT NULL
+                    outcome TEXT NOT NULL,
+                    cached_tokens INTEGER,
+                    load_ms INTEGER,
+                    prefill_ms INTEGER,
+                    ttft_ms INTEGER,
+                    total_ms INTEGER,
+                    prefill_tokens INTEGER,
+                    prefill_tps REAL,
+                    decode_tps REAL,
+                    backend TEXT,
+                    kv_cache_hit INTEGER,
+                    context_tokens_after INTEGER,
+                    cache_miss_reason TEXT
                 )
                 """.trimIndent(),
             )
         }
 
-        override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+        override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+            if (oldVersion < 2) {
+                val existing = HashSet<String>()
+                db.rawQuery("PRAGMA table_info(usage_log)", null).use { c ->
+                    while (c.moveToNext()) existing += c.getString(1)
+                }
+                val columns = listOf(
+                    "cached_tokens INTEGER",
+                    "load_ms INTEGER",
+                    "prefill_ms INTEGER",
+                    "ttft_ms INTEGER",
+                    "total_ms INTEGER",
+                    "prefill_tokens INTEGER",
+                    "prefill_tps REAL",
+                    "decode_tps REAL",
+                    "backend TEXT",
+                    "kv_cache_hit INTEGER",
+                    "context_tokens_after INTEGER",
+                    "cache_miss_reason TEXT",
+                )
+                for (col in columns) {
+                    if (col.substringBefore(' ') !in existing) {
+                        db.execSQL("ALTER TABLE usage_log ADD COLUMN $col")
+                    }
+                }
+            }
+        }
     }
 
     companion object {
@@ -555,7 +632,7 @@ class InferenceStore private constructor(context: Context) {
         }
 
         private const val DB_NAME = "layer_inference.db"
-        private const val DB_VERSION = 1
+        private const val DB_VERSION = 2
 
         const val ACCOUNT_OPENROUTER = "openrouter"
         const val ACCOUNT_OPENAI_API = "openai_api"
