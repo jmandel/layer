@@ -138,6 +138,7 @@ import dev.mandel.layer.design.SectionTitle
 import dev.mandel.layer.design.TwoPaneMin
 import dev.mandel.layer.design.screenGutter
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -179,7 +180,8 @@ fun HelmUi(
     LaunchedEffect(problem) {
         problem?.let { android.widget.Toast.makeText(ctx, it, android.widget.Toast.LENGTH_LONG).show(); jobs.problem.value = null }
     }
-    var tab by rememberSaveable { mutableStateOf(HomeTab.CHATS) }
+    var tab by rememberSaveable(stateSaver=androidx.compose.runtime.saveable.Saver<HomeTab,Any>(
+        save={it.name},restore={saved->restoredTab(saved.toString())})){mutableStateOf(HomeTab.CHATS)}
     var skillScreen by rememberSaveable { mutableStateOf<String?>(null) }
     var settingsOpen by rememberSaveable { mutableStateOf(false) }
     var viewing by remember(chatId) { mutableStateOf<Viewing?>(null) }
@@ -188,7 +190,7 @@ fun HelmUi(
     // Deep link to Scheduled list switches directly to the Scheduled tab.
     LaunchedEffect(scheduled) {
         if (scheduled == "") {
-            tab = HomeTab.SCHEDULED
+            tab = HomeTab.ROUTINES
             onScheduled(null)
         }
     }
@@ -235,7 +237,7 @@ fun HelmUi(
                         scheduled, gutter, m,
                         navigate = { next ->
                             if (next.isNullOrEmpty()) {
-                                tab = HomeTab.SCHEDULED
+                                tab = HomeTab.ROUTINES
                                 onScheduled(null)
                             } else onScheduled(next)
                         },
@@ -251,7 +253,7 @@ fun HelmUi(
                 }
                 else -> home.SaveableStateProvider("home") {
                     Home(
-                        host, list?.filter { it.personal }, runs, tab, { tab = it }, gutter, m, live = !split,
+                        host, list, runs, tab, { tab = it }, gutter, m, live = !split,
                         onChat = onChat,
                         onGrow = { id, r -> grown = Grown(id, r) },
                         onOpenJob = { onScheduled(it) },
@@ -444,9 +446,11 @@ private fun rememberPicture(chat: Chat): ImageBitmap? {
 
 internal enum class HomeTab(val title: String, val searchHint: String) {
     CHATS("Chats", "Search chats"),
-    SCHEDULED("Scheduled", "Search scheduled"),
+    ROUTINES("Routines", "Search routines"),
     SKILLS("Skills", "Search skills"),
 }
+
+internal fun restoredTab(name:String)=if(name=="SCHEDULED")HomeTab.ROUTINES else HomeTab.entries.find{it.name==name}?:HomeTab.CHATS
 
 internal val CHAT_BUCKETS = listOf("Today", "Yesterday", "This week", "Earlier")
 
@@ -462,7 +466,7 @@ internal fun chatBucket(updatedAt: Long, today: LocalDate = LocalDate.now(), zon
 
 @Composable
 private fun Home(
-    host: Host, list: List<Head>?, runs: Map<String, Run>, tab: HomeTab, onTab: (HomeTab) -> Unit,
+    host: Host, inventory: List<Head>?, runs: Map<String, Run>, tab: HomeTab, onTab: (HomeTab) -> Unit,
     gutter: Dp, modifier: Modifier, live: Boolean,
     onChat: (String) -> Unit, onGrow: (String, Rect) -> Unit, onOpenJob: (String) -> Unit,
     onOpenSkill: (String) -> Unit, onOpenSettings: () -> Unit,
@@ -476,6 +480,7 @@ private fun Home(
     val needsModel by agent.needsModelAccess.collectAsState()
     val needsUpdate by agent.needsLayerUpdate.collectAsState()
     val trouble by agent.trouble.collectAsState(null)
+    val list=remember(inventory){inventory?.filter{it.personal}}
     val jobList by jobs.list.collectAsState()
     val alarmAccess by jobs.access.collectAsState()
     val skillRev by agent.skills.revision.collectAsState()
@@ -526,13 +531,34 @@ private fun Home(
     }
     val state = when (tab) {
         HomeTab.CHATS -> if (shownTerm.isEmpty()) chatsState else key(shownTerm) { rememberLazyListState() }
-        HomeTab.SCHEDULED -> scheduledState
+        HomeTab.ROUTINES -> scheduledState
         HomeTab.SKILLS -> skillsState
     }
     val (working, done) = remember(results, runs.keys) { results.orEmpty().partition { it.id in runs } }
-    val activeJobs = remember(jobList.plans) { jobList.plans.count { it.active } }
+    val activeJobs = remember(jobList.plans) { jobList.plans.count { it.active && it.spec.waitHop==0 } }
     val skillConflicts = library?.conflicts?.size ?: 0
-    val notificationsOn = ctx.getSystemService(NotificationManager::class.java).areNotificationsEnabled()
+    val undo by jobs.undo.collectAsState()
+    var limit by rememberSaveable(term){ mutableIntStateOf(60) }
+    var archiveOpen by rememberSaveable(term){mutableStateOf(term.isNotEmpty())}
+    val page = remember(term, jobList) { mutableStateOf(emptyList<Record>()) }
+    val ownership = runs.mapValues { it.value.ownership }
+    val projection by produceState<Dashboard?>(null,tab,jobList,inventory,ownership,alarmAccess,term,limit){
+        if(tab==HomeTab.ROUTINES && jobList.loaded && inventory!=null){
+            val prior = page.value
+            val feed = if (prior.size >= limit) prior else withContext(Dispatchers.IO) {
+                prior + jobs.feed(term, limit - prior.size, prior.lastOrNull())
+            }
+            page.value = feed
+            do {
+                val now = System.currentTimeMillis()
+                val result = withContext(Dispatchers.Default) { dashboard(jobList, inventory, ownership, alarmAccess, term, now, feed) }
+                if(scheduledState.isScrollInProgress)androidx.compose.runtime.snapshotFlow{scheduledState.isScrollInProgress}.first{!it}
+                value=result
+                val deadline=jobList.plans.filter{it.spec.waitHop>0 && it.deadline>now}.minOfOrNull{it.deadline}?:break
+                kotlinx.coroutines.delay((deadline-System.currentTimeMillis()).coerceAtLeast(1))
+            }while(true)
+        }
+    }
 
     Column(modifier.navigationBarsPadding().imePadding()) {
         ScrollAwayScaffold(state, Modifier.weight(1f), pinned = focused || query.isNotEmpty(), header = {
@@ -543,6 +569,16 @@ private fun Home(
                 ) {
                     PillSearch(query, { query = it }, placeholder = tab.searchHint,
                         modifier = Modifier.weight(1f).onFocusChanged { focused = it.hasFocus })
+                    if(tab==HomeTab.ROUTINES)Box{
+                        var menu by remember{mutableStateOf(false)}
+                        LayerIconButton(LayerIcons.More,"More routines options",onClick={menu=true})
+                        DropdownMenu(menu,{menu=false}){
+                            DropdownMenuItem(text={Text("Pause all routines")},onClick={
+                                menu=false
+                                jobs.scope.launch{runCatching{jobs.pauseAll()}.onFailure(jobs::failed)}
+                            })
+                        }
+                    }
                     if (tab == HomeTab.SKILLS) {
                         LayerIconButton(LayerIcons.Add, "New skill", onClick = { onOpenSkill("") })
                     }
@@ -561,7 +597,7 @@ private fun Home(
                     label = { t ->
                         when (t) {
                             HomeTab.CHATS -> t.title
-                            HomeTab.SCHEDULED -> if (activeJobs > 0) "${t.title} ($activeJobs active)" else t.title
+                            HomeTab.ROUTINES -> if (activeJobs > 0) "${t.title} ($activeJobs active)" else t.title
                             HomeTab.SKILLS -> if (skillConflicts > 0) "${t.title} ($skillConflicts conflicts)" else t.title
                         }
                     },
@@ -570,7 +606,7 @@ private fun Home(
                 ) { t, sel ->
                     val text = when (t) {
                         HomeTab.CHATS -> t.title
-                        HomeTab.SCHEDULED -> if (activeJobs > 0) "${t.title} · $activeJobs" else t.title
+                        HomeTab.ROUTINES -> if (activeJobs > 0) "${t.title} · $activeJobs" else t.title
                         HomeTab.SKILLS -> if (skillConflicts > 0) "${t.title} · $skillConflicts" else t.title
                     }
                     Text(
@@ -627,8 +663,9 @@ private fun Home(
                             }
                         }
                     }
-                    HomeTab.SCHEDULED -> {
-                        scheduledListItems(notificationsOn, alarmAccess, jobList, query, onOpenJob)
+                    HomeTab.ROUTINES -> {
+                        routineItems(projection,jobList,term,archiveOpen,{archiveOpen=!archiveOpen},onOpenJob,onChat,{onTab(HomeTab.CHATS)},
+                            if((projection?.runs?.sumOf{it.size}?:0)>=limit)({limit+=60})else null)
                     }
                     HomeTab.SKILLS -> {
                         val data = library
@@ -643,6 +680,9 @@ private fun Home(
                     }
                 }
             }
+        }
+        undo?.let{item->
+            androidx.compose.material3.Snackbar(action={TextButton({jobs.scope.launch{jobs.restore(item)}}){Text("Undo")}}){Text(item.label)}
         }
         if (tab == HomeTab.CHATS) {
             val model by agent.model.collectAsState()

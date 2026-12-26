@@ -29,6 +29,7 @@ class JsSession(
     private val does: suspend (what: String, args: JSONObject) -> String,
 ) {
     private val thread = Executors.newSingleThreadExecutor { Thread(null, it, "js", STACK) }.asCoroutineDispatcher()
+    internal var triggerInput: String? = null
     private var engine: QuickJs? = null
     private var out = StringBuilder()
     private var problem: String? = null
@@ -118,6 +119,7 @@ class JsSession(
         }
         val ended = try {
             if (!started) {
+                js.function("_triggerInput") { triggerInput ?: "null" }
                 js.evaluate<Any?>(prelude())
                 started = true
             }

@@ -23,6 +23,7 @@
         </intent>
     </queries>
 
+    <uses-permission android:name="dev.mandel.layer.ACCESS" />
     <application
         android:name=".HelmApp"
         android:allowBackup="false"
@@ -31,6 +32,7 @@
         android:roundIcon="@mipmap/ic_launcher_round"
         android:supportsRtl="true"
         android:theme="@style/Helm">
+        <receiver android:name=".NotificationReadyReceiver" android:exported="true" android:permission="dev.mandel.layer.ACCESS" />
 
         <meta-data
             android:name="dev.mandel.layer.namespaces"

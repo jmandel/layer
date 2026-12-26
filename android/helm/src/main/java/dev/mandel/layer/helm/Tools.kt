@@ -10,11 +10,11 @@ import org.json.JSONObject
  */
 object Tools {
     /** Calls that drive apps on the hidden virtual display. */
-    internal val SCREEN_CALLS = setOf("open", "see", "nodes", "item", "again", "act", "tapAt", "point", "drag", "scale", "scroll", "keys", "key", "setText", "paste", "report", "back", "look", "ocr")
+    internal val SCREEN_CALLS = setOf("capture", "open", "see", "nodes", "item", "again", "act", "tapAt", "point", "drag", "scale", "scroll", "keys", "key", "setText", "paste", "report", "back", "look", "ocr")
 
     /** What the owner can turn off in a chat, and the calls behind each. */
     enum class Group(val label: String, val about: String, val calls: Set<String>, val needsLayer: Boolean = false) {
-        PHONE("Phone", "Run shell commands, access shared files, and control apps via Layer", setOf("sh", "shs", "read", "write") + SCREEN_CALLS, needsLayer = true),
+        PHONE("Phone", "Run shell commands, access shared files, and control apps via Layer", setOf("recent", "sh", "shs", "read", "write") + SCREEN_CALLS, needsLayer = true),
         WEB("Web", "Send direct HTTP requests from Helm without phone access", setOf("http")),
         LINUX("Linux", "Run commands in Layer's shared Debian container, isolated from Android", setOf("linux", "copy"), needsLayer = true),
         MEMORY("Memory", "Read other chats and save notes or skills to Helm's memory", setOf("learn", "note")),
@@ -43,6 +43,7 @@ object Tools {
             addAll(listOf("guide", "guideInfo", "apps", "print", "capabilities", "timeLeft", "sleep"))
             if (!script || Group.MEMORY !in off) add("db")
             if (script) addAll(listOf("notify", "ask"))
+            if (!script && !guest && job == null && Group.PHONE !in off) add("notifications.recent")
             if (!guest && job == null) addAll(listOf("schedule.add", "schedule.pause", "schedule.resume", "schedule.remove", "schedule.runNow"))
             if (!guest && (job == null || job.waitHop > 0)) {
                 addAll(listOf("schedule.list","schedule.get","schedule.cancelWait"))
@@ -73,7 +74,7 @@ db("select ...", value, ...) looks things up in """
 
     private const val SCHEDULE = """
 
-For work later on this phone, read guide("scheduled-jobs"). schedule.wait(seconds, prompt) checks back in this chat in 5–1800 seconds without approval. End this turn after setting it. schedule.cancelWait() cancels it. schedule.watch({everySeconds,until,check,prompt,url?}) proposes a check for local approval. For other jobs schedule.add(spec) proposes a job. Only the owner can approve the card in this chat. Never claim it is armed while pending. schedule.list(), schedule.get(id), schedule.pause(id), schedule.resume(id), schedule.remove(id), schedule.runNow(id)."""
+For work later on this phone, read guide("scheduled-jobs"). schedule.wait(seconds, prompt) checks back in this chat in 5–1800 seconds without approval. End this turn after setting it. schedule.cancelWait() cancels it. schedule.watch({everySeconds,until,check,prompt,url?}) proposes a check for local approval. For a notification wait use schedule.waitForNotification({app,until,prompt,match?}). Read guide("notifications") for notification routines. schedule.add(spec) proposes a routine. Only the owner can approve the card here or in Routines. Never claim it is armed while pending. schedule.list(), schedule.get(id), schedule.pause(id), schedule.resume(id), schedule.remove(id), schedule.runNow(id)."""
 
     /** What db reads depends on MEMORY, but it's always there. */
     private const val EVERY_CHAT = """this chat and all earlier ones: what was said, and everything programs printed. It returns rows as objects. guide("chat-history") has the tables and queries that work."""
@@ -87,6 +88,7 @@ read(path) and write(path, text) for files.
 look(path, page) shows you a picture or a page of a PDF from the phone.
 
 Apps, on your own hidden screen:
+ui.capture(target?, options?) makes a private temporary image. Use an element or integer screen-pixel rectangle. Share shot.path with ui.open and an exact app, or copy to Linux. No image paste. Verify import visually.
 ui.open(target): an app's name or package, a link (a web link opens in Chrome Canary, your browser; for the site's own app name it: {app: "YouTube"}), a file's path, a settings page such as "android.settings.BLUETOOTH_SETTINGS", or "package/.Activity". ui.open(target, {app, action, type, extras: {name: value}}) to choose the app or send an exact intent.
 ui.see() returns the screen as text, with a [number] for each control. After screen work you get a view automatically. ui.report("auto") shortens identical screens, "full" keeps them, "summary" requests highlights for this program. Print ui.see() for details.
 In what follows x is words on the control, "id:foo", a number from the last ui.see(), or an element. Words are waited for, up to 6 s. Numbers are only for the screen you last saw.
@@ -154,7 +156,7 @@ learn("name", "text") keeps something you worked out as a guide: its first line 
         val web = Group.WEB !in off + missing
         val linux = Group.LINUX !in off + missing
         val ways = listOfNotNull(
-            if (phone) "The phone itself (settings, battery, storage, notifications, calendar, files), and anything to count or compare: sh." else null,
+            if (phone) "The phone itself (settings, battery, storage, calendar, files), and anything to count or compare: sh." else null,
             if (phone && functions.isNotEmpty()) "Something in an app that has functions of its own ($functions): call them; the app-functions guide shows how." else null,
             if (phone) "What only the app can show or do, or a site that needs the owner's sign-in (in Chrome Canary; see the web guide): ui. Slower, so open a link straight to the right page when there is one." else null,
             if (linux) "Documents, spreadsheets, media, code, or serious data work: linux. Fetch what it needs from the phone, work there, bring back the result." else null,

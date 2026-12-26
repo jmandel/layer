@@ -20,3 +20,7 @@ Working through an app's screens when it isn't going smoothly: links that don't 
 - Stuck on a sign-in, a CAPTCHA, a fingerprint, or a private screen that won't respond? Reply with what you need. The owner can tap the live screen or open the app on their phone to step in, then return it to you.
 - Read links from a visible share sheet or address bar and verify the target. Copy link and clipboard shortcuts affect the owner's clipboard. Avoid them and never paste unknown contents.
 - For document tabs, formatting and tables read guide("documents-and-spreadsheets"). After navigation get a fresh ui.look() before tapping coordinates.
+
+For a private temporary image of your own visible hidden screen, use const shot = ui.capture(element,{format:"png"}). Omit the target for the whole screen, or pass [left,top,right,bottom] in integer screen pixels, excluding right and bottom. These are independent of ui.look scaling. JPEG accepts quality 1–100 (default 92). Protected or blank screens cannot be captured. No fallback.
+
+Use copy(shot.path,"linux:/tmp/photo.png") to edit a document, or ui.open(shot.path,{app:"com.example.editor",action:"android.intent.action.SEND"}) to request import into one destination. Default action is VIEW. Check the recipient and verify insertion visually. Never assume a share inserted at the cursor. Image paste is unsupported. Keep the opaque path in keep only for this run. Limit 16 images, 32 MiB total and 30 minutes.

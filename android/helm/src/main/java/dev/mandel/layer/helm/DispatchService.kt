@@ -18,14 +18,19 @@ class DispatchService : JobService() {
     override fun onStartJob(params: JobParameters): Boolean {
         active[params.jobId] =
             scope.launch {
+                var retry = false
                 try {
                     withContext(Dispatchers.IO) { jobs.dispatch(params.jobId) }
                 } catch (_: CancellationException) {
                     // Stopped here or by Android.
                 } catch (e: Exception) {
+                    retry = true
                     jobs.failed(e)
                 } finally {
-                    if (active.remove(params.jobId) != null) jobFinished(params, false)
+                    if (active[params.jobId] === coroutineContext[Job]) {
+                        active.remove(params.jobId)
+                        synchronized(DrainHints) { jobFinished(params, retry || params.jobId == JobAlarms.DRAIN && DrainHints.consume()) }
+                    }
                 }
             }
         return true

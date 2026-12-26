@@ -37,7 +37,7 @@ internal object Told {
         "notify", "ask", "sh", "linux", "write", "copy", "learn", "note" -> what
         "shs" -> "sh"
         "tapAt", "point" -> "ui.tap"
-        "scroll", "keys", "setText", "paste", "key", "open", "drag", "back" -> "ui.$what"
+        "capture", "scroll", "keys", "setText", "paste", "key", "open", "drag", "back" -> "ui.$what"
         else -> null
     }
 }

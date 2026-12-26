@@ -64,6 +64,7 @@ class Worker(
     private val appUpdateTime: Long = 0L,
 ) {
     /** Held for anything that decides who reads a message: it's always in one place, and a run can't end unaware of one. */
+    internal var checkingAdmission: (Execution) -> Unit = {}
     internal var admitting: (Execution,String) -> Unit = { _,_ -> }
     internal var linked: (Execution,String) -> Unit = { _,_ -> }
     internal var promoted: (String) -> Unit = {}
@@ -373,6 +374,7 @@ class Worker(
         val context = currentCoroutineContext()
         while (true) {
             if (spec.chatId != null && store.chat(id) == null) return null
+            checkingAdmission(run)
             val other = synchronized(lock) {
                 context.ensureActive()
                 val active = busy[id]

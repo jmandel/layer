@@ -17,6 +17,7 @@ const timeLeft = () => _timeLeft();
 const capabilities = () => JSON.parse(_op('capabilities'));
 const sleep = s => _nap(Math.round(s * 1000));
 
+const notifications = {recent: (app, limit=10) => JSON.parse(_op("recent", {app, limit}))};
 const schedule = {
   wait: (seconds, prompt, more = {}) => {
     if (typeof seconds !== "object" && Object.keys(more).some(k => k !== "lateSeconds")) throw new Error("Unknown wait option");
@@ -174,13 +175,28 @@ const ui = (() => {
   const rowsOf = list => { let box = list; while (box.kids.length === 1 && box.kids[0].kids.length) box = box.kids[0]; return box.kids.filter(k => !k.place); };
 
   return {
-    open: (target, more = {}) => { _op('open', { target, ...more }); },
+    open: (target, more = {}) => {
+      if ('target' in more) throw new Error("Use one target");
+      _op('open', { target, ...more });
+    },
+    capture: (target, options = {}) => {
+      const request = {options};
+      if (Array.isArray(target)) request.at = target;
+      else if (target != null) {
+        request.ref = el(target).ref;
+        if (!request.ref) throw new Error("Use an element reference or a screen-pixel rectangle");
+      }
+      return JSON.parse(_op("capture", request));
+    },
     report: mode => { _op('report', {mode}); },
     setText: (q, text, options = {}) => {
       const field = (typeof q === 'string' && findAll(q).find(e => e.edit)) || el(q);
       return _op('setText', {ref:field.ref, text, mode:options.mode, verify:options.verify});
     },
-    paste: options => _op('paste', {text:options.text, html:options.html}),
+    paste: options => {
+      if ('image' in options) throw new Error("Image paste is unsupported. Share with ui.open or edit the document in Linux.");
+      return _op('paste', {text:options.text, html:options.html});
+    },
     see: () => _op('see'),
     look: q => { const note = _op('look', q == null ? {} : { at: el(q).at }); if (note) print(note); },
     ocr: q => ocr(q == null ? null : Array.isArray(q) ? q : el(q).at),

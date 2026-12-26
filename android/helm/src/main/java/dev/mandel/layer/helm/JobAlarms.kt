@@ -35,6 +35,52 @@ import org.json.JSONObject
 internal class JobAlarms(private val app: Context) {
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     val list = MutableStateFlow(JobList())
+
+    fun history(job: String) = db.history(job)
+
+    fun feed(query: String, limit: Int, before: Record?) = db.feed(query, limit, before)
+
+    data class Undo(val label: String, val plans: List<Plan>, val deleted: Boolean)
+
+    val undo = MutableStateFlow<Undo?>(null)
+
+    private fun offer(item: Undo) {
+        undo.value = item
+        scope.launch {
+            kotlinx.coroutines.delay(10000)
+            synchronized(this@JobAlarms) {
+                undo.compareAndSet(item, null)
+                if (item.deleted && app is HelmApp) item.plans.filter { db.get(it.id) == null }.forEach { app.agent.clearRoutine(it.id) }
+            }
+        }
+    }
+
+    @Synchronized
+    fun restore(item: Undo) {
+        if (!undo.compareAndSet(item, null)) return
+        for (old in item.plans) runCatching {
+                if (item.deleted) {
+                    val p = old.copy(revision = old.revision + 2)
+                    if (p.active) {
+                        p.spec.bindings.forEach(bindings::file)
+                        consumer.verify(p)
+                        check(!p.requiresExactAlarm || alarms.canScheduleExactAlarms())
+                        check(p.spec.time !is Schedule.Once || p.next > clock().now)
+                    }
+                    val restored = if (p.active && p.spec.time != null && p.spec.time !is Schedule.Once) p.armed(clock()) else p
+                    if (restored.active) install(restored)
+                    db.restore(restored)
+                } else {
+                    val p = requireNotNull(db.get(old.id))
+                    check(p.state == JobState.Paused && p.revision == old.revision + 1)
+                    consumer.verify(p)
+                    approve(Proposal("", "resume", p))
+                }
+            }
+            .onFailure(::failed)
+        refresh()
+    }
+
     val access = MutableStateFlow(false)
     val problem = MutableStateFlow<String?>(null)
     val foreground = MutableStateFlow<Map<String, Claim>>(emptyMap())
@@ -53,7 +99,7 @@ internal class JobAlarms(private val app: Context) {
             if (app is HelmApp)
                 scope.launch {
                     app.agent.sweepRoutines(store.plans().map { it.id }.toSet())
-                    val missing = snapshot.history.filter { it.result.chat == null }.map { it.id }.toSet()
+                    val missing = store.unlinked()
                     if (missing.isNotEmpty()) {
                         val links = app.agent.chats.db.originChats().filterKeys { it in missing }
                         if (links.isNotEmpty())
@@ -68,6 +114,55 @@ internal class JobAlarms(private val app: Context) {
                 store.finish(r.id, outcome)?.let { RunService.report(app, it, outcome) }
             }
         }
+    }
+
+    val notifications = dev.mandel.layer.client.notifications.LayerNotifications(app)
+    private val consumer by lazy { NotificationConsumer(notifications, db, ::stop) }
+    val checked = MutableStateFlow(0L)
+
+    suspend fun recent(args: JSONObject): String {
+        val pkg = resolve(args.getString("app"))
+        val limit = args.getInt("limit")
+        require(limit in 1..20 && args.get("limit") is Number && args.getDouble("limit") == limit.toDouble())
+        val result = notifications.recent(pkg, limit)
+        check(result.optBoolean("ok")) { "Check RECENT access in Layer" }
+        return result.toString()
+    }
+
+    private fun install(p: Plan) {
+        if (p.notification != null) consumer.sync(p) else arm(p, true)
+    }
+
+    private fun replaceWait(source: String, spec: JobSpec, now: ClockReading, request: Proposal?, parent: Execution?, epoch: Long?) =
+        try {
+            db.replaceWait(source, spec, now, request, parent, epoch, ::install)
+        } catch (e: Exception) {
+            refresh()
+            throw e
+        }
+
+    private suspend fun drain() {
+        DrainHints.consume()
+        synchronized(this) {
+            try {
+                consumer.repair()
+            } finally {
+                refresh()
+            }
+        }
+        do {
+            val result = notifications.drain()
+            check(result.optBoolean("ok")) { "Layer unavailable. Retry." }
+            val ids =
+                synchronized(this) {
+                    val stopped = mutableListOf<String>()
+                    val page = db.receive(result.getJSONArray("events"), stopped)
+                    stopped.forEach(::stop)
+                    refresh(strict = true)
+                    page
+                }
+            if (ids.isNotEmpty()) check(notifications.ack(ids).optBoolean("ok")) { "Layer acknowledgement failed" }
+        } while (result.optBoolean("more") || DrainHints.consume())
     }
 
     private fun clock() =
@@ -159,7 +254,12 @@ internal class JobAlarms(private val app: Context) {
                 }
                 .onFailure(::failed)
         }
-        refresh()
+        try {
+            consumer.repair()
+        } finally {
+            checked.value = now.now
+            refresh()
+        }
     }
 
     /** A check-in may already have fired and be waiting for the owner's turn to end. */
@@ -226,7 +326,8 @@ internal class JobAlarms(private val app: Context) {
             val now = clock()
             val spec = JobSpec.wait(source, args, model, off, (scheduled?.waitHop ?: 0) + 1, now.now, scheduled, action, ::resolve)
             if (scheduled == null && action != "wait") return pending(db.proposeWait(source, action, spec, now))
-            val (old, next) = db.replaceWait(source, spec, now, parent = execution) { arm(it, true) }
+            val epoch = if (spec.trigger is Trigger.Notification) requireNotNull(db.get(requireNotNull(execution).jobId)?.epoch) else null
+            val (old, next) = replaceWait(source, spec, now, null, execution, epoch)
             old?.let {
                 stop(it.id)
                 disarm(it)
@@ -235,7 +336,7 @@ internal class JobAlarms(private val app: Context) {
             return JSONObject()
                 .put("id", next.id)
                 .put("state", "Waiting")
-                .put("next", localTime(next.next))
+                .put("next", next.next.takeIf { it > 0 }?.let(::localTime))
                 .put("until", spec.until)
                 .put("hop", spec.waitHop)
                 .put("maxHops", MAX_WAIT_HOPS)
@@ -261,11 +362,11 @@ internal class JobAlarms(private val app: Context) {
                 .put("id", p.id)
                 .put("name", p.spec.name)
                 .put("state", p.state.name)
-                .put("next", if (p.active) localTime(p.next) else null)
+                .put("next", if (p.active && p.next > 0) localTime(p.next) else null)
         if (action == "list") return JSONArray(db.plans().filter { it.source == source && it.spec.waitHop == 0 }.map(::summary)).toString()
         if (action == "get") {
             val p = db.get(requireNotNull(id))?.takeIf { it.source == source && it.spec.waitHop == 0 } ?: error("No such job in this chat")
-            val last = list.value.history.firstOrNull { it.job == id }
+            val last = db.history(id).firstOrNull()
             return summary(p).put("spec", JSONObject(p.spec.json)).put("last", last?.result?.kind?.name).toString()
         }
         require(action == "add" || id != null) { "Job id required" }
@@ -291,14 +392,19 @@ internal class JobAlarms(private val app: Context) {
     }
 
     @Synchronized
-    fun approve(request: Proposal) {
+    fun approve(original: Proposal) {
+        val request =
+            if (original.plan.notification != null && original.action in setOf("add", "resume", "waitForNotification")) {
+                val epoch = consumer.checkAccess(original.plan.copy(epoch = null))
+                original.copy(plan = original.plan.copy(epoch = epoch))
+            } else original
         val spec = request.plan.spec
         if (request.action in setOf("watch", "waitForNotification", "add", "resume")) {
-            check(spec.trigger !is Trigger.Notification) { "Set up notification delivery in Layer when the Helm consumer is available" }
+
             spec.bindings.forEach(bindings::file)
         }
-        if (request.action == "watch") {
-            val (prior, _) = db.replaceWait(request.plan.source, spec, clock(), request) { arm(it, true) }
+        if (request.action in setOf("watch", "waitForNotification")) {
+            val (prior, _) = replaceWait(request.plan.source, spec, clock(), request, null, request.plan.epoch)
             prior?.let {
                 stop(it.id)
                 disarm(it)
@@ -307,6 +413,10 @@ internal class JobAlarms(private val app: Context) {
             return
         }
         val old = db.get(request.plan.id)
+        if (request.action == "runNow" && old?.notification != null) {
+            check(old.epoch != null) { "Review access" }
+            consumer.verify(old)
+        }
         if (request.action == "runNow" && spec.waitHop > 0) check(spec.kind == JobKind.TIMER)
         if (request.action in setOf("add", "resume") && request.plan.requiresExactAlarm) {
             check(alarms.canScheduleExactAlarms()) { "Grant alarm access first" }
@@ -319,7 +429,7 @@ internal class JobAlarms(private val app: Context) {
                 var registered: Plan? = null
                 try {
                     db.install(request, now) { candidate ->
-                        arm(candidate, true)
+                        install(candidate)
                         registered = candidate
                     }
                 } catch (e: Exception) {
@@ -329,7 +439,8 @@ internal class JobAlarms(private val app: Context) {
                     throw e
                 }
             }
-        if (old != null && (next == null || request.action == "add" && old.spec.resetScratch(next.spec)) && app is HelmApp)
+        if (old != null && next == null) offer(Undo("Routine deleted", listOf(old), true))
+        if (old != null && next != null && request.action == "add" && old.spec.resetScratch(next.spec) && app is HelmApp)
             app.agent.clearRoutine(old.id)
         if (request.action == "pause") stop(request.plan.id)
         try {
@@ -402,6 +513,13 @@ internal class JobAlarms(private val app: Context) {
         claims[task.id] = task
     }
 
+    @Synchronized
+    fun stopRoutine(job: String) {
+        stop(job)
+        db.dropBatch(job)
+        refresh()
+    }
+
     fun stop(job: String) {
         synchronized(this) { deferred.remove(job)?.cancel() }
         probes[job]?.cancel()
@@ -412,6 +530,7 @@ internal class JobAlarms(private val app: Context) {
     fun pauseAll(): List<Plan> {
         val paused = db.pauseAll()
         claims.values.filter { it.plan.spec.waitHop == 0 }.forEach { stop(it.plan.id) }
+        if (paused.isNotEmpty()) offer(Undo("Routines paused", paused, false))
         paused.forEach(::disarm)
         refresh()
         return paused
@@ -427,6 +546,15 @@ internal class JobAlarms(private val app: Context) {
     fun detach(chat: String) {
         db.detach(chat)
         refresh()
+    }
+
+    @Synchronized
+    fun checkAdmission(run: Execution) {
+        if (run.spec.trigger is Trigger.Notification) {
+            val current = requireNotNull(db.get(run.jobId))
+            check(current.revision == run.revision)
+            consumer.verify(current)
+        }
     }
 
     @Synchronized
@@ -471,6 +599,7 @@ internal class JobAlarms(private val app: Context) {
                     background = task.id !in foreground.value)
             result =
                 withContext(Dispatchers.IO) {
+                    synchronized(this@JobAlarms) { consumer.verify(p) }
                     if (!db.valid(run)) return@withContext Outcome(ResultKind.Stopped, "Expired or cancelled")
                     try {
                         p.spec.bindings.forEach(bindings::file)
@@ -548,13 +677,20 @@ internal class JobAlarms(private val app: Context) {
         waking = at
     }
 
-    private fun refresh() {
+    private fun refresh(strict: Boolean = false) {
         list.value = db.snapshot()
+        try {
+            consumer.sync()
+        } catch (e: Exception) {
+            if (strict) throw e
+            failed(e)
+        }
+        if (list.value.plans != db.plans()) list.value = db.snapshot()
         val at =
             list.value.plans
                 .filter { it.spec.waitHop > 0 && it.state !in setOf(JobState.Paused, JobState.Finished) }
                 .minOfOrNull {
-                    if (it.spec.everySeconds != null &&
+                    if ((it.spec.everySeconds != null || it.state == JobState.Ready) &&
                         it.parentRun == null &&
                         !probes.containsKey(it.id) &&
                         it.id !in deferred &&
@@ -562,10 +698,18 @@ internal class JobAlarms(private val app: Context) {
                         minOf(it.next, it.deadline)
                     else it.deadline
                 }
-        if (at != null) runCatching { wake(at) }.onFailure(::failed)
+        val earliest = listOfNotNull(at, db.nextBatch()?.second).minOrNull()
+        if (earliest != null)
+            try {
+                wake(earliest)
+            } catch (e: Exception) {
+                if (strict) throw e
+                failed(e)
+            }
     }
 
     suspend fun dispatch(id: Int) {
+        if (id == DRAIN) return drain()
         synchronized(this) {
             if (dispatching) {
                 waking = Long.MAX_VALUE
@@ -581,16 +725,18 @@ internal class JobAlarms(private val app: Context) {
                 val now = clock()
                 val p =
                     synchronized(this) {
-                        db.plans().firstOrNull {
-                            it.spec.waitHop > 0 &&
-                                it.state !in setOf(JobState.Paused, JobState.Finished) &&
-                                (now.now >= it.deadline ||
-                                    it.parentRun == null &&
-                                        it.spec.everySeconds != null &&
-                                        it.id !in deferred &&
-                                        it.state in setOf(JobState.Active, JobState.Ready) &&
-                                        it.next <= now.now)
-                        }
+                        val batch = db.nextBatch()?.takeIf { it.second <= now.now }
+                        batch?.let { db.get(it.first) }
+                            ?: db.plans().firstOrNull {
+                                it.spec.waitHop > 0 &&
+                                    it.state !in setOf(JobState.Paused, JobState.Finished) &&
+                                    (now.now >= it.deadline ||
+                                        it.parentRun == null &&
+                                            (it.spec.everySeconds != null || it.state == JobState.Ready) &&
+                                            it.id !in deferred &&
+                                            it.state in setOf(JobState.Active, JobState.Ready) &&
+                                            it.next <= now.now)
+                            }
                     } ?: break
                 if (now.now >= p.deadline) {
                     synchronized(this) {
@@ -600,6 +746,13 @@ internal class JobAlarms(private val app: Context) {
                         }
                     }
                     continue
+                }
+                if (p.notification != null) {
+                    synchronized(this) { consumer.verify(p) }
+                    if (p.spec.waitHop == 0) {
+                        synchronized(this) { claim(p, now)?.also(::register) }?.let { execute(it) }
+                        continue
+                    }
                 }
                 if (p.state == JobState.Ready) {
                     if (app.agent.runs.value.containsKey(p.source)) {

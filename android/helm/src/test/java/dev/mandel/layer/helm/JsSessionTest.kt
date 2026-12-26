@@ -28,6 +28,10 @@ class JsSessionTest {
 
     private fun run(code: String, ms: Long = 20_000) = runBlocking { withTimeout(30_000) { js.run(code, ms) {} } }
 
+    @Test fun imagePasteIsRejectedBeforeTheClipboardBridge(){
+        assertTrue(run("ui.paste({image:\"helm-cache:abc\"})").contains("Linux"))
+        assertTrue(calls.isEmpty())
+    }
     @Test fun aProgramRunsAndKeeps() {
         assertEquals("ok", run("keep.x = 4; print(sh('a'))"))
         assertEquals("4", run("print(keep.x)"))

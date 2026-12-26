@@ -357,7 +357,7 @@ public final class HelmServer extends IHelmServer.Stub {
             java.util.regex.Matcher m = java.util.regex.Pattern.compile("(?m)^Activity: ([\\w.]+)/").matcher(out);
             String arrived = arrived(s, m.find() ? m.group(1) : pkg);
             if (arrived != null) {
-                System.err.println("open " + String.join(" ", intent) + ": " + arrived + "\n" + out);
+                System.err.println("open: destination did not arrive");
                 return "error: " + arrived;
             }
             drawn(s);
