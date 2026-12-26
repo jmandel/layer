@@ -117,10 +117,15 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.foundation.selection.toggleable
+import android.text.format.DateFormat
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextAlign
@@ -562,6 +567,17 @@ private fun Home(
         HomeTab.SKILLS -> skillsState
     }
     val (working, done) = remember(results, runs.keys) { results.orEmpty().partition { it.id in runs } }
+    val now by produceState(System.currentTimeMillis(), tab) {
+        while (true) {
+            value = System.currentTimeMillis()
+            kotlinx.coroutines.delay(60_000L)
+        }
+    }
+    val is24Hour = DateFormat.is24HourFormat(ctx)
+    val zone = ZoneId.systemDefault()
+    val cues = remember(done, jobList, now, zone, is24Hour) {
+        done.associate { it.id to chatStatusCue(it, jobList, now, zone, is24Hour) }
+    }
     val activeJobs = remember(jobList.plans) { jobList.plans.count { it.active && it.spec.waitHop==0 } }
     val skillConflicts = library?.conflicts?.size ?: 0
     val undo by jobs.undo.collectAsState()
@@ -666,7 +682,7 @@ private fun Home(
                         trouble?.let { t -> item("trouble") { Notice(t, "OK", agent::understood) } }
                         if (working.isNotEmpty()) {
                             item("working") { SectionTitle("Working", Modifier.padding(top = 8.dp, bottom = 4.dp)) }
-                            items(working, key = { "w" + it.id }) { c -> WorkingRow(c, runs.getValue(c.id), live, { onChat(c.id) }) { onGrow(c.id, it) } }
+                            items(working, key = { "w" + it.id }) { c -> WorkingRow(c, runs.getValue(c.id), now, live, { onChat(c.id) }) { onGrow(c.id, it) } }
                         }
                         if (term.isNotEmpty() && shownTerm == term && results?.isEmpty() == true) item("no matches") {
                             Text("No chats found", Modifier.fillMaxWidth().padding(vertical = 24.dp),
@@ -676,17 +692,20 @@ private fun Home(
                         if (live && term.isEmpty() && list?.isEmpty() == true) item("ideas") { Ideas(Modifier.padding(top = 8.dp)) { onChat(agent.send(null, it)) } }
                         if (done.isNotEmpty()) {
                             if (term.isNotEmpty()) {
-                                item("matches") { SectionTitle("Matches", Modifier.padding(top = 12.dp, bottom = 4.dp)) }
-                                items(done, key = { it.id }) { c -> DoneRow(c) { onChat(c.id) } }
+                                item("matches") { ChatBucketHeader("Matches", sectionSummary(done), topPad = 12.dp) }
+                                items(done, key = { it.id }) { c ->
+                                    DoneRow(c, compactTimestamp(c.updatedAt, null, now, zone, is24Hour), chatMetaSegments(c, cues[c.id], now)) { onChat(c.id) }
+                                }
                             } else {
-                                val today = LocalDate.now()
-                                val zone = ZoneId.systemDefault()
+                                val today = LocalDate.now(zone)
                                 val grouped = done.groupBy { chatBucket(it.updatedAt, today, zone) }
                                 for (bucket in CHAT_BUCKETS) {
                                     val items = grouped[bucket].orEmpty()
                                     if (items.isEmpty()) continue
-                                    item("bucket-$bucket") { SectionTitle(bucket, Modifier.padding(top = 16.dp, bottom = 4.dp)) }
-                                    items(items, key = { it.id }) { c -> DoneRow(c) { onChat(c.id) } }
+                                    item("bucket-$bucket") { ChatBucketHeader(bucket, sectionSummary(items), topPad = 16.dp) }
+                                    items(items, key = { it.id }) { c ->
+                                        DoneRow(c, compactTimestamp(c.updatedAt, bucket, now, zone, is24Hour), chatMetaSegments(c, cues[c.id], now)) { onChat(c.id) }
+                                    }
                                 }
                             }
                         }
@@ -921,7 +940,22 @@ private fun Notice(text: String, action: String?, onClick: () -> Unit) = Row(
 }
 
 @Composable
-private fun WorkingRow(c: Head, run: Run, live: Boolean, onClick: () -> Unit, onGrow: (Rect) -> Unit) = Row(
+private fun ChatBucketHeader(label: String, summary: String, topPad: Dp) = Row(
+    Modifier.fillMaxWidth().padding(top = topPad, bottom = 4.dp),
+    horizontalArrangement = Arrangement.spacedBy(12.dp),
+) {
+    SectionTitle(label, Modifier.weight(1f).alignByBaseline())
+    Text(
+        summary,
+        Modifier.alignByBaseline(),
+        style = MaterialTheme.typography.labelSmall.tabular,
+        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
+        maxLines = 1,
+    )
+}
+
+@Composable
+private fun WorkingRow(c: Head, run: Run, now: Long, live: Boolean, onClick: () -> Unit, onGrow: (Rect) -> Unit) = Row(
     Modifier.fillMaxWidth().clickable(onClick = onClick).padding(vertical = 8.dp),
     verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp),
 ) {
@@ -929,19 +963,78 @@ private fun WorkingRow(c: Head, run: Run, live: Boolean, onClick: () -> Unit, on
         Miniature(run.screen, run.shape, Modifier.width(if (run.preview == PreviewAvailability.Visible) 72.dp else 112.dp), preview = run.preview, onOpen = onGrow)
     }
     Column(Modifier.weight(1f)) {
-        Text(c.title, style = MaterialTheme.typography.bodyLarge, maxLines = 2, overflow = TextOverflow.Ellipsis)
+        val elapsed = if (run.transfer == null) compactElapsed(run.startedAt, now) else null
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            Text(c.title, Modifier.weight(1f).alignByBaseline(), style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            if (elapsed != null) {
+                Text(
+                    elapsed,
+                    Modifier.alignByBaseline(),
+                    style = MaterialTheme.typography.labelSmall.tabular,
+                    color = MaterialTheme.colorScheme.primary,
+                    maxLines = 1,
+                )
+            }
+        }
         val status = run.ownerStatus
-        Text(status, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
+        Text(status, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }
 
 @Composable
-private fun DoneRow(c: Head, onClick: () -> Unit) = Column(
-    Modifier.fillMaxWidth().heightIn(min = 64.dp).clickable(onClick = onClick).padding(vertical = 12.dp),
+private fun DoneRow(c: Head, timestamp: String, segments: List<MetaSegment>, onClick: () -> Unit) = Column(
+    Modifier.fillMaxWidth().heightIn(min = 64.dp).clickable(onClick = onClick).padding(vertical = 9.dp),
     verticalArrangement = Arrangement.Center,
 ) {
-    Text(c.title, style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
-    Text(c.summary, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+    val mutedMeta = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f)
+    val metaStyle = MaterialTheme.typography.labelSmall.tabular
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        Text(c.title, Modifier.weight(1f).alignByBaseline(), style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text(timestamp, Modifier.alignByBaseline(), style = metaStyle, color = mutedMeta, maxLines = 1)
+    }
+    if (c.summary.startsWith("Question · ")) {
+        val primary = MaterialTheme.colorScheme.primary
+        Text(
+            buildAnnotatedString {
+                withStyle(SpanStyle(color = primary, fontWeight = FontWeight.Medium)) { append("Question") }
+                append(c.summary.removePrefix("Question"))
+            },
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    } else {
+        Text(c.summary, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+    }
+    if (segments.isNotEmpty()) {
+        val measurer = rememberTextMeasurer()
+        val primary = MaterialTheme.colorScheme.primary
+        BoxWithConstraints(Modifier.fillMaxWidth().padding(top = 2.dp)) {
+            val maxPx = constraints.maxWidth
+            val fitted = fitMetaSegments(segments) { candidate ->
+                val text = candidate.joinToString(" · ") { it.text }
+                measurer.measure(text, style = metaStyle, maxLines = 1).size.width <= maxPx
+            }
+            Text(
+                buildAnnotatedString {
+                    fitted.forEachIndexed { i, seg ->
+                        if (i > 0) withStyle(SpanStyle(color = mutedMeta)) { append(" · ") }
+                        val color = when {
+                            seg.strong -> primary
+                            seg.accent -> primary.copy(alpha = 0.85f)
+                            else -> mutedMeta
+                        }
+                        val weight = if (seg.strong) FontWeight.Medium else null
+                        withStyle(SpanStyle(color = color, fontWeight = weight)) { append(seg.text) }
+                    }
+                },
+                style = metaStyle,
+                maxLines = 1,
+                softWrap = false,
+            )
+        }
+    }
 }
 
 // ---- a chat ----

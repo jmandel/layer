@@ -159,12 +159,41 @@ data class Chat(
 
     internal fun triggerAnchor(id: String): Entry? = path.firstOrNull { it.routineRunId == id }
 
-    val head get() = Head(id, title, summary, updatedAt, originRoutineId, originRunId, promotedAt)
+    val head get() = Head(
+        id, title, summary, updatedAt, originRoutineId, originRunId, promotedAt,
+        createdAt = entries.minOfOrNull { it.at } ?: updatedAt,
+        tokensIn = tokensIn,
+        tokensOut = tokensOut,
+        modelLabel = model.label,
+        modelId = model.modelId,
+        onPhone = model.onPhone,
+        turns = entries.count { it.kind == Entry.Kind.OWNER },
+        tools = entries.count { it.kind == Entry.Kind.TOOL },
+        hasPendingQuestion = pendingQuestions() != null || summary.startsWith("Question · "),
+    )
 }
 
 /** A chat as Home lists it, without what was said. */
-data class Head(val id: String, val title: String, val summary: String, val updatedAt: Long, val originRoutineId: String? = null, val originRunId: String? = null, val promotedAt: Long? = null) {
+data class Head(
+    val id: String,
+    val title: String,
+    val summary: String,
+    val updatedAt: Long,
+    val originRoutineId: String? = null,
+    val originRunId: String? = null,
+    val promotedAt: Long? = null,
+    val createdAt: Long = updatedAt,
+    val tokensIn: Long = 0,
+    val tokensOut: Long = 0,
+    val modelLabel: String = "",
+    val modelId: String? = null,
+    val onPhone: Boolean = false,
+    val turns: Int = 0,
+    val tools: Int = 0,
+    val hasPendingQuestion: Boolean = false,
+) {
     val personal get() = originRoutineId == null || promotedAt != null
+    val totalTokens get() = tokensIn + tokensOut
 }
 
 fun newId(): String = UUID.randomUUID().toString().take(13)

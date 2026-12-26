@@ -166,8 +166,49 @@ class ChatDb(val file: File, private val old: File) {
 
     // ---- chats ----
 
+    private data class EntryStats(val createdAt: Long, val turns: Int, val tools: Int)
+
     /** Newest first. One odd row mustn't keep the others from Home, so whatever is in it is taken as text. */
-    fun heads(): List<Head> = db { all("select id, cast(title as text), cast(summary as text), cast(updated_at as integer), origin_routine_id, origin_run_id, promoted_at from chats where typeof(id) = 'text' order by updated_at desc") { Head(getString(0), getString(1), getString(2), getLong(3), getString(4), getString(5), if (isNull(6)) null else getLong(6)) } }
+    fun heads(): List<Head> = db {
+        val stats = runCatching {
+            all(
+                "select chat_id, min(at), sum(case when kind = 'OWNER' then 1 else 0 end), sum(case when kind = 'TOOL' then 1 else 0 end) from entries group by chat_id",
+            ) {
+                getString(0) to EntryStats(getLong(1), getInt(2), getInt(3))
+            }.toMap()
+        }.getOrDefault(emptyMap())
+        all(
+            """select id, cast(title as text), cast(summary as text), cast(updated_at as integer),
+               origin_routine_id, origin_run_id, promoted_at,
+               coalesce(cast(tokens_in as integer), 0), coalesce(cast(tokens_out as integer), 0),
+               coalesce(cast(model as text), ''), account, model_id
+               from chats where typeof(id) = 'text' order by updated_at desc""",
+        ) {
+            val id = getString(0)
+            val summary = getString(2)
+            val updatedAt = getLong(3)
+            val st = stats[id]
+            val account = getString(10)
+            Head(
+                id = id,
+                title = getString(1),
+                summary = summary,
+                updatedAt = updatedAt,
+                originRoutineId = getString(4),
+                originRunId = getString(5),
+                promotedAt = if (isNull(6)) null else getLong(6),
+                createdAt = st?.createdAt?.takeIf { it > 0 } ?: updatedAt,
+                tokensIn = getLong(7),
+                tokensOut = getLong(8),
+                modelLabel = getString(9),
+                modelId = getString(11),
+                onPhone = account == ModelChoice.ON_PHONE,
+                turns = st?.turns ?: 0,
+                tools = st?.tools ?: 0,
+                hasPendingQuestion = summary.startsWith("Question · "),
+            )
+        }
+    }
 
     /** Keep Home's order and its newer, possibly unsaved titles and summaries. */
     internal suspend fun search(heads: List<Head>, query: String): List<Head> = withContext(Dispatchers.IO) {
