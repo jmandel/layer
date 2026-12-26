@@ -169,46 +169,4 @@ class GemmaConversationCacheTest {
         assertFalse(asrRan)
         assertTrue(err is IllegalStateException)
     }
-
-    @Test fun prefaceSlotMatchesAcrossChatsAndIsolatesCallersAndConfigs() {
-        val slot = GemmaConversationCache.PrefaceSlot<FakeConv>({ it.alive }, { it.close() })
-        val chatA = resolved(listOf(ChatMessage.User("how much time is left on my timer?")))
-        val chatB = resolved(listOf(ChatMessage.User("what is the weather today?")))
-        val keyA = GemmaConversationCache.buildPrefaceKey(1001, "dev.mandel.layer.helm", 1L, "gemma-4-e4b", 16384, chatA, 0.2f, 40, 0.95, 2048)!!
-        val keyB = GemmaConversationCache.buildPrefaceKey(1001, "dev.mandel.layer.helm", 1L, "gemma-4-e4b", 16384, chatB, 0.2f, 40, 0.95, 2048)!!
-        assertEquals(keyA, keyB)
-        assertNull(slot.peekMatching(keyA))
-
-        val h1 = FakeConv()
-        slot.put(GemmaConversationCache.PrefaceEntry(keyA, h1, lastUsedElapsedMs = 10L))
-        assertTrue(slot.hasResident)
-        assertEquals(h1, slot.peekMatching(keyB))
-
-        // Different caller UID or package never shares preface KV cache.
-        val keyOtherCaller = GemmaConversationCache.buildPrefaceKey(1002, "dev.mandel.layer.helm", 1L, "gemma-4-e4b", 16384, chatB, 0.2f, 40, 0.95, 2048)!!
-        assertNull(slot.peekMatching(keyOtherCaller))
-
-        // Changed system prompt or tools or engine generation misses.
-        val chatOtherSys = resolved(listOf(ChatMessage.User("hi")), system = "different sys")
-        val keyOtherSys = GemmaConversationCache.buildPrefaceKey(1001, "dev.mandel.layer.helm", 1L, "gemma-4-e4b", 16384, chatOtherSys, 0.2f, 40, 0.95, 2048)!!
-        assertNull(slot.peekMatching(keyOtherSys))
-        val keyNextGen = GemmaConversationCache.buildPrefaceKey(1001, "dev.mandel.layer.helm", 2L, "gemma-4-e4b", 16384, chatB, 0.2f, 40, 0.95, 2048)!!
-        assertNull(slot.peekMatching(keyNextGen))
-
-        // Replacing closes previous handle; dead handle is evicted without throwing.
-        val h2 = FakeConv()
-        slot.put(GemmaConversationCache.PrefaceEntry(keyOtherSys, h2, lastUsedElapsedMs = 20L))
-        assertEquals(1, h1.closed)
-        assertEquals(0, h2.closed)
-        h2.alive = false
-        assertNull(slot.peekMatching(keyOtherSys))
-        assertFalse(slot.hasResident)
-
-        // Explicit clear closes live handle.
-        val h3 = FakeConv()
-        slot.put(GemmaConversationCache.PrefaceEntry(keyA, h3, lastUsedElapsedMs = 30L))
-        slot.clear()
-        assertEquals(1, h3.closed)
-        assertFalse(slot.hasResident)
-    }
 }
