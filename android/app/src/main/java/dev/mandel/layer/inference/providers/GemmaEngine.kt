@@ -82,6 +82,11 @@ class GemmaEngine(context: Context) {
         isAlive = { it.isAlive },
         closeHandle = { closeConversationLocked(it) },
     )
+    private val prefaceCache = GemmaConversationCache.PrefaceSlot<Conversation>(
+        isAlive = { it.isAlive },
+        closeHandle = { closeConversationLocked(it) },
+    )
+    private var prefaceCloneSupported = true
     @Volatile
     var lastUsedElapsedMs: Long = 0L
         private set
@@ -194,6 +199,20 @@ class GemmaEngine(context: Context) {
             )
             val history = chat?.let(GemmaChat::messages)
             val fingerprints = chat?.let(GemmaConversationCache::fingerprintMessages)
+            val prefaceKey = if (chat != null && history != null) {
+                GemmaConversationCache.buildPrefaceKey(
+                    callerUid = callerUid,
+                    callerPackage = callerPackage,
+                    engineGeneration = engineGeneration,
+                    modelId = spec.id,
+                    contextTokens = loadedTokens,
+                    chat = chat,
+                    temperature = temperature,
+                    topK = TOP_K,
+                    topP = TOP_P,
+                    maxOutputTokens = maxOutputTokens,
+                )
+            } else null
             val cacheKey = if (chat != null && history != null && fingerprints != null) {
                 GemmaConversationCache.buildKey(
                     callerUid = callerUid,
@@ -214,11 +233,17 @@ class GemmaEngine(context: Context) {
                 reusableCache.takeIfReusable(cacheKey, fingerprints)
             } else {
                 reusableCache.clear()
+                prefaceCache.clear()
                 GemmaConversationCache.TakeResult.Miss("unsupported")
             }
 
+            lastUsedElapsedMs = SystemClock.elapsedRealtime()
+            val genStart = lastUsedElapsedMs
             var kvCacheHit = false
+            var prefaceHit = false
             var cacheMissReason: String? = null
+            var prefacePrefillTokens = 0L
+            var prefacePrefillMs = 0L
             val conv = when (takeResult) {
                 is GemmaConversationCache.TakeResult.Hit -> {
                     kvCacheHit = true
@@ -227,16 +252,84 @@ class GemmaEngine(context: Context) {
                 is GemmaConversationCache.TakeResult.Miss -> {
                     cacheMissReason = takeResult.reason
                     try {
-                        eng.createConversation(
-                            if (chat == null || history == null) ConversationConfig(samplerConfig = sampler)
-                            else ConversationConfig(
-                                systemInstruction = Contents.of(chat.chat.system),
-                                initialMessages = history.dropLast(1),
-                                tools = GemmaChat.tools(chat),
-                                samplerConfig = sampler,
-                                automaticToolCalling = false, // the app runs them
-                            ),
-                        )
+                        if (chat == null || history == null) {
+                            eng.createConversation(ConversationConfig(samplerConfig = sampler))
+                        } else if (history.size == 1 && prefaceCloneSupported && prefaceKey != null) {
+                            val cachedPreface = prefaceCache.peekMatching(prefaceKey)
+                            if (cachedPreface != null) {
+                                val cloned = runCatching { cachedPreface.clone() }
+                                if (cloned.isSuccess) {
+                                    kvCacheHit = true
+                                    prefaceHit = true
+                                    cacheMissReason = null
+                                    cloned.getOrThrow()
+                                } else {
+                                    Log.w(TAG, "Preface clone failed on hit (backend=$backend): ${cloned.exceptionOrNull()?.javaClass?.simpleName}")
+                                    prefaceCloneSupported = false
+                                    prefaceCache.clear()
+                                    eng.createConversation(
+                                        ConversationConfig(
+                                            systemInstruction = Contents.of(chat.chat.system),
+                                            initialMessages = emptyList(),
+                                            tools = GemmaChat.tools(chat),
+                                            samplerConfig = sampler,
+                                            automaticToolCalling = false,
+                                        ),
+                                    )
+                                }
+                            } else {
+                                // Drop stale preface before allocating a new one so at most two KV caches exist.
+                                prefaceCache.clear()
+                                val initStart = SystemClock.elapsedRealtime()
+                                val preface = eng.createConversation(
+                                    ConversationConfig(
+                                        systemInstruction = Contents.of(chat.chat.system),
+                                        initialMessages = emptyList(),
+                                        tools = GemmaChat.tools(chat),
+                                        samplerConfig = sampler,
+                                        automaticToolCalling = false,
+                                        prefillPrefaceOnInit = true,
+                                    ),
+                                )
+                                val initElapsedMs = (SystemClock.elapsedRealtime() - initStart).coerceAtLeast(0L)
+                                val pBench = runCatching { preface.getBenchmarkInfo() }.getOrNull()
+                                val pTokens = pBench?.lastPrefillTokenCount?.takeIf { it > 0 }?.toLong() ?: 0L
+                                val pTps = pBench?.lastPrefillTokensPerSecond?.takeIf { it.isFinite() && it > 0.0 }
+                                prefacePrefillTokens = pTokens
+                                prefacePrefillMs = if (pTokens > 0L && pTps != null) {
+                                    ((pTokens * 1000.0) / pTps).toLong().coerceAtLeast(0L)
+                                } else initElapsedMs
+                                val cloned = runCatching { preface.clone() }
+                                if (cloned.isSuccess) {
+                                    prefaceCache.put(
+                                        GemmaConversationCache.PrefaceEntry(
+                                            key = prefaceKey,
+                                            handle = preface,
+                                            lastUsedElapsedMs = SystemClock.elapsedRealtime(),
+                                        ),
+                                    )
+                                    cloned.getOrThrow()
+                                } else {
+                                    Log.w(TAG, "Preface clone unsupported on backend=$backend: ${cloned.exceptionOrNull()?.javaClass?.simpleName}")
+                                    prefaceCloneSupported = false
+                                    // Reuse the already-prefilled preface directly so zero prefill work is wasted.
+                                    preface
+                                }
+                            }
+                        } else {
+                            if (prefaceCache.peekMatching(prefaceKey) == null) {
+                                prefaceCache.clear()
+                            }
+                            eng.createConversation(
+                                ConversationConfig(
+                                    systemInstruction = Contents.of(chat.chat.system),
+                                    initialMessages = history.dropLast(1),
+                                    tools = GemmaChat.tools(chat),
+                                    samplerConfig = sampler,
+                                    automaticToolCalling = false, // the app runs them
+                                ),
+                            )
+                        }
                     } catch (t: Throwable) {
                         Log.w(TAG, "createConversation failed: ${t.javaClass.simpleName}")
                         send(InferenceEvent.Failed(InferenceError(InferenceErrorCode.ENGINE_FAILED, "Couldn't start ${spec.label} session.")))
@@ -248,8 +341,6 @@ class GemmaEngine(context: Context) {
             synchronized(convLock) {
                 activeGeneration = ActiveGeneration(scopedId, conv)
             }
-            lastUsedElapsedMs = SystemClock.elapsedRealtime()
-            val genStart = lastUsedElapsedMs
             val firstTokenAt = AtomicLong(-1L)
             val sawChannelContent = AtomicBoolean(false)
             val cancelRequested = AtomicBoolean(false)
@@ -343,12 +434,27 @@ class GemmaEngine(context: Context) {
 
                 val decodeTokens = bench?.lastDecodeTokenCount?.takeIf { it > 0 }?.toLong()
                     ?: if (emittedChars > 0L) (emittedChars / 4L).coerceAtLeast(1L) else null
-                val prefillTokens = bench?.lastPrefillTokenCount?.takeIf { it > 0 }?.toLong()
-                val prefillTps = bench?.lastPrefillTokensPerSecond?.takeIf { it.isFinite() && it > 0.0 }
+                val turnPrefillTokens = bench?.lastPrefillTokenCount?.takeIf { it > 0 }?.toLong()
+                val turnPrefillTps = bench?.lastPrefillTokensPerSecond?.takeIf { it.isFinite() && it > 0.0 }
                 val decodeTps = bench?.lastDecodeTokensPerSecond?.takeIf { it.isFinite() && it > 0.0 }
-                val prefillMs = if (prefillTokens != null && prefillTps != null) {
-                    ((prefillTokens * 1000.0) / prefillTps).toLong().coerceAtLeast(0L)
+                val turnPrefillMs = if (turnPrefillTokens != null && turnPrefillTps != null) {
+                    ((turnPrefillTokens * 1000.0) / turnPrefillTps).toLong().coerceAtLeast(0L)
                 } else null
+                val prefillTokens = when {
+                    prefacePrefillTokens > 0L && turnPrefillTokens != null -> prefacePrefillTokens + turnPrefillTokens
+                    prefacePrefillTokens > 0L -> prefacePrefillTokens
+                    else -> turnPrefillTokens
+                }
+                val prefillMs = when {
+                    prefacePrefillMs > 0L && turnPrefillMs != null -> prefacePrefillMs + turnPrefillMs
+                    prefacePrefillMs > 0L -> prefacePrefillMs
+                    else -> turnPrefillMs
+                }
+                val prefillTps = when {
+                    prefacePrefillTokens > 0L && prefillTokens != null && prefillMs != null && prefillMs > 0L ->
+                        (prefillTokens * 1000.0) / prefillMs
+                    else -> turnPrefillTps
+                }
 
                 val logicalInputTokens = when {
                     contextAfter != null && decodeTokens != null && contextAfter >= decodeTokens -> contextAfter - decodeTokens
@@ -398,7 +504,7 @@ class GemmaEngine(context: Context) {
 
                 Log.i(
                     TAG,
-                    "local model=${spec.id} backend=$backend kvHit=$kvCacheHit miss=$cacheMissReason " +
+                    "local model=${spec.id} backend=$backend kvHit=$kvCacheHit prefaceHit=$prefaceHit miss=$cacheMissReason " +
                         "loadMs=$loadMs prefillMs=$prefillMs ttftMs=$ttftMs totalMs=$totalMs " +
                         "in=$logicalInputTokens cached=$cachedTokens prefill=$prefillTokens out=$decodeTokens " +
                         "prefillTps=${prefillTps?.let { "%.1f".format(it) }} decodeTps=${decodeTps?.let { "%.1f".format(it) }}",
@@ -551,6 +657,7 @@ class GemmaEngine(context: Context) {
         loadedBackend = chosenBackend
         loadedTokens = tokens
         engineGeneration++
+        prefaceCloneSupported = true
         lastUsedElapsedMs = SystemClock.elapsedRealtime()
         return created
     }
@@ -559,7 +666,8 @@ class GemmaEngine(context: Context) {
         if (quarantined) {
             throw IllegalStateException("Gemma runtime is quarantined after an unconfirmed cancellation.")
         }
-        reusableCache.clear("evicted")
+        prefaceCache.clear()
+        reusableCache.clear(if (reusableCache.hasResident) "evicted" else null)
         synchronized(convLock) {
             val active = activeGeneration
             cancelConversationLocked(active?.conversation)

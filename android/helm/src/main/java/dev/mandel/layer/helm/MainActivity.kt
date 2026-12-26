@@ -307,7 +307,8 @@ class AssistActivity : HelmActivity() {
                             )
                             Composer(host, Drafts.SHEET, "What do you want done?", listenAtOnce = true) { d, _ ->
                                 lifecycleScope.launch {
-                                    agent.send(null, d.text.trim(), screen.await(), d.files)
+                                    val id = agent.send(null, d.text.trim(), screen.await(), d.files)
+                                    startActivity(MainActivity.intent(this@AssistActivity, id))
                                     finish()
                                 }
                             }

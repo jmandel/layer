@@ -532,11 +532,17 @@ class Worker(
                 if (scheduledSpec(id) != null || !readNext(id, done = true)) return
                 continue
             }
-            // The same calls giving the same results, over and over: say so once, then give up.
-            val did = calls.joinToString("\n") { c -> store.chat(id)?.entry(c.id)?.tool.let { "${it?.name}${it?.args}${it?.output}" } }
+            // The same calls giving the same results (ignoring live clocks/counters), over and over: say so once, then give up.
+            val did = calls.joinToString("\n") { c ->
+                store.chat(id)?.entry(c.id)?.tool.let { t ->
+                    val code = t?.let(Tools::body).orEmpty().ifEmpty { t?.args.orEmpty() }
+                    val steadyOut = t?.output.orEmpty().replace(DIGITS, "0")
+                    "${t?.name}\u0000$code\u0000$steadyOut"
+                }
+            }
             repeats = if (did == lastDid) repeats + 1 else 0
             lastDid = did
-            if (repeats == 2) nudge = "That has now given the same result three times. Stop repeating it: find out why, or take a different route."
+            if (repeats == 2) nudge = "That has now given the same result three times. If the screen already has the answer, stop calling tools and answer the owner now; otherwise take a different route."
             if (repeats >= 5) throw IllegalStateException("Stuck: the same step kept giving the same result.")
         }
     }
@@ -828,6 +834,7 @@ class Worker(
         private const val SPOKE = "the owner sent a message"
         private const val OFFLINE_MS = 30 * 60_000L // how long to wait for a connection to come back
         private const val FAILING_MS = 2 * 60_000L // and for a model that can't be reached though there is one
+        private val DIGITS = Regex("\\d+")
         private val RETRY = setOf(
             InferenceErrorCode.NETWORK, InferenceErrorCode.RATE_LIMITED, InferenceErrorCode.INTERRUPTED, InferenceErrorCode.BUSY,
         )

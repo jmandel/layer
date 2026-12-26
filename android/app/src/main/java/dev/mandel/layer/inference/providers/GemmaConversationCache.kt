@@ -22,6 +22,63 @@ internal object GemmaConversationCache {
 
     data class MessageFingerprint(val role: Role, val digest: String)
 
+    data class PrefaceKey(
+        val callerUid: Int,
+        val callerPackage: String,
+        val engineGeneration: Long,
+        val modelId: String,
+        val contextTokens: Int,
+        val systemDigest: String,
+        val toolsDigest: String,
+        val temperatureBits: Long,
+        val topK: Int,
+        val topPBits: Long,
+        val maxOutputTokens: Int,
+        val serializerVersion: Int = SERIALIZER_VERSION,
+    )
+
+    data class PrefaceEntry<T>(
+        val key: PrefaceKey,
+        val handle: T,
+        val lastUsedElapsedMs: Long,
+    )
+
+    /** Single-resident slot holding at most one prefilled static-preface conversation handle. */
+    class PrefaceSlot<T>(
+        private val isAlive: (T) -> Boolean,
+        private val closeHandle: (T) -> Unit,
+    ) {
+        private var current: PrefaceEntry<T>? = null
+
+        val hasResident: Boolean get() = current != null
+
+        fun peekMatching(key: PrefaceKey?): T? {
+            if (key == null) return null
+            val cached = current ?: return null
+            if (!isAlive(cached.handle)) {
+                current = null
+                return null
+            }
+            return if (cached.key == key) cached.handle else null
+        }
+
+        fun put(entry: PrefaceEntry<T>) {
+            val prev = current
+            current = entry
+            if (prev != null && prev.handle !== entry.handle) {
+                runCatching { closeHandle(prev.handle) }
+            }
+        }
+
+        fun clear() {
+            val prev = current
+            current = null
+            if (prev != null) {
+                runCatching { closeHandle(prev.handle) }
+            }
+        }
+    }
+
     data class ConversationKey(
         val callerUid: Int,
         val callerPackage: String,
@@ -131,6 +188,34 @@ internal object GemmaConversationCache {
             }
             return null
         }
+    }
+
+    fun buildPrefaceKey(
+        callerUid: Int,
+        callerPackage: String,
+        engineGeneration: Long,
+        modelId: String,
+        contextTokens: Int,
+        chat: ResolvedConversation,
+        temperature: Float,
+        topK: Int,
+        topP: Double,
+        maxOutputTokens: Int,
+    ): PrefaceKey? {
+        val toolsDigest = digestTools(chat.chat.tools) ?: return null
+        return PrefaceKey(
+            callerUid = callerUid,
+            callerPackage = callerPackage,
+            engineGeneration = engineGeneration,
+            modelId = modelId,
+            contextTokens = contextTokens,
+            systemDigest = sha256 { writeString(chat.chat.system) },
+            toolsDigest = toolsDigest,
+            temperatureBits = java.lang.Double.doubleToRawLongBits(temperature.toDouble().coerceIn(0.0, 2.0)),
+            topK = topK,
+            topPBits = java.lang.Double.doubleToRawLongBits(topP),
+            maxOutputTokens = maxOutputTokens.coerceAtLeast(1),
+        )
     }
 
     fun buildKey(

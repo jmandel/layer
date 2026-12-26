@@ -68,6 +68,7 @@ class WorkerTest {
 
         /** What each request to the model had in it. */
         val asked: MutableList<List<ChatMessage>> = Collections.synchronizedList(ArrayList())
+        val nudges: MutableList<String?> = Collections.synchronizedList(ArrayList())
         /** The answer to the nth request. */
         @Volatile var model: (n: Int) -> Flow<InferenceEvent> = { says("done") }
         @Volatile var tool: suspend (args: String) -> String = { "ok" }
@@ -79,7 +80,7 @@ class WorkerTest {
         init { chats.db.import {}; store.found { chats.db.heads() }; worker.recover() }
 
         override suspend fun arrive(id: String) {}
-        override fun ask(id: String, nudge: String?): Flow<InferenceEvent> { asked += history.of(store.chat(id)!!).first; return model(asked.size) }
+        override fun ask(id: String, nudge: String?): Flow<InferenceEvent> { asked += history.of(store.chat(id)!!).first; nudges += nudge; return model(asked.size) }
         /** The chat at each step, as a kill might leave it. */
         val had: MutableList<Chat> = Collections.synchronizedList(ArrayList())
         override fun prepare(id: String) { had += chat; compactor.prepare(id); had += chat }
@@ -1117,5 +1118,23 @@ class WorkerTest {
         assertEquals(ResultKind.Failed, job.await().kind)
         assertTrue(h.drafts.has(reply))
         assertTrue(h.chat.head.personal)
+    }
+
+    @Test
+    fun repeatingSameJsCodeWithTickingDigitsTriggersRepeatHardStop() = test {
+        val h = Helm()
+        h.model = { n ->
+            flow {
+                emit(InferenceEvent.ToolCall(ToolUse("c$n", "js", """{"about":"Check timer attempt $n","code":"print(ui.see())"}""")))
+                emit(InferenceEvent.Completed(Usage()))
+            }
+        }
+        var secs = 59
+        h.tool = { "45m Timer\n18:${secs--}\nPause" }
+        h.say("how much time is left?")
+        h.over()
+        assertEquals(6, h.asked.size)
+        assertTrue(h.nudges.any { it != null && it.contains("same result") })
+        assertTrue(h.chat.path.any { it.text.contains("same step kept giving the same result") })
     }
 }

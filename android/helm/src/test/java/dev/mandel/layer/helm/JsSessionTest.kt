@@ -32,6 +32,13 @@ class JsSessionTest {
         assertTrue(run("ui.paste({image:\"helm-cache:abc\"})").contains("Linux"))
         assertTrue(calls.isEmpty())
     }
+
+    @Test fun uiSeeRejectsArgumentsInsteadOfSilentlyIgnoringThem() {
+        val out = run("print(ui.see('45m Timer'))")
+        assertTrue(js.failed)
+        assertTrue(out.contains("ui.see() takes no arguments"))
+        assertTrue(calls.isEmpty())
+    }
     @Test fun aProgramRunsAndKeeps() {
         assertEquals("ok", run("keep.x = 4; print(sh('a'))"))
         assertEquals("4", run("print(keep.x)"))

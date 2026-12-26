@@ -201,7 +201,7 @@ const ui = (() => {
       if ('image' in options) throw new Error("Image paste is unsupported. Share with ui.open or edit the document in Linux.");
       return _op('paste', {text:options.text, html:options.html});
     },
-    see: () => _op('see'),
+    see: (...a) => { if (a.length) throw new Error('ui.see() takes no arguments; read the screen already shown or use ui.find(text)'); return _op('see'); },
     look: q => { const note = _op('look', q == null ? {} : { at: el(q).at }); if (note) print(note); },
     ocr: q => ocr(q == null ? null : Array.isArray(q) ? q : el(q).at),
     all, find, findAll, wait,
