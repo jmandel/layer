@@ -29,6 +29,8 @@ data class Compaction(
     val first: Int = 0,
     /** Measured before applying the changes. Zero for older entries and nudges. */
     val before: Size = Size(0, 0),
+    /** Known model token window when recorded. Zero when unknown or older entries. */
+    val limit: Int = 0,
 ) {
     /** From one entry's id to another's. */
     data class Span(val from: String, val to: String, val note: String)
@@ -37,7 +39,7 @@ data class Compaction(
         parent = null, kind = Entry.Kind.COMPACTION,
         carry = JSONObject().put("trim", JSONArray(trim)).put("collapse", JSONArray(collapse.map { JSONObject().put("from", it.from).put("to", it.to).put("note", it.note) }))
             .put("nudge", nudge).put("until", until).put("tokens", size.tokens).put("bytes", size.bytes).put("first", first)
-            .put("beforeTokens", before.tokens).put("beforeBytes", before.bytes).toString(),
+            .put("beforeTokens", before.tokens).put("beforeBytes", before.bytes).put("limit", limit).toString(),
     )
 
     companion object {
@@ -49,7 +51,7 @@ data class Compaction(
                 o.getJSONArray("trim").let { a -> List(a.length()) { a.getString(it) } },
                 List(spans.length()) { i -> spans.getJSONObject(i).let { Span(it.getString("from"), it.getString("to"), it.getString("note")) } },
                 o.optString("nudge").ifEmpty { null }, o.optString("until").ifEmpty { null }, Size(o.optInt("tokens"), o.optInt("bytes")), o.optInt("first"),
-                Size(o.optInt("beforeTokens"), o.optInt("beforeBytes")),
+                Size(o.optInt("beforeTokens"), o.optInt("beforeBytes")), o.optInt("limit"),
             )
         }.getOrNull()
     }
@@ -188,7 +190,8 @@ class Compactor(private val store: Store, private val history: History, private 
     private val lowest = ConcurrentHashMap<String, Pair<String, Int>>()
     private val full = ConcurrentHashMap.newKeySet<String>()
 
-    private fun room(c: Chat) = Room(limit(c.model)?.takeIf { it > 0 } ?: Room.UNKNOWN)
+    private fun knownLimit(c: Chat) = limit(c.model)?.takeIf { it > 0 } ?: 0
+    private fun room(c: Chat) = Room(knownLimit(c).takeIf { it > 0 } ?: Room.UNKNOWN)
 
     /** The provider counted [tokens] in the request [asked]. */
     fun reported(id: String, model: ModelChoice, asked: Conversation, tokens: Long?, leaf: String? = store.chat(id)?.leaf) =
@@ -265,7 +268,7 @@ class Compactor(private val store: Store, private val history: History, private 
         if (soft && view.old.sumOf { r -> view.bulky(r).sumOf { (it.tool!!.result.length - BULKY) / CHARS } } < 24_000) return
         measure?.invoke(Sample(size.tokens, size.bytes, room.tokens.most, soft, shed))
         val said = "(From Helm, not the owner.) This chat now takes about ${n(size.tokens)} tokens. If there's much in it you no longer need, make room with $NAME once you're between steps, and then go on with the job.\n\n" + index(view, room, if (shed) null else was?.until)
-        add(id, Compaction(nudge = said, until = view.recent.firstOrNull()?.from?.id, size = size, first = room.tokens.first))
+        add(id, Compaction(nudge = said, until = view.recent.firstOrNull()?.from?.id, size = size, first = room.tokens.first, limit = knownLimit(c)))
     }
 
     /** Leaves out the oldest results, until the chat is as small as before the first nudge. False if that gains too little to be worth a step. */
@@ -275,7 +278,7 @@ class Compactor(private val store: Store, private val history: History, private 
         val gone = v.old.flatMap { v.bulky(it) }.takeWhile { e ->
             (room.level(left) >= 0).also { left = Size(left.tokens - e.tool!!.result.length / CHARS, left.bytes - bytes(JSONObject.quote(e.tool.result))) }
         }
-        val change = Compaction(trim = gone.map { it.id }, before = size)
+        val change = Compaction(trim = gone.map { it.id }, before = size, limit = knownLimit(c))
         val after = if (gone.isEmpty()) size else size(c.with(change.entry().copy(parent = c.leaf)))
         val worth = size.tokens - after.tokens >= room.tokens.step / 2 || size.bytes - after.bytes >= room.bytes.step / 2
         val go = gone.isNotEmpty() && (worth || room.tooMuch(size))
@@ -303,7 +306,7 @@ class Compactor(private val store: Store, private val history: History, private 
             "compact" -> {}
             else -> problems += "action \"$what\": use index, compact or skip"
         }
-        val k = Compaction(view.trims(trim, problems), view.spans(collapse, problems), first = room.tokens.first)
+        val k = Compaction(view.trims(trim, problems), view.spans(collapse, problems), first = room.tokens.first, limit = knownLimit(c))
         if (problems.isEmpty() && k.trim.isEmpty() && k.collapse.isEmpty()) problems += "nothing to compact: give trim, collapse or both, or use skip"
         if (problems.isNotEmpty()) return "error: nothing was changed. " + (if (problems.size == 1) "There's 1 problem" else "There are ${problems.size} problems") + ":\n" + problems.joinToString("\n") { "- $it" } + "\nPut ${if (problems.size == 1) "it" else "them"} right and send all of it again; keep the notes that were fine."
         val before = size(c)

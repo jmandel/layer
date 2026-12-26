@@ -31,13 +31,14 @@ class CompactionTest {
     @After fun done() { chats.db.close(); root.deleteRecursively() }
 
     @Test fun compactionSizesRoundTripAndOldCarriesRemainReadable() {
-        val c = Compaction(trim = listOf("step"), first = 80000, size = Size(30000, 95000), before = Size(101000, 410000))
+        val c = Compaction(trim = listOf("step"), first = 80000, size = Size(30000, 95000), before = Size(101000, 410000), limit = 200_000)
         val e = c.entry()
         assertEquals(c, Compaction.of(e))
         val json = JSONObject(e.carry!!)
         assertEquals(101000, json.remove("beforeTokens"))
         assertEquals(410000, json.remove("beforeBytes"))
-        assertEquals(c.copy(before = Size(0, 0)), Compaction.of(e.copy(carry = json.toString())))
+        assertEquals(200_000, json.remove("limit"))
+        assertEquals(c.copy(before = Size(0, 0), limit = 0), Compaction.of(e.copy(carry = json.toString())))
     }
 
     private fun measured(c: Chat) = usage(c).let { Size(it.activeTokens, it.wireBytes) }
@@ -53,6 +54,8 @@ class CompactionTest {
         val c = Compaction.of(e)!!
         assertEquals(measured(before), c.before)
         assertEquals(measured(before.with(e)), c.size)
+        assertEquals(1_000_000, c.limit)
+        assertEquals(1_000_000, summary(chat(id).path).windowTokens)
         assertTrue(c.before.bytes > c.size.bytes && c.before.tokens > c.size.tokens)
     }
 
@@ -67,8 +70,10 @@ class CompactionTest {
         val c = Compaction.of(e)!!
         assertEquals(measured(before), c.before)
         assertEquals(measured(before.with(e)), c.size)
+        assertEquals(100_000, c.limit)
         assertTrue(c.size.tokens in 1 until c.before.tokens && c.size.bytes in 1 until c.before.bytes)
         assertEquals(CompactionSummary.Kind.AutoTrimmed, summary(before.path + e).kind)
+        assertEquals(100_000, summary(before.path + e).windowTokens)
     }
 
     private fun summary(path: List<Entry>) = CompactionSummary.from(path.last(), path, path.lastIndex)!!

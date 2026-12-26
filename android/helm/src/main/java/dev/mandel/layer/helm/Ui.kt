@@ -944,6 +944,8 @@ private fun ChatPane(
     var rewriting by rememberSaveable(chat.id) { mutableStateOf<String?>(null) }
     val path = chat.path
     val compactions = remember(path) { CompactionSummary.Branch(path) }
+    val contextUsage by remember(agent, chat.id) { agent.observeContext(chat.id) }.collectAsState()
+    var expandedCompactions by rememberSaveable(chat.id) { mutableStateOf(emptyList<String>()) }
     val idle = run == null
     // Of steps asked for together, the one being done now. Only it moves.
     val current = if (idle) null else (path.lastOrNull { it.tool?.state == ToolRun.State.RUNNING } ?: path.lastOrNull { it.tool?.state == ToolRun.State.FORMING })?.id
@@ -1035,7 +1037,13 @@ private fun ChatPane(
                                         } else Asked(e, idle, onView, onCopy = host.copy) { rewriting = e.id }
                                         Entry.Kind.THINKING -> Thought(e.text, live = run != null && next == null)
                                         Entry.Kind.SAY -> SelectionContainer { Markdown(e.text, host.copy, Modifier.padding(vertical = 8.dp).widthIn(max = 600.dp)) }
-                                        Entry.Kind.COMPACTION -> CompactionRow(e, compactions, i)
+                                        Entry.Kind.COMPACTION -> CompactionRow(
+                                            e, compactions, i,
+                                            open = e.id in expandedCompactions,
+                                            fallbackWindowTokens = contextUsage?.tokenLimit,
+                                        ) {
+                                            expandedCompactions = if (e.id in expandedCompactions) expandedCompactions - e.id else expandedCompactions + e.id
+                                        }
                                         Entry.Kind.TOOL -> when (e.tool?.name) {
                                             Questions.NAME -> if (e.id != active?.id) QuestionRow(e)
                                             Compactor.NAME -> Unit
@@ -1160,7 +1168,9 @@ private fun ChatPane(
         } else Composer(
             host, chat.id, if (run != null) "Add something" else if (form != null) "Reply another way" else "Ask for more", Modifier.padding(horizontal = gutter).padding(bottom = 12.dp),
             contextRing = {
-                ContextRing(agent, chat, path) { index ->
+                ContextRing(contextUsage, chat, path) { index ->
+                    val id = path.getOrNull(index)?.id
+                    if (id != null && id !in expandedCompactions) expandedCompactions = expandedCompactions + id
                     follow = false
                     scrollScope.launch { state.scrollToItem(index) }
                 }
@@ -1508,9 +1518,7 @@ private val ContextUsage.title get() = if (sharedRoutine) "Routine context" else
 private val ContextUsage.percent get() = "${(maxOf(tokenRatio ?: 0f, wireRatio) * 100).roundToInt()}%"
 
 @Composable
-private fun ContextRing(agent: Agent, chat: Chat, path: List<Entry>, onView: (Int) -> Unit) = key(chat.id) {
-    val reading by remember(agent, chat.id) { agent.observeContext(chat.id) }.collectAsState()
-    val usage = reading
+private fun ContextRing(usage: ContextUsage?, chat: Chat, path: List<Entry>, onView: (Int) -> Unit) = key(chat.id) {
     var details by remember { mutableStateOf(false) }
     val scheme = MaterialTheme.colorScheme
     val arc = when (usage?.level) {

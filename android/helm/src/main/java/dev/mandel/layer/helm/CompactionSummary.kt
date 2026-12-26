@@ -9,6 +9,7 @@ internal data class CompactionSummary(
     val afterTokens: Int?,
     val beforeBytes: Int?,
     val afterBytes: Int?,
+    val windowTokens: Int?,
     val spans: List<Span>,
     val outputs: List<String>,
     val nudge: String?,
@@ -73,7 +74,7 @@ internal data class CompactionSummary(
                 branch.position(id, index)?.let { path[it].tool }?.let(Tools::title) ?: "Unavailable step"
             }
             return CompactionSummary(kind, before, c.size.tokens.known() ?: parsed(2),
-                c.before.bytes.known(), c.size.bytes.known(), spans, outputs, c.nudge, c.first, tool)
+                c.before.bytes.known(), c.size.bytes.known(), c.limit.known(), spans, outputs, c.nudge, c.first, tool)
         }
     }
 }
