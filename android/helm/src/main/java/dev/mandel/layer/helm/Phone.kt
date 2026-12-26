@@ -139,6 +139,22 @@ class ServerProvider : ContentProvider() {
                 }
                 putString("chat", agent.send(extras?.getString("chat"), arg, how = extras?.getString("how")?.let(How::valueOf) ?: DEFAULT_ENQUEUED_HOW, model = chosen))
             }
+            "purge" -> if (!arg.isNullOrBlank()) return Bundle().apply {
+                val id = arg.trim()
+                runBlocking(Dispatchers.IO) { context!!.agent.purgeNow(id) }
+                putString("purged", id)
+            }
+            "dismiss" -> if (!arg.isNullOrBlank()) return Bundle().apply {
+                val jobs = context!!.jobs
+                val id = arg.trim()
+                val trigger = jobs.list.value.triggers.firstOrNull { it.id == id } ?: error("No such trigger $id")
+                jobs.closeTrigger(trigger, TriggerState.Dismissed)
+                putString("dismissed", id)
+            }
+            "clear-history" -> return Bundle().apply {
+                val cleared = context!!.jobs.clearOrphanHistory(arg?.trim()?.ifBlank { null })
+                putInt("cleared", cleared)
+            }
             "guest" -> return Bundle().apply {
                 val a = JSONObject(String(Base64.decode(arg, Base64.DEFAULT)))
                 val agent = context!!.agent
@@ -170,6 +186,7 @@ class ServerProvider : ContentProvider() {
         val id = path.getOrNull(1)?.takeIf { it.matches(Regex("[A-Za-z0-9.-]+")) }
         val text = try { when {
             path == listOf("chats") -> agent.chats.db.listing()
+            path == listOf("jobs") -> context!!.jobs.inspectJson()
             path.size == 2 && path[0] == "chats" && id != null -> agent.chats.db.readWithTraces(id)?.let { (chat, traces) ->
                 Chats.encode(chat).apply { if (traces.isNotEmpty()) put("traces", TurnTrace.encodeAll(traces)) }.toString()
             }

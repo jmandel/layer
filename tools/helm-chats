@@ -6,6 +6,10 @@
   helm-chats json <n|id>     the same, as JSON
   helm-chats ask <text> [id] starts a chat, or goes on with one, and waits for the end
   helm-chats picture <id>    writes a picture it took to <id>.webp
+  helm-chats jobs            lists routines, triggers, issues, and recent execution logs
+  helm-chats purge <id>      permanently purges a chat and its linked routine triggers/runs
+  helm-chats dismiss <id>    dismisses an open or attention trigger
+  helm-chats clear-history [jobId] clears completed runs/triggers for deleted routines
 
 Needs Remote Agent Access on. Chats are the owner's: read one when they ask,
 and keep no copies.
@@ -159,5 +163,32 @@ elif a[0] == "ask":
     print([e["text"] for e in c["entries"] if not e.get("tool") and e["text"]][-1])
 elif a[0] == "picture":
     open(a[1] + ".webp", "wb").write(read("pictures/" + a[1]))
+elif a[0] == "jobs":
+    data = json.loads(read("jobs").decode())
+    if "--json" in a[1:]:
+        print(json.dumps(data, indent=2))
+    else:
+        print(f"Plans ({len(data['plans'])}):")
+        for p in data["plans"]:
+            print(f"  {p['id']}  {p['state']:7}  {p['threadMode']:11}  failures={p['failures']}  {p['name']}  next={p.get('next')}  reason={p.get('reason')}")
+        print(f"Triggers ({len(data['triggers'])}):")
+        for t in data["triggers"]:
+            print(f"  {t['id']}  {t['state']:10}  job={t['job']}  chat={t.get('chat')}  {t['name']}  {t.get('summary','')}")
+        if data["issues"]:
+            print(f"Issues ({len(data['issues'])}):")
+            for i in data["issues"]:
+                print(f"  {i['id']}  source={i['source']}  {i['reason']}")
+        print(f"Runs ({len(data['runs'])}):")
+        for r in data["runs"]:
+            print(f"  {r['id']}  {r['kind']:7}  job={r['job']}  chat={r.get('chat')}  {r['at']}  {r['name']}")
+elif a[0] in ("purge", "dismiss", "clear-history"):
+    q = lambda x: "'" + x.replace("'", "'\\''") + "'"
+    arg = f" --arg {q(find(a[1]) if a[0] == 'purge' else a[1])}" if len(a) > 1 else ""
+    if a[0] in ("purge", "dismiss") and not arg:
+        sys.exit(f"usage: helm-chats {a[0]} <id>")
+    r = subprocess.run(["layer", "phone", "shell", f"content call --uri {URI} --method {a[0]}{arg}"], capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    if r.returncode or "[ERROR]" in r.stdout or "Exception" in r.stdout:
+        sys.exit((r.stderr or r.stdout).strip())
+    print(r.stdout.strip())
 else:
     sys.exit(__doc__)

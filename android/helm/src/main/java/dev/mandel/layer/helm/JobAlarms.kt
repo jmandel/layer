@@ -71,6 +71,51 @@ internal class JobAlarms(private val app: Context) {
 
     fun feed(query: String, limit: Int, before: Record?) = db.feed(query, limit, before)
 
+    @Synchronized
+    fun clearOrphanHistory(jobId: String? = null): Int =
+        db.clearOrphanHistory(jobId).also { refresh() }
+
+    fun inspectJson(): String {
+        val snap = db.snapshot()
+        return JSONObject()
+            .put("plans", JSONArray(snap.plans.map { p ->
+                JSONObject()
+                    .put("id", p.id)
+                    .put("name", p.spec.name)
+                    .put("state", p.state.name)
+                    .put("threadMode", p.spec.threadMode.name)
+                    .put("source", p.source)
+                    .put("sharedChat", p.sharedChat)
+                    .put("failures", p.failures)
+                    .put("reason", p.reason)
+                    .put("next", p.next.takeIf { p.active && it > 0 }?.let(::localTime))
+            }))
+            .put("triggers", JSONArray(snap.triggers.map { t ->
+                JSONObject()
+                    .put("id", t.id)
+                    .put("job", t.job)
+                    .put("name", t.name)
+                    .put("state", t.state.name)
+                    .put("chat", t.chat)
+                    .put("summary", t.summary)
+                    .put("updated", localTime(t.updated))
+            }))
+            .put("issues", JSONArray(snap.issues.map { i ->
+                JSONObject().put("id", i.id).put("source", i.source).put("reason", i.reason)
+            }))
+            .put("runs", JSONArray(snap.history.map { r ->
+                JSONObject()
+                    .put("id", r.id)
+                    .put("job", r.job)
+                    .put("name", r.name)
+                    .put("kind", r.result.kind.name)
+                    .put("chat", r.result.chat)
+                    .put("at", localTime(r.at))
+                    .put("text", r.result.text.take(200))
+            }))
+            .toString()
+    }
+
     data class Undo(val label: String, val plans: List<Plan>, val deleted: Boolean)
 
     val undo = MutableStateFlow<Undo?>(null)

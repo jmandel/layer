@@ -1229,6 +1229,34 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
         return result
     }
 
+    /** Removes completed runs, triggers, and issues belonging to routines that no longer exist. */
+    fun clearOrphanHistory(jobId: String? = null): Int {
+        val removed = transaction {
+            db.pragma("PRAGMA secure_delete = ON")
+            val jobs =
+                if (jobId != null) {
+                    require(get(jobId) == null) { "Routine $jobId still exists" }
+                    listOf(jobId)
+                } else {
+                    (rows("SELECT DISTINCT job FROM runs WHERE kind!='Running' AND job NOT IN (SELECT id FROM jobs)") { getString(0) } +
+                        rows("SELECT DISTINCT job FROM triggers WHERE job NOT IN (SELECT id FROM jobs)") { getString(0) } +
+                        rows("SELECT DISTINCT id FROM attention WHERE id NOT IN (SELECT id FROM jobs)") { getString(0) })
+                        .distinct()
+                }
+            var count = 0
+            for (j in jobs) {
+                count += db.delete("trigger_events", "triggerId IN (SELECT id FROM triggers WHERE job=?)", arrayOf(j))
+                count += db.delete("triggers", "job=?", arrayOf(j))
+                count += db.delete("runs", "job=? AND kind!='Running'", arrayOf(j))
+                count += db.delete("starts", "job=?", arrayOf(j))
+                count += db.delete("attention", "id=?", arrayOf(j))
+            }
+            count
+        }
+        if (removed > 0) db.scrub()
+        return removed
+    }
+
     fun valid(run: Execution) =
         claimed(run) &&
             (run.spec.waitHop > 0 || current(run)?.state in setOf(TriggerState.Triggered, TriggerState.Triaging, TriggerState.Working))

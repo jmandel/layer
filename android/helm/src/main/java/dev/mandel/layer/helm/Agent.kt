@@ -597,28 +597,30 @@ class Agent(private val app: Context) {
 
     /** Permanently erases a chat, its local database traces (FTS/WAL/freed pages), routine history, and synced Layer payload. */
     fun purge(id: String) {
+        scope.launch { purgeNow(id) }
+    }
+
+    internal suspend fun purgeNow(id: String) {
         stop(id)
         cacheScopes.remove(id)
         runCatching { RunService.clear(app, id) }
         store.list.update { l -> l?.filter { it.id != id } }
         drafts.drop(id)
-        scope.launch {
-            questionDrafts.drop(id)
-            val files = store.delete(id)
-            store.flush()
-            deleteLookupDb(id)
-            runCatching { chats.db.scrub() }.onFailure { _trouble.value = "Couldn't finish compacting chat database." }
-            workingData { this.purge(id) }
-            compactor.forget(id)
-            if (linux.used(id)) scope.launch { linux.drop(id) }
-            runCatching { app.jobs.purgeChat(id) }.onFailure(app.jobs::failed)
-            worker.forgetQueued(id)
-            unread.forget(id)
-            activeRuns.clear(id)
-            scope.launch { ready.await(); chats.delete(files) }
-            sync.purged(Sync.CHAT, id)
-            syncNow()
-        }
+        questionDrafts.drop(id)
+        val files = store.delete(id)
+        store.flush()
+        deleteLookupDb(id)
+        runCatching { chats.db.scrub() }.onFailure { _trouble.value = "Couldn't finish compacting chat database." }
+        workingData { this.purge(id) }
+        compactor.forget(id)
+        if (linux.used(id)) scope.launch { linux.drop(id) }
+        runCatching { app.jobs.purgeChat(id) }.onFailure(app.jobs::failed)
+        worker.forgetQueued(id)
+        unread.forget(id)
+        activeRuns.clear(id)
+        scope.launch { ready.await(); chats.delete(files) }
+        sync.purged(Sync.CHAT, id)
+        syncNow()
     }
 
     private fun deleteLookupDb(id: String) {
