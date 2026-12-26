@@ -1,6 +1,6 @@
 Working through an app's screens when it isn't going smoothly: links that don't land, controls that don't respond, first-run pages, sharing a link.
 
-- Go straight to the right page. An https link for the app's own site usually opens inside it: ui.open("<url>", {app: "<name>"}). Others: geo:0,0?q=<place>, google.navigation:q=<place>, mailto:, sms:<number>?body=<text>, tel:, market://details?id=<package>. Check you landed there: some apps drop a link and show their home page.
+- Go straight to the right page. An https link for the app's own site usually opens inside it: ui.open("<url>", {app: "<name>"}). Others: geo:0,0?q=<place>, google.navigation:q=<place>, mailto:, sms:<number>?body=<text>, tel:, market://details?id=<package>. Check you landed there: some apps drop a link and show their home page. If Canary starts on New Tab, wait for startup and check again. If still there, open the link once more and verify the destination.
 - Find the screens and links an app takes: sh("dumpsys package <package> | grep -A2 -E 'scheme|Action:'").
 - Look first. Wait for expected controls and verify one change at a time. Omit seconds ordinarily. Use timeLeft() before another edit.
     ui.type("Search", "<words>", true); ui.wait("<something the results have>"); print(ui.rows());
@@ -13,8 +13,8 @@ Working through an app's screens when it isn't going smoothly: links that don't 
     do { const list = ui.find("id:<id>"); for (const row of list.kids) print(ui.ocr(row).map(l => l.text).join(" · ")); } while (ui.find("id:<id>").scroll());
   To tap a drawn word: ui.tap(ui.ocr().find(l => /<word>/.test(l.text))).
 - For exact Unicode use ui.setText(field, text, {mode:"replace",verify:"exact"}) on an editable field. Use "selection" only for a known plain-text range. Check "verified" before Enter. On "unsupported" or "uncertain", inspect before retrying. ui.keys types keyboard characters at the cursor.
-- ui.report("auto") skips repeated views. Request ui.report("full") for the entire view or "summary" for highlights in this program. print(ui.see()) always shows the current tree within print limits.
-- For rich text focus the destination first. ui.paste({text, html}) shares the clipboard and restores simple text only when possible. Verify the destination and formatting. Keep private material off the clipboard.
+- ui.report("auto") shortens repeated views except after navigation. Use ui.report("summary") for highlights or ui.report("none") to skip the automatic view for this program, even after open, back or enter. Errors, popups and confirmation prompts still show. ui.report("full") keeps all controls. All automatic views shorten long field values. Read them with ui.see() and print the relevant slice. Leave menus closed when you only want a shorter report.
+- For rich text focus the destination first. ui.paste({text, html}) shares the clipboard and restores simple text only when possible. Verify the destination and formatting. Keep private material off the clipboard. If Android blocks readback, use ui.setText or ui.keys for ASCII.
 - A tap did nothing: try el.do("click") (Accessibility click, useful on modal/WebView/secure dialogs), or ui.look() to see if a pop-up covers the page or what you want is only drawn (ui.tap(px, py)). On FLAG_SECURE screens, screenshots and OCR are hidden; use ui.see() / ui.all() and el.do("click").
 - Before you send, book, buy or post, read the final screen back and check names, dates, times, amounts and recipients against the goal. Afterwards, find the confirmation before you report success.
 - Stuck on a sign-in, a CAPTCHA, a fingerprint, or a private screen that won't respond? Reply with what you need. The owner can tap the live screen or open the app on their phone to step in, then return it to you.

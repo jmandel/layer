@@ -2,6 +2,7 @@ package dev.mandel.layer.helm
 
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -84,6 +85,19 @@ class ChatTest {
         assertEquals(c, Chats.decode(Chats.encode(c)))
         // Legacy persisted group names map cleanly to PHONE.
         assertEquals(setOf(Tools.Group.PHONE, Tools.Group.MEMORY), Tools.Group.parse(listOf("COMMANDS", "SCREENS", "MEMORY")))
+    }
+
+    @Test fun guideReuseVerificationAndPreviewScopeAreExplicit() {
+        val prompt = Tools.system("guide", emptyList(), "Pixel")
+        for (part in listOf("guideInfo(name).revision", "{section}", "linked items", "empty match"))
+            assertTrue(part, part in prompt)
+        assertFalse("every time" in Tools.SMALL_MODEL)
+        assertEquals(Tools.Group.PHONE, Tools.previewGroup("/sdcard/linux:picture"))
+        assertEquals(Tools.Group.LINUX, Tools.previewGroup("linux:picture"))
+        val linux = Tools.offered(setOf(Tools.Group.PHONE)).single().description
+        assertTrue("look(\"linux:" in linux && "copy(" !in linux && "Nonzero exit throws" in linux)
+        val both = Tools.offered(emptySet()).single().description
+        assertTrue("MediaStore" in both && "\"none\"" in both)
     }
 
     @Test fun appsAreFoundByName() {

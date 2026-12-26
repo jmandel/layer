@@ -50,6 +50,88 @@ class BridgeTest {
         } finally { js.close() }
     }
 
+    @Test fun linuxFailureStopsTheProgramBeforeCopy() = runBlocking {
+        assertEquals("ok", linuxResult("ok\n\u001e0", 5))
+        assertTrue(linuxResult("partial", 5).startsWith("error: stopped after 5"))
+        val calls = mutableListOf<String>()
+        val js = JsSession({ File("src/main/assets/prelude.js").readText() }) { op, a ->
+            calls += op
+            when (op) {
+                "lookAt" -> {
+                    assertEquals("linux:report.pdf", a.getString("path"))
+                    assertEquals(2, a.getInt("page"))
+                    ""
+                }
+                "linux" -> linuxResult("started\nTraceback\n\u001e7", 5)
+                else -> ""
+            }
+        }
+        try {
+            val result = js.run("""look("linux:report.pdf", 2); linux("python3 draw.py"); copy("linux:out.png","/sdcard/Download/out.png")""", 5000) {}
+            assertTrue(result, "exit 7" in result && "started" in result && "Traceback" in result)
+            assertEquals(listOf("lookAt", "linux"), calls)
+        } finally { js.close() }
+    }
+
+    @Test fun navigationOnlyExpandsAutoEvenIfTheModeChangesLater() {
+        val screen = "[1] button Top\n" + "detail\n".repeat(200)
+        for ((op, key, action) in listOf(Triple("open", "", ""), Triple("back", "", ""),
+            Triple("key", "enter", ""), Triple("key", "back", ""), Triple("act", "", "enter"))) {
+            val report = ScreenReport()
+            report.action(op, key, action)
+            fun shown(before: String) = report.receipt("ok", before, screen, before == screen, "", false)
+            assertNull(shown(screen))
+            report.mode("summary")
+            for (before in listOf("", "old")) {
+                val receipt = shown(before)!!
+                assertTrue("button Top" in receipt && receipt.length < 810)
+            }
+            report.mode("none")
+            assertEquals("ok", shown(""))
+            assertEquals("ok", shown(screen))
+            report.full = true
+            assertNull(shown("old"))
+        }
+    }
+
+    @Test fun proseIsQuietButConfirmationsErrorsAndPopupsStillShow() {
+        val report = ScreenReport()
+        val prose = "Prices vary depending on your purchase selection.\n[1] field holds \"Confirm purchase\"\n" +
+            "[2] button View terms. Purchase conditions apply.\n" + "details\n".repeat(150)
+        for (mode in listOf("summary", "none")) {
+            report.mode(mode)
+            fun receipt(extra: String = "", popup: String = "", failed: Boolean = false) =
+                report.receipt("ok", "", prose + extra, false, popup, failed)
+            assertNotNull(receipt())
+            if (mode == "none") assertEquals("ok", receipt())
+            for (prompt in listOf("[3] button Pay $12", "[4] button Confirm purchase", "[5] button Allow",
+                "Are you sure?", "Allow Photos to access this device?", "Dialog: Confirm order")) {
+                assertNull(prompt, receipt(prompt))
+            }
+            assertNull(receipt(popup = "Saved"))
+            assertNull(receipt(failed = true))
+        }
+    }
+
+    @Test fun onlyAutomaticFieldsAreClippedIncludingOnFailure() {
+        val report = ScreenReport()
+        val value = "x".repeat(199) + "🙂 quoted \"words\" " + "y".repeat(5300)
+        val field = "[3] field id:viewport_view holds \"$value\" (focused)"
+        val raw = report.output(field, "", field, false, "")
+        assertEquals("$field\n\nYour screen now:\n$field", raw)
+        for (mode in listOf("auto", "full", "summary", "none")) {
+            report.mode(mode)
+            val receipt = report.receipt(field, "", field, false, "", mode == "none")!!
+            assertTrue(receipt.startsWith(field))
+            val suffix = receipt.removePrefix(field)
+            assertTrue(suffix.length < 400 && "xxx… (" + value.length + " chars; use ui.see() to read full)\" (focused)" in suffix)
+            val popup = report.receipt("", "old", "$field\n[4] button Pay", false, "\nToast", false)!!
+            assertTrue("Toast" in popup && "[4] button Pay" in popup && value !in popup)
+        }
+        report.mode("auto")
+        assertNull(report.receipt("", "", field.replace(value, "x".repeat(300)), false, "", false))
+    }
+
     @Test fun onlyAutomaticScreenSuffixesAreShortened() {
         val r = ScreenReport()
         val text = "[1] List\n[2] Item"
@@ -70,7 +152,8 @@ class BridgeTest {
         val docChanged = docBody + "\n[3] button Saving…"
         assertTrue(receipt(before = docBody, now = docChanged)!!.startsWith("printed\n\nScreen changed."))
         // A real sensitive control label still forces the full receipt.
-        assertNull(receipt(before = docBody, now = "$docBody\n[3] button Delete row"))
+        val sensitive = receipt(before = docBody, now = "$docBody\n[3] button Delete row")!!
+        assertTrue("Your screen now:" in sensitive && "[3] button Delete row" in sensitive && "chars; use ui.see()" in sensitive)
         r.full = true
         assertNull(receipt())
         assertTrue(runCatching { r.mode("never") }.isFailure)

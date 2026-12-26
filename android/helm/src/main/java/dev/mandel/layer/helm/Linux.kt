@@ -76,6 +76,19 @@ class Linux(ctx: Context) {
         if (r.isNotEmpty()) throw IOException(r)
     }
 
+    suspend fun <T> preview(chat: String, path: String, cache: File, render: (File) -> T): T = withContext(Dispatchers.IO) {
+        require(path.isNotBlank()) { "Use linux:path" }
+        val file = File.createTempFile("look", null, cache)
+        try {
+            ParcelFileDescriptor.AutoCloseInputStream(get(chat, path)).use { input ->
+                file.outputStream().use { input.copyTo(it) }
+            }
+            render(file)
+        } finally {
+            file.delete()
+        }
+    }
+
     suspend fun get(chat: String, path: String): ParcelFileDescriptor = ask { mark(chat); it.get(at(chat, path)) } ?: throw IOException("there's no $path in Linux")
 
     suspend fun pin(chat: String, file: File, path: String) {
@@ -102,4 +115,14 @@ class Linux(ctx: Context) {
                 String(it.readBytes()).substringAfter('\u001e', "").trim() == "0"
             }
         }.getOrDefault(false)
+}
+
+/** The service appends a record separator and exit status after combined stdout and stderr. */
+internal fun linuxResult(all: String, seconds: Int): String {
+    val text = all.substringBeforeLast('\u001e').trim()
+    return when (val code = all.substringAfterLast('\u001e', "").trim().toIntOrNull()) {
+        0 -> text
+        null -> "error: stopped after $seconds s, still running.\n$text"
+        else -> "error: Linux command failed (exit $code)\n$text".trimEnd()
+    }
 }

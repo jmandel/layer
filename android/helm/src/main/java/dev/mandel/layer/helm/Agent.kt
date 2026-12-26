@@ -158,6 +158,14 @@ private fun IHelmServer.availability(screen: Int) =
 /** Whether a program already printed the screen as it still is. [saw]: how it last read it, if it did nothing since. */
 internal fun printed(said: String, saw: String?, now: String) = saw != null && saw.trim() == now.trim() && saw.trim() in said
 
+private const val BROWSER = "com.chrome.canary" // signed in only where the owner chose to
+
+/** Leave explicit app and action routing intact. */
+internal fun defaultBrowserArgs(target: String, named: String?, action: String): List<String> =
+    if (named == null && action.isEmpty() && (target.startsWith("https:", true) || target.startsWith("http:", true)))
+        listOf("-p", BROWSER, "-c", Intent.CATEGORY_BROWSABLE)
+    else emptyList()
+
 internal const val MIN_ASK_USER_CONTEXT_TOKENS = 16_000
 
 internal fun hasContextForQuestions(model: ModelChoice, limits: Map<Pair<String?, String?>, Int>): Boolean {
@@ -1117,7 +1125,7 @@ class Agent(private val app: Context) {
         desk.report.receipt(said, run?.read.orEmpty(), now, still, popped, desk.session.failed)?.let { shown ->
             store.tool(id, e.id) { it.copy(shown = shown) }
         }
-        return (said + popped + "\n\n" + (if (still) "Your screen reads the same as before:\n" else if (same) "The words are the same as before, but the picture changed.\n" else "Your screen now:\n") + now).trim()
+        return desk.report.output(said, run?.read.orEmpty(), now, still, popped)
     }
 
     /** One call from a chat's program (assets/prelude.js). */
@@ -1176,8 +1184,7 @@ class Agent(private val app: Context) {
             desk.usedScreen = true
             if (what in SCREEN_ACTIONS) desk.actedOnScreen = true
             if (what == "open") desk.actedOnScreen = false
-            if (what == "open" || what == "back" || what == "key" && a.optString("name") in setOf("back", "enter") ||
-                what == "act" && a.optString("action") == "enter") desk.report.full = true
+            desk.report.action(what, a.optString("name"), a.optString("action"))
             if (what !in setOf("nodes", "item", "again", "look", "ocr", "scale")) desk.saw = null
         }
         if (what == "capabilities") {
@@ -1185,6 +1192,21 @@ class Agent(private val app: Context) {
             if (Tools.Group.LINUX !in off) linux.refresh()
             return Tools.capabilities(off, server?.asBinder()?.isBinderAlive == true, linux.state.value,
                 scheduled(id), guests.containsKey(id), scripts.containsKey(id), id, models = modelsJson()).toString()
+        }
+        if (what == "lookAt") {
+            val path = a.getString("path")
+            val group = Tools.previewGroup(path)
+            if (group in disabled(id)) return "error: the owner turned off ${group.label.lowercase()} for this chat"
+            if (group == Tools.Group.LINUX) {
+                if (!linux.ready) return "error: Linux isn't ready"
+                handOverToLinux(id)
+                return linux.preview(id, path.removePrefix("linux:"), app.cacheDir) { file ->
+                    // Decode before unlinking. History saves the larger bitmap after this program.
+                    val whole = fileAsPicture(file, a.optInt("page", 1), 2 * MODEL_SIDE)
+                        ?: return@preview "error: can't show $path as a picture"
+                    show(id, desk, forModel(whole)) { whole }
+                }
+            }
         }
         return if (what in NO_PHONE) act(id, desk, what, a)
         else if (server == null) "error: phone control is off. Start phone control in Layer"
@@ -1449,9 +1471,10 @@ class Agent(private val app: Context) {
             }
             Regex("^[a-z][a-z0-9+.-]*:.*", RegexOption.DOT_MATCHES_ALL).matches(target) -> {
                 // A web link goes to Helm's own browser unless told otherwise, never by default to the owner's.
-                if (named == null && action.isEmpty() && Regex("^https?:", RegexOption.IGNORE_CASE).containsMatchIn(target) && Apps.has(app, BROWSER)) {
+                val browser = defaultBrowserArgs(target, named, action)
+                if (browser.isNotEmpty() && Apps.has(app, BROWSER)) {
                     pkg = BROWSER
-                    args += listOf("-p", BROWSER)
+                    args += browser
                 }
                 if (action.isEmpty()) action = Intent.ACTION_VIEW
                 args += listOf("-d", target)
@@ -1591,13 +1614,7 @@ class Agent(private val app: Context) {
     /** What a command prints, once it's done. */
     private suspend fun stream(fd: ParcelFileDescriptor, seconds: Int): String {
         val all = ParcelFileDescriptor.AutoCloseInputStream(fd).use { runInterruptible(Dispatchers.IO) { String(it.readNBytes(OUTPUT_READ)) } }
-        val text = all.substringBefore('\u001e').trim()
-        val code = all.substringAfter('\u001e', "").trim().toIntOrNull()
-        return when (code) {
-            0 -> text
-            null -> "error: stopped after $seconds s, still running.\n$text"
-            else -> "$text\n(exit $code)".trim()
-        }
+        return linuxResult(all, seconds)
     }
 
     private fun textPart(bytes: ByteArray): Part.TextFile {
@@ -1628,7 +1645,6 @@ class Agent(private val app: Context) {
         private val NEED_PHONE = setOf(Tools.Group.PHONE)
         private const val TOO_LONG = "This chat seems to have grown too long for the model, even with old results left out. Choose one that takes more, or go on in a new chat. What it said: "
         private const val OVER = "this chat is over: the owner stopped it"
-        private const val BROWSER = "com.chrome.canary" // signed in only where the owner chose to
         private const val LIVE_TAIL = 2_000
         private const val OUTPUT_READ = 2_000_000
         private const val HTTP_MAX = 5_000_000

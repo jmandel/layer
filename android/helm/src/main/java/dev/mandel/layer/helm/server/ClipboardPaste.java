@@ -25,7 +25,8 @@ final class ClipboardPaste {
     }
 
     private static String mismatch(ClipData clip, String mark, String text, String html) {
-        if (clip == null) return "null clip";
+        if (clip == null) return "null clip, Android may block readback while locked or unfocused. "
+                + "No paste attempted. Try ui.setText or ui.keys for ASCII";
         if (clip.getItemCount() != 1) return "itemCount=" + clip.getItemCount();
         ClipData.Item item = clip.getItemAt(0);
         if (item.getText() == null || item.getIntent() != null || item.getUri() != null) return "non-text clip";

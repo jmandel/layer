@@ -37,6 +37,18 @@ class EditTest {
         override fun waitForReader() {}
     }
 
+    @Test fun blockedReadbackNeverPastesOrRestoresAnUnverifiedClip() {
+        var reads = 0
+        val port = object : Port() {
+            override fun read(): ClipData? = if (++reads == 1) clip else null
+        }
+        val result = ClipboardPaste.run(port, "new", null)
+        assertTrue(result.startsWith("error:") && "ui.setText" in result && "ui.keys" in result)
+        assertFalse("private" in result)
+        assertNull(port.during)
+        assertEquals("new", port.clip!!.getItemAt(0).text)
+    }
+
     @Test fun temporaryHtmlAndPlainTextNeverExposeTheSnapshot() {
         val port = Port()
         val prior = port.clip

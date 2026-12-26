@@ -3,36 +3,74 @@ package dev.mandel.layer.helm
 /** One program. Only shorten the automatic screen suffix, never anything explicitly printed. */
 internal class ScreenReport {
     var full = false
+    private var navigated = false
     private var mode = "auto"
 
     fun mode(name: String) {
-        require(name in setOf("auto", "full", "summary")) { "Use auto, full or summary" }
+        require(name in setOf("auto", "full", "summary", "none")) { "Use auto, full, summary or none" }
         mode = name
     }
 
-    fun receipt(said: String, before: String, now: String, still: Boolean, popped: String, failed: Boolean): String? {
-        if (full || mode == "full" || before.isBlank() || failed || popped.isNotEmpty() || hasSensitiveControl(now)) return null
-        val notice = when {
-            still && before == now -> "Your screen reads the same as before."
-            mode == "summary" && before != now -> {
-                val previous = before.lines().toSet()
-                val changes = now.lineSequence().filter { it.isNotBlank() && it !in previous }.take(8).joinToString("\n").take(800)
-                val summary = "Screen changed. Use ui.see() for the full view.\n$changes".dropLastWhile { it.isHighSurrogate() }
-                if (summary.length >= now.length) return null
-                summary
-            }
-            else -> return null
+    fun action(what: String, key: String, action: String) {
+        if (what == "open" || what == "back" || what == "key" && key in setOf("back", "enter") ||
+            what == "act" && action == "enter") navigated = true
+    }
+
+    fun output(said: String, before: String, now: String, still: Boolean, popped: String): String {
+        val heading = when {
+            still -> "Your screen reads the same as before:"
+            before == now -> "The words are the same as before, but the picture changed."
+            else -> "Your screen now:"
         }
-        return "$said\n\n$notice".trim()
+        return "$said$popped\n\n$heading\n$now".trim()
+    }
+
+    /** Null means use the stored output unchanged. */
+    fun receipt(said: String, before: String, now: String, still: Boolean, popped: String, failed: Boolean): String? {
+        val required = full || failed || popped.isNotEmpty() || hasSensitiveControl(now)
+        if (!required && mode != "full" && !(mode == "auto" && navigated)) {
+            if (mode == "none") return said.ifEmpty { "(It printed nothing.)" }
+            if (before.isNotBlank() && still && before == now) return "$said\n\nYour screen reads the same as before.".trim()
+            if (mode == "summary" && before != now) {
+                val previous = before.lines().toSet()
+                val changes = now.lineSequence().filter { it.isNotBlank() && it !in previous }
+                    .take(8).joinToString("\n", transform = ::clipField)
+                val heading = if (before.isBlank()) "Screen summary" else "Screen changed"
+                val summary = "$heading. Use ui.see() for the full view.\n$changes".take(800).dropLastWhile { it.isHighSurrogate() }
+                if (summary.length < now.length) return "$said\n\n$summary".trim()
+            }
+        }
+        if (HOLDS !in now) return null
+        val clipped = now.lineSequence().joinToString("\n", transform = ::clipField)
+        return if (clipped == now) null else output(said, before, clipped, still, popped)
     }
 
     companion object {
-        private val sensitive = Regex("""(?i)\b(error|failed|confirm|confirmation|allow|deny|permission|are you sure|cancel|approve|dialog|delete|pay|purchase)\b""")
+        private const val HOLDS = " holds \""
+        private val sentenceBreak = Regex("""[.!?]\s+\w""")
+        private val field = Regex("""^\s*\[\d+] """)
+        private val control = Regex("""^\[\d+] (button|on|off) """)
+        private val sensitive = Regex("""(?i)\b(error|failed|confirm|confirmation|allow|deny|permission|are you sure|cancel|approve|delete|pay|purchase|place order)\b""")
+        private val prompt = Regex("""(?i)^(?:(?:alert|dialog)[: ]+)?(?:are you sure|confirm(?:ation)?|allow|permission|approve|delete|pay|purchase(?=\?|$| confirmation)|do you want to|would you like to|(?:.+ )?wants to access)\b""")
 
-        /** Ignore long document bodies inside `holds "..."` so ordinary prose doesn't disable summary mode. */
-        private fun hasSensitiveControl(now: String): Boolean = now.lineSequence().any { line ->
-            val target = if (line.length > 200 && " holds \"" in line) line.substringBefore(" holds \"") else line
-            sensitive.containsMatchIn(target)
+        private fun hasSensitiveControl(now: String) = now.lineSequence().any {
+            val label = it.substringBefore(HOLDS).trim()
+            label.length <= 160 && !label.endsWith(" (disabled)") && !sentenceBreak.containsMatchIn(label) && when {
+                control.containsMatchIn(label) -> sensitive.containsMatchIn(label)
+                else -> prompt.containsMatchIn(label)
+            }
+        }
+
+        // Reading leaves embedded quotes unescaped and appends focus/selection after the closing quote.
+        private fun clipField(line: String): String {
+            if (line.length <= 300 || !field.containsMatchIn(line)) return line
+            val marker = line.indexOf(HOLDS)
+            if (marker < 0) return line
+            val start = marker + HOLDS.length
+            val end = line.lastIndexOf('"').takeIf { it >= start } ?: line.length
+            if (end - start <= 300) return line
+            val prefix = line.take(start + 200).dropLastWhile { it.isHighSurrogate() }
+            return "$prefix… (" + (end - start) + " chars; use ui.see() to read full)" + line.substring(end)
         }
     }
 }

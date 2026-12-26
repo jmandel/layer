@@ -30,7 +30,10 @@ class LinuxTest {
             }
             override fun stop(run: String) {}
             override fun put(path: String, data: ParcelFileDescriptor, size: Long) = ""
-            override fun get(path: String) = output()
+            override fun get(path: String): ParcelFileDescriptor {
+                assertTrue(path in listOf("/work/read/guide.txt", "/work/read/route.png", "/tmp/report.pdf"))
+                return output()
+            }
             override fun reset() = ""
         }
         val ctx = object : ContextWrapper(app) {
@@ -46,6 +49,12 @@ class LinuxTest {
         assertFalse(linux.used("first"))
         linux.run("first", "true", 10).close()
         linux.get("read", "guide.txt").close()
+        val cache = File(app.cacheDir, "previews").apply { mkdirs() }
+        assertEquals("\u001e0", linux.preview("read", "route.png", cache) { it.readText() })
+        assertTrue(cache.list()!!.isEmpty())
+        val failure = runCatching { linux.preview("read", "/tmp/report.pdf", cache) { error("bad PDF") } }
+        assertEquals("bad PDF", failure.exceptionOrNull()?.message)
+        assertTrue(cache.list()!!.isEmpty())
         linux.put("write", result, "result")
         val reopened = Linux(ctx)
         for (id in listOf("first", "read", "write")) assertTrue(reopened.used(id))
