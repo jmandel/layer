@@ -1548,7 +1548,10 @@ private fun ContextRing(usage: ContextUsage?, chat: Chat, path: List<Entry>, onV
     }
     if (details && usage != null) {
         val index = usage.lastCompactionId?.let { id -> path.indexOfFirst { it.id == id } } ?: -1
-        ContextSheet(usage, chat, { details = false }, if (index < 0) null else ({ details = false; onView(index) }))
+        val lastSummary by produceState<CompactionSummary?>(null, path, index) {
+            value = if (index < 0) null else withContext(Dispatchers.Default) { CompactionSummary.from(path[index], path, index) }
+        }
+        ContextSheet(usage, chat, lastSummary, { details = false }, if (index < 0) null else ({ details = false; onView(index) }))
     }
 }
 
@@ -1569,7 +1572,13 @@ private fun ContextLine(name: String, value: String) {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun ContextSheet(usage: ContextUsage, chat: Chat, onDismiss: () -> Unit, onView: (() -> Unit)?) {
+private fun ContextSheet(
+    usage: ContextUsage,
+    chat: Chat,
+    lastCompaction: CompactionSummary?,
+    onDismiss: () -> Unit,
+    onView: (() -> Unit)?,
+) {
     fun count(n: Number) = String.format(Locale.US, "%,d", n)
     val scheme = MaterialTheme.colorScheme
     ModalBottomSheet(onDismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
@@ -1583,7 +1592,12 @@ private fun ContextSheet(usage: ContextUsage, chat: Chat, onDismiss: () -> Unit,
             val active = "~${count(usage.activeTokens)}"
             Text(usage.tokenLimit?.let { "$active of ${count(it)} tokens" } ?: "$active tokens · limit unknown")
             usage.tokenRatio?.let { ratio ->
-                LinearProgressIndicator(progress = { ratio.coerceIn(0f, 1f) }, modifier = Modifier.fillMaxWidth())
+                LinearProgressIndicator(
+                    progress = { ratio.coerceIn(0f, 1f) },
+                    modifier = Modifier.fillMaxWidth().height(8.dp).clip(CircleShape),
+                    gapSize = 0.dp,
+                    drawStopIndicator = {},
+                )
             }
             if (usage.sharedRoutine || usage.wireRatio >= 0.5f || usage.limiting == ContextConstraint.WIRE) {
                 ContextLine("Request size", "${requestSize(usage.wireBytes)} / ${requestSize(usage.wireLimit)}")
@@ -1595,6 +1609,15 @@ private fun ContextSheet(usage: ContextUsage, chat: Chat, onDismiss: () -> Unit,
             }, style = MaterialTheme.typography.bodyMedium, color = scheme.onSurfaceVariant)
             if (usage.lastCompactionId != null) {
                 Text("Last compaction", style = MaterialTheme.typography.titleSmall)
+                if (lastCompaction != null && (lastCompaction.beforeTokens != null || lastCompaction.afterTokens != null)) {
+                    val accent = if (lastCompaction.kind == CompactionSummary.Kind.AutoTrimmed) scheme.tertiary else scheme.primary
+                    WindowBar(
+                        nowTokens = lastCompaction.afterTokens,
+                        wasTokens = lastCompaction.beforeTokens,
+                        windowTokens = lastCompaction.windowTokens ?: usage.tokenLimit,
+                        accent = accent,
+                    )
+                }
                 Text(buildList {
                     val t = usage.trimmedCount
                     val c = usage.collapsedCount

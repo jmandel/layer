@@ -207,21 +207,22 @@ private fun Measurements(summary: CompactionSummary, windowTokens: Int?, accent:
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun WindowBar(
+internal fun WindowBar(
     nowTokens: Int?,
     wasTokens: Int?,
     windowTokens: Int?,
     accent: Color,
-    nowLabel: String = "Now",
+    nowLabel: String = "To",
 ) {
     val scheme = MaterialTheme.colorScheme
     val type = MaterialTheme.typography
     val freedColor = accent.copy(alpha = 0.28f)
-    val wasMarkerColor = accent.copy(alpha = 0.78f)
+    val wasMarkerColor = accent.copy(alpha = 0.80f)
     val trackColor = scheme.surfaceContainerHighest
     val trackBorder = scheme.outlineVariant.copy(alpha = 0.65f)
     val scale = maxOf(windowTokens ?: 0, wasTokens ?: 0, nowTokens ?: 0)
     val saved = if (wasTokens != null && nowTokens != null && wasTokens > nowTokens) wasTokens - nowTokens else null
+    val savedPct = if (saved != null && wasTokens != null && wasTokens > 0) (100.0 * saved / wasTokens).roundToInt().coerceIn(0, 100) else null
 
     FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalArrangement = Arrangement.spacedBy(6.dp)) {
         @Composable fun stat(label: String, tokens: Int, fill: Color, border: Color? = null) {
@@ -236,8 +237,8 @@ private fun WindowBar(
                 Text("${count(tokens)} tokens$pct", style = type.titleSmall.tabular)
             }
         }
+        wasTokens?.let { stat("From", it, freedColor, wasMarkerColor) }
         nowTokens?.let { stat(nowLabel, it, accent) }
-        wasTokens?.let { stat("Was", it, freedColor, wasMarkerColor) }
     }
 
     if (scale > 0 && (windowTokens != null || (wasTokens != null && nowTokens != null))) {
@@ -275,8 +276,8 @@ private fun WindowBar(
             if (beforeW > 0f && beforeW < size.width - 1.dp.toPx()) {
                 drawLine(wasMarkerColor, Offset(beforeW, 0f), Offset(beforeW, size.height), strokeWidth = 1.5.dp.toPx())
             }
-            if (exceeded && windowTokens != null) {
-                val limitX = (size.width * (windowTokens.toFloat() / scale)).coerceIn(1.dp.toPx(), size.width - 1.dp.toPx())
+            if (exceeded) {
+                val limitX = (size.width * (windowTokens!!.toFloat() / scale)).coerceIn(1.dp.toPx(), size.width - 1.dp.toPx())
                 drawLine(scheme.error, Offset(limitX, 0f), Offset(limitX, size.height), strokeWidth = 2.dp.toPx())
             }
             val stroke = 1.dp.toPx()
@@ -292,7 +293,10 @@ private fun WindowBar(
         }
         FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text(
-                saved?.let { "Saved ${count(it)} tokens" } ?: if (windowTokens != null) "0" else "",
+                saved?.let {
+                    val pct = savedPct?.takeIf { p -> p > 0 }?.let { p -> " (−$p%)" }.orEmpty()
+                    "Saved ${count(it)}$pct"
+                } ?: if (windowTokens != null) "0" else "",
                 style = type.labelMedium.tabular,
                 color = scheme.onSurfaceVariant,
             )
