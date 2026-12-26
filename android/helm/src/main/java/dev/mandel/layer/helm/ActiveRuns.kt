@@ -19,18 +19,34 @@ data class ActiveRun(
 class ActiveRuns(private val file: File) {
     private val current = LinkedHashMap<String, ActiveRun>()
 
+    private val paused = mutableMapOf<String, ActiveRun>()
+
+    @Synchronized
+    fun pause(id: String) {
+        paused[id] = current.remove(id) ?: return
+        save()
+    }
+
+    @Synchronized
+    fun resume(id: String) {
+        current[id] = paused.remove(id) ?: return
+        save()
+    }
+
     /** Runs that were active when the previous process died, until [consumed]. */
     var left: Map<String, ActiveRun> = read(file)
         private set
 
     @Synchronized
     fun mark(chatId: String, startedAt: Long, appUpdateTime: Long, resumeCount: Int = 0) {
+        paused.remove(chatId)
         current[chatId] = ActiveRun(chatId, startedAt, appUpdateTime, resumeCount)
         save()
     }
 
     @Synchronized
     fun clear(chatId: String) {
+        paused.remove(chatId)
         val removedCurrent = current.remove(chatId) != null
         val removedLeft = if (chatId in left) {
             left = left - chatId

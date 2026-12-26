@@ -7,7 +7,8 @@ import org.json.JSONObject
  * Text inside a control goes on the control's line, and all other text on
  * lines between, so each piece is there once and none is lost.
  */
-class Reading(private val tops: List<El>) {
+class Reading(elements: List<El>) {
+    private val tops = elements.map { it.redacted(json = false) }
     private class Page(val max: Int) {
         val out = StringBuilder()
         /** Each control's number, and where its line starts. */
@@ -72,7 +73,7 @@ class Reading(private val tops: List<El>) {
             if (e.place == 0) unnamed++
         }
         if (name.isBlank() && e.id != null) out.append(" id:").append(e.id)
-        if (e.edit) out.append(if (e.password) " (password)" else if (value.isEmpty()) " (empty)" else " holds \"${line(value)}\"")
+        if (e.edit) out.append(if (e.password) " (password)" else if (e.sensitive) " (private)" else if (value.isEmpty()) " (empty)" else " holds \"${line(value)}\"")
         if (!e.control && e.sideways) out.append(" (sideways)")
         if (e.selected) out.append(" (selected)")
         if (e.focused) out.append(" (focused)")
@@ -105,14 +106,16 @@ class Reading(private val tops: List<El>) {
         val out = ArrayList<String>()
         fun add(e: El, parent: Int) {
             val ref = keep(e)
-            out += describe(e, ref, parent)
+            out += encode(e, ref, parent)
             for (k in e.kids) add(k, ref)
         }
-        for (e in tops) add(e, 0)
+        for (e in tops) add(e.redacted(json = true), 0)
         return out.joinToString(",\n", "[", "]")
     }
 
-    fun describe(e: El, ref: Int, parent: Int): String = buildString {
+    fun describe(e: El, ref: Int, parent: Int): String = encode(e.redacted(json = true), ref, parent)
+
+    private fun encode(e: El, ref: Int, parent: Int): String = buildString {
         fun put(name: String, v: String?) { if (!v.isNullOrEmpty()) append(",\"$name\":").append(JSONObject.quote(v)) }
         fun flag(name: String, on: Boolean) { if (on) append(",\"$name\":true") }
         append("{\"ref\":$ref,\"in\":$parent,\"at\":[${e.at.left},${e.at.top},${e.at.right},${e.at.bottom}]")
@@ -127,6 +130,7 @@ class Reading(private val tops: List<El>) {
         if (parent == 0) put("app", e.app)
         // Not what's in a list: looking for a row's words would find the list first.
         if (e.control || e.scrolls) put("name", if (!e.control || e.edit && e.label != null) e.label else folded(e, e.label.orEmpty()))
+        flag("password", e.password)
         flag("can", e.can)
         flag("edit", e.edit)
         flag("scrolls", e.scrolls)

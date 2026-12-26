@@ -3,6 +3,8 @@ package dev.mandel.layer.helm
 import android.database.sqlite.SQLiteDatabase
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.sync.withLock
 
 /** The chats, and the work going on in them. [db] has them on disk. */
 class Store(private val db: ChatDb) {
@@ -136,6 +138,46 @@ class Store(private val db: ChatDb) {
     fun begin(r: Run) = runs.update { it + (r.chatId to r) }
     fun end(id: String) = runs.update { it - id }
     fun change(id: String, f: (Run) -> Run) = runs.update { m -> m[id]?.let { m + (id to f(it)) } ?: m }
+
+    /** Atomically reserve a transition before queuing any Binder work. */
+    fun transition(id: String, next: (Run) -> ScreenOwnership?): Run? {
+        while (true) {
+            val before = runs.value
+            val run = before[id] ?: return null
+            val state = next(run) ?: return null
+            if (state == run.ownership) return null
+            val updated = run.copy(ownership = state, screenErrors = 0)
+            if (runs.compareAndSet(before, before + (id to updated))) return updated
+        }
+    }
+
+    suspend fun awaitHelm(id: String): Run {
+        val run = runs.first { it[id]?.ownership.let { state ->
+            state == null || state == ScreenOwnership.Helm || state == ScreenOwnership.Stopped || state == ScreenOwnership.Finished
+        } }[id]
+        if (run == null || run.ownership != ScreenOwnership.Helm) throw kotlinx.coroutines.CancellationException("Stopped")
+        return run
+    }
+
+    /** Close admission atomically with normal completion. */
+    suspend fun finishWork(id: String) {
+        while (true) {
+            awaitHelm(id)
+            if (transition(id) { if (it.ownership == ScreenOwnership.Helm) ScreenOwnership.Finished else null } != null) return
+        }
+    }
+
+    /** Recheck inside the lock. A transfer reserves the gate immediately, then drains the current call. */
+    suspend fun <T> withHelm(id: String, work: suspend () -> T): T {
+        while (true) {
+            val run = awaitHelm(id)
+            run.operations.withLock {
+                val current = this.run(id)
+                if (current?.operations !== run.operations) throw kotlinx.coroutines.CancellationException("Run changed")
+                if (current.ownership == ScreenOwnership.Helm) return work()
+            }
+        }
+    }
 
     /** Updates [Run.status] and resets [Run.statusAt] only when the phase text actually changed. */
     fun phase(id: String, status: String, at: Long = android.os.SystemClock.elapsedRealtime()) = change(id) { r ->

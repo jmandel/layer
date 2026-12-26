@@ -55,13 +55,6 @@ class RunService : Service() {
             intent.getStringExtra(CHAT)?.let(agent::stop)
             intent.getStringExtra(JOB)?.let(jobs::stop)
         }
-        if (intent?.action == RECLAIM) {
-            val chatId = intent.getStringExtra(CHAT)
-            if (chatId != null) {
-                agent.reclaimFromOwner(chatId)
-                runCatching { startActivity(MainActivity.intent(this, chatId)) }
-            }
-        }
         if (token != null) jobs.foreground.value[token]?.let { task ->
             scope.launch(Dispatchers.IO) { jobs.execute(task) }
         }
@@ -95,32 +88,59 @@ class RunService : Service() {
     private fun idle() = !resuming.value && jobs.foreground.value.isEmpty() && agent.runs.value.isEmpty()
 
     override fun onDestroy() {
+        additional.forEach { manager(this).cancel(it, WAITING) }
         scope.cancel()
         if (awake.isHeld) awake.release()
         super.onDestroy()
     }
 
-    private var shown = ""
+    private var shown: Pair<Map<String, ScreenOwnership.Transfer?>, String>? = null
 
-    private fun text(): String = jobs.foreground.value.values.joinToString("") { it.plan.spec.name + "\n" } + agent.runs.value.values.sortedBy { it.startedAt }.joinToString("\n") { r ->
+    private fun text() = agent.runs.value.mapValues { it.value.transfer } to summary()
+
+    private fun summary(): String = jobs.foreground.value.values.joinToString("") { it.plan.spec.name + "\n" } + agent.runs.value.values.sortedBy { it.startedAt }.joinToString("\n") { r ->
         "${title(r)}: ${statusOf(r)}"
     }
 
-    private fun statusOf(r: Run): String = r.handedOffApp?.let { pkg ->
-        val label = if (pkg.isBlank()) "the app" else Apps.label(this, pkg)
-        "Waiting for you in $label"
-    } ?: r.status
+    private fun statusOf(r: Run) = r.ownerStatus
+
+    private var additional = emptySet<String>()
+
+    private fun waiting(run: Run): Notification {
+        val b = Notification.Builder(this, WORKING)
+            .setSmallIcon(R.drawable.ic_helm_status).setContentTitle(title(run))
+            .setContentText(run.ownerStatus).setOnlyAlertOnce(true).setOngoing(true)
+            .setContentIntent(open(this, run.chatId))
+        val held = run.ownership as? ScreenOwnership.OnPhone
+        if (held != null) {
+            val intent = MainActivity.intent(this, null).setIdentifier(held.token)
+                .putExtra("chatId", run.chatId).putExtra("handoffToken", held.token).putExtra("reclaim", true)
+            val back = PendingIntent.getActivity(this, 0, intent, PendingIntent.FLAG_IMMUTABLE)
+            b.addAction(Notification.Action.Builder(null, "Return to Helm", back).build())
+        }
+        val stop = PendingIntent.getService(this, 0,
+            Intent(this, RunService::class.java).setAction(STOP).setIdentifier(run.chatId).putExtra(CHAT, run.chatId),
+            PendingIntent.FLAG_IMMUTABLE)
+        return b.addAction(Notification.Action.Builder(null, "Stop", stop).build()).build()
+    }
 
     private fun title(r: Run) = agent.list.value?.firstOrNull { it.id == r.chatId }?.title ?: "Helm"
 
     private fun working(): Notification {
         shown = text()
         val runs = agent.runs.value.values.sortedBy { it.startedAt }
+        val transfers = runs.filter { it.transfer != null }
+        val primary = runs.singleOrNull()?.takeIf { jobs.foreground.value.isEmpty() && it.transfer != null }
+        val extra = transfers.filter { it != primary }.associateBy { it.chatId }
+        (additional - extra.keys).forEach { manager(this).cancel(it, WAITING) }
+        extra.forEach { (id, run) -> manager(this).notify(id, WAITING, waiting(run)) }
+        additional = extra.keys
+        if (primary != null) return waiting(primary)
         val one = runs.singleOrNull()
         val b = Notification.Builder(this, WORKING)
             .setSmallIcon(R.drawable.ic_helm_status)
             .setContentTitle(one?.let(::title) ?: if (runs.isEmpty()) "Helm" else "Working on ${runs.size} things")
-            .setContentText(one?.let(::statusOf) ?: shown.lineSequence().firstOrNull())
+            .setContentText(one?.let(::statusOf) ?: summary().lineSequence().firstOrNull())
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setContentIntent(open(this, one?.chatId))
@@ -137,17 +157,9 @@ class RunService : Service() {
                     PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
                 b.addAction(Notification.Action.Builder(null, "Stop", stop).build())
             }
-        } else if (one == null) b.setStyle(Notification.BigTextStyle().bigText(shown))
+        } else if (one == null) b.setStyle(Notification.BigTextStyle().bigText(summary()))
         else {
             b.setUsesChronometer(true).setWhen(one.startedAt)
-            if (one.handedOffApp != null) {
-                val reclaim = PendingIntent.getService(
-                    this, (one.chatId + ":reclaim").hashCode(),
-                    Intent(this, RunService::class.java).setAction(RECLAIM).putExtra(CHAT, one.chatId),
-                    PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
-                )
-                b.addAction(Notification.Action.Builder(null, "Return to Helm", reclaim).build())
-            }
             val stop = PendingIntent.getService(
                 this, one.chatId.hashCode(), Intent(this, RunService::class.java).setAction(STOP).putExtra(CHAT, one.chatId),
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
@@ -162,7 +174,7 @@ class RunService : Service() {
         private const val WORKING = "working"
         private const val DONE = "done"
         private const val STOP = "stop"
-        private const val RECLAIM = "reclaim"
+        private const val WAITING = 4
         private const val RESUME = "resume"
         private const val CHAT = "chat"
 

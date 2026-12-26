@@ -298,6 +298,7 @@ class Worker(
 
     fun stop(id: String): Unit = synchronized(lock) {
         val b = busy[id] ?: return
+        store.transition(id) { ScreenOwnership.Stopped }
         b.stopped = true
         active?.clear(id)
         giveBack(id, b)
@@ -392,7 +393,9 @@ class Worker(
         b.job = scope.launch(start = CoroutineStart.ATOMIC) {
             try {
                 currentCoroutineContext().ensureActive()
-                doing()
+                val work = runCatching { doing() }
+                if (work.exceptionOrNull() !is CancellationException) store.finishWork(id)
+                work.getOrThrow()
                 if (spec != null) b.outcome = Outcome(ResultKind.Success, store.chat(id)?.summary.orEmpty())
             } catch (e: CancellationException) {
                 b.outcome = Outcome(ResultKind.Stopped, STOPPED)
@@ -441,6 +444,7 @@ class Worker(
         var repeats = 0
         var nudge: String? = null
         while (true) {
+            store.awaitHelm(id)
             readNext(id)
             store.phase(id, "Preparing history", clock())
             world.prepare(id)
@@ -448,9 +452,11 @@ class Worker(
             nudge = null
             val calls = turn(id) { t ->
                 store.change(id) { it.copy(turnId = t.id) }
+                store.awaitHelm(id)
                 answer(id, t, told)
                 steps(id, t)
             } ?: continue
+            store.awaitHelm(id)
             if (calls.isEmpty()) {
                 if (scheduledSpec(id) != null || !readNext(id, done = true)) return
                 continue
@@ -517,6 +523,7 @@ class Worker(
     /** Does one turn's calls, each with its result written into the chat. */
     private suspend fun steps(id: String, t: Turn) {
         for (e in t.calls!!) {
+            store.awaitHelm(id)
             val go = synchronized(lock) {
                 t.job.ensureActive()
                 if (wanted(id)) t.skip = true
@@ -527,7 +534,9 @@ class Worker(
             store.phase(id, Tools.title(e.tool!!), clock())
             store.tool(id, e.id) { it.copy(state = ToolRun.State.RUNNING) }
             // Whatever goes wrong becomes the result, for the model to deal with.
+            store.awaitHelm(id)
             val said = try { world.perform(id, e) } catch (x: CancellationException) { throw x } catch (x: Exception) { "error: ${x.message ?: x}" }
+            store.awaitHelm(id)
             store.tool(id, e.id, save = true) {
                 it.copy(output = said, state = if (said.startsWith("error")) ToolRun.State.FAILED else if (synchronized(lock) { t.skip }) ToolRun.State.STOPPED else ToolRun.State.DONE)
             }
@@ -582,7 +591,9 @@ class Worker(
             }
 
             store.phase(id, "Waiting for the model", clock())
+            store.awaitHelm(id)
             world.ask(id, nudge).collect { ev ->
+                store.awaitHelm(id)
                 currentCoroutineContext().ensureActive()
                 when (ev) {
                     is InferenceEvent.Started -> name = ev.route.displayName.substringBefore(" · ").substringAfter(": ")

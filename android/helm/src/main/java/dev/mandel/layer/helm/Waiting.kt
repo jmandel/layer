@@ -72,6 +72,7 @@ import kotlin.math.roundToInt
 internal val How.label get() = when (this) { How.AFTER -> "When done"; How.NEXT -> "Next step"; How.NOW -> "Now" }
 
 /** Choosing that for one that's waiting. */
+internal fun How.queueLabel(away: Boolean) = if (away && this == How.AFTER) "After you return the app" else label
 private val How.choice get() = when (this) { How.AFTER -> "When it's done"; How.NEXT -> "At next step"; How.NOW -> "Interrupt now" }
 
 /** Sending one so. */
@@ -125,7 +126,7 @@ private data class Removed(val ask: Ask, val at: Int)
  * tap to change when it's read. Past [room] they scroll.
  */
 @Composable
-internal fun Waiting(chatId: String, asks: List<Ask>, room: Dp, gutter: Dp, onEdit: (Ask) -> Boolean) {
+internal fun Waiting(chatId: String, asks: List<Ask>, room: Dp, gutter: Dp, away: Boolean, onEdit: (Ask) -> Boolean) {
     val agent = LocalContext.current.agent
     // As the owner just put them, until the agent has them so too.
     var shown by remember(asks) { mutableStateOf(asks) }
@@ -178,7 +179,7 @@ internal fun Waiting(chatId: String, asks: List<Ask>, room: Dp, gutter: Dp, onEd
                             if (from < 0) snap() else spring(stiffness = 900f), label = "aside",
                         )
                         WaitingRow(
-                            a, i, shown.size, gutter, tight,
+                            a, i, shown.size, gutter, tight || away, away,
                             Modifier.zIndex(if (i == from) 1f else 0f).offset { IntOffset(0, if (i == from) by.roundToInt() else aside) }.onSizeChanged { row = it.height },
                             lifted = i == from,
                             onGrab = { forget(); by = 0f; dragged = a.id },
@@ -235,7 +236,7 @@ private fun FollowDrag(scroll: ScrollState, room: Int, row: Int, top: () -> Floa
 
 @Composable
 private fun WaitingRow(
-    a: Ask, i: Int, count: Int, gutter: Dp, tight: Boolean, modifier: Modifier, lifted: Boolean, onGrab: () -> Unit, onDrag: (Float) -> Unit, onDrop: (Boolean) -> Unit,
+    a: Ask, i: Int, count: Int, gutter: Dp, tight: Boolean, away: Boolean, modifier: Modifier, lifted: Boolean, onGrab: () -> Unit, onDrag: (Float) -> Unit, onDrop: (Boolean) -> Unit,
     onMove: (Int) -> Unit, onHow: (How) -> Unit, onEdit: () -> Unit, onRemove: () -> Unit,
 ) {
     var menu by remember { mutableStateOf(false) }
@@ -269,7 +270,7 @@ private fun WaitingRow(
                     Icon(painterResource(if (a.files.all { it.pictures > 0 }) LayerIcons.Image else R.drawable.ic_helm_file), "Files", Modifier.size(18.dp), tint = scheme.onSurfaceVariant)
                     Text("${a.files.size}", Modifier.padding(start = 2.dp, end = 8.dp), style = MaterialTheme.typography.labelLarge, color = scheme.onSurfaceVariant)
                 }
-                Text(a.how.label, style = MaterialTheme.typography.labelLarge, color = scheme.onSurfaceVariant, maxLines = 1)
+                Text(a.how.queueLabel(away), style = MaterialTheme.typography.labelLarge, color = scheme.onSurfaceVariant, maxLines = 1)
                 Icon(painterResource(R.drawable.ic_helm_down), null, Modifier.padding(start = 4.dp).size(18.dp), tint = scheme.onSurfaceVariant)
                 DropdownMenu(menu, { menu = false }, properties = OVER_KEYBOARD) {
                     for (h in HOWS) HowItem(h, h.choice, h == a.how) { menu = false; if (h != a.how) onHow(h) }

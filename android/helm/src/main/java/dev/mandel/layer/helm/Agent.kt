@@ -75,8 +75,9 @@ data class Run(
     val turnId: String = "",
     /** Its hidden screen, once it has opened something. */
     val screen: Int? = null,
-    /** The owner has taken over the screen; the agent waits. */
-    val driving: Boolean = false,
+    val ownership: ScreenOwnership = ScreenOwnership.Helm,
+    val operations: Mutex = Mutex(),
+    val appLabel: String = "the app",
     /** The hidden screen's shape, fixed when it's made. */
     val shape: Shape = Shape.PHONE,
     /** Pixels of the screen per pixel of the last picture the model took. */
@@ -90,15 +91,30 @@ data class Run(
     val lookedForApp: Boolean = false,
     /** What the owner added meanwhile, in display order. Each message says when to read it. */
     val queued: List<Ask> = emptyList(),
-    /** Whether the hidden screen is currently hidden by FLAG_SECURE. */
-    val screenSecure: Boolean = false,
+    val preview: PreviewAvailability = PreviewAvailability.Unknown,
     /** Package name of the foreground app on the hidden screen, if known. */
     val screenApp: String? = null,
     /** Consecutive failed or no-op screen interactions on the current screen. */
     val screenErrors: Int = 0,
-    /** Package name of the app currently handed off to the owner's main display. */
-    val handedOffApp: String? = null,
 )
+
+internal val Run.transfer get() = ownership as? ScreenOwnership.Transfer
+internal val Run.ownerStatus get() = when (val state = ownership) {
+    is ScreenOwnership.OnPhone -> "Waiting for you in $appLabel"
+    is ScreenOwnership.OpeningOnPhone -> "Opening on phone…"
+    is ScreenOwnership.ReturningToHelm -> if (state.reopen) "Reopening $appLabel…" else "Returning to Helm…"
+    is ScreenOwnership.RecoveryRequired -> when (state.reason) {
+        ScreenOwnership.Reason.Closed -> "$appLabel was closed"
+        ScreenOwnership.Reason.Opening -> "Couldn’t open on phone"
+        ScreenOwnership.Reason.Returning -> "Couldn’t return $appLabel"
+    }
+    ScreenOwnership.OwnerPreview -> "Helm is waiting for you"
+    ScreenOwnership.Stopped -> "Stopping…"
+    else -> status
+}
+
+private fun IHelmServer.availability(screen: Int) =
+    runCatching { PreviewAvailability.valueOf(previewAvailability(screen)) }.getOrDefault(PreviewAvailability.Unknown)
 
 /** Whether a program already printed the screen as it still is. [saw]: how it last read it, if it did nothing since. */
 internal fun printed(said: String, saw: String?, now: String) = saw != null && saw.trim() == now.trim() && saw.trim() in said
@@ -410,63 +426,87 @@ class Agent(private val app: Context) {
         scope.launch { ready.await(); chats.delete(files) }
     }
 
-    fun stop(id: String) = worker.stop(id)
+    fun stop(id: String) {
+        val job = scriptJobs[id] ?: return worker.stop(id)
+        store.transition(id) { ScreenOwnership.Stopped }
+        job.cancel()
+    }
+
+    private val scriptJobs = java.util.concurrent.ConcurrentHashMap<String, kotlinx.coroutines.Job>()
 
     /** The room the owner has to watch a screen in, when there's a pane for it. New screens are made to fill it. */
     @Volatile var stage: Shape? = null
 
     /** The owner turned to something else: every screen is Helm's again, now (except apps explicitly handed off to the main display). */
     fun handBack() {
-        for (r in store.runs.value.values) if (r.driving && r.screen != null && r.handedOffApp == null) setDriving(r.screen, false)
+        for (r in store.runs.value.values) if (r.ownership == ScreenOwnership.OwnerPreview) r.screen?.let { preview(it, false) }
     }
 
-    /** Moves the run's app onto the owner's main display and pauses Helm until they return it. */
-    fun handoffToOwner(chatId: String, onResult: ((String?) -> Unit)? = null) {
-        val run = store.run(chatId) ?: return
-        val screen = run.screen ?: return
-        val server = servers[chatId] ?: Phone.server.value ?: return
-        scope.launch {
-            val res = runCatching { server.handoffToOwner(screen) }.getOrElse { "error: ${it.message}" }
-            if (res.startsWith("error:")) {
-                withContext(Dispatchers.Main) { onResult?.invoke(res.removePrefix("error: ").trim()) }
-            } else {
-                val pkg = res.takeUnless { it == "ok" } ?: run.screenApp ?: chat(chatId)?.lastApp ?: ""
-                store.change(chatId) { it.copy(driving = true, handedOffApp = pkg, screenErrors = 0) }
-                withContext(Dispatchers.Main) { onResult?.invoke(null) }
-            }
-        }
+    fun handoffToOwner(chatId: String) = transfer(chatId) { run ->
+        run.screen?.let { run.ownership.open(chatId, it, run.screenApp.orEmpty()) }
     }
 
-    /** Brings a handed-off app back onto Helm's hidden display and resumes the run. */
-    fun reclaimFromOwner(chatId: String) {
-        val run = store.run(chatId) ?: return
+    fun reclaimFromOwner(chatId: String, token: String) = transfer(chatId) { it.ownership.requestReturn(token) }
+
+    fun recover(chatId: String, recovery: ScreenOwnership.RecoveryRequired) = transfer(chatId) {
+        if (it.ownership == recovery) recovery.retry() else null
+    }
+
+    private fun transfer(id: String, reserve: (Run) -> ScreenOwnership.Transfer?) {
+        val run = store.transition(id, reserve) ?: return
         val screen = run.screen ?: return
-        val server = servers[chatId] ?: Phone.server.value
+        val pending = run.ownership as ScreenOwnership.Transfer
         scope.launch {
-            if (server != null) runCatching { server.reclaimFromOwner(screen) }
-            val secure = server?.let { runCatching { it.isSecure(screen) }.getOrDefault(false) } ?: false
-            val top = server?.let { runCatching { it.topApp(screen) }.getOrNull() }
-            store.change(chatId) {
-                it.copy(
-                    handedOffApp = null,
-                    driving = false,
-                    screenErrors = 0,
-                    screenSecure = secure,
-                    screenApp = top ?: it.screenApp,
-                )
+            run.operations.withLock {
+                if (store.run(id)?.ownership != pending) return@withLock
+                // A package update must never auto-resume a chat whose task is on display 0.
+                if (pending is ScreenOwnership.OpeningOnPhone) activeRuns.pause(id)
+                val receipt = runCatching {
+                    val server = checkNotNull(servers[id])
+                    JSONObject(when (pending) {
+                        is ScreenOwnership.OpeningOnPhone -> server.handoffToOwner(screen)
+                        is ScreenOwnership.ReturningToHelm -> if (pending.reopen) server.reopen(screen, pending.taskId)
+                            else server.reclaimFromOwner(screen, pending.taskId)
+                        else -> error("Unexpected transfer")
+                    })
+                }.getOrNull()
+                val next = pending.complete(receipt)
+                val pkg = (next as? ScreenOwnership.Transfer)?.pkg ?: pending.pkg
+                val label = if (pkg.isBlank()) "the app" else Apps.label(app, pkg)
+                if (next == ScreenOwnership.Helm) activeRuns.resume(id)
+                val preview = if (next == ScreenOwnership.Helm) servers[id]?.availability(screen) else null
+                store.change(id) {
+                    if (it.ownership != pending || it.screen != screen) it
+                    else it.copy(ownership = next, appLabel = label, screenApp = pkg, screenErrors = 0,
+                        preview = preview ?: PreviewAvailability.Unknown, read = "", looked = null, pictureScale = null)
+                }
             }
         }
     }
 
     init {
-        // They opened the app Helm is using. It's shown to them in Helm, and Helm waits until they hand it back or leave.
-        scope.launch { Phone.ownerTook.collect { setDriving(it, true) } }
+        scope.launch { Phone.ownerTook.collect { preview(it, true) } }
+        scope.launch {
+            Phone.frames.collect { (screen, availability) ->
+                val run = store.runs.value.values.firstOrNull { it.screen == screen } ?: return@collect
+                store.change(run.chatId) {
+                    if (it.screen != screen || it.ownership is ScreenOwnership.Transfer) it else it.copy(preview = availability)
+                }
+            }
+        }
     }
 
-    fun setDriving(screen: Int, driving: Boolean) {
+    fun preview(screen: Int, active: Boolean) {
         val run = store.runs.value.values.firstOrNull { it.screen == screen } ?: return
-        if (run.driving == driving) return
-        store.change(run.chatId) { it.copy(driving = driving) }
+        store.transition(run.chatId) { if (it.screen == screen) it.ownership.preview(active) else null }
+    }
+
+    suspend fun ownerInput(screen: Int, action: (IHelmServer) -> Unit) {
+        val run = store.runs.value.values.firstOrNull { it.screen == screen } ?: return
+        run.operations.withLock {
+            val current = store.run(run.chatId)
+            if (current?.screen == screen && current.ownership == ScreenOwnership.OwnerPreview) servers[run.chatId]?.let(action)
+        }
     }
 
     internal val scheduledRunner = ScheduledRunner(::script) { spec, prompt ->
@@ -480,6 +520,7 @@ class Agent(private val app: Context) {
         val id = newId()
         val world = OnPhone()
         scripts[id] = spec to effects
+        scriptJobs[id] = currentCoroutineContext()[kotlinx.coroutines.Job]!!
         store.begin(Run(id, System.currentTimeMillis(), spec.name))
         val kill = launch(Dispatchers.IO, start = CoroutineStart.UNDISPATCHED) {
             try { awaitCancellation() } finally { withContext(NonCancellable + Dispatchers.IO) { world.kill(id) } }
@@ -490,6 +531,7 @@ class Agent(private val app: Context) {
             }
             val desk = desk(id, servers[id])
             val text = desk.session.run(checkNotNull(spec.code), 3_600_000L) {}
+            store.finishWork(id)
             Outcome(if (desk.session.failed) ResultKind.Failed else ResultKind.Success, text)
         } finally {
             withContext(NonCancellable) {
@@ -502,6 +544,7 @@ class Agent(private val app: Context) {
                 store.run(id)?.screen?.let { runCatching { server?.releaseScreen(it) } }
                 store.end(id)
                 scripts.remove(id)
+                scriptJobs.remove(id)
                 if (linux.used(id)) linux.drop(id)
             }
         }
@@ -531,7 +574,7 @@ class Agent(private val app: Context) {
 
         override fun ask(id: String, nudge: String?): Flow<InferenceEvent> = flow {
             store.phase(id, "Preparing history")
-            if (Tools.Group.PHONE !in disabled(id)) servers[id]?.let { handOver(id, it) }
+            store.withHelm(id) { if (Tools.Group.PHONE !in disabled(id)) servers[id]?.let { handOver(id, it) } }
             val chat = store.chat(id)!!
             val model = scheduled(id)?.model ?: chat.model
             val (system, tools) = told(id)
@@ -544,6 +587,7 @@ class Agent(private val app: Context) {
                 maxOutputTokens = if (model.onPhone) 2_048 else 16_000,
                 conversation = true,
             )
+            store.awaitHelm(id)
             store.phase(id, "Waiting for the model")
             emitAll((scripted(asked) ?: inference.generate(request)).map {
                 if (it is InferenceEvent.Completed) compactor.reported(id, model, asked, it.usage.inputTokens, chat.leaf)
@@ -566,9 +610,7 @@ class Agent(private val app: Context) {
             val server = servers.remove(id)
             val screen = store.run(id)?.screen ?: return
             if (server == null) return
-            val handedOff = store.run(id)?.handedOffApp != null
-            val secure = handedOff || runCatching { server.isSecure(screen) }.getOrDefault(false)
-            if (!secure) {
+            if (store.run(id)?.ownership == ScreenOwnership.Finished && server.availability(screen) == PreviewAvailability.Visible) {
                 runCatching { server.picture(screen, 900) }.getOrNull()?.let { b ->
                     if (leaf == null || store.chat(id) == null) return@let
                     runCatching { chats.savePicture("left-$leaf", b) }
@@ -579,7 +621,9 @@ class Agent(private val app: Context) {
         }
 
         override suspend fun perform(id: String, call: Entry): String = try {
-            if (call.tool!!.name == Compactor.NAME && compacts(id)) compactor.run(id, call, scheduled(id)?.model) else program(id, call, servers[id])
+            if (call.tool!!.name == Compactor.NAME && compacts(id)) {
+                store.withHelm(id) { compactor.run(id, call, scheduled(id)?.model) }
+            } else program(id, call, servers[id])
         } finally { keepWholes(id) }
 
         override suspend fun cut(id: String): String {
@@ -722,13 +766,6 @@ class Agent(private val app: Context) {
         }
     }
 
-    private suspend fun waitWhileDriving(id: String) {
-        val cur = store.run(id)
-        if (cur?.driving == true || cur?.handedOffApp != null) {
-            store.runs.first { (it[id]?.driving != true && it[id]?.handedOffApp == null) || worker.wanted(id) }
-        }
-    }
-
     /**
      * Debug builds: files/script.jsonl answers instead of a model, one JSON array
      * of [type, payload] events per turn, for tests without an account. What it was
@@ -797,7 +834,7 @@ class Agent(private val app: Context) {
     private fun desk(id: String, server: IHelmServer?) = desks.getOrPut(id) {
         val js = JsSession({
             app.assets.open("prelude.js").bufferedReader().use { it.readText() } + "\ndb.chat = ${JSONObject.quote(id)};"
-        }, nap = { worker.nap(id, it) }) { what, args -> call(id, server, what, args) }
+        }, nap = { store.awaitHelm(id); worker.nap(id, it); store.awaitHelm(id) }) { what, args -> call(id, server, what, args) }
         Desk(js, Lookup.One(chats.db, id, File(lookups, "$id.db")))
     }
 
@@ -811,26 +848,36 @@ class Agent(private val app: Context) {
         desk.usedScreen = false
         desk.actedOnScreen = false
         desk.saw = null
+        store.awaitHelm(id)
         val ran = desk.session.model(a) { printed ->
             store.tool(id, e.id) { it.copy(output = printed.takeLast(LIVE_TAIL)) }
         }
+        store.awaitHelm(id)
         desk.session.whole()?.let { store.printed(id, e.id, it) }
         val said = if (desk.session.halted) (Told.halted(desk.session.did) + "\n" + ran).trim() else ran
         val screen = store.run(id)?.screen?.takeIf { desk.usedScreen && server != null } ?: return said.ifEmpty { "(It printed nothing.)" }
-        val now = server!!.see(screen)
-        val secure = runCatching { server.isSecure(screen) }.getOrDefault(false)
+        return store.withHelm(id) { reportScreen(id, e, desk, said, screen, server!!) }
+    }
+
+    private fun reportScreen(id: String, e: Entry, desk: Desk, said: String, screen: Int, server: IHelmServer): String {
+        val now = server.see(screen)
+        val preview = server.availability(screen)
+        val unavailable = preview != PreviewAvailability.Visible
         val topApp = runCatching { server.topApp(screen) }.getOrNull()
         // A picture is the only way to know a screen without words, so one may be shown; the rest only say whether anything changed.
-        val wordless = !secure && server.wordless(screen)
+        val wordless = !unavailable && server.wordless(screen)
         val whole = if (wordless) server.picture(screen, 10_000) else null
-        val b = if (secure) null else if (wordless) whole?.let(::forModel) else server.picture(screen, MODEL_SIDE)
+        val b = if (unavailable) null else if (wordless) whole?.let(::forModel) else server.picture(screen, MODEL_SIDE)
         val looks = b?.let(Light::of)
         val run = store.run(id)
         val same = now == run?.read
-        val still = same && (secure || (looks != null && run.looked?.let(looks::differs) == false))
+        val still = same && (unavailable || (looks != null && run.looked?.let(looks::differs) == false))
         if (whole != null && b != null && run?.pictured?.let(looks!!::differs) != false && chat(id)?.entry(e.id)?.tool?.pictures.orEmpty().size < PER_PROGRAM) give(id, desk, b, whole)
-        val errors = HandoffHint.nextErrors(run?.screenErrors ?: 0, desk.session.failed, desk.actedOnScreen, still)
-        store.change(id) { it.copy(read = now, looked = looks, screenSecure = secure, screenApp = topApp ?: it.screenApp, screenErrors = errors) }
+        store.change(id) {
+            val errors = HandoffHint.nextErrors(it.screenErrors, desk.actedOnScreen, still,
+                it.ownership == ScreenOwnership.Helm && it.screen == screen && topApp != null && topApp == it.screenApp)
+            it.copy(read = now, looked = looks, screenApp = topApp, screenErrors = errors)
+        }
         val popped = server.messages(screen).lines().filter { it.isNotBlank() }.joinToString("") { "\nA message popped up: $it" }
         if (printed(said, desk.saw, now)) return (said + popped).trim()
         desk.report.receipt(said, run?.read.orEmpty(), now, still, popped, desk.session.failed)?.let { shown ->
@@ -841,6 +888,10 @@ class Agent(private val app: Context) {
 
     /** One call from a chat's program (assets/prelude.js). */
     private suspend fun call(id: String, server: IHelmServer?, what: String, a: JSONObject): String {
+        return store.withHelm(id) { dispatch(id, server, what, a) }
+    }
+
+    private suspend fun dispatch(id: String, server: IHelmServer?, what: String, a: JSONObject): String {
         worker.check(id)
         disabled(id).firstOrNull { what in it.calls }?.let { return "error: the owner turned off ${it.label.lowercase()} for this chat" }
         if (what == "http" && a.has("saveTo")) {
@@ -866,10 +917,9 @@ class Agent(private val app: Context) {
             return ""
         }
         if (what in Tools.SCREEN_CALLS) {
-            waitWhileDriving(id)
-            worker.check(id)
             desk.usedScreen = true
             if (what in SCREEN_ACTIONS) desk.actedOnScreen = true
+            if (what == "open") desk.actedOnScreen = false
             if (what == "open" || what == "back" || what == "key" && a.optString("name") in setOf("back", "enter") ||
                 what == "act" && a.optString("action") == "enter") desk.report.full = true
             if (what !in setOf("nodes", "item", "again", "look", "ocr", "scale")) desk.saw = null
@@ -922,7 +972,11 @@ class Agent(private val app: Context) {
     }
 
     private suspend fun act(id: String, server: IHelmServer, desk: Desk, what: String, a: JSONObject): String {
-        fun ok(r: String) = if (r == "ok" || r == "opened") "" else r
+        fun ok(r: String) = when (r) {
+            "ok", "opened" -> ""
+            "uncertain" -> "error: input delivery uncertain. Check the result before acting again."
+            else -> r
+        }
         val budget = currentCoroutineContext()[ProgramBudget]
         fun output(command: String) = ParcelFileDescriptor.AutoCloseInputStream(server.shellStream(id, "(\n$command\n) 2>&1", budget?.limit(3_600_000) ?: 3_600_000)).use { String(it.readAllBytes()) }
         val path = a.optString("path")
@@ -986,9 +1040,8 @@ class Agent(private val app: Context) {
                     "key" -> ok(server.key(s, a.optString("name")))
                     "back" -> ok(server.key(s, "back"))
                     "ocr" -> {
-                        if (runCatching { server.isSecure(s) }.getOrDefault(false)) {
-                            store.change(id) { it.copy(screenSecure = true) }
-                            return "error: this app hides its screen from OCR (FLAG_SECURE); use ui.see() or ui.all() instead"
+                        if (server.availability(s) == PreviewAvailability.Unavailable) {
+                            return "error: preview unavailable for OCR; use ui.see() or ui.all() instead"
                         }
                         val b = server.picture(s, 10_000) ?: return "error: no picture yet"
                         val at = a.optJSONArray("at")
@@ -1001,9 +1054,8 @@ class Agent(private val app: Context) {
                     }
                     "look" -> {
                         delay(400)
-                        if (runCatching { server.isSecure(s) }.getOrDefault(false)) {
-                            store.change(id) { it.copy(screenSecure = true) }
-                            return "This app hides its screen from screenshots (FLAG_SECURE). Use ui.see() or ui.all() to read controls, and el.do('click') if ui.tap() doesn't respond."
+                        if (server.availability(s) == PreviewAvailability.Unavailable) {
+                            return "Preview unavailable. Use ui.see() or ui.all() to read controls, and el.do('click') if ui.tap() doesn't respond."
                         }
                         val at = a.optJSONArray("at")
                         if (at == null) {
@@ -1066,14 +1118,20 @@ class Agent(private val app: Context) {
     }
 
     private fun screen(id: String, server: IHelmServer): Int = store.run(id)?.screen ?: (stage ?: Shape.PHONE).let { shape ->
-        server.createScreen(shape.width, shape.height, Shape.DPI).also { s -> store.change(id) { it.copy(screen = s, shape = shape) } }
+        server.createScreen(shape.width, shape.height, Shape.DPI).also { s -> store.change(id) { it.copy(screen = s, shape = shape, preview = PreviewAvailability.Unknown, screenErrors = 0, screenApp = null) } }
     }
 
     /** After an answer the app went to the owner's recents. If this goes on from there, take it back as it was. */
     private fun existing(id: String, server: IHelmServer): Int? = store.run(id)?.screen ?: chat(id)?.lastApp?.takeIf { store.run(id)?.lookedForApp != true }?.let { last ->
         store.change(id) { it.copy(lookedForApp = true) }
-        val s = screen(id, server)
-        if (server.takeBack(s, last)) s else { server.releaseScreen(s); store.change(id) { it.copy(screen = null) }; null }
+        // Don't expose a tentative display to the owner until takeBack has succeeded.
+        val shape = stage ?: Shape.PHONE
+        val s = server.createScreen(shape.width, shape.height, Shape.DPI)
+        if (runCatching { server.takeBack(s, last) }.getOrDefault(false)) {
+            val preview = server.availability(s)
+            store.change(id) { it.copy(screen = s, shape = shape, preview = preview, screenErrors = 0, screenApp = last) }
+            s
+        } else { server.releaseScreen(s); null }
     }
 
     /** Opens an app, link, file, settings page or exact intent on the chat's screen. */
@@ -1120,7 +1178,12 @@ class Agent(private val app: Context) {
                 else -> args += listOf("--es", k, "$v")
             }
         }
-        val r = server.open(screen(id, server), args.toTypedArray(), pkg)
+        val display = screen(id, server)
+        store.change(id) { it.copy(preview = PreviewAvailability.Unknown, screenErrors = 0, screenApp = null) }
+        val r = server.open(display, args.toTypedArray(), pkg)
+        val preview = server.availability(display)
+        val top = runCatching { server.topApp(display) }.getOrNull()
+        store.change(id) { it.copy(preview = preview, screenApp = top) }
         if (r == "opened" && pkg != null) store.edit(id, save = false) { it.copy(lastApp = pkg) }
         return if (r == "opened") "" else r
     }
@@ -1303,9 +1366,13 @@ object Apps {
         }.filter { it.second > 0 }.sortedWith(compareBy({ -it.second }, { it.first.first.length })).map { it.first }
     }
 
-    fun label(ctx: Context, pkg: String): String = runCatching {
-        ctx.packageManager.getApplicationLabel(ctx.packageManager.getApplicationInfo(pkg, 0)).toString()
-    }.getOrDefault(pkg.substringAfterLast('.'))
+    private val labels = java.util.concurrent.ConcurrentHashMap<String, String>()
+
+    fun label(ctx: Context, pkg: String): String = labels.computeIfAbsent(pkg) {
+        runCatching {
+            ctx.packageManager.getApplicationLabel(ctx.packageManager.getApplicationInfo(pkg, 0)).toString()
+        }.getOrDefault(pkg.substringAfterLast('.'))
+    }
 
     fun has(ctx: Context, pkg: String) = ctx.packageManager.getLaunchIntentForPackage(pkg) != null
 

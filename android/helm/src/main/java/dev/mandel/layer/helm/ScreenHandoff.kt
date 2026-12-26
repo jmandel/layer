@@ -2,101 +2,96 @@ package dev.mandel.layer.helm
 
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.UUID
 
-/** Pure policy for suggesting an inline handoff to the owner's main display. */
+enum class PreviewAvailability { Unknown, Visible, Unavailable }
+
+sealed interface ScreenOwnership {
+    data object Helm : ScreenOwnership
+    data object OwnerPreview : ScreenOwnership
+    data object Stopped : ScreenOwnership
+    data object Finished : ScreenOwnership
+
+    sealed interface Transfer : ScreenOwnership {
+        val token: String
+        val pkg: String
+        val taskId: Int
+    }
+    data class OpeningOnPhone(override val token: String, override val pkg: String, override val taskId: Int = -1) : Transfer
+    data class OnPhone(override val token: String, override val taskId: Int, override val pkg: String) : Transfer
+    data class ReturningToHelm(override val token: String, override val taskId: Int, override val pkg: String, val reopen: Boolean = false) : Transfer
+    enum class Reason { Opening, Returning, Closed }
+    data class RecoveryRequired(override val token: String, override val taskId: Int, override val pkg: String, val reason: Reason) : Transfer
+
+    fun preview(active: Boolean): ScreenOwnership = when {
+        active && this == Helm -> OwnerPreview
+        !active && this == OwnerPreview -> Helm
+        else -> this
+    }
+
+    fun open(chat: String, screen: Int, app: String): OpeningOnPhone? =
+        if (this == Helm || this == OwnerPreview) OpeningOnPhone("$chat/$screen/${UUID.randomUUID()}", app) else null
+
+    fun requestReturn(expected: String): ReturningToHelm? =
+        if (this is OnPhone && token == expected) ReturningToHelm(token, taskId, pkg) else null
+}
+
+internal fun ScreenOwnership.RecoveryRequired.retry(): ScreenOwnership.Transfer = when (reason) {
+    ScreenOwnership.Reason.Opening -> ScreenOwnership.OpeningOnPhone(token, pkg, taskId)
+    else -> ScreenOwnership.ReturningToHelm(token, taskId, pkg, reason == ScreenOwnership.Reason.Closed)
+}
+
+/** Missing, malformed and mismatched receipts all keep the gate closed. */
+internal fun ScreenOwnership.Transfer.complete(receipt: JSONObject?): ScreenOwnership {
+    val task = receipt?.optInt("taskId", -1) ?: -1
+    val app = receipt?.optString("pkg").orEmpty()
+    val matches = task >= 0 && app.isNotBlank() && (taskId < 0 || task == taskId && app == pkg)
+    val visible = matches && receipt?.optBoolean("visible") == true
+    val status = receipt?.optString("status")
+    return when (this) {
+        is ScreenOwnership.OpeningOnPhone -> when {
+            matches && status == "closed" -> ScreenOwnership.RecoveryRequired(token, task, app, ScreenOwnership.Reason.Closed)
+            visible && status == "onPhone" -> ScreenOwnership.OnPhone("$token/$task", task, app)
+            else -> ScreenOwnership.RecoveryRequired(token, if (matches) task else taskId, if (matches) app else pkg, ScreenOwnership.Reason.Opening)
+        }
+        is ScreenOwnership.ReturningToHelm -> when {
+            visible && status == (if (reopen) "reopened" else "returned") -> ScreenOwnership.Helm
+            else -> ScreenOwnership.RecoveryRequired(token, taskId, pkg,
+                if (reopen || matches && status == "closed") ScreenOwnership.Reason.Closed else ScreenOwnership.Reason.Returning)
+        }
+        else -> this
+    }
+}
+
 internal object HandoffHint {
-    const val SECURE_ERROR_THRESHOLD = 2
-
-    fun nextErrors(prior: Int, failed: Boolean, acted: Boolean, unchanged: Boolean): Int = when {
-        failed || (acted && unchanged) -> prior + 1
-        !unchanged -> 0
+    fun nextErrors(prior: Int, acted: Boolean, unchanged: Boolean, sameApp: Boolean): Int = when {
+        !sameApp || !unchanged -> 0
+        acted -> prior + 1
         else -> prior
     }
-
-    fun shouldSuggest(secure: Boolean, errors: Int): Boolean = secure && errors >= SECURE_ERROR_THRESHOLD
+    fun shouldSuggest(preview: PreviewAvailability, errors: Int) =
+        preview == PreviewAvailability.Unavailable && errors >= 2
 }
 
-/** One visible Accessibility element projected onto the private-screen wireframe. */
-internal data class WireNode(
-    val ref: Int,
-    val left: Int,
-    val top: Int,
-    val right: Int,
-    val bottom: Int,
-    val label: String,
-    val control: Boolean,
-    val edit: Boolean,
-    val focused: Boolean,
-    val selected: Boolean,
-    val off: Boolean,
+internal data class SemanticControl(
+    val ref: Int, val label: String, val field: Boolean, val checked: Boolean?,
+    val enabled: Boolean, val focused: Boolean, val selected: Boolean,
 )
 
-/** Parses HelmServer.nodes() JSON into a clean, bounded list of on-screen controls and labels. */
-internal fun parseWireframe(nodesJson: String, width: Int, height: Int, maxNodes: Int = 120): List<WireNode> {
-    if (nodesJson.isBlank() || width <= 0 || height <= 0) return emptyList()
-    val arr = runCatching { JSONArray(nodesJson) }.getOrNull() ?: return emptyList()
-    val controls = ArrayList<WireNode>()
-    val texts = ArrayList<WireNode>()
-    val seen = HashSet<String>()
-    val fullArea = width.toLong() * height.toLong()
-
-    for (i in 0 until arr.length()) {
-        val o = arr.optJSONObject(i) ?: continue
-        if (o.optInt("place", 0) != 0) continue
-        val at = o.optJSONArray("at") ?: continue
-        if (at.length() < 4) continue
-        val l = at.optInt(0).coerceIn(0, width)
-        val t = at.optInt(1).coerceIn(0, height)
-        val r = at.optInt(2).coerceIn(0, width)
-        val b = at.optInt(3).coerceIn(0, height)
-        val w = r - l
-        val h = b - t
-        if (w < 8 || h < 8) continue
-
-        val edit = o.optBoolean("edit")
-        val checkable = o.has("checked")
-        val can = o.optBoolean("can")
-        val control = can || edit || checkable
-        val label = firstLabel(o)
-        if (label.isEmpty() && !edit) continue
-
-        // Skip full-screen layout wrappers that merely mirror a page title.
-        val area = w.toLong() * h.toLong()
-        if (area * 10 > fullArea * 7 && !edit) continue
-
-        val key = "${l / 12},${t / 12},${r / 12},${b / 12}:$label"
-        if (!seen.add(key)) continue
-
-        val node = WireNode(
-            ref = o.optInt("ref"),
-            left = l, top = t, right = r, bottom = b,
-            label = label.ifEmpty { if (edit) "Text field" else "" },
-            control = control,
-            edit = edit,
-            focused = o.optBoolean("focused"),
-            selected = o.optBoolean("selected"),
-            off = o.optBoolean("off"),
-        )
-        if (control) controls += node else texts += node
-    }
-
-    // Prioritize interactive controls, then fill remaining slots with headings/body text.
-    val out = ArrayList<WireNode>(minOf(maxNodes, controls.size + texts.size))
-    for (c in controls) {
-        if (out.size >= maxNodes) break
-        out += c
-    }
-    for (t in texts) {
-        if (out.size >= maxNodes) break
-        val insideControl = controls.any { c ->
-            t.left >= c.left - 4 && t.top >= c.top - 4 && t.right <= c.right + 4 && t.bottom <= c.bottom + 4 &&
-                c.label.contains(t.label, ignoreCase = true)
+internal fun semanticControls(json: String): List<SemanticControl> = buildList {
+    val nodes = JSONArray(json)
+    for (i in 0 until nodes.length()) {
+        val node = nodes.optJSONObject(i) ?: continue
+        if (node.optInt("place") != 0 || node.optInt("ref") <= 0) continue
+        val field = node.optBoolean("edit")
+        val checked = if (node.has("checked")) node.optBoolean("checked") else null
+        if (!field && checked == null && !node.optBoolean("can")) continue
+        val label = when {
+            node.optBoolean("password") -> "Password"
+            field -> node.optString("hint").ifBlank { "Text field" }
+            else -> node.optString("name").trim().takeIf { it.isNotBlank() } ?: continue
         }
-        if (!insideControl) out += t
+        add(SemanticControl(node.getInt("ref"), label, field, checked, !node.optBoolean("off"),
+            node.optBoolean("focused"), node.optBoolean("selected")))
     }
-    return out
 }
-
-private fun firstLabel(o: JSONObject): String = listOf("name", "text", "desc", "more", "hint")
-    .firstNotNullOfOrNull { k -> o.optString(k).replace(Regex("\\s+"), " ").trim().takeIf { it.isNotEmpty() } }
-    .orEmpty()

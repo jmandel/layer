@@ -15,7 +15,9 @@ import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateIntAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.ui.semantics.Role
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.Orientation
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -43,6 +45,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
@@ -51,7 +54,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -61,7 +63,6 @@ import androidx.compose.material3.TextFieldColors
 import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.style.TextAlign
-import androidx.compose.ui.unit.sp
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -172,132 +173,104 @@ fun LiveScreen(screen: Int, shape: Shape, modifier: Modifier = Modifier, onTouch
 fun DrivenScreen(
     screen: Int,
     shape: Shape,
-    modifier: Modifier = Modifier,
-    use: MutableLongState = remember(screen) { mutableLongStateOf(0L) },
-    secure: Boolean = false,
+    modifier: Modifier,
+    use: MutableLongState,
+    preview: PreviewAvailability,
 ) {
     val agent = LocalContext.current.agent
     var touchedAt by use
-    Box(modifier) {
-        LiveScreen(screen, shape, Modifier.fillMaxSize()) { e ->
-            if (e.actionMasked == MotionEvent.ACTION_DOWN) agent.setDriving(screen, true)
-            touchedAt = System.currentTimeMillis()
+    fun interact() {
+        agent.preview(screen, true)
+        touchedAt = System.currentTimeMillis()
+    }
+    when (preview) {
+        PreviewAvailability.Visible -> LiveScreen(screen, shape, modifier) { e ->
+            interact()
             runCatching { Phone.server.value?.touch(screen, e) }
         }
-        if (secure) {
-            WireframeOverlay(screen, shape, Modifier.fillMaxSize()) {
-                agent.setDriving(screen, true)
-                touchedAt = System.currentTimeMillis()
-            }
-        }
+        PreviewAvailability.Unknown -> Placeholder(modifier, preview)
+        PreviewAvailability.Unavailable -> SemanticControls(screen, modifier, ::interact)
     }
     LaunchedEffect(touchedAt) {
         if (touchedAt == 0L) return@LaunchedEffect
-        agent.setDriving(screen, true) // typing counts too
+        agent.preview(screen, true)
         delay(HAND_BACK_MS)
-        agent.setDriving(screen, false)
+        agent.preview(screen, false)
     }
-    DisposableEffect(screen) { onDispose { agent.setDriving(screen, false) } }
+    DisposableEffect(screen) { onDispose { agent.preview(screen, false) } }
 }
 
-/** Interactive Accessibility layout overlay shown when an app hides its pixels via FLAG_SECURE. */
 @Composable
-private fun WireframeOverlay(screen: Int, shape: Shape, modifier: Modifier = Modifier, onInteract: () -> Unit) {
-    var nodes by remember(screen) { mutableStateOf<List<WireNode>>(emptyList()) }
-    var refreshTick by remember(screen) { mutableIntStateOf(0) }
-    val scope = rememberCoroutineScope()
-
-    LaunchedEffect(screen, refreshTick) {
-        while (true) {
-            val parsed = withContext(Dispatchers.IO) {
-                runCatching {
-                    val s = Phone.server.value ?: return@runCatching emptyList()
-                    val json = ParcelFileDescriptor.AutoCloseInputStream(s.nodes(screen)).use { String(it.readAllBytes()) }
-                    parseWireframe(json, shape.width, shape.height)
-                }.getOrDefault(emptyList())
-            }
-            nodes = parsed
-            delay(1_200L)
+private fun Placeholder(modifier: Modifier, preview: PreviewAvailability) {
+    val colors = MaterialTheme.colorScheme
+    Column(modifier.background(colors.surfaceContainerLow), horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterVertically)) {
+        if (preview == PreviewAvailability.Unavailable) {
+            Icon(painterResource(LayerIcons.Lock), null, Modifier.size(24.dp), tint = colors.onSurfaceVariant)
         }
+        Text(if (preview == PreviewAvailability.Unavailable) "Preview unavailable" else "Loading preview…",
+            style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant, textAlign = TextAlign.Center)
     }
+}
 
-    BoxWithConstraints(modifier.background(Color(0xFF14161B))) {
-        val sx = constraints.maxWidth.toFloat() / shape.width.coerceAtLeast(1)
-        val sy = constraints.maxHeight.toFloat() / shape.height.coerceAtLeast(1)
-        val density = LocalDensity.current
-
-        for (n in nodes) {
-            val leftPx = (n.left * sx).roundToInt()
-            val topPx = (n.top * sy).roundToInt()
-            val wDp = with(density) { ((n.right - n.left) * sx).coerceAtLeast(18f).toDp() }
-            val hDp = with(density) { ((n.bottom - n.top) * sy).coerceAtLeast(16f).toDp() }
-            if (n.control) {
-                val border = when {
-                    n.focused || n.selected -> MaterialTheme.colorScheme.primary
-                    n.off -> Color(0x33FFFFFF)
-                    else -> Color(0x66A8B3CF)
-                }
-                Box(
-                    Modifier
-                        .offset { IntOffset(leftPx, topPx) }
-                        .size(wDp, hDp)
-                        .clip(RoundedCornerShape(6.dp))
-                        .background(if (n.edit) Color(0xFF1D2433) else Color(0xFF212633))
-                        .border(1.dp, border, RoundedCornerShape(6.dp))
-                        .clickable(enabled = !n.off) {
-                            onInteract()
-                            scope.launch(Dispatchers.IO) {
-                                val s = Phone.server.value ?: return@launch
-                                val r = runCatching { s.act(screen, n.ref, "click", "") }.getOrDefault("error")
-                                if (r.startsWith("error")) runCatching { s.act(screen, n.ref, "tap", "") }
-                                delay(250)
-                                refreshTick++
-                            }
-                        }
-                        .padding(horizontal = 4.dp, vertical = 2.dp),
-                    contentAlignment = Alignment.CenterStart,
-                ) {
-                    Text(
-                        n.label,
-                        color = if (n.off) Color(0x66FFFFFF) else Color(0xFFF2F5FA),
-                        fontSize = 10.sp,
-                        lineHeight = 12.sp,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-            } else {
-                Box(
-                    Modifier
-                        .offset { IntOffset(leftPx, topPx) }
-                        .size(wDp, hDp)
-                        .padding(horizontal = 2.dp),
-                    contentAlignment = Alignment.CenterStart,
-                ) {
-                    Text(
-                        n.label,
-                        color = Color(0xB8DDE3F0),
-                        fontSize = 10.sp,
-                        lineHeight = 12.sp,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
+@Composable
+private fun SemanticControls(screen: Int, modifier: Modifier, interact: () -> Unit) {
+    val agent = LocalContext.current.agent
+    var controls by remember(screen) { mutableStateOf(emptyList<SemanticControl>()) }
+    var refresh by remember(screen) { mutableIntStateOf(0) }
+    var busy by remember(screen) { mutableStateOf(true) }
+    var problem by remember(screen) { mutableStateOf<String?>(null) }
+    val scope = rememberCoroutineScope()
+    LaunchedEffect(screen, refresh) {
+        val result = withContext(Dispatchers.IO) {
+            runCatching {
+                val pipe = checkNotNull(Phone.server.value).nodes(screen)
+                ParcelFileDescriptor.AutoCloseInputStream(pipe).bufferedReader().use { semanticControls(it.readText()) }
             }
         }
-
-        Row(
-            Modifier
-                .align(Alignment.TopCenter)
-                .padding(top = 10.dp)
-                .clip(CircleShape)
-                .background(Color(0xD9242834))
-                .padding(horizontal = 12.dp, vertical = 5.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            Icon(painterResource(R.drawable.ic_helm_lock), null, Modifier.size(14.dp), tint = Color(0xFFDDE3F0))
-            Text("Private screen · showing layout", style = MaterialTheme.typography.labelSmall, color = Color(0xFFDDE3F0))
+        controls = result.getOrDefault(emptyList())
+        if (result.isFailure) problem = "Couldn’t read controls. Try refreshing."
+        busy = false
+    }
+    Column(modifier.background(MaterialTheme.colorScheme.surfaceContainerLow).padding(horizontal = 12.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("Controls", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+            LayerIconButton(LayerIcons.Refresh, "Refresh controls", onClick = {
+                if (!busy) { busy = true; problem = null; refresh++ }
+            })
+        }
+        if (busy) LinearProgressIndicator(Modifier.fillMaxWidth().height(2.dp)) else Spacer(Modifier.height(2.dp))
+        problem?.let { Text(it, style = MaterialTheme.typography.bodyMedium) }
+        if (!busy && controls.isEmpty() && problem == null) Text("No controls available. Open on phone to continue.")
+        LazyColumn(Modifier.weight(1f)) {
+            items(controls.size) { index ->
+                val item = controls[index]
+                val state = listOfNotNull(
+                    if (item.field) "Text field" else null,
+                    item.checked?.let { if (it) "Checked" else "Unchecked" },
+                    if (item.focused) "Focused" else null,
+                    if (item.selected) "Selected" else null,
+                    if (!item.enabled) "Disabled" else null,
+                ).filter { it != item.label }.joinToString(" · ")
+                Column(Modifier.fillMaxWidth().clickable(enabled = item.enabled && !busy, role = Role.Button) {
+                    interact()
+                    busy = true
+                    problem = null
+                    scope.launch {
+                        val accepted = withContext(Dispatchers.IO) {
+                            var ok = false
+                            runCatching { agent.ownerInput(screen) { ok = it.act(screen, item.ref, "click", "") == "ok" } }
+                            ok
+                        }
+                        if (!accepted) problem = "Couldn’t activate this control."
+                        refresh++
+                    }
+                }.heightIn(min = 48.dp).padding(vertical = 8.dp), verticalArrangement = Arrangement.Center) {
+                    Text(item.label, style = MaterialTheme.typography.bodyLarge,
+                        color = if (item.enabled) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant)
+                    if (state.isNotEmpty()) Text(state, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
         }
     }
 }
@@ -312,15 +285,19 @@ private const val HAND_BACK_MS = 6_000L
  */
 @Composable
 fun FieldBox(screen: Int, use: MutableLongState, modifier: Modifier = Modifier, colors: TextFieldColors = TextFieldDefaults.colors(), onField: ((Boolean, android.graphics.Rect?) -> Unit)? = null) {
+    val agent = LocalContext.current.agent
     var text by remember(screen) { mutableStateOf<TextFieldValue?>(null) }
     var typedAt by remember(screen) { mutableLongStateOf(0L) }
     val focus = remember { FocusRequester() }
     // One at a time, newest last, so the field always ends up with what's in the box.
     val puts = remember(screen) { Channel<Pair<String, Boolean>>(Channel.CONFLATED) }
     LaunchedEffect(screen) {
-        withContext(Dispatchers.IO) { for ((t, enter) in puts) runCatching { Phone.server.value?.type(screen, t, enter) } }
+        withContext(Dispatchers.IO) { for ((t, enter) in puts) runCatching { agent.ownerInput(screen) { it.type(screen, t, enter) } } }
     }
-    fun put(t: String, enter: Boolean) = puts.trySend(t to enter)
+    fun put(t: String, enter: Boolean) {
+        agent.preview(screen, true)
+        puts.trySend(t to enter)
+    }
     // Each touch may have moved the cursor into a field, or out of one.
     LaunchedEffect(use.longValue) {
         if (use.longValue == 0L || use.longValue == typedAt) return@LaunchedEffect
@@ -356,9 +333,7 @@ fun Miniature(
     screen: Int,
     shape: Shape,
     modifier: Modifier = Modifier,
-    secure: Boolean = false,
-    appLabel: String? = null,
-    compact: Boolean = false,
+    preview: PreviewAvailability,
     onOpen: (Rect) -> Unit,
 ) {
     var at by remember { mutableStateOf(Rect.Zero) }
@@ -368,54 +343,8 @@ fun Miniature(
         shape = RoundedCornerShape(12.dp),
         color = MaterialTheme.colorScheme.surfaceContainerHighest,
     ) {
-        Box(Modifier.fillMaxSize()) {
-            LiveScreen(screen, shape, Modifier.fillMaxSize())
-            if (secure) {
-                Column(
-                    Modifier
-                        .fillMaxSize()
-                        .background(Color(0xFF1A1C22))
-                        .padding(if (compact) 6.dp else 12.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.Center,
-                ) {
-                    Icon(
-                        painterResource(R.drawable.ic_helm_lock),
-                        contentDescription = "Screen hidden by app",
-                        modifier = Modifier.size(if (compact) 18.dp else 24.dp),
-                        tint = Color(0xFFBDC6D9),
-                    )
-                    Spacer(Modifier.height(if (compact) 4.dp else 8.dp))
-                    Text(
-                        if (compact) "Hidden" else "Screen hidden",
-                        style = if (compact) MaterialTheme.typography.labelSmall else MaterialTheme.typography.labelLarge,
-                        color = Color(0xFFEAEEF7),
-                        textAlign = TextAlign.Center,
-                        maxLines = 2,
-                    )
-                    if (!compact) {
-                        if (!appLabel.isNullOrBlank()) {
-                            Spacer(Modifier.height(2.dp))
-                            Text(
-                                appLabel,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = Color(0xFFA0A9BC),
-                                textAlign = TextAlign.Center,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                        Spacer(Modifier.height(6.dp))
-                        Text(
-                            "Tap for layout",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = Color(0xFF8C97AD),
-                            textAlign = TextAlign.Center,
-                        )
-                    }
-                }
-            }
-        }
+        if (preview == PreviewAvailability.Visible) LiveScreen(screen, shape, Modifier.fillMaxSize())
+        else Placeholder(Modifier.fillMaxSize(), preview)
     }
 }
 
@@ -462,6 +391,21 @@ private val BESIDE = 200.dp
 fun Expanded(run: Run, from: Rect, onClosed: () -> Unit) {
     val screen = run.screen ?: return
     val agent = LocalContext.current.agent
+    if (run.preview != PreviewAvailability.Visible) {
+        BackHandler { onClosed() }
+        val use = remember(screen) { mutableLongStateOf(0L) }
+        Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+            Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
+                DrivenScreen(screen, run.shape, Modifier.fillMaxWidth().weight(1f), use, run.preview)
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceEvenly) {
+                    OpenOnPhone(run)
+                    LayerIconButton(R.drawable.ic_helm_stop, "Stop", onClick = { agent.stop(run.chatId) })
+                    LayerIconButton(R.drawable.ic_helm_down, "Shrink", onClick = onClosed)
+                }
+            }
+        }
+        return
+    }
     val clock = rememberClock()
     val open = remember(screen) { Animatable(0f) }
     val scope = rememberCoroutineScope()
@@ -519,7 +463,7 @@ fun Expanded(run: Run, from: Rect, onClosed: () -> Unit) {
                     } else alpha = k
                 },
             use,
-            secure = run.screenSecure,
+            preview = run.preview,
         )
 
         val pull = with(density) { PULL.toPx() }
@@ -536,20 +480,6 @@ fun Expanded(run: Run, from: Rect, onClosed: () -> Unit) {
                 .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal)).padding(horizontal = 8.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            if (run.screenSecure || HandoffHint.shouldSuggest(run.screenSecure, run.screenErrors)) {
-                FilledTonalButton(
-                    onClick = {
-                        clock(true)
-                        agent.handoffToOwner(run.chatId)
-                        onClosed()
-                    },
-                    modifier = Modifier.align(if (beside) Alignment.End else Alignment.Start).graphicsLayer { alpha = open.value },
-                ) {
-                    Icon(painterResource(R.drawable.ic_helm_open_phone), null, Modifier.size(18.dp))
-                    Spacer(Modifier.width(8.dp))
-                    Text("Open on phone")
-                }
-            }
             Row(
                 // Over the picture they keep to the start, since a round button of the app's own is at the end.
                 Modifier.align(if (beside) Alignment.End else Alignment.Start)
@@ -571,7 +501,7 @@ fun Expanded(run: Run, from: Rect, onClosed: () -> Unit) {
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    if (run.driving) "You have it. Helm waits." else run.status, Modifier.weight(1f, fill = false),
+                    run.ownerStatus, Modifier.weight(1f, fill = false),
                     style = MaterialTheme.typography.bodyMedium, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis,
                 )
                 LayerIconButton(

@@ -73,12 +73,11 @@ interface IHelmServer {
     String setText(int screen, int ref, String text, String mode);
     String paste(int screen, String text, @nullable String html);
 
-    /** Whether the screen's pixels are hidden by the app (e.g. FLAG_SECURE). */
-    boolean isSecure(int screen);
-    /** Package of the foreground app on this screen, or null. */
+    /** Unknown until drawn, then Visible or Unavailable. */
+    String previewAvailability(int screen);
     @nullable String topApp(int screen);
-    /** Moves the screen's foreground app onto the owner's main display and pauses watching it. Returns the package name, or "error: ...". */
+    /** Receipts contain status, taskId, pkg and visible. */
     String handoffToOwner(int screen);
-    /** Moves a handed-off app back from the owner's display onto this hidden screen. */
-    boolean reclaimFromOwner(int screen);
+    String reclaimFromOwner(int screen, int expectedTaskId);
+    String reopen(int screen, int closedTaskId);
 }

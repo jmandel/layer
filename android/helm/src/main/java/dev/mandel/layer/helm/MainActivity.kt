@@ -203,6 +203,17 @@ class MainActivity : HelmActivity() {
     }
 
     private fun take(i: Intent) {
+        if (i.getBooleanExtra("reclaim", false)) {
+            i.removeExtra("reclaim")
+            if (i.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0) return
+            val id = i.getStringExtra("chatId") ?: return
+            val token = i.getStringExtra("handoffToken") ?: return
+            if (agent.runs.value[id]?.ownership?.requestReturn(token) == null) return
+            agent.reclaimFromOwner(id, token)
+            scheduled = null
+            show(id)
+            return
+        }
         i.getStringExtra(RunService.JOB)?.let { show(null); scheduled = it }
         i.getStringExtra(CHAT)?.let { scheduled = null; show(it) }
         if (i.hasExtra("screen")) Phone.openedByOwner.value = i.getIntExtra("screen", -1)

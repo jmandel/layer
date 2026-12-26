@@ -56,7 +56,7 @@ import java.util.concurrent.TimeUnit;
  */
 @SuppressLint({"PrivateApi", "SoonBlockedPrivateApi", "BlockedPrivateApi"})
 public final class HelmServer extends IHelmServer.Stub {
-    public static final int VERSION = 21;
+    public static final int VERSION = 22;
     public static final int PORT = 28417;
     static final String PKG = "dev.mandel.layer.helm";
     static final String AUTHORITY = PKG + ".server";
@@ -96,10 +96,8 @@ public final class HelmServer extends IHelmServer.Stub {
         long lastFrameAt;
         volatile Reading reading = new Reading(List.of());
         final List<Integer> taskIds = new ArrayList<>();
-        /** True while the owner explicitly took this screen's app onto the main display. */
-        volatile boolean handedOff;
-        volatile int handedOffTaskId = -1;
-        volatile String handedOffPkg;
+        volatile Transfer transfer;
+        volatile String preview = "Unknown";
         /** Elements scripts were given, by ref. Refs aren't reused, so an old one can't mean something else. */
         private final java.util.LinkedHashMap<Integer, AccessibilityNodeInfo> kept = new java.util.LinkedHashMap<>();
         private int refs;
@@ -247,6 +245,12 @@ public final class HelmServer extends IHelmServer.Stub {
                     if (s.last != null) s.last.close();
                     s.last = i;
                     s.lastFrameAt = SystemClock.uptimeMillis();
+                    String preview = hasPixels(i, width, height) ? "Visible" : "Unavailable";
+                    if (!preview.equals(s.preview)) {
+                        s.preview = preview;
+                        IHelmListener l = listener;
+                        if (l != null) try { l.onPreview(s.id, preview); } catch (android.os.RemoteException ignored) {}
+                    }
                 }
             }, frames);
             try {
@@ -267,13 +271,15 @@ public final class HelmServer extends IHelmServer.Stub {
     }
 
     @Override public void releaseScreen(int id) {
-        checkCaller();
-        Screen s;
-        synchronized (screens) {
-            s = screens.get(id);
-            screens.remove(id);
+        synchronized (ownership) {
+            checkCaller();
+            Screen s;
+            synchronized (screens) {
+                s = screens.get(id);
+                screens.remove(id);
+            }
+            if (s != null) close(s);
         }
-        if (s != null) close(s);
     }
 
     private void close(Screen s) {
@@ -292,16 +298,18 @@ public final class HelmServer extends IHelmServer.Stub {
     }
 
     private void releaseAll() {
-        List<Screen> all = new ArrayList<>();
-        synchronized (screens) {
-            for (int i = 0; i < screens.size(); i++) all.add(screens.valueAt(i));
-            screens.clear();
+        synchronized (ownership) {
+            List<Screen> all = new ArrayList<>();
+            synchronized (screens) {
+                for (int i = 0; i < screens.size(); i++) all.add(screens.valueAt(i));
+                screens.clear();
+            }
+            synchronized (mirrors) {
+                for (int i = 0; i < mirrors.size(); i++) mirrors.valueAt(i).release();
+                mirrors.clear();
+            }
+            for (Screen s : all) close(s);
         }
-        synchronized (mirrors) {
-            for (int i = 0; i < mirrors.size(); i++) mirrors.valueAt(i).release();
-            mirrors.clear();
-        }
-        for (Screen s : all) close(s);
     }
 
     @Override public int mirror(int id, Surface surface, int width, int height) {
@@ -337,8 +345,10 @@ public final class HelmServer extends IHelmServer.Stub {
         Screen s = screen(id);
         long me = Binder.clearCallingIdentity();
         try {
+            s.reading = new Reading(List.of());
             for (String x : intent) if (x.startsWith("--display") || x.equals("--user")) return "error: " + x + " isn't allowed";
             if (PKG.equals(pkg)) return "error: that's Helm itself";
+            if (pkg != null && reserved(pkg)) return "error: the owner has that app on the phone";
             if (pkg != null && pkg.equals(ownerApp())) return "error: the owner is using that app right now; do something else or ask";
             List<String> cmd = new ArrayList<>(List.of("am", "start", "-W", "--display", "" + id));
             cmd.addAll(List.of(intent));
@@ -369,7 +379,10 @@ public final class HelmServer extends IHelmServer.Stub {
                 android.content.ComponentName base = (android.content.ComponentName) field(t, "baseActivity");
                 if (base == null || !pkg.equals(base.getPackageName()) || (Boolean) field(t, "visible")) continue;
                 int task = (Integer) field(t, "taskId");
-                tasks.getClass().getMethod("moveRootTaskToDisplay", int.class, int.class).invoke(tasks, task, id);
+                synchronized (ownership) {
+                    if (reserved(pkg) || location(task) != 0) return false;
+                    tasks.getClass().getMethod("moveRootTaskToDisplay", int.class, int.class).invoke(tasks, task, id);
+                }
                 synchronized (s.taskIds) { s.taskIds.add(task); }
                 drawn(s);
                 SystemClock.sleep(1000); // its first picture is blank
@@ -405,7 +418,6 @@ public final class HelmServer extends IHelmServer.Stub {
         }
     }
 
-    /** Waits for something to be drawn on a screen that's just been given an app. */
     /**
      * Makes sure an app just started is on this screen. One that was open before
      * can stay on the display it was on, even one that's closing; then it's
@@ -424,7 +436,12 @@ public final class HelmServer extends IHelmServer.Stub {
                 if (on == 0 && (Boolean) field(t, "visible")) return "the owner is using that app right now; do something else or ask";
                 synchronized (screens) { if (on != s.id && screens.get(on) != null) return "another of your chats is using that app; wait, or do something else first"; }
                 System.err.println("bringing over " + pkg + " from display " + on);
-                tasks.getClass().getMethod("moveRootTaskToDisplay", int.class, int.class).invoke(tasks, (Integer) field(t, "taskId"), s.id);
+                synchronized (ownership) {
+                    if (reserved(pkg)) return "the owner has that app on the phone";
+                    int task = (Integer) field(t, "taskId");
+                    if (location(task) != on) continue;
+                    tasks.getClass().getMethod("moveRootTaskToDisplay", int.class, int.class).invoke(tasks, task, s.id);
+                }
                 break;
             }
             SystemClock.sleep(200);
@@ -469,31 +486,34 @@ public final class HelmServer extends IHelmServer.Stub {
     private void watchOwner() {
         while (true) {
             SystemClock.sleep(400);
-            List<Screen> all = new ArrayList<>();
-            synchronized (screens) { for (int i = 0; i < screens.size(); i++) all.add(screens.valueAt(i)); }
-            if (all.isEmpty()) continue;
-            if (SystemClock.uptimeMillis() - keptAwakeAt > 4_000) {
-                keptAwakeAt = SystemClock.uptimeMillis();
-                for (Screen s : all) keepAwake(s.id);
-            }
-            try {
-                for (Screen s : all) if (!s.handedOff) trackTasks(s);
-                for (Object t : rootTasks(0)) {
-                    if (!(Boolean) field(t, "visible")) continue;
-                    int task = (Integer) field(t, "taskId");
-                    for (Screen s : all) {
-                        if (s.handedOff) continue;
-                        boolean ours;
-                        synchronized (s.taskIds) { ours = s.taskIds.contains(task); }
-                        if (!ours) continue;
-                        tasks.getClass().getMethod("moveRootTaskToDisplay", int.class, int.class).invoke(tasks, task, s.id);
-                        exec(List.of("am", "start", "-n", PKG + "/.MainActivity", "--ei", "screen", "" + s.id), null, 5000);
-                        IHelmListener l = listener;
-                        if (l != null) l.onOpenedByOwner(s.id);
-                    }
+            synchronized (ownership) {
+                List<Screen> all = new ArrayList<>();
+                synchronized (screens) { for (int i = 0; i < screens.size(); i++) all.add(screens.valueAt(i)); }
+                if (all.isEmpty()) continue;
+                if (SystemClock.uptimeMillis() - keptAwakeAt > 4_000) {
+                    keptAwakeAt = SystemClock.uptimeMillis();
+                    for (Screen s : all) keepAwake(s.id);
                 }
-            } catch (Exception e) {
-                System.err.println("watch: " + e);
+                try {
+                    for (Screen s : all) if (s.transfer == null) trackTasks(s);
+                    for (Object t : rootTasks(0)) {
+                        if (!(Boolean) field(t, "visible")) continue;
+                        int task = (Integer) field(t, "taskId");
+                        if (all.stream().anyMatch(s -> s.transfer != null && s.transfer.task == task)) continue;
+                        for (Screen s : all) {
+                            if (s.transfer != null) continue;
+                            boolean ours;
+                            synchronized (s.taskIds) { ours = s.taskIds.contains(task); }
+                            if (!ours) continue;
+                            tasks.getClass().getMethod("moveRootTaskToDisplay", int.class, int.class).invoke(tasks, task, s.id);
+                            exec(List.of("am", "start", "-n", PKG + "/.MainActivity", "--ei", "screen", "" + s.id), null, 5000);
+                            IHelmListener l = listener;
+                            if (l != null) l.onOpenedByOwner(s.id);
+                        }
+                    }
+                } catch (Exception e) {
+                    System.err.println("watch: " + e);
+                }
             }
         }
     }
@@ -630,35 +650,28 @@ public final class HelmServer extends IHelmServer.Stub {
     /** Whether nothing in the last reading was in words. */
     @Override public boolean wordless(int id) { return screen(id).reading.getWordless(); }
 
-    private boolean isBlackFrame(Screen s) {
-        synchronized (s) {
-            if (s.last == null) return false;
+    /** Short-circuit on the first nonblack sample. Never consult a previous app's reading. */
+    private static boolean hasPixels(Image image, int width, int height) {
+        Image.Plane plane = image.getPlanes()[0];
+        java.nio.ByteBuffer pixels = plane.getBuffer();
+        for (int y = 0; y < 96; y++) {
+            int row = (2 * y + 1) * height / 192 * plane.getRowStride();
+            for (int x = 0; x < 64; x++) {
+                int at = row + (2 * x + 1) * width / 128 * plane.getPixelStride();
+                if (pixels.get(at) != 0 || pixels.get(at + 1) != 0 || pixels.get(at + 2) != 0) return true;
+            }
         }
-        try {
-            return light(s, new Rect(0, 0, s.width, s.height)).isBlack();
-        } catch (Exception e) {
-            return false;
-        }
+        return false;
     }
 
-    @Override public boolean isSecure(int id) {
-        Screen s = screen(id);
-        long me = Binder.clearCallingIdentity();
-        try {
-            if (!isBlackFrame(s)) return false;
-            return !s.reading.getEmpty() || !new Reading(elements(id)).getEmpty();
-        } catch (Exception e) {
-            return false;
-        } finally {
-            Binder.restoreCallingIdentity(me);
-        }
-    }
+    @Override public String previewAvailability(int id) { return screen(id).preview; }
 
     @Override public String topApp(int id) {
         Screen s = screen(id);
         long me = Binder.clearCallingIdentity();
         try {
-            if (s.handedOff && s.handedOffPkg != null) return s.handedOffPkg;
+            Transfer held = s.transfer;
+            if (held != null) return held.pkg;
             String fallback = null;
             for (Object t : rootTasks(id)) {
                 android.content.ComponentName c = (android.content.ComponentName) field(t, "topActivity");
@@ -675,84 +688,138 @@ public final class HelmServer extends IHelmServer.Stub {
         }
     }
 
-    @Override public String handoffToOwner(int id) {
-        Screen s = screen(id);
-        long me = Binder.clearCallingIdentity();
-        try {
-            Object chosen = null;
-            for (Object t : rootTasks(id)) {
-                if (chosen == null || (Boolean) field(t, "visible")) {
-                    chosen = t;
-                    if ((Boolean) field(t, "visible")) break;
-                }
-            }
-            if (chosen == null) return "error: no app is open on this screen";
-            int taskId = (Integer) field(chosen, "taskId");
-            android.content.ComponentName c = (android.content.ComponentName) field(chosen, "topActivity");
-            if (c == null) c = (android.content.ComponentName) field(chosen, "baseActivity");
-            String pkg = c != null ? c.getPackageName() : null;
-            s.handedOff = true;
-            s.handedOffTaskId = taskId;
-            s.handedOffPkg = pkg;
-            try {
-                tasks.getClass().getMethod("moveRootTaskToDisplay", int.class, int.class).invoke(tasks, taskId, 0);
-                // Ensure the handed-off task surfaces above Helm on display 0.
-                try {
-                    tasks.getClass().getMethod("setFocusedRootTask", int.class).invoke(tasks, taskId);
-                } catch (Exception ignored) {}
-                return pkg != null ? pkg : "ok";
-            } catch (Exception e) {
-                s.handedOff = false;
-                s.handedOffTaskId = -1;
-                s.handedOffPkg = null;
-                return "error: " + e.getMessage();
-            }
-        } catch (Exception e) {
-            return "error: " + e.getMessage();
-        } finally {
-            Binder.restoreCallingIdentity(me);
+    private final Object ownership = new Object();
+
+    private static final class Transfer {
+        final int task;
+        final String pkg;
+
+        Transfer(int task, String pkg) { this.task = task; this.pkg = pkg; }
+
+        String receipt(String status, boolean visible) {
+            return "{\"taskId\":" + task + ",\"pkg\":" + org.json.JSONObject.quote(pkg)
+                + ",\"status\":\"" + status + "\",\"visible\":" + visible + "}";
         }
     }
 
-    @Override public boolean reclaimFromOwner(int id) {
-        Screen s = screen(id);
-        long me = Binder.clearCallingIdentity();
-        int targetTask = s.handedOffTaskId;
-        String targetPkg = s.handedOffPkg;
-        try {
-            int found = -1;
-            for (Object t : rootTasks(0)) {
-                int task = (Integer) field(t, "taskId");
-                if (task == targetTask) { found = task; break; }
+    /** An unrelated run must not pick up an owner's background window via takeBack or arrived. */
+    private boolean reserved(String pkg) {
+        synchronized (screens) {
+            for (int i = 0; i < screens.size(); i++) {
+                Transfer held = screens.valueAt(i).transfer;
+                if (held != null && held.pkg.equals(pkg)) return true;
             }
-            if (found < 0 && targetPkg != null) {
-                for (Object t : rootTasks(0)) {
-                    android.content.ComponentName base = (android.content.ComponentName) field(t, "baseActivity");
-                    android.content.ComponentName top = (android.content.ComponentName) field(t, "topActivity");
-                    String pkg = top != null ? top.getPackageName() : base != null ? base.getPackageName() : null;
-                    if (targetPkg.equals(pkg)) { found = (Integer) field(t, "taskId"); break; }
+            return false;
+        }
+    }
+
+    private int location(int task) throws Exception {
+        for (Object t : (List<?>) tasks.getClass().getMethod("getAllRootTaskInfos").invoke(tasks)) {
+            if ((Integer) field(t, "taskId") == task) return (Integer) field(t, "displayId");
+        }
+        return -1;
+    }
+
+    private boolean inFront(int display, int task) throws Exception {
+        if (display == 0) {
+            Object focused = tasks.getClass().getMethod("getFocusedRootTaskInfo").invoke(tasks);
+            return focused != null && (Integer) field(focused, "taskId") == task
+                && (Integer) field(focused, "displayId") == 0 && (Boolean) field(focused, "visible")
+                && field(focused, "topActivity") != null;
+        }
+        for (Object t : rootTasks(display)) {
+            if ((Boolean) field(t, "visible") && field(t, "topActivity") != null)
+                return (Integer) field(t, "displayId") == display && (Integer) field(t, "taskId") == task;
+        }
+        return false;
+    }
+
+    private boolean move(int task, int from, int to) throws Exception {
+        int on = location(task);
+        if (on == from) tasks.getClass().getMethod("moveRootTaskToDisplay", int.class, int.class).invoke(tasks, task, to);
+        else if (on != to) return false;
+        if (to == 0) tasks.getClass().getMethod("setFocusedRootTask", int.class).invoke(tasks, task);
+        for (int i = 0; i < 20; i++) {
+            if (inFront(to, task)) return true;
+            SystemClock.sleep(75);
+        }
+        return false;
+    }
+
+    @Override public String handoffToOwner(int id) {
+        synchronized (ownership) {
+            Screen s = screen(id);
+            long me = Binder.clearCallingIdentity();
+            try {
+                if (s.transfer == null) {
+                    for (Object t : rootTasks(id)) {
+                        android.content.ComponentName top = (android.content.ComponentName) field(t, "topActivity");
+                        if (top == null || !(Boolean) field(t, "visible")) continue;
+                        s.transfer = new Transfer((Integer) field(t, "taskId"), top.getPackageName());
+                        s.reading = new Reading(List.of());
+                        break;
+                    }
                 }
+                if (s.transfer != null) {
+                    if (move(s.transfer.task, id, 0)) return s.transfer.receipt("onPhone", true);
+                    if (location(s.transfer.task) == -1) return s.transfer.receipt("closed", false);
+                }
+            } catch (Exception e) {
+                System.err.println("handoff: " + e);
+            } finally {
+                Binder.restoreCallingIdentity(me);
             }
-            if (found >= 0) {
-                tasks.getClass().getMethod("moveRootTaskToDisplay", int.class, int.class).invoke(tasks, found, id);
-                synchronized (s.taskIds) { if (!s.taskIds.contains(found)) s.taskIds.add(found); }
-                s.handedOff = false;
-                s.handedOffTaskId = -1;
-                s.handedOffPkg = null;
-                drawn(s);
-                SystemClock.sleep(500);
-                settle(s, 1500);
-                return true;
+            return (s.transfer == null ? new Transfer(-1, "") : s.transfer).receipt("failed", false);
+        }
+    }
+
+    @Override public String reclaimFromOwner(int id, int expectedTaskId) {
+        return restore(id, expectedTaskId, false);
+    }
+
+    @Override public String reopen(int id, int closedTaskId) {
+        return restore(id, closedTaskId, true);
+    }
+
+    private String restore(int id, int expected, boolean reopen) {
+        synchronized (ownership) {
+            Screen s = screen(id);
+            Transfer held = s.transfer;
+            if (held == null || held.task != expected) return new Transfer(-1, "").receipt("mismatch", false);
+            long me = Binder.clearCallingIdentity();
+            try {
+                if (location(expected) == -1) {
+                    if (!reopen) return held.receipt("closed", false);
+                    // Explicit fresh launch only. Never run arrived()'s package-based task search.
+                    List<Integer> existing = new ArrayList<>();
+                    for (Object t : (List<?>) tasks.getClass().getMethod("getAllRootTaskInfos").invoke(tasks)) {
+                        existing.add((Integer) field(t, "taskId"));
+                        // A singleTask launcher can reuse even a background window despite MULTIPLE_TASK.
+                        android.content.ComponentName base = (android.content.ComponentName) field(t, "baseActivity");
+                        if (base != null && held.pkg.equals(base.getPackageName())) return held.receipt("conflict", false);
+                    }
+                    exec(List.of("am", "start", "-W", "--display", "" + id, "-f", "0x18000000",
+                        "-a", "android.intent.action.MAIN", "-c", "android.intent.category.LAUNCHER", "-p", held.pkg), null, 15000);
+                    for (Object t : rootTasks(id)) {
+                        int fresh = (Integer) field(t, "taskId");
+                        android.content.ComponentName top = (android.content.ComponentName) field(t, "topActivity");
+                        if (!existing.contains(fresh) && top != null && held.pkg.equals(top.getPackageName()) && inFront(id, fresh)) {
+                            trackTasks(s);
+                            s.transfer = null;
+                            return held.receipt("reopened", true);
+                        }
+                    }
+                } else if (!reopen && move(expected, 0, id)) {
+                    trackTasks(s);
+                    s.transfer = null;
+                    return held.receipt("returned", true);
+                }
+            } catch (Exception e) {
+                System.err.println("restore: " + e);
+            } finally {
+                Binder.restoreCallingIdentity(me);
             }
-            return false;
-        } catch (Exception e) {
-            System.err.println("reclaim: " + e);
-            return false;
-        } finally {
-            s.handedOff = false;
-            s.handedOffTaskId = -1;
-            s.handedOffPkg = null;
-            Binder.restoreCallingIdentity(me);
+            return held.receipt("failed", false);
         }
     }
 
@@ -843,7 +910,7 @@ public final class HelmServer extends IHelmServer.Stub {
         }
     }
 
-    private boolean touch(Screen s, AccessibilityNodeInfo n, long ms) throws Exception {
+    private Delivery touch(Screen s, AccessibilityNodeInfo n, long ms) throws Exception {
         Rect r = steady(s, n);
         return gesture(s.id, r.exactCenterX(), r.exactCenterY(), r.exactCenterX(), r.exactCenterY(), ms);
     }
@@ -852,13 +919,14 @@ public final class HelmServer extends IHelmServer.Stub {
     private static boolean accessibilityClick(AccessibilityNodeInfo n, boolean hold) {
         int action = hold ? AccessibilityNodeInfo.ACTION_LONG_CLICK : AccessibilityNodeInfo.ACTION_CLICK;
         AccessibilityNodeInfo cur = n;
-        for (int depth = 0; depth < 6 && cur != null; depth++) {
-            if (!cur.refresh()) return false;
+        for (int depth = 0; depth < 2 && cur != null; depth++) {
+            if (!cur.refresh() || !cur.isEnabled() || !cur.isVisibleToUser()) return false;
+            if (depth > 0 && (cur.isScrollable() || cur.getChildCount() != 1 || cur.getWindowId() != n.getWindowId())) return false;
             boolean listed = false;
             for (AccessibilityNodeInfo.AccessibilityAction a : cur.getActionList()) {
                 if (a.getId() == action) { listed = true; break; }
             }
-            if ((listed || (hold ? cur.isLongClickable() : cur.isClickable())) && cur.performAction(action)) return true;
+            if (listed || (hold ? cur.isLongClickable() : cur.isClickable())) return cur.performAction(action);
             cur = cur.getParent();
         }
         return false;
@@ -869,7 +937,9 @@ public final class HelmServer extends IHelmServer.Stub {
         return (Boolean) inject.invoke(input, e, mode);
     }
 
-    private boolean gesture(int display, float x1, float y1, float x2, float y2, long ms) throws Exception {
+    private enum Delivery { REJECTED, ACCEPTED, UNCERTAIN }
+
+    private Delivery gesture(int display, float x1, float y1, float x2, float y2, long ms) throws Exception {
         long down = SystemClock.uptimeMillis();
         int steps = (int) Math.max(1, ms / 12);
         boolean ok = true;
@@ -878,12 +948,27 @@ public final class HelmServer extends IHelmServer.Stub {
             int action = i == 0 ? MotionEvent.ACTION_DOWN : i > steps ? MotionEvent.ACTION_UP : MotionEvent.ACTION_MOVE;
             MotionEvent e = MotionEvent.obtain(down, SystemClock.uptimeMillis(), action, x1 + (x2 - x1) * k, y1 + (y2 - y1) * k, 0);
             e.setSource(InputDevice.SOURCE_TOUCHSCREEN);
-            boolean sent = send(display, e, i > steps ? 2 : 0);
-            if (i == 0 || i > steps) ok &= sent;
-            e.recycle();
+            try {
+                // Async DOWN has no wait timeout to confuse with refusal to enqueue.
+                // Wait for completion on UP, where failure can never trigger another click.
+                boolean sent = send(display, e, i > steps ? 2 : 0);
+                if (!sent && i == 0) return Delivery.REJECTED;
+                ok &= sent;
+            } catch (Exception uncertain) {
+                return Delivery.UNCERTAIN;
+            } finally {
+                e.recycle();
+            }
             if (i <= steps) SystemClock.sleep(ms / steps);
         }
-        return ok;
+        return ok ? Delivery.ACCEPTED : Delivery.UNCERTAIN;
+    }
+
+    private String activate(Screen s, AccessibilityNodeInfo n, boolean hold) throws Exception {
+        Delivery result = touch(s, n, hold ? 700 : 40);
+        if (result == Delivery.UNCERTAIN) return "uncertain";
+        if (result == Delivery.REJECTED && !accessibilityClick(n, hold)) return "error: touch rejected";
+        return "ok";
     }
 
     /** A drag that stops before letting go, so the content doesn't fly on past what hasn't been read. */
@@ -944,29 +1029,12 @@ public final class HelmServer extends IHelmServer.Stub {
     /** Scrolls, and says whether anything moved. Apps can't be asked: some say yes at the end, and some no before it. */
     private String scrolled(Screen s, Rect in, Go scroll) throws Exception {
         Light before = light(s, in);
-        if (before.isBlack()) {
-            // FLAG_SECURE blanks pixels, so compare Accessibility text instead of pixel luminance.
-            String beforeText = new Reading(elements(s.id)).getText();
-            for (int i = 0; i < 2; i++) {
-                if (i > 0) {
-                    SystemClock.sleep(800);
-                    if (!new Reading(elements(s.id)).getText().equals(beforeText)) return "ok";
-                }
-                scroll.run();
-                SystemClock.sleep(450);
-                if (!new Reading(elements(s.id)).getText().equals(beforeText)) return "ok";
-            }
-            return "end";
-        }
-        for (int i = 0; i < 2; i++) {
-            if (i > 0) {
-                // More may be on its way, or this may be slow to draw.
-                SystemClock.sleep(1000);
-                if (light(s, in).moved(before)) return "ok";
-            }
-            scroll.run();
-            settle(s, 1500);
-            if (light(s, in).moved(before)) return "ok";
+        String words = before.isBlack() ? steady(new Reading(elements(s.id))) : null;
+        scroll.run();
+        settle(s, 1500);
+        for (int wait : new int[]{0, 800}) {
+            SystemClock.sleep(wait);
+            if (words != null ? !steady(new Reading(elements(s.id))).equals(words) : light(s, in).moved(before)) return "ok";
         }
         return "end";
     }
@@ -1008,15 +1076,8 @@ public final class HelmServer extends IHelmServer.Stub {
             if (n == null) return "error: that element is from too long ago; read the screen again";
             switch (action) {
                 case "tap": case "hold": {
-                    boolean hold = action.equals("hold");
-                    if (isBlackFrame(s)) {
-                        // FLAG_SECURE sheets often drop synthetic MotionEvents; prefer Accessibility IPC first.
-                        if (!accessibilityClick(n, hold) && !touch(s, n, hold ? 700 : 40)) {
-                            return "error: tap wasn't accepted by the screen";
-                        }
-                    } else if (!touch(s, n, hold ? 700 : 40) && !accessibilityClick(n, hold)) {
-                        return "error: tap wasn't accepted by the screen";
-                    }
+                    String result = activate(s, n, action.equals("hold"));
+                    if (!result.equals("ok")) return result;
                     break;
                 }
                 case "type": case "enter": {
@@ -1069,8 +1130,8 @@ public final class HelmServer extends IHelmServer.Stub {
         Screen s = screen(id);
         return act(() -> {
             if (x < 0 || y < 0 || x >= s.width || y >= s.height) return "error: that's off the screen";
-            if (!gesture(id, x, y, x, y, longPress ? 700 : 40)) return "error: tap wasn't accepted by the screen";
-            return "ok";
+            Delivery result = gesture(id, x, y, x, y, longPress ? 700 : 40);
+            return result == Delivery.ACCEPTED ? "ok" : result == Delivery.REJECTED ? "error: touch rejected" : "uncertain";
         });
     }
 
@@ -1105,13 +1166,8 @@ public final class HelmServer extends IHelmServer.Stub {
         int id = s.id;
         AccessibilityNodeInfo field = null;
         if (into != null) {
-            boolean secure = isBlackFrame(s);
-            boolean tapped = !secure && touch(s, into, 40);
-            if (!tapped) {
-                into.refresh();
-                into.performAction(AccessibilityNodeInfo.ACTION_FOCUS);
-                if (!accessibilityClick(into, false) && secure) touch(s, into, 40);
-            }
+            String result = activate(s, into, false);
+            if (!result.equals("ok")) return result;
             settle(s, 1500);
             field = into.refresh() && into.isEditable() ? into : null;
         }
@@ -1127,7 +1183,7 @@ public final class HelmServer extends IHelmServer.Stub {
             // Some only listen to keys. What's there goes first.
             String r = keys(id, text, () -> { press(id, "ctrl+a"); press(id, "backspace"); });
             if (r.startsWith("error")) return r;
-            if (!took(field, text, before)) return "error: it didn't take the text. It holds \"" + clip(held(field), 200) + "\"";
+            if (!took(field, text, before)) return "error: it didn't take the text";
         }
         if (enter) {
             SystemClock.sleep(150);
@@ -1275,7 +1331,8 @@ public final class HelmServer extends IHelmServer.Stub {
     }
 
     @Override public void touch(int id, MotionEvent e) {
-        screen(id);
+        Screen s = screen(id);
+        if (s.transfer != null || !s.preview.equals("Visible")) return;
         long me = Binder.clearCallingIdentity();
         try {
             e.setSource(InputDevice.SOURCE_TOUCHSCREEN);
@@ -1292,8 +1349,8 @@ public final class HelmServer extends IHelmServer.Stub {
         long me = Binder.clearCallingIdentity();
         try {
             AccessibilityNodeInfo f = focusedField(id);
-            if (f == null) return null;
-            return f.isPassword() || f.isShowingHintText() || f.getText() == null ? "" : f.getText().toString();
+            if (f == null || f.isPassword() || f.isAccessibilityDataSensitive()) return null;
+            return f.isShowingHintText() || f.getText() == null ? "" : f.getText().toString();
         } catch (Exception e) {
             return null;
         } finally {

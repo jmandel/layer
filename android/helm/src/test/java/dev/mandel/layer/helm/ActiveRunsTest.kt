@@ -42,6 +42,20 @@ class ActiveRunsTest {
 
     private fun folder(): File = Files.createTempDirectory("helm-resume").toFile().also { roots += it }
 
+    @Test fun handoffSuspendsAutoResumeUntilReturnAndStopInvalidatesIt() {
+        val file = File(folder(), ActiveRuns.FILE_NAME)
+        val active = ActiveRuns(file)
+        active.mark("chat", 1000, 2000, 1)
+        active.pause("chat")
+        assertFalse(ActiveRuns.hasPending(file))
+        active.resume("chat")
+        assertEquals(1, ActiveRuns(file).left.getValue("chat").resumeCount)
+        active.pause("chat")
+        active.clear("chat")
+        active.resume("chat")
+        assertFalse(ActiveRuns.hasPending(file))
+    }
+
     private fun says(text: String): Flow<InferenceEvent> = flow {
         emit(InferenceEvent.Delta(text))
         emit(InferenceEvent.Completed(Usage(10, 5)))
@@ -51,7 +65,7 @@ class ActiveRunsTest {
         val root: File,
         val updateTime: Long,
         resumeActive: Boolean = false,
-        var model: (Int) -> Flow<InferenceEvent> = { says("resumed answer") },
+        var model: Instance.(Int) -> Flow<InferenceEvent> = { says("resumed answer") },
         var tool: suspend (String) -> String = { "ok" },
     ) : World {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default).also { scopes += it }
@@ -297,9 +311,8 @@ class ActiveRunsTest {
         old.chats.db.close()
         try {
             val seenOwnersPerAsk = ArrayList<List<String>>()
-            lateinit var fresh: Instance
-            fresh = Instance(root, updateTime = 2_000L, resumeActive = true, model = { n ->
-                seenOwnersPerAsk += fresh.store.chat(id)!!.path.filter { it.kind == Entry.Kind.OWNER }.map { it.text }
+            val fresh = Instance(root, updateTime = 2_000L, resumeActive = true, model = { n ->
+                seenOwnersPerAsk += store.chat(id)!!.path.filter { it.kind == Entry.Kind.OWNER }.map { it.text }
                 says("reply $n")
             })
             fresh.worker.join(id)

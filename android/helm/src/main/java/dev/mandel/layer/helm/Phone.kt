@@ -43,6 +43,7 @@ object Phone {
 
     /** The owner opened the app on a hidden screen: it's theirs until they're done with it. */
     val ownerTook = kotlinx.coroutines.flow.MutableSharedFlow<Int>(extraBufferCapacity = 8)
+    val frames = kotlinx.coroutines.flow.MutableSharedFlow<Pair<Int, PreviewAvailability>>(extraBufferCapacity = 64)
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val connectLock = Mutex()
@@ -51,6 +52,7 @@ object Phone {
 
     private val listener = object : IHelmListener.Stub() {
         override fun onOpenedByOwner(screen: Int) { openedByOwner.value = screen; ownerTook.tryEmit(screen) }
+        override fun onPreview(screen: Int, availability: String) { frames.tryEmit(screen to PreviewAvailability.valueOf(availability)) }
     }
 
     internal fun attach(binder: IBinder) {

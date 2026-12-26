@@ -40,6 +40,7 @@ data class El(
     val focused: Boolean = false,
     val enabled: Boolean = true,
     val password: Boolean = false,
+    val sensitive: Boolean = false,
     /** Its text is only the hint. */
     val hinting: Boolean = false,
     /** Web pages list everything in them. 0: on the screen; -1: scrolled past; 1: further down. */
@@ -51,6 +52,15 @@ data class El(
 ) {
     /** From Java, which has no copy(kids = …). */
     fun copyWith(kids: List<El>) = copy(kids = kids)
+
+    /** Never fold an editable value or a descendant echo into a private control label. */
+    fun redacted(json: Boolean): El = when {
+        password || sensitive || json && edit -> copy(text = null, desc = null, more = null, state = null,
+            hint = if (password || sensitive || hint == text && !hinting) null else hint,
+            role = null, kids = emptyList())
+        kids.isEmpty() -> this
+        else -> copy(kids = kids.map { it.redacted(json) })
+    }
 
     val control get() = can || edit || checkable || holds
 
@@ -91,6 +101,7 @@ data class El(
                 checkable = n.isCheckable, checked = n.isChecked,
                 scrolls = n.isScrollable, sideways = n.isScrollable && sideways(n),
                 selected = n.isSelected, focused = n.isFocused, enabled = n.isEnabled,
+                sensitive = Build.VERSION.SDK_INT >= 34 && n.isEditable && n.isAccessibilityDataSensitive,
                 password = n.isPassword, hinting = n.isShowingHintText,
                 place = if (!x.getBoolean("AccessibilityNodeInfo.offscreen")) 0 else if (x.getInt("AccessibilityNodeInfo.unclippedBottom", r.bottom) <= r.top) -1 else 1,
                 visible = n.isVisibleToUser,
