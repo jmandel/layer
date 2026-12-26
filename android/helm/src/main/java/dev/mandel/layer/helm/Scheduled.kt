@@ -143,6 +143,7 @@ private fun Definition(
     }
     val tools = Tools.Group.entries.filter { it !in spec.off }.joinToString { it.label }
     val threadText = when {
+        spec.threadMode == ConversationMode.THIS_CHAT -> if (preview) "This chat" else "Linked personal chat"
         spec.chatId != null -> "Linked chat"
         spec.threadMode == ConversationMode.SHARED -> "Shared routine chat"
         else -> "New chat per run"
@@ -311,12 +312,35 @@ private fun WorkRow(title: String, detail: String, modifier: Modifier = Modifier
     }
 }
 
+internal fun planStatus(
+    p: Plan,
+    last: Record?,
+    issue: Attention?,
+    blocked: Boolean,
+): String {
+    if (last?.result?.kind == ResultKind.Running) return "Running"
+    p.reason?.let { return it }
+    issue?.let { return it.reason }
+    if (p.state == JobState.Paused && p.failures >= 3) return "Paused after ${p.failures} failures"
+    if (blocked && p.active && p.requiresExactAlarm) return "Grant alarm access"
+    if (!p.active) return "${p.state.label} · ${p.spec.cadenceSummary}"
+    val failureLabel = if (last == null || last.result.kind == ResultKind.Failed) "Last run failed" else "Previous run failed"
+    if (p.notification != null) {
+        val base = "${p.spec.cadenceSummary} · ${p.matches} matches"
+        return if (p.failures > 0) "$failureLabel · $base" else base
+    }
+    val next = if (p.spec.time is Schedule.Interval) "Next ~${localTime(p.next)}" else "Next ${localTime(p.next)}"
+    return if (p.failures > 0) "$failureLabel · $next" else "${p.spec.cadenceSummary} · $next"
+}
+
 internal fun androidx.compose.foundation.lazy.LazyListScope.routineItems(
     data: Dashboard?,
     list: JobList,
     query: String,
     archiveOpen: Boolean,
     toggleArchive: () -> Unit,
+    runsOpen: Boolean,
+    toggleRuns: () -> Unit,
     onOpen: (String) -> Unit,
     chat: (String) -> Unit,
     newChat: () -> Unit,
@@ -346,20 +370,15 @@ internal fun androidx.compose.foundation.lazy.LazyListScope.routineItems(
                     )
             }
         }
+    val issuesById = list.issues.associateBy { it.id }
+    val attentionIds = data.attention.mapTo(mutableSetOf()) { it.id }
     fun plans(rows: List<Plan>) {
         items(rows, key = { "plan:${it.id}" }) { p ->
             val last = list.history.firstOrNull { it.job == p.id }
-            val status =
-                when {
-                    last?.result?.kind == ResultKind.Running -> "Running"
-                    p.reason != null -> p.reason
-                    p.failures > 0 -> "Run failed · Review"
-                    p in data.attention -> "Grant alarm access"
-                    !p.active -> "${p.state.label} · ${p.spec.cadenceSummary}"
-                    p.notification != null -> "${p.spec.cadenceSummary} · ${p.matches} matches"
-                    else -> "${p.spec.cadenceSummary} · Next ${localTime(p.next)}"
-                }
-            val linkedChat = p.sharedChat ?: p.spec.chatId ?: p.source.takeIf { it.isNotBlank() && it in titles }
+            val status = planStatus(p, last, issuesById[p.id], p.id in attentionIds)
+            val linkedChat =
+                if (p.reason == "Linked chat deleted") null
+                else p.sharedChat ?: p.spec.chatId ?: p.source.takeIf { it.isNotBlank() && it in titles }
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 WorkRow(p.spec.name, status, Modifier.weight(1f)) { onOpen(p.id) }
                 if (linkedChat != null || p.state == JobState.Paused) {
@@ -442,27 +461,38 @@ internal fun androidx.compose.foundation.lazy.LazyListScope.routineItems(
         section("Chats and execution logs")
         if (data.archive.isNotEmpty()) {
             item("archive") {
-                WorkRow("Routine chats", "${data.archive.size} chats · " + if (archiveOpen) "Hide" else "Show", open = toggleArchive)
+                val count = data.archive.size
+                val label = if (count == 1) "chat" else "chats"
+                WorkRow("Routine chats", "$count $label · " + if (archiveOpen) "Hide" else "Show", open = toggleArchive)
             }
             if (archiveOpen) items(data.archive, key = { "archive:${it.id}" }) { h -> WorkRow(h.title, h.summary) { chat(h.id) } }
         }
-        if (data.runs.isNotEmpty()) item("retained") { Detail("Up to 30 completed runs per routine") }
-        items(data.runs, key = { "record:${it.first().id}" }) { group ->
-            var expanded by rememberSaveable { mutableStateOf(false) }
-            if (group.size > 1) WorkRow("${group.size} quiet runs", if (expanded) "Collapse" else "Show runs") { expanded = !expanded }
-            if (group.size == 1 || expanded)
-                group.forEach { r ->
-                    key(r.id) {
-                        var show by rememberSaveable { mutableStateOf(false) }
-                        WorkRow(r.name, r.result.kind.name + " · " + localTime(r.at)) { r.result.chat?.let(chat) ?: run { show = !show } }
-                        if (show) {
-                            Detail(r.result.text.ifBlank { "No output" })
-                            if (list.plans.any { it.id == r.job }) InlineAction("View routine") { onOpen(r.job) }
+        if (data.runs.isNotEmpty()) {
+            item("runsToggle") {
+                val total = data.runs.sumOf { it.size }
+                val label = if (total == 1) "run" else "runs"
+                WorkRow("Execution logs", "$total $label · " + if (runsOpen) "Hide" else "Show", open = toggleRuns)
+            }
+            if (runsOpen) {
+                item("retained") { Detail("Up to 30 completed runs per routine") }
+                items(data.runs, key = { "record:${it.first().id}" }) { group ->
+                    var expanded by rememberSaveable { mutableStateOf(false) }
+                    if (group.size > 1) WorkRow("${group.size} quiet runs", if (expanded) "Collapse" else "Show runs") { expanded = !expanded }
+                    if (group.size == 1 || expanded)
+                        group.forEach { r ->
+                            key(r.id) {
+                                var show by rememberSaveable { mutableStateOf(false) }
+                                WorkRow(r.name, r.result.kind.name + " · " + localTime(r.at)) { r.result.chat?.let(chat) ?: run { show = !show } }
+                                if (show) {
+                                    Detail(r.result.text.ifBlank { "No output" })
+                                    if (list.plans.any { it.id == r.job }) InlineAction("View routine") { onOpen(r.job) }
+                                }
+                            }
                         }
-                    }
                 }
+                if (more != null) item("more") { InlineAction("Older runs", onClick = more) }
+            }
         }
-        if (more != null) item("more") { InlineAction("Older runs", onClick = more) }
     }
 }
 
@@ -570,14 +600,14 @@ internal fun Scheduled(
                                 p.spec,
                                 p.next.takeIf { p.active && it > 0 },
                                 state = p.state,
-                                boundChat = p.sharedChat ?: p.spec.chatId,
-                                sourceChat = p.source,
+                                boundChat = if (p.reason == "Linked chat deleted") null else p.sharedChat ?: p.spec.chatId,
+                                sourceChat = if (p.reason == "Linked chat deleted") null else p.source,
                                 openChat = openChat,
                             )
                             records.firstOrNull()?.let { Detail("Last · " + localTime(it.at)) }
                             p.reason?.let { Detail(it) }
                             if (p.notification != null) Detail("${p.matches} matches · ${p.suppressed} suppressed")
-                            if (p.failures >= 3) Detail("Paused after ${p.failures} failed runs.")
+                            if (p.failures >= 3 && p.reason == null) Detail("Paused after ${p.failures} failed runs.")
                         }
                         Actions(p, records.any { it.result.kind == ResultKind.Running }, access, openChat)
                     }
@@ -611,7 +641,7 @@ private fun RoutineMenu(plan: Plan, running: Boolean, back: () -> Unit) {
     Box {
         LayerIconButton(LayerIcons.More, "More routine options", onClick = { menu = true })
         DropdownMenu(menu, { menu = false }) {
-            if (plan.sharedChat != null && !running) {
+            if (plan.spec.threadMode == ConversationMode.SHARED && plan.sharedChat != null && !running) {
                 DropdownMenuItem(
                     text = { Text("Start fresh thread") },
                     onClick = { menu = false; jobs.change { jobs.startFresh(plan.id) } },
@@ -643,6 +673,7 @@ private fun RoutineMenu(plan: Plan, running: Boolean, back: () -> Unit) {
 
 @Composable
 private fun ChatLink(plan: Plan, openChat: (String) -> Unit) {
+    if (plan.reason == "Linked chat deleted") return
     val bound = plan.sharedChat ?: plan.spec.chatId
     val chat = bound ?: plan.source.takeIf { it.isNotBlank() } ?: return
     TextButton({ openChat(chat) }) { Text(if (bound != null) "Open chat" else "Source chat") }
@@ -663,13 +694,13 @@ private fun Actions(plan: Plan, running: Boolean, access: Boolean, openChat: (St
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             if (running) {
                 FilledTonalButton({ jobs.change { jobs.stopRoutine(plan.id) } }, Modifier.weight(1f), shape = ActionShape) { Text("Stop") }
-            } else if (plan.state != JobState.Finished && plan.reason != "Review access") {
+            } else if (plan.state != JobState.Finished && plan.reason != "Review access" && plan.reason != "Linked chat deleted") {
                 FilledTonalButton({ change("runNow") }, Modifier.weight(1f), shape = ActionShape) { Text("Run now") }
             }
             if (plan.active) {
                 OutlinedButton({ change("pause") }, Modifier.weight(1f), shape = ActionShape) { Text("Pause") }
             }
-            if (plan.state == JobState.Paused && (access || !plan.requiresExactAlarm)) {
+            if (plan.state == JobState.Paused && plan.reason != "Linked chat deleted" && (access || !plan.requiresExactAlarm)) {
                 Box(Modifier.weight(1f)) {
                     AccessButton(plan) {
                         OutlinedButton({ change("resume") }, Modifier.fillMaxWidth(), shape = ActionShape) {

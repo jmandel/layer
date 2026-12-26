@@ -1137,4 +1137,70 @@ class WorkerTest {
         assertTrue(h.nudges.any { it != null && it.contains("same result") })
         assertTrue(h.chat.path.any { it.text.contains("same step kept giving the same result") })
     }
+
+    @Test
+    fun thisChatRoutineWaitsForBusyOwnerKeepsPersonalHistoryAndNeverPromotes() = test {
+        val (h, go) = busy()
+        val raw = org.json.JSONObject("""{"name":"Ride","threadMode":"THIS_CHAT","when":{"everySeconds":3600},"ask":{"prompt":"Check fares"}}""")
+        val spec = JobSpec.parse(raw, source = C)
+        val run = Execution(spec, claimId = "r1", jobId = "j1", source = C, targetChatId = C, lease = TriggerLease("r1", 1))
+        assertFalse(run.shared)
+        assertTrue(run.personalTarget)
+        val promoted = mutableListOf<String>()
+        val linked = mutableListOf<String>()
+        h.worker.promoted = { promoted.add(it) }
+        h.worker.linked = { _, id -> linked.add(id) }
+        val job = async { h.worker.scheduled(C, run, "Check fares") }
+        go.complete(Unit)
+        assertEquals(ResultKind.Success, job.await().kind)
+        h.over()
+        assertEquals(listOf("start", "Check fares"), h.told)
+        assertTrue(promoted.isEmpty())
+        assertTrue(linked.isEmpty())
+        assertTrue(h.chat.head.personal)
+        assertNull(h.chat.originRoutineId)
+    }
+
+    @Test
+    fun thisChatRoutineSkipsNeutrallyWhenPersonalChatStaysBusyOrIsGone() = test {
+        val (h, go) = busy()
+        h.worker.personalAdmissionWaitMs = 40L
+        val raw = org.json.JSONObject("""{"name":"Ride","threadMode":"THIS_CHAT","when":{"everySeconds":3600},"ask":{"prompt":"Check fares"}}""")
+        val spec = JobSpec.parse(raw, source = C)
+        val run = Execution(spec, claimId = "r1", jobId = "j1", source = C, targetChatId = C, lease = TriggerLease("r1", 1))
+        val skipped = h.worker.scheduled(C, run, "Check fares")
+        assertEquals(ResultKind.Stopped, skipped.kind)
+        assertTrue(skipped.neutral)
+        // An explicit owner continuation reply waits for the busy turn instead of skipping/dropping.
+        val reply = Ask(newId(), "Keep checking", emptyList(), How.NEXT)
+        val replyRun = run.copy(claimId = "r-reply", reply = reply)
+        val replyJob = async { h.worker.scheduled(C, replyRun, reply.text) }
+        delay(80L)
+        go.complete(Unit)
+        assertEquals(ResultKind.Success, replyJob.await().kind)
+        h.over()
+        assertEquals(listOf("start", "Keep checking"), h.told)
+
+        // Unanswered interactive questions are not displaced by background THIS_CHAT runs.
+        h.store.edit(C) { c ->
+            c.with(
+                Entry(
+                    parent = c.leaf,
+                    kind = Entry.Kind.TOOL,
+                    turn = "q-turn",
+                    tool = ToolRun("q1", Questions.NAME, WINDOW, Questions.RECEIPT, ToolRun.State.DONE),
+                ))
+        }
+        assertTrue(h.chat.pendingQuestions() != null)
+        val displaced = h.worker.scheduled(C, run.copy(claimId = "r-q"), "Check fares")
+        assertEquals(ResultKind.Stopped, displaced.kind)
+        assertTrue(displaced.neutral)
+        assertTrue(h.chat.pendingQuestions() != null)
+
+        // Missing personal chat fails closed and never creates a new chat.
+        val missing = JobSpec.parse(raw, source = "deleted-chat")
+        val missingRun = Execution(missing, claimId = "r2", jobId = "j2", source = "deleted-chat", targetChatId = "deleted-chat")
+        assertEquals(ResultKind.Failed, h.worker.scheduled("deleted-chat", missingRun, "Check fares").kind)
+        assertNull(h.store.chat("deleted-chat"))
+    }
 }

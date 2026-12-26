@@ -567,6 +567,7 @@ private fun Home(
     val undo by jobs.undo.collectAsState()
     var limit by rememberSaveable(term){ mutableIntStateOf(60) }
     var archiveOpen by rememberSaveable(term){mutableStateOf(term.isNotEmpty())}
+    var runsOpen by rememberSaveable(term){mutableStateOf(term.isNotEmpty())}
     val page = remember(term, jobList) { mutableStateOf(emptyList<Record>()) }
     val ownership = runs.mapValues { it.value.ownership }
     val projection by produceState<Dashboard?>(null,tab,jobList,inventory,ownership,alarmAccess,term,limit){
@@ -691,7 +692,7 @@ private fun Home(
                         }
                     }
                     HomeTab.ROUTINES -> {
-                        routineItems(projection,jobList,term,archiveOpen,{archiveOpen=!archiveOpen},onOpenJob,onChat,{onTab(HomeTab.CHATS)},
+                        routineItems(projection,jobList,term,archiveOpen,{archiveOpen=!archiveOpen},runsOpen,{runsOpen=!runsOpen},onOpenJob,onChat,{onTab(HomeTab.CHATS)},
                             if((projection?.runs?.sumOf{it.size}?:0)>=limit)({limit+=60})else null)
                     }
                     HomeTab.SKILLS -> {

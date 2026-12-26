@@ -219,4 +219,18 @@ class ScheduledRunnerTest {
             ordinary.close()
         }
     }
+
+    @Test
+    fun executionTimeoutPolicyByTriggerAndForeground() {
+        val interval = spec("""{"everySeconds":3600}""")
+        val exact = spec("""{"daily":"07:00"}""")
+        val notif = JobSpec.parse(
+            JSONObject("""{"name":"Ship","trigger":{"notification":{"packageName":"com.example.shop"}},"ask":{"prompt":"Check"}}"""),
+        )
+        assertEquals(INTERVAL_TIMEOUT_MS, Execution(interval, background = true).timeoutMs())
+        assertEquals(BACKGROUND_TIMEOUT_MS, Execution(notif, background = true).timeoutMs())
+        assertEquals(BACKGROUND_TIMEOUT_MS, Execution(waitSpec("chat"), background = true).timeoutMs())
+        assertEquals(FOREGROUND_TIMEOUT_MS, Execution(interval, background = false).timeoutMs())
+        assertEquals(FOREGROUND_TIMEOUT_MS, Execution(exact, background = false).timeoutMs())
+    }
 }

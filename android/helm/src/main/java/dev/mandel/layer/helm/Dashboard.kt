@@ -50,7 +50,12 @@ internal fun dashboard(
         }
     val planIds = plans.mapTo(mutableSetOf()) { it.id }
     val (attention, others) =
-        plans.partition { it.id in issues || it.reason != null || it.failures > 0 || it.active && it.requiresExactAlarm && !access }
+        plans.partition {
+            it.id in issues ||
+                it.reason != null ||
+                it.active && it.requiresExactAlarm && !access ||
+                it.state == JobState.Paused && it.failures >= 3
+        }
     val routines = others.filter { it.spec.waitHop == 0 }
     val occurrences = list.triggers.filter { matches(it.name) || matches(it.summary) || matches(it.state.name) || it.job in planIds }
     val zone = java.time.ZoneId.systemDefault()

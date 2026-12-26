@@ -39,7 +39,24 @@ internal data class Execution(
 
     val shared
         get() = spec.threadMode == ConversationMode.SHARED
+
+    val personalTarget
+        get() = spec.threadMode == ConversationMode.THIS_CHAT
+
+    fun timeoutMs(): Long =
+        when {
+            !background -> FOREGROUND_TIMEOUT_MS
+            spec.time is Schedule.Interval -> INTERVAL_TIMEOUT_MS
+            else -> BACKGROUND_TIMEOUT_MS
+        }
 }
+
+internal const val INTERVAL_TIMEOUT_MS = 8 * 60_000L
+internal const val BACKGROUND_TIMEOUT_MS = 4 * 60_000L
+internal const val FOREGROUND_TIMEOUT_MS = 60 * 60_000L
+
+internal class SchedulerPreemptedException(val stopReason: Int) :
+    CancellationException("Interrupted by Android (reason $stopReason)")
 
 internal enum class Authority {
     Interactive,

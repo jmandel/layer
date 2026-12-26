@@ -546,4 +546,82 @@ class JobStoreTest {
         val secondId = add().getString("id")
         assertEquals("Only check shipping", jobs.list.value.plans.single { it.id == secondId }.spec.prompt)
     }
+
+    @Test
+    fun thisChatRoutineEnforcesOriginBoundaryDeletionAndPurge() {
+        val raw = JSONObject("""{"name":"Ride","threadMode":"THIS_CHAT","when":{"everySeconds":3600},"ask":{"prompt":"Check fares"}}""")
+        val spec = JobSpec.parse(raw, source = "chat-a")
+        val plan = db.change(db.propose("chat-a", "add", null, spec, t), t)!!
+        assertEquals(ConversationMode.THIS_CHAT, plan.spec.threadMode)
+        assertEquals("chat-a", plan.spec.chatId)
+        reopen()
+        val reloaded = db.get(plan.id)!!
+        assertEquals("chat-a", reloaded.spec.chatId)
+
+        // Cross-chat edit, runNow, and resume are blocked even with allowAnySource = true.
+        val otherEdit = JobSpec.parse(raw, source = "chat-b")
+        assertTrue(runCatching { db.propose("chat-b", "add", plan.id, otherEdit, t, allowAnySource = true) }.isFailure)
+        assertTrue(runCatching { db.propose("chat-b", "runNow", plan.id, null, t, allowAnySource = true) }.isFailure)
+        val paused = db.change(db.propose("chat-a", "pause", plan.id, null, t), t)!!
+        assertTrue(runCatching { db.propose("chat-b", "resume", paused.id, null, t, allowAnySource = true) }.isFailure)
+        val resumed = db.change(db.propose("chat-a", "resume", paused.id, null, t), t)!!
+
+        // Editing a dedicated SHARED routine into THIS_CHAT from another chat is also blocked.
+        val sharedSpec = JobSpec.parse(JSONObject("""{"name":"Shared","threadMode":"SHARED","when":{"everySeconds":3600},"ask":{"prompt":"Check"}}"""))
+        val sharedPlan = db.change(db.propose("chat-a", "add", null, sharedSpec, t), t)!!
+        assertTrue(runCatching { db.propose("chat-b", "add", sharedPlan.id, otherEdit, t, allowAnySource = true) }.isFailure)
+
+        // Ordinary deletion pauses the THIS_CHAT routine with "Linked chat deleted", clears epoch,
+        // returns the pre-increment revision for exact-alarm disarming, and blocks resume/revocation overwrite.
+        val forgotten = db.forget("chat-a")
+        assertEquals(listOf(resumed.id), forgotten.routines.map { it.id })
+        assertEquals(resumed.revision, forgotten.routines.single().revision)
+        val afterForget = db.get(resumed.id)!!
+        assertEquals(JobState.Paused, afterForget.state)
+        assertEquals(resumed.revision + 1, afterForget.revision)
+        assertEquals("Linked chat deleted", afterForget.reason)
+        assertNull(afterForget.epoch)
+        db.revoke(afterForget)
+        assertEquals("Linked chat deleted", db.get(resumed.id)!!.reason)
+        assertTrue(db.snapshot().issues.any { it.id == resumed.id && it.reason == "Linked chat deleted" })
+        assertTrue(runCatching { db.change(Proposal("", "resume", afterForget), t) }.isFailure)
+        // Unrelated SHARED routine created from chat-a stays active.
+        assertEquals(JobState.Active, db.get(sharedPlan.id)!!.state)
+
+        // Neutral skip / preemption closes the trigger as Dismissed, preserves failure count, and keeps pending batches.
+        val notifSpec = JobSpec.parse(
+            JSONObject("""{"name":"Ship","threadMode":"THIS_CHAT","trigger":{"notification":{"packageName":"com.shop"}},"ask":{"prompt":"Check"}}"""),
+            source = "chat-n",
+        )
+        val notifPlan = db.change(db.propose("chat-n", "add", null, notifSpec, t).let { it.copy(plan = it.plan.copy(epoch = 7L)) }, t)!!
+        val run1 = db.claim(notifPlan.id, notifPlan.revision, notifPlan.next, t, manual = true)!!
+        val events = org.json.JSONArray().put(
+            JSONObject()
+                .put("eventId", "ev-1")
+                .put("kind", "MATCH")
+                .put("id", notifPlan.subscription)
+                .put("packageName", "com.shop")
+                .put("epoch", 7L)
+                .put("observedAt", System.currentTimeMillis())
+                .put("notificationKey", "k1")
+                .put("contentHash", "h1")
+                .put("title", "Shipped")
+                .put("text", "Arriving"))
+        db.receive(events, mutableListOf())
+        assertNull(db.nextBatch())
+        val (afterNeutral, _) = db.complete(run1.id, Outcome(ResultKind.Stopped, "Skipped because linked chat was busy", neutral = true))!!
+        assertEquals(0, afterNeutral.failures)
+        assertEquals(TriggerState.Dismissed, db.trigger(run1.id)!!.state)
+        assertNotNull(db.nextBatch())
+
+        // Permanent purge removes the bound THIS_CHAT routine and its triggers/runs completely.
+        val second = db.change(db.propose("chat-c", "add", null, JobSpec.parse(raw, source = "chat-c"), t), t)!!
+        val c = claim(second)!!
+        val purged = db.purgeChat("chat-c")
+        assertEquals(listOf(second.id), purged.routines.map { it.id })
+        assertTrue(c.id in purged.triggers)
+        assertNull(db.get(second.id))
+        assertNull(db.trigger(c.id))
+        assertTrue(db.history(second.id).isEmpty())
+    }
 }

@@ -110,7 +110,13 @@ internal data class Claim(
     val target: String? = null
 )
 
-internal data class Outcome(val kind: ResultKind, val text: String, val chat: String? = null, val notice: String? = null)
+internal data class Outcome(
+    val kind: ResultKind,
+    val text: String,
+    val chat: String? = null,
+    val notice: String? = null,
+    val neutral: Boolean = false,
+)
 
 internal data class Record(
     val id: String,
@@ -375,7 +381,8 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
     fun generationValue() = rows("SELECT n FROM meta WHERE k='generation'") { getLong(0) }.singleOrNull() ?: 0L
 
     fun revoke(p: Plan) = transaction {
-        if (get(p.id)?.revision != p.revision) return@transaction
+        val current = get(p.id)
+        if (current == null || current.revision != p.revision || current.reason == "Linked chat deleted") return@transaction
         db.delete("inbox", "job=?", arrayOf(p.id))
         if (p.spec.waitHop > 0) {
             delete(p.id)
@@ -734,6 +741,15 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
     ): Proposal = transaction {
         require(spec == null || spec.waitHop == 0) { "Use schedule.wait for a check-in" }
         val old = id?.let { get(it)?.takeIf { p -> p.spec.waitHop == 0 && (allowAnySource || p.source == source) } ?: error("No such job") }
+        val linksPersonal = spec?.threadMode == ConversationMode.THIS_CHAT || old?.spec?.threadMode == ConversationMode.THIS_CHAT
+        if (action in setOf("add", "resume", "runNow")) {
+            require(!linksPersonal || old == null || old.source == source) {
+                "Manage this personal-chat routine from its originating chat"
+            }
+        }
+        if (action == "add" && spec?.threadMode == ConversationMode.THIS_CHAT) {
+            require(spec.chatId == source) { "THIS_CHAT must target its originating chat" }
+        }
         when (action) {
             "pause" -> check(old?.active == true) { "Job isn't active" }
             "resume" -> check(old?.state == JobState.Paused) { "Job isn't paused" }
@@ -813,7 +829,9 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
             "resume" -> {
                 check(old != null && old.state == JobState.Paused) { "Job isn't paused" }
                 if (old.spec.waitHop > 0) check(pendingWait(old.source) == null) { "This chat already has a check-in" }
-                check(old.reason != "Review conversation mode")
+                check(old.reason != "Review conversation mode" && old.reason != "Linked chat deleted") {
+                    old.reason ?: "Job cannot be resumed"
+                }
                 old.copy(revision = rev, reason = null, epoch = p.epoch).armed(clock)
             }
             "remove" -> null
@@ -1057,7 +1075,12 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
             return if (actor == "Owner" || t.state == TriggerState.Unresolved) Outcome(ResultKind.Stopped, "Stopped by owner")
             else result.copy(kind = ResultKind.Success)
         }
-        val next = if (result.kind == ResultKind.Failed) TriggerState.Failed else TriggerState.Unresolved
+        val next =
+            when {
+                result.kind == ResultKind.Failed -> TriggerState.Failed
+                result.neutral -> TriggerState.Dismissed
+                else -> TriggerState.Unresolved
+            }
         val reason = if (result.kind == ResultKind.Success) "Finished without a disposition" else result.text.take(500)
         append(t, next, "System", run, JSONObject().put("reason", reason).toString())
         return result
@@ -1106,7 +1129,7 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
             return@transaction p.copy(state = JobState.Finished) to outcome
         }
         trim(job)
-        if (result.kind == ResultKind.Stopped && outcome == result) dropBatch(job)
+        if (result.kind == ResultKind.Stopped && !result.neutral && outcome == result) dropBatch(job)
         val failures =
             when (outcome.kind) {
                 ResultKind.Failed -> p.failures + 1
@@ -1148,9 +1171,11 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
         db.execSQL("UPDATE runs SET chat=? WHERE id=? AND chat IS NULL", arrayOf(chat, run))
     }
 
+    data class ChatRemoval(val triggers: Set<String>, val wait: Plan?, val routines: List<Plan> = emptyList())
+
     fun detach(chat: String) = db.execSQL("UPDATE jobs SET sharedChat=NULL WHERE sharedChat=?", arrayOf(chat))
 
-    fun forget(source: String) = transaction {
+    fun forget(source: String): ChatRemoval = transaction {
         detach(source)
         val linked = rows("SELECT $triggerColumns FROM triggers t WHERE chat=?", source) { occurrence() }
         linked.forEach { t ->
@@ -1167,21 +1192,38 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
         val wait = cancelWait(source)
         db.delete("proposals", "source=?", arrayOf(source))
         db.delete("attention", "source=?", arrayOf(source))
-        linked.map { it.id }.toSet() to wait
+        val bound = plans().filter { it.spec.waitHop == 0 && it.source == source && it.spec.threadMode == ConversationMode.THIS_CHAT }
+        bound.forEach { p ->
+            val updated = p.copy(state = JobState.Paused, revision = p.revision + 1, reason = "Linked chat deleted", epoch = null)
+            save(updated)
+            db.delete("inbox", "job=?", arrayOf(p.id))
+            db.delete("proposals", "id=?", arrayOf(p.id))
+            attention(p.id, p.source, "Linked chat deleted")
+        }
+        ChatRemoval(linked.map { it.id }.toSet(), wait, bound)
     }
 
-    fun purgeChat(source: String): Pair<Set<String>, Plan?> {
+    fun purgeChat(source: String): ChatRemoval {
         val result = transaction {
             db.pragma("PRAGMA secure_delete = ON")
             detach(source)
-            val linked = rows("SELECT id FROM triggers WHERE chat=?", source) { getString(0) }.toSet()
+            val bound = plans().filter { it.spec.waitHop == 0 && it.source == source && it.spec.threadMode == ConversationMode.THIS_CHAT }
+            val linked = rows("SELECT id FROM triggers WHERE chat=?", source) { getString(0) }.toMutableSet()
             db.execSQL("DELETE FROM trigger_events WHERE triggerId IN (SELECT id FROM triggers WHERE chat=?)", arrayOf(source))
             db.delete("triggers", "chat=?", arrayOf(source))
             db.delete("runs", "chat=?", arrayOf(source))
+            for (p in bound) {
+                linked += rows("SELECT id FROM triggers WHERE job=?", p.id) { getString(0) }
+                db.execSQL("DELETE FROM trigger_events WHERE triggerId IN (SELECT id FROM triggers WHERE job=?)", arrayOf(p.id))
+                db.delete("triggers", "job=?", arrayOf(p.id))
+                db.delete("runs", "job=?", arrayOf(p.id))
+                db.delete("starts", "job=?", arrayOf(p.id))
+                delete(p.id)
+            }
             val wait = cancelWait(source)
             db.delete("proposals", "source=?", arrayOf(source))
             db.delete("attention", "source=?", arrayOf(source))
-            linked to wait
+            ChatRemoval(linked, wait, bound)
         }
         db.scrub()
         return result
@@ -1195,12 +1237,14 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
         get(run.jobId)?.let {
             it.revision == run.revision &&
                 it.spec == run.spec &&
+                (!run.personalTarget || it.source == run.source && run.spec.chatId == it.source) &&
                 db.count("SELECT count(*) FROM runs WHERE id=? AND job=? AND kind='Running'", run.claimId, it.id) == 1L &&
                 (it.spec.waitHop == 0 || it.state == JobState.Admitting && now() < run.deadline && run.fence == fence(run.source))
         } == true
 
     fun admit(run: Execution, chat: String) = transaction {
         check(valid(run)) { "Expired or cancelled" }
+        if (run.personalTarget) check(chat == run.source && chat == run.spec.chatId) { "Invalid personal chat target" }
         if (run.spec.waitHop > 0) db.execSQL("UPDATE jobs SET state='Finished' WHERE id=?", arrayOf(run.jobId))
         if (run.spec.waitHop == 0) {
             val t = checkNotNull(current(run))

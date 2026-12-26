@@ -73,4 +73,60 @@ class DashboardTest {
         assertEquals(listOf("d", "e"), d.open.map { it.id })
         assertEquals(listOf(2, 1, 1), d.recent.map { it.size })
     }
+
+    @Test
+    fun oneFailureKeepsActiveRoutineAndShowsOneTrigger() {
+        val p = plan.copy(failures = 1)
+        val failed = Occurrence("run", p.id, p.revision, "slot", 0, 1000, TriggerState.Failed, null, 1, p.spec.name)
+        val d = dashboard(JobList(plans = listOf(p), triggers = listOf(failed)), emptyList(), emptyMap(), true, "", 0)
+        assertEquals(listOf(failed), d.needsOwner)
+        assertTrue(d.attention.isEmpty())
+        assertEquals(listOf(p), d.active)
+    }
+
+    @Test
+    fun twoFailuresKeepRoutineActiveAndDismissedClearsAttention() {
+        val p = plan.copy(failures = 2)
+        val dismissed = Occurrence("run", p.id, p.revision, "slot", 0, 1000, TriggerState.Dismissed, null, 2, p.spec.name)
+        val d = dashboard(JobList(plans = listOf(p), triggers = listOf(dismissed)), emptyList(), emptyMap(), true, "", 0)
+        assertFalse(d.needsAttention)
+        assertEquals(listOf(p), d.active)
+    }
+
+    @Test
+    fun autoPausedAndBlockedPlansStayInAttention() {
+        val autoPaused = plan.copy(id = "paused3", state = JobState.Paused, failures = 3)
+        val manualPaused = plan.copy(id = "paused1", state = JobState.Paused, failures = 1)
+        val failed = Occurrence("run", plan.id, plan.revision, "slot", 0, 1000, TriggerState.Failed, null, 1, plan.spec.name)
+        val d = dashboard(JobList(plans = listOf(plan, autoPaused, manualPaused), triggers = listOf(failed)), emptyList(), emptyMap(), false, "", 0)
+        assertEquals(listOf(failed), d.needsOwner)
+        assertEquals(setOf(plan.id, autoPaused.id), d.attention.map { it.id }.toSet())
+        assertEquals(listOf(manualPaused), d.paused)
+    }
+
+    @Test
+    fun finishedOneTimeFailureIsNotActive() {
+        val done = plan.copy(state = JobState.Finished, failures = 1)
+        val failed = Occurrence("run", done.id, done.revision, "slot", 0, 1000, TriggerState.Failed, null, 1, done.spec.name)
+        val d = dashboard(JobList(plans = listOf(done), triggers = listOf(failed)), emptyList(), emptyMap(), true, "", 0)
+        assertEquals(listOf(failed), d.needsOwner)
+        assertTrue(d.attention.isEmpty())
+        assertTrue(d.active.isEmpty())
+    }
+
+    @Test
+    fun planStatusPreservesNextScheduleAndNotificationCadence() {
+        val interval = plan.copy(spec = spec("""{"everySeconds":3600}"""), failures = 1, next = 3_600_000L)
+        val failedRec = Record("r1", interval.id, 1000, Outcome(ResultKind.Failed, "timeout"))
+        val stoppedRec = Record("r2", interval.id, 2000, Outcome(ResultKind.Stopped, "Interrupted"))
+        assertTrue(planStatus(interval, failedRec, null, false).startsWith("Last run failed · Next ~"))
+        assertTrue(planStatus(interval, stoppedRec, null, false).startsWith("Previous run failed · Next ~"))
+        val notifSpec = JobSpec.parse(
+            org.json.JSONObject("""{"name":"Ship","trigger":{"notification":{"packageName":"com.example.shop"}},"ask":{"prompt":"Check"}}"""),
+        )
+        val notifPlan = plan.copy(spec = notifSpec, failures = 1, next = 0, matches = 4)
+        val notifStatus = planStatus(notifPlan, failedRec, null, false)
+        assertTrue(notifStatus.startsWith("Last run failed · Recurring · on com.example.shop notification · 4 matches"))
+        assertFalse(notifStatus.contains("Next"))
+    }
 }

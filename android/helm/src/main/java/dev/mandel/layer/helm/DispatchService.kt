@@ -37,7 +37,7 @@ class DispatchService : JobService() {
     }
 
     override fun onStopJob(params: JobParameters): Boolean {
-        active.remove(params.jobId)?.cancel()
+        active.remove(params.jobId)?.cancel(SchedulerPreemptedException(params.stopReason))
         return true
     }
 

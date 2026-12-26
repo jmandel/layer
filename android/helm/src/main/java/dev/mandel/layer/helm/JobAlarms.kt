@@ -58,6 +58,10 @@ internal class JobAlarms(private val app: Context) {
 
     @Synchronized
     fun continueTrigger(t: Occurrence, reply: Ask) {
+        val p = requireNotNull(db.get(t.job))
+        if (p.spec.threadMode == ConversationMode.THIS_CHAT && app is HelmApp) {
+            check(app.agent.chat(p.source)?.head?.personal == true) { "Linked personal chat is no longer available" }
+        }
         val task = db.continueTrigger(t, reply)
         check(start(task)) { "Couldn’t start the reply" }
         refresh()
@@ -88,6 +92,9 @@ internal class JobAlarms(private val app: Context) {
         for (old in item.plans) runCatching {
                 if (item.deleted) {
                     val p = old.copy(revision = old.revision + 2)
+                    if (p.spec.threadMode == ConversationMode.THIS_CHAT && app is HelmApp) {
+                        check(app.agent.chat(p.source)?.head?.personal == true) { "Linked personal chat is no longer available" }
+                    }
                     if (p.active) {
                         p.spec.bindings.forEach(bindings::file)
                         consumer.verify(p)
@@ -292,10 +299,14 @@ internal class JobAlarms(private val app: Context) {
     /** A check-in may already have fired and be waiting for the owner's turn to end. */
     @Synchronized
     fun chatDeleted(source: String) {
-        val (linked, wait) = db.forget(source)
+        val (linked, wait, routines) = db.forget(source)
         wait?.let {
             db.sweepWatches()
             runCatching { disarm(it) }.onFailure(::failed)
+        }
+        routines.forEach { r ->
+            stop(r.id)
+            runCatching { disarm(r) }.onFailure(::failed)
         }
         for ((_, task) in claims) {
             if (task.lease?.id in linked) stops[task.id]?.cancel()
@@ -306,10 +317,20 @@ internal class JobAlarms(private val app: Context) {
 
     @Synchronized
     fun purgeChat(source: String) {
-        val (linked, wait) = db.purgeChat(source)
+        val (linked, wait, routines) = db.purgeChat(source)
         wait?.let {
             db.sweepWatches()
             runCatching { disarm(it) }.onFailure(::failed)
+        }
+        routines.forEach { r ->
+            stop(r.id)
+            runCatching { disarm(r) }.onFailure(::failed)
+            runCatching { RunService.clearJob(app, r.id) }
+            if (app is HelmApp) app.agent.clearRoutine(r.id)
+        }
+        if (routines.isNotEmpty()) {
+            val snapshot = db.snapshot()
+            bindings.sweep((snapshot.plans + snapshot.pending.map { it.plan }).flatMap { it.spec.bindings })
         }
         for ((_, task) in claims) {
             if (task.lease?.id in linked) stops[task.id]?.cancel()
@@ -414,11 +435,15 @@ internal class JobAlarms(private val app: Context) {
                 obj.put("model", JSONObject().put("label", m.label).put("accountId", m.accountId).put("modelId", m.modelId))
             }
         }
+        val allRoutines = scheduled == null && Tools.Group.MEMORY !in off
+        val existing = id?.let { db.get(it)?.takeIf { p -> p.spec.waitHop == 0 && (allRoutines || p.source == source) } }
         raw?.let {
             it.only(
                 "id", "name", "when", "trigger", "bindings", "threadMode", "lateSeconds", "ask", "agent", "js", "model", "memory", "off")
             it.remove("id")
-            if (action == "add" && !it.has("threadMode")) it.put("threadMode", ConversationMode.SHARED.name)
+            if (action == "add" && !it.has("threadMode")) {
+                it.put("threadMode", existing?.spec?.threadMode?.name ?: ConversationMode.SHARED.name)
+            }
             resolveModelField(it)
             if (it.has("js")) it.put("triage", true)
             it.optJSONObject("agent")?.let(::resolveModelField)
@@ -434,12 +459,12 @@ internal class JobAlarms(private val app: Context) {
                     t.put("notification", NotificationFilter.parse(t.getJSONObject("notification"), ::resolve).json())
             }
         }
-        val allRoutines = scheduled == null && Tools.Group.MEMORY !in off
         fun summary(p: Plan) =
             JSONObject()
                 .put("id", p.id)
                 .put("name", p.spec.name)
                 .put("state", p.state.name)
+                .put("threadMode", p.spec.threadMode.name)
                 .put("next", if (p.active && p.next > 0) localTime(p.next) else null)
         if (action == "list")
             return JSONArray(db.plans().filter { it.spec.waitHop == 0 && (allRoutines || it.source == source) }.map(::summary)).toString()
@@ -450,7 +475,11 @@ internal class JobAlarms(private val app: Context) {
             return summary(p).put("spec", JSONObject(p.spec.json)).put("last", last?.result?.kind?.name).toString()
         }
         require(action == "add" || id != null) { "Job id required" }
-        val proposed = db.propose(source, action, id, raw?.let { JobSpec.parse(it, off, model) }, clock(), allowAnySource = allRoutines)
+        val spec = raw?.let { JobSpec.parse(it, off, model, source = source) }
+        if (spec?.threadMode == ConversationMode.THIS_CHAT) {
+            require(app.agent.chat(source)?.head?.personal == true) { "THIS_CHAT requires an existing personal chat" }
+        }
+        val proposed = db.propose(source, action, id, spec, clock(), allowAnySource = allRoutines)
         val needsAlarmAccess = action in setOf("add", "resume") && proposed.plan.requiresExactAlarm && !alarms.canScheduleExactAlarms()
         val needsNotificationAccess = action in setOf("add", "resume") && proposed.plan.notification != null &&
             runCatching { consumer.checkAccess(proposed.plan.copy(epoch = null)) }.isFailure
@@ -461,6 +490,7 @@ internal class JobAlarms(private val app: Context) {
         return JSONObject()
             .put("id", proposed.plan.id)
             .put("state", current?.state?.name ?: if (action == "remove") "Removed" else "Applied")
+            .put("threadMode", (current ?: proposed.plan).spec.threadMode.name)
             .put("recurring", (current ?: proposed.plan).spec.recurring)
             .put("next", current?.takeIf { it.active && it.next > 0 }?.next?.let(::localTime))
             .toString()
@@ -510,6 +540,9 @@ internal class JobAlarms(private val app: Context) {
             consumer.verify(old)
         }
         if (request.action == "runNow" && spec.waitHop > 0) check(spec.kind == JobKind.TIMER)
+        if (request.action in setOf("add", "resume", "runNow") && spec.threadMode == ConversationMode.THIS_CHAT && app is HelmApp) {
+            check(app.agent.chat(request.plan.source)?.head?.personal == true) { "Linked personal chat is no longer available" }
+        }
         if (request.action in setOf("add", "resume") && request.plan.requiresExactAlarm) {
             check(alarms.canScheduleExactAlarms()) { "Grant alarm access first" }
         }
@@ -635,7 +668,9 @@ internal class JobAlarms(private val app: Context) {
     @Synchronized
     fun startFresh(id: String) {
         check(claims.values.none { it.plan.id == id })
-        db.get(id)?.sharedChat?.let(::detach)
+        val plan = requireNotNull(db.get(id))
+        check(plan.spec.threadMode == ConversationMode.SHARED) { "Only shared routine chats can start a fresh thread" }
+        plan.sharedChat?.let(::detach)
     }
 
     @Synchronized
@@ -676,6 +711,17 @@ internal class JobAlarms(private val app: Context) {
         try {
             currentCoroutineContext().ensureActive()
             val p = task.plan
+            val target =
+                when {
+                    p.spec.threadMode == ConversationMode.THIS_CHAT -> {
+                        val bound = requireNotNull(p.spec.chatId)
+                        check(bound == p.source)
+                        check(task.target == null || task.target == bound)
+                        bound
+                    }
+                    task.reply != null -> task.target
+                    else -> p.spec.chatId ?: p.sharedChat
+                }
             val run =
                 Execution(
                     p.spec,
@@ -685,7 +731,7 @@ internal class JobAlarms(private val app: Context) {
                     p.source,
                     task.slot,
                     task.input,
-                    if (task.reply != null) task.target else p.spec.chatId ?: p.sharedChat,
+                    target,
                     task.fence,
                     p.deadline,
                     background = task.id !in foreground.value,
@@ -705,10 +751,12 @@ internal class JobAlarms(private val app: Context) {
                         }
                         throw e
                     }
-                    app.agent.scheduledRunner.run(run, if (run.background) 240000L else 3600000L)
+                    app.agent.scheduledRunner.run(run, run.timeoutMs())
                 }
         } catch (e: CancellationException) {
-            if (stop.isActive) result = Outcome(ResultKind.Failed, "Interrupted")
+            val preempted = generateSequence<Throwable>(e) { it.cause }.filterIsInstance<SchedulerPreemptedException>().firstOrNull()
+            if (preempted != null) result = Outcome(ResultKind.Stopped, "Interrupted by Android (reason ${preempted.stopReason})", neutral = true)
+            else if (stop.isActive) result = Outcome(ResultKind.Failed, "Interrupted")
             throw e
         } catch (e: Exception) {
             result = Outcome(ResultKind.Failed, e.message ?: "Job failed")

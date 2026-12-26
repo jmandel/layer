@@ -127,7 +127,8 @@ internal enum class JobKind {
 
 internal enum class ConversationMode {
     NEW_PER_RUN,
-    SHARED
+    SHARED,
+    THIS_CHAT
 }
 
 internal sealed interface Trigger {
@@ -506,6 +507,12 @@ internal data class JobSpec(
             body.put("model", model.json()).put("off", JSONArray(off.map { it.name })).put("memory", Tools.Group.MEMORY !in off)
             val max = if (body.has("maxSteps")) body.number("maxSteps", 1, Int.MAX_VALUE.toLong()).toInt() else null
             val mode = ConversationMode.valueOf(o.optString("threadMode", "NEW_PER_RUN"))
+            val prompt = text.takeIf { field == "prompt" }
+            val chatId =
+                if (mode == ConversationMode.THIS_CHAT) {
+                    require(prompt != null) { "THIS_CHAT requires an agent prompt" }
+                    requireNotNull(source?.takeIf { it.isNotBlank() }) { "THIS_CHAT requires the originating conversation" }
+                } else null
             val pins = if (o.has("bindings")) o.getJSONArray("bindings") else JSONArray()
             require(pins.length() <= 8)
             val bindings = List(pins.length()) { Binding.parse(pins.getJSONObject(it)) }
@@ -528,10 +535,10 @@ internal data class JobSpec(
                 trigger,
                 late * 1000,
                 if (js) o.getJSONObject("js").text("code") else null,
-                text.takeIf { field == "prompt" },
+                prompt,
                 model,
                 off,
-                null,
+                chatId,
                 max,
                 json.toString(),
                 threadMode = mode,

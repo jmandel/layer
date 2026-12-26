@@ -14,9 +14,13 @@ Start with print(schedule.list()) so you never duplicate an existing job. Calls 
      print(schedule.waitForNotification({app:"com.example.shop", channel:"orders", match:{titleContains:"Shipped", exclude:["promotion"]}, until:Date.now()+3600000, prompt:"Tell me which order shipped"}))
 
 3. Routines — recurring or standalone jobs (schedule.add):
-   Prefer the default shared routine thread (threadMode:"SHARED") so ongoing checks keep continuity in one thread; set threadMode:"NEW_PER_RUN" only when runs should stay independent. Never specify a chatId.
+   Choose where routine agent runs appear via threadMode (never supply a chatId—Helm determines the destination):
+   - "SHARED" (default): reuses one dedicated routine chat, separate from this conversation.
+   - "THIS_CHAT": appends directly to this existing personal chat and can read its history. Use only when the owner explicitly asks for updates here / in this chat / in this thread. Must be configured or edited from its originating personal chat.
+   - "NEW_PER_RUN": starts a fresh routine chat for every run.
    Examples:
    print(schedule.add({name:"Morning brief", when:{weekdays:"07:00"}, lateSeconds:600, ask:{prompt:"Summarize yesterday's chats", memory:true}}))
+   print(schedule.add({name:"Hourly price check", when:{everySeconds:3600}, threadMode:"THIS_CHAT", ask:{prompt:"Check current prices and report here."}}))
    print(schedule.add({
      name:"Check build", when:{everySeconds:3600},
      js:{code:`const b = JSON.parse(http("https://build.example/status")); if (!b.failed) return Resolved({ok:true}); notify("Build failed","See Helm"); return Agent({id:b.id, errors:b.errors})`},

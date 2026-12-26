@@ -728,8 +728,18 @@ class Agent(private val app: Context) {
 
     internal val scheduledRunner = ScheduledRunner(::script, { run, prompt ->
         ready.await()
-        val target = run.targetChatId?.takeIf { id -> run.reply != null || !run.shared ||
-            chat(id)?.let { it.originRoutineId == run.jobId && it.promotedAt == null } == true }
+        val target =
+            if (run.personalTarget) {
+                val id = requireNotNull(run.targetChatId)
+                require(id == run.source && id == run.spec.chatId)
+                id
+            } else {
+                run.targetChatId?.takeIf { id ->
+                    run.reply != null ||
+                        !run.shared ||
+                        chat(id)?.let { it.originRoutineId == run.jobId && it.promotedAt == null } == true
+                }
+            }
         try { worker.scheduled(target ?: newId(), run.copy(targetChatId = target), prompt) } finally { syncNow() }
     }) { run, action, json -> app.jobs.transition(run, action, json) }
 

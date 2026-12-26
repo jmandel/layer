@@ -27,14 +27,17 @@ class IntervalService : JobService() {
             } catch (e: Exception) {
                 jobs.failed(e)
             } finally {
-                if (active.remove(params.jobId) != null) jobFinished(params, false)
+                if (active[params.jobId] === coroutineContext[Job]) {
+                    active.remove(params.jobId)
+                    jobFinished(params, false)
+                }
             }
         }
         return true
     }
 
     override fun onStopJob(params: JobParameters): Boolean {
-        active.remove(params.jobId)?.cancel()
+        active.remove(params.jobId)?.cancel(SchedulerPreemptedException(params.stopReason))
         return false
     }
 

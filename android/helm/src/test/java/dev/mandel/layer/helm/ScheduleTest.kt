@@ -113,6 +113,27 @@ class ScheduleTest {
     }
 
     @Test
+    fun thisChatDerivesDestinationFromTrustedSourceOnly() {
+        val raw = JSONObject("""{"name":"Ride","threadMode":"THIS_CHAT","when":{"everySeconds":3600},"ask":{"prompt":"Check fares"}}""")
+        assertTrue(runCatching { JobSpec.parse(raw) }.isFailure)
+        assertTrue(runCatching { JobSpec.parse(raw, source = "") }.isFailure)
+        val parsed = JobSpec.parse(raw, source = "personal-1")
+        assertEquals(ConversationMode.THIS_CHAT, parsed.threadMode)
+        assertEquals("personal-1", parsed.chatId)
+        val persisted = JSONObject(parsed.json)
+        assertEquals("THIS_CHAT", persisted.getString("threadMode"))
+        assertFalse(persisted.has("chatId"))
+        assertFalse(persisted.getJSONObject("ask").has("chatId"))
+        assertEquals(parsed, JobSpec.parse(persisted, source = "personal-1"))
+        val pureScript = JSONObject("""{"name":"Script","threadMode":"THIS_CHAT","when":{"everySeconds":3600},"js":{"code":"return Resolved(null)"}}""")
+        assertTrue(runCatching { JobSpec.parse(pureScript, source = "personal-1") }.isFailure)
+        val withExplicitChatId = JSONObject("""{"name":"Ride","threadMode":"THIS_CHAT","when":{"everySeconds":3600},"ask":{"prompt":"Check","chatId":"other"}}""")
+        assertTrue(runCatching { JobSpec.parse(withExplicitChatId, source = "personal-1") }.isFailure)
+        val triageWithAgent = JSONObject("""{"name":"Ride","threadMode":"THIS_CHAT","when":{"everySeconds":3600},"js":{"code":"return Agent(null)"},"agent":{"prompt":"Check"}}""")
+        assertEquals("personal-1", JobSpec.parse(triageWithAgent, source = "personal-1").chatId)
+    }
+
+    @Test
     fun watchAndNotificationCannotExpandAtResumption() {
         val now = 4000L
         val args = JSONObject("""{"prompt":"go","until":900000,"everySeconds":60,"check":"return false"}""")

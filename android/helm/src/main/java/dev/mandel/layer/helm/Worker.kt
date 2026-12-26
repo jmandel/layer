@@ -68,6 +68,7 @@ class Worker(
     internal var admitting: (Execution,String) -> Unit = { _,_ -> }
     internal var linked: (Execution,String) -> Unit = { _,_ -> }
     internal var promoted: (String) -> Unit = {}
+    internal var personalAdmissionWaitMs: Long = 90_000L
     private val lock = Any()
     private val busy = HashMap<String, Busy>()
     private val deferred = mutableMapOf<String,List<Ask>>()
@@ -379,35 +380,63 @@ class Worker(
 
     /** A check-in may have to wait through several owner runs. Retry admission after each,
      * joining outside the lock so cancellation never stops someone else's turn. */
-    private suspend fun admit(id: String, run: Execution, prompt: String): Busy? {
+    private sealed interface Admission {
+        data class Admitted(val busy: Busy) : Admission
+        data object Gone : Admission
+        data class Skipped(val reason: String) : Admission
+    }
+
+    private suspend fun admit(id: String, run: Execution, prompt: String): Admission {
         val spec = run.spec
         val context = currentCoroutineContext()
+        val boundedPersonal = run.personalTarget && run.reply == null
+        val waitUntil = if (boundedPersonal) System.currentTimeMillis() + personalAdmissionWaitMs else Long.MAX_VALUE
         while (true) {
-            if ((spec.chatId != null || run.reply != null && run.targetChatId != null) && store.chat(id) == null) return null
+            if ((spec.chatId != null || run.reply != null && run.targetChatId != null) && store.chat(id) == null) return Admission.Gone
             checkingAdmission(run)
+            var skipped: String? = null
             val other = synchronized(lock) {
                 context.ensureActive()
                 val active = busy[id]
                 if (active == null) {
                     val existing = store.open.value[id]
-                    if (run.reply != null && run.targetChatId != null && existing == null) return null
-                    if (run.reply == null && run.shared && run.targetChatId != null && (existing?.originRoutineId != run.jobId || existing.promotedAt != null)) return null
-                    if (spec.waitHop > 0 && existing == null) return null
+                    if (run.reply != null && run.targetChatId != null && existing == null) return Admission.Gone
+                    if (run.personalTarget) {
+                        if (id != run.source || id != spec.chatId || existing?.head?.personal != true) return Admission.Gone
+                        if (boundedPersonal && id in deferred) {
+                            skipped = "Skipped while owner message is queued"
+                            return@synchronized null
+                        }
+                        if (boundedPersonal && existing.pendingQuestions() != null) {
+                            skipped = "Skipped while waiting for owner answer"
+                            return@synchronized null
+                        }
+                    }
+                    if (run.reply == null && run.shared && run.targetChatId != null && (existing?.originRoutineId != run.jobId || existing.promotedAt != null)) return Admission.Gone
+                    if (spec.waitHop > 0 && existing == null) return Admission.Gone
                     admitting(run,id)
                     if (existing == null) store.add(Chat(id,spec.name,model = spec.model,off = spec.off,
                         originRoutineId = run.jobId,originRunId = run.lease?.id ?: run.claimId))
-                    if (run.reply != null) promote(id)
+                    if (run.reply != null && !run.personalTarget) promote(id)
                     store.edit(id) { chat -> chat.with(Entry(parent = chat.leaf,kind = Entry.Kind.OWNER,text = prompt,
                         files = run.reply?.files.orEmpty(), routineRunId = run.claimId.takeIf { spec.waitHop == 0 },model = if (spec.waitHop == 0) spec.name else "")) }
                     val budget = context[ProgramBudget]
-                    return launchRun(id, emptyList(), run) {
+                    return Admission.Admitted(launchRun(id, emptyList(), run) {
                         if (budget == null) work(id) else withContext(budget) { work(id) }
-                    }
+                    })
                 }
-                check(spec.waitHop > 0) { "The scheduled chat is busy" }
+                check(spec.waitHop > 0 || run.personalTarget) { "The scheduled chat is busy" }
                 active.job
             }
-            other.join()
+            skipped?.let { return Admission.Skipped(it) }
+            if (boundedPersonal) {
+                val remaining = waitUntil - System.currentTimeMillis()
+                if (remaining <= 0 || withTimeoutOrNull(remaining) { other!!.join() } == null) {
+                    return Admission.Skipped("Skipped because linked chat was busy")
+                }
+            } else {
+                other!!.join()
+            }
         }
     }
 
@@ -415,8 +444,12 @@ class Worker(
 
     internal suspend fun scheduled(id: String, execution: Execution, prompt: String): Outcome {
         val spec = execution.spec
-        val run = admit(id, execution, prompt) ?: return Outcome(
-            if (spec.waitHop > 0) ResultKind.Stopped else ResultKind.Failed, "The scheduled chat is gone")
+        val run = when (val admission = admit(id, execution, prompt)) {
+            is Admission.Admitted -> admission.busy
+            Admission.Gone -> return Outcome(
+                if (spec.waitHop > 0) ResultKind.Stopped else ResultKind.Failed, "The scheduled chat is gone")
+            is Admission.Skipped -> return Outcome(ResultKind.Stopped, admission.reason, neutral = true)
+        }
         store.sort()
         try {
             if (execution.shared && execution.reply == null) {

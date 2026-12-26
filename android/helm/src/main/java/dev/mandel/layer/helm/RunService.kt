@@ -262,5 +262,11 @@ class RunService : Service() {
         }
 
         fun clear(ctx: Context, chat: String) = manager(ctx).cancel(chat, 2)
+
+        fun clearJob(ctx: Context, job: String) {
+            val nm = manager(ctx)
+            nm.cancel(job, 3)
+            nm.cancel(job, 5)
+        }
     }
 }
