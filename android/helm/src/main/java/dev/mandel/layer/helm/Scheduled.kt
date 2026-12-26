@@ -283,10 +283,20 @@ internal fun androidx.compose.foundation.lazy.LazyListScope.routineItems(
                     p.notification != null -> "${p.spec.cadenceSummary} · ${p.matches} matches"
                     else -> "${p.spec.cadenceSummary} · Next ${localTime(p.next)}"
                 }
-            if (p.state == JobState.Paused) {
+            val linkedChat = p.sharedChat ?: p.spec.chatId ?: p.source.takeIf { it.isNotBlank() && it in titles }
+            if (p.state == JobState.Paused || linkedChat != null) {
                 Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) { WorkRow(p.spec.name, status) { onOpen(p.id) } }
-                    TextButton({ onOpen(p.id) }, Modifier.semantics { contentDescription = "Review ${p.spec.name}" }) { Text("Review") }
+                    if (linkedChat != null) {
+                        TextButton(
+                            { chat(linkedChat) },
+                            Modifier.semantics { contentDescription = "Open chat for ${p.spec.name}" }) {
+                                Text("Chat")
+                            }
+                    }
+                    if (p.state == JobState.Paused) {
+                        TextButton({ onOpen(p.id) }, Modifier.semantics { contentDescription = "Review ${p.spec.name}" }) { Text("Review") }
+                    }
                 }
             } else WorkRow(p.spec.name, status) { onOpen(p.id) }
         }
@@ -477,7 +487,7 @@ internal fun Scheduled(
                         p.reason?.let { Detail(it) }
                         if (p.notification != null) Detail("${p.matches} matches · ${p.suppressed} suppressed")
                         if (p.failures >= 3) Detail("Paused after ${p.failures} failed runs.")
-                        Actions(p, records.any { it.result.kind == ResultKind.Running }, access, back)
+                        Actions(p, records.any { it.result.kind == ResultKind.Running }, access, back, openChat)
                         SectionTitle("Triggers", Modifier.padding(top = 12.dp))
                     }
                     items(list.triggers.filter { it.job == p.id }, key = { "trigger:${it.id}" }) { t ->
@@ -500,12 +510,14 @@ internal fun Scheduled(
 }
 
 @Composable
-private fun Actions(plan: Plan, running: Boolean, access: Boolean, back: () -> Unit) {
+private fun Actions(plan: Plan, running: Boolean, access: Boolean, back: () -> Unit, openChat: (String) -> Unit) {
     val jobs = LocalContext.current.jobs
     if (plan.spec.waitHop > 0) {
         WaitCard(plan)
         return
     }
+    val boundChat = plan.sharedChat ?: plan.spec.chatId
+    val jumpChat = boundChat ?: plan.source.takeIf { it.isNotBlank() }
     var deleting by remember { mutableStateOf(false) }
     fun change(action: String) = jobs.change { jobs.approve(Proposal("", action, plan)) }
     if (deleting)
@@ -526,6 +538,9 @@ private fun Actions(plan: Plan, running: Boolean, access: Boolean, back: () -> U
         )
     if (plan.requiresExactAlarm && !access && plan.state != JobState.Finished) AlarmAccess()
     FlowRow {
+        if (jumpChat != null) {
+            TextButton({ openChat(jumpChat) }) { Text(if (boundChat != null) "Open chat" else "Source chat") }
+        }
         if (plan.sharedChat != null && !running) TextButton({ jobs.change { jobs.startFresh(plan.id) } }) { Text("Start fresh") }
         if (running) FilledTonalButton({ jobs.change { jobs.stopRoutine(plan.id) } }) { Text("Stop") }
         else if (plan.state != JobState.Finished && plan.reason != "Review access")
