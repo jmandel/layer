@@ -5,6 +5,9 @@ import kotlin.math.abs
 
 /** How light a picture is at points all over it: enough to tell whether it changed. */
 class Light private constructor(private val levels: IntArray) {
+    /** Whether every sampled pixel is pure black (e.g. a FLAG_SECURE window on a virtual display). */
+    val isBlack: Boolean get() = levels.all { it == 0 }
+
     /** Whether anything looks different, but for something as small as a blinking cursor. */
     fun differs(from: Light) = (0 until BANDS).any { changed(from, it) }
 

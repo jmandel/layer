@@ -90,6 +90,14 @@ data class Run(
     val lookedForApp: Boolean = false,
     /** What the owner added meanwhile, in display order. Each message says when to read it. */
     val queued: List<Ask> = emptyList(),
+    /** Whether the hidden screen is currently hidden by FLAG_SECURE. */
+    val screenSecure: Boolean = false,
+    /** Package name of the foreground app on the hidden screen, if known. */
+    val screenApp: String? = null,
+    /** Consecutive failed or no-op screen interactions on the current screen. */
+    val screenErrors: Int = 0,
+    /** Package name of the app currently handed off to the owner's main display. */
+    val handedOffApp: String? = null,
 )
 
 /** Whether a program already printed the screen as it still is. [saw]: how it last read it, if it did nothing since. */
@@ -330,7 +338,7 @@ class Agent(private val app: Context) {
      * Sends [text]. In a chat that's working it's read when [how] says, with [at]
      * its place among those waiting. Returns the chat's id.
      */
-    fun send(chatId: String?, text: String, seen: String? = null, files: List<Attached> = emptyList(), how: How = How.NEXT, at: Int? = null): String {
+    fun send(chatId: String?, text: String, seen: String? = null, files: List<Attached> = emptyList(), how: How = DEFAULT_ENQUEUED_HOW, at: Int? = null): String {
         val id = chatId ?: newId()
         if (chatId != null) chat(chatId) // so that nobody waits for the disk in there
         worker.say(id, Ask(newId(), text, files, how), seen.orEmpty(), at) {
@@ -407,9 +415,47 @@ class Agent(private val app: Context) {
     /** The room the owner has to watch a screen in, when there's a pane for it. New screens are made to fill it. */
     @Volatile var stage: Shape? = null
 
-    /** The owner turned to something else: every screen is Helm's again, now. */
+    /** The owner turned to something else: every screen is Helm's again, now (except apps explicitly handed off to the main display). */
     fun handBack() {
-        for (r in store.runs.value.values) if (r.driving && r.screen != null) setDriving(r.screen, false)
+        for (r in store.runs.value.values) if (r.driving && r.screen != null && r.handedOffApp == null) setDriving(r.screen, false)
+    }
+
+    /** Moves the run's app onto the owner's main display and pauses Helm until they return it. */
+    fun handoffToOwner(chatId: String, onResult: ((String?) -> Unit)? = null) {
+        val run = store.run(chatId) ?: return
+        val screen = run.screen ?: return
+        val server = servers[chatId] ?: Phone.server.value ?: return
+        scope.launch {
+            val res = runCatching { server.handoffToOwner(screen) }.getOrElse { "error: ${it.message}" }
+            if (res.startsWith("error:")) {
+                withContext(Dispatchers.Main) { onResult?.invoke(res.removePrefix("error: ").trim()) }
+            } else {
+                val pkg = res.takeUnless { it == "ok" } ?: run.screenApp ?: chat(chatId)?.lastApp ?: ""
+                store.change(chatId) { it.copy(driving = true, handedOffApp = pkg, screenErrors = 0) }
+                withContext(Dispatchers.Main) { onResult?.invoke(null) }
+            }
+        }
+    }
+
+    /** Brings a handed-off app back onto Helm's hidden display and resumes the run. */
+    fun reclaimFromOwner(chatId: String) {
+        val run = store.run(chatId) ?: return
+        val screen = run.screen ?: return
+        val server = servers[chatId] ?: Phone.server.value
+        scope.launch {
+            if (server != null) runCatching { server.reclaimFromOwner(screen) }
+            val secure = server?.let { runCatching { it.isSecure(screen) }.getOrDefault(false) } ?: false
+            val top = server?.let { runCatching { it.topApp(screen) }.getOrNull() }
+            store.change(chatId) {
+                it.copy(
+                    handedOffApp = null,
+                    driving = false,
+                    screenErrors = 0,
+                    screenSecure = secure,
+                    screenApp = top ?: it.screenApp,
+                )
+            }
+        }
     }
 
     init {
@@ -520,10 +566,14 @@ class Agent(private val app: Context) {
             val server = servers.remove(id)
             val screen = store.run(id)?.screen ?: return
             if (server == null) return
-            runCatching { server.picture(screen, 900) }.getOrNull()?.let { b ->
-                if (leaf == null || store.chat(id) == null) return@let
-                runCatching { chats.savePicture("left-$leaf", b) }
-                store.edit(id) { it.copy(pictureAt = leaf) }
+            val handedOff = store.run(id)?.handedOffApp != null
+            val secure = handedOff || runCatching { server.isSecure(screen) }.getOrDefault(false)
+            if (!secure) {
+                runCatching { server.picture(screen, 900) }.getOrNull()?.let { b ->
+                    if (leaf == null || store.chat(id) == null) return@let
+                    runCatching { chats.savePicture("left-$leaf", b) }
+                    store.edit(id) { it.copy(pictureAt = leaf) }
+                }
             }
             runCatching { server.releaseScreen(screen) }
         }
@@ -673,7 +723,10 @@ class Agent(private val app: Context) {
     }
 
     private suspend fun waitWhileDriving(id: String) {
-        if (store.run(id)?.driving == true) store.runs.first { it[id]?.driving != true || worker.wanted(id) }
+        val cur = store.run(id)
+        if (cur?.driving == true || cur?.handedOffApp != null) {
+            store.runs.first { (it[id]?.driving != true && it[id]?.handedOffApp == null) || worker.wanted(id) }
+        }
     }
 
     /**
@@ -711,6 +764,7 @@ class Agent(private val app: Context) {
         var entry = ""
         var report = ScreenReport()
         var usedScreen = false
+        var actedOnScreen = false
         /** The screen as the program last read it, if it did nothing since. */
         var saw: String? = null
         /** Pictures to keep for the owner as they were before the model's copy was made. */
@@ -755,6 +809,7 @@ class Agent(private val app: Context) {
         desk.entry = e.id
         desk.report = ScreenReport()
         desk.usedScreen = false
+        desk.actedOnScreen = false
         desk.saw = null
         val ran = desk.session.model(a) { printed ->
             store.tool(id, e.id) { it.copy(output = printed.takeLast(LIVE_TAIL)) }
@@ -763,16 +818,19 @@ class Agent(private val app: Context) {
         val said = if (desk.session.halted) (Told.halted(desk.session.did) + "\n" + ran).trim() else ran
         val screen = store.run(id)?.screen?.takeIf { desk.usedScreen && server != null } ?: return said.ifEmpty { "(It printed nothing.)" }
         val now = server!!.see(screen)
+        val secure = runCatching { server.isSecure(screen) }.getOrDefault(false)
+        val topApp = runCatching { server.topApp(screen) }.getOrNull()
         // A picture is the only way to know a screen without words, so one may be shown; the rest only say whether anything changed.
-        val wordless = server.wordless(screen)
+        val wordless = !secure && server.wordless(screen)
         val whole = if (wordless) server.picture(screen, 10_000) else null
-        val b = if (wordless) whole?.let(::forModel) else server.picture(screen, MODEL_SIDE)
+        val b = if (secure) null else if (wordless) whole?.let(::forModel) else server.picture(screen, MODEL_SIDE)
         val looks = b?.let(Light::of)
         val run = store.run(id)
         val same = now == run?.read
-        val still = same && looks != null && run.looked?.let(looks::differs) == false
+        val still = same && (secure || (looks != null && run.looked?.let(looks::differs) == false))
         if (whole != null && b != null && run?.pictured?.let(looks!!::differs) != false && chat(id)?.entry(e.id)?.tool?.pictures.orEmpty().size < PER_PROGRAM) give(id, desk, b, whole)
-        store.change(id) { it.copy(read = now, looked = looks) }
+        val errors = HandoffHint.nextErrors(run?.screenErrors ?: 0, desk.session.failed, desk.actedOnScreen, still)
+        store.change(id) { it.copy(read = now, looked = looks, screenSecure = secure, screenApp = topApp ?: it.screenApp, screenErrors = errors) }
         val popped = server.messages(screen).lines().filter { it.isNotBlank() }.joinToString("") { "\nA message popped up: $it" }
         if (printed(said, desk.saw, now)) return (said + popped).trim()
         desk.report.receipt(said, run?.read.orEmpty(), now, still, popped, desk.session.failed)?.let { shown ->
@@ -811,6 +869,7 @@ class Agent(private val app: Context) {
             waitWhileDriving(id)
             worker.check(id)
             desk.usedScreen = true
+            if (what in SCREEN_ACTIONS) desk.actedOnScreen = true
             if (what == "open" || what == "back" || what == "key" && a.optString("name") in setOf("back", "enter") ||
                 what == "act" && a.optString("action") == "enter") desk.report.full = true
             if (what !in setOf("nodes", "item", "again", "look", "ocr", "scale")) desk.saw = null
@@ -927,6 +986,10 @@ class Agent(private val app: Context) {
                     "key" -> ok(server.key(s, a.optString("name")))
                     "back" -> ok(server.key(s, "back"))
                     "ocr" -> {
+                        if (runCatching { server.isSecure(s) }.getOrDefault(false)) {
+                            store.change(id) { it.copy(screenSecure = true) }
+                            return "error: this app hides its screen from OCR (FLAG_SECURE); use ui.see() or ui.all() instead"
+                        }
                         val b = server.picture(s, 10_000) ?: return "error: no picture yet"
                         val at = a.optJSONArray("at")
                         // The recognizer takes nothing smaller than 32 across.
@@ -938,6 +1001,10 @@ class Agent(private val app: Context) {
                     }
                     "look" -> {
                         delay(400)
+                        if (runCatching { server.isSecure(s) }.getOrDefault(false)) {
+                            store.change(id) { it.copy(screenSecure = true) }
+                            return "This app hides its screen from screenshots (FLAG_SECURE). Use ui.see() or ui.all() to read controls, and el.do('click') if ui.tap() doesn't respond."
+                        }
                         val at = a.optJSONArray("at")
                         if (at == null) {
                             val whole = server.picture(s, 10_000) ?: return "error: no picture yet"
@@ -1185,6 +1252,7 @@ class Agent(private val app: Context) {
         internal fun notePackageReplaced() { packageReplaced = true }
         /** Calls that work without phone control, and the tools that don't. */
         private val NO_PHONE = setOf("http", "apps", "guide", "guideInfo", "scratch", "learn", "note", "db", "linux")
+        private val SCREEN_ACTIONS = setOf("act", "tapAt", "point", "drag", "scroll", "keys", "key", "setText", "paste", "back")
         private val NEED_PHONE = setOf(Tools.Group.PHONE)
         private const val TOO_LONG = "This chat seems to have grown too long for the model, even with old results left out. Choose one that takes more, or go on in a new chat. What it said: "
         private const val OVER = "this chat is over: the owner stopped it"

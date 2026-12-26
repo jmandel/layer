@@ -72,4 +72,13 @@ interface IHelmServer {
     String publishFile(String path, in ParcelFileDescriptor data, long bytes, boolean overwrite);
     String setText(int screen, int ref, String text, String mode);
     String paste(int screen, String text, @nullable String html);
+
+    /** Whether the screen's pixels are hidden by the app (e.g. FLAG_SECURE). */
+    boolean isSecure(int screen);
+    /** Package of the foreground app on this screen, or null. */
+    @nullable String topApp(int screen);
+    /** Moves the screen's foreground app onto the owner's main display and pauses watching it. Returns the package name, or "error: ...". */
+    String handoffToOwner(int screen);
+    /** Moves a handed-off app back from the owner's display onto this hidden screen. */
+    boolean reclaimFromOwner(int screen);
 }

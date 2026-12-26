@@ -23,6 +23,11 @@ class WaitingTest {
 
     @Test fun interruptingIsFurthestFromTheThumb() = assertEquals(How.NOW, HOWS.first())
 
+    @Test fun defaultEnqueuedHowIsWhenDoneAndClosestToThumb() {
+        assertEquals(How.AFTER, DEFAULT_ENQUEUED_HOW)
+        assertEquals(DEFAULT_ENQUEUED_HOW, HOWS.last())
+    }
+
     @Test fun aStepCutShortSaysHow() {
         assertEquals("Not started", cutShort(Told.skipped("the owner sent a message")))
         assertEquals("Ended early for your message", cutShort(Told.halted("ui.back()")))

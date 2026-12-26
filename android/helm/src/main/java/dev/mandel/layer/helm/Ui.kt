@@ -63,6 +63,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextField
@@ -274,7 +275,7 @@ fun HelmUi(
         }
         grown?.let { g ->
             val run = runs[g.chatId]
-            if (run?.screen == null) LaunchedEffect(g) { grown = null }
+            if (run?.screen == null || run.handedOffApp != null) LaunchedEffect(g) { grown = null }
             else Expanded(run, g.from) { grown = null }
         }
         viewing?.let { v -> Viewer(v) { viewing = null } }
@@ -332,6 +333,8 @@ private fun Caption(text: String) = Text(
 
 @Composable
 private fun Wall(live: List<Run>, list: List<Head>, alone: Boolean, onChat: (String) -> Unit) = BoxWithConstraints(Modifier.fillMaxSize()) {
+    val ctx = LocalContext.current
+    val agent = ctx.agent
     // As many columns as show the screens largest.
     val n = live.size
     val columns = (1..n).maxByOrNull { c ->
@@ -342,10 +345,12 @@ private fun Wall(live: List<Run>, list: List<Head>, alone: Boolean, onChat: (Str
         for (row in live.chunked(columns)) Row(Modifier.weight(1f).fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(16.dp, Alignment.CenterHorizontally)) {
             for (r in row) Column(Modifier.weight(1f).fillMaxHeight(), horizontalAlignment = Alignment.CenterHorizontally) {
                 val title = list.firstOrNull { it.id == r.chatId }?.title.orEmpty()
+                val handedLabel = r.handedOffApp?.let { if (it.isBlank()) "the app" else Apps.label(ctx, it) }
                 Text(
                     when {
+                        handedLabel != null -> "You have $handedLabel on your screen."
                         r.driving -> "You have it. Helm waits until you let go."
-                        alone -> "Live. Touch it to take over."
+                        alone -> if (r.screenSecure) "Private screen · showing layout" else "Live. Touch it to take over."
                         else -> title
                     },
                     Modifier.then(if (alone) Modifier else Modifier.clickable { onChat(r.chatId) }).height(CAPTION),
@@ -353,11 +358,36 @@ private fun Wall(live: List<Run>, list: List<Head>, alone: Boolean, onChat: (Str
                 )
                 val use = remember(r.screen) { androidx.compose.runtime.mutableLongStateOf(0L) }
                 Box(Modifier.weight(1f), contentAlignment = Alignment.TopCenter) {
-                    BoxWithConstraints(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
-                        DrivenScreen(r.screen!!, r.shape, Modifier.aspectRatio(r.shape.ratio, matchHeightConstraintsFirst = maxWidth / maxHeight > r.shape.ratio).clip(RoundedCornerShape(16.dp)), use)
+                    if (handedLabel != null) {
+                        Column(
+                            Modifier.align(Alignment.Center).padding(16.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Text("Helm is paused while you step in.", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            FilledTonalButton(onClick = { agent.reclaimFromOwner(r.chatId) }) { Text("Return to Helm") }
+                        }
+                    } else {
+                        BoxWithConstraints(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
+                            DrivenScreen(
+                                r.screen!!, r.shape,
+                                Modifier.aspectRatio(r.shape.ratio, matchHeightConstraintsFirst = maxWidth / maxHeight > r.shape.ratio).clip(RoundedCornerShape(16.dp)),
+                                use,
+                                secure = r.screenSecure,
+                            )
+                        }
                     }
                 }
-                FieldBox(r.screen!!, use, Modifier.padding(top = 8.dp))
+                if (handedLabel == null) {
+                    Row(Modifier.padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        OutlinedButton(onClick = { agent.handoffToOwner(r.chatId) }, modifier = Modifier.heightIn(min = 40.dp)) {
+                            Icon(painterResource(R.drawable.ic_helm_open_phone), null, Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Open on phone")
+                        }
+                    }
+                    FieldBox(r.screen!!, use, Modifier.padding(top = 8.dp))
+                }
             }
         }
     }
@@ -802,10 +832,16 @@ private fun WorkingRow(c: Head, run: Run, live: Boolean, onClick: () -> Unit, on
     Modifier.fillMaxWidth().clickable(onClick = onClick).padding(vertical = 8.dp),
     verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp),
 ) {
-    if (live && run.screen != null) Miniature(run.screen, run.shape, Modifier.width(72.dp), onGrow)
+    val ctx = LocalContext.current
+    if (live && run.screen != null && run.handedOffApp == null) {
+        Miniature(run.screen, run.shape, Modifier.width(72.dp), secure = run.screenSecure, compact = true, onOpen = onGrow)
+    }
     Column(Modifier.weight(1f)) {
         Text(c.title, style = MaterialTheme.typography.bodyLarge, maxLines = 2, overflow = TextOverflow.Ellipsis)
-        Text(run.status, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
+        val status = run.handedOffApp?.let { pkg ->
+            "Waiting for you in ${if (pkg.isBlank()) "the app" else Apps.label(ctx, pkg)}"
+        } ?: run.status
+        Text(status, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
     }
 }
 
@@ -921,8 +957,68 @@ private fun ChatPane(
                                     val moving = last?.tool?.let { it.name != Compactor.NAME && (it.state == ToolRun.State.FORMING || it.state == ToolRun.State.RUNNING) } == true ||
                                         (last?.kind == Entry.Kind.SAY && run.status == "Answering") ||
                                         (last?.kind == Entry.Kind.THINKING && last.turn == run.turnId && run.status == "Thinking")
-                                    if (!moving && !interrupting) LivePhaseLine(run.chatId, run.status, run.statusAt)
-                                    if (showLive && run.screen != null) Miniature(run.screen, run.shape, Modifier.padding(top = 12.dp).width(168.dp), onGrow)
+                                    if (!moving && !interrupting && run.handedOffApp == null) LivePhaseLine(run.chatId, run.status, run.statusAt)
+                                    if (run.handedOffApp != null) {
+                                        val ctx = LocalContext.current
+                                        val appName = if (run.handedOffApp.isBlank()) "the app" else Apps.label(ctx, run.handedOffApp)
+                                        Surface(
+                                            Modifier.fillMaxWidth().padding(top = 12.dp),
+                                            shape = RoundedCornerShape(16.dp),
+                                            color = MaterialTheme.colorScheme.secondaryContainer,
+                                        ) {
+                                            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                                Text("You have $appName on your screen", style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.onSecondaryContainer)
+                                                Text("Helm is paused until you hand it back.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSecondaryContainer)
+                                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                                    FilledTonalButton(onClick = { agent.reclaimFromOwner(chat.id) }) { Text("Return to Helm") }
+                                                    if (run.handedOffApp.isNotBlank()) {
+                                                        OutlinedButton(onClick = { host.openApp(run.handedOffApp) }) { Text("Open $appName") }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    } else if (showLive && run.screen != null) {
+                                        val ctx = LocalContext.current
+                                        val appName = run.screenApp?.let { Apps.label(ctx, it) }
+                                        val suggestHandoff = HandoffHint.shouldSuggest(run.screenSecure, run.screenErrors)
+                                        Row(
+                                            Modifier.fillMaxWidth().padding(top = 12.dp),
+                                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                            verticalAlignment = Alignment.Bottom,
+                                        ) {
+                                            Miniature(
+                                                run.screen, run.shape, Modifier.width(168.dp),
+                                                secure = run.screenSecure, appLabel = appName, onOpen = onGrow,
+                                            )
+                                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                                if (suggestHandoff) {
+                                                    Text(
+                                                        "This screen is private and Helm hit repeated errors. Open it on your phone to step in.",
+                                                        style = MaterialTheme.typography.bodySmall,
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    )
+                                                    FilledTonalButton(onClick = { agent.handoffToOwner(chat.id) }) {
+                                                        Icon(painterResource(R.drawable.ic_helm_open_phone), null, Modifier.size(16.dp))
+                                                        Spacer(Modifier.width(6.dp))
+                                                        Text("Open on phone")
+                                                    }
+                                                } else {
+                                                    if (run.screenSecure) {
+                                                        Text(
+                                                            "${appName ?: "This app"} hides its screen from preview.",
+                                                            style = MaterialTheme.typography.bodySmall,
+                                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                        )
+                                                    }
+                                                    OutlinedButton(onClick = { agent.handoffToOwner(chat.id) }) {
+                                                        Icon(painterResource(R.drawable.ic_helm_open_phone), null, Modifier.size(16.dp))
+                                                        Spacer(Modifier.width(6.dp))
+                                                        Text("Open on phone")
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                                     // A gesture under way finishes first, so an interruption can take some seconds. Last, where it's sure to show.
                                     if (interrupting) LivePhaseLine(run.chatId, run.status, run.statusAt)
                                 } else if (showLive) LeftBehind(host, chat)
@@ -1350,12 +1446,12 @@ fun Composer(
     val scheme = MaterialTheme.colorScheme
     val ready = draft.text.isNotBlank() || draft.files.isNotEmpty()
     /** Sent with nothing more said. */
-    val usual = draft.editing?.ask?.how ?: How.NEXT
+    val usual = draft.editing?.ask?.how ?: DEFAULT_ENQUEUED_HOW
     fun send(how: How? = null) {
         host.voice.stop()
         if (drafts[chat].let { it.text.isBlank() && it.files.isEmpty() }) return
         val d = drafts.take(chat)
-        onSend(d, how ?: d.editing?.ask?.how ?: How.NEXT)
+        onSend(d, how ?: d.editing?.ask?.how ?: DEFAULT_ENQUEUED_HOW)
     }
     fun listen() {
         val before = drafts[chat].text.trimEnd()

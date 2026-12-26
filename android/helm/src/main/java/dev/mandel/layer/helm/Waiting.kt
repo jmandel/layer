@@ -78,7 +78,10 @@ private val How.choice get() = when (this) { How.AFTER -> "When it's done"; How.
 internal val How.sending get() = when (this) { How.AFTER -> "Send when it's done"; How.NEXT -> "Send at next step"; How.NOW -> "Interrupt now" }
 
 /** As in the menus, which open upwards from the thumb: what cuts work off is the furthest from it. */
-internal val HOWS = listOf(How.NOW, How.AFTER, How.NEXT)
+internal val HOWS = listOf(How.NOW, How.NEXT, How.AFTER)
+
+/** Default delivery mode for newly queued follow-up messages while Helm is busy. */
+internal val DEFAULT_ENQUEUED_HOW = How.AFTER
 
 /** A menu that leaves the keyboard up. Otherwise everything would drop from under the finger as it opened. */
 internal val OVER_KEYBOARD = PopupProperties(WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM)

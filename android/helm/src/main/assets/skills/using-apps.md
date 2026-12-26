@@ -15,8 +15,8 @@ Working through an app's screens when it isn't going smoothly: links that don't 
 - For exact Unicode use ui.setText(field, text, {mode:"replace",verify:"exact"}) on an editable field. Use "selection" only for a known plain-text range. Check "verified" before Enter. On "unsupported" or "uncertain", inspect before retrying. ui.keys types keyboard characters at the cursor.
 - ui.report("auto") skips repeated views. Request ui.report("full") for the entire view or "summary" for highlights in this program. print(ui.see()) always shows the current tree within print limits.
 - For rich text focus the destination first. ui.paste({text, html}) shares the clipboard and restores simple text only when possible. Verify the destination and formatting. Keep private material off the clipboard.
-- A tap did nothing: ui.look(). A pop-up may cover the page, or what you want is only drawn: ui.tap(px, py).
+- A tap did nothing: try el.do("click") (Accessibility click, useful on modal/WebView/secure dialogs), or ui.look() to see if a pop-up covers the page or what you want is only drawn (ui.tap(px, py)). On FLAG_SECURE screens, screenshots and OCR are hidden; use ui.see() / ui.all() and el.do("click").
 - Before you send, book, buy or post, read the final screen back and check names, dates, times, amounts and recipients against the goal. Afterwards, find the confirmation before you report success.
-- Stuck on a sign-in, a CAPTCHA or a fingerprint? Reply with what you need. The owner can tap the live screen and do it, then you go on.
+- Stuck on a sign-in, a CAPTCHA, a fingerprint, or a private screen that won't respond? Reply with what you need. The owner can tap the live screen or open the app on their phone to step in, then return it to you.
 - Read links from a visible share sheet or address bar and verify the target. Copy link and clipboard shortcuts affect the owner's clipboard. Avoid them and never paste unknown contents.
 - For document tabs, formatting and tables read guide("documents-and-spreadsheets"). After navigation get a fresh ui.look() before tapping coordinates.

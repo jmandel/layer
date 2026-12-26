@@ -178,7 +178,7 @@ const ui = (() => {
     },
     paste: options => _op('paste', {text:options.text, html:options.html}),
     see: () => _op('see'),
-    look: q => { _op('look', q == null ? {} : { at: el(q).at }); },
+    look: q => { const note = _op('look', q == null ? {} : { at: el(q).at }); if (note) print(note); },
     ocr: q => ocr(q == null ? null : Array.isArray(q) ? q : el(q).at),
     all, find, findAll, wait,
     tap: (q, y) => { if (y != null) _op('tapAt', { x: q, y }); else el(q).tap(); },

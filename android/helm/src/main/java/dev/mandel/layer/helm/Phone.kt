@@ -125,7 +125,7 @@ class ServerProvider : ContentProvider() {
         when (method) {
             "server" -> extras?.getBinder("server")?.let(Phone::attach)
             // Starts a chat, or adds to one, as if the owner had typed it (tools/helm-chats ask).
-            "ask" -> if (!arg.isNullOrBlank()) return Bundle().apply { putString("chat", context!!.agent.send(extras?.getString("chat"), arg, how = extras?.getString("how")?.let(How::valueOf) ?: How.NEXT)) }
+            "ask" -> if (!arg.isNullOrBlank()) return Bundle().apply { putString("chat", context!!.agent.send(extras?.getString("chat"), arg, how = extras?.getString("how")?.let(How::valueOf) ?: DEFAULT_ENQUEUED_HOW)) }
             "guest" -> return Bundle().apply {
                 val a = JSONObject(String(Base64.decode(arg, Base64.DEFAULT)))
                 val agent = context!!.agent

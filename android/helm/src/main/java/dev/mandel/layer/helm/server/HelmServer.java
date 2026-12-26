@@ -56,7 +56,7 @@ import java.util.concurrent.TimeUnit;
  */
 @SuppressLint({"PrivateApi", "SoonBlockedPrivateApi", "BlockedPrivateApi"})
 public final class HelmServer extends IHelmServer.Stub {
-    public static final int VERSION = 20;
+    public static final int VERSION = 21;
     public static final int PORT = 28417;
     static final String PKG = "dev.mandel.layer.helm";
     static final String AUTHORITY = PKG + ".server";
@@ -96,6 +96,10 @@ public final class HelmServer extends IHelmServer.Stub {
         long lastFrameAt;
         volatile Reading reading = new Reading(List.of());
         final List<Integer> taskIds = new ArrayList<>();
+        /** True while the owner explicitly took this screen's app onto the main display. */
+        volatile boolean handedOff;
+        volatile int handedOffTaskId = -1;
+        volatile String handedOffPkg;
         /** Elements scripts were given, by ref. Refs aren't reused, so an old one can't mean something else. */
         private final java.util.LinkedHashMap<Integer, AccessibilityNodeInfo> kept = new java.util.LinkedHashMap<>();
         private int refs;
@@ -473,11 +477,12 @@ public final class HelmServer extends IHelmServer.Stub {
                 for (Screen s : all) keepAwake(s.id);
             }
             try {
-                for (Screen s : all) trackTasks(s);
+                for (Screen s : all) if (!s.handedOff) trackTasks(s);
                 for (Object t : rootTasks(0)) {
                     if (!(Boolean) field(t, "visible")) continue;
                     int task = (Integer) field(t, "taskId");
                     for (Screen s : all) {
+                        if (s.handedOff) continue;
                         boolean ours;
                         synchronized (s.taskIds) { ours = s.taskIds.contains(task); }
                         if (!ours) continue;
@@ -625,6 +630,132 @@ public final class HelmServer extends IHelmServer.Stub {
     /** Whether nothing in the last reading was in words. */
     @Override public boolean wordless(int id) { return screen(id).reading.getWordless(); }
 
+    private boolean isBlackFrame(Screen s) {
+        synchronized (s) {
+            if (s.last == null) return false;
+        }
+        try {
+            return light(s, new Rect(0, 0, s.width, s.height)).isBlack();
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    @Override public boolean isSecure(int id) {
+        Screen s = screen(id);
+        long me = Binder.clearCallingIdentity();
+        try {
+            if (!isBlackFrame(s)) return false;
+            return !s.reading.getEmpty() || !new Reading(elements(id)).getEmpty();
+        } catch (Exception e) {
+            return false;
+        } finally {
+            Binder.restoreCallingIdentity(me);
+        }
+    }
+
+    @Override public String topApp(int id) {
+        Screen s = screen(id);
+        long me = Binder.clearCallingIdentity();
+        try {
+            if (s.handedOff && s.handedOffPkg != null) return s.handedOffPkg;
+            String fallback = null;
+            for (Object t : rootTasks(id)) {
+                android.content.ComponentName c = (android.content.ComponentName) field(t, "topActivity");
+                if (c == null) c = (android.content.ComponentName) field(t, "baseActivity");
+                if (c == null) continue;
+                if ((Boolean) field(t, "visible")) return c.getPackageName();
+                if (fallback == null) fallback = c.getPackageName();
+            }
+            return fallback;
+        } catch (Exception e) {
+            return null;
+        } finally {
+            Binder.restoreCallingIdentity(me);
+        }
+    }
+
+    @Override public String handoffToOwner(int id) {
+        Screen s = screen(id);
+        long me = Binder.clearCallingIdentity();
+        try {
+            Object chosen = null;
+            for (Object t : rootTasks(id)) {
+                if (chosen == null || (Boolean) field(t, "visible")) {
+                    chosen = t;
+                    if ((Boolean) field(t, "visible")) break;
+                }
+            }
+            if (chosen == null) return "error: no app is open on this screen";
+            int taskId = (Integer) field(chosen, "taskId");
+            android.content.ComponentName c = (android.content.ComponentName) field(chosen, "topActivity");
+            if (c == null) c = (android.content.ComponentName) field(chosen, "baseActivity");
+            String pkg = c != null ? c.getPackageName() : null;
+            s.handedOff = true;
+            s.handedOffTaskId = taskId;
+            s.handedOffPkg = pkg;
+            try {
+                tasks.getClass().getMethod("moveRootTaskToDisplay", int.class, int.class).invoke(tasks, taskId, 0);
+                // Ensure the handed-off task surfaces above Helm on display 0.
+                try {
+                    tasks.getClass().getMethod("setFocusedRootTask", int.class).invoke(tasks, taskId);
+                } catch (Exception ignored) {}
+                return pkg != null ? pkg : "ok";
+            } catch (Exception e) {
+                s.handedOff = false;
+                s.handedOffTaskId = -1;
+                s.handedOffPkg = null;
+                return "error: " + e.getMessage();
+            }
+        } catch (Exception e) {
+            return "error: " + e.getMessage();
+        } finally {
+            Binder.restoreCallingIdentity(me);
+        }
+    }
+
+    @Override public boolean reclaimFromOwner(int id) {
+        Screen s = screen(id);
+        long me = Binder.clearCallingIdentity();
+        int targetTask = s.handedOffTaskId;
+        String targetPkg = s.handedOffPkg;
+        try {
+            int found = -1;
+            for (Object t : rootTasks(0)) {
+                int task = (Integer) field(t, "taskId");
+                if (task == targetTask) { found = task; break; }
+            }
+            if (found < 0 && targetPkg != null) {
+                for (Object t : rootTasks(0)) {
+                    android.content.ComponentName base = (android.content.ComponentName) field(t, "baseActivity");
+                    android.content.ComponentName top = (android.content.ComponentName) field(t, "topActivity");
+                    String pkg = top != null ? top.getPackageName() : base != null ? base.getPackageName() : null;
+                    if (targetPkg.equals(pkg)) { found = (Integer) field(t, "taskId"); break; }
+                }
+            }
+            if (found >= 0) {
+                tasks.getClass().getMethod("moveRootTaskToDisplay", int.class, int.class).invoke(tasks, found, id);
+                synchronized (s.taskIds) { if (!s.taskIds.contains(found)) s.taskIds.add(found); }
+                s.handedOff = false;
+                s.handedOffTaskId = -1;
+                s.handedOffPkg = null;
+                drawn(s);
+                SystemClock.sleep(500);
+                settle(s, 1500);
+                return true;
+            }
+            return false;
+        } catch (Exception e) {
+            System.err.println("reclaim: " + e);
+            return false;
+        } finally {
+            s.handedOff = false;
+            s.handedOffTaskId = -1;
+            s.handedOffPkg = null;
+            Binder.restoreCallingIdentity(me);
+        }
+    }
+
     private static final long STILL_MS = 1_000, LOAD_MS = 8_000;
 
     /** What it says, whatever the numbers: a clock or a counter never stops. */
@@ -712,9 +843,25 @@ public final class HelmServer extends IHelmServer.Stub {
         }
     }
 
-    private void touch(Screen s, AccessibilityNodeInfo n, long ms) throws Exception {
+    private boolean touch(Screen s, AccessibilityNodeInfo n, long ms) throws Exception {
         Rect r = steady(s, n);
-        gesture(s.id, r.exactCenterX(), r.exactCenterY(), r.exactCenterX(), r.exactCenterY(), ms);
+        return gesture(s.id, r.exactCenterX(), r.exactCenterY(), r.exactCenterX(), r.exactCenterY(), ms);
+    }
+
+    /** Invokes Accessibility ACTION_CLICK / ACTION_LONG_CLICK on [n] or its nearest clickable ancestor. */
+    private static boolean accessibilityClick(AccessibilityNodeInfo n, boolean hold) {
+        int action = hold ? AccessibilityNodeInfo.ACTION_LONG_CLICK : AccessibilityNodeInfo.ACTION_CLICK;
+        AccessibilityNodeInfo cur = n;
+        for (int depth = 0; depth < 6 && cur != null; depth++) {
+            if (!cur.refresh()) return false;
+            boolean listed = false;
+            for (AccessibilityNodeInfo.AccessibilityAction a : cur.getActionList()) {
+                if (a.getId() == action) { listed = true; break; }
+            }
+            if ((listed || (hold ? cur.isLongClickable() : cur.isClickable())) && cur.performAction(action)) return true;
+            cur = cur.getParent();
+        }
+        return false;
     }
 
     private boolean send(int display, InputEvent e, int mode) throws Exception {
@@ -722,18 +869,21 @@ public final class HelmServer extends IHelmServer.Stub {
         return (Boolean) inject.invoke(input, e, mode);
     }
 
-    private void gesture(int display, float x1, float y1, float x2, float y2, long ms) throws Exception {
+    private boolean gesture(int display, float x1, float y1, float x2, float y2, long ms) throws Exception {
         long down = SystemClock.uptimeMillis();
         int steps = (int) Math.max(1, ms / 12);
+        boolean ok = true;
         for (int i = 0; i <= steps + 1; i++) {
             float k = Math.min(1f, (float) i / steps);
             int action = i == 0 ? MotionEvent.ACTION_DOWN : i > steps ? MotionEvent.ACTION_UP : MotionEvent.ACTION_MOVE;
             MotionEvent e = MotionEvent.obtain(down, SystemClock.uptimeMillis(), action, x1 + (x2 - x1) * k, y1 + (y2 - y1) * k, 0);
             e.setSource(InputDevice.SOURCE_TOUCHSCREEN);
-            send(display, e, i > steps ? 2 : 0);
+            boolean sent = send(display, e, i > steps ? 2 : 0);
+            if (i == 0 || i > steps) ok &= sent;
             e.recycle();
             if (i <= steps) SystemClock.sleep(ms / steps);
         }
+        return ok;
     }
 
     /** A drag that stops before letting go, so the content doesn't fly on past what hasn't been read. */
@@ -794,6 +944,20 @@ public final class HelmServer extends IHelmServer.Stub {
     /** Scrolls, and says whether anything moved. Apps can't be asked: some say yes at the end, and some no before it. */
     private String scrolled(Screen s, Rect in, Go scroll) throws Exception {
         Light before = light(s, in);
+        if (before.isBlack()) {
+            // FLAG_SECURE blanks pixels, so compare Accessibility text instead of pixel luminance.
+            String beforeText = new Reading(elements(s.id)).getText();
+            for (int i = 0; i < 2; i++) {
+                if (i > 0) {
+                    SystemClock.sleep(800);
+                    if (!new Reading(elements(s.id)).getText().equals(beforeText)) return "ok";
+                }
+                scroll.run();
+                SystemClock.sleep(450);
+                if (!new Reading(elements(s.id)).getText().equals(beforeText)) return "ok";
+            }
+            return "end";
+        }
         for (int i = 0; i < 2; i++) {
             if (i > 0) {
                 // More may be on its way, or this may be slow to draw.
@@ -843,8 +1007,18 @@ public final class HelmServer extends IHelmServer.Stub {
             AccessibilityNodeInfo n = s.kept(ref);
             if (n == null) return "error: that element is from too long ago; read the screen again";
             switch (action) {
-                case "tap": touch(s, n, 40); break;
-                case "hold": touch(s, n, 700); break;
+                case "tap": case "hold": {
+                    boolean hold = action.equals("hold");
+                    if (isBlackFrame(s)) {
+                        // FLAG_SECURE sheets often drop synthetic MotionEvents; prefer Accessibility IPC first.
+                        if (!accessibilityClick(n, hold) && !touch(s, n, hold ? 700 : 40)) {
+                            return "error: tap wasn't accepted by the screen";
+                        }
+                    } else if (!touch(s, n, hold ? 700 : 40) && !accessibilityClick(n, hold)) {
+                        return "error: tap wasn't accepted by the screen";
+                    }
+                    break;
+                }
                 case "type": case "enter": {
                     String r = type(s, n, arg, action.equals("enter"));
                     if (r.startsWith("error")) return r;
@@ -853,6 +1027,13 @@ public final class HelmServer extends IHelmServer.Stub {
                 case "show": steady(s, n); break;
                 case "down": case "up": case "left": case "right": return scroll(s, n, action, arg);
                 default: {
+                    if (action.equalsIgnoreCase("click") || action.equalsIgnoreCase("long_click")) {
+                        if (accessibilityClick(n, action.equalsIgnoreCase("long_click"))) {
+                            settle(s, 1500);
+                            return "ok";
+                        }
+                        return "error: element didn't accept " + action;
+                    }
                     // Any other action the element says it has, by name.
                     if (!n.refresh()) return "error: that's gone; read the screen again";
                     StringBuilder has = new StringBuilder();
@@ -888,7 +1069,7 @@ public final class HelmServer extends IHelmServer.Stub {
         Screen s = screen(id);
         return act(() -> {
             if (x < 0 || y < 0 || x >= s.width || y >= s.height) return "error: that's off the screen";
-            gesture(id, x, y, x, y, longPress ? 700 : 40);
+            if (!gesture(id, x, y, x, y, longPress ? 700 : 40)) return "error: tap wasn't accepted by the screen";
             return "ok";
         });
     }
@@ -924,7 +1105,13 @@ public final class HelmServer extends IHelmServer.Stub {
         int id = s.id;
         AccessibilityNodeInfo field = null;
         if (into != null) {
-            touch(s, into, 40);
+            boolean secure = isBlackFrame(s);
+            boolean tapped = !secure && touch(s, into, 40);
+            if (!tapped) {
+                into.refresh();
+                into.performAction(AccessibilityNodeInfo.ACTION_FOCUS);
+                if (!accessibilityClick(into, false) && secure) touch(s, into, 40);
+            }
             settle(s, 1500);
             field = into.refresh() && into.isEditable() ? into : null;
         }
