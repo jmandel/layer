@@ -1170,6 +1170,23 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
         linked.map { it.id }.toSet() to wait
     }
 
+    fun purgeChat(source: String): Pair<Set<String>, Plan?> {
+        val result = transaction {
+            db.pragma("PRAGMA secure_delete = ON")
+            detach(source)
+            val linked = rows("SELECT id FROM triggers WHERE chat=?", source) { getString(0) }.toSet()
+            db.execSQL("DELETE FROM trigger_events WHERE triggerId IN (SELECT id FROM triggers WHERE chat=?)", arrayOf(source))
+            db.delete("triggers", "chat=?", arrayOf(source))
+            db.delete("runs", "chat=?", arrayOf(source))
+            val wait = cancelWait(source)
+            db.delete("proposals", "source=?", arrayOf(source))
+            db.delete("attention", "source=?", arrayOf(source))
+            linked to wait
+        }
+        db.scrub()
+        return result
+    }
+
     fun valid(run: Execution) =
         claimed(run) &&
             (run.spec.waitHop > 0 || current(run)?.state in setOf(TriggerState.Triggered, TriggerState.Triaging, TriggerState.Working))

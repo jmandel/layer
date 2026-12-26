@@ -305,6 +305,20 @@ internal class JobAlarms(private val app: Context) {
     }
 
     @Synchronized
+    fun purgeChat(source: String) {
+        val (linked, wait) = db.purgeChat(source)
+        wait?.let {
+            db.sweepWatches()
+            runCatching { disarm(it) }.onFailure(::failed)
+        }
+        for ((_, task) in claims) {
+            if (task.lease?.id in linked) stops[task.id]?.cancel()
+            if (task.plan.source == source && task.plan.spec.waitHop > 0) stop(task.plan.id)
+        }
+        refresh()
+    }
+
+    @Synchronized
     fun cancelWait(source: String, expected: String? = null): Boolean {
         val old =
             db.cancelWait(source, expected)

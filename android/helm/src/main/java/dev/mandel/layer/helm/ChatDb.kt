@@ -236,6 +236,15 @@ class ChatDb(val file: File, private val old: File) {
         lost.update { it - id }
     }
 
+    /** Rebuilds the FTS index from remaining rows, zeroes freed pages, truncates the WAL, and compacts the file. */
+    fun scrub() = on {
+        db {
+            pragma("PRAGMA secure_delete = ON")
+            execSQL("insert into entries_fts(entries_fts) values('rebuild')")
+            scrub()
+        }
+    }
+
     /** Those of [files], by their names in [Chat.uses], that surely no chat uses. */
     fun unused(files: Set<String>): Set<String> = on {
         val free = try { db { files.filter { count("select count(*) from uses where file = ?", it) == 0L }.toSet() } } catch (e: SQLiteException) { emptySet() }
@@ -506,4 +515,16 @@ internal fun String.sound(): String {
         i += if (this[i].isSurrogate()) 2 else 1
     }
     return this
+}
+
+internal fun SQLiteDatabase.pragma(sql: String) {
+    rawQuery(sql, null).use { it.moveToFirst() }
+}
+
+/** Overwrites freed pages, truncates the WAL, and compacts the database file so purged bytes do not linger on disk. */
+internal fun SQLiteDatabase.scrub() {
+    pragma("PRAGMA secure_delete = ON")
+    pragma("PRAGMA wal_checkpoint(TRUNCATE)")
+    execSQL("VACUUM")
+    pragma("PRAGMA wal_checkpoint(TRUNCATE)")
 }

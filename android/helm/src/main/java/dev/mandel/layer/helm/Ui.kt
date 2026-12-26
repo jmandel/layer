@@ -1195,12 +1195,24 @@ private fun ChatHeader(host: Host, chat: Chat, gutter: Dp, onBack: () -> Unit) {
     val agent = LocalContext.current.agent
     var menu by remember(chat.id) { mutableStateOf(false) }
     var clear by remember(chat.id) { mutableStateOf(false) }
+    var purge by remember(chat.id) { mutableStateOf(false) }
     if (clear) androidx.compose.material3.AlertDialog(
         onDismissRequest = { clear = false },
         title = { Text("Clear working data?") },
         text = { Text("Erase saved working values on every branch of this chat. Messages and files stay.") },
         confirmButton = { TextButton({ clear = false; agent.clearWorkingData(chat.id) }) { Text("Clear") } },
         dismissButton = { TextButton({ clear = false }) { Text("Cancel") } },
+    )
+    if (purge) androidx.compose.material3.AlertDialog(
+        onDismissRequest = { purge = false },
+        title = { Text("Purge chat?") },
+        text = { Text("Permanently erase this chat, its files, working data, and local database traces on this phone, and scrub its synced copy in Layer. This cannot be undone and cannot remove data already sent to cloud models.") },
+        confirmButton = {
+            TextButton({ purge = false; onBack(); agent.purge(chat.id) }) {
+                Text("Purge", color = MaterialTheme.colorScheme.error)
+            }
+        },
+        dismissButton = { TextButton({ purge = false }) { Text("Cancel") } },
     )
     LayerTopBar(
         chat.title, gutter, height = 56.dp, leadingIcon = LayerIcons.Back, leadingDescription = "Back", onLeadingClick = onBack,
@@ -1211,6 +1223,7 @@ private fun ChatHeader(host: Host, chat: Chat, gutter: Dp, onBack: () -> Unit) {
                     DropdownMenuItem(text = { Text("Copy chat") }, onClick = { menu = false; host.copy(asText(agent, chat)) })
                     DropdownMenuItem(text = { Text("Clear working data") }, onClick = { menu = false; clear = true })
                     DropdownMenuItem(text = { Text("Delete chat") }, onClick = { menu = false; onBack(); agent.delete(chat.id) })
+                    DropdownMenuItem(text = { Text("Purge chat", color = MaterialTheme.colorScheme.error) }, onClick = { menu = false; purge = true })
                 }
             }
         },

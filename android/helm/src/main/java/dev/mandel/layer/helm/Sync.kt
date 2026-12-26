@@ -33,12 +33,23 @@ class Sync(ctx: Context, private val chats: Chats, private val store: Store, pri
         prefs.edit().putStringSet("gone", gone() + "$coll/$id").apply()
     }
 
+    @Synchronized fun purged(coll: String, id: String) {
+        prefs.edit().putStringSet("gone", gone() + "$coll/$id").putStringSet("purge", purgeQueue() + "$coll/$id").apply()
+    }
+
     private fun gone(): Set<String> = prefs.getStringSet("gone", emptySet()).orEmpty()
+    private fun purgeQueue(): Set<String> = prefs.getStringSet("purge", emptySet()).orEmpty()
 
     private fun pushDeletes(coll: String) {
+        val toPurge = purgeQueue()
         for (g in gone().filter { it.startsWith("$coll/") }) {
-            layer.delete(coll, g.substringAfter('/'))
-            prefs.edit().putStringSet("gone", gone() - g).apply()
+            val id = g.substringAfter('/')
+            if (g in toPurge && coll == CHAT) {
+                // Overwrite synced payload with an empty shell before deleting so Layer Trash does not retain messages.
+                layer.set(coll, id, JSONObject().put("title", "").put("updatedAt", System.currentTimeMillis()).put("leaf", "").put("entries", JSONArray()))
+            }
+            layer.delete(coll, id)
+            prefs.edit().putStringSet("gone", gone() - g).putStringSet("purge", purgeQueue() - g).apply()
         }
     }
 

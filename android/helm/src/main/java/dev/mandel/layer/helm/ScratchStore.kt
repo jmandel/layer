@@ -32,6 +32,11 @@ internal class ScratchStore(file: File) : AutoCloseable {
 
     fun clear(id: String) { db.delete("changes", "chat=?", arrayOf(id)) }
     fun delete(id: String) { deleted += id; clear(id) }
+    fun purge(id: String) {
+        db.pragma("PRAGMA secure_delete = ON")
+        delete(id)
+        db.scrub()
+    }
 
     fun branch(from: String, to: Chat) = db.transact {
         check(from !in deleted && to.id !in deleted)
