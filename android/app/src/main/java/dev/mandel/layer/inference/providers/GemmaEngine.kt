@@ -15,6 +15,7 @@ import com.google.ai.edge.litertlm.ExperimentalFlags
 import com.google.ai.edge.litertlm.Message
 import com.google.ai.edge.litertlm.MessageCallback
 import com.google.ai.edge.litertlm.SamplerConfig
+import dev.mandel.layer.client.inference.ChatMessage
 import dev.mandel.layer.client.inference.CostSource
 import dev.mandel.layer.client.inference.FinishReason
 import dev.mandel.layer.client.inference.InferenceError
@@ -74,6 +75,7 @@ class GemmaEngine(context: Context) {
     @Volatile
     private var engine: Engine? = null
     private var loadedTokens = 0
+    private var loadedVision = false
     private var engineGeneration = 0L
     @Volatile
     private var quarantined = false
@@ -153,13 +155,14 @@ class GemmaEngine(context: Context) {
             }
 
             val requestedTokens = if (chat != null) CHAT_TOKENS else MAX_NUM_TOKENS
-            val wasResident = engine != null && loadedModelId == spec.id && loadedTokens >= requestedTokens && engine!!.isInitialized()
+            val withVision = needsVision(parts, chat)
+            val wasResident = isLoadedForLocked(spec.id, requestedTokens, withVision)
             val loadStart = SystemClock.elapsedRealtime()
             val eng = try {
                 if (!wasResident) {
                     send(InferenceEvent.Progress(stage = "Opening ${spec.label}…"))
                 }
-                ensureEngineLocked(spec.id, requestedTokens)
+                ensureEngineLocked(spec.id, requestedTokens, withVision)
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
                 Log.w(TAG, "Failed to initialize Gemma engine for ${spec.id}: ${t.javaClass.simpleName}")
@@ -498,34 +501,74 @@ class GemmaEngine(context: Context) {
         }
     }
 
+    /**
+     * Best-effort background warm-up (text-only so load time and GPU memory stay lean until an image is sent).
+     * If already loaded for [modelId] at sufficient token capacity, simply refreshes [lastUsedElapsedMs].
+     */
+    suspend fun prewarm(modelId: String, chat: Boolean = true) {
+        if (quarantined) return
+        val spec = ModelCatalog.byId(modelId) ?: return
+        if (!ModelCatalog.isInstalled(appContext, spec.id)) return
+        val requestedTokens = if (chat) CHAT_TOKENS else MAX_NUM_TOKENS
+        lock.withLock {
+            if (quarantined) return@withLock
+            if (isLoadedForLocked(spec.id, requestedTokens, withVision = false)) {
+                lastUsedElapsedMs = SystemClock.elapsedRealtime()
+                return@withLock
+            }
+            val start = SystemClock.elapsedRealtime()
+            runCatching {
+                ensureEngineLocked(spec.id, requestedTokens, withVision = false)
+            }.onSuccess {
+                val loadMs = (SystemClock.elapsedRealtime() - start).coerceAtLeast(0L)
+                Log.i(TAG, "prewarm model=${spec.id} backend=$loadedBackend vision=false tokens=$requestedTokens loadMs=$loadMs")
+            }.onFailure { t ->
+                if (t is CancellationException) throw t
+                Log.w(TAG, "prewarm failed for ${spec.id}: ${t.javaClass.simpleName}")
+            }
+        }
+    }
+
     suspend fun unloadNow() {
         lock.withLock { unloadLocked("unloadNow") }
     }
 
+    private fun needsVision(parts: List<ResolvedInputPart>, chat: ResolvedConversation?): Boolean {
+        if (parts.any { it.imageBytes != null && it.imageBytes.isNotEmpty() }) return true
+        return chat?.chat?.messages?.any { it is ChatMessage.User && it.images.isNotEmpty() } == true
+    }
+
+    private fun isLoadedForLocked(modelId: String, tokens: Int, withVision: Boolean): Boolean {
+        val current = engine ?: return false
+        return loadedModelId == modelId && loadedTokens >= tokens && (!withVision || loadedVision) && current.isInitialized()
+    }
+
     @OptIn(ExperimentalApi::class)
-    private fun ensureEngineLocked(modelId: String, tokens: Int): Engine {
+    private fun ensureEngineLocked(modelId: String, tokens: Int, withVision: Boolean): Engine {
         val current = engine
-        if (current != null && loadedModelId == modelId && loadedTokens >= tokens && current.isInitialized()) {
+        if (current != null && loadedModelId == modelId && loadedTokens >= tokens && (!withVision || loadedVision) && current.isInitialized()) {
             return current
         }
         if (current != null) {
-            unloadLocked("reconfigure")
+            unloadLocked(if (withVision && !loadedVision && loadedModelId == modelId) "upgrade_vision" else "reconfigure")
         }
         enableBenchmarkFlagOnce()
+        // Reclaim legacy cacheDir copy once we switch to persistent noBackupFilesDir cache.
+        runCatching { java.io.File(appContext.cacheDir, "inference_rt").takeIf { it.exists() }?.deleteRecursively() }
 
         val modelPath = ModelCatalog.installedFile(appContext, modelId).absolutePath
         val cacheDir = ModelCatalog.cacheRoot(appContext).absolutePath
 
-        // Try GPU first (with GPU vision encoder), closing any failed GPU Engine before CPU fallback.
+        // Try GPU first (initializing vision encoder lazily only when images are present), closing failed Engine before CPU fallback.
         var gpuEngine: Engine? = null
         var chosenBackend = "gpu"
         val created = try {
             val gpuCfg = EngineConfig(
                 modelPath = modelPath,
                 backend = Backend.GPU(),
-                visionBackend = Backend.GPU(),
+                visionBackend = if (withVision) Backend.GPU() else null,
                 maxNumTokens = tokens,
-                maxNumImages = 4,
+                maxNumImages = if (withVision) 4 else null,
                 cacheDir = cacheDir,
             )
             Engine(gpuCfg).also { gpuEngine = it }.apply { initialize() }
@@ -538,9 +581,9 @@ class GemmaEngine(context: Context) {
                 val cpuCfg = EngineConfig(
                     modelPath = modelPath,
                     backend = Backend.CPU(),
-                    visionBackend = Backend.CPU(),
+                    visionBackend = if (withVision) Backend.CPU() else null,
                     maxNumTokens = tokens,
-                    maxNumImages = 4,
+                    maxNumImages = if (withVision) 4 else null,
                     cacheDir = cacheDir,
                 )
                 Engine(cpuCfg).also { cpuEngine = it }.apply { initialize() }
@@ -554,6 +597,7 @@ class GemmaEngine(context: Context) {
         loadedModelId = modelId
         loadedBackend = chosenBackend
         loadedTokens = tokens
+        loadedVision = withVision
         engineGeneration++
         lastUsedElapsedMs = SystemClock.elapsedRealtime()
         return created
@@ -583,6 +627,7 @@ class GemmaEngine(context: Context) {
         loadedModelId = null
         loadedBackend = null
         loadedTokens = 0
+        loadedVision = false
     }
 
     private fun cancelConversationLocked(conv: Conversation?) {

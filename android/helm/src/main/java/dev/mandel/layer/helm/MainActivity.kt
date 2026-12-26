@@ -200,6 +200,7 @@ class MainActivity : HelmActivity() {
         chat = id
         showing = id
         if (id != null) RunService.clear(this, id)
+        agent.prewarm(id?.let { agent.chat(it)?.model } ?: agent.model.value)
     }
 
     private fun take(i: Intent) {
@@ -248,6 +249,7 @@ class MainActivity : HelmActivity() {
         agent.foreground(true)
         jobs.repair()
         agent.refreshModels()
+        agent.prewarm(chat?.let { agent.chat(it)?.model } ?: agent.model.value)
         agent.syncNow()
         lifecycleScope.launch { Phone.connect(this@MainActivity) }
         lifecycleScope.launch { agent.linux.refresh() }
@@ -279,6 +281,7 @@ class AssistActivity : HelmActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
+        agent.prewarm()
         if (savedInstanceState == null) agent.drafts.drop(Drafts.SHEET) // left if the last one was killed
         val screen: Deferred<String?> = lifecycleScope.async(Dispatchers.IO) {
             if (!Phone.connect(this@AssistActivity)) null

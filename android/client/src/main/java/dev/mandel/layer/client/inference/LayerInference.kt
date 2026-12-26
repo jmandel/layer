@@ -537,6 +537,21 @@ class LayerInference(context: Context) {
     fun settingsIntent(): Intent = Intent()
         .setClassName(LayerClient.LAYER_PACKAGE, AI_SETTINGS_ACTIVITY)
 
+    /** Best-effort hint to warm a local model into memory before the user hits Send. Never throws. */
+    suspend fun prewarm(modelId: String, chat: Boolean = true) = withContext(Dispatchers.IO) {
+        val cleanId = modelId.trim()
+        if (cleanId.isEmpty() || !isAvailable(appContext)) return@withContext
+        val svc = bindOrNull(timeoutMs = 3_000L) ?: return@withContext
+        val protoVersion = runCatching { svc.protocolVersion }.getOrElse { t ->
+            if (t is DeadObjectException) clearDeadService(svc)
+            return@withContext
+        }
+        if (protoVersion < InferenceWire.PREWARM_PROTOCOL_VERSION) return@withContext
+        runCatching { svc.prewarm(cleanId, chat) }.onFailure { t ->
+            if (t is DeadObjectException) clearDeadService(svc)
+        }
+    }
+
     /** Deep-links into Layer's AI & Models 1-tap approval banner for [requestingPackage]. */
     fun requestAccessIntent(requestingPackage: String = appContext.packageName): Intent = Intent(ACTION_REQUEST_ACCESS)
         .setClassName(LayerClient.LAYER_PACKAGE, AI_SETTINGS_ACTIVITY)

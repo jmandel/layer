@@ -169,4 +169,16 @@ class GemmaConversationCacheTest {
         assertFalse(asrRan)
         assertTrue(err is IllegalStateException)
     }
+
+    @Test fun tryWithSlotIfIdleSkipsBusySlotAndRunsWhenIdle() = runBlocking {
+        val scheduler = LocalInferenceScheduler(unloadGemma = {}, unloadAsr = {})
+        var ran = 0
+        assertTrue(scheduler.tryWithSlotIfIdle(LocalModelSlot.GEMMA) { ran++ })
+        assertEquals(1, ran)
+
+        scheduler.withSlot(LocalModelSlot.ASR, LocalWorkPriority.BACKGROUND) {
+            assertFalse(scheduler.tryWithSlotIfIdle(LocalModelSlot.GEMMA) { ran++ })
+        }
+        assertEquals(1, ran)
+    }
 }

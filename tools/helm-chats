@@ -137,10 +137,15 @@ elif a[0] == "json":
     print(read("chats/" + find(a[1])).decode())
 elif a[0] == "ask":
     q = lambda x: "'" + x.replace("'", "'\\''") + "'"
-    chat = f" --extra chat:s:{a[2]}" if len(a) > 2 else ""
+    args = a[1:]
+    model = ""
+    if len(args) >= 2 and args[0] == "--model":
+        model = f" --extra model:s:{q(args[1])}"
+        args = args[2:]
+    chat = f" --extra chat:s:{args[1]}" if len(args) > 1 else ""
     # Android lets an app in the background start its service only if told to expect it.
     r = subprocess.run(["layer", "phone", "shell", "cmd deviceidle tempwhitelist -d 60000 dev.mandel.layer.helm >/dev/null; "
-                        f"content call --uri {URI} --method ask --arg {q(a[1])}{chat}"], capture_output=True, text=True, stdin=subprocess.DEVNULL)
+                        f"content call --uri {URI} --method ask --arg {q(args[0])}{chat}{model}"], capture_output=True, text=True, stdin=subprocess.DEVNULL)
     if "chat=" not in r.stdout:
         sys.exit(r.stdout + r.stderr)
     id = r.stdout.split("chat=")[1].split("}")[0]

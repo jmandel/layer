@@ -172,6 +172,36 @@ class LocalInferenceScheduler(
     }
 
     /**
+     * Runs [block] on [slot] only if the scheduler is completely idle (no active lease or queued waiters).
+     * Never preempts or delays real interactive or background work; returns true if [block] ran.
+     */
+    suspend fun tryWithSlotIfIdle(
+        slot: LocalModelSlot,
+        block: suspend (Lease) -> Unit,
+    ): Boolean {
+        val candidate = stateLock.withLock {
+            if (activeLease != null || waiters.isNotEmpty()) return false
+            Lease(slot, LocalWorkPriority.BACKGROUND, onPreempt = null, ::releaseLease).also {
+                activeLease = it
+            }
+        }
+        val lease = try {
+            stateLock.withLock {
+                prepareResidentLocked(candidate)
+            }
+        } catch (t: Throwable) {
+            candidate.release()
+            throw t
+        }
+        return try {
+            block(lease)
+            true
+        } finally {
+            lease.release()
+        }
+    }
+
+    /**
      * Unloads all resident local models immediately when no lease is active (or waits for active lease).
      */
     suspend fun unloadAllNow() {

@@ -431,7 +431,8 @@ object ModelCatalog {
 
     fun downloadsRoot(context: Context): File = File(context.noBackupFilesDir, "inference/downloads").apply { mkdirs() }
 
-    fun cacheRoot(context: Context): File = File(context.cacheDir, "inference_rt").apply { mkdirs() }
+    /** Persistent runtime weight/shader cache (stored in noBackupFilesDir so Android doesn't purge it). */
+    fun cacheRoot(context: Context): File = File(context.noBackupFilesDir, "inference/rt_cache").apply { mkdirs() }
 
     fun installedFile(context: Context, modelId: String): File =
         File(File(modelsRoot(context), modelId), "model.litertlm")

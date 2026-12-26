@@ -93,6 +93,9 @@ class InferenceService : Service() {
     private val activeJobs = ConcurrentHashMap<String, Job>()
     private val activeGemmaJobs = ConcurrentHashMap<String, Boolean>()
     private val activeTranscriptions = ConcurrentHashMap<String, ActiveTranscriptionHandle>()
+    private val prewarmLock = Any()
+    private var prewarmJob: Job? = null
+    private var prewarmModelId: String? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -121,7 +124,7 @@ class InferenceService : Service() {
             while (isActive) {
                 delay(30_000L)
                 runCatching {
-                    gemma.unloadIfIdle(90_000L)
+                    gemma.unloadIfIdle(IDLE_UNLOAD_MS)
                     if (!gemma.isLoaded) localScheduler.markUnloaded(LocalModelSlot.GEMMA)
                 }
                 runCatching {
@@ -314,6 +317,25 @@ class InferenceService : Service() {
         override fun reprioritize(requestId: String, anchorMs: Long) {
             val scopedId = "${Binder.getCallingUid()}:$requestId"
             activeTranscriptions[scopedId]?.reprioritize(anchorMs)
+        }
+
+        override fun prewarm(modelId: String?, chat: Boolean) {
+            val cleanId = modelId?.trim()?.takeIf { it.isNotEmpty() } ?: return
+            val uid = Binder.getCallingUid()
+            val callerPkg = resolveSingleCallerPackage(packageManager.getPackagesForUid(uid)) ?: return
+            if (!store.getGrant(callerPkg).localAllowed) return
+            if (ModelCatalog.gemmaById(cleanId) == null) return
+            synchronized(prewarmLock) {
+                if (prewarmJob?.isActive == true && prewarmModelId == cleanId) return
+                prewarmModelId = cleanId
+                prewarmJob = scope.launch {
+                    runCatching {
+                        localScheduler.tryWithSlotIfIdle(LocalModelSlot.GEMMA) {
+                            gemma.prewarm(cleanId, chat)
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -1152,7 +1174,8 @@ class InferenceService : Service() {
         }
 
         internal const val DOWNLOAD_STALE_MS = 120_000L
-        internal const val SOFT_TRIM_IDLE_MS = 20_000L
+        internal const val SOFT_TRIM_IDLE_MS = 120_000L
+        internal const val IDLE_UNLOAD_MS = 180_000L
 
         /**
          * Returns true only when [rec] reports an in-progress download or verification whose

@@ -251,7 +251,8 @@ sealed interface InferenceEvent {
  * Binary attachments travel out-of-band in the `ParcelFileDescriptor[]` array on AIDL `submit`.
  */
 object InferenceWire {
-    const val PROTOCOL_VERSION = 3
+    const val PROTOCOL_VERSION = 4
+    const val PREWARM_PROTOCOL_VERSION = 4
     const val CONVERSATION_PROTOCOL_VERSION = 3
     const val MIN_PROTOCOL_VERSION = 1
     const val TRANSCRIPTION_PROTOCOL_VERSION = 2

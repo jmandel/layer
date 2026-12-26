@@ -459,6 +459,14 @@ class Agent(private val app: Context) {
         _model.value = m
         prefs.edit().putString("modelLabel", m.label).putString("modelAccount", m.accountId).putString("modelId", m.modelId).apply()
         if (chatId != null) store.edit(chatId) { it.copy(model = m) }
+        prewarm(m)
+    }
+
+    /** Warms a local model into Layer's memory ahead of the user pressing Send. */
+    fun prewarm(choice: ModelChoice = _model.value) {
+        if (!choice.onPhone) return
+        val id = choice.modelId?.takeIf { it.isNotBlank() } ?: return
+        scope.launch { inference.prewarm(id, chat = true) }
     }
 
     // ---- tools ----
@@ -515,7 +523,7 @@ class Agent(private val app: Context) {
      * Sends [text]. In a chat that's working it's read when [how] says, with [at]
      * its place among those waiting. Returns the chat's id.
      */
-    fun send(chatId: String?, text: String, seen: String? = null, files: List<Attached> = emptyList(), how: How = DEFAULT_ENQUEUED_HOW, at: Int? = null): String {
+    fun send(chatId: String?, text: String, seen: String? = null, files: List<Attached> = emptyList(), how: How = DEFAULT_ENQUEUED_HOW, at: Int? = null, model: ModelChoice? = null): String {
         val id = chatId ?: newId()
         val pending = chatId?.let(::chat)?.pendingQuestions()
         if (pending != null) {
@@ -524,7 +532,7 @@ class Agent(private val app: Context) {
         }
         worker.say(id, Ask(newId(), text, files, how), seen.orEmpty(), at) {
             if (chatId == null || chat(id) == null)
-                store.add(Chat(id, text.lineSequence().first().ifBlank { files.firstOrNull()?.name.orEmpty() }.take(60), model = _model.value, updatedAt = System.currentTimeMillis(), off = _off.value))
+                store.add(Chat(id, text.lineSequence().first().ifBlank { files.firstOrNull()?.name.orEmpty() }.take(60), model = model ?: _model.value, updatedAt = System.currentTimeMillis(), off = _off.value))
         }
         store.sort()
         return id
