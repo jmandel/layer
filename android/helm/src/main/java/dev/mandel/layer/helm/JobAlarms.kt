@@ -418,6 +418,7 @@ internal class JobAlarms(private val app: Context) {
             it.only(
                 "id", "name", "when", "trigger", "bindings", "threadMode", "lateSeconds", "ask", "agent", "js", "model", "memory", "off")
             it.remove("id")
+            if (action == "add" && !it.has("threadMode")) it.put("threadMode", ConversationMode.SHARED.name)
             resolveModelField(it)
             if (it.has("js")) it.put("triage", true)
             it.optJSONObject("agent")?.let(::resolveModelField)

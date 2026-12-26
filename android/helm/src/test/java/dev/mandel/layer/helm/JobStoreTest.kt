@@ -485,6 +485,7 @@ class JobStoreTest {
         val id = created.getString("id")
         assertEquals("Active", created.getString("state"))
         assertTrue(created.getBoolean("recurring"))
+        assertEquals(ConversationMode.SHARED, jobs.list.value.plans.single { it.id == id }.spec.threadMode)
 
         // Another chat with Memory ON can list, inspect, and pause/resume chat-a's routine directly.
         val listedWithMemory = org.json.JSONArray(jobs.bridge("chat-b", "list", JSONObject(), emptySet(), ModelChoice(), null, false))
