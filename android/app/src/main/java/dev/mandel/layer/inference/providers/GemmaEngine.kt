@@ -244,6 +244,7 @@ class GemmaEngine(context: Context) {
             var cacheMissReason: String? = null
             var prefacePrefillTokens = 0L
             var prefacePrefillMs = 0L
+            var cloneMs = -1L
             val conv = when (takeResult) {
                 is GemmaConversationCache.TakeResult.Hit -> {
                     kvCacheHit = true
@@ -257,7 +258,9 @@ class GemmaEngine(context: Context) {
                         } else if (history.size == 1 && prefaceCloneSupported && prefaceKey != null) {
                             val cachedPreface = prefaceCache.peekMatching(prefaceKey)
                             if (cachedPreface != null) {
+                                val cloneStart = SystemClock.elapsedRealtime()
                                 val cloned = runCatching { cachedPreface.clone() }
+                                cloneMs = (SystemClock.elapsedRealtime() - cloneStart).coerceAtLeast(0L)
                                 if (cloned.isSuccess) {
                                     kvCacheHit = true
                                     prefaceHit = true
@@ -299,7 +302,9 @@ class GemmaEngine(context: Context) {
                                 prefacePrefillMs = if (pTokens > 0L && pTps != null) {
                                     ((pTokens * 1000.0) / pTps).toLong().coerceAtLeast(0L)
                                 } else initElapsedMs
+                                val cloneStart = SystemClock.elapsedRealtime()
                                 val cloned = runCatching { preface.clone() }
+                                cloneMs = (SystemClock.elapsedRealtime() - cloneStart).coerceAtLeast(0L)
                                 if (cloned.isSuccess) {
                                     prefaceCache.put(
                                         GemmaConversationCache.PrefaceEntry(
@@ -505,7 +510,7 @@ class GemmaEngine(context: Context) {
                 Log.i(
                     TAG,
                     "local model=${spec.id} backend=$backend kvHit=$kvCacheHit prefaceHit=$prefaceHit miss=$cacheMissReason " +
-                        "loadMs=$loadMs prefillMs=$prefillMs ttftMs=$ttftMs totalMs=$totalMs " +
+                        "loadMs=$loadMs cloneMs=$cloneMs prefillMs=$prefillMs ttftMs=$ttftMs totalMs=$totalMs " +
                         "in=$logicalInputTokens cached=$cachedTokens prefill=$prefillTokens out=$decodeTokens " +
                         "prefillTps=${prefillTps?.let { "%.1f".format(it) }} decodeTps=${decodeTps?.let { "%.1f".format(it) }}",
                 )
@@ -597,13 +602,13 @@ class GemmaEngine(context: Context) {
             if (quarantined) return@withLock
             val stillActive = synchronized(convLock) { activeGeneration != null }
             if (!stillActive && SystemClock.elapsedRealtime() - lastUsedElapsedMs >= idleMs) {
-                unloadLocked()
+                unloadLocked("idle_${idleMs}ms")
             }
         }
     }
 
     suspend fun unloadNow() {
-        lock.withLock { unloadLocked() }
+        lock.withLock { unloadLocked("unloadNow") }
     }
 
     @OptIn(ExperimentalApi::class)
@@ -612,7 +617,9 @@ class GemmaEngine(context: Context) {
         if (current != null && loadedModelId == modelId && loadedTokens >= tokens && current.isInitialized()) {
             return current
         }
-        unloadLocked()
+        if (current != null) {
+            unloadLocked("reconfigure")
+        }
         enableBenchmarkFlagOnce()
 
         val modelPath = ModelCatalog.installedFile(appContext, modelId).absolutePath
@@ -662,12 +669,21 @@ class GemmaEngine(context: Context) {
         return created
     }
 
-    private fun unloadLocked() {
+    private fun unloadLocked(reason: String) {
         if (quarantined) {
             throw IllegalStateException("Gemma runtime is quarantined after an unconfirmed cancellation.")
         }
+        val hadEngine = engine != null
+        val hadReusable = reusableCache.hasResident
+        val hadPreface = prefaceCache.hasResident
+        if (hadEngine || hadReusable || hadPreface) {
+            val idleMs = if (lastUsedElapsedMs > 0L) (SystemClock.elapsedRealtime() - lastUsedElapsedMs).coerceAtLeast(0L) else -1L
+            Log.i(TAG, "unload reason=$reason hadEngine=$hadEngine hadReusable=$hadReusable hadPreface=$hadPreface idleMs=$idleMs")
+        }
         prefaceCache.clear()
-        reusableCache.clear(if (reusableCache.hasResident) "evicted" else null)
+        if (hadReusable) {
+            reusableCache.clear("evicted")
+        }
         synchronized(convLock) {
             val active = activeGeneration
             cancelConversationLocked(active?.conversation)

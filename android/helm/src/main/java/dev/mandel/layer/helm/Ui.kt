@@ -1592,12 +1592,15 @@ private fun ContextSheet(
             val active = "~${count(usage.activeTokens)}"
             Text(usage.tokenLimit?.let { "$active of ${count(it)} tokens" } ?: "$active tokens · limit unknown")
             usage.tokenRatio?.let { ratio ->
-                LinearProgressIndicator(
-                    progress = { ratio.coerceIn(0f, 1f) },
-                    modifier = Modifier.fillMaxWidth().height(8.dp).clip(CircleShape),
-                    gapSize = 0.dp,
-                    drawStopIndicator = {},
-                )
+                val fill = ratio.coerceIn(0f, 1f)
+                val barColor = scheme.primary
+                val trackColor = scheme.surfaceContainerHighest
+                Canvas(Modifier.fillMaxWidth().height(8.dp).clip(CircleShape).background(trackColor)) {
+                    val w = if (fill > 0f) maxOf(size.width * fill, 3.dp.toPx()).coerceAtMost(size.width) else 0f
+                    if (w > 0f) {
+                        drawRoundRect(barColor, topLeft = Offset.Zero, size = Size(w, size.height), cornerRadius = CornerRadius(size.height / 2f, size.height / 2f))
+                    }
+                }
             }
             if (usage.sharedRoutine || usage.wireRatio >= 0.5f || usage.limiting == ContextConstraint.WIRE) {
                 ContextLine("Request size", "${requestSize(usage.wireBytes)} / ${requestSize(usage.wireLimit)}")
@@ -1609,21 +1612,15 @@ private fun ContextSheet(
             }, style = MaterialTheme.typography.bodyMedium, color = scheme.onSurfaceVariant)
             if (usage.lastCompactionId != null) {
                 Text("Last compaction", style = MaterialTheme.typography.titleSmall)
-                if (lastCompaction != null && (lastCompaction.beforeTokens != null || lastCompaction.afterTokens != null)) {
-                    val accent = if (lastCompaction.kind == CompactionSummary.Kind.AutoTrimmed) scheme.tertiary else scheme.primary
-                    WindowBar(
-                        nowTokens = lastCompaction.afterTokens,
-                        wasTokens = lastCompaction.beforeTokens,
-                        windowTokens = lastCompaction.windowTokens ?: usage.tokenLimit,
-                        accent = accent,
-                    )
+                lastCompaction?.deltaLabel()?.let {
+                    Text(it, style = MaterialTheme.typography.bodyMedium.copy(fontFeatureSettings = "tnum"))
                 }
                 Text(buildList {
                     val t = usage.trimmedCount
                     val c = usage.collapsedCount
                     if (t > 0) add(if (t == 1) "1 tool result trimmed" else "$t tool results trimmed")
                     if (c > 0) add(if (c == 1) "1 section summarized" else "$c sections summarized")
-                }.joinToString(", "), style = MaterialTheme.typography.bodyMedium.copy(fontFeatureSettings = "tnum"))
+                }.joinToString(", "), style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"), color = scheme.onSurfaceVariant)
                 if (onView != null) TextButton(onView, Modifier.heightIn(min = 48.dp)) {
                     Icon(painterResource(R.drawable.ic_helm_compact), null, Modifier.size(18.dp))
                     Spacer(Modifier.width(8.dp))

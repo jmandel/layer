@@ -2,7 +2,6 @@ package dev.mandel.layer.helm
 
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
@@ -22,7 +21,6 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -49,17 +47,29 @@ private fun percentOf(tokens: Int, window: Int): String {
     return if (pct == 0 && tokens > 0) "<1%" else "$pct%"
 }
 
-private fun CompactionSummary.subtitle() = buildList {
+internal fun CompactionSummary.deltaLabel(): String? {
     val before = beforeTokens
     val after = afterTokens
-    when {
+    return when {
         before != null && after != null -> {
-            val reduction = savedPercent?.takeIf { it > 0 }?.let { " (−$it%)" }.orEmpty()
-            add("${short(before)} → ${short(after)} tokens$reduction")
+            val saved = (before - after).takeIf { it > 0 }
+            val pct = savedPercent?.takeIf { it > 0 }
+            val delta = when {
+                saved != null && pct != null -> " (−${short(saved)}, −$pct%)"
+                saved != null -> " (−${short(saved)})"
+                pct != null -> " (−$pct%)"
+                else -> ""
+            }
+            "${short(before)} → ${short(after)} tokens$delta"
         }
-        after != null -> add("${short(after)} tokens" + if (kind == Kind.Nudge) "" else " after")
-        before != null -> add("${short(before)} tokens before")
+        after != null -> "${short(after)} tokens" + if (kind == Kind.Nudge) "" else " after"
+        before != null -> "${short(before)} tokens before"
+        else -> null
     }
+}
+
+private fun CompactionSummary.subtitle() = buildList {
+    deltaLabel()?.let(::add)
     when (kind) {
         Kind.AutoTrimmed, Kind.Trimmed -> add("Trimmed ${outputs.size} " + if (outputs.size == 1) "output" else "outputs")
         Kind.Nudge -> add("Context check")
@@ -124,7 +134,6 @@ private fun Disclosure(label: String, content: @Composable () -> Unit) {
     if (open) content()
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun CompactionCard(summary: CompactionSummary?, carry: String?, fallbackWindowTokens: Int? = null) {
     val scheme = MaterialTheme.colorScheme
@@ -134,17 +143,10 @@ internal fun CompactionCard(summary: CompactionSummary?, carry: String?, fallbac
     Surface(Modifier.fillMaxWidth().padding(bottom = 8.dp), shape = RoundedCornerShape(16.dp), color = scheme.surfaceContainer) {
         Column(Modifier.padding(horizontal = 16.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             if (summary != null) {
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Icon(painterResource(R.drawable.ic_helm_compact), null, Modifier.size(24.dp), tint = accent)
-                        Surface(shape = RoundedCornerShape(50), color = scheme.surfaceContainerHighest) {
-                            Text(summary.kind.label, Modifier.padding(horizontal = 12.dp, vertical = 4.dp), style = type.labelLarge)
-                        }
-                    }
-                    summary.savedPercent?.takeIf { it > 0 }?.let {
-                        Surface(shape = RoundedCornerShape(50), color = scheme.secondaryContainer, contentColor = scheme.onSecondaryContainer) {
-                            Text("−$it%", Modifier.padding(horizontal = 12.dp, vertical = 4.dp), style = type.labelLarge.tabular)
-                        }
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Icon(painterResource(R.drawable.ic_helm_compact), null, Modifier.size(20.dp), tint = accent)
+                    Surface(shape = RoundedCornerShape(50), color = scheme.surfaceContainerHighest) {
+                        Text(summary.kind.label, Modifier.padding(horizontal = 12.dp, vertical = 4.dp), style = type.labelLarge)
                     }
                 }
                 if (summary.nudge != null) {
@@ -183,7 +185,6 @@ internal fun CompactionCard(summary: CompactionSummary?, carry: String?, fallbac
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun Measurements(summary: CompactionSummary, windowTokens: Int?, accent: Color) {
     val scheme = MaterialTheme.colorScheme
@@ -205,109 +206,91 @@ private fun Measurements(summary: CompactionSummary, windowTokens: Int?, accent:
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun WindowBar(
     nowTokens: Int?,
     wasTokens: Int?,
     windowTokens: Int?,
     accent: Color,
-    nowLabel: String = "To",
+    nowLabel: String = "After",
 ) {
     val scheme = MaterialTheme.colorScheme
     val type = MaterialTheme.typography
-    val freedColor = accent.copy(alpha = 0.28f)
-    val wasMarkerColor = accent.copy(alpha = 0.80f)
+    val beforeFill = accent.copy(alpha = 0.38f)
     val trackColor = scheme.surfaceContainerHighest
-    val trackBorder = scheme.outlineVariant.copy(alpha = 0.65f)
     val scale = maxOf(windowTokens ?: 0, wasTokens ?: 0, nowTokens ?: 0)
     val saved = if (wasTokens != null && nowTokens != null && wasTokens > nowTokens) wasTokens - nowTokens else null
     val savedPct = if (saved != null && wasTokens != null && wasTokens > 0) (100.0 * saved / wasTokens).roundToInt().coerceIn(0, 100) else null
-
-    FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        @Composable fun stat(label: String, tokens: Int, fill: Color, border: Color? = null) {
-            val pct = windowTokens?.let { " · ${percentOf(tokens, it)}" }.orEmpty()
-            Column(Modifier.padding(end = 12.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Box(Modifier.size(8.dp).clip(CircleShape).background(fill).let { m ->
-                        if (border != null) m.border(1.dp, border, CircleShape) else m
-                    })
-                    Text(label, style = type.labelMedium, color = scheme.onSurfaceVariant)
-                }
-                Text("${count(tokens)} tokens$pct", style = type.titleSmall.tabular)
-            }
+    val deltaText = when {
+        saved != null && savedPct != null && savedPct > 0 -> "−${short(saved)} (−$savedPct%)"
+        saved != null -> "−${short(saved)}"
+        else -> null
+    }
+    val exceeded = windowTokens != null && scale > windowTokens
+    val description = buildString {
+        when {
+            wasTokens != null && nowTokens != null -> append("Context reduced from ${count(wasTokens)} to ${count(nowTokens)}")
+            nowTokens != null -> append("Context at ${count(nowTokens)}")
+            wasTokens != null -> append("Context was ${count(wasTokens)}")
         }
-        wasTokens?.let { stat("From", it, freedColor, wasMarkerColor) }
-        nowTokens?.let { stat(nowLabel, it, accent) }
+        if (windowTokens != null) append(" of ${count(windowTokens)} token window") else append(" tokens")
+        if (saved != null) append(", ${count(saved)} tokens saved")
     }
 
-    if (scale > 0 && (windowTokens != null || (wasTokens != null && nowTokens != null))) {
-        val description = buildString {
-            when {
-                wasTokens != null && nowTokens != null -> append("Context reduced from ${count(wasTokens)} to ${count(nowTokens)}")
-                nowTokens != null -> append("Context at ${count(nowTokens)}")
-                wasTokens != null -> append("Context was ${count(wasTokens)}")
-            }
-            if (windowTokens != null) append(" of ${count(windowTokens)} token window") else append(" tokens")
-            if (saved != null) append(", ${count(saved)} tokens saved")
-        }
-        val exceeded = windowTokens != null && scale > windowTokens
-        Canvas(
-            Modifier.fillMaxWidth().height(14.dp).clip(CircleShape)
-                .background(trackColor)
-                .semantics { contentDescription = description }
-        ) {
-            val minSegment = 3.dp.toPx()
-            val afterW = if (nowTokens != null && nowTokens > 0) {
-                maxOf(size.width * (nowTokens.toFloat() / scale), minSegment).coerceAtMost(size.width)
-            } else 0f
-            val beforeW = if (wasTokens != null && wasTokens > 0) {
-                val raw = maxOf(size.width * (wasTokens.toFloat() / scale), minSegment)
-                val padded = if (nowTokens != null && wasTokens > nowTokens) maxOf(raw, afterW + minSegment) else raw
-                padded.coerceAtMost(size.width)
-            } else 0f
-
-            if (beforeW > 0f) {
-                drawRect(freedColor, topLeft = Offset.Zero, size = Size(beforeW, size.height))
-            }
-            if (afterW > 0f) {
-                drawRect(accent, topLeft = Offset.Zero, size = Size(afterW, size.height))
-            }
-            if (beforeW > 0f && beforeW < size.width - 1.dp.toPx()) {
-                drawLine(wasMarkerColor, Offset(beforeW, 0f), Offset(beforeW, size.height), strokeWidth = 1.5.dp.toPx())
+    @Composable
+    fun barTrack(tokens: Int, fill: Color) {
+        if (scale <= 0) return
+        Canvas(Modifier.fillMaxWidth().height(8.dp).clip(CircleShape).background(trackColor)) {
+            val minSeg = 3.dp.toPx()
+            val w = if (tokens > 0) maxOf(size.width * (tokens.toFloat() / scale), minSeg).coerceAtMost(size.width) else 0f
+            if (w > 0f) {
+                drawRoundRect(fill, topLeft = Offset.Zero, size = Size(w, size.height), cornerRadius = CornerRadius(size.height / 2f, size.height / 2f))
             }
             if (exceeded) {
                 val limitX = (size.width * (windowTokens!!.toFloat() / scale)).coerceIn(1.dp.toPx(), size.width - 1.dp.toPx())
-                drawLine(scheme.error, Offset(limitX, 0f), Offset(limitX, size.height), strokeWidth = 2.dp.toPx())
+                drawLine(scheme.error, Offset(limitX, 0f), Offset(limitX, size.height), strokeWidth = 1.5.dp.toPx())
             }
-            val stroke = 1.dp.toPx()
-            val inset = stroke / 2f
-            val radius = (size.height - stroke) / 2f
-            drawRoundRect(
-                color = trackBorder,
-                topLeft = Offset(inset, inset),
-                size = Size(size.width - stroke, size.height - stroke),
-                cornerRadius = CornerRadius(radius, radius),
-                style = Stroke(stroke),
-            )
         }
-        FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+    }
+
+    Column(
+        Modifier.fillMaxWidth().semantics(mergeDescendants = true) { contentDescription = description },
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        if (wasTokens != null) {
+            Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    val pct = windowTokens?.let { " · ${percentOf(wasTokens, it)}" }.orEmpty()
+                    Text("Before", style = type.labelMedium, color = scheme.onSurfaceVariant)
+                    Spacer(Modifier.width(8.dp))
+                    Text("${short(wasTokens)}$pct", style = type.labelMedium.tabular, color = scheme.onSurfaceVariant, modifier = Modifier.weight(1f))
+                    if (nowTokens == null && windowTokens != null) {
+                        Text("${short(windowTokens)} window", style = type.labelSmall.tabular, color = scheme.onSurfaceVariant)
+                    }
+                }
+                barTrack(wasTokens, beforeFill)
+            }
+        }
+        if (nowTokens != null) {
+            Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    val pct = windowTokens?.let { " · ${percentOf(nowTokens, it)}" }.orEmpty()
+                    Text(nowLabel, style = type.labelMedium, color = scheme.onSurface)
+                    Spacer(Modifier.width(8.dp))
+                    Text("${short(nowTokens)}$pct", style = type.labelMedium.tabular, color = scheme.onSurface, modifier = Modifier.weight(1f))
+                    if (deltaText != null) {
+                        Text(deltaText, style = type.labelMedium.tabular, color = accent)
+                    }
+                }
+                barTrack(nowTokens, accent)
+            }
+        }
+        if (windowTokens != null) {
             Text(
-                saved?.let {
-                    val pct = savedPct?.takeIf { p -> p > 0 }?.let { p -> " (−$p%)" }.orEmpty()
-                    "Saved ${count(it)}$pct"
-                } ?: if (windowTokens != null) "0" else "",
-                style = type.labelMedium.tabular,
-                color = scheme.onSurfaceVariant,
-            )
-            Text(
-                when {
-                    windowTokens == null -> "Window unknown"
-                    exceeded -> "${short(windowTokens)} window (exceeded)"
-                    else -> "${short(windowTokens)} window"
-                },
-                style = type.labelMedium.tabular,
+                if (exceeded) "${short(windowTokens)} context window (exceeded)" else "${short(windowTokens)} context window",
+                style = type.labelSmall.tabular,
                 color = if (exceeded) scheme.error else scheme.onSurfaceVariant,
+                modifier = Modifier.align(Alignment.End),
             )
         }
     }

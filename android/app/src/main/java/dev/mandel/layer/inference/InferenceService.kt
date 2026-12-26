@@ -133,18 +133,29 @@ class InferenceService : Service() {
 
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
-        if (level >= TRIM_MEMORY_RUNNING_LOW ||
-            level == TRIM_MEMORY_UI_HIDDEN ||
-            level >= TRIM_MEMORY_BACKGROUND
-        ) {
-            scope.launch {
-                runCatching { localScheduler.unloadAllNow() }
+        val critical = level == TRIM_MEMORY_RUNNING_CRITICAL || level >= TRIM_MEMORY_COMPLETE
+        val soft = level == TRIM_MEMORY_RUNNING_LOW ||
+            level == TRIM_MEMORY_BACKGROUND ||
+            level == TRIM_MEMORY_MODERATE
+        if (!critical && !soft) return
+        Log.i(TAG, "onTrimMemory level=$level critical=$critical loaded=${gemma.isLoaded}")
+        scope.launch {
+            runCatching {
+                if (critical) {
+                    localScheduler.unloadAllNow()
+                } else {
+                    // Never evict an actively used model mid-chat between tool calls; only trim after idle.
+                    gemma.unloadIfIdle(SOFT_TRIM_IDLE_MS)
+                    if (!gemma.isLoaded) localScheduler.markUnloaded(LocalModelSlot.GEMMA)
+                    transcriptionEngine.unloadIfIdle(SOFT_TRIM_IDLE_MS)
+                }
             }
         }
     }
 
     override fun onLowMemory() {
         super.onLowMemory()
+        Log.i(TAG, "onLowMemory loaded=${gemma.isLoaded}")
         scope.launch {
             runCatching { localScheduler.unloadAllNow() }
         }
@@ -1141,6 +1152,7 @@ class InferenceService : Service() {
         }
 
         internal const val DOWNLOAD_STALE_MS = 120_000L
+        internal const val SOFT_TRIM_IDLE_MS = 20_000L
 
         /**
          * Returns true only when [rec] reports an in-progress download or verification whose
