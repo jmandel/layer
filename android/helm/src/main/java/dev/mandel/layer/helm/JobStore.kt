@@ -104,7 +104,10 @@ internal data class Claim(
     val at: Long,
     val slot: String = "",
     val input: String? = null,
-    val fence: Long = 0
+    val fence: Long = 0,
+    val lease: TriggerLease? = null,
+    val reply: Ask? = null,
+    val target: String? = null
 )
 
 internal data class Outcome(val kind: ResultKind, val text: String, val chat: String? = null, val notice: String? = null)
@@ -125,7 +128,8 @@ internal data class JobList(
     val pending: List<Proposal> = emptyList(),
     val history: List<Record> = emptyList(),
     val issues: List<Attention> = emptyList(),
-    val loaded: Boolean = false
+    val loaded: Boolean = false,
+    val triggers: List<Occurrence> = emptyList()
 )
 
 /** One app process, one connection. All callers off main. An approved revision never changes its work. */
@@ -137,7 +141,7 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
     init {
         db.enableWriteAheadLogging()
         try {
-            check(db.version in 0..1) { "Unsupported schedule database" }
+            check(db.version in 0..2) { "Unsupported schedule database" }
             transaction { upgrade() }
         } catch (e: Throwable) {
             db.close()
@@ -206,7 +210,20 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
             db.execSQL("UPDATE runs SET kind='Failed',output='Unreadable outcome' WHERE id=?", arrayOf(id))
         }
         db.execSQL("UPDATE runs SET output='' WHERE output IS NULL")
-        if (db.version == 0) db.version = 1
+        if (db.version < 2) {
+            db.execSQL(
+                """CREATE TABLE IF NOT EXISTS triggers(
+                id TEXT PRIMARY KEY,job TEXT,revision INTEGER,slot TEXT,created INTEGER,updated INTEGER,
+                state TEXT,dataJson TEXT,chat TEXT,version INTEGER)""")
+            db.execSQL(
+                """CREATE TABLE IF NOT EXISTS trigger_events(
+                triggerId TEXT,seq INTEGER,at INTEGER,actor TEXT,kind TEXT,dataJson TEXT,runId TEXT,
+                PRIMARY KEY(triggerId,seq))""")
+            db.execSQL("CREATE INDEX IF NOT EXISTS trigger_runs ON trigger_events(runId)")
+            db.execSQL("CREATE INDEX IF NOT EXISTS trigger_feed ON triggers(updated DESC)")
+            db.execSQL("CREATE INDEX IF NOT EXISTS trigger_chat ON triggers(chat)")
+            db.version = 2
+        }
     }
 
     /** Do not let one unreadable envelope disable repair of every other alarm. */
@@ -520,7 +537,7 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
         db.execSQL(
             "INSERT INTO runs(id,job,slot,at,kind,output,revision,name) VALUES(?,?,?,?,'Running','',?,?)",
             arrayOf<Any>(run, p.id, slot, at, p.revision, p.spec.name))
-        return Claim(run, p, at, slot, batchInput(events, b.count, false), fence(p.source))
+        return createTrigger(Claim(run, p, at, slot, batchInput(events, b.count, false), fence(p.source)))
     }
 
     fun get(id: String) = rows("SELECT $columns FROM jobs WHERE id=?", id) { plan() }.singleOrNull()
@@ -577,7 +594,13 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
         return records(where, *args.toTypedArray(), limit = limit)
     }
 
-    fun unlinked() = rows("SELECT id FROM runs WHERE routine=1 AND chat IS NULL") { getString(0) }.toSet()
+    fun unlinked() =
+        rows(
+                """SELECT id FROM runs WHERE routine=1 AND chat IS NULL
+        AND NOT EXISTS(SELECT 1 FROM trigger_events e WHERE e.runId=runs.id)""") {
+                    getString(0)
+                }
+            .toSet()
 
     fun restore(plan: Plan) = transaction {
         check(get(plan.id) == null)
@@ -591,7 +614,8 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
             proposals(),
             records("WHERE routine=1"),
             rows("SELECT id,source,reason FROM attention ORDER BY at DESC") { Attention(getString(0), getString(1), getString(2)) },
-            true)
+            true,
+            rows("SELECT $triggerColumns FROM triggers t ORDER BY updated DESC,rowid DESC") { occurrence() })
 
     fun acknowledge(id: String) {
         db.delete("attention", "id=?", arrayOf(id))
@@ -700,7 +724,14 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
             }
     }
 
-    fun propose(source: String, action: String, id: String?, spec: JobSpec?, clock: ClockReading, allowAnySource: Boolean = false): Proposal = transaction {
+    fun propose(
+        source: String,
+        action: String,
+        id: String?,
+        spec: JobSpec?,
+        clock: ClockReading,
+        allowAnySource: Boolean = false
+    ): Proposal = transaction {
         require(spec == null || spec.waitHop == 0) { "Use schedule.wait for a check-in" }
         val old = id?.let { get(it)?.takeIf { p -> p.spec.waitHop == 0 && (allowAnySource || p.source == source) } ?: error("No such job") }
         when (action) {
@@ -869,7 +900,167 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
             delete(id)
         }
         if (reason.isNotEmpty()) trim(id)
-        claim.takeIf { reason.isEmpty() }
+        if (reason.isNotEmpty()) null else if (p.spec.waitHop == 0) createTrigger(claim) else claim
+    }
+
+    private val triggerColumns =
+        """id,job,revision,slot,created,updated,state,chat,version,
+        coalesce((SELECT name FROM runs WHERE runs.id=t.id), (SELECT json_extract(spec,'$.name') FROM jobs WHERE jobs.id=t.job),'Routine'),
+        CASE WHEN state IN ('NeedsOwner','Failed','Unresolved','Resolved') THEN dataJson END,
+        coalesce((SELECT quiet FROM runs WHERE runs.id=t.id),1)"""
+
+    private fun Cursor.occurrence() =
+        Occurrence(
+            getString(0),
+            getString(1),
+            getInt(2),
+            getString(3),
+            getLong(4),
+            getLong(5),
+            TriggerState.valueOf(getString(6)),
+            getString(7),
+            getInt(8),
+            getString(9),
+            triggerSummary(getString(10)),
+            getInt(11) != 0)
+
+    fun trigger(id: String) = rows("SELECT $triggerColumns FROM triggers t WHERE id=?", id) { occurrence() }.singleOrNull()
+
+    fun timeline(id: String) =
+        rows("SELECT seq,at,actor,kind,dataJson,runId FROM trigger_events WHERE triggerId=? ORDER BY seq", id) {
+            TriggerEvent(getInt(0), getLong(1), getString(2), getString(3), getString(4), getString(5))
+        }
+
+    private fun createTrigger(c: Claim): Claim {
+        val data = c.input ?: JSONObject().put("due", c.plan.next).put("manual", c.slot.startsWith("manual")).toString()
+        require(data.toByteArray().size <= 256 * 1024)
+        db.execSQL(
+            "INSERT INTO triggers VALUES(?,?,?,?,?,?,'Triggered',?,NULL,1)",
+            arrayOf<Any>(c.id, c.plan.id, c.plan.revision, c.slot, c.at, c.at, data))
+        db.execSQL("INSERT INTO trigger_events VALUES(?,1,?,'System','Triggered',?,?)", arrayOf<Any>(c.id, c.at, data, c.id))
+        return c.copy(input = data, lease = TriggerLease(c.id, 1))
+    }
+
+    private fun append(
+        t: Occurrence,
+        state: TriggerState,
+        actor: String,
+        run: String?,
+        data: String? = null,
+        kind: String = state.name,
+        chat: String? = t.chat
+    ): Int {
+        check(!t.state.closed || kind == "Chat deleted")
+        val seq = t.version + 1
+        val at = now()
+        db.execSQL(
+            "UPDATE triggers SET updated=?,state=?,dataJson=?,chat=?,version=? WHERE id=? AND version=?",
+            arrayOf<Any?>(at, state.name, data, chat, seq, t.id, t.version))
+        db.execSQL("INSERT INTO trigger_events VALUES(?,?,?,?,?,?,?)", arrayOf<Any?>(t.id, seq, at, actor, kind, data, run))
+        if (state.closed) {
+            rows(
+                    """SELECT id FROM triggers WHERE state IN ('Resolved','Dismissed')
+                ORDER BY updated DESC,rowid DESC LIMIT -1 OFFSET 500""") {
+                        getString(0)
+                    }
+                .forEach { id ->
+                    db.delete("trigger_events", "triggerId=?", arrayOf(id))
+                    db.delete("triggers", "id=?", arrayOf(id))
+                }
+        }
+        return seq
+    }
+
+    private fun current(run: Execution): Occurrence? {
+        val lease = run.lease ?: return null
+        val t = trigger(lease.id) ?: return null
+        if (t.job != run.jobId || t.revision != run.revision || t.version != lease.version) return null
+        return t.takeIf {
+            db.count(
+                "SELECT count(*) FROM trigger_events WHERE triggerId=? AND seq=? AND runId=?", t.id, t.version.toString(), run.claimId) ==
+                1L
+        }
+    }
+
+    fun transition(run: Execution, action: TriggerAction, json: String? = null) = transaction {
+        val lease = checkNotNull(run.lease)
+        val agent = action.from == TriggerState.Working
+        check(claimed(run)) { "Expired trigger execution" }
+        val t = checkNotNull(current(run))
+        val actor = if (agent) "Agent" else "Routine"
+        // An identical receipt from this execution is safe to acknowledge until the run ends.
+        if (t.state == action.to && (t.state.closed || t.state == TriggerState.NeedsOwner)) {
+            check(
+                db.count(
+                    """SELECT count(*) FROM trigger_events WHERE triggerId=? AND seq=?
+                AND actor=? AND coalesce(dataJson,'')=?""",
+                    t.id,
+                    t.version.toString(),
+                    actor,
+                    json.orEmpty()) == 1L)
+            return@transaction
+        }
+        check(t.state == action.from && (!agent || t.chat != null))
+        if (action == TriggerAction.Update)
+            check(db.count("SELECT count(*) FROM trigger_events WHERE triggerId=? AND kind='Update'", t.id) < 64) {
+                "Progress limit reached"
+            }
+        if (agent || run.spec.triage && action != TriggerAction.Triage) triggerPayload(requireNotNull(json))
+        else if (json != null) require(json.toByteArray().size <= 400000 && ScratchStore.valid(json))
+        lease.version = append(t, action.to, actor, run.claimId, json, action.event)
+    }
+
+    fun closeTrigger(expected: Occurrence, state: TriggerState): List<Plan> = transaction {
+        require(state.closed)
+        val t = checkNotNull(trigger(expected.id))
+        if (t.state == state) return@transaction emptyList()
+        check(!t.state.closed && t.version == expected.version) { "Trigger changed" }
+        val waits =
+            rows(
+                "SELECT $columns FROM jobs WHERE kind!='ROUTINE' AND parentRun IN (SELECT runId FROM trigger_events WHERE triggerId=?)",
+                t.id) {
+                    plan()
+                }
+        waits.forEach {
+            delete(it.id)
+            bump(it.source)
+        }
+        if (waits.isNotEmpty()) sweepWatches()
+        append(t, state, "Owner", null)
+        waits
+    }
+
+    fun continueTrigger(expected: Occurrence, reply: Ask): Claim = transaction {
+        val t = checkNotNull(trigger(expected.id))
+        val p = checkNotNull(get(t.job))
+        check(t.version == expected.version && t.state.attention && p.revision == t.revision && !running(p.id)) {
+            "Routine or trigger changed, or another run is active"
+        }
+        val events = timeline(t.id)
+        check(events.count { it.kind == "Continued" } < 32) { "Continuation limit reached" }
+        val run = newId()
+        val at = now()
+        val slot = "continue-$run"
+        db.execSQL(
+            "INSERT INTO runs(id,job,slot,at,kind,output,revision,name) VALUES(?,?,?,?,'Running','',?,?)",
+            arrayOf<Any>(run, t.job, slot, at, t.revision, p.spec.name))
+        val version = append(t, TriggerState.Working, "Owner", run, kind = "Continued")
+        val input = triggerContext(events.first().data, events.firstOrNull { it.kind == "Escalated" }?.data, events.last().data)
+        Claim(run, p, at, slot, input, lease = TriggerLease(t.id, version), reply = reply, target = t.chat)
+    }
+
+    private fun finishTrigger(run: String, result: Outcome): Outcome {
+        val id = rows("SELECT triggerId FROM trigger_events WHERE runId=? LIMIT 1", run) { getString(0) }.firstOrNull() ?: return result
+        val t = trigger(id) ?: return result
+        if (t.state.closed || t.state.attention) {
+            val actor = rows("SELECT actor FROM trigger_events WHERE triggerId=? ORDER BY seq DESC LIMIT 1", id) { getString(0) }.single()
+            return if (actor == "Owner" || t.state == TriggerState.Unresolved) Outcome(ResultKind.Stopped, "Stopped by owner")
+            else result.copy(kind = ResultKind.Success)
+        }
+        val next = if (result.kind == ResultKind.Failed) TriggerState.Failed else TriggerState.Unresolved
+        val reason = if (result.kind == ResultKind.Success) "Finished without a disposition" else result.text.take(500)
+        append(t, next, "System", run, JSONObject().put("reason", reason).toString())
+        return result
     }
 
     private fun trim(id: String) {
@@ -879,10 +1070,14 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
             arrayOf(id, id))
     }
 
-    fun finish(id: String, outcome: Outcome): Plan? = transaction {
+    fun finish(id: String, result: Outcome): Plan? = complete(id, result)?.first
+
+    /** Reporting and failure accounting must agree even if an owner action won a race with completion. */
+    fun complete(id: String, result: Outcome): Pair<Plan, Outcome>? = transaction {
         val (job, revision) =
             rows("SELECT job,revision FROM runs WHERE id=? AND kind='Running'", id) { getString(0) to getInt(1) }.singleOrNull()
                 ?: return@transaction null
+        val outcome = finishTrigger(id, result)
         db.execSQL(
             "UPDATE runs SET kind=?,output=?,chat=coalesce(?,chat),ended=?,quiet=? WHERE id=?",
             arrayOf<Any?>(
@@ -890,7 +1085,11 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
                 outcome.text.take(14_000),
                 outcome.chat,
                 now(),
-                if (outcome.kind == ResultKind.Success && outcome.chat == null && outcome.notice == null && outcome.text.isBlank()) 1
+                if (outcome.kind == ResultKind.Success &&
+                    outcome.chat == null &&
+                    outcome.notice == null &&
+                    (outcome.text.isBlank() || trigger(id)?.state == TriggerState.Resolved))
+                    1
                 else 0,
                 id))
         db.execSQL("UPDATE starts SET ended=? WHERE run=?", arrayOf<Any>(now(), id))
@@ -904,10 +1103,10 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
             }
             delete(job)
             sweepWatches()
-            return@transaction p.copy(state = JobState.Finished)
+            return@transaction p.copy(state = JobState.Finished) to outcome
         }
         trim(job)
-        if (outcome.kind == ResultKind.Stopped) dropBatch(job)
+        if (result.kind == ResultKind.Stopped && outcome == result) dropBatch(job)
         val failures =
             when (outcome.kind) {
                 ResultKind.Failed -> p.failures + 1
@@ -924,7 +1123,7 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
                 failures = failures,
                 state = if (pause) JobState.Paused else p.state,
                 revision = if (pause) p.revision + 1 else p.revision)
-            .also(::save)
+            .also(::save) to outcome
     }
 
     /** Once, when this process first opens the private store. */
@@ -953,13 +1152,32 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
 
     fun forget(source: String) = transaction {
         detach(source)
+        val linked = rows("SELECT $triggerColumns FROM triggers t WHERE chat=?", source) { occurrence() }
+        linked.forEach { t ->
+            append(
+                t,
+                if (t.state.closed) t.state else TriggerState.Unresolved,
+                "Owner",
+                null,
+                """{"reason":"Chat deleted"}""",
+                "Chat deleted",
+                null)
+        }
+        db.execSQL("UPDATE runs SET chat=NULL,output='' WHERE chat=?", arrayOf(source))
+        val wait = cancelWait(source)
         db.delete("proposals", "source=?", arrayOf(source))
         db.delete("attention", "source=?", arrayOf(source))
+        linked.map { it.id }.toSet() to wait
     }
 
-    fun valid(run: Execution): Boolean =
+    fun valid(run: Execution) =
+        claimed(run) &&
+            (run.spec.waitHop > 0 || current(run)?.state in setOf(TriggerState.Triggered, TriggerState.Triaging, TriggerState.Working))
+
+    private fun claimed(run: Execution): Boolean =
         get(run.jobId)?.let {
             it.revision == run.revision &&
+                it.spec == run.spec &&
                 db.count("SELECT count(*) FROM runs WHERE id=? AND job=? AND kind='Running'", run.claimId, it.id) == 1L &&
                 (it.spec.waitHop == 0 || it.state == JobState.Admitting && now() < run.deadline && run.fence == fence(run.source))
         } == true
@@ -967,11 +1185,17 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
     fun admit(run: Execution, chat: String) = transaction {
         check(valid(run)) { "Expired or cancelled" }
         if (run.spec.waitHop > 0) db.execSQL("UPDATE jobs SET state='Finished' WHERE id=?", arrayOf(run.jobId))
+        if (run.spec.waitHop == 0) {
+            val t = checkNotNull(current(run))
+            check(t.state == TriggerState.Working && (t.chat == null || t.chat == chat))
+            run.lease!!.version = append(t, t.state, "System", run.claimId, kind = "Chat linked", chat = chat)
+        }
         db.execSQL("UPDATE runs SET chat=? WHERE id=?", arrayOf(chat, run.claimId))
     }
 
     fun link(run: Execution, chat: String) = transaction {
-        if (run.shared) db.execSQL("UPDATE jobs SET sharedChat=? WHERE id=? AND revision=?", arrayOf<Any>(chat, run.jobId, run.revision))
+        if (run.shared && run.reply == null && run.lease?.id?.let(::trigger)?.chat == chat)
+            db.execSQL("UPDATE jobs SET sharedChat=? WHERE id=? AND revision=?", arrayOf<Any>(chat, run.jobId, run.revision))
     }
 
     fun watchScratch(chain: String, args: JSONObject) = transaction { db.scoped("watch_values", "chain", chain, args) }

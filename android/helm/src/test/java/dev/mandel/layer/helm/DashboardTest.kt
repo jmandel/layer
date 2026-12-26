@@ -51,4 +51,26 @@ class DashboardTest {
         assertTrue(alarm.active.isEmpty())
         assertTrue(plan in alarm.attention)
     }
+
+    @Test
+    fun outcomesAreGroupedByRoutineAndLocalDay() {
+        fun occurrence(id: String, state: TriggerState, job: String = "routine", day: Long = 0) =
+            Occurrence(id, job, 1, id, 0, day * 86400000, state, null, 1, "Shipping")
+        val items =
+            listOf(
+                occurrence("a", TriggerState.NeedsOwner),
+                occurrence("b", TriggerState.Failed),
+                occurrence("c", TriggerState.Unresolved),
+                occurrence("d", TriggerState.Working),
+                occurrence("e", TriggerState.Waiting),
+                occurrence("f", TriggerState.Resolved),
+                occurrence("g", TriggerState.Resolved, "other"),
+                occurrence("h", TriggerState.Resolved),
+                occurrence("i", TriggerState.Resolved, day = 2))
+        val d = dashboard(JobList(triggers = items), emptyList(), emptyMap(), true, "", 0)
+        assertTrue(d.needsAttention)
+        assertEquals(listOf("a", "b", "c"), d.needsOwner.map { it.id })
+        assertEquals(listOf("d", "e"), d.open.map { it.id })
+        assertEquals(listOf(2, 1, 1), d.recent.map { it.size })
+    }
 }

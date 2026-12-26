@@ -36,6 +36,33 @@ internal class JobAlarms(private val app: Context) {
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     val list = MutableStateFlow(JobList())
 
+    fun timeline(id: String) = db.timeline(id)
+
+    @Synchronized
+    fun transition(run: Execution, action: TriggerAction, json: String?) {
+        check(stops[run.claimId]?.isActive == true)
+        db.transition(run, action, json)
+        list.value = db.snapshot()
+    }
+
+    @Synchronized
+    fun closeTrigger(t: Occurrence, state: TriggerState) {
+        val waits = db.closeTrigger(t, state)
+        waits.forEach {
+            stop(it.id)
+            runCatching { disarm(it) }.onFailure(::failed)
+        }
+        claims.values.filter { it.lease?.id == t.id }.forEach { stops[it.id]?.cancel() }
+        refresh()
+    }
+
+    @Synchronized
+    fun continueTrigger(t: Occurrence, reply: Ask) {
+        val task = db.continueTrigger(t, reply)
+        check(start(task)) { "Couldn’t start the reply" }
+        refresh()
+    }
+
     fun history(job: String) = db.history(job)
 
     fun feed(query: String, limit: Int, before: Record?) = db.feed(query, limit, before)
@@ -111,7 +138,7 @@ internal class JobAlarms(private val app: Context) {
                 }
             for (r in store.abandoned()) {
                 val outcome = Outcome(ResultKind.Failed, "Interrupted. Check the result before trying again.")
-                store.finish(r.id, outcome)?.let { RunService.report(app, it, outcome) }
+                store.complete(r.id, outcome)?.let { (plan, recorded) -> RunService.report(app, plan, recorded) }
             }
         }
     }
@@ -265,11 +292,16 @@ internal class JobAlarms(private val app: Context) {
     /** A check-in may already have fired and be waiting for the owner's turn to end. */
     @Synchronized
     fun chatDeleted(source: String) {
-        db.forget(source)
+        val (linked, wait) = db.forget(source)
+        wait?.let {
+            db.sweepWatches()
+            runCatching { disarm(it) }.onFailure(::failed)
+        }
         for ((_, task) in claims) {
+            if (task.lease?.id in linked) stops[task.id]?.cancel()
             if (task.plan.source == source && task.plan.spec.waitHop > 0) stop(task.plan.id)
         }
-        cancelWait(source)
+        refresh()
     }
 
     @Synchronized
@@ -352,9 +384,12 @@ internal class JobAlarms(private val app: Context) {
             }
         }
         raw?.let {
-            it.only("id", "name", "when", "trigger", "bindings", "threadMode", "lateSeconds", "ask", "js", "model", "memory", "off")
+            it.only(
+                "id", "name", "when", "trigger", "bindings", "threadMode", "lateSeconds", "ask", "agent", "js", "model", "memory", "off")
             it.remove("id")
             resolveModelField(it)
+            if (it.has("js")) it.put("triage", true)
+            it.optJSONObject("agent")?.let(::resolveModelField)
             it.optJSONObject("ask")?.let(::resolveModelField)
             it.optJSONObject("js")?.let(::resolveModelField)
             if (it.has("bindings")) {
@@ -374,9 +409,11 @@ internal class JobAlarms(private val app: Context) {
                 .put("name", p.spec.name)
                 .put("state", p.state.name)
                 .put("next", if (p.active && p.next > 0) localTime(p.next) else null)
-        if (action == "list") return JSONArray(db.plans().filter { it.spec.waitHop == 0 && (allRoutines || it.source == source) }.map(::summary)).toString()
+        if (action == "list")
+            return JSONArray(db.plans().filter { it.spec.waitHop == 0 && (allRoutines || it.source == source) }.map(::summary)).toString()
         if (action == "get") {
-            val p = db.get(requireNotNull(id))?.takeIf { it.spec.waitHop == 0 && (allRoutines || it.source == source) } ?: error("No such job")
+            val p =
+                db.get(requireNotNull(id))?.takeIf { it.spec.waitHop == 0 && (allRoutines || it.source == source) } ?: error("No such job")
             val last = db.history(id).firstOrNull()
             return summary(p).put("spec", JSONObject(p.spec.json)).put("last", last?.result?.kind?.name).toString()
         }
@@ -531,6 +568,10 @@ internal class JobAlarms(private val app: Context) {
         refresh()
     }
 
+    fun stopClaim(id: String) {
+        stops[id]?.cancel()
+    }
+
     fun stop(job: String) {
         synchronized(this) { deferred.remove(job)?.cancel() }
         probes[job]?.cancel()
@@ -591,10 +632,6 @@ internal class JobAlarms(private val app: Context) {
         try {
             currentCoroutineContext().ensureActive()
             val p = task.plan
-            val input =
-                task.input
-                    ?: if (p.spec.waitHop == 0) JSONObject().put("due", p.next).put("manual", task.slot.startsWith("manual")).toString()
-                    else null
             val run =
                 Execution(
                     p.spec,
@@ -603,11 +640,13 @@ internal class JobAlarms(private val app: Context) {
                     p.revision,
                     p.source,
                     task.slot,
-                    input,
-                    p.spec.chatId ?: p.sharedChat,
+                    task.input,
+                    if (task.reply != null) task.target else p.spec.chatId ?: p.sharedChat,
                     task.fence,
                     p.deadline,
-                    background = task.id !in foreground.value)
+                    background = task.id !in foreground.value,
+                    lease = task.lease,
+                    reply = task.reply)
             result =
                 withContext(Dispatchers.IO) {
                     synchronized(this@JobAlarms) { consumer.verify(p) }
@@ -625,6 +664,7 @@ internal class JobAlarms(private val app: Context) {
                     app.agent.scheduledRunner.run(run, if (run.background) 240000L else 3600000L)
                 }
         } catch (e: CancellationException) {
+            if (stop.isActive) result = Outcome(ResultKind.Failed, "Interrupted")
             throw e
         } catch (e: Exception) {
             result = Outcome(ResultKind.Failed, e.message ?: "Job failed")
@@ -642,18 +682,18 @@ internal class JobAlarms(private val app: Context) {
             claims.remove(task.id)
             stops.remove(task.id)
             val successor = db.plans().firstOrNull { it.parentRun == task.id }
-            val p =
-                db.finish(task.id, result)
+            val (p, recorded) =
+                db.complete(task.id, result)
                     ?: run {
                         refresh()
                         return
                     }
             if (successor != null)
-                runCatching { if (result.kind == ResultKind.Success) arm(successor.copy(parentRun = null)) else disarm(successor) }
+                runCatching { if (recorded.kind == ResultKind.Success) arm(successor.copy(parentRun = null)) else disarm(successor) }
                     .onFailure(::failed)
             if (!p.active) runCatching { disarm(p) }.onFailure(::failed)
             refresh()
-            RunService.report(app, p, result)
+            RunService.report(app, p, recorded)
         } finally {
             foreground.update { it - task.id }
         }

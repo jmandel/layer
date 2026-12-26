@@ -1,0 +1,166 @@
+package dev.mandel.layer.helm
+
+import java.io.File
+import java.nio.file.Files
+import org.json.JSONObject
+import org.junit.After
+import org.junit.Assert.*
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+
+@RunWith(RobolectricTestRunner::class)
+class TriggerLifecycleTest {
+    private val root = Files.createTempDirectory("trigger").toFile()
+    private val time = reading("2027-01-01T00:00:00Z")
+    private val db = JobStore(File(root, "scheduled.db")) { time.now }
+    private val spec = spec("""{"everySeconds":900}""", """"ask":{"prompt":"Check shipping"}""")
+    private val plan = db.change(db.propose("source", "add", null, spec, time), time)!!
+    private val reply = Ask(newId(), "Try Tuesday", emptyList(), How.NEXT)
+
+    @After
+    fun close() {
+        db.close()
+        root.deleteRecursively()
+    }
+
+    private fun Claim.execution() = Execution(plan.spec, id, plan.id, plan.revision, input = input, lease = lease, reply = reply)
+
+    private fun claim() = db.claim(plan.id, plan.revision, plan.next, time, true)!!.execution()
+
+    private fun working(chat: String = "linked"): Execution {
+        val run = claim()
+        db.transition(run, TriggerAction.Triage)
+        db.transition(run, TriggerAction.Escalate)
+        db.admit(run, chat)
+        return run
+    }
+
+    private fun state(run: Execution) = db.trigger(run.lease!!.id)!!
+
+    private fun reject(block: () -> Unit) = assertTrue(runCatching(block).isFailure)
+
+    @Test
+    fun executionAndVersionFenceProgressAndDisposition() {
+        val run = working()
+        val stale = run.copy(lease = TriggerLease(run.claimId, state(run).version))
+        reject { db.transition(run.copy(revision = 9), TriggerAction.Resolve, "{}") }
+        reject { db.transition(run.copy(claimId = "wrong"), TriggerAction.Resolve, "{}") }
+        reject { db.transition(run, TriggerAction.Update, "1e999") }
+        reject { db.transition(run, TriggerAction.Update, JSONObject.quote("x".repeat(17000))) }
+        db.transition(run, TriggerAction.Update, """{"finding":"late"}""")
+        reject { db.transition(stale, TriggerAction.Resolve, "{}") }
+        assertEquals(TriggerState.Working, state(run).state)
+        db.transition(run, TriggerAction.Resolve, """{"outcome":"booked"}""")
+        db.transition(run, TriggerAction.Resolve, """{"outcome":"booked"}""")
+        reject { db.transition(run, TriggerAction.Resolve, "{}") }
+        assertFalse(db.valid(run))
+        reject { db.transition(run, TriggerAction.NeedsOwner, "{}") }
+        reject { db.transition(run, TriggerAction.Update, "{}") }
+        db.finish(run.claimId, Outcome(ResultKind.Success, ""))
+        assertEquals("booked", state(run).summary)
+        val events = db.timeline(run.claimId)
+        assertEquals(listOf("Triggered", "Triaging", "Escalated", "Chat linked", "Update", "Resolved"), events.map { it.kind })
+        assertEquals((1..state(run).version).toList(), events.map { it.seq })
+    }
+
+    @Test
+    fun ownerContinuesOnlyTheChosenTriggerAndCanRevokeIt() {
+        val first = working()
+        db.transition(first, TriggerAction.NeedsOwner, """{"question":"Which day?"}""")
+        db.finish(first.claimId, Outcome(ResultKind.Success, "done"))
+        val second = working()
+        db.finish(second.claimId, Outcome(ResultKind.Success, "done"))
+        val selected = state(first)
+        assertEquals("Which day?", selected.summary)
+        val next = db.continueTrigger(selected, reply)
+        assertEquals(first.claimId, next.lease!!.id)
+        assertNotEquals(first.claimId, next.id)
+        assertEquals("linked", next.target)
+        assertTrue(next.input!!.contains("Which day?"))
+        val resumed = next.execution()
+        db.admit(resumed, "linked")
+        reject { db.closeTrigger(selected, TriggerState.Resolved) }
+        val current = state(first)
+        db.closeTrigger(current, TriggerState.Dismissed)
+        db.closeTrigger(current, TriggerState.Dismissed)
+        reject { db.closeTrigger(current, TriggerState.Resolved) }
+        reject { db.transition(resumed, TriggerAction.Resolve, "{}") }
+        db.finish(next.id, Outcome(ResultKind.Failed, "race"))
+        assertEquals(0, db.get(plan.id)!!.failures)
+        assertEquals(TriggerState.Dismissed, state(first).state)
+        assertEquals(TriggerState.Unresolved, state(second).state)
+        db.closeTrigger(state(second), TriggerState.Resolved)
+        reject { db.continueTrigger(state(second), reply) }
+        assertEquals(2, db.snapshot().triggers.size)
+    }
+
+    @Test
+    fun deletionClearsAllLinksAndWaitButPreservesHistory() {
+        val resolved = working()
+        db.transition(resolved, TriggerAction.Resolve, "{}")
+        db.finish(resolved.claimId, Outcome(ResultKind.Success, "private", "linked"))
+        val active = working()
+        db.replaceWait("linked", waitSpec("linked"), time) {}
+        db.forget("linked")
+        reject { db.transition(active, TriggerAction.Resolve, "{}") }
+        db.finish(active.claimId, Outcome(ResultKind.Success, "private", "linked"))
+        assertEquals(TriggerState.Resolved, state(resolved).state)
+        assertEquals(TriggerState.Unresolved, state(active).state)
+        assertEquals("Chat deleted", state(active).summary)
+        assertTrue(db.snapshot().triggers.all { it.chat == null })
+        assertTrue(db.history(plan.id).all { it.result.chat == null && it.result.text != "private" })
+        assertEquals(plan.id, db.plans().single().id)
+    }
+
+    @Test
+    fun unresolvedSurvivesLogTrimAndOnlyFailuresPause() {
+        val stopped = working()
+        db.finish(stopped.claimId, Outcome(ResultKind.Stopped, "Owner stopped"))
+        assertEquals("Owner stopped", state(stopped).summary)
+        repeat(34) {
+            val run = working()
+            db.finish(run.claimId, Outcome(ResultKind.Success, "finished"))
+        }
+        assertEquals(35, db.snapshot().triggers.count { it.state == TriggerState.Unresolved })
+        assertEquals(30, db.history(plan.id).size)
+        assertEquals(0, db.get(plan.id)!!.failures)
+        repeat(3) {
+            val run = claim()
+            db.finish(run.claimId, Outcome(ResultKind.Failed, "Interrupted"))
+            assertEquals(TriggerState.Failed, state(run).state)
+        }
+        assertEquals(JobState.Paused, db.get(plan.id)!!.state)
+    }
+
+    @Test
+    fun closedRetentionNeverEvictsOpenWork() {
+        val open = claim()
+        db.finish(open.claimId, Outcome(ResultKind.Stopped, "Stopped"))
+        val first = claim()
+        fun resolve(run: Execution) {
+            db.transition(run, TriggerAction.Triage)
+            db.transition(run, TriggerAction.ScriptResolve, """{"status":"fine"}""")
+            db.finish(run.claimId, Outcome(ResultKind.Success, "debug log"))
+        }
+        resolve(first)
+        repeat(500) { resolve(claim()) }
+        assertNull(db.trigger(first.claimId))
+        assertTrue(db.timeline(first.claimId).isEmpty())
+        assertEquals(TriggerState.Unresolved, state(open).state)
+        assertEquals(500, db.snapshot().triggers.count { it.state.closed })
+    }
+
+    @Test
+    fun staleRevisionAndProgressLimitCannotChangeDisposition() {
+        val run = working()
+        repeat(64) { db.transition(run, TriggerAction.Update, "{}") }
+        reject { db.transition(run, TriggerAction.Update, "{}") }
+        val before = state(run)
+        db.change(Proposal("", "pause", plan), time)
+        reject { db.transition(run, TriggerAction.Resolve, "{}") }
+        assertEquals(before, state(run))
+        db.finish(run.claimId, Outcome(ResultKind.Stopped, "Paused"))
+        reject { db.continueTrigger(state(run), reply) }
+    }
+}

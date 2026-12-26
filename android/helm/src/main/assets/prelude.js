@@ -48,7 +48,7 @@ const guide = (name, {section} = {}) => _op('guide', { name, section });
 const guideInfo = name => JSON.parse(_op('guideInfo', { name }));
 
 // Inspect data descriptors first. JSON.stringify alone invokes getters and silently loses values.
-const scratch = (() => {
+const _encode = (() => {
   const encode = (v, path = new Set(), size = {left:131072}) => {
     // Bound expansion of shared subtrees here. Native checks the exact UTF-8 byte count.
     const count = n => { if ((size.left -= n) < 0) throw new Error('Working value exceeds 128 KiB'); };
@@ -76,6 +76,10 @@ const scratch = (() => {
     path.delete(v);
     return array ? '[' + parts.join(',') + ']' : '{' + parts.join(',') + '}';
   };
+  return encode;
+})();
+const scratch = (() => {
+  const encode = _encode;
   return {
     keys: () => JSON.parse(_op('scratch', {action:'keys'})),
     get: key => { const s = _op('scratch', {action:'get', key}); return s === '' ? undefined : JSON.parse(s); },
@@ -242,7 +246,23 @@ const ui = (() => {
 })();
 
 const _Async = (async () => {}).constructor;
-const _run = code => {
+const _decisions = new WeakMap();
+const _decision = kind => data => {
+  const token = Object.freeze({});
+  _decisions.set(token, [kind, _encode(data)]);
+  return token;
+};
+const Resolved = _decision('Resolved'), Agent = _decision('Agent');
+const _run = (code, triage) => {
   const bad = e => _done('error: ' + e + (e && e.stack ? '\n' + String(e.stack).split('\n').filter(l => /<input>|eval|anonymous/.test(l)).slice(0, 2).map(l => l.trim()).join('\n') : ''));
-  try { new _Async(code)().then(v => { if (v !== undefined) print(v); _done(''); }, bad); } catch (e) { bad(e); }
+  try { new _Async(code)().then(v => {
+    if (triage) {
+      const result = _decisions.get(v);
+      if (!result) throw new Error('Return Resolved(data) or Agent(data)');
+      _done('', ...result);
+    } else {
+      if (v !== undefined) print(v);
+      _done('');
+    }
+  }).catch(bad); } catch (e) { bad(e); }
 };

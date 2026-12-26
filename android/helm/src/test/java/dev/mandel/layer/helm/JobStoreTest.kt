@@ -300,7 +300,7 @@ class JobStoreTest {
             reopen()
         }
         android.database.sqlite.SQLiteDatabase.openOrCreateDatabase(file, null).use {
-            assertEquals(1, it.version)
+            assertEquals(2, it.version)
             assertEquals(1L, it.count("select count(*) from quarantine"))
         }
     }
@@ -417,12 +417,12 @@ class JobStoreTest {
                 assertEquals(p.id, store.snapshot().issues.single().id)
             }
         }
-        android.database.sqlite.SQLiteDatabase.openOrCreateDatabase(file, null).use { it.version = 2 }
+        android.database.sqlite.SQLiteDatabase.openOrCreateDatabase(file, null).use { it.version = 3 }
         assertTrue(runCatching { JobStore(file) }.isFailure)
         android.database.sqlite.SQLiteDatabase.openOrCreateDatabase(file, null).use {
-            assertEquals(2, it.version)
+            assertEquals(3, it.version)
             assertEquals(1L, it.count("select count(*) from jobs"))
-            it.version = 1
+            it.version = 2
         }
         db = JobStore(file)
     }
@@ -501,5 +501,46 @@ class JobStoreTest {
         assertEquals(0, listedWithoutMemory.length())
         assertTrue(runCatching { jobs.bridge("chat-b", "get", JSONObject().put("id", id), noMem, ModelChoice(), null, false) }.isFailure)
         assertTrue(runCatching { jobs.bridge("chat-b", "pause", JSONObject().put("id", id), noMem, ModelChoice(), null, false) }.isFailure)
+    }
+
+    @Test
+    fun versionOneUpgradesWithoutInventingTriggerHistory() {
+        val p = arm(interval)
+        val old = claim(p)!!
+        db.finish(old.id, Outcome(ResultKind.Success, "old output"))
+        val saved = db.get(p.id)!!
+        val records = db.history(p.id)
+        db.close()
+        android.database.sqlite.SQLiteDatabase.openOrCreateDatabase(file, null).use {
+            it.execSQL("DROP TABLE trigger_events")
+            it.execSQL("DROP TABLE triggers")
+            it.version = 1
+        }
+        db = JobStore(file)
+        assertEquals(saved, db.get(p.id))
+        assertEquals(records, db.history(p.id))
+        assertTrue(db.snapshot().triggers.isEmpty())
+        val next = claim(saved)!!
+        reopen()
+        assertEquals(next.id, db.snapshot().triggers.single().id)
+        assertEquals("Triggered", db.timeline(next.id).single().kind)
+    }
+
+    @Test
+    fun newScriptsCannotRequestLegacyPromptAuthority() {
+        val jobs = JobAlarms(RuntimeEnvironment.getApplication())
+        val raw = JSONObject("""{"name":"Watch","when":{"everySeconds":900},"js":{"code":"return Resolved(null)"}}""")
+        fun propose() = jobs.bridge("chat", "add", JSONObject().put("spec", raw), emptySet(), ModelChoice(), null, false)
+        propose()
+        val newScript = jobs.list.value.pending.single()
+        assertTrue(newScript.plan.spec.triage)
+        assertEquals(newScript.plan.spec, JobSpec.parse(JSONObject(newScript.plan.spec.json)))
+        jobs.cancel(newScript.token)
+        raw.put("triage", false)
+        assertTrue(runCatching { propose() }.isFailure)
+        raw.remove("triage")
+        raw.put("agent", JSONObject().put("prompt", "Only check shipping"))
+        propose()
+        assertEquals("Only check shipping", jobs.list.value.pending.single().plan.spec.prompt)
     }
 }

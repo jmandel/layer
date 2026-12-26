@@ -140,4 +140,19 @@ class ScheduleTest {
         assertEquals(n, JobSpec.parse(JSONObject(n.json), source = "chat"))
         assertEquals(JobKind.NOTIFICATION_WAIT, n.kind)
     }
+
+    @Test
+    fun agentInstructionsAreSeparateAndRoundTrip() {
+        val timing = """{"everySeconds":900}"""
+        val body = """"js":{"code":"return Agent(triggerData)"},"agent":{"prompt":"Review","off":["WEB"],"maxSteps":3}"""
+        val parsed = spec(timing, body)
+        assertTrue(parsed.triage)
+        assertEquals("Review", parsed.prompt)
+        assertEquals(3, parsed.maxSteps)
+        assertTrue(Tools.Group.WEB in parsed.off)
+        assertEquals(parsed, JobSpec.parse(JSONObject(parsed.json)))
+        assertTrue(runCatching { spec(timing, body.replace("Review", " ")) }.isFailure)
+        assertTrue(runCatching { spec(timing, body.replace("code", "prompt")) }.isFailure)
+        assertTrue(runCatching { spec(timing, body.replace("js", "ask")) }.isFailure)
+    }
 }

@@ -972,6 +972,34 @@ class WorkerTest {
     private companion object { const val C = "chat" }
 
     @Test
+    fun attachedReplyPromotesSharedChatAndEndsAfterDisposition() = test {
+        val h = Helm()
+        val spec = spec("""{"everySeconds":900}""", """"ask":{"prompt":"Check"}""").copy(threadMode = ConversationMode.SHARED)
+        val first = Execution(spec, claimId = "first", lease = TriggerLease("first", 1))
+        val second = first.copy(claimId = "second", targetChatId = C, lease = TriggerLease("second", 1))
+        h.worker.scheduled(C, first, "Check")
+        h.worker.scheduled(C, second, "Check")
+        val reply = Ask(newId(), "Use Tuesday", emptyList(), How.NEXT)
+        val next = first.copy(claimId = "reply", targetChatId = C, reply = reply, lease = TriggerLease("first", 8))
+        val promoted = mutableListOf<String>()
+        h.worker.promoted = { promoted.add(it) }
+        h.model = { calls("resolve", "should not run") }
+        val actions = mutableListOf<String>()
+        h.tool = {
+            actions.add(org.json.JSONObject(it).getString("code"))
+            h.worker.armed(C)
+            "done"
+        }
+        assertEquals(ResultKind.Success, h.worker.scheduled(C, next, reply.text).kind)
+        assertEquals(listOf("resolve"), actions)
+        assertEquals(listOf(C), promoted)
+        assertTrue(h.chat.head.personal)
+        assertEquals("Check", h.chat.triggerAnchor("first")!!.text)
+        assertEquals("Use Tuesday", h.chat.triggerAnchor("reply")!!.text)
+        assertNull(h.worker.execution(C))
+    }
+
+    @Test
     fun sharedRunPromotesOnlyWhenOwnerQueuesAReply() = test {
         val h = Helm()
         val spec = spec("""{"everySeconds":900}""", """"ask":{"prompt":"go"}""").copy(threadMode = ConversationMode.SHARED)

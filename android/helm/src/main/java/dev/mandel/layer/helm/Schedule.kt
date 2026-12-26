@@ -259,6 +259,7 @@ internal data class JobSpec(
     val check: String? = null,
     val threadMode: ConversationMode = ConversationMode.NEW_PER_RUN,
     val bindings: List<Binding> = emptyList(),
+    val triage: Boolean = false,
 ) {
     val time
         get() = (trigger as? Trigger.Time)?.schedule
@@ -435,6 +436,8 @@ internal data class JobSpec(
                 "lateSeconds",
                 "ask",
                 "js",
+                "agent",
+                "triage",
                 "model",
                 "off",
                 "memory",
@@ -451,9 +454,13 @@ internal data class JobSpec(
             require(exact || !o.has("lateSeconds") || legacyId != null)
             val late = if (exact && o.has("lateSeconds")) o.number("lateSeconds", 1, Int.MAX_VALUE.toLong()) else 60L
             val js = o.has("js")
-            val key = if (js) "js" else "ask"
+            val agent = if (o.has("agent")) o.getJSONObject("agent") else null
+            require(js || agent == null && !o.has("triage"))
+            val triage = agent != null || o.optBoolean("triage")
+            if (agent != null) o.getJSONObject("js").only("code")
+            val key = if (agent != null) "agent" else if (js) "js" else "ask"
             val body = o.getJSONObject(key)
-            val field = if (js) "code" else "prompt"
+            val field = if (js && agent == null) "code" else "prompt"
             body.only(field, "model", "off", "memory", "maxSteps", "chatId")
             require(!body.has("chatId") || legacyId != null)
             body.remove("chatId")
@@ -480,19 +487,22 @@ internal data class JobSpec(
                     .put("bindings", pins)
                     .put("lateSeconds", late.takeIf { exact })
                     .put(key, body)
+            if (agent != null) json.put("js", o.getJSONObject("js"))
+            if (triage) json.put("triage", true)
             return JobSpec(
                 name,
                 trigger,
                 late * 1000,
-                text.takeIf { js },
-                text.takeUnless { js },
+                if (js) o.getJSONObject("js").text("code") else null,
+                text.takeIf { field == "prompt" },
                 model,
                 off,
                 null,
                 max,
                 json.toString(),
                 threadMode = mode,
-                bindings = bindings)
+                bindings = bindings,
+                triage = triage)
         }
     }
 }

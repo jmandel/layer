@@ -383,20 +383,22 @@ class Worker(
         val spec = run.spec
         val context = currentCoroutineContext()
         while (true) {
-            if (spec.chatId != null && store.chat(id) == null) return null
+            if ((spec.chatId != null || run.reply != null && run.targetChatId != null) && store.chat(id) == null) return null
             checkingAdmission(run)
             val other = synchronized(lock) {
                 context.ensureActive()
                 val active = busy[id]
                 if (active == null) {
                     val existing = store.open.value[id]
-                    if (run.shared && run.targetChatId != null && (existing?.originRoutineId != run.jobId || existing.promotedAt != null)) return null
+                    if (run.reply != null && run.targetChatId != null && existing == null) return null
+                    if (run.reply == null && run.shared && run.targetChatId != null && (existing?.originRoutineId != run.jobId || existing.promotedAt != null)) return null
                     if (spec.waitHop > 0 && existing == null) return null
                     admitting(run,id)
                     if (existing == null) store.add(Chat(id,spec.name,model = spec.model,off = spec.off,
-                        originRoutineId = run.jobId,originRunId = run.claimId))
+                        originRoutineId = run.jobId,originRunId = run.lease?.id ?: run.claimId))
+                    if (run.reply != null) promote(id)
                     store.edit(id) { chat -> chat.with(Entry(parent = chat.leaf,kind = Entry.Kind.OWNER,text = prompt,
-                        routineRunId = run.claimId.takeIf { spec.waitHop == 0 },model = if (spec.waitHop == 0) spec.name else "")) }
+                        files = run.reply?.files.orEmpty(), routineRunId = run.claimId.takeIf { spec.waitHop == 0 },model = if (spec.waitHop == 0) spec.name else "")) }
                     val budget = context[ProgramBudget]
                     return launchRun(id, emptyList(), run) {
                         if (budget == null) work(id) else withContext(budget) { work(id) }
@@ -417,7 +419,7 @@ class Worker(
             if (spec.waitHop > 0) ResultKind.Stopped else ResultKind.Failed, "The scheduled chat is gone")
         store.sort()
         try {
-            if (execution.shared) {
+            if (execution.shared && execution.reply == null) {
                 store.flush()
                 if (store.open.value[id]?.promotedAt == null) linked(execution,id)
             }

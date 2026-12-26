@@ -25,6 +25,7 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -83,7 +84,7 @@ private fun Definition(spec: JobSpec, next: Long?, preview: Boolean = false) {
     if (spec.waitHop > 0) Detail("Check-in ${spec.waitHop} of $MAX_WAIT_HOPS")
     val tools = Tools.Group.entries.filter { it !in spec.off }.joinToString { it.label }.ifBlank { "No optional tools" }
     Detail(tools)
-    val model = if (spec.code != null) "Script · can ask " else "Ask "
+    val model = if (spec.triage) "Triage · " else if (spec.code != null) "Script · can ask " else "Ask "
     val target = (spec.model.modelId ?: "Auto") + if (spec.model.onPhone) " on this phone" else " in the cloud"
     Detail(
         model +
@@ -127,7 +128,10 @@ private fun Definition(spec: JobSpec, next: Long?, preview: Boolean = false) {
     TextButton({ expanded = !expanded }) {
         Text(if (expanded) "Hide details" else if (spec.code != null) "Show full script" else "Show full task")
     }
-    if (expanded) SelectionContainer { if (spec.code != null) CodeBox(spec.code) else Text(spec.prompt.orEmpty()) }
+    if (expanded) {
+        spec.code?.let { SelectionContainer { CodeBox(it) } }
+        spec.prompt?.let { SelectionContainer { Text(it) } }
+    }
 }
 
 @Composable
@@ -218,7 +222,11 @@ internal fun JobCard(request: Proposal) {
 @Composable
 private fun WorkRow(title: String, detail: String, open: () -> Unit) {
     Column(Modifier.fillMaxWidth().clickable(onClick = open).heightIn(min = 48.dp).padding(vertical = 12.dp)) {
-        Text(title, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text(
+            title,
+            style = MaterialTheme.typography.titleMedium.copy(fontFeatureSettings = "tnum"),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis)
         Text(
             detail,
             style = MaterialTheme.typography.bodyMedium.copy(fontFeatureSettings = "tnum"),
@@ -251,7 +259,17 @@ internal fun androidx.compose.foundation.lazy.LazyListScope.routineItems(
         return
     }
     val titles = data.titles
-    fun section(label: String) = item("section:$label") { SectionTitle(label, Modifier.padding(top = 16.dp, bottom = 4.dp)) }
+    fun section(label: String, count: Int? = null) =
+        item("section:$label") {
+            Row(Modifier.fillMaxWidth().padding(top = 16.dp, bottom = 4.dp)) {
+                SectionTitle(label, Modifier.weight(1f))
+                if (count != null)
+                    Text(
+                        count.toString(),
+                        style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
     fun plans(rows: List<Plan>) {
         items(rows, key = { "plan:${it.id}" }) { p ->
             val last = list.history.firstOrNull { it.job == p.id }
@@ -281,7 +299,8 @@ internal fun androidx.compose.foundation.lazy.LazyListScope.routineItems(
             } else Detail("No matching routines, chats or runs")
         }
     if (data.needsAttention) {
-        section("Needs attention")
+        section("Needs attention", data.needsOwner.size + data.proposals.size + data.issues.size + data.handoffs.size + data.attention.size)
+        items(data.needsOwner, key = { "trigger:${it.id}" }) { TriggerRow(it, onOpen) }
         items(data.proposals, key = { "proposal:${it.token}" }) { JobCard(it) }
         items(data.handoffs, key = { "handoff:$it" }) { id ->
             WorkRow(titles[id] ?: "On your phone", "Return control or retry") { chat(id) }
@@ -293,6 +312,10 @@ internal fun androidx.compose.foundation.lazy.LazyListScope.routineItems(
             }
         }
         plans(data.attention)
+    }
+    if (data.open.isNotEmpty()) {
+        section("Open", data.open.size)
+        items(data.open, key = { "trigger:${it.id}" }) { TriggerRow(it, onOpen) }
     }
     if (data.waits.isNotEmpty()) {
         section("Waiting chats")
@@ -311,15 +334,25 @@ internal fun androidx.compose.foundation.lazy.LazyListScope.routineItems(
         }
     }
     if (data.active.isNotEmpty()) {
-        section("Active routines")
+        section("Active routines", data.active.size)
         plans(data.active)
     }
     if (data.paused.isNotEmpty()) {
-        section("Paused")
+        section("Paused", data.paused.size)
         plans(data.paused)
     }
+    if (data.recent.isNotEmpty()) {
+        section("Recent")
+        items(data.recent, key = { "recent:${it.first().id}" }) { group ->
+            val first = group.first()
+            var expanded by rememberSaveable { mutableStateOf(false) }
+            if (group.size > 1)
+                WorkRow(first.name, "${group.size} quiet resolutions · " + localTime(first.updated)) { expanded = !expanded }
+            if (group.size == 1 || expanded) group.forEach { TriggerRow(it, onOpen) }
+        }
+    }
     if (data.runs.isNotEmpty() || data.archive.isNotEmpty()) {
-        section("All runs")
+        section("Chats and execution logs")
         if (data.archive.isNotEmpty()) {
             item("archive") {
                 WorkRow("Routine chats", "${data.archive.size} chats · " + if (archiveOpen) "Hide" else "Show", toggleArchive)
@@ -406,6 +439,12 @@ internal fun Scheduled(
     val ctx = LocalContext.current
     val jobs = ctx.jobs
     val list by jobs.list.collectAsState()
+    if (selected.startsWith("trigger/")) {
+        val id = selected.substringAfter('/').substringBefore('/')
+        val back = { navigate(selected.substringAfter(id).removePrefix("/")) }
+        key(id) { TriggerDetail(list, id, gutter, modifier, back, openChat) }
+        return
+    }
     val access by jobs.access.collectAsState()
     val records by
         produceState(emptyList<Record>(), selected, list) {
@@ -439,7 +478,13 @@ internal fun Scheduled(
                         if (p.notification != null) Detail("${p.matches} matches · ${p.suppressed} suppressed")
                         if (p.failures >= 3) Detail("Paused after ${p.failures} failed runs.")
                         Actions(p, records.any { it.result.kind == ResultKind.Running }, access, back)
-                        SectionTitle("Runs", Modifier.padding(top = 12.dp))
+                        SectionTitle("Triggers", Modifier.padding(top = 12.dp))
+                    }
+                    items(list.triggers.filter { it.job == p.id }, key = { "trigger:${it.id}" }) { t ->
+                        TriggerRow(t) { navigate("$it/${p.id}") }
+                    }
+                    item {
+                        SectionTitle("Execution logs", Modifier.padding(top = 12.dp))
                         if (records.isEmpty()) Detail("No runs yet")
                     }
                     items(records, key = { it.id }) { r ->
@@ -492,4 +537,136 @@ private fun Actions(plan: Plan, running: Boolean, access: Boolean, back: () -> U
             }
         TextButton({ deleting = true }) { Text("Delete", color = MaterialTheme.colorScheme.error) }
     }
+}
+
+private val TriggerState.label
+    get() =
+        when (this) {
+            TriggerState.NeedsOwner -> "Needs you"
+            TriggerState.Triaging -> "Checking"
+            else -> name
+        }
+
+@Composable
+private fun TriggerRow(t: Occurrence, open: (String) -> Unit) {
+    WorkRow(t.name, listOf(t.state.label, t.summary, localTime(t.updated)).filter(String::isNotBlank).joinToString(" · ")) {
+        open("trigger/${t.id}")
+    }
+}
+
+@Composable
+private fun TriggerDetail(list: JobList, id: String, gutter: Dp, modifier: Modifier, back: () -> Unit, openChat: (String) -> Unit) {
+    val jobs = LocalContext.current.jobs
+    val t = list.triggers.find { it.id == id }
+    val state = rememberLazyListState()
+    val events by
+        produceState(emptyList<TriggerEvent>(), t?.version) {
+            value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { jobs.timeline(id) }
+        }
+    var closing by remember(t?.version) { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+    var pendingLabel by remember { mutableStateOf("") }
+    fun close(current: Occurrence, disposition: TriggerState) {
+        pendingLabel = if (disposition == TriggerState.Resolved) "Resolving…" else "Dismissing…"
+        closing =
+            jobs.scope.launch {
+                // Never re-open a committed disposition or prolong active execution authority.
+                if (current.state.attention) delay(5000)
+                runCatching { jobs.closeTrigger(current, disposition) }.onFailure(jobs::failed)
+                closing = null
+            }
+    }
+    var reply by rememberSaveable { mutableStateOf("") }
+    var composing by rememberSaveable { mutableStateOf(false) }
+    androidx.compose.runtime.LaunchedEffect(t?.chat) {
+        if (composing && t?.chat != null) {
+            composing = false
+            openChat(t.chat)
+        }
+    }
+    BackHandler(onBack = back)
+    ScrollAwayScaffold(
+        state,
+        modifier.navigationBarsPadding(),
+        header = {
+            LayerTopBar(
+                t?.name ?: "Trigger",
+                gutter,
+                height = 56.dp,
+                leadingIcon = LayerIcons.Back,
+                leadingDescription = "Back",
+                onLeadingClick = back)
+        }) { top ->
+            LazyColumn(Modifier.fillMaxWidth(), state, contentPadding = PaddingValues(gutter, top + 8.dp, gutter, 24.dp)) {
+                if (t == null) {
+                    if (list.loaded) item { Detail("Trigger no longer available") }
+                    return@LazyColumn
+                }
+                item {
+                    Text(t.state.label, style = MaterialTheme.typography.titleMedium)
+                    if (t.summary.isNotBlank()) Text(t.summary)
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        val pending = closing
+                        if (pending != null) {
+                            Column(Modifier.heightIn(min = 48.dp), verticalArrangement = Arrangement.Center) { Detail(pendingLabel) }
+                            if (t.state.attention)
+                                TextButton({
+                                    pending.cancel()
+                                    closing = null
+                                }) {
+                                    Text("Undo")
+                                }
+                        } else {
+                            val canReply = t.state.attention && list.plans.any { it.id == t.job && it.revision == t.revision }
+                            if (canReply) FilledTonalButton({ t.chat?.let(openChat) ?: run { composing = true } }) { Text("Reply in chat") }
+                            else t.chat?.let { TextButton({ openChat(it) }) { Text("View chat") } }
+                            if (!t.state.closed) {
+                                TextButton({ close(t, TriggerState.Resolved) }) { Text("Resolve") }
+                                TextButton({ close(t, TriggerState.Dismissed) }) { Text("Dismiss") }
+                            }
+                        }
+                    }
+                    if (composing && closing == null && t.chat == null && t.state.attention) {
+                        OutlinedTextField(reply, { reply = it }, Modifier.fillMaxWidth(), label = { Text("Start a linked chat") })
+                        TextButton(
+                            { jobs.change { jobs.continueTrigger(t, Ask(newId(), reply, emptyList(), How.NEXT)) } },
+                            enabled = reply.isNotBlank()) {
+                                Text("Send")
+                            }
+                    }
+                    SectionTitle("Timeline", Modifier.padding(top = 12.dp))
+                }
+                items(events, key = { it.seq }) { e ->
+                    Column(Modifier.padding(vertical = 6.dp)) {
+                        Text(
+                            localTime(e.at) +
+                                " · " +
+                                e.actor +
+                                " · " +
+                                when (e.kind) {
+                                    "NeedsOwner" -> "Needs you"
+                                    "Escalated" -> "Handed to agent"
+                                    else -> e.kind
+                                },
+                            style = MaterialTheme.typography.bodyMedium.copy(fontFeatureSettings = "tnum"))
+                        e.summary.takeIf { it.isNotEmpty() }?.let { Detail(it) }
+                    }
+                }
+                item { TriggerData("Trigger data", events.take(1)) }
+                item { TriggerData("Findings", events.drop(1)) }
+            }
+        }
+}
+
+@Composable
+private fun TriggerData(title: String, events: List<TriggerEvent>) {
+    var expanded by rememberSaveable { mutableStateOf(false) }
+    if (events.none { it.data != null }) return
+    TextButton({ expanded = !expanded }, Modifier.heightIn(min = 48.dp)) { Text(if (expanded) "Hide $title" else title) }
+    if (expanded)
+        events.forEach { event ->
+            event.data?.let {
+                Detail(event.kind)
+                SelectionContainer { Text(it, style = MaterialTheme.typography.bodySmall) }
+            }
+        }
 }

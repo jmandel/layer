@@ -157,6 +157,8 @@ data class Chat(
     fun branch(id: String): Chat = Chat(newId(), title, pathTo(id), id, model, System.currentTimeMillis(), off = off, seqs = seqs,
         originRoutineId = originRoutineId, originRunId = originRunId, promotedAt = promotedAt ?: originRoutineId?.let { System.currentTimeMillis() })
 
+    internal fun triggerAnchor(id: String): Entry? = path.firstOrNull { it.routineRunId == id }
+
     val head get() = Head(id, title, summary, updatedAt, originRoutineId, originRunId, promotedAt)
 }
 

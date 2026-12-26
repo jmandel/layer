@@ -10,13 +10,24 @@ internal data class Dashboard(
     val active: List<Plan>,
     val paused: List<Plan>,
     val archive: List<Head>,
+    val needsOwner: List<Occurrence>,
+    val open: List<Occurrence>,
+    val recent: List<List<Occurrence>>,
     val runs: List<List<Record>>
 ) {
     val needsAttention
-        get() = proposals.isNotEmpty() || issues.isNotEmpty() || handoffs.isNotEmpty() || attention.isNotEmpty()
+        get() = needsOwner.isNotEmpty() || proposals.isNotEmpty() || issues.isNotEmpty() || handoffs.isNotEmpty() || attention.isNotEmpty()
 
     val empty
-        get() = !needsAttention && waits.isEmpty() && active.isEmpty() && paused.isEmpty() && archive.isEmpty() && runs.isEmpty()
+        get() =
+            open.isEmpty() &&
+                recent.isEmpty() &&
+                !needsAttention &&
+                waits.isEmpty() &&
+                active.isEmpty() &&
+                paused.isEmpty() &&
+                archive.isEmpty() &&
+                runs.isEmpty()
 }
 
 internal fun dashboard(
@@ -41,6 +52,17 @@ internal fun dashboard(
     val (attention, others) =
         plans.partition { it.id in issues || it.reason != null || it.failures > 0 || it.active && it.requiresExactAlarm && !access }
     val routines = others.filter { it.spec.waitHop == 0 }
+    val occurrences = list.triggers.filter { matches(it.name) || matches(it.summary) || matches(it.state.name) || it.job in planIds }
+    val zone = java.time.ZoneId.systemDefault()
+    val recent =
+        occurrences
+            .filter { it.state.closed }
+            .groupBy {
+                val day = java.time.Instant.ofEpochMilli(it.updated).atZone(zone).toLocalDate()
+                if (it.state == TriggerState.Resolved && it.chat == null && it.quiet) it.job to day else it.id to null
+            }
+            .values
+            .toList()
     val groups = mutableListOf<MutableList<Record>>()
     for (r in feed) {
         if (r.quiet && groups.lastOrNull()?.last()?.quiet == true) groups.last().add(r) else groups.add(mutableListOf(r))
@@ -67,5 +89,8 @@ internal fun dashboard(
                     .thenBy { it.spec.name }),
         routines.filter { it.state == JobState.Paused },
         heads.filter { !it.personal && (matches(it.title) || matches(it.summary) || it.originRoutineId in planIds) },
+        occurrences.filter { it.state.attention },
+        occurrences.filter { !it.state.attention && !it.state.closed },
+        recent,
         groups)
 }

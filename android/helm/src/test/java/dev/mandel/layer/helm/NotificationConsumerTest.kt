@@ -72,6 +72,8 @@ class NotificationConsumerTest {
         assertNull(claim(p))
         advance(1)
         val first = claim(p)!!
+        assertEquals(first.id, db.snapshot().triggers.single().id)
+        assertEquals(first.input, db.timeline(first.id).single().data)
         repeat(11) { send(event(p)) }
         advance(16000)
         assertNull(claim(p))

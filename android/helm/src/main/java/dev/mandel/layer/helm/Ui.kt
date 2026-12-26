@@ -235,7 +235,7 @@ fun HelmUi(
                 }
                 chat != null -> {
                     BackHandler { onChat(null) }
-                    ChatPane(host, chat, runs[chat.id], gutter, m, showLive = !split, { onChat(null) }, { onChat(it) }, { viewing = it }) { grown = Grown(chat.id, it) }
+                    ChatPane(host, chat, runs[chat.id], gutter, m, showLive = !split, scheduled?.takeIf { it.startsWith("trigger/") }?.substringAfter('/')?.substringBefore('/'), { onChat(null) }, { onChat(it) }, { viewing = it }) { grown = Grown(chat.id, it) }
                 }
                 // It's still being read, or can't be.
                 chatId != null && list?.any { it.id == chatId } == true -> { BackHandler { onChat(null) }; Unread(chatId in lost, gutter, m) { onChat(null) } }
@@ -933,7 +933,7 @@ private fun Unread(lost: Boolean, gutter: Dp, modifier: Modifier, onBack: () -> 
 
 @Composable
 private fun ChatPane(
-    host: Host, chat: Chat, run: Run?, gutter: Dp, modifier: Modifier, showLive: Boolean,
+    host: Host, chat: Chat, run: Run?, gutter: Dp, modifier: Modifier, showLive: Boolean, triggerId: String?,
     onBack: () -> Unit, onOpenChat: (String) -> Unit, onView: (Viewing) -> Unit, onGrow: (Rect) -> Unit,
 ) {
     val agent = LocalContext.current.agent
@@ -961,6 +961,23 @@ private fun ChatPane(
         }
     }
     val jobs by LocalContext.current.jobs.list.collectAsState()
+    val linked = remember(jobs,chat.id) {
+        jobs.triggers.filter { t ->
+            t.chat == chat.id && t.state.attention && jobs.plans.any { it.id == t.job && it.revision == t.revision }
+        }.associateBy { it.id }
+    }
+    var attached by rememberSaveable(chat.id, triggerId) { mutableStateOf(triggerId) }
+    val target = if (attached != null) linked[attached] else linked.values.singleOrNull()?.takeIf {
+        chat.originRunId == it.id && chat.promotedAt == null && chat.path.count { e -> e.routineRunId != null } == 1
+    }
+    LaunchedEffect(attached, linked.keys) {
+        val anchor = target?.let { chat.triggerAnchor(it.id) } ?: return@LaunchedEffect
+        val index = path.indexOfFirst { it.id == anchor.id }
+        if (index >= 0 && path.count { it.routineRunId != null } > 1 && idle) {
+            follow = false
+            state.scrollToItem(index)
+        }
+    }
     val approvals = jobs.pending.filter { it.plan.source == chat.id }
     val pending = jobs.plans.firstOrNull { it.state in setOf(JobState.Active,JobState.Ready,JobState.Admitting) &&
         it.source == chat.id && it.spec.waitHop > 0 }
@@ -1006,6 +1023,11 @@ private fun ChatPane(
                                 val next = path.getOrNull(i + 1)
                                 val versions = chat.versions(e)
                                 Column(Modifier.fillMaxWidth()) {
+                                    linked[e.routineRunId]?.takeIf { idle }?.let { occurrence ->
+                                        TextButton({ attached = occurrence.id; changing++ },Modifier.heightIn(min=48.dp)) {
+                                            Text("Reply to trigger · " + localTime(occurrence.created))
+                                        }
+                                    }
                                     when (e.kind) {
                                         Entry.Kind.OWNER -> if (rewriting == e.id) {
                                             Rewrite(e.text, onCancel = { rewriting = null }) { rewriting = null; follow = true; agent.rewrite(chat.id, e.id, it) }
@@ -1127,6 +1149,11 @@ private fun ChatPane(
                 }
             }
         }
+        if (target != null && idle) {
+            TextButton({ attached = "" }, Modifier.fillMaxWidth().heightIn(min=48.dp)) {
+                Text("Reply to trigger · ${localTime(target.created)} · Detach", maxLines = 2, overflow = TextOverflow.Ellipsis)
+            }
+        }
         if (active?.editing == true && androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp < 900) {
             TextButton({ focus.clearFocus(); changing++ }, Modifier.fillMaxWidth().heightIn(min = 48.dp)) { Text("Reply another way") }
         } else Composer(
@@ -1143,7 +1170,16 @@ private fun ChatPane(
             off = chat.off, onAllow = { g, on -> agent.allow(g, on, chat.id) }, focus = changing,
         ) { d, how ->
             follow = true
-            agent.send(chat.id, d.text.trim(), files = d.files, how = how, at = d.editing?.at)
+            if (target != null && idle && d.editing == null) {
+                attached = target.id
+                val reply = Ask(newId(), d.text.trim(), d.files, how)
+                context.jobs.scope.launch {
+                    runCatching { context.jobs.continueTrigger(target,reply) }.onFailure {
+                        agent.drafts.add(chat.id,reply.text,reply.files,reply.id)
+                        context.jobs.failed(it)
+                    }
+                }
+            } else agent.send(chat.id, d.text.trim(), files = d.files, how = how, at = d.editing?.at)
         }
     }
     picking?.let { p ->

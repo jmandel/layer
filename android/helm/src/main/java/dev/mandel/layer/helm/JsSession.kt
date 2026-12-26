@@ -30,6 +30,7 @@ class JsSession(
 ) {
     private val thread = Executors.newSingleThreadExecutor { Thread(null, it, "js", STACK) }.asCoroutineDispatcher()
     internal var triggerInput: String? = null
+    internal var triage: ScriptEffects? = null
     private var engine: QuickJs? = null
     private var out = StringBuilder()
     private var problem: String? = null
@@ -109,7 +110,11 @@ class JsSession(
             }
             null
         }
-        js.function("_done") { a -> if (!halted) problem = a[0] as String; null }
+        js.function("_done") { a -> if (!halted) {
+                if (a.size == 3) triage?.returned(a[1] as String, a[2] as String)
+                problem = a[0] as String
+            }
+            null }
         js.function("_print") { a ->
             if (halted) return@function null
             if (out.length < KEPT) out.append(a[0] as String).append('\n')
@@ -127,7 +132,7 @@ class JsSession(
             budget = ProgramBudget(minOf(timeoutMs, parent?.left() ?: timeoutMs))
             withTimeoutOrNull(budget.ms) {
                 job = currentCoroutineContext().job
-                js.evaluate<Any?>("_run(${JSONObject.quote(code)})"); problem ?: "error: it ended early, waiting for something that never came"
+                js.evaluate<Any?>("_run(${JSONObject.quote(code)}, ${triage != null})"); problem ?: "error: it ended early, waiting for something that never came"
             } ?: "error: still running after ${budget.ms} ms, so it was stopped. Earlier changes may stand." +
                 Told.progress(doing, did)
         } catch (e: CancellationException) {
