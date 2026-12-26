@@ -27,24 +27,33 @@ private val days = DayOfWeek.entries.associateBy { it.name.take(2) }
 
 internal sealed interface Schedule {
     val label: String
+    val recurring: Boolean
 
     fun next(clock: ClockReading, consumed: Long = Long.MIN_VALUE): Long
 
     data class Once(val at: Long, val delay: Long = 0) : Schedule {
         override val label
             get() = if (delay == 0L) "Once" else "Once · after ${delay / 1000} s"
+        override val recurring get() = false
 
         override fun next(clock: ClockReading, consumed: Long) = if (delay > 0) clock.now + delay else at
     }
 
     data class Interval(val period: Long) : Schedule {
         override val label
-            get() = if (period % 60_000 == 0L) "About every ${period / 60_000} min" else "About every ${period / 1000} s"
+            get() = when {
+                period == 3_600_000L -> "Every hour"
+                period % 3_600_000L == 0L -> "Every ${period / 3_600_000} hr"
+                period % 60_000L == 0L -> "Every ${period / 60_000} min"
+                else -> "Every ${period / 1000} s"
+            }
+        override val recurring get() = true
 
         override fun next(clock: ClockReading, consumed: Long) = clock.now + period
     }
 
     data class Wall(val time: LocalTime, val on: Set<DayOfWeek>, override val label: String) : Schedule {
+        override val recurring get() = true
         // ofLocal would move a missing time into the next hour. Skip the date instead.
         fun instant(date: LocalDate, zone: ZoneId): Long? {
             if (date.dayOfWeek !in on) return null
@@ -272,6 +281,29 @@ internal data class JobSpec(
     val label
         get() = time?.label ?: (trigger as? Trigger.Notification)?.filter?.packageName ?: "Watch every $everySeconds s"
 
+    val recurring: Boolean
+        get() = waitHop == 0 && (time?.recurring == true || trigger is Trigger.Notification)
+
+    val cadenceTag: String
+        get() = when {
+            kind == JobKind.WATCH -> "One-time watch"
+            kind == JobKind.NOTIFICATION_WAIT -> "One-time wait"
+            kind == JobKind.TIMER -> "One-time check-in"
+            trigger is Trigger.Notification -> "Recurring · on notification"
+            time?.recurring == true -> "Recurring"
+            else -> "One-time"
+        }
+
+    val cadenceSummary: String
+        get() = when {
+            kind == JobKind.WATCH -> "One-time watch · checks every ${everySeconds ?: 0} s"
+            kind == JobKind.NOTIFICATION_WAIT -> "One-time wait · $label"
+            trigger is Trigger.Notification -> "Recurring · on $label notification"
+            time is Schedule.Once -> "One-time"
+            time != null -> "Recurring · ${time!!.label}"
+            else -> label
+        }
+
     val requiresExactAlarm
         get() = time is Schedule.Once || time is Schedule.Wall
 
@@ -451,7 +483,9 @@ internal data class JobSpec(
                 if (t.has("time")) Trigger.Time(Schedule.parse(t.getJSONObject("time")))
                 else Trigger.Notification(NotificationFilter.parse(t.getJSONObject("notification")))
             val exact = trigger is Trigger.Time && trigger.schedule !is Schedule.Interval
-            require(exact || !o.has("lateSeconds") || legacyId != null)
+            require(exact || !o.has("lateSeconds") || legacyId != null) {
+                "lateSeconds only applies to exact schedules (at, inSeconds, daily, weekdays, weekly), not everySeconds or notifications"
+            }
             val late = if (exact && o.has("lateSeconds")) o.number("lateSeconds", 1, Int.MAX_VALUE.toLong()) else 60L
             val js = o.has("js")
             val agent = if (o.has("agent")) o.getJSONObject("agent") else null

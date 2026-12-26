@@ -79,7 +79,7 @@ private fun Detail(text: String) {
 @Composable
 private fun Definition(spec: JobSpec, next: Long?, preview: Boolean = false) {
     var expanded by rememberSaveable(spec) { mutableStateOf(false) }
-    Detail(spec.label + if (spec.requiresExactAlarm) " · up to ${spec.lateMs / 1000} s late" else " · flexible")
+    Detail(spec.cadenceSummary + if (spec.requiresExactAlarm) " · up to ${spec.lateMs / 1000} s late" else if (spec.time != null) " · flexible" else "")
     next?.let { Text("Next · " + localTime(it)) }
     if (spec.waitHop > 0) Detail("Check-in ${spec.waitHop} of $MAX_WAIT_HOPS")
     val tools = Tools.Group.entries.filter { it !in spec.off }.joinToString { it.label }.ifBlank { "No optional tools" }
@@ -279,9 +279,9 @@ internal fun androidx.compose.foundation.lazy.LazyListScope.routineItems(
                     p.reason != null -> p.reason
                     p.failures > 0 -> "Run failed · Review"
                     p in data.attention -> "Grant alarm access"
-                    !p.active -> "Paused · ${p.spec.label}"
-                    p.notification != null -> "${p.spec.label} · ${p.matches} matches"
-                    else -> "Next · ${localTime(p.next)}"
+                    !p.active -> "Paused · ${p.spec.cadenceSummary}"
+                    p.notification != null -> "${p.spec.cadenceSummary} · ${p.matches} matches"
+                    else -> "${p.spec.cadenceSummary} · Next ${localTime(p.next)}"
                 }
             if (p.state == JobState.Paused) {
                 Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
@@ -381,7 +381,7 @@ internal fun androidx.compose.foundation.lazy.LazyListScope.routineItems(
 
 private fun waitLabel(p: Plan) =
     if (!p.active) "Waiting for this chat"
-    else p.spec.label + " · " + (if (p.next > 0) localTime(p.next) else "Expires " + localTime(p.deadline))
+    else p.spec.cadenceSummary + " · " + (if (p.next > 0) localTime(p.next) else "Expires " + localTime(p.deadline))
 
 @Composable
 private fun AccessButton(p: Plan?, approve: @Composable () -> Unit) {

@@ -208,10 +208,8 @@ class NotificationConsumerTest {
         fun add(): Plan {
             val raw = JSONObject("""{"name":"test","when":{"everySeconds":900},"js":{"code":"print(42)"}}""")
             val response = JSONObject(jobs.bridge("owner", "add", JSONObject().put("spec", raw), emptySet(), ModelChoice(), null, false))
-            val proposal = jobs.list.value.pending.single { it.token == response.getString("token") }
-            jobs.approve(proposal)
-            assertTrue(runCatching { jobs.approve(proposal) }.isFailure)
-            return jobs.list.value.plans.single { it.id == proposal.plan.id }
+            assertEquals("Active", response.getString("state"))
+            return jobs.list.value.plans.single { it.id == response.getString("id") }
         }
         val a = add()
         val b = add()

@@ -481,19 +481,21 @@ class JobStoreTest {
                 .put("when", JSONObject().put("everySeconds", 3600))
                 .put("ask", JSONObject().put("prompt", "Summarize")),
         )
-        val pending = JSONObject(jobs.bridge("chat-a", "add", addArgs, emptySet(), ModelChoice(), null, false))
-        val id = pending.getString("id")
-        jobs.approve(jobs.list.value.pending.single())
+        val created = JSONObject(jobs.bridge("chat-a", "add", addArgs, emptySet(), ModelChoice(), null, false))
+        val id = created.getString("id")
+        assertEquals("Active", created.getString("state"))
+        assertTrue(created.getBoolean("recurring"))
 
-        // Another chat with Memory ON can list, inspect, and propose edits/pauses on chat-a's routine.
+        // Another chat with Memory ON can list, inspect, and pause/resume chat-a's routine directly.
         val listedWithMemory = org.json.JSONArray(jobs.bridge("chat-b", "list", JSONObject(), emptySet(), ModelChoice(), null, false))
         assertEquals(1, listedWithMemory.length())
         assertEquals(id, listedWithMemory.getJSONObject(0).getString("id"))
         val fetched = JSONObject(jobs.bridge("chat-b", "get", JSONObject().put("id", id), emptySet(), ModelChoice(), null, false))
         assertEquals("Morning brief", fetched.getString("name"))
-        val pauseProposal = JSONObject(jobs.bridge("chat-b", "pause", JSONObject().put("id", id), emptySet(), ModelChoice(), null, false))
-        assertEquals("Pending", pauseProposal.getString("state"))
-        jobs.cancel(pauseProposal.getString("token"))
+        val paused = JSONObject(jobs.bridge("chat-b", "pause", JSONObject().put("id", id), emptySet(), ModelChoice(), null, false))
+        assertEquals("Paused", paused.getString("state"))
+        val resumed = JSONObject(jobs.bridge("chat-b", "resume", JSONObject().put("id", id), emptySet(), ModelChoice(), null, false))
+        assertEquals("Active", resumed.getString("state"))
 
         // Another chat with Memory OFF cannot see or modify chat-a's routine.
         val noMem = setOf(Tools.Group.MEMORY)
@@ -530,17 +532,17 @@ class JobStoreTest {
     fun newScriptsCannotRequestLegacyPromptAuthority() {
         val jobs = JobAlarms(RuntimeEnvironment.getApplication())
         val raw = JSONObject("""{"name":"Watch","when":{"everySeconds":900},"js":{"code":"return Resolved(null)"}}""")
-        fun propose() = jobs.bridge("chat", "add", JSONObject().put("spec", raw), emptySet(), ModelChoice(), null, false)
-        propose()
-        val newScript = jobs.list.value.pending.single()
-        assertTrue(newScript.plan.spec.triage)
-        assertEquals(newScript.plan.spec, JobSpec.parse(JSONObject(newScript.plan.spec.json)))
-        jobs.cancel(newScript.token)
+        fun add() = JSONObject(jobs.bridge("chat", "add", JSONObject().put("spec", raw), emptySet(), ModelChoice(), null, false))
+        val firstId = add().getString("id")
+        val newScript = jobs.list.value.plans.single { it.id == firstId }
+        assertTrue(newScript.spec.triage)
+        assertEquals(newScript.spec, JobSpec.parse(JSONObject(newScript.spec.json)))
+        jobs.bridge("chat", "remove", JSONObject().put("id", firstId), emptySet(), ModelChoice(), null, false)
         raw.put("triage", false)
-        assertTrue(runCatching { propose() }.isFailure)
+        assertTrue(runCatching { add() }.isFailure)
         raw.remove("triage")
         raw.put("agent", JSONObject().put("prompt", "Only check shipping"))
-        propose()
-        assertEquals("Only check shipping", jobs.list.value.pending.single().plan.spec.prompt)
+        val secondId = add().getString("id")
+        assertEquals("Only check shipping", jobs.list.value.plans.single { it.id == secondId }.spec.prompt)
     }
 }

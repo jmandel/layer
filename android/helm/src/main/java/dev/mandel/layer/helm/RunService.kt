@@ -197,6 +197,29 @@ class RunService : Service() {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
 
+        internal fun scheduled(ctx: Context, p: Plan, action: String) {
+            if (ctx !is HelmApp) return
+            val title = when (action) {
+                "add", "resume" -> "Scheduled · ${p.spec.cadenceTag}"
+                "watch", "waitForNotification" -> "Armed · ${p.spec.cadenceTag}"
+                "pause" -> "Paused routine"
+                "remove" -> "Deleted routine"
+                "runNow" -> "Running routine"
+                else -> return
+            }
+            val nextPart = if (p.active && p.next > 0 && action in setOf("add", "resume", "watch")) " · Next ${localTime(p.next)}" else ""
+            val text = "${p.spec.name} · ${p.spec.cadenceSummary}$nextPart"
+            runCatching {
+                manager(ctx).notify(
+                    p.id, 5,
+                    Notification.Builder(ctx, DONE)
+                        .setSmallIcon(R.drawable.ic_helm_status).setContentTitle(title).setContentText(text)
+                        .setStyle(Notification.BigTextStyle().bigText(text)).setVisibility(Notification.VISIBILITY_PRIVATE)
+                        .setAutoCancel(true).setContentIntent(if (action == "remove") open(ctx, p.source) else openJob(ctx, p.id)).build(),
+                )
+            }.onFailure(ctx.jobs::failed)
+        }
+
         internal fun report(ctx: Context, p: Plan, outcome: Outcome) {
             if (outcome.kind == ResultKind.Success && outcome.notice == null && outcome.chat == null) return
             if (outcome.kind == ResultKind.Stopped) return

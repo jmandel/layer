@@ -371,7 +371,24 @@ internal class JobAlarms(private val app: Context) {
         if (action in setOf("wait", "watch", "waitForNotification")) {
             val now = clock()
             val spec = JobSpec.wait(source, args, model, off, (scheduled?.waitHop ?: 0) + 1, now.now, scheduled, action, ::resolve)
-            if (scheduled == null && action != "wait") return pending(db.proposeWait(source, action, spec, now))
+            if (scheduled == null && action != "wait") {
+                val proposed = db.proposeWait(source, action, spec, now)
+                val needsNotificationAccess = spec.trigger is Trigger.Notification &&
+                    runCatching { consumer.checkAccess(proposed.plan.copy(epoch = null)) }.isFailure
+                if (needsNotificationAccess) return pending(proposed)
+                approve(proposed)
+                val armed = db.get(proposed.plan.id) ?: proposed.plan
+                RunService.scheduled(app, armed, action)
+                return JSONObject()
+                    .put("id", armed.id)
+                    .put("state", "Waiting")
+                    .put("recurring", false)
+                    .put("next", armed.next.takeIf { it > 0 }?.let(::localTime))
+                    .put("until", spec.until)
+                    .put("hop", spec.waitHop)
+                    .put("maxHops", MAX_WAIT_HOPS)
+                    .toString()
+            }
             val epoch = if (spec.trigger is Trigger.Notification) requireNotNull(db.get(requireNotNull(execution).jobId)?.epoch) else null
             val (old, next) = replaceWait(source, spec, now, null, execution, epoch)
             old?.let {
@@ -433,7 +450,19 @@ internal class JobAlarms(private val app: Context) {
         }
         require(action == "add" || id != null) { "Job id required" }
         val proposed = db.propose(source, action, id, raw?.let { JobSpec.parse(it, off, model) }, clock(), allowAnySource = allRoutines)
-        return pending(proposed)
+        val needsAlarmAccess = action in setOf("add", "resume") && proposed.plan.requiresExactAlarm && !alarms.canScheduleExactAlarms()
+        val needsNotificationAccess = action in setOf("add", "resume") && proposed.plan.notification != null &&
+            runCatching { consumer.checkAccess(proposed.plan.copy(epoch = null)) }.isFailure
+        if (needsAlarmAccess || needsNotificationAccess) return pending(proposed)
+        approve(proposed)
+        val current = db.get(proposed.plan.id)
+        RunService.scheduled(app, current ?: proposed.plan, action)
+        return JSONObject()
+            .put("id", proposed.plan.id)
+            .put("state", current?.state?.name ?: if (action == "remove") "Removed" else "Applied")
+            .put("recurring", (current ?: proposed.plan).spec.recurring)
+            .put("next", current?.takeIf { it.active && it.next > 0 }?.next?.let(::localTime))
+            .toString()
     }
 
     private fun pending(proposed: Proposal): String {

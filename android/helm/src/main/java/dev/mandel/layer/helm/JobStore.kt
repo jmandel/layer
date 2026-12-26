@@ -754,7 +754,7 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
         val proposal = Proposal(newId(), action, plan)
         db.execSQL(
             "INSERT OR REPLACE INTO proposals(token,action,id,source,spec,revision) VALUES(?,?,?,?,?,?)",
-            arrayOf<Any>(proposal.token, action, plan.id, source, plan.spec.json, plan.revision))
+            arrayOf<Any>(proposal.token, action, plan.id, plan.source, plan.spec.json, plan.revision))
         proposal
     }
 
