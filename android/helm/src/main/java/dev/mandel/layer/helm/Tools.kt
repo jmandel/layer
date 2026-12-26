@@ -5,8 +5,8 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /**
- * The model has one tool, js, and in the cloud one more to make room ([Compactor]). Everything it can do is a function there
- * (assets/prelude.js), so one call can loop, branch and check as it goes.
+ * Programs use js (assets/prelude.js) to loop, branch and check as they go.
+ * [Compactor] and [Questions] are separate calls that change how the chat proceeds.
  */
 object Tools {
     /** Calls that drive apps on the hidden virtual display. */
@@ -141,10 +141,17 @@ learn("name", "text") keeps something you worked out as a guide: its first line 
         return runCatching { JSONObject("{\"v\":\"${m.groupValues[1]}\"}").getString("v") }.getOrDefault(m.groupValues[1])
     }
 
-    fun title(t: ToolRun): String = if (t.name == Compactor.NAME) "Making room in its memory of this chat" else partial(t.args, "about").ifEmpty { "Working" }
+    fun title(t: ToolRun): String = when (t.name) {
+        Compactor.NAME -> "Making room in its memory of this chat"
+        Questions.NAME -> t.questions?.title ?: when (t.state) {
+            ToolRun.State.FORMING, ToolRun.State.RUNNING -> "Preparing a question"
+            else -> "Question unavailable"
+        }
+        else -> partial(t.args, "about").ifEmpty { "Working" }
+    }
 
     /** The program, or in chats from before there was only one tool, what the call was given. */
-    fun body(t: ToolRun): String = partial(t.args, "code").ifEmpty { if (t.name == "js") "" else "${t.name} ${t.args}" }
+    fun body(t: ToolRun): String = if (t.name == Questions.NAME) t.questions?.fallback.orEmpty() else partial(t.args, "code").ifEmpty { if (t.name == "js") "" else "${t.name} ${t.args}" }
 
     /** Added for models on the phone, which don't know Android's commands well enough to go from memory. */
     const val SMALL_MODEL = "\n\nFirst step, every time: if a guide above fits the job, read it with print(guide(\"name\")), then use the code it gives, exactly as written. Don't make commands up."

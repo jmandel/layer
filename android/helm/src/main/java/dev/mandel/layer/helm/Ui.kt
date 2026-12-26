@@ -946,6 +946,11 @@ private fun ChatPane(
     val idle = run == null
     // Of steps asked for together, the one being done now. Only it moves.
     val current = if (idle) null else (path.lastOrNull { it.tool?.state == ToolRun.State.RUNNING } ?: path.lastOrNull { it.tool?.state == ToolRun.State.FORMING })?.id
+    val context = LocalContext.current
+    val focus = LocalFocusManager.current
+    val pendingEntry = if (idle) chat.pendingQuestions() else null
+    val form = remember(chat.id, pendingEntry) { pendingEntry?.let { QuestionForm(chat.id, it, agent.questionDrafts) } }
+    val active = form?.takeUnless { it.draft.dismissed }
     val lastQuestion = path.indexOfLast { it.kind == Entry.Kind.OWNER }
 
     // Stay with the newest line while it grows, unless the owner has scrolled up to read.
@@ -970,10 +975,18 @@ private fun ChatPane(
     val end = path.size + approvals.size + issues.size + if (wait == null) 0 else 1 // index of "now"
     val grown = path.lastOrNull()?.let { it.text.length + (it.tool?.let { t -> t.args.length + t.output.length } ?: 0) } ?: 0
     val interrupting = run?.status == "Interrupting"
-    LaunchedEffect(chat.id, chat.leaf, end, grown, run?.screen, run?.transfer, run?.queued, interrupting) { if (follow) state.scrollToItem(end, Int.MAX_VALUE / 2) }
+    LaunchedEffect(chat.id, chat.leaf, end, grown, run?.screen, run?.transfer, run?.queued, interrupting, active?.id, active?.draft?.page) {
+        if (active != null) {
+            if (follow || active.focusHeading) state.scrollToItem(end)
+        } else if (follow) state.scrollToItem(end, Int.MAX_VALUE / 2)
+    }
     // The keyboard and the messages waiting take room from below, where the newest line is.
     val last by rememberUpdatedState(end)
-    LaunchedEffect(state) { snapshotFlow { state.layoutInfo.viewportSize.height }.collect { if (follow) state.scrollToItem(last, Int.MAX_VALUE / 2) } }
+    LaunchedEffect(state, active) {
+        if (active == null) snapshotFlow { state.layoutInfo.viewportSize.height }.collect {
+            if (follow) state.scrollToItem(last, Int.MAX_VALUE / 2)
+        }
+    }
 
     Column(modifier.navigationBarsPadding().imePadding()) {
         BoxWithConstraints(Modifier.weight(1f)) {
@@ -1000,7 +1013,11 @@ private fun ChatPane(
                                         Entry.Kind.THINKING -> Thought(e.text, live = run != null && next == null)
                                         Entry.Kind.SAY -> SelectionContainer { Markdown(e.text, host.copy, Modifier.padding(vertical = 8.dp).widthIn(max = 600.dp)) }
                                         Entry.Kind.COMPACTION -> CompactionRow(e, path, i)
-                                        Entry.Kind.TOOL -> if (e.tool?.name != Compactor.NAME) ToolRow(agent, e, e.id == current, run?.takeIf { e.id == current }?.statusAt, onView)
+                                        Entry.Kind.TOOL -> when (e.tool?.name) {
+                                            Questions.NAME -> if (e.id != active?.id) QuestionRow(e)
+                                            Compactor.NAME -> Unit
+                                            else -> ToolRow(agent, e, e.id == current, run?.takeIf { e.id == current }?.statusAt, onView)
+                                        }
                                         Entry.Kind.PROBLEM -> if (e.text == Agent.STOPPED) {
                                             // The step that was cut off already says so.
                                             if (path.getOrNull(i - 1)?.tool?.state != ToolRun.State.STOPPED) StepLine(R.drawable.ic_helm_stop, "You stopped it", Tone.PAST)
@@ -1015,12 +1032,15 @@ private fun ChatPane(
                                         val first = chat.path.getOrNull(chat.path.indexOf(question) + 1) ?: e
                                         AnswerActions(
                                             e, chat.versions(first), first, idle,
-                                            onCopy = { host.copy(path.subList(path.indexOf(question) + 1, i + 1).filter { it.kind == Entry.Kind.SAY }.joinToString("\n\n") { it.text }) },
+                                            onCopy = { host.copy(path.subList(path.indexOf(question) + 1, i + 1).mapNotNull {
+                                                if (it.kind == Entry.Kind.SAY) it.text else it.tool?.questions?.fallback
+                                            }.joinToString("\n\n")) },
                                             onRerun = { follow = true; agent.rerun(chat.id, e.id) },
                                             onRerunWith = { picking = Picking(e.id) },
                                             onBranch = { agent.branch(chat.id, e.id)?.let(onOpenChat) },
                                             onShow = { agent.show(chat.id, it) },
                                         )
+                                        if (next == null && active != null && showLive) LeftBehind(host, chat)
                                     }
                                 }
                             }
@@ -1030,6 +1050,15 @@ private fun ChatPane(
                                 TextButton({ alarms.scope.launch { alarms.acknowledge(issue.id) } }) { Text(issue.reason + " · Dismiss") }
                             }
                             wait?.let { plan -> item(plan.id) { WaitCard(plan) } }
+                            // Keep the whole turn's prose and last screen above the form, without reordering history.
+                            if (active != null) item("question-" + active.id) {
+                                QuestionCard(active) {
+                                    focus.clearFocus()
+                                    active.draft = active.draft.copy(dismissed = true)
+                                    active.undo = true
+                                    RunService.clear(context, chat.id)
+                                }
+                            }
                             item("now") {
                                 if (run != null) Column(Modifier.padding(vertical = 4.dp)) {
                                     val last = path.lastOrNull()
@@ -1047,11 +1076,11 @@ private fun ChatPane(
                                     }
                                     // A gesture under way finishes first, so an interruption can take some seconds. Last, where it's sure to show.
                                     if (interrupting) LivePhaseLine(run.chatId, run.status, run.statusAt)
-                                } else if (showLive) LeftBehind(host, chat)
+                                } else if (showLive && active == null) LeftBehind(host, chat)
                             }
                         }
                     }
-                    if (!follow && state.canScrollForward) {
+                    if (active == null && !follow && state.canScrollForward) {
                         val scope = androidx.compose.runtime.rememberCoroutineScope()
                         Surface(
                             onClick = { follow = true; scope.launch { state.animateScrollToItem(end, Int.MAX_VALUE / 2) } },
@@ -1072,8 +1101,36 @@ private fun ChatPane(
             }
         }
         val scrollScope = androidx.compose.runtime.rememberCoroutineScope()
-        Composer(
-            host, chat.id, if (run != null) "Add something" else "Ask for more", Modifier.padding(horizontal = gutter).padding(bottom = 12.dp),
+        if (form != null) {
+            val visible by remember(state, form) {
+                androidx.compose.runtime.derivedStateOf {
+                    val layout = state.layoutInfo
+                    layout.visibleItemsInfo.any {
+                        it.key == "question-" + form.id && it.offset + it.size > 0 && it.offset < layout.viewportEndOffset
+                    }
+                }
+            }
+            QuestionActions(form, visible, returnToCard = {
+                follow = true
+                scrollScope.launch { state.scrollToItem(end) }
+            }) {
+                if (!form.sending && visible) {
+                    val answers = form.draft.answers
+                    focus.clearFocus()
+                    form.sending = true
+                    follow = true
+                    scrollScope.launch {
+                        try {
+                            withContext(Dispatchers.IO) { agent.answerQuestions(chat.id, checkNotNull(chat.leaf), form.id, answers) }
+                        } finally { form.sending = false }
+                    }
+                }
+            }
+        }
+        if (active?.editing == true && androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp < 900) {
+            TextButton({ focus.clearFocus(); changing++ }, Modifier.fillMaxWidth().heightIn(min = 48.dp)) { Text("Reply another way") }
+        } else Composer(
+            host, chat.id, if (run != null) "Add something" else if (form != null) "Reply another way" else "Ask for more", Modifier.padding(horizontal = gutter).padding(bottom = 12.dp),
             contextRing = {
                 ContextRing(agent, chat, path) { index ->
                     follow = false

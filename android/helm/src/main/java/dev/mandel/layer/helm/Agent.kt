@@ -158,6 +158,13 @@ private fun IHelmServer.availability(screen: Int) =
 /** Whether a program already printed the screen as it still is. [saw]: how it last read it, if it did nothing since. */
 internal fun printed(said: String, saw: String?, now: String) = saw != null && saw.trim() == now.trim() && saw.trim() in said
 
+internal const val MIN_ASK_USER_CONTEXT_TOKENS = 16_000
+
+internal fun hasContextForQuestions(model: ModelChoice, limits: Map<Pair<String?, String?>, Int>): Boolean {
+    val limit = limits[model.accountId to model.modelId]?.takeIf { it > 0 }
+    return limit == null || limit >= MIN_ASK_USER_CONTEXT_TOKENS
+}
+
 /** Runs chats: streams the model's answer, does what it calls for, and goes on until it's done talking. */
 class Agent(private val app: Context) {
     val chats = Chats(app)
@@ -198,6 +205,7 @@ class Agent(private val app: Context) {
     /** Set when the Layer app is from before conversations with tools. */
     val needsLayerUpdate = MutableStateFlow(false)
 
+    internal val questionDrafts = QuestionDrafts(File(app.filesDir, "question-drafts.json"), scope)
     val drafts = Drafts(File(app.filesDir, "drafts.json"), scope, gone = { !chats.db.unsure && store.absent(it) }, delete = ::discard)
     private val unread = Unread(File(app.filesDir, "unread.json"))
     private val activeRuns = ActiveRuns(File(app.filesDir, ActiveRuns.FILE_NAME))
@@ -425,7 +433,7 @@ class Agent(private val app: Context) {
         val previousBlind = blind
         blind = caps.models.filter { InputModality.IMAGE !in it.inputs }.map { it.accountId to it.id }.toSet()
         val known = HashMap<Pair<String?, String?>, Int>()
-        for (m in caps.models) m.contextTokens?.let { known[m.accountId to m.id] = it }
+        for (m in caps.models) m.contextTokens?.takeIf { it > 0 }?.let { known[m.accountId to m.id] = it }
         val cloud = caps.profiles.filter { !it.local }
         cloud.filter { it.id == caps.defaults[Tier.SMART_CLOUD] }.ifEmpty { cloud }.mapNotNull { known[it.accountId to it.modelId] }.minOrNull()?.let { known[null to null] = it }
         if (limits != known || blind != previousBlind) {
@@ -488,6 +496,7 @@ class Agent(private val app: Context) {
     fun chat(id: String): Chat? = store.chat(id)
     internal fun foreground(active: Boolean) {
         worker.foreground = active
+        if (!active) scope.launch { questionDrafts.save() }
         if (active) scope.launch { if (worker.foreground) worker.resumeQueued() }
     }
 
@@ -497,13 +506,25 @@ class Agent(private val app: Context) {
      */
     fun send(chatId: String?, text: String, seen: String? = null, files: List<Attached> = emptyList(), how: How = DEFAULT_ENQUEUED_HOW, at: Int? = null): String {
         val id = chatId ?: newId()
-        if (chatId != null) chat(chatId) // so that nobody waits for the disk in there
+        val pending = chatId?.let(::chat)?.pendingQuestions()
+        if (pending != null) {
+            questionDrafts.drop(id, pending.id)
+            RunService.clear(app, id)
+        }
         worker.say(id, Ask(newId(), text, files, how), seen.orEmpty(), at) {
             if (chatId == null || chat(id) == null)
                 store.add(Chat(id, text.lineSequence().first().ifBlank { files.firstOrNull()?.name.orEmpty() }.take(60), model = _model.value, updatedAt = System.currentTimeMillis(), off = _off.value))
         }
         store.sort()
         return id
+    }
+
+    internal fun answerQuestions(id: String, leaf: String, entry: String, answers: List<Selection>): Boolean {
+        if (!worker.answerQuestions(id, leaf, entry, answers)) return false
+        questionDrafts.drop(id, entry)
+        RunService.clear(app, id)
+        store.sort()
+        return true
     }
 
     // What waits in a chat that's working. Each does nothing to a message that's been read already.
@@ -556,6 +577,7 @@ class Agent(private val app: Context) {
     }
 
     private fun remove(id: String) {
+        questionDrafts.drop(id)
         val files = store.delete(id)
         workingData { this.delete(id) }
         compactor.forget(id)
@@ -771,7 +793,10 @@ class Agent(private val app: Context) {
         }
 
         override suspend fun perform(id: String, call: Entry): String = try {
-            if (call.tool!!.name == Compactor.NAME && compacts(id)) {
+            if (call.tool!!.name == Questions.NAME) {
+                check(canAskUser(id)) { "ask_user is unavailable in this run" }
+                Questions.RECEIPT
+            } else if (call.tool.name == Compactor.NAME && compacts(id)) {
                 store.withHelm(id) { compactor.run(id, call, scheduled(id)?.model) }
             } else program(id, call, servers[id])
         } finally { keepWholes(id) }
@@ -792,6 +817,11 @@ class Agent(private val app: Context) {
     /** A model on the phone holds too little for that, and what a guest holds isn't Helm's to change. */
     private fun compacts(id: String) = execution(id)?.shared != true && (scheduled(id)?.model ?: chat(id)?.model)?.onPhone == false && !guests.containsKey(id)
 
+    private fun canAskUser(id: String): Boolean {
+        val model = chat(id)?.model ?: return false
+        return execution(id) == null && !guests.containsKey(id) && hasContextForQuestions(model, limits)
+    }
+
     /** What every request of a chat carries: the instructions, and the tools. */
     private fun told(id: String): Pair<String, List<ToolDef>> {
         val phone = servers.containsKey(id)
@@ -810,7 +840,11 @@ class Agent(private val app: Context) {
                 append("\nPhone access via Layer isn't connected. If the goal needs shell, files, or app screens, say that phone access needs starting in Layer.")
             }
         }
-        return system to Tools.offered(without(id) + if (phone) emptySet() else NEED_PHONE, scheduling = interactive) + if (compacts(id)) listOf(Compactor.TOOL) else emptyList()
+        return system to buildList {
+            addAll(Tools.offered(without(id) + if (phone) emptySet() else NEED_PHONE, scheduling = interactive))
+            if (compacts(id)) add(Compactor.TOOL)
+            if (canAskUser(id)) add(Questions.TOOL)
+        }
     }
 
     /** Which apps publish functions of their own, so that looking takes no step. */

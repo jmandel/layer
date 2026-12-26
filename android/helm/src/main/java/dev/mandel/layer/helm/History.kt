@@ -85,7 +85,10 @@ class History(private val chats: Chats, private val sees: (ModelChoice) -> Boole
             )
             if (said.text.isEmpty() && said.calls.isEmpty()) return emptyList()
             val results = calls.map { k ->
-                val full = k.tool!!.result.ifEmpty { "Cut off before it finished." }
+                val full = k.tool!!.result.ifEmpty {
+                    if (k.tool.name == Questions.NAME && k.tool.state == ToolRun.State.DONE) Questions.RECEIPT
+                    else "Cut off before it finished."
+                }
                 val o = if (small && full.length > SMALL_RESULT) full.take(SMALL_RESULT) + "\n(the rest is left out)" else full
                 ChatMessage.ToolResult(k.tool.callId, k.tool.name, when {
                     k.id in trimmed -> Compactor.leftOut(c.id, k)

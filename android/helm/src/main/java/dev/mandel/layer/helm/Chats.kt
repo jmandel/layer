@@ -21,6 +21,11 @@ data class ToolRun(
     /** Frozen receipt for the model. The owner and db always have the original. */
     val shown: String? = null,
 ) {
+    // Decode completed calls on the worker or disk reader, once per immutable tool result.
+    internal val questionResult = if (name == Questions.NAME && state == State.DONE)
+        runCatching { Questions.parse(args) } else null
+    internal val questions get() = questionResult?.getOrNull()
+
     val result get() = if (state == State.DONE) shown ?: output else output
 
     /** STOPPED: the owner cut it off or it was never begun, as [output] says. */
@@ -57,6 +62,21 @@ data class Entry(
     val routineRunId: String? = null,
 ) {
     enum class Kind { OWNER, THINKING, SAY, TOOL, PROBLEM, COMPACTION }
+}
+
+internal fun List<Entry>.terminalQuestion(): Entry? {
+    val last = lastOrNull() ?: return null
+    if (last.turn.isEmpty()) return null
+    var question: Entry? = null
+    for (e in asReversed()) {
+        if (e.turn != last.turn) break
+        when (e.kind) {
+            Entry.Kind.TOOL -> if (question == null && e.tool?.questions != null) question = e else return null
+            Entry.Kind.SAY, Entry.Kind.THINKING -> continue
+            else -> return null
+        }
+    }
+    return question
 }
 
 /** A model to use. Null [modelId]: whatever Layer has as the default cloud model. */
@@ -110,8 +130,14 @@ data class Chat(
     /** The owner's message that [id] answers. */
     fun question(id: String): Entry? = pathTo(id).lastOrNull { it.kind == Entry.Kind.OWNER }
 
+    /** Transcript state only. The worker also checks admission and the UI waits for leave(). */
+    internal fun pendingQuestions(): Entry? = path.terminalQuestion()
+
     /** The first line of the last answer, for a list. */
-    val summary: String by lazy { plain(path.lastOrNull { it.kind == Entry.Kind.SAY || it.kind == Entry.Kind.PROBLEM }?.text.orEmpty()).lineSequence().first() }
+    val summary: String by lazy {
+        pendingQuestions()?.tool?.questions?.let { "Question · ${it.first}" }
+            ?: plain(path.lastOrNull { it.kind == Entry.Kind.SAY || it.kind == Entry.Kind.PROBLEM }?.text.orEmpty()).lineSequence().first()
+    }
 
     /** Everything kept beside the chats that this one needs: what the owner gave, what Helm saw, and how it left the app. */
     val uses: Set<String> by lazy { (entries.flatMap { e -> e.files.map { it.key } + e.tool?.pictures.orEmpty() } + listOfNotNull(pictureAt?.let { "left-$it" })).toSet() }

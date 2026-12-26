@@ -70,6 +70,18 @@ class CompactionTest {
         }
     }
 
+    @Test fun indexDescribesQuestionsWithoutLeakingRawArguments() {
+        val id = open()
+        owner(id, "choose")
+        turn(id, Questions.RECEIPT, name = Questions.NAME, args = WINDOW)
+        owner(id, "When?\nLate")
+        repeat(8) { turn(id, much(3000)) }
+        val index = ask(id, """{"action":"index"}""")
+        assertTrue(index, "Question \"When?\"" in index)
+        assertFalse(index.contains("ask_user {"))
+        wellFormed(sent(id))
+    }
+
     private fun usage(c: Chat, run: Execution? = null): ContextUsage {
         val asked = history.request(c, "", emptyList(), null, run, limit)
         return compactor.usage(c, asked)

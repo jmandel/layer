@@ -398,6 +398,7 @@ class Compactor(private val store: Store, private val history: History, private 
         val said = r.entries.filter { it.kind == Entry.Kind.SAY }.map { start(it.text) }
         return (said + r.calls.map { e ->
             val t = e.tool!!
+            if (t.name == Questions.NAME) return@map "Question " + start(t.questions?.first ?: Tools.title(t))
             Tools.partial(t.args, "about").ifEmpty { t.name + " " + start(t.args) } + " → " + if (e.id in v.trimmed) "left out" else n(t.result.length / CHARS)
         }).joinToString("; ")
     }

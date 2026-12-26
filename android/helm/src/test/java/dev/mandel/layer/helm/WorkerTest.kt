@@ -114,6 +114,136 @@ class WorkerTest {
         fun end() { scope.cancel(); runBlocking { scope.coroutineContext.job.join() }; chats.db.close(); dbs -= chats.db }
     }
 
+    private fun questions(vararg names: String, args: String = WINDOW, prose: Boolean = true) = flow {
+        for (name in names) emit(InferenceEvent.ToolCall(ToolUse(newId(), name, if (name == Questions.NAME) args else "{}")))
+        if (prose) emit(InferenceEvent.Delta("Some context"))
+        emit(InferenceEvent.Completed(Usage()))
+    }
+
+    @Test fun mixedQuestionsRejectEveryCallWithoutExecutingAny() = test {
+        for (names in listOf(listOf("js", Questions.NAME), listOf(Questions.NAME, "js"),
+            listOf(Compactor.NAME, Questions.NAME), listOf(Questions.NAME, Questions.NAME))) {
+            val h = Helm()
+            h.model = { if (it == 1) questions(*names.toTypedArray()) else says("corrected") }
+            h.say("start")
+            h.over()
+            assertEquals(2, h.asked.size)
+            assertEquals(2, h.results.size)
+            assertTrue(h.results.all { it.startsWith("error: ask_user must be the only") })
+            assertTrue(h.had.none { it.path.any { e -> e.tool?.state == ToolRun.State.RUNNING } })
+            assertNull(h.chat.pendingQuestions())
+        }
+    }
+
+    @Test fun invalidQuestionContinuesAndValidQuestionEndsAndCanOnlyBeAnsweredOnce() = test {
+        val h = Helm()
+        h.model = { when (it) {
+            1 -> questions(Questions.NAME, args = "{}")
+            2 -> questions(Questions.NAME)
+            else -> says("done")
+        } }
+        h.say("start")
+        h.over()
+        assertEquals(2, h.asked.size)
+        assertEquals(1, h.left.get())
+        assertNull(h.store.run(C))
+        val e = h.chat.pendingQuestions()!!
+        assertEquals(Questions.RECEIPT, e.tool!!.output)
+        assertEquals("When?\n- Early\n- Late (Recommended)", e.text)
+        val leaf = h.chat.leaf!!
+        val answers = listOf(Selection(setOf(1)))
+        assertFalse(h.worker.answerQuestions(C, e.id, e.id, answers))
+        assertFalse(h.worker.answerQuestions(C, leaf, "stale", answers))
+        assertFalse(h.worker.answerQuestions(C, leaf, e.id, listOf(Selection())))
+        val submissions = List(2) { async(Dispatchers.Default) { h.worker.answerQuestions(C, leaf, e.id, answers) } }
+        assertEquals(1, submissions.count { it.await() })
+        h.over()
+        assertEquals(listOf("start", "When?\nLate"), h.told)
+        assertEquals(3, h.asked.size)
+        assertNull(h.chat.pendingQuestions())
+    }
+
+    @Test fun completedQuestionSurvivesUpdateWithoutResuming() = test {
+        val h = Helm()
+        h.model = { questions(Questions.NAME, prose = false) }
+        h.say("start")
+        h.over()
+        assertEquals(Entry.Kind.TOOL, h.chat.path.last().kind)
+        val restarted = h.again()
+        val file = File(restarted.root, "active.json")
+        ActiveRuns(file).mark(C, System.currentTimeMillis(), 1)
+        val worker = Worker(restarted.scope, restarted.store, restarted.drafts, restarted.unread,
+            restarted, System::currentTimeMillis, {}, active = ActiveRuns(file), appUpdateTime = 2)
+        worker.recover(resumeActive = true)
+        worker.join(C)
+        assertTrue(restarted.asked.isEmpty())
+        assertTrue(ActiveRuns(file).left.isEmpty())
+        val entry = restarted.chat.pendingQuestions()!!
+        assertTrue(worker.answerQuestions(C, restarted.chat.leaf!!, entry.id, listOf(Selection(setOf(0)))))
+        worker.join(C)
+        assertEquals("When?\nEarly", restarted.told.last())
+    }
+
+    @Test fun counterQuestionRejectsImmediateNormalizedRepeatOnce() = test {
+        val h = Helm()
+        h.model = { questions(Questions.NAME, args = if (it == 1) WINDOW else WINDOW.replace("When?", " WHEN? ")) }
+        h.say("start")
+        h.over()
+        h.say("How much later?")
+        h.over()
+        assertEquals(3, h.asked.size)
+        assertTrue(h.results[1].contains("Address what the owner said"))
+        assertEquals(Questions.RECEIPT, h.results.last())
+    }
+
+    @Test fun nowDuringQuestionWinsBeforeCommit() = test {
+        val h = Helm()
+        val asking = CompletableDeferred<Unit>()
+        h.tool = { asking.complete(Unit); awaitCancellation() }
+        h.model = { if (it == 1) questions(Questions.NAME) else says("changed") }
+        h.say("start")
+        asking.await()
+        h.say("instead", How.NOW)
+        h.over()
+        assertEquals(listOf("start", "instead"), h.told)
+        assertEquals(ToolRun.State.STOPPED, h.chat.path.single { it.tool != null }.tool!!.state)
+        assertNull(h.chat.pendingQuestions())
+    }
+
+    @Test fun cannotAnswerUntilLeaveCompletesAndLateOwnerMessageWins() = test {
+        val h = Helm()
+        val leaving = CompletableDeferred<Unit>()
+        val go = CompletableDeferred<Unit>()
+        h.leaving = { leaving.complete(Unit); go.await() }
+        h.model = { if (it == 1) questions(Questions.NAME) else says("changed") }
+        h.say("start")
+        leaving.await()
+        val entry = h.chat.pendingQuestions()!!
+        assertFalse(h.worker.answerQuestions(C, h.chat.leaf!!, entry.id, listOf(Selection(setOf(0)))))
+        h.say("instead", How.NOW)
+        go.complete(Unit)
+        h.over()
+        assertEquals(listOf("start", "instead"), h.told)
+        assertEquals(2, h.left.get())
+        assertNull(h.chat.pendingQuestions())
+    }
+
+    @Test fun questionReleasesSessionBeforeWhenDoneWork() = test {
+        val h = Helm()
+        val ready = CompletableDeferred<Unit>()
+        val go = CompletableDeferred<Unit>()
+        h.tool = { ready.complete(Unit); go.await(); "ok" }
+        h.model = { if (it == 1) questions(Questions.NAME) else says("done") }
+        h.say("start")
+        ready.await()
+        h.say("follow up", How.AFTER)
+        go.complete(Unit)
+        h.over()
+        assertEquals(2, h.left.get())
+        assertEquals(listOf("start", "follow up"), h.told)
+        assertNull(h.chat.pendingQuestions())
+    }
+
     private fun says(text: String) = flow { emit(InferenceEvent.Delta(text)); emit(InferenceEvent.Completed(Usage())) }
     private fun calls(vararg args: String) = flow {
         for ((i, a) in args.withIndex()) emit(InferenceEvent.ToolCall(ToolUse("c$i-${newId()}", "js", "{\"code\":\"$a\"}")))

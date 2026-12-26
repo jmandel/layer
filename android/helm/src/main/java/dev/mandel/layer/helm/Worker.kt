@@ -128,6 +128,18 @@ class Worker(
         }
     }
 
+    internal fun answerQuestions(id: String, leaf: String, entry: String, answers: List<Selection>): Boolean = synchronized(lock) {
+        if (id in busy || id in deferred) return false
+        val chat = store.open.value[id] ?: return false
+        if (chat.leaf != leaf) return false
+        val question = chat.pendingQuestions()?.takeIf { it.id == entry } ?: return false
+        val text = question.tool?.questions?.reply(answers) ?: return false
+        promote(id)
+        if (!read(id, listOf(Ask(newId(), text, emptyList(), How.NEXT)))) return false
+        start(id)
+        true
+    }
+
     private fun promote(id: String) {
         val chat = store.open.value[id] ?: return
         if (chat.originRoutineId == null || chat.promotedAt != null) return
@@ -256,12 +268,9 @@ class Worker(
                         rawAsks.filter { it.how == How.AFTER }
                     val reconciled = reconcileInterruptedTools(id, c)
                     val leaf = reconciled.path.lastOrNull() ?: return@synchronized
-                    val needsWork = orderedAsks.isNotEmpty() || when (leaf.kind) {
-                        Entry.Kind.OWNER, Entry.Kind.TOOL -> true
-                        else -> false
-                    }
-                    if (!needsWork) return@synchronized
-                    val queued = if (leaf.kind == Entry.Kind.SAY || leaf.kind == Entry.Kind.PROBLEM) {
+                    val finished = leaf.kind == Entry.Kind.SAY || leaf.kind == Entry.Kind.PROBLEM || reconciled.pendingQuestions() != null
+                    if (orderedAsks.isEmpty() && (finished || leaf.kind !in setOf(Entry.Kind.OWNER, Entry.Kind.TOOL))) return@synchronized
+                    val queued = if (finished) {
                         val first = orderedAsks.first()
                         if (!read(id, listOf(first))) return@synchronized
                         orderedAsks.drop(1)
@@ -348,7 +357,8 @@ class Worker(
         b.now += ask
         keep(id)
         val t = b.turn ?: return
-        if (t.job.isCompleted || t.job.isCancelled) return
+        // A committed question has already ended the turn. finish() reads this message next.
+        if (t.job.isCompleted || t.job.isCancelled || (b.armed && t.running == null)) return
         store.phase(id, "Interrupting", clock())
         t.job.cancel()
         if (t.running != null) kill(id, b, t.job)
@@ -581,25 +591,54 @@ class Worker(
 
     /** Does one turn's calls, each with its result written into the chat. */
     private suspend fun steps(id: String, t: Turn) {
-        for (e in t.calls!!) {
+        val calls = t.calls!!
+        val mixed = calls.size > 1 && calls.any { it.tool?.name == Questions.NAME }
+        for (e in calls) {
             store.awaitHelm(id)
             val go = synchronized(lock) {
                 t.job.ensureActive()
                 if (busy[id]?.armed == true || wanted(id)) t.skip = true
-                if (!t.skip) t.running = e.id
+                if (!t.skip && !mixed) t.running = e.id
                 !t.skip
             }
             if (!go) { stopped(id, e.id, Told.skipped(SPOKE)); continue }
+            if (mixed) {
+                store.tool(id, e.id, save = true) {
+                    it.copy(state = ToolRun.State.FAILED, output = "error: ask_user must be the only tool call in a turn. No calls in this turn ran. Finish any necessary work first, then ask separately.")
+                }
+                continue
+            }
             store.phase(id, Tools.title(e.tool!!), clock())
             store.tool(id, e.id) { it.copy(state = ToolRun.State.RUNNING) }
             // Whatever goes wrong becomes the result, for the model to deal with.
             store.awaitHelm(id)
-            val said = try { world.perform(id, e) } catch (x: CancellationException) { throw x } catch (x: Exception) { "error: ${x.message ?: x}" }
+            var presented: ToolRun? = null
+            val said = try {
+                if (e.tool.name == Questions.NAME) {
+                    val done = e.tool.copy(output = Questions.RECEIPT, state = ToolRun.State.DONE)
+                    val questions = checkNotNull(done.questionResult).getOrThrow()
+                    require(!questions.repeats(store.chat(id)!!.path, t.id)) {
+                        "Address what the owner said before asking the same questions again."
+                    }
+                    presented = done
+                }
+                world.perform(id, e)
+            } catch (x: CancellationException) { throw x } catch (x: Exception) { "error: ${x.message ?: x}" }
             store.awaitHelm(id)
-            store.tool(id, e.id, save = true) {
-                it.copy(output = said, state = if (said.startsWith("error")) ToolRun.State.FAILED else if (synchronized(lock) { t.skip }) ToolRun.State.STOPPED else ToolRun.State.DONE)
+            if (presented != null && !said.startsWith("error")) {
+                synchronized(lock) {
+                    t.job.ensureActive()
+                    val text = checkNotNull(presented.questions).fallback
+                    store.edit(id) { c -> c.update(e.id) { it.copy(text = text, tool = presented) } }
+                    busy.getValue(id).armed = true
+                    t.running = null
+                }
+            } else {
+                store.tool(id, e.id, save = true) {
+                    it.copy(output = said, state = if (said.startsWith("error")) ToolRun.State.FAILED else if (synchronized(lock) { t.skip }) ToolRun.State.STOPPED else ToolRun.State.DONE)
+                }
+                synchronized(lock) { t.running = null }
             }
-            synchronized(lock) { t.running = null }
         }
     }
 
@@ -646,7 +685,7 @@ class Worker(
                     open[u.id] = e.id
                     store.edit(id, save = false) { it.with(e) }
                     if (more) store.phase(id, "Preparing a step", clock())
-                } else store.tool(id, at) { it.copy(args = if (more) it.args + u.arguments else u.arguments) }
+                } else store.tool(id, at) { it.copy(name = u.name.ifEmpty { it.name }, args = if (more) it.args + u.arguments else u.arguments) }
             }
 
             store.phase(id, "Waiting for the model", clock())

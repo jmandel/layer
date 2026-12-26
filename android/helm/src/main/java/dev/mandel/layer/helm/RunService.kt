@@ -229,11 +229,11 @@ class RunService : Service() {
         fun finished(ctx: Context, chat: Chat?) {
             val last = chat?.path?.lastOrNull() ?: return
             if (MainActivity.showing == chat.id || last.text == Agent.STOPPED) return
-            val text = plain(last.text)
+            val text = chat.pendingQuestions()?.tool?.questions?.title ?: plain(last.text)
             manager(ctx).notify(
                 chat.id, 2,
                 Notification.Builder(ctx, DONE).setSmallIcon(R.drawable.ic_helm_status).setContentTitle(chat.title)
-                    .setContentText(text).setStyle(Notification.BigTextStyle().bigText(text))
+                    .setVisibility(Notification.VISIBILITY_PRIVATE).setContentText(text).setStyle(Notification.BigTextStyle().bigText(text))
                     .setAutoCancel(true).setContentIntent(open(ctx, chat.id)).build(),
             )
         }
