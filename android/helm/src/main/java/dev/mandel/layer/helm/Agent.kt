@@ -117,6 +117,34 @@ internal fun validatePaste(options: JSONObject) {
     require(!options.has("image")) { "Image paste is unsupported. Share with ui.open or edit the document in Linux." }
 }
 
+internal fun resolveModelChoice(models: List<ModelChoice>, query: String): ModelChoice {
+    val q = query.trim()
+    require(q.isNotEmpty()) { "Model name is required" }
+    val low = q.lowercase(Locale.US)
+    val exactId = models.filter { it.modelId != null && it.modelId.equals(q, ignoreCase = true) }
+    if (exactId.size == 1) return exactId.single()
+    val exactLabel = models.filter { it.label.equals(q, ignoreCase = true) }
+    if (exactLabel.size == 1) return exactLabel.single()
+    if (low == "auto" || low == "default") {
+        models.firstOrNull { it.accountId == null && it.modelId == null }?.let { return it }
+        return ModelChoice()
+    }
+    if (low == "local" || low == "on-device" || low == "on phone") {
+        val locals = models.filter { it.onPhone }
+        if (locals.size == 1) return locals.single()
+        require(locals.isNotEmpty()) { "No on-device model is ready" }
+        error("Ambiguous on-device model '$q'; matches: ${locals.joinToString { it.label }}")
+    }
+    val matches = models.filter {
+        it.label.lowercase(Locale.US).contains(low) ||
+            (it.modelId?.lowercase(Locale.US)?.contains(low) == true)
+    }
+    if (matches.size == 1) return matches.single()
+    if (matches.size > 1) error("Ambiguous model '$q'; matches: ${matches.joinToString { it.label }}")
+    val known = models.joinToString { it.modelId?.let { id -> "${it.label} ($id)" } ?: it.label }
+    error("Unknown model '$q'. Available: $known")
+}
+
 private fun IHelmServer.availability(screen: Int) =
     runCatching { PreviewAvailability.valueOf(previewAvailability(screen)) }.getOrDefault(PreviewAvailability.Unknown)
 
@@ -278,8 +306,8 @@ class Agent(private val app: Context) {
         syncNow()
     }
 
-    fun saveSkill(originalName: String?, name: String, text: String, expectedRevision: String?) =
-        skills.save(originalName, name, text, expectedRevision).also { syncNow() }
+    fun saveSkill(originalName: String?, name: String, text: String, expectedRevision: String?, allowAgentUpdate: Boolean = false) =
+        skills.save(originalName, name, text, expectedRevision, allowAgentUpdate).also { syncNow() }
 
     fun forgetSkill(name: String, revision: String) {
         skills.remove(name, revision, reset = false)
@@ -298,7 +326,23 @@ class Agent(private val app: Context) {
 
     // ---- models ----
 
-    /** Models that take only text. */
+    /** Live configured models formatted for capabilities().models. */
+    internal fun modelsJson(): JSONArray = JSONArray().apply {
+        for (m in _models.value) {
+            put(
+                JSONObject()
+                    .put("label", m.label)
+                    .put("accountId", m.accountId)
+                    .put("modelId", m.modelId)
+                    .put("onPhone", m.onPhone)
+                    .put("vision", (m.accountId to m.modelId) !in blind)
+                    .apply { limits[m.accountId to m.modelId]?.let { put("contextTokens", it) } },
+            )
+        }
+    }
+
+    /** Resolves a model name/id string against live configured models. */
+    internal fun resolveModel(query: String): ModelChoice = resolveModelChoice(_models.value, query)
     @Volatile private var blind: Set<Pair<String?, String?>> = emptySet()
 
     /** How many tokens each takes, with (null, null) for the default. */
@@ -982,7 +1026,7 @@ class Agent(private val app: Context) {
             val off = disabled(id)
             if (Tools.Group.LINUX !in off) linux.refresh()
             return Tools.capabilities(off, server?.asBinder()?.isBinderAlive == true, linux.state.value,
-                scheduled(id), guests.containsKey(id), scripts.containsKey(id), id).toString()
+                scheduled(id), guests.containsKey(id), scripts.containsKey(id), id, models = modelsJson()).toString()
         }
         return if (what in NO_PHONE) act(id, desk, what, a)
         else if (server == null) "error: phone control is off. Start phone control in Layer"

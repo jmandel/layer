@@ -450,4 +450,56 @@ class JobStoreTest {
         assertNull(claim(old))
         assertNotNull(claim(next))
     }
+
+    @Test
+    fun resolveModelChoiceMatchesIdsLabelsAliasesAndRejectsAmbiguity() {
+        val models = listOf(
+            ModelChoice(),
+            ModelChoice("GPT-6.3-Astra", "openai", "gpt-6.3-astra"),
+            ModelChoice("Claude Opus 4.7", "anthropic", "claude-opus-4-7"),
+            ModelChoice("Claude Sonnet 4.7", "anthropic", "claude-sonnet-4-7"),
+            ModelChoice("Gemma 4 · On this phone", ModelChoice.ON_PHONE, "gemma-4"),
+        )
+        assertEquals(models[1], resolveModelChoice(models, "gpt-6.3-astra"))
+        assertEquals(models[2], resolveModelChoice(models, "claude opus 4.7"))
+        assertEquals(models[0], resolveModelChoice(models, "auto"))
+        assertEquals(models[4], resolveModelChoice(models, "on-device"))
+        assertEquals(models[1], resolveModelChoice(models, "astra"))
+        assertTrue(runCatching { resolveModelChoice(models, "claude") }.isFailure)
+        assertTrue(runCatching { resolveModelChoice(models, "nonexistent") }.isFailure)
+        assertTrue(runCatching { resolveModelChoice(models, "  ") }.isFailure)
+    }
+
+    @Test
+    fun crossChatRoutineManagementRespectsMemoryToggle() {
+        val app = RuntimeEnvironment.getApplication()
+        val jobs = JobAlarms(app)
+        val addArgs = JSONObject().put(
+            "spec",
+            JSONObject()
+                .put("name", "Morning brief")
+                .put("when", JSONObject().put("everySeconds", 3600))
+                .put("ask", JSONObject().put("prompt", "Summarize")),
+        )
+        val pending = JSONObject(jobs.bridge("chat-a", "add", addArgs, emptySet(), ModelChoice(), null, false))
+        val id = pending.getString("id")
+        jobs.approve(jobs.list.value.pending.single())
+
+        // Another chat with Memory ON can list, inspect, and propose edits/pauses on chat-a's routine.
+        val listedWithMemory = org.json.JSONArray(jobs.bridge("chat-b", "list", JSONObject(), emptySet(), ModelChoice(), null, false))
+        assertEquals(1, listedWithMemory.length())
+        assertEquals(id, listedWithMemory.getJSONObject(0).getString("id"))
+        val fetched = JSONObject(jobs.bridge("chat-b", "get", JSONObject().put("id", id), emptySet(), ModelChoice(), null, false))
+        assertEquals("Morning brief", fetched.getString("name"))
+        val pauseProposal = JSONObject(jobs.bridge("chat-b", "pause", JSONObject().put("id", id), emptySet(), ModelChoice(), null, false))
+        assertEquals("Pending", pauseProposal.getString("state"))
+        jobs.cancel(pauseProposal.getString("token"))
+
+        // Another chat with Memory OFF cannot see or modify chat-a's routine.
+        val noMem = setOf(Tools.Group.MEMORY)
+        val listedWithoutMemory = org.json.JSONArray(jobs.bridge("chat-b", "list", JSONObject(), noMem, ModelChoice(), null, false))
+        assertEquals(0, listedWithoutMemory.length())
+        assertTrue(runCatching { jobs.bridge("chat-b", "get", JSONObject().put("id", id), noMem, ModelChoice(), null, false) }.isFailure)
+        assertTrue(runCatching { jobs.bridge("chat-b", "pause", JSONObject().put("id", id), noMem, ModelChoice(), null, false) }.isFailure)
+    }
 }

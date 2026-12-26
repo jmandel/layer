@@ -700,9 +700,9 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
             }
     }
 
-    fun propose(source: String, action: String, id: String?, spec: JobSpec?, clock: ClockReading): Proposal = transaction {
+    fun propose(source: String, action: String, id: String?, spec: JobSpec?, clock: ClockReading, allowAnySource: Boolean = false): Proposal = transaction {
         require(spec == null || spec.waitHop == 0) { "Use schedule.wait for a check-in" }
-        val old = id?.let { get(it)?.takeIf { p -> p.source == source && p.spec.waitHop == 0 } ?: error("No such job in this chat") }
+        val old = id?.let { get(it)?.takeIf { p -> p.spec.waitHop == 0 && (allowAnySource || p.source == source) } ?: error("No such job") }
         when (action) {
             "pause" -> check(old?.active == true) { "Job isn't active" }
             "resume" -> check(old?.state == JobState.Paused) { "Job isn't paused" }
@@ -712,7 +712,7 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
             if (action == "add") {
                 Plan(
                         id ?: newId(),
-                        source,
+                        old?.source ?: source,
                         requireNotNull(spec),
                         old?.revision ?: 0,
                         JobState.Paused,

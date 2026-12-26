@@ -36,6 +36,7 @@ object Tools {
 
     internal fun capabilities(
         off: Set<Group>, phone: Boolean, linux: Linux.State, job: JobSpec? = null, guest: Boolean = false, script: Boolean = false, chatId: String = "",
+        models: JSONArray? = null,
     ): JSONObject {
         val scratch = ScratchStore.allowed(chatId, job, guest, script)
         val tools = buildList {
@@ -63,10 +64,11 @@ object Tools {
         }
         return JSONObject().put("tools", JSONArray(tools)).put("phoneControl", phone)
             .put("linux", if (Group.LINUX in off) "DISABLED" else linux.name).put("scratch", scratch)
+            .also { if (models != null) it.put("models", models) }
     }
 
     private const val JS = """
-Runs a JavaScript program on the phone, and returns what it prints. It's how you do everything. Every function below finishes before the next line, so write plain code from top to bottom. Make one verifiable change at a time. Check the result before continuing. Stop and look when you can't tell what comes next. A failed call throws. keep lasts across programs in this run only. Store live functions directly, e.g. keep.fmt = rows => rows.join(", "). A new run or interruption can clear keep. Never evaluate code recovered from history. capabilities() lists available tools, phoneControl, linux state (READY, SETTING_UP, NOT_ALLOWED, NONE or DISABLED) and scratch support. timeLeft() gives remaining milliseconds. Omit seconds ordinarily. Use 120–3600 only to extend long work. On timeout check what changed before retrying. Printed text over 14,000 characters is cut in the middle, so print what you need.
+Runs a JavaScript program on the phone, and returns what it prints. It's how you do everything. Every function below finishes before the next line, so write plain code from top to bottom. Make one verifiable change at a time. Check the result before continuing. Stop and look when you can't tell what comes next. A failed call throws. keep lasts across programs in this run only. Store live functions directly, e.g. keep.fmt = rows => rows.join(", "). A new run or interruption can clear keep. Never evaluate code recovered from history. capabilities() lists available tools, phoneControl, linux state (READY, SETTING_UP, NOT_ALLOWED, NONE or DISABLED), scratch support and configured models. timeLeft() gives remaining milliseconds. Omit seconds ordinarily. Use 120–3600 only to extend long work. On timeout check what changed before retrying. Printed text over 14,000 characters is cut in the middle, so print what you need.
 
 print(...); sleep(seconds); apps("word") finds installed apps as "Name = package"; guideInfo(name) returns {revision,source,about}. Read guide(name) once per revision or guide(name, {section:"Docs"}) for one heading.
 When capabilities().scratch, scratch.put(key, json), scratch.get(key), scratch.keys(), scratch.remove(key) keep plain JSON checkpoints on this branch across runs and check-ins. Missing gives undefined. Local only. Keep secrets out. Up to 64 keys, 128 KiB each, 512 KiB live, 4 MiB history.

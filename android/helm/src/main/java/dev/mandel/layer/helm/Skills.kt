@@ -8,7 +8,14 @@ import java.io.File
 
 enum class SkillSource { LEARNED, BUILT_IN, CUSTOMIZED }
 
-data class SkillDetail(val name: String, val text: String, val original: String?, val source: SkillSource, val revision: String)
+data class SkillDetail(
+    val name: String,
+    val text: String,
+    val original: String?,
+    val source: SkillSource,
+    val revision: String,
+    val agentEditable: Boolean = false,
+)
 
 internal data class SkillVersion(val text: String?, val at: Long) {
     val key get() = "$at:" + (text?.let(Sync::hash) ?: "deleted")
@@ -107,7 +114,8 @@ class Skills internal constructor(
             asset == null -> SkillSource.LEARNED
             else -> SkillSource.CUSTOMIZED
         }
-        return SkillDetail(n, text, asset, source, "${value?.at}:${Sync.hash(text)}:$source")
+        val agentEditable = asset == null && local[n]?.owner == false
+        return SkillDetail(n, text, asset, source, "${value?.at}:${Sync.hash(text)}:$source:$agentEditable", agentEditable)
     }
 
     @Synchronized fun all() = (built.keys + local.keys).sorted().mapNotNull { name ->
@@ -155,11 +163,12 @@ class Skills internal constructor(
         return old
     }
 
-    @Synchronized fun save(originalName: String?, name: String, text: String, expectedRevision: String?): String {
+    @Synchronized fun save(originalName: String?, name: String, text: String, expectedRevision: String?, allowAgentUpdate: Boolean = false): String {
         val old = originalName?.let { checked(it, expectedRevision) }
         val slug = clean(name)
         problem(name, text, old?.name, all().map { it.name })?.let { error(it) }
-        val edits = mutableMapOf(slug to edit(slug, body(text), owner = true))
+        val ownerLocked = slug in built || !allowAgentUpdate
+        val edits = mutableMapOf(slug to edit(slug, body(text), owner = ownerLocked))
         if (old != null && old.name != slug) {
             require(old.source == SkillSource.LEARNED) { "Built-in names are fixed" }
             edits[old.name] = edit(old.name, null, owner = true)

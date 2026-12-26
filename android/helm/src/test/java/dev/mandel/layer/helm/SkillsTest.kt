@@ -221,4 +221,23 @@ class SkillsTest {
         assertNull(skills.read("empty"))
         assertNull(skills.read("too-big"))
     }
+
+    @Test fun ownerCanOptInToAllowHelmToUpdateLearnedSkill() {
+        skills.save(null, "models", "Initial model guide", null, allowAgentUpdate = true)
+        assertTrue(open().detail("models")!!.agentEditable)
+        skills.learn("models", "Refreshed AA scores")
+        assertEquals("Refreshed AA scores\n", open().read("models"))
+        assertTrue(open().detail("models")!!.agentEditable)
+
+        val rev = skills.detail("models")!!.revision
+        skills.save("models", "models", "Locked again", rev, allowAgentUpdate = false)
+        assertFalse(open().detail("models")!!.agentEditable)
+        rejected { skills.learn("models", "cannot overwrite") }
+        assertEquals("Locked again\n", open().read("models"))
+
+        val builtRev = skills.detail("web")!!.revision
+        skills.save("web", "web", "Custom built-in", builtRev, allowAgentUpdate = true)
+        assertFalse(open().detail("web")!!.agentEditable)
+        rejected { skills.learn("web", "cannot overwrite built-in") }
+    }
 }

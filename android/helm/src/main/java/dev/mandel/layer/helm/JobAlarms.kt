@@ -344,9 +344,19 @@ internal class JobAlarms(private val app: Context) {
         }
         val raw = args.optJSONObject("spec")?.let { JSONObject(it.toString()) }
         val id = (raw ?: args).optString("id").ifBlank { null }
+        fun resolveModelField(obj: JSONObject) {
+            val v = obj.opt("model")
+            if (v is String) {
+                val m = app.agent.resolveModel(v)
+                obj.put("model", JSONObject().put("label", m.label).put("accountId", m.accountId).put("modelId", m.modelId))
+            }
+        }
         raw?.let {
             it.only("id", "name", "when", "trigger", "bindings", "threadMode", "lateSeconds", "ask", "js", "model", "memory", "off")
             it.remove("id")
+            resolveModelField(it)
+            it.optJSONObject("ask")?.let(::resolveModelField)
+            it.optJSONObject("js")?.let(::resolveModelField)
             if (it.has("bindings")) {
                 // Initializing the store also sweeps unreferenced pins.
                 val pins = db.run { app.agent.pin(it.getJSONArray("bindings"), source) }
@@ -357,20 +367,21 @@ internal class JobAlarms(private val app: Context) {
                     t.put("notification", NotificationFilter.parse(t.getJSONObject("notification"), ::resolve).json())
             }
         }
+        val allRoutines = scheduled == null && Tools.Group.MEMORY !in off
         fun summary(p: Plan) =
             JSONObject()
                 .put("id", p.id)
                 .put("name", p.spec.name)
                 .put("state", p.state.name)
                 .put("next", if (p.active && p.next > 0) localTime(p.next) else null)
-        if (action == "list") return JSONArray(db.plans().filter { it.source == source && it.spec.waitHop == 0 }.map(::summary)).toString()
+        if (action == "list") return JSONArray(db.plans().filter { it.spec.waitHop == 0 && (allRoutines || it.source == source) }.map(::summary)).toString()
         if (action == "get") {
-            val p = db.get(requireNotNull(id))?.takeIf { it.source == source && it.spec.waitHop == 0 } ?: error("No such job in this chat")
+            val p = db.get(requireNotNull(id))?.takeIf { it.spec.waitHop == 0 && (allRoutines || it.source == source) } ?: error("No such job")
             val last = db.history(id).firstOrNull()
             return summary(p).put("spec", JSONObject(p.spec.json)).put("last", last?.result?.kind?.name).toString()
         }
         require(action == "add" || id != null) { "Job id required" }
-        val proposed = db.propose(source, action, id, raw?.let { JobSpec.parse(it, off, model) }, clock())
+        val proposed = db.propose(source, action, id, raw?.let { JobSpec.parse(it, off, model) }, clock(), allowAnySource = allRoutines)
         return pending(proposed)
     }
 

@@ -23,6 +23,7 @@ import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -145,8 +146,8 @@ internal fun SkillDetailScreen(initial: String, gutter: Dp, modifier: Modifier, 
     val data = library ?: return
     val detail = data.detail?.takeIf { it.name == name }
     if (editing) {
-        SkillEditor(detail, data.skills.map { it.name }, gutter, pane, busy, { if (name == null) onBack() else editing = false }) { from, title, text, rev ->
-            change { agent.saveSkill(from, title, text, rev) }
+        SkillEditor(detail, data.skills.map { it.name }, gutter, pane, busy, { if (name == null) onBack() else editing = false }) { from, title, text, rev, allowAgent ->
+            change { agent.saveSkill(from, title, text, rev, allowAgent) }
         }
         return
     }
@@ -210,8 +211,8 @@ internal fun Knows(gutter: Dp, modifier: Modifier, onBack: () -> Unit) {
     val data = library ?: return
     val detail = data.detail?.takeIf { it.name == name }
     if (editing) {
-        SkillEditor(detail, data.skills.map { it.name }, gutter, pane, busy, { editing = false }) { from, title, text, rev ->
-            change { agent.saveSkill(from, title, text, rev) }
+        SkillEditor(detail, data.skills.map { it.name }, gutter, pane, busy, { editing = false }) { from, title, text, rev, allowAgent ->
+            change { agent.saveSkill(from, title, text, rev, allowAgent) }
         }
         return
     }
@@ -303,6 +304,14 @@ private fun SkillReader(
             val action = if (custom) "Reset to built-in" else "Delete"
             item {
                 Badge(if (original) SkillSource.BUILT_IN else skill.source)
+                if (skill.agentEditable) {
+                    Text(
+                        "Helm and routines can update this guide",
+                        Modifier.padding(top = 6.dp),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
                 if (custom) TextButton({ original = !original }) { Text(if (original) "View customized" else "View original") }
                 SelectionContainer {
                     Text(if (original) skill.original.orEmpty() else skill.text, Modifier.padding(vertical = 16.dp),
@@ -327,20 +336,23 @@ private fun SkillReader(
 @Composable
 private fun SkillEditor(
     item: SkillDetail?, names: List<String>, gutter: Dp, modifier: Modifier, busy: Boolean,
-    back: () -> Unit, save: (String?, String, String, String?) -> Unit,
+    back: () -> Unit, save: (String?, String, String, String?, Boolean) -> Unit,
 ) {
     // Freeze the base independently of sync updates, including across Activity recreation.
     val base by rememberSaveable { mutableStateOf(item?.name) }
     val revision by rememberSaveable { mutableStateOf(item?.revision) }
     val original by rememberSaveable { mutableStateOf(item?.text?.removeSuffix("\n").orEmpty()) }
     val locked by rememberSaveable { mutableStateOf(item?.original != null) }
+    val initialEditable by rememberSaveable { mutableStateOf(item?.agentEditable ?: false) }
     var fork by rememberSaveable { mutableStateOf(false) }
     var name by rememberSaveable { mutableStateOf(base.orEmpty()) }
     var body by rememberSaveable(stateSaver = TextFieldValue.Saver) { mutableStateOf(TextFieldValue(original)) }
+    var allowAgent by rememberSaveable { mutableStateOf(initialEditable) }
     var discard by rememberSaveable { mutableStateOf(false) }
     val from = base.takeUnless { fork }
     val stale = from != null && revision != item?.revision
-    val dirty = body.text != original || name != base.orEmpty()
+    val canAgentUpdate = !(locked && !fork)
+    val dirty = body.text != original || name != base.orEmpty() || (canAgentUpdate && allowAgent != initialEditable)
     val problem = Skills.problem(name, body.text, from, names)
     fun leave() { if (!busy) { if (dirty) discard = true else back() } }
     BackHandler { leave() }
@@ -350,7 +362,7 @@ private fun SkillEditor(
     Column(modifier) {
         LayerTopBar(if (from == null) "New skill" else "Edit skill", gutter, height = 56.dp,
             leadingIcon = LayerIcons.Back, leadingDescription = "Back", onLeadingClick = ::leave, trailing = {
-                FilledTonalButton({ save(from, name, body.text, revision.takeUnless { fork }) },
+                FilledTonalButton({ save(from, name, body.text, revision.takeUnless { fork }, canAgentUpdate && allowAgent) },
                     enabled = dirty && problem == null && !busy && !stale) { Text("Save") }
             })
         Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(horizontal = gutter, vertical = 12.dp),
@@ -362,6 +374,23 @@ private fun SkillEditor(
                 supportingText = { Text(Skills.clean(name).ifEmpty { "Use a short, descriptive name" }) })
             if (from != null) TextButton({ fork = true; name = "" }) { Text("Save as new") }
             if (problem != null && (dirty || from != null)) Text(problem, color = MaterialTheme.colorScheme.error)
+            if (canAgentUpdate) {
+                Row(
+                    Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable(enabled = !busy) { allowAgent = !allowAgent },
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Allow Helm to update", style = MaterialTheme.typography.bodyLarge)
+                        Text(
+                            "Lets Helm and routines refresh this guide with learn()",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Switch(checked = allowAgent, onCheckedChange = { allowAgent = it }, enabled = !busy)
+                }
+            }
             OutlinedTextField(body, { body = it }, Modifier.fillMaxWidth(), label = { Text("Guide") }, minLines = 8,
                 enabled = !busy, textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
                 supportingText = { Text("${body.text.length} / ${Skills.MAX}") })
