@@ -40,11 +40,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.drawWithContent
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalAccessibilityManager
@@ -116,7 +111,7 @@ internal fun waitingRoom(pane: Dp): Dp = (ROW * ((pane / 3 / ROW - 0.5f).roundTo
 
 private val ROW = 48.dp
 /** Narrower than this for its text size, and with room for it, a list has when each is read on a line of its own. */
-private val TIGHT = 180.dp
+private val TIGHT = 280.dp
 private const val UNDO_MS = 6_000L
 
 private data class Removed(val ask: Ask, val at: Int)
@@ -169,7 +164,7 @@ internal fun Waiting(chatId: String, asks: List<Ask>, room: Dp, gutter: Dp, away
         val tight = maxWidth / density.fontScale < TIGHT && room > ROW * 2
         Column {
             HorizontalDivider(Modifier.padding(horizontal = gutter), color = MaterialTheme.colorScheme.outlineVariant)
-            Column(Modifier.heightIn(max = height).fadedEdges(scroll, MaterialTheme.colorScheme.surface).verticalScroll(scroll, enabled = from < 0)) {
+            Column(Modifier.heightIn(max = height).verticalScroll(scroll, enabled = from < 0)) {
                 shown.forEachIndexed { i, a ->
                     if (removed?.at == i) RemovedRow(gutter, ::undo)
                     key(a.id) {
@@ -201,14 +196,6 @@ internal fun Waiting(chatId: String, asks: List<Ask>, room: Dp, gutter: Dp, away
             }
         }
     }
-}
-
-/** Rows cut by an edge fade out there, so that they don't run into the words beyond it. */
-private fun Modifier.fadedEdges(scroll: ScrollState, into: Color) = drawWithContent {
-    drawContent()
-    val h = 20.dp.toPx()
-    if (scroll.canScrollBackward) drawRect(Brush.verticalGradient(listOf(into, into.copy(alpha = 0f)), 0f, h), size = Size(size.width, h))
-    if (scroll.canScrollForward) drawRect(Brush.verticalGradient(listOf(into.copy(alpha = 0f), into), size.height - h, size.height), Offset(0f, size.height - h), Size(size.width, h))
 }
 
 /** Scrolls no further than it takes to show all of row [i]. */
@@ -268,15 +255,15 @@ private fun WaitingRow(
             val whenRead = @Composable {
                 if (a.files.isNotEmpty()) {
                     Icon(painterResource(if (a.files.all { it.pictures > 0 }) LayerIcons.Image else R.drawable.ic_helm_file), "Files", Modifier.size(18.dp), tint = scheme.onSurfaceVariant)
-                    Text("${a.files.size}", Modifier.padding(start = 2.dp, end = 8.dp), style = MaterialTheme.typography.labelLarge, color = scheme.onSurfaceVariant)
+                    Text("${a.files.size}", Modifier.padding(start = 4.dp, end = 8.dp), style = MaterialTheme.typography.labelMedium.tabular, color = scheme.onSurfaceVariant)
                 }
                 Text(a.how.queueLabel(away), style = MaterialTheme.typography.labelLarge, color = scheme.onSurfaceVariant, maxLines = 1)
                 Icon(painterResource(R.drawable.ic_helm_down), null, Modifier.padding(start = 4.dp).size(18.dp), tint = scheme.onSurfaceVariant)
                 DropdownMenu(menu, { menu = false }, properties = OVER_KEYBOARD) {
                     for (h in HOWS) HowItem(h, h.choice, h == a.how) { menu = false; if (h != a.how) onHow(h) }
                     HorizontalDivider(color = scheme.outlineVariant)
-                    DropdownMenuItem(text = { Text("Remove") }, onClick = { menu = false; onRemove() })
                     DropdownMenuItem(text = { Text("Edit") }, onClick = { menu = false; onEdit() })
+                    DropdownMenuItem(text = { Text("Remove", color = scheme.error) }, onClick = { menu = false; onRemove() })
                 }
             }
             if (tight) Column(Modifier.weight(1f).padding(vertical = 4.dp)) {

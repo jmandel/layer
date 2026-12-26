@@ -5,7 +5,6 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -26,16 +25,15 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
-import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.dp
 import dev.mandel.layer.design.LayerIcons
+import dev.mandel.layer.design.TileShape
 import dev.mandel.layer.helm.CompactionSummary.Kind
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.util.Locale
 import kotlin.math.roundToInt
 
-private val TextStyle.tabular get() = copy(fontFeatureSettings = "tnum")
 private fun count(n: Int) = String.format(Locale.US, "%,d", n)
 private fun short(n: Int) = when {
     n >= 1_000_000 -> String.format(Locale.US, "%.1f", n / 1_000_000.0).removeSuffix(".0") + "M"
@@ -140,14 +138,12 @@ internal fun CompactionCard(summary: CompactionSummary?, carry: String?, fallbac
     val type = MaterialTheme.typography
     val accent = if (summary?.kind == Kind.AutoTrimmed || summary?.kind == Kind.Nudge) scheme.tertiary else scheme.primary
     val windowTokens = summary?.windowTokens ?: fallbackWindowTokens?.takeIf { it > 0 }
-    Surface(Modifier.fillMaxWidth().padding(bottom = 8.dp), shape = RoundedCornerShape(16.dp), color = scheme.surfaceContainer) {
-        Column(Modifier.padding(horizontal = 16.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    Surface(Modifier.fillMaxWidth().padding(bottom = 8.dp), shape = TileShape, color = scheme.surfaceContainer) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             if (summary != null) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Icon(painterResource(R.drawable.ic_helm_compact), null, Modifier.size(20.dp), tint = accent)
-                    Surface(shape = RoundedCornerShape(50), color = scheme.surfaceContainerHighest) {
-                        Text(summary.kind.label, Modifier.padding(horizontal = 12.dp, vertical = 4.dp), style = type.labelLarge)
-                    }
+                    StatusBadge(summary.kind.label)
                 }
                 if (summary.nudge != null) {
                     val threshold = summary.threshold
@@ -255,10 +251,10 @@ internal fun WindowBar(
 
     Column(
         Modifier.fillMaxWidth().semantics(mergeDescendants = true) { contentDescription = description },
-        verticalArrangement = Arrangement.spacedBy(6.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         if (wasTokens != null) {
-            Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     val pct = windowTokens?.let { " · ${percentOf(wasTokens, it)}" }.orEmpty()
                     Text("Before", style = type.labelMedium, color = scheme.onSurfaceVariant)
@@ -272,7 +268,7 @@ internal fun WindowBar(
             }
         }
         if (nowTokens != null) {
-            Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     val pct = windowTokens?.let { " · ${percentOf(nowTokens, it)}" }.orEmpty()
                     Text(nowLabel, style = type.labelMedium, color = scheme.onSurface)
@@ -315,7 +311,7 @@ private fun Breakdown(summary: CompactionSummary) {
         Text(if (outputs.size == 1) "1 tool output trimmed" else "${outputs.size} tool outputs trimmed", style = type.labelLarge.tabular)
     }
     for (span in spans) {
-        Surface(Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp), color = scheme.surface) {
+        Surface(Modifier.fillMaxWidth(), shape = TileShape, color = scheme.surface) {
             Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 val range = when (span.count) {
                     null -> ""

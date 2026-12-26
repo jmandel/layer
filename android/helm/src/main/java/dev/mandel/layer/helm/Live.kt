@@ -16,7 +16,6 @@ import androidx.compose.animation.core.animateIntAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.ui.semantics.Role
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.Orientation
@@ -28,14 +27,12 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.navigationBars
@@ -99,6 +96,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import dev.mandel.layer.design.BusyLine
+import dev.mandel.layer.design.SearchShape
 import dev.mandel.layer.design.LayerIconButton
 import dev.mandel.layer.design.LayerIcons
 import java.util.concurrent.Executors
@@ -239,9 +238,12 @@ private fun SemanticControls(screen: Int, modifier: Modifier, interact: () -> Un
                 if (!busy) { busy = true; problem = null; refresh++ }
             })
         }
-        if (busy) LinearProgressIndicator(Modifier.fillMaxWidth().height(2.dp)) else Spacer(Modifier.height(2.dp))
-        problem?.let { Text(it, style = MaterialTheme.typography.bodyMedium) }
-        if (!busy && controls.isEmpty() && problem == null) Text("No controls available. Open on phone to continue.")
+        BusyLine(busy)
+        problem?.let { Text(it, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.error) }
+        if (!busy && controls.isEmpty() && problem == null) Text(
+            "No controls available. Open on phone to continue.",
+            style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
         LazyColumn(Modifier.weight(1f)) {
             items(controls.size) { index ->
                 val item = controls[index]
@@ -322,7 +324,7 @@ fun FieldBox(screen: Int, use: MutableLongState, modifier: Modifier = Modifier, 
             if (changed) put(v.text, false)
         },
         modifier.fillMaxWidth().focusRequester(focus), singleLine = true, placeholder = { Text("Type here") },
-        shape = RoundedCornerShape(28.dp), keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go), keyboardActions = KeyboardActions(onAny = { put(t.text, true); text = null }),
+        shape = SearchShape, keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go), keyboardActions = KeyboardActions(onAny = { put(t.text, true); text = null }),
         colors = colors.copy(focusedIndicatorColor = Color.Transparent, unfocusedIndicatorColor = Color.Transparent),
     )
 }

@@ -35,7 +35,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
@@ -295,7 +294,7 @@ class AssistActivity : HelmActivity() {
                     app = runCatching { packageManager.getApplicationLabel(packageManager.getApplicationInfo(pkg, 0)).toString() }.getOrNull()
                 }
                 Box(
-                    Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.32f))
+                    Modifier.fillMaxSize().background(MaterialTheme.colorScheme.scrim.copy(alpha = 0.32f))
                         .clickable(remember { MutableInteractionSource() }, null, onClick = ::finish),
                     contentAlignment = Alignment.BottomCenter,
                 ) {
@@ -303,10 +302,10 @@ class AssistActivity : HelmActivity() {
                         Modifier.widthIn(max = 600.dp).fillMaxWidth().clickable(remember { MutableInteractionSource() }, null) {},
                         shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp), color = MaterialTheme.colorScheme.surfaceContainerLow,
                     ) {
-                        Column(Modifier.navigationBarsPadding().imePadding().padding(16.dp)) {
+                        Column(Modifier.navigationBarsPadding().imePadding().padding(horizontal = 24.dp, vertical = 16.dp)) {
                             Text(
                                 app?.let { "Can see: $it" } ?: "Helm", style = MaterialTheme.typography.labelLarge,
-                                color = MaterialTheme.colorScheme.primary, modifier = Modifier.padding(start = 4.dp, bottom = 12.dp),
+                                color = MaterialTheme.colorScheme.tertiary, modifier = Modifier.padding(bottom = 12.dp),
                             )
                             Composer(host, Drafts.SHEET, "What do you want done?", listenAtOnce = true) { d, _ ->
                                 lifecycleScope.launch {

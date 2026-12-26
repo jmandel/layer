@@ -180,8 +180,8 @@ fun Viewer(viewing: Viewing, onClosed: () -> Unit) {
         ) {
             if (viewing.shots.size > 1) Text(
                 "${pages.currentPage + 1} of ${viewing.shots.size}",
-                Modifier.padding(start = 8.dp).semantics { liveRegion = LiveRegionMode.Polite }.clip(CircleShape).background(PILL).padding(horizontal = 12.dp, vertical = 6.dp),
-                style = MaterialTheme.typography.labelLarge, color = Color.White,
+                Modifier.padding(start = 8.dp).semantics { liveRegion = LiveRegionMode.Polite }.clip(CircleShape).background(PILL).padding(horizontal = 12.dp, vertical = 4.dp),
+                style = MaterialTheme.typography.labelLarge.tabular, color = Color.White,
             ) else Spacer(Modifier)
             Box(Modifier.size(48.dp).clip(CircleShape).clickable(role = Role.Button, onClick = ::close).padding(6.dp).background(PILL, CircleShape), Alignment.Center) {
                 Icon(painterResource(LayerIcons.Close), "Close", Modifier.size(20.dp), tint = Color.White)

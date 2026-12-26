@@ -25,7 +25,9 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import dev.mandel.layer.design.TileShape
 import dev.mandel.layer.design.LayerIcons
 import dev.mandel.layer.design.LayerIconButton
 import kotlinx.coroutines.delay
@@ -57,13 +59,13 @@ internal fun QuestionCard(form: QuestionForm, dismiss: () -> Unit) {
     val q = form.items.getOrNull(page)
     val scheme = MaterialTheme.colorScheme
     val type = MaterialTheme.typography
-    Surface(Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.large, color = scheme.surfaceContainer) {
+    Surface(Modifier.fillMaxWidth(), shape = TileShape, color = scheme.surfaceContainer) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             val heading = remember { FocusRequester() }
             val position = "${page + 1} of ${form.items.size}"
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f).focusRequester(heading).focusable().semantics(mergeDescendants = true) { heading() }) {
-                    if (q != null && form.items.size > 1) Text(position, Modifier.semantics { contentDescription = "Question $position" }, style = type.labelMedium)
+                    if (q != null && form.items.size > 1) Text(position, Modifier.semantics { contentDescription = "Question $position" }, style = type.labelMedium.tabular, color = scheme.onSurfaceVariant)
                     Text(q?.question ?: "Review answers", style = type.titleMedium)
                 }
                 LayerIconButton(LayerIcons.Close, "Dismiss", onClick = dismiss)
@@ -76,10 +78,10 @@ internal fun QuestionCard(form: QuestionForm, dismiss: () -> Unit) {
             }
             if (q == null) {
                 form.items.forEachIndexed { i, item ->
-                    Column(Modifier.fillMaxWidth().heightIn(min = 48.dp).clip(MaterialTheme.shapes.medium)
+                    Column(Modifier.fillMaxWidth().heightIn(min = 48.dp).clip(TileShape)
                         .clickable(onClickLabel = "Edit answer") { form.go(i) }.padding(vertical = 8.dp)) {
                         Text(item.question, style = type.titleSmall)
-                        Text(item.answer(draft.answers[i]) ?: "Choose an answer", style = type.bodyMedium)
+                        Text(item.answer(draft.answers[i]) ?: "Choose an answer", style = type.bodyMedium, color = scheme.onSurfaceVariant)
                     }
                 }
                 if (draft.answers.all { it.skipped }) Text("Choose at least one answer, dismiss or reply below.", style = type.bodyMedium)
@@ -87,7 +89,7 @@ internal fun QuestionCard(form: QuestionForm, dismiss: () -> Unit) {
                 val answer = draft.answers[page]
                 val other = q.options.size
                 var focusOther by remember { mutableStateOf(false) }
-                if (q.multiSelect) Text("Choose all that apply", style = type.bodyMedium)
+                if (q.multiSelect) Text("Choose all that apply", style = type.bodyMedium, color = scheme.onSurfaceVariant)
                 Column(if (q.multiSelect) Modifier else Modifier.selectableGroup(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     (q.options + Option("Other…")).forEachIndexed { i, option ->
                         val selected = i in answer.selected
@@ -114,7 +116,7 @@ private fun OptionRow(option: Option, multi: Boolean, selected: Boolean, toggle:
     val type = MaterialTheme.typography
     val input = if (multi) Modifier.toggleable(selected, role = Role.Checkbox) { toggle() }
         else Modifier.selectable(selected, role = Role.RadioButton, onClick = toggle)
-    Surface(shape = MaterialTheme.shapes.medium,
+    Surface(shape = TileShape,
         color = if (selected) scheme.secondaryContainer else scheme.surface,
         contentColor = if (selected) scheme.onSecondaryContainer else scheme.onSurface) {
         Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).then(input).padding(12.dp),
@@ -166,13 +168,13 @@ private fun OtherField(form: QuestionForm, answer: Selection, focus: Boolean, fo
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-internal fun QuestionActions(form: QuestionForm, visible: Boolean, returnToCard: () -> Unit, send: () -> Unit) {
+internal fun QuestionActions(form: QuestionForm, visible: Boolean, gutter: Dp, returnToCard: () -> Unit, send: () -> Unit) {
     val draft = form.draft
     val page = draft.page
     val count = form.items.size
     val target = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)
     LaunchedEffect(form.undo) { if (form.undo) { delay(5000); form.undo = false } }
-    FlowRow(Modifier.fillMaxWidth().padding(horizontal = 8.dp), horizontalArrangement = Arrangement.SpaceBetween) {
+    FlowRow(Modifier.fillMaxWidth().padding(start = gutter - 12.dp, end = gutter), horizontalArrangement = Arrangement.SpaceBetween) {
         when {
             draft.dismissed -> {
                 fun reopen() { form.undo = false; form.go(page); returnToCard() }

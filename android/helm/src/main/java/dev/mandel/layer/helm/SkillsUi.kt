@@ -2,6 +2,7 @@ package dev.mandel.layer.helm
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -22,7 +23,6 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -40,6 +40,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.Dp
@@ -58,6 +59,8 @@ internal data class SkillLibrary(
     val notes: List<String>, val skills: List<Skills.Skill>, val conflicts: List<SkillConflict>, val detail: SkillDetail? = null,
 )
 
+private fun skillTitle(name: String) = name.replace('-', ' ').replaceFirstChar { it.uppercase() }
+
 internal fun androidx.compose.foundation.lazy.LazyListScope.skillsListItems(
     data: SkillLibrary, query: String, onSelect: (String) -> Unit,
     onForgetNote: (String) -> Unit, onResolveConflict: (SkillConflict, Boolean) -> Unit,
@@ -73,7 +76,7 @@ internal fun androidx.compose.foundation.lazy.LazyListScope.skillsListItems(
         item("skills-about") { SectionTitle("About you", Modifier.padding(top = 12.dp)) }
         items(data.notes, key = { "note:$it" }) { note ->
             Row(Modifier.fillMaxWidth().heightIn(min = 56.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text(note, Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge)
+                Text(note, Modifier.weight(1f).padding(vertical = 8.dp), style = MaterialTheme.typography.bodyLarge)
                 LayerIconButton(LayerIcons.Trash, "Forget", onClick = { onForgetNote(note) })
             }
         }
@@ -81,7 +84,7 @@ internal fun androidx.compose.foundation.lazy.LazyListScope.skillsListItems(
     if (rows.isEmpty()) {
         item("skills-empty") {
             Text(
-                "No matching skills",
+                if (term.isEmpty()) "No skills yet" else "No matching skills",
                 Modifier.fillMaxWidth().padding(vertical = 24.dp),
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -96,7 +99,7 @@ internal fun androidx.compose.foundation.lazy.LazyListScope.skillsListItems(
         items(group, key = { "skill:${it.name}" }) { skill ->
             Column(Modifier.fillMaxWidth().clickable { onSelect(skill.name) }.padding(vertical = 12.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(skill.name.replace('-', ' ').replaceFirstChar { it.uppercase() }, style = MaterialTheme.typography.titleMedium)
+                    Text(skillTitle(skill.name), Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge)
                     if (skill.source == SkillSource.CUSTOMIZED) Badge(skill.source)
                 }
                 Text(skill.about, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -238,7 +241,7 @@ internal fun Knows(gutter: Dp, modifier: Modifier, onBack: () -> Unit) {
     ScrollAwayScaffold(state, pane, pinned = focused || term.isNotEmpty(), header = {
         LayerTopBar("What Helm knows", gutter, height = 56.dp, leadingIcon = LayerIcons.Back,
             leadingDescription = "Back", onLeadingClick = back, trailing = {
-                TextButton({ editing = true }) { Text("New skill") }
+                LayerIconButton(LayerIcons.Add, "New skill", onClick = { editing = true })
             })
     }) { top ->
         LazyColumn(Modifier.fillMaxSize(), state, contentPadding = PaddingValues(gutter, top + 8.dp, gutter, 24.dp)) {
@@ -255,19 +258,17 @@ internal fun Knows(gutter: Dp, modifier: Modifier, onBack: () -> Unit) {
 
 @Composable
 private fun Badge(source: SkillSource) {
-    Surface(shape = MaterialTheme.shapes.small, color = MaterialTheme.colorScheme.surfaceContainerHigh) {
-        Text(when (source) {
-            SkillSource.BUILT_IN -> "Built in"
-            SkillSource.CUSTOMIZED -> "Customized"
-            SkillSource.LEARNED -> "Learned"
-        }, Modifier.padding(horizontal = 8.dp, vertical = 4.dp), style = MaterialTheme.typography.labelMedium)
-    }
+    StatusBadge(when (source) {
+        SkillSource.BUILT_IN -> "Built in"
+        SkillSource.CUSTOMIZED -> "Customized"
+        SkillSource.LEARNED -> "Learned"
+    })
 }
 
 @Composable
 private fun ConflictRow(conflict: SkillConflict, resolve: (Boolean) -> Unit) {
     var review by remember(conflict) { mutableStateOf(false) }
-    TextButton({ review = true }) { Text("Review sync conflict · " + conflict.name) }
+    InlineAction("Review sync conflict · " + skillTitle(conflict.name)) { review = true }
     if (review) AlertDialog(onDismissRequest = { review = false }, title = { Text("Choose a version") },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState())) {
@@ -290,7 +291,7 @@ private fun SkillReader(
     var original by rememberSaveable { mutableStateOf(false) }
     var confirm by rememberSaveable { mutableStateOf<String?>(null) }
     ScrollAwayScaffold(state, modifier, header = {
-        LayerTopBar(skill?.name ?: "Skill", gutter, height = 56.dp, leadingIcon = LayerIcons.Back,
+        LayerTopBar(skill?.name?.let(::skillTitle) ?: "Skill", gutter, height = 56.dp, leadingIcon = LayerIcons.Back,
             leadingDescription = "Back", onLeadingClick = back, trailing = {
                 if (skill != null && !original) TextButton(edit) { Text("Edit") }
             })
@@ -307,25 +308,25 @@ private fun SkillReader(
                 if (skill.agentEditable) {
                     Text(
                         "Helm and routines can update this guide",
-                        Modifier.padding(top = 6.dp),
+                        Modifier.padding(top = 8.dp),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
-                if (custom) TextButton({ original = !original }) { Text(if (original) "View customized" else "View original") }
+                if (custom) InlineAction(if (original) "View customized" else "View original") { original = !original }
                 SelectionContainer {
                     Text(if (original) skill.original.orEmpty() else skill.text, Modifier.padding(vertical = 16.dp),
                         style = MaterialTheme.typography.bodyMedium, fontFamily = FontFamily.Monospace)
                 }
-                if (skill.source == SkillSource.LEARNED) TextButton(edit) { Text("Rename") }
-                if (skill.source != SkillSource.BUILT_IN) TextButton({ confirm = skill.revision }) {
-                    Text(action, color = MaterialTheme.colorScheme.error)
+                if (skill.source == SkillSource.LEARNED) InlineAction("Rename", onClick = edit)
+                if (skill.source != SkillSource.BUILT_IN) InlineAction(action, destructive = true) {
+                    confirm = skill.revision
                 }
                 if (confirm == skill.revision) AlertDialog(
                     onDismissRequest = { confirm = null }, title = { Text("$action?") },
                     text = { Text(if (custom) "Removes your changes on synced devices and restores the original guide."
-                        else "Removes ${skill.name} from your synced devices.") },
-                    confirmButton = { TextButton({ confirm = null; remove(skill) }) { Text(action) } },
+                        else "Removes ${skillTitle(skill.name)} from your synced devices.") },
+                    confirmButton = { TextButton({ confirm = null; remove(skill) }) { Text(action, color = MaterialTheme.colorScheme.error) } },
                     dismissButton = { TextButton({ confirm = null }) { Text("Cancel") } },
                 )
             }
@@ -357,7 +358,7 @@ private fun SkillEditor(
     fun leave() { if (!busy) { if (dirty) discard = true else back() } }
     BackHandler { leave() }
     if (discard) AlertDialog(onDismissRequest = { discard = false }, title = { Text("Discard changes?") },
-        confirmButton = { TextButton(back) { Text("Discard") } },
+        confirmButton = { TextButton(back) { Text("Discard", color = MaterialTheme.colorScheme.error) } },
         dismissButton = { TextButton({ discard = false }) { Text("Keep editing") } })
     Column(modifier) {
         LayerTopBar(if (from == null) "New skill" else "Edit skill", gutter, height = 56.dp,
@@ -372,28 +373,28 @@ private fun SkillEditor(
             OutlinedTextField(name, { name = it }, Modifier.fillMaxWidth(), label = { Text("Name") },
                 readOnly = locked && !fork, singleLine = true, enabled = !busy,
                 supportingText = { Text(Skills.clean(name).ifEmpty { "Use a short, descriptive name" }) })
-            if (from != null) TextButton({ fork = true; name = "" }) { Text("Save as new") }
+            if (from != null) InlineAction("Save as new") { fork = true; name = "" }
             if (problem != null && (dirty || from != null)) Text(problem, color = MaterialTheme.colorScheme.error)
             if (canAgentUpdate) {
                 Row(
-                    Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable(enabled = !busy) { allowAgent = !allowAgent },
+                    Modifier.fillMaxWidth().heightIn(min = 48.dp).toggleable(allowAgent, enabled = !busy, role = Role.Switch) { allowAgent = it },
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     Column(Modifier.weight(1f)) {
                         Text("Allow Helm to update", style = MaterialTheme.typography.bodyLarge)
                         Text(
-                            "Lets Helm and routines refresh this guide with learn()",
+                            "Helm and routines can edit this guide",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
-                    Switch(checked = allowAgent, onCheckedChange = { allowAgent = it }, enabled = !busy)
+                    Switch(checked = allowAgent, onCheckedChange = null, enabled = !busy)
                 }
             }
             OutlinedTextField(body, { body = it }, Modifier.fillMaxWidth(), label = { Text("Guide") }, minLines = 8,
                 enabled = !busy, textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
-                supportingText = { Text("${body.text.length} / ${Skills.MAX}") })
+                supportingText = { Text("${body.text.length} / ${Skills.MAX}", style = MaterialTheme.typography.bodySmall.tabular) })
             Text(Skills.first(body.text).ifEmpty { "The first line tells Helm when to use this guide." },
                 style = MaterialTheme.typography.bodyMedium)
         }

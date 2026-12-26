@@ -10,7 +10,9 @@ import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -23,7 +25,12 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
@@ -38,7 +45,9 @@ import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -47,7 +56,9 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import dev.mandel.layer.client.LayerClient
 import dev.mandel.layer.client.notifications.LayerNotifications.Scope
+import dev.mandel.layer.design.LayerIconButton
 import dev.mandel.layer.design.LayerIcons
+import dev.mandel.layer.design.TileShape
 import dev.mandel.layer.design.LayerTopBar
 import dev.mandel.layer.design.ScrollAwayScaffold
 import dev.mandel.layer.design.SectionTitle
@@ -73,26 +84,63 @@ private fun AlarmAccess() {
 
 @Composable
 private fun Detail(text: String) {
-    Text(text, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    Text(text, style = MaterialTheme.typography.bodyMedium.tabular, color = MaterialTheme.colorScheme.onSurfaceVariant)
 }
 
 @Composable
-private fun Definition(spec: JobSpec, next: Long?, preview: Boolean = false) {
+private fun RoutineCard(modifier: Modifier = Modifier, content: @Composable ColumnScope.() -> Unit) {
+    Surface(modifier.fillMaxWidth(), shape = TileShape, color = MaterialTheme.colorScheme.surfaceContainer) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp), content = content)
+    }
+}
+
+private val JobState.label: String
+    get() = when (this) {
+        JobState.Admitting -> "Starting"
+        else -> name
+    }
+
+@Composable
+private fun Definition(spec: JobSpec, next: Long?, preview: Boolean = false, state: JobState? = null) {
     var expanded by rememberSaveable(spec) { mutableStateOf(false) }
-    Detail(spec.cadenceSummary + if (spec.requiresExactAlarm) " · up to ${spec.lateMs / 1000} s late" else if (spec.time != null) " · flexible" else "")
-    next?.let { Text("Next · " + localTime(it)) }
+    val cadence = spec.cadenceSummary
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        StatusBadge(cadence.substringBefore(" · "))
+        if (state != null && state != JobState.Active) StatusBadge(state.label)
+    }
+    val timing = when {
+        spec.requiresExactAlarm -> "Up to ${spec.lateMs / 1000} s late"
+        spec.time != null -> "Flexible"
+        else -> ""
+    }
+    val schedule = listOf(cadence.substringAfter(" · ", ""), timing).filter(String::isNotBlank)
+    if (schedule.isNotEmpty()) Detail(schedule.joinToString(" · "))
+    next?.let {
+        val timestamp = localTime(it)
+        Column(Modifier.semantics(mergeDescendants = true) {}) {
+            Detail("Next · " + timestamp.substringBefore(" · "))
+            Text(timestamp.substringAfter(" · "), style = MaterialTheme.typography.titleLarge.tabular)
+        }
+    }
     if (spec.waitHop > 0) Detail("Check-in ${spec.waitHop} of $MAX_WAIT_HOPS")
-    val tools = Tools.Group.entries.filter { it !in spec.off }.joinToString { it.label }.ifBlank { "No optional tools" }
-    Detail(tools)
-    val model = if (spec.triage) "Triage · " else if (spec.code != null) "Script · can ask " else "Ask "
-    val target = (spec.model.modelId ?: "Auto") + if (spec.model.onPhone) " on this phone" else " in the cloud"
-    Detail(
-        model +
-            target +
-            (spec.chatId?.let { " · chat $it" }
-                ?: if (spec.threadMode == ConversationMode.SHARED) " · shared routine chat" else " · new chat") +
-            (spec.maxSteps?.let { " · $it turns" } ?: ""))
-    if (expanded) spec.check?.let { CodeBox(it) }
+    val mode = when {
+        spec.triage -> "Triage"
+        spec.code != null -> "Script · can ask"
+        else -> "Ask"
+    }
+    val thread = when {
+        spec.chatId != null -> "Linked chat"
+        spec.threadMode == ConversationMode.SHARED -> "Shared routine chat"
+        else -> "New chat"
+    }
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        val model = spec.model.label.removeSuffix(" · On this phone")
+        val location = if (spec.model.onPhone) "on this phone" else "in the cloud"
+        Text("$mode $model $location", style = MaterialTheme.typography.bodyLarge)
+        Detail(thread + (spec.maxSteps?.let { " · $it turns" } ?: ""))
+        val tools = Tools.Group.entries.filter { it !in spec.off }.joinToString { it.label }
+        Detail(if (tools.isBlank()) "No optional tools" else "Tools · $tools")
+    }
     spec.url?.let { Detail(it) }
     spec.until?.let { Detail("Expires " + localTime(it)) }
     val pins = LocalContext.current.jobs.bindings
@@ -125,37 +173,35 @@ private fun Definition(spec: JobSpec, next: Long?, preview: Boolean = false) {
                 .joinToString("\n"))
     }
     if (preview) Detail("Runs even while locked. The selected model can receive matching data, use enabled tools and incur charges.")
-    TextButton({ expanded = !expanded }) {
-        Text(if (expanded) "Hide details" else if (spec.code != null) "Show full script" else "Show full task")
-    }
+    InlineAction(
+        if (expanded) "Hide details" else if (spec.code != null) "Show full script" else "Show full task",
+        Modifier.semantics { stateDescription = if (expanded) "Expanded" else "Collapsed" },
+    ) { expanded = !expanded }
     if (expanded) {
+        spec.check?.let { CodeBox(it) }
         spec.code?.let { SelectionContainer { CodeBox(it) } }
         spec.prompt?.let { SelectionContainer { Text(it) } }
     }
 }
 
 @Composable
-internal fun WaitCard(plan: Plan) {
+internal fun WaitCard(plan: Plan, openChat: ((String) -> Unit)? = null) {
     val jobs = LocalContext.current.jobs
     val access by jobs.access.collectAsState()
-    Surface(
-        Modifier.fillMaxWidth().padding(vertical = 8.dp),
-        shape = MaterialTheme.shapes.large,
-        color = MaterialTheme.colorScheme.surfaceContainer) {
-            Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
-                Detail(waitLabel(plan))
-                if (plan.requiresExactAlarm && !access) AlarmAccess()
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    if (plan.requiresExactAlarm && plan.active)
-                        FilledTonalButton({ jobs.change { jobs.approve(Proposal("", "runNow", plan)) } }) { Text("Run now") }
-                    TextButton({ jobs.change { jobs.cancelWait(plan.source, plan.id) } }) { Text("Cancel") }
-                }
-            }
+    RoutineCard(Modifier.padding(vertical = 8.dp)) {
+        Text(waitLabel(plan), style = MaterialTheme.typography.titleMedium.tabular)
+        if (openChat != null) ChatLink(plan, openChat)
+        if (plan.requiresExactAlarm && !access) AlarmAccess()
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (plan.requiresExactAlarm && plan.active)
+                FilledTonalButton({ jobs.change { jobs.approve(Proposal("", "runNow", plan)) } }) { Text("Run now") }
+            OutlinedButton({ jobs.change { jobs.cancelWait(plan.source, plan.id) } }) { Text("Cancel") }
         }
+    }
 }
 
 @Composable
-internal fun JobCard(request: Proposal) {
+internal fun JobCard(request: Proposal, openChat: ((String) -> Unit)? = null) {
     val ctx = LocalContext.current
     val jobs = ctx.jobs
     val access by jobs.access.collectAsState()
@@ -183,53 +229,55 @@ internal fun JobCard(request: Proposal) {
         }
     val next =
         if (schedule) p.spec.time?.next(ClockReading(now, ZoneId.systemDefault(), SystemClock.elapsedRealtime(), 0), p.consumed) else null
-    Surface(
-        Modifier.fillMaxWidth().padding(vertical = 8.dp),
-        shape = MaterialTheme.shapes.large,
-        color = MaterialTheme.colorScheme.surfaceContainer) {
-            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text("$label · ${p.spec.name}", style = MaterialTheme.typography.titleMedium)
-                if (!request.expectedWait.isNullOrEmpty()) Detail("Replaces wait ${request.expectedWait}")
-                Definition(p.spec, next, preview = true)
-                error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    if (busy) Detail("Applying…")
-                    else if (p.spec.until?.let { it <= now } == true) Detail("Expired. Ask for a new wait.")
-                    else if (schedule && p.requiresExactAlarm && !access) AlarmAccess()
-                    else
-                        AccessButton(p.takeUnless { request.action in setOf("remove", "pause") }) {
-                            FilledTonalButton({
-                                busy = true
-                                reviewScope.launch {
-                                    try {
-                                        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { jobs.approve(request) }
-                                    } catch (e: Exception) {
-                                        error = e.message ?: "Could not apply this request"
-                                    } finally {
-                                        busy = false
-                                    }
-                                }
-                            }) {
-                                Text(if (error == null) label else "Retry")
+    RoutineCard(Modifier.padding(vertical = 8.dp)) {
+        Text("$label · ${p.spec.name}", style = MaterialTheme.typography.titleMedium)
+        if (!request.expectedWait.isNullOrEmpty()) Detail("Replaces the current wait")
+        Definition(p.spec, next, preview = true)
+        if (openChat != null) ChatLink(p, openChat)
+        error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (busy) Detail("Applying…")
+            else if (p.spec.until?.let { it <= now } == true) Detail("Expired. Ask for a new wait.")
+            else if (schedule && p.requiresExactAlarm && !access) AlarmAccess()
+            else
+                AccessButton(p.takeUnless { request.action in setOf("remove", "pause") }) {
+                    val colors = if (request.action == "remove") {
+                        ButtonDefaults.filledTonalButtonColors(
+                            containerColor = MaterialTheme.colorScheme.errorContainer,
+                            contentColor = MaterialTheme.colorScheme.onErrorContainer,
+                        )
+                    } else ButtonDefaults.filledTonalButtonColors()
+                    FilledTonalButton({
+                        busy = true
+                        reviewScope.launch {
+                            try {
+                                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { jobs.approve(request) }
+                            } catch (e: Exception) {
+                                error = e.message ?: "Could not apply this request"
+                            } finally {
+                                busy = false
                             }
                         }
-                    TextButton({ jobs.change { jobs.cancel(request.token) } }, enabled = !busy) { Text("Cancel") }
+                    }, colors = colors) {
+                        Text(if (error == null) label else "Retry")
+                    }
                 }
-            }
+            TextButton({ jobs.change { jobs.cancel(request.token) } }, enabled = !busy) { Text("Cancel") }
         }
+    }
 }
 
 @Composable
-private fun WorkRow(title: String, detail: String, open: () -> Unit) {
-    Column(Modifier.fillMaxWidth().clickable(onClick = open).heightIn(min = 48.dp).padding(vertical = 12.dp)) {
+private fun WorkRow(title: String, detail: String, modifier: Modifier = Modifier, open: () -> Unit) {
+    Column(modifier.fillMaxWidth().clickable(onClick = open).heightIn(min = 48.dp).padding(vertical = 12.dp)) {
         Text(
             title,
-            style = MaterialTheme.typography.titleMedium.copy(fontFeatureSettings = "tnum"),
+            style = MaterialTheme.typography.bodyLarge.tabular,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis)
         Text(
             detail,
-            style = MaterialTheme.typography.bodyMedium.copy(fontFeatureSettings = "tnum"),
+            style = MaterialTheme.typography.bodyMedium.tabular,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             maxLines = 2,
             overflow = TextOverflow.Ellipsis)
@@ -261,13 +309,9 @@ internal fun androidx.compose.foundation.lazy.LazyListScope.routineItems(
     val titles = data.titles
     fun section(label: String, count: Int? = null) =
         item("section:$label") {
-            Row(Modifier.fillMaxWidth().padding(top = 16.dp, bottom = 4.dp)) {
+            Row(Modifier.fillMaxWidth().padding(top = 16.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                 SectionTitle(label, Modifier.weight(1f))
-                if (count != null)
-                    Text(
-                        count.toString(),
-                        style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"),
-                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                if (count != null) StatusBadge(count.toString())
             }
         }
     fun plans(rows: List<Plan>) {
@@ -279,39 +323,39 @@ internal fun androidx.compose.foundation.lazy.LazyListScope.routineItems(
                     p.reason != null -> p.reason
                     p.failures > 0 -> "Run failed · Review"
                     p in data.attention -> "Grant alarm access"
-                    !p.active -> "Paused · ${p.spec.cadenceSummary}"
+                    !p.active -> "${p.state.label} · ${p.spec.cadenceSummary}"
                     p.notification != null -> "${p.spec.cadenceSummary} · ${p.matches} matches"
                     else -> "${p.spec.cadenceSummary} · Next ${localTime(p.next)}"
                 }
             val linkedChat = p.sharedChat ?: p.spec.chatId ?: p.source.takeIf { it.isNotBlank() && it in titles }
-            if (p.state == JobState.Paused || linkedChat != null) {
-                Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) { WorkRow(p.spec.name, status) { onOpen(p.id) } }
-                    if (linkedChat != null) {
-                        TextButton(
-                            { chat(linkedChat) },
-                            Modifier.semantics { contentDescription = "Open chat for ${p.spec.name}" }) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                WorkRow(p.spec.name, status, Modifier.weight(1f)) { onOpen(p.id) }
+                if (linkedChat != null || p.state == JobState.Paused) {
+                    Column(horizontalAlignment = Alignment.End) {
+                        if (linkedChat != null)
+                            TextButton({ chat(linkedChat) }, Modifier.semantics { contentDescription = "Open chat for ${p.spec.name}" }) {
                                 Text("Chat")
                             }
-                    }
-                    if (p.state == JobState.Paused) {
-                        TextButton({ onOpen(p.id) }, Modifier.semantics { contentDescription = "Review ${p.spec.name}" }) { Text("Review") }
+                        if (p.state == JobState.Paused)
+                            TextButton({ onOpen(p.id) }, Modifier.semantics { contentDescription = "Review ${p.spec.name}" }) { Text("Review") }
                     }
                 }
-            } else WorkRow(p.spec.name, status) { onOpen(p.id) }
+            }
         }
     }
     if (data.empty)
         item("empty") {
-            if (query.isBlank()) {
-                Detail("Try asking Helm to check the weather every morning.")
-                FilledTonalButton(newChat) { Text("New chat") }
-            } else Detail("No matching routines, chats or runs")
+            Column(Modifier.padding(vertical = 24.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (query.isBlank()) {
+                    Detail("Try asking Helm to check the weather every morning.")
+                    FilledTonalButton(newChat) { Text("New chat") }
+                } else Detail("No matching routines, chats or runs")
+            }
         }
     if (data.needsAttention) {
         section("Needs attention", data.needsOwner.size + data.proposals.size + data.issues.size + data.handoffs.size + data.attention.size)
         items(data.needsOwner, key = { "trigger:${it.id}" }) { TriggerRow(it, onOpen) }
-        items(data.proposals, key = { "proposal:${it.token}" }) { JobCard(it) }
+        items(data.proposals, key = { "proposal:${it.token}" }) { JobCard(it, chat) }
         items(data.handoffs, key = { "handoff:$it" }) { id ->
             WorkRow(titles[id] ?: "On your phone", "Return control or retry") { chat(id) }
         }
@@ -331,15 +375,16 @@ internal fun androidx.compose.foundation.lazy.LazyListScope.routineItems(
         section("Waiting chats")
         items(data.waits, key = { "wait:${it.id}" }) { p ->
             val jobs = LocalContext.current.jobs
-            Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
-                Column(Modifier.weight(1f)) { WorkRow(titles[p.source] ?: "Chat", waitLabel(p)) { chat(p.source) } }
-                if (p.spec.kind == JobKind.TIMER && p.active)
-                    TextButton({ jobs.change { jobs.approve(Proposal("", "runNow", p)) } }) { Text("Run now") }
-                TextButton(
-                    { jobs.change { jobs.cancelWait(p.source, p.id) } },
-                    Modifier.semantics { contentDescription = "Cancel wait for ${titles[p.source]?:p.spec.name}" }) {
-                        Text("Cancel")
-                    }
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                WorkRow(titles[p.source] ?: "Chat", waitLabel(p), Modifier.weight(1f)) { chat(p.source) }
+                Column(horizontalAlignment = Alignment.End) {
+                    if (p.spec.kind == JobKind.TIMER && p.active)
+                        TextButton({ jobs.change { jobs.approve(Proposal("", "runNow", p)) } }) { Text("Run now") }
+                    TextButton(
+                        { jobs.change { jobs.cancelWait(p.source, p.id) } },
+                        Modifier.semantics { contentDescription = "Cancel wait for ${titles[p.source]?:p.spec.name}" },
+                    ) { Text("Cancel") }
+                }
             }
         }
     }
@@ -365,7 +410,7 @@ internal fun androidx.compose.foundation.lazy.LazyListScope.routineItems(
         section("Chats and execution logs")
         if (data.archive.isNotEmpty()) {
             item("archive") {
-                WorkRow("Routine chats", "${data.archive.size} chats · " + if (archiveOpen) "Hide" else "Show", toggleArchive)
+                WorkRow("Routine chats", "${data.archive.size} chats · " + if (archiveOpen) "Hide" else "Show", open = toggleArchive)
             }
             if (archiveOpen) items(data.archive, key = { "archive:${it.id}" }) { h -> WorkRow(h.title, h.summary) { chat(h.id) } }
         }
@@ -380,12 +425,12 @@ internal fun androidx.compose.foundation.lazy.LazyListScope.routineItems(
                         WorkRow(r.name, r.result.kind.name + " · " + localTime(r.at)) { r.result.chat?.let(chat) ?: run { show = !show } }
                         if (show) {
                             Detail(r.result.text.ifBlank { "No output" })
-                            if (list.plans.any { it.id == r.job }) TextButton({ onOpen(r.job) }) { Text("View routine") }
+                            if (list.plans.any { it.id == r.job }) InlineAction("View routine") { onOpen(r.job) }
                         }
                     }
                 }
         }
-        if (more != null) item("more") { TextButton(more) { Text("Older runs") } }
+        if (more != null) item("more") { InlineAction("Older runs", onClick = more) }
     }
 }
 
@@ -475,33 +520,41 @@ internal fun Scheduled(
                 height = 56.dp,
                 leadingIcon = LayerIcons.Back,
                 leadingDescription = "Back",
-                onLeadingClick = back)
+                onLeadingClick = back,
+                trailing = {
+                    if (p != null && p.spec.waitHop == 0) DeleteRoutine(p, back)
+                })
         }) { top ->
             LazyColumn(Modifier.fillMaxWidth(), state, contentPadding = PaddingValues(gutter, top + 8.dp, gutter, 24.dp)) {
                 if (p == null) {
                     if (list.loaded) item { Detail("Routine no longer available") }
                 } else {
-                    item {
-                        Definition(p.spec, p.next.takeIf { p.active && it > 0 })
-                        records.firstOrNull()?.let { Detail("Last · " + localTime(it.at)) }
-                        p.reason?.let { Detail(it) }
-                        if (p.notification != null) Detail("${p.matches} matches · ${p.suppressed} suppressed")
-                        if (p.failures >= 3) Detail("Paused after ${p.failures} failed runs.")
-                        Actions(p, records.any { it.result.kind == ResultKind.Running }, access, back, openChat)
-                        SectionTitle("Triggers", Modifier.padding(top = 12.dp))
+                    val triggers = list.triggers.filter { it.job == p.id }
+                    item("definition:${p.id}") {
+                        RoutineCard {
+                            Definition(p.spec, p.next.takeIf { p.active && it > 0 }, state = p.state)
+                            records.firstOrNull()?.let { Detail("Last · " + localTime(it.at)) }
+                            p.reason?.let { Detail(it) }
+                            if (p.notification != null) Detail("${p.matches} matches · ${p.suppressed} suppressed")
+                            if (p.failures >= 3) Detail("Paused after ${p.failures} failed runs.")
+                        }
+                        Actions(p, records.any { it.result.kind == ResultKind.Running }, access, openChat)
                     }
-                    items(list.triggers.filter { it.job == p.id }, key = { "trigger:${it.id}" }) { t ->
-                        TriggerRow(t) { navigate("$it/${p.id}") }
+                    if (triggers.isNotEmpty()) {
+                        item { SectionTitle("Triggers", Modifier.padding(top = 24.dp)) }
+                        items(triggers, key = { "trigger:${it.id}" }) { t ->
+                            TriggerRow(t) { navigate("$it/${p.id}") }
+                        }
                     }
                     item {
-                        SectionTitle("Execution logs", Modifier.padding(top = 12.dp))
+                        SectionTitle("Execution logs", Modifier.padding(top = 24.dp, bottom = 8.dp))
                         if (records.isEmpty()) Detail("No runs yet")
                     }
                     items(records, key = { it.id }) { r ->
-                        Column(Modifier.fillMaxWidth().padding(vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Text(r.result.kind.name + " · " + localTime(r.at), style = MaterialTheme.typography.titleSmall)
+                        Column(Modifier.fillMaxWidth().padding(vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(r.result.kind.name + " · " + localTime(r.at), style = MaterialTheme.typography.titleSmall.tabular)
                             if (r.result.text.isNotBlank()) SelectionContainer { Text(r.result.text) }
-                            r.result.chat?.let { id -> TextButton({ openChat(id) }) { Text("View chat") } }
+                            r.result.chat?.let { id -> InlineAction("View chat") { openChat(id) } }
                         }
                     }
                 }
@@ -510,16 +563,19 @@ internal fun Scheduled(
 }
 
 @Composable
-private fun Actions(plan: Plan, running: Boolean, access: Boolean, back: () -> Unit, openChat: (String) -> Unit) {
+private fun DeleteRoutine(plan: Plan, back: () -> Unit) {
     val jobs = LocalContext.current.jobs
-    if (plan.spec.waitHop > 0) {
-        WaitCard(plan)
-        return
+    var menu by remember(plan.id) { mutableStateOf(false) }
+    var deleting by remember(plan.id) { mutableStateOf(false) }
+    Box {
+        LayerIconButton(LayerIcons.More, "More routine options", onClick = { menu = true })
+        DropdownMenu(menu, { menu = false }) {
+            DropdownMenuItem(
+                text = { Text("Delete", color = MaterialTheme.colorScheme.error) },
+                onClick = { menu = false; deleting = true },
+            )
+        }
     }
-    val boundChat = plan.sharedChat ?: plan.spec.chatId
-    val jumpChat = boundChat ?: plan.source.takeIf { it.isNotBlank() }
-    var deleting by remember { mutableStateOf(false) }
-    fun change(action: String) = jobs.change { jobs.approve(Proposal("", action, plan)) }
     if (deleting)
         AlertDialog(
             onDismissRequest = { deleting = false },
@@ -528,29 +584,48 @@ private fun Actions(plan: Plan, running: Boolean, access: Boolean, back: () -> U
             confirmButton = {
                 TextButton({
                     deleting = false
-                    change("remove")
+                    jobs.change { jobs.approve(Proposal("", "remove", plan)) }
                     back()
                 }) {
-                    Text("Delete")
+                    Text("Delete", color = MaterialTheme.colorScheme.error)
                 }
             },
             dismissButton = { TextButton({ deleting = false }) { Text("Cancel") } },
         )
-    if (plan.requiresExactAlarm && !access && plan.state != JobState.Finished) AlarmAccess()
-    FlowRow {
-        if (jumpChat != null) {
-            TextButton({ openChat(jumpChat) }) { Text(if (boundChat != null) "Open chat" else "Source chat") }
+}
+
+@Composable
+private fun ChatLink(plan: Plan, openChat: (String) -> Unit) {
+    val bound = plan.sharedChat ?: plan.spec.chatId
+    val chat = bound ?: plan.source.takeIf { it.isNotBlank() } ?: return
+    OutlinedButton({ openChat(chat) }) { Text(if (bound != null) "Open chat" else "Source chat") }
+}
+
+@Composable
+private fun Actions(plan: Plan, running: Boolean, access: Boolean, openChat: (String) -> Unit) {
+    val jobs = LocalContext.current.jobs
+    if (plan.spec.waitHop > 0) {
+        WaitCard(plan, openChat)
+        return
+    }
+    fun change(action: String) = jobs.change { jobs.approve(Proposal("", action, plan)) }
+    Column(Modifier.padding(top = 12.dp)) {
+        if (plan.requiresExactAlarm && !access && plan.state != JobState.Finished) AlarmAccess()
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (running) Button({ jobs.change { jobs.stopRoutine(plan.id) } }) { Text("Stop") }
+            else if (plan.state != JobState.Finished && plan.reason != "Review access")
+                Button({ change("runNow") }) { Text("Run now") }
+            if (plan.active) FilledTonalButton({ change("pause") }) { Text("Pause") }
+            if (plan.state == JobState.Paused && (access || !plan.requiresExactAlarm))
+                AccessButton(plan) {
+                    FilledTonalButton({ change("resume") }) { Text(if (plan.reason == "Review access") "Approve and resume" else "Resume") }
+                }
         }
-        if (plan.sharedChat != null && !running) TextButton({ jobs.change { jobs.startFresh(plan.id) } }) { Text("Start fresh") }
-        if (running) FilledTonalButton({ jobs.change { jobs.stopRoutine(plan.id) } }) { Text("Stop") }
-        else if (plan.state != JobState.Finished && plan.reason != "Review access")
-            FilledTonalButton({ change("runNow") }) { Text("Run now") }
-        if (plan.active) TextButton({ change("pause") }) { Text("Pause") }
-        if (plan.state == JobState.Paused && (access || !plan.requiresExactAlarm))
-            AccessButton(plan) {
-                TextButton({ change("resume") }) { Text(if (plan.reason == "Review access") "Approve and resume" else "Resume") }
-            }
-        TextButton({ deleting = true }) { Text("Delete", color = MaterialTheme.colorScheme.error) }
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            ChatLink(plan, openChat)
+            if (plan.sharedChat != null && !running)
+                TextButton({ jobs.change { jobs.startFresh(plan.id) } }) { Text("Start fresh") }
+        }
     }
 }
 
@@ -617,9 +692,12 @@ private fun TriggerDetail(list: JobList, id: String, gutter: Dp, modifier: Modif
                     return@LazyColumn
                 }
                 item {
-                    Text(t.state.label, style = MaterialTheme.typography.titleMedium)
-                    if (t.summary.isNotBlank()) Text(t.summary)
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    RoutineCard {
+                        StatusBadge(t.state.label)
+                        if (t.summary.isNotBlank()) Text(t.summary, style = MaterialTheme.typography.bodyLarge)
+                        Detail(localTime(t.updated))
+                    }
+                    FlowRow(Modifier.padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         val pending = closing
                         if (pending != null) {
                             Column(Modifier.heightIn(min = 48.dp), verticalArrangement = Arrangement.Center) { Detail(pendingLabel) }
@@ -633,25 +711,25 @@ private fun TriggerDetail(list: JobList, id: String, gutter: Dp, modifier: Modif
                         } else {
                             val canReply = t.state.attention && list.plans.any { it.id == t.job && it.revision == t.revision }
                             if (canReply) FilledTonalButton({ t.chat?.let(openChat) ?: run { composing = true } }) { Text("Reply in chat") }
-                            else t.chat?.let { TextButton({ openChat(it) }) { Text("View chat") } }
+                            else t.chat?.let { OutlinedButton({ openChat(it) }) { Text("View chat") } }
                             if (!t.state.closed) {
-                                TextButton({ close(t, TriggerState.Resolved) }) { Text("Resolve") }
+                                OutlinedButton({ close(t, TriggerState.Resolved) }) { Text("Resolve") }
                                 TextButton({ close(t, TriggerState.Dismissed) }) { Text("Dismiss") }
                             }
                         }
                     }
                     if (composing && closing == null && t.chat == null && t.state.attention) {
                         OutlinedTextField(reply, { reply = it }, Modifier.fillMaxWidth(), label = { Text("Start a linked chat") })
-                        TextButton(
+                        FilledTonalButton(
                             { jobs.change { jobs.continueTrigger(t, Ask(newId(), reply, emptyList(), How.NEXT)) } },
                             enabled = reply.isNotBlank()) {
                                 Text("Send")
                             }
                     }
-                    SectionTitle("Timeline", Modifier.padding(top = 12.dp))
+                    if (events.isNotEmpty()) SectionTitle("Timeline", Modifier.padding(top = 24.dp))
                 }
                 items(events, key = { it.seq }) { e ->
-                    Column(Modifier.padding(vertical = 6.dp)) {
+                    Column(Modifier.padding(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         Text(
                             localTime(e.at) +
                                 " · " +
@@ -662,7 +740,7 @@ private fun TriggerDetail(list: JobList, id: String, gutter: Dp, modifier: Modif
                                     "Escalated" -> "Handed to agent"
                                     else -> e.kind
                                 },
-                            style = MaterialTheme.typography.bodyMedium.copy(fontFeatureSettings = "tnum"))
+                            style = MaterialTheme.typography.bodyMedium.tabular)
                         e.summary.takeIf { it.isNotEmpty() }?.let { Detail(it) }
                     }
                 }
@@ -676,7 +754,7 @@ private fun TriggerDetail(list: JobList, id: String, gutter: Dp, modifier: Modif
 private fun TriggerData(title: String, events: List<TriggerEvent>) {
     var expanded by rememberSaveable { mutableStateOf(false) }
     if (events.none { it.data != null }) return
-    TextButton({ expanded = !expanded }, Modifier.heightIn(min = 48.dp)) { Text(if (expanded) "Hide $title" else title) }
+    InlineAction(if (expanded) "Hide $title" else title) { expanded = !expanded }
     if (expanded)
         events.forEach { event ->
             event.data?.let {

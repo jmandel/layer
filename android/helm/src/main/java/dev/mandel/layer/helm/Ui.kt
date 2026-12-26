@@ -1,6 +1,5 @@
 package dev.mandel.layer.helm
 
-import android.app.NotificationManager
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
@@ -60,7 +59,6 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.DropdownMenu
@@ -70,7 +68,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextField
@@ -123,6 +120,7 @@ import androidx.compose.foundation.selection.toggleable
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextAlign
@@ -141,6 +139,9 @@ import dev.mandel.layer.design.LayerTopBar
 import dev.mandel.layer.design.PillSearch
 import dev.mandel.layer.design.ScrollAwayScaffold
 import dev.mandel.layer.design.SearchShape
+import dev.mandel.layer.design.PillShape
+import dev.mandel.layer.design.TileShape
+import dev.mandel.layer.design.TouchMin
 import dev.mandel.layer.design.SectionTitle
 import dev.mandel.layer.design.TwoPaneMin
 import dev.mandel.layer.design.screenGutter
@@ -148,6 +149,25 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+
+internal val TextStyle.tabular get() = copy(fontFeatureSettings = "tnum")
+
+@Composable
+internal fun StatusBadge(label: String) {
+    Surface(shape = PillShape, color = MaterialTheme.colorScheme.secondaryContainer) {
+        Text(label, Modifier.padding(horizontal = 8.dp, vertical = 4.dp), style = MaterialTheme.typography.labelMedium.tabular)
+    }
+}
+
+/** Standalone text action aligned with the surrounding copy. */
+@Composable
+internal fun InlineAction(label: String, modifier: Modifier = Modifier, destructive: Boolean = false, onClick: () -> Unit) {
+    Box(modifier.fillMaxWidth().clickable(role = Role.Button, onClick = onClick).heightIn(min = TouchMin),
+        contentAlignment = Alignment.CenterStart) {
+        Text(label, style = MaterialTheme.typography.labelLarge.tabular,
+            color = if (destructive) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary)
+    }
+}
 
 /** What the activity can do that a composable can't. */
 class Host(
@@ -316,7 +336,7 @@ private fun Stage(chat: Chat?, list: List<Head>?, runs: Map<String, Run>, host: 
                         Caption(if (chat.lastApp != null) "How Helm left it. Tap to open the app." else "How Helm left it.")
                         Image(
                             it, "The app as Helm left it",
-                            Modifier.weight(1f, fill = false).aspectRatio(it.width.toFloat() / it.height).clip(RoundedCornerShape(16.dp))
+                            Modifier.weight(1f, fill = false).aspectRatio(it.width.toFloat() / it.height).clip(TileShape)
                                 .then(chat.lastApp?.let { app -> Modifier.clickable { host.openApp(app) } } ?: Modifier),
                         )
                     }
@@ -362,7 +382,7 @@ private fun Wall(live: List<Run>, list: List<Head>, alone: Boolean, onChat: (Str
                     val fit = if (run.preview == PreviewAvailability.Visible)
                         Modifier.aspectRatio(run.shape.ratio, matchHeightConstraintsFirst = maxWidth / maxHeight > run.shape.ratio)
                     else Modifier.fillMaxSize()
-                    DrivenScreen(screen, run.shape, fit.clip(RoundedCornerShape(16.dp)), use, run.preview)
+                    DrivenScreen(screen, run.shape, fit.clip(TileShape), use, run.preview)
                 }
                 OpenOnPhone(run)
                 if (run.preview == PreviewAvailability.Visible) FieldBox(screen, use)
@@ -571,7 +591,7 @@ private fun Home(
         ScrollAwayScaffold(state, Modifier.weight(1f), pinned = focused || query.isNotEmpty(), header = {
             Column(Modifier.fillMaxWidth()) {
                 Row(
-                    Modifier.fillMaxWidth().padding(start = gutter, end = gutter - 12.dp, top = 8.dp, bottom = 4.dp),
+                    Modifier.fillMaxWidth().padding(start = gutter, end = gutter - 12.dp, top = 8.dp, bottom = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     PillSearch(query, { query = it }, placeholder = tab.searchHint,
@@ -618,7 +638,7 @@ private fun Home(
                     }
                     Text(
                         text,
-                        style = MaterialTheme.typography.labelLarge,
+                        style = MaterialTheme.typography.labelLarge.tabular,
                         color = if (sel) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
@@ -728,7 +748,7 @@ private fun <T> SegPill(
     ) {
         for (o in options) {
             val sel = o == selected
-            val bg by animateColorAsState(if (sel) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent, tween(180), label = "seg")
+            val bg by animateColorAsState(if (sel) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent, tween(100), label = "seg")
             Box(
                 (if (fill) Modifier.weight(1f) else Modifier.widthIn(min = 48.dp))
                     .heightIn(min = 48.dp)
@@ -742,7 +762,7 @@ private fun <T> SegPill(
                         .heightIn(min = 36.dp)
                         .clip(CircleShape)
                         .background(bg)
-                        .padding(horizontal = 12.dp),
+                        .padding(horizontal = 4.dp),
                     horizontalArrangement = Arrangement.Center,
                     verticalAlignment = Alignment.CenterVertically,
                 ) { content(o, sel) }
@@ -770,11 +790,13 @@ private fun SettingsScreen(host: Host, gutter: Dp, modifier: Modifier, onBack: (
         ModelSheet(model, "Default model", { pickingModel = false }) { pickingModel = false; agent.choose(it, null) }
     }
     val phoneUnavailable = connected == null && shell != LayerShell.State.UNKNOWN && shell != LayerShell.State.READY
-    Column(modifier.navigationBarsPadding()) {
+    val state = rememberLazyListState()
+    ScrollAwayScaffold(state, modifier.navigationBarsPadding(), header = {
         LayerTopBar("Settings", gutter, leadingIcon = LayerIcons.Back, leadingDescription = "Back", onLeadingClick = onBack)
+    }) { top ->
         LazyColumn(
-            Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(bottom = 24.dp),
+            Modifier.fillMaxSize(), state,
+            contentPadding = PaddingValues(top = top, bottom = 24.dp),
         ) {
             item("sec-defaults") {
                 SectionTitle("Defaults for new chats", Modifier.padding(start = gutter, end = gutter, top = 12.dp, bottom = 4.dp))
@@ -827,7 +849,7 @@ private fun SettingsScreen(host: Host, gutter: Dp, modifier: Modifier, onBack: (
                 Row(
                     Modifier.fillMaxWidth().padding(start = gutter, end = gutter, top = 8.dp, bottom = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Icon(painterResource(LayerIcons.LayerMark), null, Modifier.size(14.dp), tint = MaterialTheme.colorScheme.primary)
                     SectionTitle("Layer")
@@ -836,7 +858,7 @@ private fun SettingsScreen(host: Host, gutter: Dp, modifier: Modifier, onBack: (
             item("layer-phone") {
                 val problem = phoneUnavailable
                 Row(
-                    Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(horizontal = gutter, vertical = 6.dp),
+                    Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(horizontal = gutter, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
@@ -862,7 +884,7 @@ private fun SettingsScreen(host: Host, gutter: Dp, modifier: Modifier, onBack: (
             item("layer-linux") {
                 val linuxProblem = linux == Linux.State.NOT_ALLOWED
                 Row(
-                    Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(horizontal = gutter, vertical = 6.dp),
+                    Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(horizontal = gutter, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
@@ -914,7 +936,7 @@ private fun WorkingRow(c: Head, run: Run, live: Boolean, onClick: () -> Unit, on
 
 @Composable
 private fun DoneRow(c: Head, onClick: () -> Unit) = Column(
-    Modifier.fillMaxWidth().heightIn(min = 64.dp).clickable(onClick = onClick).padding(vertical = 10.dp),
+    Modifier.fillMaxWidth().heightIn(min = 64.dp).clickable(onClick = onClick).padding(vertical = 12.dp),
     verticalArrangement = Arrangement.Center,
 ) {
     Text(c.title, style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -1027,8 +1049,9 @@ private fun ChatPane(
                                 val versions = chat.versions(e)
                                 Column(Modifier.fillMaxWidth()) {
                                     linked[e.routineRunId]?.takeIf { idle }?.let { occurrence ->
-                                        TextButton({ attached = occurrence.id; changing++ },Modifier.heightIn(min=48.dp)) {
-                                            Text("Reply to trigger · " + localTime(occurrence.created))
+                                        InlineAction("Reply to trigger · " + localTime(occurrence.created)) {
+                                            attached = occurrence.id
+                                            changing++
                                         }
                                     }
                                     when (e.kind) {
@@ -1078,7 +1101,7 @@ private fun ChatPane(
                             items(approvals, key = { it.token }) { JobCard(it) }
                             items(issues,key = { "issue-" + it.id }) { issue ->
                                 val alarms = LocalContext.current.jobs
-                                TextButton({ alarms.scope.launch { alarms.acknowledge(issue.id) } }) { Text(issue.reason + " · Dismiss") }
+                                InlineAction(issue.reason + " · Dismiss") { alarms.scope.launch { alarms.acknowledge(issue.id) } }
                             }
                             wait?.let { plan -> item(plan.id) { WaitCard(plan) } }
                             // Keep the whole turn's prose and last screen above the form, without reordering history.
@@ -1141,7 +1164,7 @@ private fun ChatPane(
                     }
                 }
             }
-            QuestionActions(form, visible, returnToCard = {
+            QuestionActions(form, visible, gutter, returnToCard = {
                 follow = true
                 scrollScope.launch { state.scrollToItem(end) }
             }) {
@@ -1211,7 +1234,7 @@ private fun ChatHeader(host: Host, chat: Chat, gutter: Dp, onBack: () -> Unit) {
         onDismissRequest = { clear = false },
         title = { Text("Clear working data?") },
         text = { Text("Erase saved working values on every branch of this chat. Messages and files stay.") },
-        confirmButton = { TextButton({ clear = false; agent.clearWorkingData(chat.id) }) { Text("Clear") } },
+        confirmButton = { TextButton({ clear = false; agent.clearWorkingData(chat.id) }) { Text("Clear", color = MaterialTheme.colorScheme.error) } },
         dismissButton = { TextButton({ clear = false }) { Text("Cancel") } },
     )
     if (purge) androidx.compose.material3.AlertDialog(
@@ -1232,8 +1255,9 @@ private fun ChatHeader(host: Host, chat: Chat, gutter: Dp, onBack: () -> Unit) {
                 LayerIconButton(LayerIcons.More, "More", onClick = { menu = true })
                 DropdownMenu(menu, { menu = false }) {
                     DropdownMenuItem(text = { Text("Copy chat") }, onClick = { menu = false; host.copy(asText(agent, chat)) })
+                    HorizontalDivider()
                     DropdownMenuItem(text = { Text("Clear working data") }, onClick = { menu = false; clear = true })
-                    DropdownMenuItem(text = { Text("Delete chat") }, onClick = { menu = false; onBack(); agent.delete(chat.id) })
+                    DropdownMenuItem(text = { Text("Delete chat", color = MaterialTheme.colorScheme.error) }, onClick = { menu = false; onBack(); agent.delete(chat.id) })
                     DropdownMenuItem(text = { Text("Purge chat", color = MaterialTheme.colorScheme.error) }, onClick = { menu = false; purge = true })
                 }
             }
@@ -1256,13 +1280,13 @@ private fun asText(agent: Agent, chat: Chat) = chat.path.mapNotNull { e ->
 @Composable
 private fun Asked(e: Entry, canEdit: Boolean, onView: (Viewing) -> Unit, onCopy: (String) -> Unit, onEdit: () -> Unit) {
     var menu by remember { mutableStateOf(false) }
-    Column(Modifier.fillMaxWidth().padding(start = 48.dp, top = 12.dp, bottom = 4.dp), Arrangement.spacedBy(6.dp), Alignment.End) {
+    Column(Modifier.fillMaxWidth().padding(start = 48.dp, top = 12.dp, bottom = 4.dp), Arrangement.spacedBy(8.dp), Alignment.End) {
         if (e.files.isNotEmpty()) FileRow(e.files, null, onView, Alignment.End)
         if (e.text.isNotBlank()) Surface(
-            onClick = { menu = true }, shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.secondaryContainer,
+            onClick = { menu = true }, shape = TileShape, color = MaterialTheme.colorScheme.secondaryContainer,
         ) {
             SelectionContainer {
-                Markdown(e.text, onCopy, Modifier.padding(horizontal = 16.dp, vertical = 10.dp), bubble = true)
+                Markdown(e.text, onCopy, Modifier.padding(horizontal = 16.dp, vertical = 12.dp), bubble = true)
             }
         }
         DropdownMenu(menu, { menu = false }) {
@@ -1278,7 +1302,7 @@ private fun Rewrite(text: String, onCancel: () -> Unit, onSend: (String) -> Unit
     val scheme = MaterialTheme.colorScheme
     Column(Modifier.fillMaxWidth().padding(vertical = 12.dp), horizontalAlignment = Alignment.End) {
         TextField(
-            t, { t = it }, Modifier.fillMaxWidth(), shape = RoundedCornerShape(20.dp),
+            t, { t = it }, Modifier.fillMaxWidth(), shape = TileShape,
             colors = TextFieldDefaults.colors(
                 focusedContainerColor = scheme.secondaryContainer, unfocusedContainerColor = scheme.secondaryContainer,
                 focusedIndicatorColor = Color.Transparent, unfocusedIndicatorColor = Color.Transparent,
@@ -1297,13 +1321,13 @@ private fun Versions(all: List<Entry>, shown: Entry, enabled: Boolean, modifier:
     val i = all.indexOfFirst { it.id == shown.id }
     Row(modifier, verticalAlignment = Alignment.CenterVertically) {
         SmallAction(R.drawable.ic_helm_prev, "Earlier version", enabled && i > 0) { onShow(all[i - 1].id) }
-        Text("${i + 1} of ${all.size}", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text("${i + 1} of ${all.size}", style = MaterialTheme.typography.labelMedium.tabular, color = MaterialTheme.colorScheme.onSurfaceVariant)
         SmallAction(R.drawable.ic_helm_next, "Later version", enabled && i < all.lastIndex) { onShow(all[i + 1].id) }
     }
 }
 
 @Composable
-private fun SmallAction(icon: Int, description: String, enabled: Boolean = true, onClick: () -> Unit) = IconButton(onClick, Modifier.size(44.dp), enabled) {
+private fun SmallAction(icon: Int, description: String, enabled: Boolean = true, onClick: () -> Unit) = IconButton(onClick, Modifier.size(TouchMin), enabled) {
     Icon(painterResource(icon), description, Modifier.size(20.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = if (enabled) 1f else 0.3f))
 }
 
@@ -1318,7 +1342,7 @@ private fun AnswerActions(
     SmallAction(LayerIcons.Refresh, "Answer again", idle, onRerun)
     SmallAction(R.drawable.ic_helm_branch, "Branch into a new chat", onClick = onBranch)
     val name = e.model.ifEmpty { first.model }
-    TextButton(onRerunWith, Modifier.heightIn(min = 44.dp), enabled = idle) {
+    TextButton(onRerunWith, Modifier.heightIn(min = TouchMin), enabled = idle) {
         Text(name.ifEmpty { "Another model" }, style = MaterialTheme.typography.labelMedium, maxLines = 1)
         Icon(painterResource(R.drawable.ic_helm_down), "Answer again with another model", Modifier.padding(start = 2.dp).size(16.dp))
     }
@@ -1384,7 +1408,7 @@ private fun ToolRow(agent: Agent, e: Entry, current: Boolean, phaseAt: Long?, on
                 shown[id]?.let { b ->
                     Image(
                         b, about(i),
-                        Modifier.width(if (open) 260.dp else 96.dp).onGloballyPositioned { spots[id] = it.spot() }.clip(RoundedCornerShape(8.dp)).clickable(onClickLabel = "Look closer") {
+                        Modifier.width(if (open) 260.dp else 96.dp).onGloballyPositioned { spots[id] = it.spot() }.clip(TileShape).clickable(onClickLabel = "Look closer") {
                             onView(Viewing(t.pictures.mapIndexed { n, p -> Shot(about(n), agent.chats.sharpest(p), preview = shown[p]) { spots[p] ?: Rect.Zero } }, i))
                         },
                     )
@@ -1423,7 +1447,7 @@ private fun rememberElapsedLabel(key: Any, sinceMs: Long): String? {
 @Composable
 private fun LivePhaseLine(chatId: String, status: String, statusAt: Long) {
     val elapsed = rememberElapsedLabel(chatId, statusAt)
-    Row(Modifier.fillMaxWidth().heightIn(min = 40.dp).padding(vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+    Row(Modifier.fillMaxWidth().heightIn(min = TouchMin).padding(vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
         val scheme = MaterialTheme.colorScheme
         Icon(painterResource(R.drawable.ic_helm_now), null, Modifier.padding(top = 1.dp).size(18.dp), tint = scheme.primary)
         Text(
@@ -1435,8 +1459,7 @@ private fun LivePhaseLine(chatId: String, status: String, statusAt: Long) {
         )
         if (elapsed != null) Text(
             elapsed,
-            style = MaterialTheme.typography.labelSmall,
-            fontFamily = FontFamily.Monospace,
+            style = MaterialTheme.typography.bodySmall.tabular,
             color = scheme.onSurfaceVariant,
         )
     }
@@ -1444,7 +1467,7 @@ private fun LivePhaseLine(chatId: String, status: String, statusAt: Long) {
 
 @Composable
 private fun StepLine(icon: Int, text: String, tone: Tone, note: String? = null, quoted: Boolean = true, trailing: String? = null) = Row(
-    Modifier.fillMaxWidth().heightIn(min = 40.dp).padding(vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(12.dp),
+    Modifier.fillMaxWidth().heightIn(min = TouchMin).padding(vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(12.dp),
 ) {
     val scheme = MaterialTheme.colorScheme
     Icon(
@@ -1458,7 +1481,7 @@ private fun StepLine(icon: Int, text: String, tone: Tone, note: String? = null, 
                 color = if (tone == Tone.NOW) scheme.onSurface else scheme.onSurfaceVariant,
             )
             if (trailing != null) Text(
-                trailing, style = MaterialTheme.typography.labelSmall, fontFamily = FontFamily.Monospace, color = scheme.onSurfaceVariant,
+                trailing, style = MaterialTheme.typography.bodySmall.tabular, color = scheme.onSurfaceVariant,
             )
         }
         if (note != null) Text(
@@ -1476,20 +1499,22 @@ private fun ModelSheet(current: ModelChoice, title: String, onDismiss: () -> Uni
     val agent = LocalContext.current.agent
     val models by agent.models.collectAsState()
     LaunchedEffect(Unit) { agent.refreshModels() }
-    androidx.compose.material3.ModalBottomSheet(onDismiss) {
+    ModalBottomSheet(onDismiss, containerColor = MaterialTheme.colorScheme.surfaceContainerLow) {
         Text(title, Modifier.padding(horizontal = 24.dp, vertical = 8.dp), style = MaterialTheme.typography.titleMedium)
         LazyColumn(Modifier.navigationBarsPadding()) {
             items(models.ifEmpty { listOf(current) }) { m ->
                 val (name, from) = m.label.substringBefore(" · ").substringAfter(": ") to m.label.substringAfter(" · ", "")
+                val selected = m.modelId == current.modelId && m.accountId == current.accountId
                 Row(
-                    Modifier.fillMaxWidth().clickable { onPick(m) }.heightIn(min = 56.dp).padding(horizontal = 24.dp, vertical = 8.dp),
+                    Modifier.fillMaxWidth().selectable(selected) { onPick(m) }.heightIn(min = 56.dp).padding(horizontal = 24.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Column(Modifier.weight(1f)) {
                         Text(name, style = MaterialTheme.typography.bodyLarge)
-                        Text(from.ifEmpty { "The default set in Layer" }, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        val source = from.ifEmpty { if (m.onPhone) "On this phone" else if (m.modelId == null) "The default set in Layer" else "" }
+                        if (source.isNotBlank()) Text(source, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
-                    if (m.modelId == current.modelId && m.accountId == current.accountId) Icon(painterResource(LayerIcons.Check), "In use", Modifier.size(24.dp), tint = MaterialTheme.colorScheme.primary)
+                    if (selected) Icon(painterResource(LayerIcons.Check), "In use", Modifier.size(24.dp), tint = MaterialTheme.colorScheme.primary)
                 }
             }
         }
@@ -1500,7 +1525,7 @@ private fun ModelSheet(current: ModelChoice, title: String, onDismiss: () -> Uni
 @Composable
 private fun ColumnScope.LeftBehindPicture(b: ImageBitmap, onClick: (() -> Unit)?) = Image(
     b, "The app as Helm left it",
-    Modifier.width(168.dp).aspectRatio(b.width.toFloat() / b.height).clip(RoundedCornerShape(12.dp)).then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier),
+    Modifier.width(168.dp).aspectRatio(b.width.toFloat() / b.height).clip(TileShape).then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier),
 )
 
 @Composable
@@ -1565,8 +1590,8 @@ internal fun requestSize(bytes: Int) = when {
 @Composable
 private fun ContextLine(name: String, value: String) {
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text(name, Modifier.weight(1f))
-        Text(value)
+        Text(name, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text(value, style = MaterialTheme.typography.bodyMedium.tabular)
     }
 }
 
@@ -1584,13 +1609,13 @@ private fun ContextSheet(
     ModalBottomSheet(onDismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
         containerColor = scheme.surfaceContainerLow) {
         Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).navigationBarsPadding()
-            .padding(horizontal = 24.dp).padding(bottom = 24.dp), Arrangement.spacedBy(10.dp)) {
+            .padding(horizontal = 24.dp).padding(bottom = 24.dp), Arrangement.spacedBy(12.dp)) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Text(usage.title, Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
-                if (usage.fill != null) Text(usage.percent, style = MaterialTheme.typography.titleLarge)
+                if (usage.fill != null) Text(usage.percent, style = MaterialTheme.typography.titleLarge.tabular)
             }
             val active = "~${count(usage.activeTokens)}"
-            Text(usage.tokenLimit?.let { "$active of ${count(it)} tokens" } ?: "$active tokens · limit unknown")
+            Text(usage.tokenLimit?.let { "$active of ${count(it)} tokens" } ?: "$active tokens · limit unknown", style = MaterialTheme.typography.bodyLarge.tabular)
             usage.tokenRatio?.let { ratio ->
                 val fill = ratio.coerceIn(0f, 1f)
                 val barColor = scheme.primary
@@ -1610,21 +1635,19 @@ private fun ContextSheet(
                 usage.onPhone -> "On this phone, long tool results are shortened to fit."
                 else -> "Helm can shorten older context while keeping your chat intact."
             }, style = MaterialTheme.typography.bodyMedium, color = scheme.onSurfaceVariant)
-            if (usage.lastCompactionId != null) {
-                Text("Last compaction", style = MaterialTheme.typography.titleSmall)
-                lastCompaction?.deltaLabel()?.let {
-                    Text(it, style = MaterialTheme.typography.bodyMedium.copy(fontFeatureSettings = "tnum"))
-                }
-                Text(buildList {
-                    val t = usage.trimmedCount
-                    val c = usage.collapsedCount
-                    if (t > 0) add(if (t == 1) "1 tool result trimmed" else "$t tool results trimmed")
-                    if (c > 0) add(if (c == 1) "1 section summarized" else "$c sections summarized")
-                }.joinToString(", "), style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"), color = scheme.onSurfaceVariant)
-                if (onView != null) TextButton(onView, Modifier.heightIn(min = 48.dp)) {
-                    Icon(painterResource(R.drawable.ic_helm_compact), null, Modifier.size(18.dp))
-                    Spacer(Modifier.width(8.dp))
-                    Text("View last compaction")
+            val changes = buildList {
+                val t = usage.trimmedCount
+                val c = usage.collapsedCount
+                if (t > 0) add(if (t == 1) "1 tool result trimmed" else "$t tool results trimmed")
+                if (c > 0) add(if (c == 1) "1 section summarized" else "$c sections summarized")
+            }.joinToString(", ")
+            val delta = lastCompaction?.deltaLabel()
+            if (usage.lastCompactionId != null && (delta != null || changes.isNotEmpty() || onView != null)) {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text("Last compaction", style = MaterialTheme.typography.titleSmall)
+                    if (delta != null) Text(delta, style = MaterialTheme.typography.bodyMedium.tabular)
+                    if (changes.isNotEmpty()) Text(changes, style = MaterialTheme.typography.bodySmall.tabular, color = scheme.onSurfaceVariant)
+                    if (onView != null) InlineAction("View last compaction", onClick = onView)
                 }
             }
             HorizontalDivider()
@@ -1743,7 +1766,7 @@ fun Composer(
                     )
                     if (onStop != null && ownership !is ScreenOwnership.RecoveryRequired) {
                         if (ready) LayerIconButton(R.drawable.ic_helm_stop, "Stop", onClick = onStop)
-                        else IconButton(onStop, Modifier.size(48.dp).padding(4.dp), colors = IconButtonDefaults.iconButtonColors(containerColor = scheme.primary, contentColor = scheme.onPrimary)) {
+                        else IconButton(onStop, Modifier.size(TouchMin), colors = IconButtonDefaults.iconButtonColors(containerColor = scheme.primary, contentColor = scheme.onPrimary)) {
                             Icon(painterResource(R.drawable.ic_helm_stop), "Stop", Modifier.size(24.dp))
                         }
                     }
@@ -1771,7 +1794,7 @@ private fun SendButton(usual: How?, onSend: (How?) -> Unit) {
     val feel = LocalHapticFeedback.current
     val scheme = MaterialTheme.colorScheme
     Box(
-        Modifier.size(48.dp).padding(4.dp).clip(CircleShape).background(scheme.primary).combinedClickable(
+        Modifier.size(TouchMin).clip(CircleShape).background(scheme.primary).combinedClickable(
             role = Role.Button, onLongClickLabel = if (usual != null) "Choose when it's read" else null,
             onLongClick = if (usual != null) ({ feel.performHapticFeedback(HapticFeedbackType.LongPress); choosing = true }) else null,
         ) { onSend(null) }.semantics {
@@ -1791,12 +1814,12 @@ private fun SendMenu(open: Boolean, usual: How, onDismiss: () -> Unit, onSend: (
 
 @OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
 @Composable
-private fun AddSheet(onDismiss: () -> Unit, onPick: (Pick) -> Unit) = androidx.compose.material3.ModalBottomSheet(onDismiss) {
-    Row(Modifier.fillMaxWidth().navigationBarsPadding().padding(start = 16.dp, end = 16.dp, bottom = 16.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+private fun AddSheet(onDismiss: () -> Unit, onPick: (Pick) -> Unit) = ModalBottomSheet(onDismiss, containerColor = MaterialTheme.colorScheme.surfaceContainerLow) {
+    Row(Modifier.fillMaxWidth().navigationBarsPadding().padding(start = 24.dp, end = 24.dp, bottom = 16.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
         for ((what, icon, name) in listOf(
             Triple(Pick.CAMERA, R.drawable.ic_helm_camera, "Camera"), Triple(Pick.PHOTOS, LayerIcons.Image, "Photos"), Triple(Pick.FILES, R.drawable.ic_helm_file, "Files"),
-        )) Surface({ onPick(what) }, Modifier.weight(1f), shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.surfaceContainerHighest) {
-            Column(Modifier.padding(vertical = 20.dp), Arrangement.spacedBy(8.dp), Alignment.CenterHorizontally) {
+        )) Surface({ onPick(what) }, Modifier.weight(1f), shape = TileShape, color = MaterialTheme.colorScheme.surfaceContainerHighest) {
+            Column(Modifier.padding(vertical = 16.dp), Arrangement.spacedBy(8.dp), Alignment.CenterHorizontally) {
                 Icon(painterResource(icon), null, Modifier.size(24.dp))
                 Text(name, style = MaterialTheme.typography.labelLarge, maxLines = 1)
             }
@@ -1811,7 +1834,8 @@ private fun ToolSheet(
     off: Set<Tools.Group>, onDismiss: () -> Unit, onPhoneFix: () -> Unit, onLinux: () -> Unit,
     onAllow: (Tools.Group, Boolean) -> Unit,
 ) = androidx.compose.material3.ModalBottomSheet(onDismiss, containerColor = MaterialTheme.colorScheme.surfaceContainerLow) {
-    Column(Modifier.navigationBarsPadding().padding(bottom = 8.dp)) {
+    Column(Modifier.navigationBarsPadding().verticalScroll(rememberScrollState()).padding(bottom = 8.dp)) {
+        Text("Tools", Modifier.padding(horizontal = 24.dp, vertical = 8.dp), style = MaterialTheme.typography.titleMedium)
         val ctx = LocalContext.current
         val agent = ctx.agent
         val linux by agent.linux.state.collectAsState()
@@ -1855,7 +1879,7 @@ private fun ToolRow(
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp),
     ) {
         Column(Modifier.weight(1f)) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(g.label, style = MaterialTheme.typography.bodyLarge)
                 if (g.needsLayer) {
                     Icon(
@@ -1874,27 +1898,17 @@ private fun ToolRow(
                 style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             if (phoneBlocked) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                Text(
+                    when (shell) {
+                        LayerShell.State.HELPER_STOPPED -> "Layer's phone bridge stopped after restart."
+                        LayerShell.State.OLD_LAYER -> "Update Layer to connect."
+                        else -> "Allow phone access in Layer to connect."
+                    },
                     modifier = Modifier.padding(top = 4.dp),
-                ) {
-                    Text(
-                        when (shell) {
-                            LayerShell.State.HELPER_STOPPED -> "Layer's phone bridge stopped after restart."
-                            LayerShell.State.OLD_LAYER -> "Update Layer to connect."
-                            else -> "Allow phone access in Layer to connect."
-                        },
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.error,
-                        modifier = Modifier.weight(1f, fill = false),
-                    )
-                    if (shell != LayerShell.State.OLD_LAYER) {
-                        TextButton(onPhoneFix, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)) {
-                            Text("Open Layer")
-                        }
-                    }
-                }
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                )
+                if (shell != LayerShell.State.OLD_LAYER) InlineAction("Open Layer", onClick = onPhoneFix)
             }
         }
         if (g == Tools.Group.LINUX && linux == Linux.State.NOT_ALLOWED) {
@@ -1928,7 +1942,7 @@ private fun FileRow(files: List<Attached>, onRemove: ((Attached) -> Unit)?, onVi
             }
             val picture = shown[a.id]
             Box {
-                Surface(Modifier.height(72.dp), shape = RoundedCornerShape(12.dp), color = MaterialTheme.colorScheme.surfaceContainerHighest) {
+                Surface(Modifier.height(72.dp), shape = TileShape, color = MaterialTheme.colorScheme.surfaceContainerHighest) {
                     if (picture != null) Image(
                         picture, a.name,
                         Modifier.size(72.dp).onGloballyPositioned { spots[a.id] = it.spot() }.then(if (onRemove == null) Modifier.clickable(onClickLabel = "Look closer") { view(a) } else Modifier),

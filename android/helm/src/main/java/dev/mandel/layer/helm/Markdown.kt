@@ -13,7 +13,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.DisableSelection
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -57,6 +56,7 @@ import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.em
 import dev.mandel.layer.design.LayerIcons
+import dev.mandel.layer.design.TileShape
 import dev.mandel.layer.design.TouchMin
 import kotlinx.coroutines.delay
 
@@ -336,7 +336,7 @@ private fun CodeHeader(language: String?, colors: MarkdownColors, onCopy: () -> 
             contentPadding = PaddingValues(horizontal = 12.dp),
         ) {
             Icon(painterResource(if (copied) LayerIcons.Check else LayerIcons.Copy), null, Modifier.size(18.dp), tint)
-            Text(if (copied) "Copied" else "Copy", Modifier.padding(start = 6.dp), color = tint)
+            Text(if (copied) "Copied" else "Copy", Modifier.padding(start = 8.dp), color = tint)
         }
     }
 }
@@ -349,7 +349,7 @@ internal fun CodeBox(
     colors: MarkdownColors = markdownColors(MaterialTheme.colorScheme.surface, bubble = false),
     header: (@Composable () -> Unit)? = null,
 ) {
-    Column(modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(colors.chip)) {
+    Column(modifier.fillMaxWidth().clip(TileShape).background(colors.chip)) {
         if (header != null) DisableSelection { header() }
         Text(
             text,
