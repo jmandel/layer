@@ -30,6 +30,92 @@ class CompactionTest {
 
     @After fun done() { chats.db.close(); root.deleteRecursively() }
 
+    @Test fun compactionSizesRoundTripAndOldCarriesRemainReadable() {
+        val c = Compaction(trim = listOf("step"), first = 80000, size = Size(30000, 95000), before = Size(101000, 410000))
+        val e = c.entry()
+        assertEquals(c, Compaction.of(e))
+        val json = JSONObject(e.carry!!)
+        assertEquals(101000, json.remove("beforeTokens"))
+        assertEquals(410000, json.remove("beforeBytes"))
+        assertEquals(c.copy(before = Size(0, 0)), Compaction.of(e.copy(carry = json.toString())))
+    }
+
+    private fun measured(c: Chat) = usage(c).let { Size(it.activeTokens, it.wireBytes) }
+
+    @Test fun manualChangeMeasuresTheSameRequestWithAndWithoutTheTrim() {
+        val id = open()
+        val old = turn(id, much(30000)).single()
+        owner(id, much(21000))
+        val call = turn(id, "", name = Compactor.NAME, args = """{"action":"compact","trim":[${old.seq}]}""").single()
+        val before = chat(id)
+        compactor.run(id, call)
+        val e = chat(id).path.last()
+        val c = Compaction.of(e)!!
+        assertEquals(measured(before), c.before)
+        assertEquals(measured(before.with(e)), c.size)
+        assertTrue(c.before.bytes > c.size.bytes && c.before.tokens > c.size.tokens)
+    }
+
+    @Test fun automaticChangeMeasuresBothSidesBeforeTheFollowingCheck() {
+        limit = 100_000
+        val id = open()
+        turn(id, much(80000))
+        owner(id, much(9000))
+        val before = chat(id)
+        compactor.prepare(id)
+        val e = chat(id).path[before.path.size]
+        val c = Compaction.of(e)!!
+        assertEquals(measured(before), c.before)
+        assertEquals(measured(before.with(e)), c.size)
+        assertTrue(c.size.tokens in 1 until c.before.tokens && c.size.bytes in 1 until c.before.bytes)
+        assertEquals(CompactionSummary.Kind.AutoTrimmed, summary(before.path + e).kind)
+    }
+
+    private fun summary(path: List<Entry>) = CompactionSummary.from(path.last(), path, path.lastIndex)!!
+
+    @Test fun summariesResolveKindsAndCountOnlyThisBranch() {
+        val id = open()
+        val start = owner(id, "hello")
+        val end = turn(id, "result").single().copy(seq = 9)
+        val c = Compaction(first = 80000, before = Size(101000, 480000), size = Size(30000, 110000),
+            trim = listOf(end.id), collapse = listOf(Compaction.Span(start.id, end.id, "Kept this.")))
+        fun show(change: Compaction) = summary(listOf(start, end, change.entry()))
+        val both = show(c)
+        assertEquals(CompactionSummary.Kind.TrimmedAndSummarized, both.kind)
+        assertEquals(CompactionSummary.Kind.Trimmed, show(c.copy(collapse = emptyList())).kind)
+        assertEquals(CompactionSummary.Kind.Summarized, show(c.copy(trim = emptyList())).kind)
+        assertEquals(listOf("Looking"), both.outputs)
+        assertEquals(CompactionSummary.Span("Kept this.", start.seq, 9, 2), both.spans.single())
+        assertEquals(480000, both.beforeBytes)
+        assertEquals(110000, both.afterBytes)
+        assertEquals(71000, both.savedTokens)
+        assertEquals(70, both.savedPercent)
+        assertEquals(0, show(c.copy(size = Size(102000, 0))).savedPercent)
+    }
+
+    @Test fun oldReceiptsTakePrecedenceOverChecksButNeverOverrideStoredCounts() {
+        val check = Compaction(nudge = "index", first = 80000, size = Size(92000, 420000)).entry()
+        assertEquals(CompactionSummary.Kind.Nudge, summary(listOf(check)).kind)
+        val call = turn(open(), "Done. This chat went from about 101,234 to 30,100 tokens. Go on with the job.",
+            name = Compactor.NAME).single()
+        val legacy = Compaction(first = 80000, trim = listOf("missing"))
+        val path = listOf(check, call)
+        val parsed = summary(path + legacy.entry())
+        assertEquals(101234, parsed.beforeTokens)
+        assertEquals(30100, parsed.afterTokens)
+        assertEquals(call.tool, parsed.tool)
+        val stored = summary(path + legacy.copy(before = Size(90000, 1), size = Size(21000, 2)).entry())
+        assertEquals(90000, stored.beforeTokens)
+        assertEquals(21000, stored.afterTokens)
+        val fallback = summary(listOf(check, owner(open(), "more"), legacy.entry()))
+        assertEquals(92000, fallback.beforeTokens)
+        assertEquals(null, fallback.afterTokens)
+        assertEquals(null, fallback.savedPercent)
+        val automatic = summary(listOf(call, legacy.copy(first = 0).entry()))
+        assertEquals(null, automatic.tool)
+        assertEquals(null, automatic.savedTokens)
+    }
+
     // ---- chats to try it on ----
 
     private var ids = 0

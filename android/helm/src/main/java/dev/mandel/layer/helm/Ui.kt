@@ -942,7 +942,8 @@ private fun ChatPane(
     /** Counts up each time a waiting message is taken into the box. */
     var changing by remember { mutableIntStateOf(0) }
     var rewriting by rememberSaveable(chat.id) { mutableStateOf<String?>(null) }
-    val path = remember(chat.path) { chat.path.filter { Compaction.of(it)?.nudge == null } } // that's between Helm and the model
+    val path = chat.path
+    val compactions = remember(path) { CompactionSummary.Branch(path) }
     val idle = run == null
     // Of steps asked for together, the one being done now. Only it moves.
     val current = if (idle) null else (path.lastOrNull { it.tool?.state == ToolRun.State.RUNNING } ?: path.lastOrNull { it.tool?.state == ToolRun.State.FORMING })?.id
@@ -1034,7 +1035,7 @@ private fun ChatPane(
                                         } else Asked(e, idle, onView, onCopy = host.copy) { rewriting = e.id }
                                         Entry.Kind.THINKING -> Thought(e.text, live = run != null && next == null)
                                         Entry.Kind.SAY -> SelectionContainer { Markdown(e.text, host.copy, Modifier.padding(vertical = 8.dp).widthIn(max = 600.dp)) }
-                                        Entry.Kind.COMPACTION -> CompactionRow(e, path, i)
+                                        Entry.Kind.COMPACTION -> CompactionRow(e, compactions, i)
                                         Entry.Kind.TOOL -> when (e.tool?.name) {
                                             Questions.NAME -> if (e.id != active?.id) QuestionRow(e)
                                             Compactor.NAME -> Unit
@@ -1328,68 +1329,6 @@ private fun Thought(text: String, live: Boolean) {
     }
 }
 
-/** Expandable compaction entry: tap to inspect trimmed calls, collapsed notes, size, and raw compaction tool details. */
-@Composable
-private fun CompactionRow(e: Entry, path: List<Entry>, index: Int) {
-    val c = remember(e.id, e.carry) { Compaction.of(e) }
-    val compactorTool = remember(e.id, index, path) {
-        (index - 1 downTo (index - 3).coerceAtLeast(0))
-            .mapNotNull { path.getOrNull(it) }
-            .firstOrNull { it.kind == Entry.Kind.TOOL && it.tool?.name == Compactor.NAME }
-            ?.tool
-    }
-    val isNudge = c?.nudge != null && c.trim.isEmpty() && c.collapse.isEmpty()
-    val title = if (isNudge) "Noticed the chat was getting long" else "Shortened its own memory of the chat up to here"
-    val summaryNote = remember(c, isNudge) {
-        when {
-            c == null -> null
-            isNudge -> if (c.size.tokens > 0) "${c.size.tokens / 1000}k tokens" else null
-            else -> buildList {
-                if (c.trim.isNotEmpty()) add("${c.trim.size} trimmed")
-                if (c.collapse.isNotEmpty()) add("${c.collapse.size} summarized")
-                if (c.size.tokens > 0) add("at ${c.size.tokens / 1000}k tokens")
-            }.joinToString(" · ").ifEmpty { null }
-        }
-    }
-    var open by rememberSaveable(e.id) { mutableStateOf(false) }
-    val byId = remember(open, path) { if (open) path.associateBy { it.id } else emptyMap() }
-    Column(Modifier.fillMaxWidth().clickable { open = !open }) {
-        StepLine(R.drawable.ic_helm_guide, title, Tone.PAST, note = if (open) null else summaryNote)
-        if (open) {
-            val pad = Modifier.padding(start = 30.dp, bottom = 8.dp)
-            SelectionContainer {
-                Column(pad, verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    if (c != null) {
-                        val meta = buildList {
-                            if (c.size.tokens > 0) add("Context size: ${c.size.tokens} tokens (${c.size.bytes / 1024} KB)")
-                            if (c.trim.isNotEmpty()) add("Trimmed tool outputs (${c.trim.size}): " + c.trim.joinToString(", ") { id ->
-                                byId[id]?.tool?.let { Tools.title(it) } ?: id
-                            })
-                        }.joinToString("\n")
-                        if (meta.isNotEmpty()) CodeBox(meta)
-                        for ((idx, span) in c.collapse.withIndex()) {
-                            val header = if (c.collapse.size > 1) "Summary ${idx + 1}:\n" else "Summary:\n"
-                            CodeBox(header + span.note)
-                        }
-                        if (!c.nudge.isNullOrBlank()) {
-                            CodeBox(c.nudge.take(6_000))
-                        }
-                    }
-                    if (compactorTool != null) {
-                        val toolText = buildList {
-                            if (compactorTool.args.isNotBlank()) add("${compactorTool.name} ${compactorTool.args}")
-                            if (compactorTool.output.isNotBlank()) add(compactorTool.output)
-                        }.joinToString("\n\n").take(6_000)
-                        if (toolText.isNotEmpty()) CodeBox(toolText)
-                    } else if (c == null && e.carry != null) {
-                        CodeBox(e.carry.take(6_000))
-                    }
-                }
-            }
-        }
-    }
-}
-
 /** One tool call: what it's for, the code as it's written, its output as it comes, and all of it on a tap. */
 @Composable
 private fun ToolRow(agent: Agent, e: Entry, current: Boolean, phaseAt: Long?, onView: (Viewing) -> Unit) {
@@ -1605,7 +1544,7 @@ private fun ContextRing(agent: Agent, chat: Chat, path: List<Entry>, onView: (In
     }
 }
 
-private fun requestSize(bytes: Int) = when {
+internal fun requestSize(bytes: Int) = when {
     bytes < 1024 -> "$bytes B"
     bytes < 1024 * 1024 -> "${(bytes / 1024f).roundToInt()} KiB"
     bytes % (1024 * 1024) == 0 -> "${bytes / (1024 * 1024)} MiB"
@@ -1653,8 +1592,12 @@ private fun ContextSheet(usage: ContextUsage, chat: Chat, onDismiss: () -> Unit,
                     val c = usage.collapsedCount
                     if (t > 0) add(if (t == 1) "1 tool result trimmed" else "$t tool results trimmed")
                     if (c > 0) add(if (c == 1) "1 section summarized" else "$c sections summarized")
-                }.joinToString(", "))
-                if (onView != null) TextButton(onView) { Text("View last compaction") }
+                }.joinToString(", "), style = MaterialTheme.typography.bodyMedium.copy(fontFeatureSettings = "tnum"))
+                if (onView != null) TextButton(onView, Modifier.heightIn(min = 48.dp)) {
+                    Icon(painterResource(R.drawable.ic_helm_compact), null, Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("View last compaction")
+                }
             }
             HorizontalDivider()
             Text("Whole chat", style = MaterialTheme.typography.titleMedium)

@@ -27,6 +27,8 @@ data class Compaction(
     val size: Size = Size(0, 0),
     /** Where the model's first nudge was, in tokens; 0 for what Helm left out by itself. */
     val first: Int = 0,
+    /** Measured before applying the changes. Zero for older entries and nudges. */
+    val before: Size = Size(0, 0),
 ) {
     /** From one entry's id to another's. */
     data class Span(val from: String, val to: String, val note: String)
@@ -34,7 +36,8 @@ data class Compaction(
     fun entry() = Entry(
         parent = null, kind = Entry.Kind.COMPACTION,
         carry = JSONObject().put("trim", JSONArray(trim)).put("collapse", JSONArray(collapse.map { JSONObject().put("from", it.from).put("to", it.to).put("note", it.note) }))
-            .put("nudge", nudge).put("until", until).put("tokens", size.tokens).put("bytes", size.bytes).put("first", first).toString(),
+            .put("nudge", nudge).put("until", until).put("tokens", size.tokens).put("bytes", size.bytes).put("first", first)
+            .put("beforeTokens", before.tokens).put("beforeBytes", before.bytes).toString(),
     )
 
     companion object {
@@ -46,6 +49,7 @@ data class Compaction(
                 o.getJSONArray("trim").let { a -> List(a.length()) { a.getString(it) } },
                 List(spans.length()) { i -> spans.getJSONObject(i).let { Span(it.getString("from"), it.getString("to"), it.getString("note")) } },
                 o.optString("nudge").ifEmpty { null }, o.optString("until").ifEmpty { null }, Size(o.optInt("tokens"), o.optInt("bytes")), o.optInt("first"),
+                Size(o.optInt("beforeTokens"), o.optInt("beforeBytes")),
             )
         }.getOrNull()
     }
@@ -271,12 +275,12 @@ class Compactor(private val store: Store, private val history: History, private 
         val gone = v.old.flatMap { v.bulky(it) }.takeWhile { e ->
             (room.level(left) >= 0).also { left = Size(left.tokens - e.tool!!.result.length / CHARS, left.bytes - bytes(JSONObject.quote(e.tool.result))) }
         }
-        val e = Compaction(trim = gone.map { it.id }).entry().copy(parent = c.leaf)
-        val after = if (gone.isEmpty()) size else size(c.with(e))
+        val change = Compaction(trim = gone.map { it.id }, before = size)
+        val after = if (gone.isEmpty()) size else size(c.with(change.entry().copy(parent = c.leaf)))
         val worth = size.tokens - after.tokens >= room.tokens.step / 2 || size.bytes - after.bytes >= room.bytes.step / 2
         val go = gone.isNotEmpty() && (worth || room.tooMuch(size))
         if (room.over(if (go) after else size)) full += c.id
-        if (go) store.edit(c.id) { it.with(e) }
+        if (go) add(c.id, change.copy(size = after))
         return go
     }
 
@@ -302,9 +306,10 @@ class Compactor(private val store: Store, private val history: History, private 
         val k = Compaction(view.trims(trim, problems), view.spans(collapse, problems), first = room.tokens.first)
         if (problems.isEmpty() && k.trim.isEmpty() && k.collapse.isEmpty()) problems += "nothing to compact: give trim, collapse or both, or use skip"
         if (problems.isNotEmpty()) return "error: nothing was changed. " + (if (problems.size == 1) "There's 1 problem" else "There are ${problems.size} problems") + ":\n" + problems.joinToString("\n") { "- $it" } + "\nPut ${if (problems.size == 1) "it" else "them"} right and send all of it again; keep the notes that were fine."
+        val before = size(c)
         val after = size(c.with(k.entry().copy(parent = c.leaf)))
-        val said = "Done. This chat went from about ${n(size(c).tokens)} to ${n(after.tokens)} tokens. Go on with the job."
-        val e = k.copy(size = after).entry()
+        val said = "Done. This chat went from about ${n(before.tokens)} to ${n(after.tokens)} tokens. Go on with the job."
+        val e = k.copy(before = before, size = after).entry()
         // Together, so that no end of Helm comes between them.
         store.edit(id) { now -> now.with(e.copy(parent = now.leaf)).update(call.id) { it.copy(tool = it.tool!!.copy(output = said, state = ToolRun.State.DONE)) } }
         return said
