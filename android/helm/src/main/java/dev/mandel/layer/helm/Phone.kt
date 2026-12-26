@@ -130,8 +130,9 @@ class ServerProvider : ContentProvider() {
             "ask" -> if (!arg.isNullOrBlank()) return Bundle().apply {
                 val agent = context!!.agent
                 val chosen = extras?.getString("model")?.trim()?.takeIf { it.isNotEmpty() }?.let { spec ->
+                    if (agent.models.value.size <= 1) runBlocking(Dispatchers.IO) { agent.refreshModels().join() }
                     runCatching { agent.resolveModel(spec) }.getOrElse {
-                        val parts = spec.split(":", limit = 2)
+                        val parts = spec.split("/", limit = 2)
                         if (parts.size == 2) ModelChoice(parts[1] + if (parts[0] == "local") " · On this phone" else "", parts[0], parts[1])
                         else throw it
                     }
