@@ -124,7 +124,7 @@ fun rows(path: List<Entry>, compact: Boolean, includeNudges: Boolean = compact):
                     }
                 }
             }
-            e.kind == Entry.Kind.OWNER -> rows += Row(mutableListOf(e))
+            e.kind == Entry.Kind.OWNER || e.kind == Entry.Kind.MESSAGE -> rows += Row(mutableListOf(e))
             e.turn.isEmpty() -> {} // a problem: shown to the owner only
             last != null && last.note == null && last.to === before && last.from.turn == e.turn -> last.entries += e
             else -> rows += Row(mutableListOf(e))

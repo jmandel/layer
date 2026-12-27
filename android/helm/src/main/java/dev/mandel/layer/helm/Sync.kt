@@ -62,6 +62,7 @@ class Sync(ctx: Context, private val chats: Chats, private val store: Store, pri
         for (id in local) {
             if (id in running) continue
             val c = chats.db.skeleton(id) ?: continue
+            if (c.agent != null) continue
             val r = remote.optJSONObject(id)
             if (r == null) {
                 if ((removed[id] ?: 0) > c.updatedAt) { store.chat(id); idle(id) { drop(id) }; changed = true } else push(c)

@@ -22,6 +22,11 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
+internal sealed class Wake(val chatId: String) {
+    class Watch(val event: LiveWake) : Wake(event.chatId)
+    class Messages(chatId: String) : Wake(chatId)
+}
+
 /** What a chat works with: a model, and the tools it calls. */
 interface World {
     /** Gets ready for a chat's work. */
@@ -74,28 +79,52 @@ class Worker(
     internal var retireWatch: (String) -> Unit = {}
     internal var ready: (LiveWake) -> Boolean = { false }
     internal var delivered: (LiveWake) -> Unit = {}
-    private val pending = mutableMapOf<String, LiveWake>()
+    internal val agents = AgentRuntime(store, this)
+    private val watches = mutableMapOf<String, Wake.Watch>()
+    private val messages = mutableMapOf<String, Wake.Messages>()
 
     internal fun liveWake(id: String) = synchronized(lock) { busy[id]?.wake }
     internal fun cancelWake(id: String, token: String) = synchronized(lock) {
-        if (pending[id]?.token == token) pending.remove(id)
+        if (watches[id]?.event?.token == token) watches.remove(id)
     }
 
-    internal fun wake(event: LiveWake): Boolean = synchronized(lock) {
-        val id = event.chatId
-        if (!ready(event) || id in pending || store.open.value[id] == null) return false
-        pending[id] = event
+    internal fun cancelWakes(id: String) = synchronized(lock) {
+        watches.remove(id)
+        messages.remove(id)
+        retireWatch(id)
+    }
+
+    internal fun wake(event: LiveWake) = wake(Wake.Watch(event))
+
+    internal fun wake(wake: Wake): Boolean = synchronized(lock) {
+        val id = wake.chatId
+        when (wake) {
+            is Wake.Watch -> {
+                if (!ready(wake.event) || id in watches || store.open.value[id] == null) return false
+                watches[id] = wake
+            }
+            is Wake.Messages -> messages[id] = wake
+        }
         deliver(id)
         true
     }
 
     private fun deliver(id: String): Boolean {
-        val event = pending[id] ?: return false
-        if (id in busy || id in deferred || store.open.value[id]?.pendingQuestions() != null) return false
-        pending.remove(id)
-        if (!ready(event) || store.open.value[id] == null) return false
+        if (id in busy || id in deferred || (id !in watches && id !in messages)) return false
+        val chat = store.chat(id) ?: return false
+        if (chat.pendingQuestions() != null) return false
+        val event = watches.remove(id)?.event?.takeIf(ready)
+        if (event == null && id !in messages) return false
         launchRun(id, emptyList(), null, resumable = false, wake = event) { work(id) }
         return true
+    }
+
+    private fun readMessages(id: String): Boolean = synchronized(lock) {
+        val run = busy.getValue(id)
+        if (run.stopped || run.armed || run.scheduled != null || id in watches || id !in messages) return false
+        messages.remove(id)
+        agents.drain(id)
+        true
     }
 
     private val busy = HashMap<String, Busy>()
@@ -116,7 +145,7 @@ class Worker(
 
     internal enum class YieldReason { ScheduledWait, TriggerDisposition, Questions }
 
-    private class Busy(val execution: Execution? = null, val resumable: Boolean = true, val wake: LiveWake? = null) {
+    private class Busy(val child: AgentLink?, val execution: Execution? = null, val resumable: Boolean = true, val wake: LiveWake? = null) {
         var reason: YieldReason? = null
         val scheduled get() = execution?.spec
         var remaining = scheduled?.maxSteps
@@ -284,6 +313,12 @@ class Worker(
      * Unmatched messages for non-resumed chats go back to the owner's drafts.
      */
     fun recover(resumeActive: Boolean = false, nowMs: Long = System.currentTimeMillis()) {
+        synchronized(lock) {
+            for ((root, id) in store.swarm.working()) if (id !in busy) {
+                store.chat(id)?.let { reconcileInterruptedTools(id, it) }
+                store.swarm.setMemberState(root, id, MemberState.Stopped)
+            }
+        }
         val pendingRuns = active?.left.orEmpty()
         val resumed = HashSet<String>()
         if (resumeActive && pendingRuns.isNotEmpty()) {
@@ -292,6 +327,7 @@ class Worker(
                 synchronized(lock) {
                     if (id in busy) return@synchronized
                     val c = store.chat(id) ?: return@synchronized
+                    if (c.agent != null) return@synchronized
                     val rawAsks = unread.left[id].orEmpty().filter { c.entry(it.id) == null && !drafts.has(it.id) }
                     // Normalize NOW ahead of NEXT so urgent instructions always run before the next turn,
                     // keeping NEXT in order and AFTER one-at-a-time on completion.
@@ -407,6 +443,8 @@ class Worker(
         }
     }
 
+    internal fun child(id: String) = synchronized(lock) { busy[id]?.child ?: store.open.value[id]?.agent }
+
     internal fun execution(id: String) = synchronized(lock) { busy[id]?.execution }
     internal fun scheduledSpec(id: String) = synchronized(lock) { busy[id]?.scheduled }
 
@@ -513,10 +551,11 @@ class Worker(
         wake: LiveWake? = null,
         doing: suspend () -> Unit,
     ): Busy {
-        val b = Busy(spec, resumable = spec == null && resumable, wake = wake)
+        val child = store.chat(id)?.agent
+        val b = Busy(child, spec, resumable = child == null && spec == null && resumable, wake = wake)
         busy[id] = b
         val run = Run(id, startedAt, "Starting", statusAt = clock(), queued = queued)
-        store.begin(if (spec == null) attachScreen(run) else run)
+        store.begin(if (spec == null && child == null) attachScreen(run) else run)
         if (wake != null) delivered(wake)
         if (b.resumable) active?.mark(id, startedAt, appUpdateTime, resumeCount)
         keep(id)
@@ -582,20 +621,27 @@ class Worker(
             }
             if (b.resumable) active?.clear(id)
             if (deliver(id)) return
+            b.child?.let { link ->
+                runCatching { store.swarm.setMemberState(link.rootId, id, MemberState.Stopped) }
+            }
             store.end(id)
             unread.hold(id, emptyList())
         }
-        if (b.scheduled == null) ended(id)
+        if (b.scheduled == null && b.child == null) ended(id)
     }
 
     private suspend fun work(id: String) {
+        val child = store.chat(id)?.agent
+        var turns = 0
         world.arrive(id)
         var lastDid = ""
         var repeats = 0
         var nudge: String? = null
         while (true) {
             store.awaitHelm(id)
+            if (child != null) check(++turns <= AgentPolicy.MAX_TURNS) { "Reached the child turn limit" }
             readNext(id)
+            readMessages(id)
             store.phase(id, "Preparing history", clock())
             world.prepare(id)
             val told = nudge
@@ -609,7 +655,13 @@ class Worker(
             store.awaitHelm(id)
             if (synchronized(lock) { busy[id]?.armed == true }) return
             if (calls.isEmpty()) {
-                if (scheduledSpec(id) != null || !readNext(id, done = true)) return
+                if (child != null) synchronized(lock) {
+                    val turn = store.run(id)?.turnId
+                    val reply = store.chat(id)?.path.orEmpty().filter { it.turn == turn && it.kind == Entry.Kind.SAY }
+                        .joinToString("\n") { it.text }
+                    if (!busy.getValue(id).stopped) agents.complete(id, reply)
+                }
+                if (scheduledSpec(id) != null || (!readNext(id, done = true) && !readMessages(id))) return
                 continue
             }
             // The same calls giving the same results (ignoring live clocks/counters), over and over: say so once, then give up.

@@ -8,6 +8,13 @@ import org.json.JSONObject
 import java.io.File
 import java.util.UUID
 
+enum class AgentKind { DIRECT, SWARM }
+
+data class AgentLink(
+    val rootId: String, val parentId: String, val name: String, val kind: AgentKind,
+    val role: String, val forkEntryId: String? = null,
+)
+
 /** A tool call: what the model asked, and what came back. */
 data class ToolRun(
     val callId: String,
@@ -60,8 +67,11 @@ data class Entry(
     /** Its number in the chat, from 1, given by [Chat.with]. It never changes, and one that's dropped isn't given again. */
     val seq: Int = 0,
     val routineRunId: String? = null,
+    val sender: String = "",
+    val messageSeq: Int = 0,
+    val channel: String = "",
 ) {
-    enum class Kind { OWNER, THINKING, SAY, TOOL, PROBLEM, COMPACTION }
+    enum class Kind { MESSAGE, OWNER, THINKING, SAY, TOOL, PROBLEM, COMPACTION }
 }
 
 internal fun List<Entry>.terminalQuestion(): Entry? {
@@ -107,6 +117,9 @@ data class Chat(
     /** The last [Entry.seq] given. */
     val seqs: Int = 0,
     val originRoutineId: String? = null, val originRunId: String? = null, val promotedAt: Long? = null,
+    val agent: AgentLink? = null,
+    val pinnedAt: Long? = null,
+    val archivedAt: Long? = null,
 ) {
     private val byId by lazy { entries.associateBy { it.id } }
     private val children by lazy { entries.groupBy { it.parent } }
@@ -161,6 +174,7 @@ data class Chat(
 
     val head get() = Head(
         id, title, summary, updatedAt, originRoutineId, originRunId, promotedAt,
+        pinnedAt = pinnedAt, archivedAt = archivedAt,
         createdAt = entries.minOfOrNull { it.at } ?: updatedAt,
         tokensIn = tokensIn,
         tokensOut = tokensOut,
@@ -191,6 +205,8 @@ data class Head(
     val turns: Int = 0,
     val tools: Int = 0,
     val hasPendingQuestion: Boolean = false,
+    val pinnedAt: Long? = null,
+    val archivedAt: Long? = null,
 ) {
     val personal get() = originRoutineId == null || promotedAt != null
     val totalTokens get() = tokensIn + tokensOut
@@ -264,6 +280,11 @@ class Chats(ctx: Context) {
         private const val WHOLE = ".full.webp"
 
         fun encode(c: Chat): JSONObject = JSONObject()
+            .put("pinnedAt", c.pinnedAt).put("archivedAt", c.archivedAt)
+            .put("agent", c.agent?.let {
+                JSONObject().put("rootId", it.rootId).put("parentId", it.parentId).put("name", it.name)
+                    .put("kind", it.kind.name).put("role", it.role).put("forkEntryId", it.forkEntryId)
+            })
             .put("originRoutineId", c.originRoutineId).put("originRunId", c.originRunId).put("promotedAt", c.promotedAt)
             .put("id", c.id).put("title", c.title).put("updatedAt", c.updatedAt).put("leaf", c.leaf ?: "")
             .put("model", JSONObject().put("label", c.model.label).put("account", c.model.accountId ?: "").put("id", c.model.modelId ?: ""))
@@ -274,6 +295,9 @@ class Chats(ctx: Context) {
             .put("id", e.id).put("parent", e.parent ?: "").put("kind", e.kind.name).put("text", e.text).put("turn", e.turn)
             .put("model", e.model).put("at", e.at).put("seen", e.seen).put("carry", e.carry ?: "")
             .apply {
+                if (e.sender.isNotEmpty()) put("sender", e.sender)
+                if (e.messageSeq != 0) put("messageSeq", e.messageSeq)
+                if (e.channel.isNotEmpty()) put("channel", e.channel)
                 if (e.files.isNotEmpty()) put("files", JSONArray().apply { for (f in e.files) put(f.encode()) })
                 e.tool?.let {
                     val stopped = it.state == ToolRun.State.STOPPED
@@ -292,6 +316,12 @@ class Chats(ctx: Context) {
             val m = o.optJSONObject("model") ?: JSONObject()
             return Chat(
                 originRoutineId = o.opt("originRoutineId") as? String, originRunId = o.opt("originRunId") as? String,
+                pinnedAt = (o.opt("pinnedAt") as? Number)?.toLong(),
+                archivedAt = (o.opt("archivedAt") as? Number)?.toLong(),
+                agent = o.optJSONObject("agent")?.let {
+                    AgentLink(it.getString("rootId"), it.getString("parentId"), it.getString("name"),
+                        AgentKind.valueOf(it.getString("kind")), it.getString("role"), it.opt("forkEntryId") as? String)
+                },
                 promotedAt = (o.opt("promotedAt") as? Number)?.toLong(),
                 id = o.getString("id"), title = o.optString("title"), updatedAt = o.optLong("updatedAt"),
                 leaf = o.optString("leaf").ifEmpty { null },
@@ -306,6 +336,7 @@ class Chats(ctx: Context) {
         fun entry(o: JSONObject): Entry = Entry(
             id = o.getString("id"), parent = o.optString("parent").ifEmpty { null }, kind = Entry.Kind.valueOf(o.getString("kind")),
             text = o.optString("text"), turn = o.optString("turn"), model = o.optString("model"), at = o.optLong("at"),
+            sender = o.optString("sender"), messageSeq = o.optInt("messageSeq"), channel = o.optString("channel"),
             routineRunId = o.opt("routineRunId") as? String, seen = o.optString("seen"), files = Attached.decode(o.optJSONArray("files")), carry = o.optString("carry").ifEmpty { null },
             tool = o.optJSONObject("tool")?.let {
                 val state = ToolRun.State.valueOf(it.getString("state"))

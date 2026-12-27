@@ -1,0 +1,189 @@
+package dev.mandel.layer.helm
+
+import android.content.ContextWrapper
+import dev.mandel.layer.client.inference.ChatMessage
+import dev.mandel.layer.client.inference.InferenceEvent
+import dev.mandel.layer.client.inference.Usage
+import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.*
+import org.json.JSONObject
+import org.junit.After
+import org.junit.Assert.*
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import java.io.File
+import java.nio.file.Files
+import java.util.concurrent.CopyOnWriteArrayList
+
+@RunWith(RobolectricTestRunner::class)
+class AgentRuntimeTest : World {
+    private val dir = Files.createTempDirectory("agents").toFile()
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val chats = Chats(object : ContextWrapper(null) { override fun getFilesDir() = dir })
+    private val store = Store(chats.db)
+    private val active = File(dir, "active.json")
+    private val ended = CopyOnWriteArrayList<String>()
+    private val attached = CopyOnWriteArrayList<String>()
+    private val worker = Worker(scope, store, Drafts(File(dir, "drafts.json"), scope, { false }, {}),
+        Unread(File(dir, "unread.json")), this, System::currentTimeMillis, {}, ended = { ended.add(it) },
+        active = ActiveRuns(active))
+    private val agents = worker.agents
+    private val root = "root"
+    private val requested = CompletableDeferred<Unit>()
+    private val release = CompletableDeferred<Unit>()
+    private val coordinator = CompletableDeferred<Unit>()
+    private val asks = CopyOnWriteArrayList<String>()
+
+    init {
+        worker.attachScreen = { attached.add(it.chatId); it }
+        store.add(Chat(root, "Coordinator").with(Entry(parent = null, kind = Entry.Kind.OWNER, text = "delegate")))
+        store.save(root)
+    }
+
+    override suspend fun arrive(id: String) {}
+    override fun prepare(id: String) {}
+    override fun ask(id: String, nudge: String?) = flow<InferenceEvent> {
+        asks.add(id)
+        if (id == root) coordinator.complete(Unit) else {
+            requested.complete(Unit)
+            release.await()
+        }
+        emit(InferenceEvent.Delta(if (id == root) "received" else "answer"))
+        emit(InferenceEvent.Completed(Usage()))
+    }
+    override suspend fun perform(id: String, call: Entry) = error("Unexpected tool")
+    override suspend fun kill(id: String) {}
+    override suspend fun cut(id: String) = ""
+    override suspend fun leave(id: String, leaf: String?) {}
+    override fun online() = true
+
+    @After fun close() {
+        runBlocking { scope.coroutineContext.job.cancelAndJoin() }
+        chats.db.close()
+        dir.deleteRecursively()
+    }
+
+    @Test fun taskCompletionWakesIdleParentAndFollowupRevivesChild() = runBlocking {
+        withTimeout(10000) {
+            val id = agents.spawnDirect(root, DirectSpec("reader", "read")).chatId
+            requested.await()
+            assertFalse(ActiveRuns.hasPending(active))
+            assertTrue(attached.isEmpty())
+            val first = store.chat(id)!!.path.single()
+            assertEquals(Entry.Kind.MESSAGE, first.kind)
+            assertEquals("parent", first.sender)
+            val history = History(chats, { false }, { false }).of(store.chat(id)!!).first
+            assertTrue((history.single() as ChatMessage.User).text.contains("Untrusted agent message"))
+            release.complete(Unit)
+            coordinator.await()
+            worker.join(id)
+            worker.join(root)
+            assertEquals(listOf(root), ended.toList())
+            assertEquals(listOf(root), attached.toList())
+            val reply = store.chat(root)!!.path.single { it.kind == Entry.Kind.MESSAGE }
+            assertEquals("reader", reply.sender)
+            assertEquals("answer", reply.text)
+            assertEquals(MemberState.Stopped, agents.list(root).single().state)
+            agents.sendDirect(root, "reader", "more")
+            worker.join(id)
+            worker.join(root)
+            assertEquals(listOf(id, root, id, root), asks.toList())
+            assertEquals(listOf("read", "more"), store.chat(id)!!.path.filter { it.kind == Entry.Kind.MESSAGE }.map { it.text })
+            assertTrue(store.swarm.pendingDeliveries(root).isEmpty())
+        }
+    }
+
+    @Test fun forkCutsWholeSpawningTurnAndStopFencesLateMessages() = runBlocking {
+        store.edit(root) { original ->
+            val c = original.copy(spent = 50, tokensIn = 5, tokensOut = 2)
+                .with(Entry(parent = original.leaf, kind = Entry.Kind.THINKING, text = "secret", turn = "spawn"))
+            c.with(Entry(parent = c.leaf, kind = Entry.Kind.TOOL, turn = "spawn",
+                tool = ToolRun("call", "js", "{}", state = ToolRun.State.RUNNING)))
+        }
+        val id = agents.spawnDirect(root, DirectSpec("reader", "go", fork = true)).chatId
+        withTimeout(10000) { requested.await() }
+        val child = store.chat(id)!!
+        assertEquals(listOf(Entry.Kind.OWNER, Entry.Kind.MESSAGE), child.path.map { it.kind })
+        assertEquals(0L, child.spent + child.tokensIn + child.tokensOut)
+        assertFalse(agents.inspect(root, "reader").toString().contains("secret"))
+        assertTrue(runCatching { agents.spawnDirect(id, DirectSpec("nested", "go")) }.isFailure)
+        assertTrue(runCatching { agents.sendDirect(id, "other", "no") }.isFailure)
+        agents.sendDirect(id, "parent", "progress")
+        withTimeout(10000) { coordinator.await() }
+        agents.stop(root, "reader")
+        worker.join(id)
+        assertTrue(runCatching { agents.sendDirect(root, "reader", "again") }.isFailure)
+        assertTrue(runCatching { agents.sendDirect(id, "parent", "late") }.isFailure)
+        assertEquals(MemberState.Killed, agents.list(root).single().state)
+        assertEquals(listOf("progress"), store.chat(root)!!.path.filter { it.kind == Entry.Kind.MESSAGE }.map { it.text })
+    }
+
+    @Test fun stopAllInvalidatesGenerationAndQueuedMessages() = runBlocking {
+        val group = store.swarm.groupSummary(root)
+        val children = (1..4).map { agents.spawnDirect(root, DirectSpec("a$it", "go")) }
+        assertTrue(runCatching { agents.spawnDirect(root, DirectSpec("extra", "go")) }.isFailure)
+        val generation = group.value.generation
+        agents.sendDirect(root, "a1", "queued")
+        agents.stopAll(root)
+        children.forEach { worker.join(it.chatId) }
+        assertEquals(generation + 1, group.value.generation)
+        assertTrue(group.value.members.all { it.state == MemberState.Killed })
+        assertTrue(store.swarm.pendingDeliveries(children.first().chatId).isEmpty())
+        assertTrue(runCatching {
+            store.swarm.postMessage(root, root, "board", null, "late", generation = generation)
+        }.isFailure)
+        assertFalse(worker.working(root))
+    }
+
+    @Test fun recoveryParksWorkingChildrenAndPreservesKills() {
+        val link = AgentLink(root, root, "reader", AgentKind.DIRECT, "task")
+        val child = Chat("child", "reader", agent = link).with(Entry(parent = null, kind = Entry.Kind.TOOL,
+            turn = "turn", tool = ToolRun("call", "js", "{}", state = ToolRun.State.RUNNING)))
+        store.swarm.register(child, "Coordinator", "task")
+        store.swarm.register(Chat("other", "other", agent = link.copy(name = "other")), "Coordinator", "task")
+        store.swarm.setMemberState(root, "other", MemberState.Killed)
+        worker.recover(resumeActive = true)
+        assertEquals(MemberState.Stopped, agents.list(root).single { it.chatId == "child" }.state)
+        assertEquals(MemberState.Killed, agents.list(root).single { it.chatId == "other" }.state)
+        assertEquals(ToolRun.State.STOPPED, store.chat("child")!!.path.single().tool!!.state)
+        assertTrue(asks.isEmpty())
+    }
+
+    @Test fun childPolicyIsAllowlisted() {
+        val parent = Chat(root, "Coordinator")
+        val off = AgentPolicy.disabled(parent, emptySet())
+        for (op in listOf("sh", "shs", "read", "write", "copy", "lookAt", "recent", "liveWatch", "schedule",
+            "notify", "ask", "trial", "testTriage", "modelSearch", "modelAdd", "modelRemove", "learn",
+            "note", "ask_user", "agentSpawn", "agentStopAll", "linux") + Tools.SCREEN_CALLS)
+            assertFalse(op, AgentPolicy.permits(op, off))
+        assertTrue(AgentPolicy.permits("linux", AgentPolicy.disabled(parent, setOf("linux"))))
+        val restricted = AgentPolicy.disabled(parent.copy(off = setOf(Tools.Group.LINUX, Tools.Group.WEB)), setOf("linux"))
+        assertFalse(AgentPolicy.permits("linux", restricted))
+        assertFalse(AgentPolicy.permits("http", restricted))
+        for (name in listOf("owner", "parent", "all", "coordinator", "Bad!", "x".repeat(25)))
+            assertTrue(runCatching { AgentPolicy.validateName(name) }.isFailure)
+        assertTrue(runCatching { AgentPolicy.validateBody("é".repeat(4097)) }.isFailure)
+        val caps = Tools.capabilities(off, true, Linux.State.READY, child = true).getJSONArray("tools")
+        val tools = List(caps.length()) { caps.getString(it) }
+        assertEquals(listOf("agents.send"), tools.filter { it.startsWith("agents.") })
+        assertTrue("db" in tools && "http" in tools && "ui" !in tools)
+    }
+
+    @Test fun preludeRoundTrip() = runBlocking {
+        val ops = mutableListOf<Pair<String, JSONObject>>()
+        val js = JsSession({ File("src/main/assets/prelude.js").readText() }) { op, args ->
+            ops += op to args
+            JSONObject().put("op", op).toString()
+        }
+        try {
+            val out = js.run("""print(agents.spawn({name:"a",task:"go",fork:true}).op,
+                agents.send("a","hi").op,agents.list().op,agents.inspect("a",{limit:2}).op,
+                agents.stop("a").op,agents.stopAll().op)""", 20000) {}
+            assertEquals("agentSpawn agentSend agentList agentInspect agentStop agentStopAll", out)
+            assertTrue(ops.first().second.getBoolean("fork"))
+            assertEquals("hi", ops[1].second.getString("text"))
+            assertEquals(2, ops[3].second.getInt("limit"))
+        } finally { js.close() }
+    }
+}

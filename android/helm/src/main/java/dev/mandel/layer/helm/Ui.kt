@@ -1199,6 +1199,7 @@ private fun ChatPane(
                                         }
                                     }
                                     when (e.kind) {
+                                        Entry.Kind.MESSAGE -> SelectionContainer { Text("@${e.sender} · ${e.text}") }
                                         Entry.Kind.OWNER -> if (rewriting == e.id) {
                                             Rewrite(e.text, onCancel = { rewriting = null }) { rewriting = null; follow = true; agent.rewrite(chat.id, e.id, it) }
                                         } else Asked(e, idle, onView, onCopy = host.copy, onSelect = { selecting = TurnSlice.singlePrompt(e.text) }) { rewriting = e.id }
@@ -1465,6 +1466,7 @@ private data class Picking(val rerun: String?)
 
 private fun asText(agent: Agent, chat: Chat) = chat.path.mapNotNull { e ->
     when (e.kind) {
+        Entry.Kind.MESSAGE -> "@${e.sender}: ${e.text}"
         Entry.Kind.OWNER -> "You: ${e.text}"
         Entry.Kind.SAY -> e.text
         Entry.Kind.TOOL -> if (e.tool!!.name == Compactor.NAME) null else "[${Tools.title(e.tool)}]"

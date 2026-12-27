@@ -131,7 +131,7 @@ class ChatDbTest {
         val tool = ToolRun("call", "js", "{}", "full tree", ToolRun.State.DONE)
         val c = Chat("test", "").with(Entry("one", null, Entry.Kind.TOOL, turn = "first", tool = tool))
         SQLiteDatabase.openOrCreateDatabase(file, null).use { d ->
-            ChatDb.TABLES.filterNot { it.contains("routine_chats") }.forEach { d.execSQL(it.replace("printed text, shown text, routine_run_id text,", "printed text,").replace(", origin_routine_id text, origin_run_id text, promoted_at integer","")) }
+            ChatDb.V5_TABLES.filterNot { it.contains("routine_chats") }.forEach { d.execSQL(it.replace("printed text, shown text, routine_run_id text,", "printed text,").replace(", origin_routine_id text, origin_run_id text, promoted_at integer","")) }
             d.version = 1
             d.execSQL("""insert into chats values('test','','',${c.updatedAt},'one','Auto',null,null,null,null,0,0,0,'',1)""")
             d.execSQL("""insert into entries(chat_id, seq, place, id, kind, turn, model, at, tool, call_id, state, pictures, text, args, seen, output)
@@ -152,7 +152,7 @@ class ChatDbTest {
         val copy = File(root, "only.db")
         opened.only("test", copy)
         SQLiteDatabase.openDatabase(copy.path, null, SQLiteDatabase.OPEN_READONLY).use {
-            assertEquals(5, it.version)
+            assertEquals(6, it.version)
             assertEquals(back, it.chat("test", true))
         }
     }

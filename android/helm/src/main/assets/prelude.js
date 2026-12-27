@@ -29,6 +29,14 @@ const _fixtures = opts => {
   }
   return out;
 };
+const agents = Object.freeze({
+  spawn: spec => JSON.parse(_op('agentSpawn', spec)),
+  send: (name, text) => JSON.parse(_op('agentSend', {name, text})),
+  list: () => JSON.parse(_op('agentList')),
+  inspect: (name, {limit} = {}) => JSON.parse(_op('agentInspect', {name, limit})),
+  stop: name => JSON.parse(_op('agentStop', {name})),
+  stopAll: () => JSON.parse(_op('agentStopAll')),
+});
 const schedule = {
   wait: (seconds, prompt, more = {}) => {
     if (typeof seconds !== "object" && Object.keys(more).some(k => k !== "lateSeconds")) throw new Error("Unknown wait option");

@@ -64,7 +64,7 @@ class ChatDb(val file: File, private val old: File) {
      * is done, and if the database turns out to be damaged, once more with a new
      * one. It mustn't be called from within itself.
      */
-    private fun <T> db(f: SQLiteDatabase.() -> T): T = on {
+    internal fun <T> db(f: SQLiteDatabase.() -> T): T = on {
         try { f(opened ?: open()) } catch (e: SQLiteDatabaseCorruptException) {
             if (tried) throw e
             mend()
@@ -136,8 +136,8 @@ class ChatDb(val file: File, private val old: File) {
         val d = SQLiteDatabase.openDatabase(f, how.build())
         try {
             if (d.version == 0 && f == file && made.exists()) throw SQLiteDatabaseCorruptException("the chats are gone from it")
-            check(d.version in 0..5) { "Unsupported chat database" }
-            if (d.version == 0) d.transact { tables.forEach(::execSQL); version = 5 }
+            check(d.version in 0..6) { "Unsupported chat database" }
+            if (d.version == 0) d.transact { tables.forEach(::execSQL); version = 6 }
             if (d.version < 3) d.transact {
                 if ("shown" !in all("pragma table_info(entries)") { getString(1) }) execSQL("alter table entries add column shown text")
                 for (column in listOf("origin_routine_id text", "origin_run_id text", "promoted_at integer")) {
@@ -157,6 +157,16 @@ class ChatDb(val file: File, private val old: File) {
                     if (column.substringBefore(' ') !in cols) execSQL("alter table turn_traces add column $column")
                 }
                 version = 5
+            }
+            if (d.version < 6) d.transact {
+                for ((table, columns) in ADDITIONS) {
+                    val existing = all("pragma table_info($table)") { getString(1) }
+                    for (column in columns) if (column.substringBefore(' ') !in existing)
+                        execSQL("alter table $table add column $column")
+                }
+                // Lookup.One copies the transcript schema alone.
+                if (tables !== TABLES) COORDINATION.forEach(::execSQL)
+                version = 6
             }
             d.count("select count(*) from chats")
         } catch (e: Exception) { d.close(); throw e }
@@ -188,8 +198,8 @@ class ChatDb(val file: File, private val old: File) {
             """select id, cast(title as text), cast(summary as text), cast(updated_at as integer),
                cast(origin_routine_id as text), cast(origin_run_id as text), cast(promoted_at as integer),
                coalesce(cast(tokens_in as integer), 0), coalesce(cast(tokens_out as integer), 0),
-               coalesce(cast(model as text), ''), cast(account as text), cast(model_id as text)
-               from chats where typeof(id) = 'text' order by updated_at desc""",
+               coalesce(cast(model as text), ''), cast(account as text), cast(model_id as text), pinned_at, archived_at
+               from chats where agent_root_id is null and typeof(id) = 'text' order by updated_at desc""",
         ) {
             val id = getString(0)
             val summary = getString(2)
@@ -209,6 +219,8 @@ class ChatDb(val file: File, private val old: File) {
                 tokensOut = getLong(8),
                 modelLabel = getString(9),
                 modelId = getString(11),
+                pinnedAt = if (isNull(12)) null else getLong(12),
+                archivedAt = if (isNull(13)) null else getLong(13),
                 onPhone = account == ModelChoice.ON_PHONE,
                 turns = st?.turns ?: 0,
                 tools = st?.tools ?: 0,
@@ -294,13 +306,23 @@ class ChatDb(val file: File, private val old: File) {
         if (tried) sure += new.id
     }
 
+    internal fun children(root: String) = db { childIds(root) }
+
+    private fun SQLiteDatabase.childIds(root: String) =
+        all("select id from chats where agent_root_id = ?", root) { getString(0) }
+
     /** A chat that's deleted goes from the old files too, and never comes back from there. */
     fun delete(id: String) = on {
         val f = File(old, "$id.json")
         f.delete()
         db {
             transact {
-                for (t in listOf("turn_traces where chat_id", "entries where chat_id", "uses where chat_id", "chats where id")) execSQL("delete from $t = ?", arrayOf(id))
+                for (chat in childIds(id) + id) {
+                    for (t in listOf("turn_traces", "entries", "uses")) delete(t, "chat_id = ?", arrayOf(chat))
+                    delete("chats", "id = ?", arrayOf(chat))
+                }
+                for (t in listOf("agent_deliveries", "agent_messages", "agent_members", "agent_groups"))
+                    delete(t, "root_id = ?", arrayOf(id))
                 if (f.exists()) record(f, f.length(), f.lastModified()) else execSQL("delete from imports where file = ?", arrayOf(f.name))
             }
         }
@@ -346,7 +368,7 @@ class ChatDb(val file: File, private val old: File) {
         o.execSQL("attach ? as h", arrayOf(file.path))
         o.transact {
             execSQL("delete from main.chats")
-            execSQL("insert into main.chats(id,title,summary,updated_at,leaf,model,account,model_id,last_app,picture_at,spent,tokens_in,tokens_out,tools_off,seqs,origin_routine_id,origin_run_id,promoted_at) select id,title,summary,updated_at,leaf,model,account,model_id,last_app,picture_at,spent,tokens_in,tokens_out,tools_off,seqs,origin_routine_id,origin_run_id,promoted_at from h.chats where id = ?", arrayOf(id))
+            execSQL("insert into main.chats(id,title,summary,updated_at,leaf,model,account,model_id,last_app,picture_at,spent,tokens_in,tokens_out,tools_off,seqs,origin_routine_id,origin_run_id,promoted_at,agent_root_id, agent_parent_id, agent_name, agent_kind, agent_role, agent_fork_entry_id, pinned_at, archived_at) select id,title,summary,updated_at,leaf,model,account,model_id,last_app,picture_at,spent,tokens_in,tokens_out,tools_off,seqs,origin_routine_id,origin_run_id,promoted_at,agent_root_id, agent_parent_id, agent_name, agent_kind, agent_role, agent_fork_entry_id, pinned_at, archived_at from h.chats where id = ?", arrayOf(id))
             execSQL("create temp table changed as select seq from (select seq, $REST from h.entries where chat_id = ? except select n, $REST from main.entries)", arrayOf(id))
             execSQL("delete from main.entries where n in changed or n not in (select seq from h.entries where chat_id = ?)", arrayOf(id))
             execSQL("insert into main.entries(n, $REST) select seq, $REST from h.entries where chat_id = ? and seq in changed", arrayOf(id)) // numbered by itself, not by its place among all
@@ -442,7 +464,7 @@ class ChatDb(val file: File, private val old: File) {
         private val HALF = Regex("\\\\u[dD][89a-fA-F]")
 
         /** What programs see too: assets/skills/chat-history.md describes it. [Entry.seq] is what to point at an entry by; place is only its order in memory, where the other phone's go in between. */
-        val TABLES = listOf(
+        internal val V5_TABLES = listOf(
             """create table chats(id text primary key not null, title text not null, summary text not null, updated_at integer not null, leaf text,
                 model text not null, account text, model_id text, last_app text, picture_at text, spent integer not null, tokens_in integer not null,
                 tokens_out integer not null, tools_off text not null, seqs integer not null, origin_routine_id text, origin_run_id text, promoted_at integer)""",
@@ -460,7 +482,32 @@ class ChatDb(val file: File, private val old: File) {
         )
 
         /** The columns of entries after n. */
-        private const val REST = "chat_id, seq, place, id, parent, kind, turn, model, at, tool, call_id, state, files, pictures, text, thought, args, seen, carry, output, printed, shown, routine_run_id"
+        private val ADDITIONS = mapOf(
+            "chats" to listOf("agent_root_id text", "agent_parent_id text", "agent_name text", "agent_kind text",
+                "agent_role text", "agent_fork_entry_id text", "pinned_at integer", "archived_at integer"),
+            "entries" to listOf("sender text", "message_seq integer", "channel text"),
+        )
+        val TABLES = V5_TABLES + ADDITIONS.flatMap { (table, columns) ->
+            columns.map { "alter table $table add column $it" }
+        }
+        private val COORDINATION = listOf(
+            """create table if not exists agent_groups(root_id text primary key, title text,
+                generation integer not null default 1, updated_at integer not null)""",
+            """create table if not exists agent_members(root_id text not null, chat_id text not null unique,
+                parent_id text not null, name text not null, kind text not null, role text not null,
+                state text not null, generation integer not null, wait_since integer,
+                mentions_only integer not null default 1, created_at integer not null, updated_at integer not null,
+                primary key(root_id, name))""",
+            """create table if not exists agent_messages(root_id text not null, seq integer not null,
+                sender_id text not null, channel text not null, recipient_id text, body text not null,
+                created_at integer not null, primary key(root_id, seq))""",
+            """create table if not exists agent_deliveries(root_id text not null, seq integer not null,
+                recipient_id text not null, delivered_entry_id text, primary key(root_id, seq, recipient_id))""",
+            "create index if not exists pending_messages on agent_deliveries(recipient_id, seq) where delivered_entry_id is null",
+            "create index if not exists child_chats on chats(agent_root_id)",
+        )
+
+        private const val REST = "chat_id, seq, place, id, parent, kind, turn, model, at, tool, call_id, state, files, pictures, text, thought, args, seen, carry, output, printed, shown, routine_run_id, sender, message_seq, channel"
 
         private val TRACE_SCHEMA = listOf(
             """create table if not exists turn_traces(
@@ -482,7 +529,7 @@ class ChatDb(val file: File, private val old: File) {
             "create table uses(chat_id text not null, file text not null, primary key(chat_id, file)) without rowid",
             "create index uses_file on uses(file)",
             "create table imports(file text primary key not null, size integer not null, modified integer not null, days integer not null, at integer not null)",
-        ) + TRACE_SCHEMA
+        ) + TRACE_SCHEMA + COORDINATION
     }
 }
 
@@ -512,12 +559,16 @@ private fun <T> SQLiteDatabase.large(sql: String, id: String, f: Cursor.() -> T)
 
 /** The chat [id] as [write] put it, or if not [whole], without what's large. */
 internal fun SQLiteDatabase.chat(id: String, whole: Boolean): Chat? {
-    val c = rawQuery("select title, updated_at, leaf, model, account, model_id, last_app, picture_at, spent, tokens_in, tokens_out, tools_off, seqs, origin_routine_id, origin_run_id, promoted_at from chats where id = ?", arrayOf(id)).use {
+    val c = rawQuery("select title, updated_at, leaf, model, account, model_id, last_app, picture_at, spent, tokens_in, tokens_out, tools_off, seqs, origin_routine_id, origin_run_id, promoted_at, agent_root_id, agent_parent_id, agent_name, agent_kind, agent_role, agent_fork_entry_id, pinned_at, archived_at from chats where id = ?", arrayOf(id)).use {
         if (!it.moveToFirst()) return null
         val off = it.getString(11).split(',')
         Chat(
             id, it.getString(0), updatedAt = it.getLong(1), leaf = it.getString(2), model = ModelChoice(it.getString(3), it.getString(4), it.getString(5)),
             lastApp = it.getString(6), pictureAt = it.getString(7), spent = it.getLong(8), tokensIn = it.getLong(9), tokensOut = it.getLong(10),
+            agent = if (it.isNull(16)) null else AgentLink(it.getString(16), it.getString(17), it.getString(18),
+                AgentKind.valueOf(it.getString(19)), it.getString(20), it.getString(21)),
+            pinnedAt = if (it.isNull(22)) null else it.getLong(22),
+            archivedAt = if (it.isNull(23)) null else it.getLong(23),
             off = Tools.Group.parse(off), seqs = it.getInt(12),
             originRoutineId = it.getString(13), originRunId = it.getString(14), promotedAt = if (it.isNull(15)) null else it.getLong(15),
         )
@@ -527,7 +578,7 @@ internal fun SQLiteDatabase.chat(id: String, whole: Boolean): Chat? {
     return c.copy(entries = entries.sortedBy { it.first }.map { it.second })
 }
 
-private fun entry(whole: Boolean) = "seq, id, parent, kind, turn, model, at, tool, call_id, state, files, pictures, coalesce(thought, text), args, " + if (whole) "seen, carry, output, shown, routine_run_id" else "'', null, '', null, routine_run_id"
+private fun entry(whole: Boolean) = "seq, id, parent, kind, turn, model, at, tool, call_id, state, files, pictures, coalesce(thought, text), args, " + if (whole) "seen, carry, output, shown, routine_run_id, sender, message_seq, channel" else "'', null, '', null, routine_run_id, sender, message_seq, channel"
 
 /** The state of a problem that is really one of those. An older Helm, gone back to, doesn't know the kind, and couldn't open the chat. */
 private const val COMPACTION = "COMPACTION"
@@ -537,6 +588,7 @@ private fun Cursor.entry() = Entry(
     tool = getString(7)?.let { name ->
         ToolRun(getString(8), name, getString(13), getString(16), ToolRun.State.valueOf(getString(9)).kept(), JSONArray(getString(11)).let { p -> List(p.length()) { p.getString(it) } }, getString(17))
     },
+    sender = getString(19).orEmpty(), messageSeq = getInt(20), channel = getString(21).orEmpty(),
     routineRunId = getString(18), seen = getString(14), carry = getString(15), files = Attached.decode(getString(10)?.let(::JSONArray)), seq = getInt(0),
 )
 
@@ -561,6 +613,10 @@ internal fun SQLiteDatabase.branched(from: String, to: String) =
 /** Makes the rows of [was] those of [new]. */
 internal fun SQLiteDatabase.write(was: Chat?, new: Chat) {
     val c = ContentValues().apply {
+        put("agent_root_id", new.agent?.rootId); put("agent_parent_id", new.agent?.parentId)
+        put("agent_name", new.agent?.name); put("agent_kind", new.agent?.kind?.name)
+        put("agent_role", new.agent?.role); put("agent_fork_entry_id", new.agent?.forkEntryId)
+        put("pinned_at", new.pinnedAt); put("archived_at", new.archivedAt)
         put("origin_routine_id", new.originRoutineId); put("origin_run_id", new.originRunId); put("promoted_at", new.promotedAt)
         put("id", new.id); put("title", new.title.sound()); put("summary", new.summary.sound()); put("updated_at", new.updatedAt); put("leaf", new.leaf)
         put("model", new.model.label); put("account", new.model.accountId); put("model_id", new.model.modelId); put("last_app", new.lastApp); put("picture_at", new.pictureAt)
@@ -584,6 +640,7 @@ internal fun SQLiteDatabase.write(was: Chat?, new: Chat) {
 }
 
 private fun Entry.row(chat: String, place: Int) = ContentValues().also { v ->
+    v.put("sender", sender); v.put("message_seq", messageSeq); v.put("channel", channel)
     v.put("routine_run_id", routineRunId)
     v.put("chat_id", chat); v.put("seq", seq); v.put("place", place); v.put("id", id); v.put("parent", parent); v.put("kind", (if (kind == Entry.Kind.COMPACTION) Entry.Kind.PROBLEM else kind).name); v.put("turn", turn); v.put("model", model); v.put("at", at)
     // Apart from what was said, since looking for words is for that.

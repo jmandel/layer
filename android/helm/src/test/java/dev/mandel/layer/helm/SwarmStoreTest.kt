@@ -1,0 +1,98 @@
+package dev.mandel.layer.helm
+
+import android.database.sqlite.SQLiteDatabase
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.runBlocking
+import org.junit.After
+import org.junit.Assert.*
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import java.io.File
+import java.nio.file.Files
+
+@RunWith(RobolectricTestRunner::class)
+class SwarmStoreTest {
+    private val dir = Files.createTempDirectory("swarm").toFile()
+    private val file = File(dir, "helm.db")
+    private val db = ChatDb(file, dir)
+    private val store = Store(db)
+    private val swarm = store.swarm
+    private val root = Chat("root", "Coordinator").with(Entry(parent = null, kind = Entry.Kind.OWNER, text = "research"))
+    private val child = Chat("child", "reader", agent = AgentLink("root", "root", "reader", AgentKind.DIRECT, "read"))
+
+    @After fun close() {
+        db.close()
+        dir.deleteRecursively()
+    }
+
+    @Test fun migrateFiveAndRestrictLookupCopy() {
+        SQLiteDatabase.openOrCreateDatabase(file, null).use { old ->
+            ChatDb.V5_TABLES.forEach(old::execSQL)
+            old.execSQL("create table uses(chat_id text, file text)")
+            old.execSQL("insert into chats(id,title,summary,updated_at,model,spent,tokens_in,tokens_out,tools_off,seqs) values('root','Coordinator','',0,'Auto',0,0,0,'',0)")
+            old.version = 5
+        }
+        val before = db.read("root")!!
+        assertNull(before.agent)
+        assertEquals(6, db.db { version })
+        val after = before.copy(pinnedAt = 3, archivedAt = 6)
+        db.write(before, after)
+        assertEquals(after.head, db.heads().single())
+        swarm.register(child, root.title, "read")
+        val copy = File(dir, "copy.db")
+        db.only("child", copy)
+        SQLiteDatabase.openDatabase(copy.path, null, SQLiteDatabase.OPEN_READONLY).use {
+            assertEquals(0L, it.count("select count(*) from sqlite_master where name like 'agent_%'"))
+            assertEquals(1L, it.count("select count(*) from chats"))
+            assertEquals(child, it.chat("child", true))
+        }
+    }
+
+    @Test fun hiddenAndCascaded() {
+        store.add(root)
+        store.save(root.id)
+        swarm.register(child, root.title, "read")
+        val projection = swarm.groupSummary(root.id)
+        assertEquals(child, store.chat(child.id))
+        assertEquals(child, Chats.decode(Chats.encode(child)))
+        store.add(child)
+        store.found { db.heads() }
+        assertEquals(listOf(root.head), store.list.value)
+        assertEquals(listOf(root.head), db.heads())
+        db.recordTraces(listOf(TurnTrace("child", "turn", 1, "tool", "call", 1, 2L, "done")))
+        store.delete(root.id)
+        store.flush()
+        assertNull(store.chat(child.id))
+        assertTrue(projection.value.members.isEmpty())
+        db.db {
+            for (table in listOf("agent_groups", "agent_members", "agent_messages", "agent_deliveries",
+                "entries", "chats", "turn_traces", "uses")) assertEquals(table, 0L, count("select count(*) from $table"))
+        }
+    }
+
+    @Test fun sequenceAndTransactionalAcknowledgement() = runBlocking {
+        db.write(null, root)
+        swarm.register(child, root.title, "read")
+        val projection = swarm.groupSummary(root.id)
+        val seqs = (1..12).map { n ->
+            async(Dispatchers.Default) { swarm.postMessage("root", "child", "direct", "root", "result $n").seq }
+        }.awaitAll()
+        assertEquals((2..13).toList(), seqs.sorted())
+        assertEquals(13, projection.value.lastSeq)
+        assertEquals(seqs.sorted(), swarm.pendingDeliveries("root").map { it.seq })
+        val entry = Entry(parent = root.leaf, kind = Entry.Kind.MESSAGE, text = "batch",
+            sender = "reader", messageSeq = 2, channel = "direct")
+        val next = root.with(entry)
+        val ack = swarm.markDelivered("root", seqs, "root", entry.id)
+        assertTrue(runCatching { db.write(root, next, listOf(ack, { error("rollback") })) }.isFailure)
+        assertEquals(root, db.read("root"))
+        assertEquals(12, swarm.pendingDeliveries("root").size)
+        db.write(root, next, listOf(ack))
+        assertEquals(next, db.read("root"))
+        assertTrue(swarm.pendingDeliveries("root").isEmpty())
+        assertEquals(next, Chats.decode(Chats.encode(next)))
+    }
+}

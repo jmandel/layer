@@ -8,6 +8,8 @@ import kotlinx.coroutines.sync.withLock
 
 /** The chats, and the work going on in them. [db] has them on disk. */
 class Store(private val db: ChatDb) {
+    internal val swarm = SwarmStore(db)
+
     /** Every chat, for Home. Null until read from disk. */
     val list = MutableStateFlow<List<Head>?>(null)
     /** Those in use, whole. What's here is newer than on disk, or the same. */
@@ -55,12 +57,12 @@ class Store(private val db: ChatDb) {
         if (c.id in db.lost.value) return
         val n = c.numbered()
         open.update { it + (c.id to n) }
-        list.update { l -> listOf(n.head) + l.orEmpty() }
+        if (n.agent == null) list.update { l -> listOf(n.head) + l.orEmpty() }
     }
 
     /** Puts chats as they are on disk in the list. */
     fun found(from: () -> List<Head>) = db.on {
-        val heads = from().filter { it.id !in gone }
+        val heads = from().filter { it.id !in gone && open.value[it.id]?.agent == null }
         val ids = heads.map { it.id }.toSet()
         // One that's open may be newer than on disk.
         list.update { mine -> (mine.orEmpty().filter { it.id !in ids } + heads.map { open.value[it.id]?.head ?: it }).sortedByDescending { it.updatedAt } }
@@ -82,7 +84,7 @@ class Store(private val db: ChatDb) {
     /** Has it written, by and by. */
     fun save(id: String) {
         if (run(id) != null) onRunCommit(id, open.value[id])
-        open.value[id]?.head?.let { h -> list.update { l -> l?.map { if (it.id == id) h else it } } }
+        open.value[id]?.takeIf { it.agent == null }?.head?.let { h -> list.update { l -> l?.map { if (it.id == id) h else it } } }
         db.later { attempt(id) }
     }
 
@@ -148,12 +150,38 @@ class Store(private val db: ChatDb) {
         }
     }
 
+    /** Commit before publishing. The worker serializes changes to the active branch. */
+    internal fun appendMessages(id: String, entries: List<Entry>, acknowledgements: List<SQLiteDatabase.() -> Unit>) = db.on {
+        val before = checkNotNull(chat(id))
+        fun Chat.append() = entries.fold(this) { c, e -> c.with(e.copy(parent = c.leaf)) }
+        val next = before.append()
+        db.write(saved[id], next, acknowledgements)
+        edit(id, save = false) { if (it === before) next else it.append() }
+        keep(id, next)
+        save(id)
+    }
+
+    internal fun children(id: String) = db.children(id).toSet() +
+        open.value.values.filter { it.agent?.rootId == id }.map { it.id }
+
     /** Deletes a chat, and gives the names of the files it used, as [Chat.uses] has them. */
     fun delete(id: String): Set<String> {
-        val files = chat(id)?.uses.orEmpty()
-        fun forget() { open.update { it - id }; list.update { l -> l?.filter { it.id != id } } }
+        val ids = children(id) + id
+        val files = ids.flatMap { chat(it)?.uses.orEmpty() }.toSet()
+        fun forget() { open.update { it - ids }; list.update { l -> l?.filter { it.id !in ids } } }
         forget()
-        db.later { forget(); saved.remove(id); pendingTraces.remove(id); gone += id; attempt(id) }
+        db.later {
+            forget()
+            for (key in ids) {
+                saved.remove(key)
+                pendingTraces.remove(key)
+                also.remove(key)
+                failed.remove(key)
+            }
+            gone += id
+            attempt(id)
+            swarm.forget(id)
+        }
         return files
     }
 
