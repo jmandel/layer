@@ -25,6 +25,9 @@ internal class ScratchStore(file: File) : AutoCloseable {
     private val deleted = mutableSetOf<String>()
 
     fun routine(id: String, args: JSONObject) = db.transact { scoped("routine_values","job",id,args) }
+    fun routineKeys(id: String): List<String> = db.all("SELECT k FROM routine_values WHERE job=? ORDER BY k", id) { getString(0) }
+    fun routineEntries(id: String): List<Pair<String, String>> =
+        db.all("SELECT k, value FROM routine_values WHERE job=? ORDER BY k", id) { getString(0) to getString(1) }
     fun clearRoutine(id: String) { db.delete("routine_values","job=?", arrayOf(id)) }
     fun sweep(live: Set<String>) {
         db.all("SELECT DISTINCT job FROM routine_values") { getString(0) }.filterNot(live::contains).forEach(::clearRoutine)

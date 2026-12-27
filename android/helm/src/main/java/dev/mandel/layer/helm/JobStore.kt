@@ -147,7 +147,7 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
     init {
         db.enableWriteAheadLogging()
         try {
-            check(db.version in 0..2) { "Unsupported schedule database" }
+            check(db.version in 0..3) { "Unsupported schedule database" }
             transaction { upgrade() }
         } catch (e: Throwable) {
             db.close()
@@ -229,6 +229,10 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
             db.execSQL("CREATE INDEX IF NOT EXISTS trigger_feed ON triggers(updated DESC)")
             db.execSQL("CREATE INDEX IF NOT EXISTS trigger_chat ON triggers(chat)")
             db.version = 2
+        }
+        if (db.version < 3) {
+            RoutineWorkspace.createTables(db)
+            db.version = 3
         }
     }
 
@@ -1023,7 +1027,7 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
             check(db.count("SELECT count(*) FROM trigger_events WHERE triggerId=? AND kind='Update'", t.id) < 64) {
                 "Progress limit reached"
             }
-        if (agent || run.spec.triage && action != TriggerAction.Triage) triggerPayload(requireNotNull(json))
+        if (agent || (run.spec.triage || run.effectiveScript?.triage == true) && action != TriggerAction.Triage) triggerPayload(requireNotNull(json))
         else if (json != null) require(json.toByteArray().size <= 400000 && ScratchStore.valid(json))
         lease.version = append(t, action.to, actor, run.claimId, json, action.event)
     }
@@ -1218,6 +1222,7 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
                 db.delete("triggers", "job=?", arrayOf(p.id))
                 db.delete("runs", "job=?", arrayOf(p.id))
                 db.delete("starts", "job=?", arrayOf(p.id))
+                RoutineWorkspace.clear(db, p.id, queueLinuxCleanup = true)
                 delete(p.id)
             }
             val wait = cancelWait(source)
@@ -1288,6 +1293,86 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
     }
 
     fun watchScratch(chain: String, args: JSONObject) = transaction { db.scoped("watch_values", "chain", chain, args) }
+
+    fun workspace(jobId: String): WorkspaceSnapshot = RoutineWorkspace.snapshot(db, jobId)
+
+    fun workspaceFile(jobId: String, path: String): RoutineFile? = RoutineWorkspace.readFile(db, jobId, path)
+
+    fun workspaceFiles(jobId: String): List<RoutineFile> = RoutineWorkspace.readAllFiles(db, jobId)
+
+    fun setWorkspacePlaybook(jobId: String, text: String, actor: String, expectedRevision: Long? = null): WorkspaceSnapshot =
+        transaction {
+            check(get(jobId) != null) { "Routine no longer exists" }
+            RoutineWorkspace.setPlaybook(db, jobId, text, actor, now(), expectedRevision)
+        }
+
+    fun writeWorkspaceFile(
+        jobId: String,
+        path: String,
+        body: String,
+        actor: String,
+        expectedRevision: Int? = null,
+    ): RoutineFile =
+        transaction {
+            check(get(jobId) != null) { "Routine no longer exists" }
+            RoutineWorkspace.writeFile(db, jobId, path, body, actor, now(), expectedRevision)
+        }
+
+    fun removeWorkspaceFile(jobId: String, path: String, actor: String): Boolean =
+        transaction {
+            check(get(jobId) != null) { "Routine no longer exists" }
+            RoutineWorkspace.removeFile(db, jobId, path, actor, now())
+        }
+
+    fun setWorkspaceTriage(jobId: String, path: String?, actor: String, note: String? = null): WorkspaceSnapshot =
+        transaction {
+            val plan = checkNotNull(get(jobId)) { "Routine no longer exists" }
+            if (path != null && plan.spec.code != null) {
+                error("Explicit js already controls this routine; call routine.run(\"$path\", triggerData) from your js script instead.")
+            }
+            RoutineWorkspace.setTriage(db, jobId, path, actor, now(), note)
+        }
+
+    fun disableWorkspaceTriage(jobId: String, note: String?, actor: String): Boolean =
+        transaction {
+            if (get(jobId) == null) return@transaction false
+            RoutineWorkspace.disableTriage(db, jobId, note, actor, now())
+        }
+
+    fun callWorkspace(run: Execution, args: JSONObject, actor: String): String =
+        transaction {
+            check(valid(run)) { "Expired or cancelled" }
+            RoutineWorkspace.callJson(db, run.jobId, run.spec, args, actor, now())
+        }
+
+    fun callWorkspaceInteractive(jobId: String, spec: JobSpec, args: JSONObject, actor: String): String =
+        transaction {
+            check(get(jobId) != null) { "Routine no longer exists" }
+            RoutineWorkspace.callJson(db, jobId, spec, args, actor, now())
+        }
+
+    fun clearWorkspace(jobId: String, queueLinuxCleanup: Boolean = true) =
+        transaction { RoutineWorkspace.clear(db, jobId, queueLinuxCleanup) }
+
+    fun sweepWorkspaces(liveJobs: Set<String>): List<String> =
+        transaction { RoutineWorkspace.sweepOrphans(db, liveJobs) }
+
+    fun pendingLinuxCleanups(): List<CleanupItem> = RoutineWorkspace.pendingCleanups(db)
+
+    fun clearLinuxCleanup(jobId: String) = transaction { RoutineWorkspace.clearCleanup(db, jobId) }
+
+    fun effectiveScript(plan: Plan): EffectiveScript? {
+        if (plan.spec.code != null) {
+            return EffectiveScript(code = plan.spec.code, triage = plan.spec.triage, workspaceEntry = null)
+        }
+        if (!plan.spec.recurring) return null
+        val entry = RoutineWorkspace.snapshot(db, plan.id).triage ?: return null
+        return EffectiveScript(
+            code = "return await routine.run(${JSONObject.quote(entry)}, triggerData);",
+            triage = true,
+            workspaceEntry = entry,
+        )
+    }
 
     fun sweepWatches() = transaction {
         val live = plans().mapNotNull { it.spec.chain }.toSet()

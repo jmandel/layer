@@ -577,10 +577,12 @@ internal fun Scheduled(
     modifier: Modifier,
     navigate: (String?) -> Unit,
     openChat: (String) -> Unit,
+    onPromoteSkill: (String, String) -> Unit = { _, _ -> },
 ) {
     val ctx = LocalContext.current
     val jobs = ctx.jobs
     val list by jobs.list.collectAsState()
+    val wsRevision by jobs.workspaceRevision.collectAsState()
     if (selected.startsWith("trigger/")) {
         val id = selected.substringAfter('/').substringBefore('/')
         val back = { navigate(selected.substringAfter(id).removePrefix("/")) }
@@ -592,15 +594,88 @@ internal fun Scheduled(
         produceState(emptyList<Record>(), selected, list) {
             value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { jobs.history(selected) }
         }
+    val workspace by
+        produceState(WorkspaceSnapshot(selected), selected, wsRevision, list) {
+            value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { jobs.workspace(selected) }
+        }
+    val scratchEntries by
+        produceState(emptyList<Pair<String, String>>(), selected, wsRevision, list) {
+            value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                runCatching { ctx.agent.routineScratchEntries(selected) }.getOrDefault(emptyList())
+            }
+        }
     val p = list.plans.find { it.id == selected }
     val triggers = remember(list.triggers, p?.id) { if (p == null) emptyList() else list.triggers.filter { it.job == p.id } }
     var runLogOpen by rememberSaveable(p?.id) { mutableStateOf(false) }
     var runLogAutoOpened by rememberSaveable(p?.id) { mutableStateOf(false) }
+    var workspaceOpen by rememberSaveable(p?.id) { mutableStateOf(false) }
+    var scratchOpen by rememberSaveable(p?.id) { mutableStateOf(false) }
+    var editingPlaybook by rememberSaveable(p?.id) { mutableStateOf(false) }
+    var editingFilePath by rememberSaveable(p?.id) { mutableStateOf<String?>(null) }
+    var creatingFile by rememberSaveable(p?.id) { mutableStateOf(false) }
+    var pickingTriage by remember(p?.id) { mutableStateOf(false) }
+    var clearingScratch by remember(p?.id) { mutableStateOf(false) }
+    var resettingWorkspace by remember(p?.id) { mutableStateOf(false) }
     LaunchedEffect(p?.id, triggers.isEmpty(), records) {
         if (!runLogAutoOpened && triggers.isEmpty() && records.any { it.result.kind == ResultKind.Failed }) {
             runLogOpen = true
             runLogAutoOpened = true
         }
+    }
+    if (p != null && editingPlaybook) {
+        RoutinePlaybookEditor(p.id, workspace, gutter, modifier) { editingPlaybook = false }
+        return
+    }
+    if (p != null && (creatingFile || editingFilePath != null)) {
+        val loadedFile by produceState<RoutineFile?>(null, p.id, editingFilePath, wsRevision) {
+            value = editingFilePath?.let { path ->
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { jobs.workspaceFile(p.id, path) }
+            }
+        }
+        if (creatingFile || loadedFile != null) {
+            RoutineFileEditor(p.id, loadedFile, workspace.triage, gutter, modifier) {
+                creatingFile = false
+                editingFilePath = null
+            }
+            return
+        }
+    }
+    if (p != null && pickingTriage) {
+        RoutineTriagePickerDialog(workspace, onDismiss = { pickingTriage = false }) { chosen ->
+            pickingTriage = false
+            jobs.change { jobs.setWorkspaceTriage(p.id, chosen, "Owner") }
+        }
+    }
+    if (p != null && clearingScratch) {
+        AlertDialog(
+            onDismissRequest = { clearingScratch = false },
+            title = { Text("Clear working data?") },
+            text = { Text("Erase saved scratch keys for ${p.spec.name}. Playbook and files stay.") },
+            confirmButton = {
+                TextButton({
+                    clearingScratch = false
+                    jobs.change {
+                        ctx.agent.clearRoutine(p.id)
+                        jobs.workspaceRevision.value++
+                    }
+                }) { Text("Clear", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = { TextButton({ clearingScratch = false }) { Text("Cancel") } },
+        )
+    }
+    if (p != null && resettingWorkspace) {
+        AlertDialog(
+            onDismissRequest = { resettingWorkspace = false },
+            title = { Text("Reset workspace?") },
+            text = { Text("Delete the playbook, helper files, working data, automatic check, and Linux workspace for ${p.spec.name}.") },
+            confirmButton = {
+                TextButton({
+                    resettingWorkspace = false
+                    jobs.change { jobs.resetWorkspace(p.id) }
+                }) { Text("Reset", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = { TextButton({ resettingWorkspace = false }) { Text("Cancel") } },
+        )
     }
     val home = rememberLazyListState()
     val state = if (p == null) home else key(p.id) { rememberLazyListState() }
@@ -641,12 +716,46 @@ internal fun Scheduled(
                             if (triggers.isEmpty() && records.isEmpty()) {
                                 Detail("No runs yet")
                             }
+                            if (p.spec.code == null && workspace.triage != null) {
+                                Detail("Automatic check · ${workspace.triage}")
+                            }
                             p.reason?.let { Detail(friendlyRoutineReason(it)) }
                             if (p.notification != null) Detail("${pluralize(p.matches, "match", "matches")} · ${p.suppressed} suppressed")
                             if (p.failures >= 3 && p.reason == null) Detail("Paused after ${p.failures} failed runs.")
                         }
                         Actions(p, records.any { it.result.kind == ResultKind.Running }, access)
                     }
+                    routineWorkspaceItems(
+                        plan = p,
+                        workspace = workspace,
+                        scratchEntries = scratchEntries,
+                        workspaceOpen = workspaceOpen,
+                        onToggleWorkspace = { workspaceOpen = !workspaceOpen },
+                        scratchOpen = scratchOpen,
+                        onToggleScratch = { scratchOpen = !scratchOpen },
+                        onEditPlaybook = { editingPlaybook = true },
+                        onOpenFile = { path ->
+                            if (path == null) {
+                                creatingFile = true
+                                editingFilePath = null
+                            } else {
+                                creatingFile = false
+                                editingFilePath = path
+                            }
+                        },
+                        onSelectTriage = { pickingTriage = true },
+                        onPromoteSkill = {
+                            jobs.scope.launch {
+                                val files = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { jobs.workspaceFiles(p.id) }
+                                val body = buildPromotedSkillBody(p.spec.name, workspace.playbook, files)
+                                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                                    onPromoteSkill(p.spec.name, body)
+                                }
+                            }
+                        },
+                        onClearScratch = { clearingScratch = true },
+                        onResetWorkspace = { resettingWorkspace = true },
+                    )
                     if (triggers.isNotEmpty()) {
                         item("triggers-header") { SectionHeader("Triggers", triggers.size.toString(), topPad = 24.dp) }
                         items(triggers, key = { "trigger:${it.id}" }) { t ->

@@ -110,7 +110,14 @@ internal fun androidx.compose.foundation.lazy.LazyListScope.skillsListItems(
 
 /** Focused reader/editor screen for one skill, or for creating a new one ([initial] == ""). */
 @Composable
-internal fun SkillDetailScreen(initial: String, gutter: Dp, modifier: Modifier, onBack: () -> Unit) {
+internal fun SkillDetailScreen(
+    initial: String,
+    gutter: Dp,
+    modifier: Modifier,
+    prefillName: String = "",
+    prefillBody: String = "",
+    onBack: () -> Unit,
+) {
     val agent = LocalContext.current.agent
     val revision by agent.skills.revision.collectAsState()
     val scope = rememberCoroutineScope()
@@ -149,7 +156,16 @@ internal fun SkillDetailScreen(initial: String, gutter: Dp, modifier: Modifier, 
     val data = library ?: return
     val detail = data.detail?.takeIf { it.name == name }
     if (editing) {
-        SkillEditor(detail, data.skills.map { it.name }, gutter, pane, busy, { if (name == null) onBack() else editing = false }) { from, title, text, rev, allowAgent ->
+        SkillEditor(
+            detail,
+            data.skills.map { it.name },
+            gutter,
+            pane,
+            busy,
+            prefillName = if (detail == null) prefillName else "",
+            prefillBody = if (detail == null) prefillBody else "",
+            back = { if (name == null) onBack() else editing = false },
+        ) { from, title, text, rev, allowAgent ->
             change { agent.saveSkill(from, title, text, rev, allowAgent) }
         }
         return
@@ -250,6 +266,7 @@ private fun SkillReader(
 @Composable
 private fun SkillEditor(
     item: SkillDetail?, names: List<String>, gutter: Dp, modifier: Modifier, busy: Boolean,
+    prefillName: String = "", prefillBody: String = "",
     back: () -> Unit, save: (String?, String, String, String?, Boolean) -> Unit,
 ) {
     // Freeze the base independently of sync updates, including across Activity recreation.
@@ -259,8 +276,8 @@ private fun SkillEditor(
     val locked by rememberSaveable { mutableStateOf(item?.original != null) }
     val initialEditable by rememberSaveable { mutableStateOf(item?.agentEditable ?: false) }
     var fork by rememberSaveable { mutableStateOf(false) }
-    var name by rememberSaveable { mutableStateOf(base.orEmpty()) }
-    var body by rememberSaveable(stateSaver = TextFieldValue.Saver) { mutableStateOf(TextFieldValue(original)) }
+    var name by rememberSaveable { mutableStateOf(base ?: prefillName) }
+    var body by rememberSaveable(stateSaver = TextFieldValue.Saver) { mutableStateOf(TextFieldValue(if (item != null) original else prefillBody)) }
     var allowAgent by rememberSaveable { mutableStateOf(initialEditable) }
     var discard by rememberSaveable { mutableStateOf(false) }
     val from = base.takeUnless { fork }

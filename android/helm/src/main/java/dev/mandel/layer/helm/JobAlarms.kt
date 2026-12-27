@@ -126,7 +126,17 @@ internal class JobAlarms(private val app: Context) {
             kotlinx.coroutines.delay(10000)
             synchronized(this@JobAlarms) {
                 undo.compareAndSet(item, null)
-                if (item.deleted && app is HelmApp) item.plans.filter { db.get(it.id) == null }.forEach { app.agent.clearRoutine(it.id) }
+                if (item.deleted) {
+                    val gone = item.plans.filter { db.get(it.id) == null }
+                    gone.forEach {
+                        db.clearWorkspace(it.id, queueLinuxCleanup = true)
+                        if (app is HelmApp) app.agent.clearRoutine(it.id)
+                    }
+                    if (gone.isNotEmpty()) {
+                        workspaceRevision.value++
+                        launchLinuxCleanup()
+                    }
+                }
             }
         }
     }
@@ -163,6 +173,7 @@ internal class JobAlarms(private val app: Context) {
     val access = MutableStateFlow(false)
     val problem = MutableStateFlow<String?>(null)
     val foreground = MutableStateFlow<Map<String, Claim>>(emptyMap())
+    val workspaceRevision = MutableStateFlow(0L)
     // Registered at claim, before RunService or JobService can start the coroutine.
     private val stops = ConcurrentHashMap<String, Job>()
     val bindings = Bindings(File(app.noBackupFilesDir, "bindings"))
@@ -177,7 +188,10 @@ internal class JobAlarms(private val app: Context) {
             bindings.sweep((snapshot.plans + snapshot.pending.map { it.plan }).flatMap { it.spec.bindings })
             if (app is HelmApp)
                 scope.launch {
-                    app.agent.sweepRoutines(store.plans().map { it.id }.toSet())
+                    val liveIds = store.plans().map { it.id }.toSet()
+                    app.agent.sweepRoutines(liveIds)
+                    synchronized(this@JobAlarms) { store.sweepWorkspaces(liveIds) }
+                    drainLinuxCleanups()
                     val missing = store.unlinked()
                     if (missing.isNotEmpty()) {
                         val links = app.agent.chats.db.originChats().filterKeys { it in missing }
@@ -373,6 +387,12 @@ internal class JobAlarms(private val app: Context) {
             runCatching { RunService.clearJob(app, r.id) }
             if (app is HelmApp) app.agent.clearRoutine(r.id)
         }
+        val purgedIds = routines.mapTo(mutableSetOf()) { it.id }
+        if (purgedIds.isNotEmpty()) {
+            undo.value?.takeIf { u -> u.plans.any { it.id in purgedIds } }?.let { undo.compareAndSet(it, null) }
+            workspaceRevision.value++
+            launchLinuxCleanup()
+        }
         if (routines.isNotEmpty()) {
             val snapshot = db.snapshot()
             bindings.sweep((snapshot.plans + snapshot.pending.map { it.plan }).flatMap { it.spec.bindings })
@@ -428,7 +448,8 @@ internal class JobAlarms(private val app: Context) {
                 "cancelWait" -> args.only("action")
                 "wait",
                 "watch",
-                "waitForNotification" -> Unit
+                "waitForNotification",
+                "workspace" -> Unit
                 else -> args.only("action", "id")
             }
         }
@@ -517,7 +538,20 @@ internal class JobAlarms(private val app: Context) {
             val p =
                 db.get(requireNotNull(id))?.takeIf { it.spec.waitHop == 0 && (allRoutines || it.source == source) } ?: error("No such job")
             val last = db.history(id).firstOrNull()
-            return summary(p).put("spec", JSONObject(p.spec.json)).put("last", last?.result?.kind?.name).toString()
+            val out = summary(p).put("spec", JSONObject(p.spec.json)).put("last", last?.result?.kind?.name)
+            if (p.spec.recurring) out.put("workspace", RoutineWorkspace.summaryJson(db.workspace(p.id)))
+            return out.toString()
+        }
+        if (action == "workspace") {
+            check(scheduled == null) { "Only an interactive chat may access another routine's workspace via schedule.workspace()" }
+            val p =
+                db.get(requireNotNull(id))?.takeIf { it.spec.waitHop == 0 && (allRoutines || it.source == source) } ?: error("No such job")
+            require(p.spec.recurring) { "Routine workspaces are only available for recurring routines" }
+            val op = args.text("op")
+            val inner = JSONObject(args.toString()).put("action", op)
+            val result = db.callWorkspaceInteractive(p.id, p.spec, inner, "Owner")
+            if (op in setOf("setPlaybook", "write", "remove", "setTriage")) workspaceRevision.value++
+            return result
         }
         require(action == "add" || id != null) { "Job id required" }
         val spec = raw?.let { JobSpec.parse(it, off, model, source = source) }
@@ -610,8 +644,12 @@ internal class JobAlarms(private val app: Context) {
                 }
             }
         if (old != null && next == null) offer(Undo("Routine deleted", listOf(old), true))
-        if (old != null && next != null && request.action == "add" && old.spec.resetScratch(next.spec) && app is HelmApp)
-            app.agent.clearRoutine(old.id)
+        if (old != null && next != null && request.action == "add" && old.spec.resetScratch(next.spec)) {
+            if (app is HelmApp) app.agent.clearRoutine(old.id)
+            if (db.disableWorkspaceTriage(old.id, "Disabled after routine instructions changed", "System")) {
+                workspaceRevision.value++
+            }
+        }
         if (request.action == "pause") stop(request.plan.id)
         try {
             if (request.action == "runNow") {
@@ -748,6 +786,92 @@ internal class JobAlarms(private val app: Context) {
 
     fun watchScratch(chain: String, args: JSONObject) = db.watchScratch(chain, args)
 
+    @Synchronized
+    fun routineForInteractive(source: String, id: String, off: Set<Tools.Group>): Plan {
+        val allRoutines = Tools.Group.MEMORY !in off
+        return db.get(id)?.takeIf { it.spec.waitHop == 0 && (allRoutines || it.source == source) }
+            ?: error("No such job")
+    }
+
+    @Synchronized
+    fun effectiveScript(plan: Plan): EffectiveScript? = db.effectiveScript(plan)
+
+    @Synchronized
+    fun workspace(jobId: String): WorkspaceSnapshot = db.workspace(jobId)
+
+    @Synchronized
+    fun workspaceFile(jobId: String, path: String): RoutineFile? = db.workspaceFile(jobId, path)
+
+    @Synchronized
+    fun workspaceFiles(jobId: String): List<RoutineFile> = db.workspaceFiles(jobId)
+
+    @Synchronized
+    fun setWorkspacePlaybook(jobId: String, text: String, actor: String = "Owner", expectedRevision: Long? = null): WorkspaceSnapshot =
+        db.setWorkspacePlaybook(jobId, text, actor, expectedRevision).also { workspaceRevision.value++ }
+
+    @Synchronized
+    fun writeWorkspaceFile(
+        jobId: String,
+        path: String,
+        body: String,
+        actor: String = "Owner",
+        expectedRevision: Int? = null,
+    ): RoutineFile =
+        db.writeWorkspaceFile(jobId, path, body, actor, expectedRevision).also { workspaceRevision.value++ }
+
+    @Synchronized
+    fun removeWorkspaceFile(jobId: String, path: String, actor: String = "Owner"): Boolean =
+        db.removeWorkspaceFile(jobId, path, actor).also { if (it) workspaceRevision.value++ }
+
+    @Synchronized
+    fun setWorkspaceTriage(jobId: String, path: String?, actor: String = "Owner", note: String? = null): WorkspaceSnapshot =
+        db.setWorkspaceTriage(jobId, path, actor, note).also { workspaceRevision.value++ }
+
+    @Synchronized
+    fun disableWorkspaceTriage(jobId: String, note: String?, actor: String = "System") {
+        if (db.disableWorkspaceTriage(jobId, note, actor)) workspaceRevision.value++
+    }
+
+    @Synchronized
+    fun callWorkspace(run: Execution, args: JSONObject, actor: String): String {
+        val action = args.optString("action")
+        val result = if (run.dryRun) {
+            db.callWorkspaceInteractive(run.jobId, run.spec, args, actor)
+        } else {
+            db.callWorkspace(run, args, actor)
+        }
+        if (action in setOf("setPlaybook", "write", "remove", "setTriage")) workspaceRevision.value++
+        return result
+    }
+
+    @Synchronized
+    fun resetWorkspace(jobId: String) {
+        db.clearWorkspace(jobId, queueLinuxCleanup = true)
+        if (app is HelmApp) app.agent.clearRoutine(jobId)
+        workspaceRevision.value++
+        launchLinuxCleanup()
+    }
+
+    fun launchLinuxCleanup() {
+        if (app !is HelmApp) return
+        scope.launch { drainLinuxCleanups() }
+    }
+
+    suspend fun drainLinuxCleanups() {
+        if (app !is HelmApp) return
+        val items = synchronized(this) { db.pendingLinuxCleanups() }
+        if (items.isEmpty()) return
+        app.agent.linux.refresh()
+        if (!app.agent.linux.ready) return
+        for (item in items) {
+            val busy = synchronized(this) { claims.values.any { it.plan.id == item.job } }
+            if (busy) continue
+            if (app.agent.linux.drop(item.folder)) {
+                synchronized(this) { db.clearLinuxCleanup(item.job) }
+            }
+        }
+    }
+
     suspend fun execute(task: Claim) {
         val owner = currentCoroutineContext()[Job]!!
         val stop = stops[task.id] ?: return
@@ -785,7 +909,10 @@ internal class JobAlarms(private val app: Context) {
             result =
                 withContext(Dispatchers.IO) {
                     synchronized(this@JobAlarms) { consumer.verify(p) }
-                    if (!db.valid(run)) return@withContext Outcome(ResultKind.Stopped, "Expired or cancelled")
+                    val activeRun = synchronized(this@JobAlarms) {
+                        if (!db.valid(run)) return@synchronized null
+                        run.copy(effectiveScript = db.effectiveScript(p))
+                    } ?: return@withContext Outcome(ResultKind.Stopped, "Expired or cancelled")
                     try {
                         p.spec.bindings.forEach(bindings::file)
                     } catch (e: Exception) {
@@ -796,7 +923,7 @@ internal class JobAlarms(private val app: Context) {
                         }
                         throw e
                     }
-                    app.agent.scheduledRunner.run(run, run.timeoutMs())
+                    app.agent.scheduledRunner.run(activeRun, activeRun.timeoutMs())
                 }
         } catch (e: CancellationException) {
             val preempted = generateSequence<Throwable>(e) { it.cause }.filterIsInstance<SchedulerPreemptedException>().firstOrNull()

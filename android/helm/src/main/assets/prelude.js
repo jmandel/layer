@@ -30,6 +30,20 @@ const schedule = {
   cancelWait: () => JSON.parse(_op('schedule', {action: 'cancelWait'})),
   add: spec => JSON.parse(_op('schedule', {action: 'add', spec})),
   list: () => JSON.parse(_op('schedule', {action: 'list'})),
+  testTriage: (id, triggerData = null) => JSON.parse(_op('testTriage', {id, triggerData: triggerData == null ? null : _encode(triggerData)})),
+  workspace: id => {
+    const call = (op, more = {}) => JSON.parse(_op('schedule', {action: 'workspace', id, op, ...more}));
+    return {
+      get playbook() { return call('getPlaybook').text; },
+      set playbook(text) { call('setPlaybook', {text: String(text)}); },
+      list: () => call('list'),
+      read: path => { const r = call('read', {path: String(path)}); return r.found ? r.text : undefined; },
+      write: (path, text) => call('write', {path: String(path), text: _str(text)}),
+      remove: path => call('remove', {path: String(path)}).removed,
+      get triage() { return call('getTriage').path ?? null; },
+      set triage(path) { call('setTriage', {path: path == null ? null : String(path)}); },
+    };
+  },
   ...Object.fromEntries(['get', 'pause', 'resume', 'remove', 'runNow'].map(action =>
     [action, id => JSON.parse(_op('schedule', {action, id}))])),
 };
@@ -94,6 +108,83 @@ const note = text => { _op('note', { text }); };
 const linux = (command, seconds = 60) => _op('linux', { command, seconds });
 const copy = (from, to) => { _op('copy', { from, to }); };
 const look = (path, page = 1) => { _op('lookAt', { path, page }); };
+
+const routine = (() => {
+  const cache = new Map();
+  let dirCache = null;
+  const call = (action, more = {}) => JSON.parse(_op('routine', {action, ...more}));
+  const normalize = raw => {
+    let s = String(raw ?? '').trim().replace(/^\/+/, '');
+    const parts = [];
+    for (const seg of s.split('/')) {
+      if (!seg || seg === '.') continue;
+      if (seg === '..') {
+        if (!parts.length) throw new Error('Invalid routine path: ' + raw);
+        parts.pop();
+      } else parts.push(seg);
+    }
+    if (!parts.length) throw new Error('Invalid routine path: ' + raw);
+    return parts.join('/');
+  };
+  const dirname = p => {
+    const i = p.lastIndexOf('/');
+    return i < 0 ? '' : p.slice(0, i);
+  };
+  const resolve = (from, req) => {
+    const s = String(req ?? '').trim();
+    if (s.startsWith('./') || s.startsWith('../')) {
+      const base = dirname(from);
+      return normalize(base ? base + '/' + s : s);
+    }
+    return normalize(s);
+  };
+  const load = rawPath => {
+    const path = normalize(rawPath);
+    if (cache.has(path)) return cache.get(path).exports;
+    const res = call('read', {path});
+    if (!res.found) throw new Error('No routine file: ' + path);
+    const mod = {exports: {}};
+    cache.set(path, mod);
+    try {
+      if (path.endsWith('.json')) {
+        mod.exports = JSON.parse(res.text);
+      } else {
+        const factory = new Function('module', 'exports', 'require', '__filename', '__dirname', res.text);
+        factory(mod, mod.exports, name => load(resolve(path, name)), path, dirname(path));
+      }
+      return mod.exports;
+    } catch (e) {
+      cache.delete(path);
+      const msg = e && e.message ? e.message : String(e);
+      throw new Error(msg.startsWith(path + ':') ? msg : path + ': ' + msg);
+    }
+  };
+  return {
+    get playbook() { return call('getPlaybook').text; },
+    set playbook(text) { call('setPlaybook', {text: String(text)}); },
+    list: () => call('list'),
+    read: path => { const r = call('read', {path: String(path)}); return r.found ? r.text : undefined; },
+    write: (path, text) => { cache.clear(); return call('write', {path: String(path), text: _str(text)}); },
+    remove: path => { cache.clear(); return call('remove', {path: String(path)}).removed; },
+    require: path => load(path),
+    run: (path, ...args) => {
+      const fn = load(path);
+      if (typeof fn !== 'function') throw new Error(path + ' does not export a function (set module.exports = (...) => ...)');
+      return fn(...args);
+    },
+    get dir() {
+      if (dirCache == null) dirCache = call('info').dir;
+      return dirCache;
+    },
+    linux: (command, seconds = 60) => _op('routineLinux', {command: String(command), seconds}),
+    import: (path, linuxPath) => {
+      cache.clear();
+      return JSON.parse(_op('routineImport', {path: String(path), linuxPath: String(linuxPath)}));
+    },
+    get triage() { return call('getTriage').path ?? null; },
+    set triage(path) { call('setTriage', {path: path == null ? null : String(path)}); },
+  };
+})();
 
 const ui = (() => {
   const clean = s => String(s ?? '').replace(/\s+/g, ' ').trim();

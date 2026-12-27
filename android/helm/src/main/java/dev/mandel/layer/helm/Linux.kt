@@ -63,17 +63,75 @@ class Linux(ctx: Context) {
 
     private suspend fun <T> ask(f: (ILayerLinux) -> T): T = withContext(Dispatchers.IO) { f(connect()) }
 
-    suspend fun run(chat: String, script: String, seconds: Int): ParcelFileDescriptor = ask { mark(chat); it.run(chat, chat, script, seconds) }
+    suspend fun run(id: String, script: String, seconds: Int, folder: String = id): ParcelFileDescriptor =
+        ask { mark(folder); it.run(id, folder, script, seconds) }
     suspend fun stop(chat: String) { runCatching { if (service != null) ask { it.stop(chat) } } }
 
     /** [path] as given, or in the chat's folder. */
-    private fun at(chat: String, path: String) = if (path.startsWith("/")) path else "/work/$chat/$path"
+    private fun at(folder: String, path: String) = if (path.startsWith("/")) path else "/work/$folder/$path"
 
     suspend fun put(chat: String, from: File, path: String) = put(chat, ParcelFileDescriptor.open(from, ParcelFileDescriptor.MODE_READ_ONLY), from.length(), path)
 
     suspend fun put(chat: String, from: ParcelFileDescriptor, size: Long, path: String) {
         val r = from.use { fd -> ask { mark(chat); it.put(at(chat, path), fd, size) } }
         if (r.isNotEmpty()) throw IOException(r)
+    }
+
+    suspend fun putBytes(folder: String, path: String, bytes: ByteArray, cache: File) {
+        val tmp = File.createTempFile("lput", null, cache)
+        try {
+            tmp.writeBytes(bytes)
+            put(folder, tmp, path)
+        } finally {
+            tmp.delete()
+        }
+    }
+
+    /** Reads a UTF-8 text file from [folder] into Helm (capped at [maxBytes]). */
+    suspend fun readText(folder: String, rawPath: String, maxBytes: Int): String = withContext(Dispatchers.IO) {
+        val clean = rawPath.trim()
+        require(clean.isNotEmpty() && !clean.startsWith("/")) { "Use a path relative to routine.dir" }
+        val normalized = RoutineWorkspace.normalizePath(clean)
+        ParcelFileDescriptor.AutoCloseInputStream(get(folder, normalized)).use { input ->
+            val buf = java.io.ByteArrayOutputStream()
+            val chunk = ByteArray(8192)
+            var total = 0
+            while (true) {
+                val n = input.read(chunk)
+                if (n < 0) break
+                total += n
+                require(total <= maxBytes) { "File exceeds ${requestSize(maxBytes)}" }
+                buf.write(chunk, 0, n)
+            }
+            buf.toString(Charsets.UTF_8.name())
+        }
+    }
+
+    private val syncedRevisions = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
+    /** Lazily projects canonical workspace files into /work/<folder>/src/ using a revision marker. */
+    internal suspend fun syncWorkspaceSrc(folder: String, revision: Long, files: List<RoutineFile>, cache: File) {
+        val dir = "/work/$folder"
+        val check = runOutput(folder, "cat ${quoted("$dir/src/.helm-rev")} 2>/dev/null || true", 15).trim()
+        if (check == revision.toString() && syncedRevisions[folder] == revision) return
+        if (check == revision.toString()) {
+            syncedRevisions[folder] = revision
+            return
+        }
+        val stage = "$dir/.src-next"
+        val parents = files.mapNotNull { f -> f.path.substringBeforeLast('/', "").takeIf { it.isNotEmpty() } }.distinct()
+        val mkdirs = buildString {
+            append("rm -rf ${quoted(stage)} && mkdir -p ${quoted(stage)}")
+            for (p in parents) append(" ${quoted("$stage/$p")}")
+        }
+        check(quietly(mkdirs, folder)) { "Could not prepare routine Linux workspace" }
+        for (f in files) {
+            putBytes(folder, "$stage/${f.path}", f.body.toByteArray(Charsets.UTF_8), cache)
+        }
+        putBytes(folder, "$stage/.helm-rev", revision.toString().toByteArray(Charsets.UTF_8), cache)
+        val swap = "rm -rf ${quoted("$dir/src")} && mv ${quoted(stage)} ${quoted("$dir/src")}"
+        check(quietly(swap, folder)) { "Could not publish routine Linux workspace" }
+        syncedRevisions[folder] = revision
     }
 
     suspend fun <T> preview(chat: String, path: String, cache: File, render: (File) -> T): T = withContext(Dispatchers.IO) {
@@ -100,14 +158,26 @@ class Linux(ctx: Context) {
     suspend fun reset(): String = runCatching { ask { it.reset() } }.getOrElse { it.message ?: "Layer didn't answer" }
 
     /** A chat's folder goes with it, and a chat branched off gets a copy. */
-    suspend fun drop(chat: String) {
-        if (quietly("rm -rf /work/${quoted(chat)}")) folders.edit().remove(chat).apply()
+    suspend fun drop(folder: String): Boolean {
+        val ok = quietly("rm -rf /work/${quoted(folder)}")
+        if (ok) {
+            folders.edit().remove(folder).apply()
+            syncedRevisions.remove(folder)
+        }
+        return ok
     }
 
     suspend fun copy(chat: String, to: String) {
         mark(to)
         quietly("cp -a /work/${quoted(chat)}/. .", to)
     }
+
+    private suspend fun runOutput(folder: String, script: String, seconds: Int): String =
+        runCatching {
+            ParcelFileDescriptor.AutoCloseInputStream(ask { it.run(folder, folder, script, seconds) }).use {
+                String(it.readBytes()).substringBefore('\u001e')
+            }
+        }.getOrDefault("")
 
     private suspend fun quietly(script: String, folder: String = "") =
         runCatching {

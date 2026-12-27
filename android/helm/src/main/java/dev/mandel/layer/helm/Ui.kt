@@ -215,6 +215,8 @@ fun HelmUi(
     var tab by rememberSaveable(stateSaver=androidx.compose.runtime.saveable.Saver<HomeTab,Any>(
         save={it.name},restore={saved->restoredTab(saved.toString())})){mutableStateOf(HomeTab.CHATS)}
     var skillScreen by rememberSaveable { mutableStateOf<String?>(null) }
+    var skillPrefillName by rememberSaveable { mutableStateOf("") }
+    var skillPrefillBody by rememberSaveable { mutableStateOf("") }
     var settingsOpen by rememberSaveable { mutableStateOf(false) }
     var viewing by remember(chatId) { mutableStateOf<Viewing?>(null) }
     val opened by Phone.openedByOwner.collectAsState()
@@ -274,10 +276,26 @@ fun HelmUi(
                             } else onScheduled(next)
                         },
                         openChat = onChat,
+                        onPromoteSkill = { name, body ->
+                            skillPrefillName = name
+                            skillPrefillBody = body
+                            onScheduled(null)
+                            skillScreen = ""
+                        },
                     )
                 }
                 skillScreen != null -> home.SaveableStateProvider("skill-detail") {
-                    SkillDetailScreen(skillScreen!!, gutter, m) { skillScreen = null }
+                    SkillDetailScreen(
+                        skillScreen!!,
+                        gutter,
+                        m,
+                        prefillName = skillPrefillName,
+                        prefillBody = skillPrefillBody,
+                    ) {
+                        skillScreen = null
+                        skillPrefillName = ""
+                        skillPrefillBody = ""
+                    }
                 }
                 settingsOpen -> home.SaveableStateProvider("settings") {
                     BackHandler { settingsOpen = false }

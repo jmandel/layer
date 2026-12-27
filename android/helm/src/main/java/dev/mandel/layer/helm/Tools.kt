@@ -20,7 +20,7 @@ object Tools {
     enum class Group(val label: String, val about: String, val calls: Set<String>, val needsLayer: Boolean = false) {
         PHONE("Phone", "Run shell commands, access shared files, and control apps via Layer", setOf("recent", "sh", "shs", "read", "write") + SCREEN_CALLS, needsLayer = true),
         WEB("Web", "Send direct HTTP requests from Helm without phone access", setOf("http")),
-        LINUX("Linux", "Run commands in Layer's shared Debian container, isolated from Android", setOf("linux", "copy"), needsLayer = true),
+        LINUX("Linux", "Run commands in Layer's shared Debian container, isolated from Android", setOf("linux", "copy", "routineLinux", "routineImport"), needsLayer = true),
         MEMORY("Memory", "Read other chats and save notes or skills to Helm's memory", setOf("learn", "note")),
         ;
 
@@ -43,13 +43,15 @@ object Tools {
         models: JSONArray? = null,
     ): JSONObject {
         val scratch = ScratchStore.allowed(chatId, job, guest, script)
+        val routineWs = !guest && job?.kind == JobKind.ROUTINE && job.recurring
         val tools = buildList {
             if (scratch) add("scratch")
+            if (routineWs) add("routine")
             addAll(listOf("guide", "guideInfo", "apps", "print", "capabilities", "timeLeft", "sleep"))
             if (!script || Group.MEMORY !in off) add("db")
             if (script) addAll(listOf("notify", "ask"))
             if (!script && !guest && job == null && Group.PHONE !in off) add("notifications.recent")
-            if (!guest && job == null) addAll(listOf("schedule.add", "schedule.pause", "schedule.resume", "schedule.remove", "schedule.runNow"))
+            if (!guest && job == null) addAll(listOf("schedule.add", "schedule.pause", "schedule.resume", "schedule.remove", "schedule.runNow", "schedule.workspace", "schedule.testTriage"))
             if (!guest && (job == null || job.waitHop > 0)) {
                 addAll(listOf("schedule.list","schedule.get","schedule.cancelWait"))
                 if (job == null) addAll(listOf("schedule.wait","schedule.watch","schedule.waitForNotification"))
@@ -63,11 +65,13 @@ object Tools {
             if (phone && Group.PHONE !in off) addAll(listOf("sh", "read", "write", "look", "ui"))
             if (Group.LINUX !in off && linux == Linux.State.READY) {
                 add("linux")
+                if (routineWs) addAll(listOf("routine.linux", "routine.import"))
                 if (phone && Group.PHONE !in off) add("copy") else add("look")
             }
         }
         return JSONObject().put("tools", JSONArray(tools)).put("phoneControl", phone)
             .put("linux", if (Group.LINUX in off) "DISABLED" else linux.name).put("scratch", scratch)
+            .put("routine", routineWs)
             .also { if (models != null) it.put("models", models) }
     }
 
@@ -75,7 +79,7 @@ object Tools {
 Runs a JavaScript program on the phone, and returns what it prints. It's how you do everything. Every function below finishes before the next line, so write plain code from top to bottom. Make one verifiable change at a time. Check the result before continuing. Stop and look when you can't tell what comes next. A failed call throws. keep lasts across programs in this run only. Store live functions directly, e.g. keep.fmt = rows => rows.join(", "). A new run or interruption can clear keep. Never evaluate code recovered from history. capabilities() lists available tools, phoneControl, linux state (READY, SETTING_UP, NOT_ALLOWED, NONE or DISABLED), scratch support and configured models. timeLeft() gives remaining milliseconds. Omit seconds ordinarily. Use 120–3600 only to extend long work. On timeout check what changed before retrying. Printed text over 14,000 characters is cut in the middle, so print what you need.
 
 print(...); sleep(seconds); apps("word") finds installed apps as "Name = package"; guideInfo(name) returns {revision,source,about}. Read guide(name) once per revision or guide(name, {section:"Docs"}) for one heading.
-When capabilities().scratch, scratch.put(key, json), scratch.get(key), scratch.keys(), scratch.remove(key) keep plain JSON checkpoints on this branch across runs and check-ins. Missing gives undefined. Local only. Keep secrets out. Up to 64 keys, 128 KiB each, 512 KiB live, 4 MiB history.
+When capabilities().scratch, scratch.put(key, json), scratch.get(key), scratch.keys(), scratch.remove(key) keep plain JSON state across runs (routine-scoped during routines, branch-local in chats). Missing gives undefined. Local only. Keep secrets out. Up to 64 keys, 128 KiB each, 512 KiB live, 4 MiB history.
 db("select ...", value, ...) looks things up in """
 
     private const val SCHEDULE = """
@@ -128,9 +132,18 @@ With phone access, copy("/sdcard/Download/a.pdf", "linux:a.pdf") copies either w
 Memory:
 learn("name", "text") keeps something you worked out as a guide: its first line says when to use it, then the steps and working code. note("fact") remembers a lasting fact about the owner, their people or this phone."""
 
+    private const val ROUTINE = """
+
+Routine workspace (persists across runs regardless of threadMode):
+routine.playbook (read/assign Markdown runbook, <= 8 KiB); routine.list(); routine.read(path); routine.write(path, text); routine.remove(path); routine.require(path) (CommonJS .js/.json loader; relative require('./b.js') works); routine.run(path, ...args) (calls module.exports function); routine.triage (get/set a .js file exporting (triggerData) => Resolved(data) | Agent(data), or null to disable automatic check)."""
+
+    private const val ROUTINE_LINUX = """
+routine.dir is this routine's persistent Linux folder (/work/routine-<id>/; managed files project into src/); routine.linux(cmd, seconds?) runs bash there; routine.import(path, linuxPath) copies a file from routine.dir back into the workspace."""
+
     /** [off] includes what this phone hasn't got. */
-    fun offered(off: Set<Group>, scheduling: Boolean = true): List<ToolDef> {
-        val about = JS + (if (Group.MEMORY in off) THIS_CHAT else EVERY_CHAT) + (if (scheduling) SCHEDULE else "") + listOf(Group.PHONE to PHONE, Group.WEB to WEB, Group.LINUX to (LINUX + if (Group.PHONE in off) "" else COPY), Group.MEMORY to MEMORY).filter { it.first !in off }.joinToString("") { it.second }
+    fun offered(off: Set<Group>, scheduling: Boolean = true, routineWorkspace: Boolean = false): List<ToolDef> {
+        val routineDoc = if (!routineWorkspace) "" else ROUTINE + if (Group.LINUX in off) "" else ROUTINE_LINUX
+        val about = JS + (if (Group.MEMORY in off) THIS_CHAT else EVERY_CHAT) + (if (scheduling) SCHEDULE else "") + routineDoc + listOf(Group.PHONE to PHONE, Group.WEB to WEB, Group.LINUX to (LINUX + if (Group.PHONE in off) "" else COPY), Group.MEMORY to MEMORY).filter { it.first !in off }.joinToString("") { it.second }
         fun p(type: String, about: String) = JSONObject().put("type", type).put("description", about)
         val parameters = JSONObject().put("type", "object")
             .put("properties", JSONObject()
@@ -143,7 +156,7 @@ learn("name", "text") keeps something you worked out as a guide: its first line 
     }
 
     /** Compact single-tool definition for on-device models to minimize prompt prefill cost and tool-name confusion. */
-    fun localOffered(off: Set<Group>, scheduling: Boolean = true): List<ToolDef> {
+    fun localOffered(off: Set<Group>, scheduling: Boolean = true, routineWorkspace: Boolean = false): List<ToolDef> {
         val phone = Group.PHONE !in off
         val web = Group.WEB !in off
         val linux = Group.LINUX !in off
@@ -152,6 +165,11 @@ learn("name", "text") keeps something you worked out as a guide: its first line 
             append("Run plain synchronous JavaScript (no Markdown fences). Only printed values are returned; failed calls throw.")
             if (phone) append(" UI actions automatically return the new screen.")
             append("\nFunctions: print(v), sleep(s), capabilities(), guide(name), guideInfo(name), apps(\"name\"), db(sql, ...), scratch.{get,put,keys,remove}.")
+            if (routineWorkspace) {
+                append("\nRoutine workspace: routine.playbook, routine.{list,read,write,remove,require,run}, routine.triage")
+                if (linux) append(", routine.dir, routine.linux(cmd, sec?), routine.import(path, linuxPath)")
+                append(".")
+            }
             if (phone) {
                 append("\nPhone: sh(cmd) runs Android shell; read(path), write(path, text), look(path).")
                 append("\nUI (hidden screen): ui.open(appOrIntent), ui.see(), ui.tap(numOrText), ui.type(target, text, enter), ui.back(), ui.scroll(\"down\"), ui.look().")
