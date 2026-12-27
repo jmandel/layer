@@ -54,6 +54,26 @@ internal class ScratchStore(file: File) : AutoCloseable {
 
     private data class Delta(val at: Int, val value: String?)
 
+    private fun latest(id: String, path: List<Entry>): MutableMap<String, Delta> {
+        val order = path.mapIndexed { i, e -> e.id to i }.toMap()
+        val latest = mutableMapOf<String, Delta>()
+        db.rawQuery("select entry,k,value from changes where chat=?", arrayOf(id)).use {
+            while (it.moveToNext()) {
+                val at = order[it.getString(0)] ?: continue
+                val k = it.getString(1)
+                if (at > (latest[k]?.at ?: -1)) latest[k] = Delta(at, it.getString(2))
+            }
+        }
+        return latest
+    }
+
+    fun chatEntries(c: Chat): List<Pair<String, String>> =
+        latest(c.id, c.path).mapNotNull { (key, delta) -> delta.value?.let { key to it } }.sortedBy { it.first }
+
+    fun deleteChatKey(chatId: String, key: String) {
+        db.delete("changes", "chat=? AND k=?", arrayOf(chatId, key))
+    }
+
     fun call(c: Chat, entry: String, args: JSONObject): String {
         check(c.id !in deleted && c.entry(entry)?.tool?.name == "js") { "No working data for this step" }
         val action = args.getString("action")
@@ -65,15 +85,8 @@ internal class ScratchStore(file: File) : AutoCloseable {
             require(valid(json)) { "Expected plain finite JSON" }
             json
         } else null
-        val order = c.pathTo(entry).mapIndexed { i, e -> e.id to i }.toMap()
-        val latest = mutableMapOf<String, Delta>()
-        db.rawQuery("select entry,k,value from changes where chat=?", arrayOf(c.id)).use {
-            while (it.moveToNext()) {
-                val at = order[it.getString(0)] ?: continue
-                val k = it.getString(1)
-                if (at > (latest[k]?.at ?: -1)) latest[k] = Delta(at, it.getString(2))
-            }
-        }
+        val path = c.pathTo(entry)
+        val latest = latest(c.id, path)
         when (action) {
             "keys" -> return JSONArray(latest.filterValues { it.value != null }.keys.sorted()).toString()
             "get" -> return latest[key]?.value.orEmpty()
@@ -81,7 +94,7 @@ internal class ScratchStore(file: File) : AutoCloseable {
             "put" -> Unit
             else -> error("Unknown scratch operation")
         }
-        latest[key] = Delta(order.size, value)
+        latest[key] = Delta(path.size, value)
         val live = latest.filterValues { it.value != null }
         require(live.size <= 64) { "Working data exceeds 64 keys" }
         require(live.values.sumOf { it.value!!.toByteArray().size } <= 512 * 1024) { "Working data exceeds 512 KiB" }

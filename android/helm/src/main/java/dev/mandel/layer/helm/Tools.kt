@@ -212,7 +212,7 @@ routine.dir is this routine's persistent Linux folder (/work/routine-<id>/; mana
         val about = buildString {
             append("Run plain synchronous JavaScript (no Markdown fences). Only printed values are returned; failed calls throw.")
             if (scheduling) {
-                append(AGENTS)
+                append(" Subagents/swarms: agents.*, swarm.*, board.*; see guide(\"subagents\").")
                 append(" live.watch({purpose,on,state?,code,timeoutSeconds?}) checks for minutes in this session. See guide(\"live-watches\"). Runs now and on notification:{app}, everySeconds:15..60")
                 if (phone) append(" or screen:true (ui.snapshot())")
                 append(". Isolated JS gets event.kind, state and read-only tools. Keep public HTTPS separate from private data. Return false to wait, true/object to wake. End after arming. live.status(), live.stop().")

@@ -99,3 +99,22 @@ internal data class TurnSlice(
         }
     }
 }
+
+internal fun chatTranscript(path: List<Entry>, answersOnly: Boolean = false): String {
+    val parts = mutableListOf<String>()
+    var prompt = -1
+    fun appendTurn(end: Int) {
+        val turn = TurnSlice.from(path, prompt, end)
+        val text = if (answersOnly) turn.answer else turn.wholeTurn()
+        if (text.isNotBlank()) parts += text
+    }
+    for ((index, entry) in path.withIndex()) {
+        if (entry.kind == Entry.Kind.OWNER || entry.kind == Entry.Kind.MESSAGE) {
+            appendTurn(index - 1)
+            if (!answersOnly && entry.kind == Entry.Kind.MESSAGE) parts += "@${entry.sender}: ${entry.text}"
+            prompt = index
+        }
+    }
+    appendTurn(path.lastIndex)
+    return parts.joinToString("\n\n")
+}

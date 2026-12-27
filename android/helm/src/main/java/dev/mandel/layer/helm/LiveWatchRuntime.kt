@@ -107,7 +107,7 @@ try:
     else:
         if not stat.S_ISREG(s.st_mode): raise ValueError()
         if tail: os.lseek(f, max(0, s.st_size-int(tail)), 0)
-        data = os.fdopen(f, 'rb').read(int(tail) if tail else 65537)
+        data = os.fdopen(f, 'rb').read(int(tail) if tail else (65536 if mode == 'preview' else 65537))
         if len(data)>65536: raise ValueError()
         print(json.dumps(dict(text=data.decode('utf8','replace'))))
 except FileNotFoundError:
@@ -115,10 +115,10 @@ except FileNotFoundError:
     print(json.dumps(dict(exists=False, size=0, mtimeMs=0, isDir=False)))
 """
 
-internal suspend fun Linux.observe(chat: String, path: String, stat: Boolean, tail: Int?): Any = withContext(Dispatchers.IO) {
+internal suspend fun Linux.observe(chat: String, path: String, stat: Boolean, tail: Int?, preview: Boolean = false): Any = withContext(Dispatchers.IO) {
     check(ready) { "Linux isn't ready" }
     require('/' !in watchPath(chat))
-    val args = listOf(WATCH_READER, chat, watchPath(path), if (stat) "stat" else "read", tail?.toString().orEmpty())
+    val args = listOf(WATCH_READER, chat, watchPath(path), if (stat) "stat" else if (preview) "preview" else "read", tail?.toString().orEmpty())
     val script = "/usr/bin/python3 -I -S -c " + args.joinToString(" ", transform = ::quoted)
     val output = android.os.ParcelFileDescriptor.AutoCloseInputStream(observationPipe(chat, script)).use {
         it.readNBytes(400000).decodeToString()

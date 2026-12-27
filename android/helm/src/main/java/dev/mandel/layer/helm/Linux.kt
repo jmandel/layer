@@ -201,3 +201,22 @@ internal fun linuxResult(all: String, seconds: Int): String {
         else -> "error: Linux command failed (exit $code)\n$text".trimEnd()
     }
 }
+
+data class ChatLinuxFile(val path: String, val size: Long, val mtimeMs: Long)
+
+internal suspend fun Linux.chatFiles(chatId: String): List<ChatLinuxFile> = withContext(Dispatchers.IO) {
+    if (!ready || !used(chatId)) return@withContext emptyList()
+    require('/' !in watchPath(chatId))
+    // No symlink traversal. NUL framing preserves spaces and tabs in filenames.
+    val script = "LC_ALL=C find -P ${quoted("/work/$chatId")} -type f -printf '%s\\0%T@\\0%P\\0' 2>/dev/null | head -c 131072"
+    val output = ParcelFileDescriptor.AutoCloseInputStream(observationPipe(chatId, script)).use {
+        it.readNBytes(131104).decodeToString()
+    }
+    val fields = output.substringBeforeLast('\u001e').split('\u0000').dropLast(1)
+    fields.chunked(3).mapNotNull { row ->
+        if (row.size != 3) return@mapNotNull null
+        val size = row[0].toLongOrNull() ?: return@mapNotNull null
+        val seconds = row[1].toDoubleOrNull() ?: return@mapNotNull null
+        ChatLinuxFile(row[2], size, (seconds * 1000).toLong())
+    }.sortedBy { it.path }
+}

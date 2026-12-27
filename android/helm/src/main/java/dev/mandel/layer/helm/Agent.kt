@@ -231,6 +231,14 @@ class Agent(private val app: Context) {
         runCatching { scratch.f() }.onFailure { _trouble.value = "Couldn't update working data." }
     }
 
+    fun chatScratch(chat: Chat) = chats.db.on { scratch.chatEntries(chat) }
+    fun deleteScratchKey(chatId: String, key: String) = workingData { deleteChatKey(chatId, key) }
+    suspend fun chatLinuxFiles(chatId: String): List<ChatLinuxFile> = linux.chatFiles(chatId)
+    suspend fun readChatLinuxFile(chatId: String, path: String): String {
+        check(linux.ready && linux.used(chatId))
+        return linux.observe(chatId, path, stat = false, tail = null, preview = true) as String
+    }
+
     fun clearWorkingData(id: String) = workingData { clear(id) }
 
     /** Null until read from disk. */
@@ -819,6 +827,21 @@ class Agent(private val app: Context) {
         workingData { this.branch(chatId, c) }
         if (linux.used(chatId)) scope.launch { linux.copy(chatId, c.id) }
         return c.id
+    }
+
+    fun rename(id: String, title: String) {
+        store.rename(id, title)
+        syncNow()
+    }
+
+    fun setPinned(id: String, pinned: Boolean) {
+        store.setPinned(id, pinned)
+        syncNow()
+    }
+
+    fun setArchived(id: String, archived: Boolean) {
+        store.setArchived(id, archived)
+        syncNow()
     }
 
     fun delete(id: String) {
@@ -1728,7 +1751,7 @@ class Agent(private val app: Context) {
         /** What they're read from, which can go after that. */
         val fetched = java.util.concurrent.ConcurrentLinkedQueue<File>()
 
-        val captures=Captures(app,scope)
+        val captures = Captures(app, scope).apply { onChanged = { captureRevision.update { it + 1 } } }
         suspend fun close() { captures.close(); session.close(); one.close() }
     }
 
@@ -1750,6 +1773,8 @@ class Agent(private val app: Context) {
     }
 
     private val desks = java.util.concurrent.ConcurrentHashMap<String, Desk>()
+    internal val captureRevision = MutableStateFlow(0L)
+    internal fun chatCaptures(id: String) = desks[id]?.captures?.available().orEmpty()
 
     private fun desk(id: String, server: IHelmServer?) = desks.getOrPut(id) {
         val context = scripts[id]?.first ?: trials[id]?.takeIf { it.inTriageScript }?.execution

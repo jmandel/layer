@@ -155,6 +155,7 @@ internal fun chatStatusCue(
 }
 
 internal fun chatMetaSegments(head: Head, cue: ChatStatusCue?, now: Long): List<MetaSegment> = buildList {
+    if (head.archivedAt != null) add(MetaSegment("Archived", priority = 6, accent = true))
     val tok = compactTokens(head.totalTokens)
     if (tok.isNotEmpty()) add(MetaSegment(tok, priority = 4))
     compactActivity(head.turns, head.tools)?.let { add(MetaSegment(it, priority = 2)) }
@@ -181,4 +182,14 @@ internal fun sectionSummary(items: List<Head>): String {
     val count = if (items.size == 1) "1 chat" else "${items.size} chats"
     val tok = compactTokens(items.sumOf { it.totalTokens })
     return if (tok.isNotEmpty()) "$count · $tok" else count
+}
+
+internal data class ChatSections(val pinned: List<Head>, val recent: List<Head>, val archived: List<Head>)
+
+internal fun chatSections(results: List<Head>, searching: Boolean): ChatSections {
+    if (searching) return ChatSections(emptyList(), results, emptyList())
+    val (archived, active) = results.partition { it.archivedAt != null }
+    val (pinned, recent) = active.partition { it.pinnedAt != null }
+    return ChatSections(pinned.sortedByDescending { it.pinnedAt }, recent.sortedByDescending { it.updatedAt },
+        archived.sortedByDescending { it.archivedAt })
 }

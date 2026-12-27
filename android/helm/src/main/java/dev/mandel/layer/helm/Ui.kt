@@ -285,7 +285,7 @@ fun HelmUi(
                     key(chat.id) {
                         ChatPane(host, chat, runs[chat.id], gutter, m, showLive = !split,
                             scheduled?.takeIf { it.startsWith("trigger/") }?.substringAfter('/')?.substringBefore('/'),
-                            back, { onBoard(chat.id, null) }, { onChat(it) }, { viewing = it }) { grown = Grown(chat.id, it) }
+                            back, { onBoard(chat.id, null) }, { onChat(it) }, { onChat(null); onScheduled(it) }, { viewing = it }) { grown = Grown(chat.id, it) }
                     }
                 }
                 // It's still being read, or can't be.
@@ -609,7 +609,9 @@ private fun Home(
         HomeTab.ROUTINES -> scheduledState
         HomeTab.SKILLS -> skillsState
     }
-    val (working, done) = remember(results, runs.keys) { results.orEmpty().partition { it.id in runs } }
+    var archivedExpanded by rememberSaveable { mutableStateOf(false) }
+    val sections = remember(results, shownTerm) { chatSections(results.orEmpty(), shownTerm.isNotEmpty()) }
+    val (working, done) = remember(sections, runs.keys) { sections.recent.partition { it.id in runs } }
     val now by produceState(System.currentTimeMillis(), tab) {
         while (true) {
             value = System.currentTimeMillis()
@@ -618,8 +620,8 @@ private fun Home(
     }
     val is24Hour = DateFormat.is24HourFormat(ctx)
     val zone = ZoneId.systemDefault()
-    val cues = remember(done, jobList, now, zone, is24Hour) {
-        done.associate { it.id to chatStatusCue(it, jobList, now, zone, is24Hour) }
+    val cues = remember(results, jobList, now, zone, is24Hour) {
+        results.orEmpty().associate { it.id to chatStatusCue(it, jobList, now, zone, is24Hour) }
     }
     val activeJobs = remember(jobList.plans) { jobList.plans.count { it.active && it.spec.waitHop==0 } }
     val skillConflicts = library?.conflicts?.size ?: 0
@@ -723,9 +725,26 @@ private fun Home(
                             )
                         }
                         trouble?.let { t -> item("trouble") { Notice(t, "OK", agent::understood) } }
+                        fun rows(heads: List<Head>, bucket: String? = null) {
+                            items(heads, key = { it.id }) { c ->
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Box(Modifier.weight(1f)) {
+                                        val run = runs[c.id]
+                                        if (run != null) WorkingRow(c, run, now, live, { onChat(c.id) }) { onGrow(c.id, it) }
+                                        else DoneRow(c, compactTimestamp(c.updatedAt, bucket, now, zone, is24Hour),
+                                            chatMetaSegments(c, cues[c.id], now)) { onChat(c.id) }
+                                    }
+                                    ChatMenu(agent, c)
+                                }
+                            }
+                        }
+                        if (sections.pinned.isNotEmpty()) {
+                            item("pinned") { SectionHeader("Pinned", sectionSummary(sections.pinned), topPad = 8.dp) }
+                            rows(sections.pinned)
+                        }
                         if (working.isNotEmpty()) {
                             item("working") { SectionHeader("Working", working.size.toString(), topPad = 8.dp) }
-                            items(working, key = { "w" + it.id }) { c -> WorkingRow(c, runs.getValue(c.id), now, live, { onChat(c.id) }) { onGrow(c.id, it) } }
+                            rows(working)
                         }
                         if (term.isNotEmpty() && shownTerm == term && results?.isEmpty() == true) item("no matches") {
                             Text("No chats found", Modifier.fillMaxWidth().padding(vertical = 24.dp),
@@ -736,21 +755,25 @@ private fun Home(
                         if (done.isNotEmpty()) {
                             if (term.isNotEmpty()) {
                                 item("matches") { SectionHeader("Matches", sectionSummary(done), topPad = 12.dp) }
-                                items(done, key = { it.id }) { c ->
-                                    DoneRow(c, compactTimestamp(c.updatedAt, null, now, zone, is24Hour), chatMetaSegments(c, cues[c.id], now)) { onChat(c.id) }
-                                }
+                                rows(done)
                             } else {
                                 val today = LocalDate.now(zone)
                                 val grouped = done.groupBy { chatBucket(it.updatedAt, today, zone) }
                                 for (bucket in CHAT_BUCKETS) {
-                                    val items = grouped[bucket].orEmpty()
-                                    if (items.isEmpty()) continue
-                                    item("bucket-$bucket") { SectionHeader(bucket, sectionSummary(items), topPad = 16.dp) }
-                                    items(items, key = { it.id }) { c ->
-                                        DoneRow(c, compactTimestamp(c.updatedAt, bucket, now, zone, is24Hour), chatMetaSegments(c, cues[c.id], now)) { onChat(c.id) }
-                                    }
+                                    val heads = grouped[bucket].orEmpty()
+                                    if (heads.isEmpty()) continue
+                                    item("bucket-$bucket") { SectionHeader(bucket, sectionSummary(heads), topPad = 16.dp) }
+                                    rows(heads, bucket)
                                 }
                             }
+                        }
+                        if (sections.archived.isNotEmpty()) {
+                            item("archived") {
+                                HorizontalDivider()
+                                DisclosureRow("Archived (${sections.archived.size})", archivedExpanded,
+                                    onToggle = { archivedExpanded = !archivedExpanded })
+                            }
+                            if (archivedExpanded) rows(sections.archived)
                         }
                     }
                     HomeTab.ROUTINES -> {
@@ -1037,7 +1060,7 @@ private fun WorkingRow(c: Head, run: Run, now: Long, live: Boolean, onClick: () 
                 )
             }
         }
-        val status = run.ownerStatus
+        val status = if (c.archivedAt != null) "Archived · ${run.ownerStatus}" else run.ownerStatus
         Text(status, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }
@@ -1111,7 +1134,7 @@ private fun Unread(lost: Boolean, gutter: Dp, modifier: Modifier, onBack: () -> 
 @Composable
 private fun ChatPane(
     host: Host, chat: Chat, run: Run?, gutter: Dp, modifier: Modifier, showLive: Boolean, triggerId: String?,
-    onBack: () -> Unit, onOpenBoard: () -> Unit, onOpenChat: (String) -> Unit, onView: (Viewing) -> Unit, onGrow: (Rect) -> Unit,
+    onBack: () -> Unit, onOpenBoard: () -> Unit, onOpenChat: (String) -> Unit, onOpenJob: (String) -> Unit, onView: (Viewing) -> Unit, onGrow: (Rect) -> Unit,
 ) {
     val agent = LocalContext.current.agent
     val link = chat.agent
@@ -1168,17 +1191,18 @@ private fun ChatPane(
         }
     }
     val approvals = jobs.pending.filter { it.plan.source == chat.id }
-    val pending = jobs.plans.firstOrNull { it.state in setOf(JobState.Active,JobState.Ready,JobState.Admitting) &&
-        it.source == chat.id && it.spec.waitHop > 0 }
-    val wait by produceState(pending,pending) {
-        value = pending
-        if (pending != null) {
-            kotlinx.coroutines.delay((pending.deadline - System.currentTimeMillis()).coerceAtLeast(0))
-            value = null
+    val waits by produceState(emptyList<Plan>(), jobs.plans, chat.id) {
+        val pending = jobs.plans.filter { it.state in setOf(JobState.Active, JobState.Ready, JobState.Admitting) &&
+            it.source == chat.id && it.spec.waitHop > 0 }
+        while (true) {
+            val now = System.currentTimeMillis()
+            value = pending.filter { it.deadline > now }
+            val deadline = value.minOfOrNull { it.deadline } ?: break
+            kotlinx.coroutines.delay(deadline - now)
         }
     }
     val issues = jobs.issues.filter { it.source == chat.id }
-    val end = path.size + approvals.size + issues.size + if (wait == null) 0 else 1 // index of "now"
+    val end = path.size + approvals.size + issues.size // index of "now"
     val grown = path.lastOrNull()?.let { entry ->
         if (entry.kind == Entry.Kind.THINKING) 0
         else entry.text.length + (entry.tool?.let { t -> t.args.length + t.output.length } ?: 0)
@@ -1206,7 +1230,7 @@ private fun ChatPane(
                         // New tokens and the IME can both move the last item while following a run.
                         state, Modifier.fillMaxSize(), pinned = follow && run != null,
                         header = {
-                            if (link == null) ChatHeader(host, chat, gutter, onBack, summary, onOpenBoard)
+                            if (link == null) ChatHeader(host, chat, gutter, onBack, summary, onOpenBoard, jobs.plans, onView, onOpenJob)
                             else LayerTopBar("@${link.name}", gutter, subtitle = "${memberState?.name ?: "Loading…"} · ${chat.model.label}",
                                 leadingIcon = LayerIcons.Back, leadingDescription = "Back", onLeadingClick = onBack)
                         },
@@ -1281,7 +1305,6 @@ private fun ChatPane(
                                 val alarms = LocalContext.current.jobs
                                 InlineAction(issue.reason + " · Dismiss") { alarms.scope.launch { alarms.acknowledge(issue.id) } }
                             }
-                            wait?.let { plan -> item(plan.id) { WaitCard(plan) } }
                             // Keep the whole turn's prose and last screen above the form, without reordering history.
                             if (active != null) item("question-" + active.id) {
                                 QuestionCard(active) {
@@ -1343,11 +1366,7 @@ private fun ChatPane(
                             TextButton({ agent.watches.dismissNotice(chat.id) }) { Text("Dismiss") }
                         }
                     }
-                    watches[chat.id]?.let { WatchCard(agent, it) }
-                    if (link == null && summary.members.isNotEmpty()) {
-                        val messages by boardState(chat.id, emptyList<AgentMessage>(), agent::observeBoard)
-                        AgentCard(agent, chat.id, summary, messages.lastOrNull(), onOpenBoard)
-                    }
+                    LiveActivity(agent, chat.id, watches[chat.id], waits, summary.takeIf { link == null }, room, onOpenBoard)
                     if (link == null) Waiting(chat.id, run?.queued.orEmpty(), room, gutter, run?.transfer != null) { a ->
                         // One already being changed goes back first, as far as it's got.
                         agent.putBack(chat.id, undone = false)
@@ -1455,63 +1474,20 @@ private fun ChatPane(
 }
 
 @Composable
-private fun ChatHeader(host: Host, chat: Chat, gutter: Dp, onBack: () -> Unit, summary: GroupSummary, onOpenBoard: () -> Unit) {
-    val agent = LocalContext.current.agent
-    var menu by remember(chat.id) { mutableStateOf(false) }
-    var clear by remember(chat.id) { mutableStateOf(false) }
-    var purge by remember(chat.id) { mutableStateOf(false) }
-    if (clear) androidx.compose.material3.AlertDialog(
-        onDismissRequest = { clear = false },
-        title = { Text("Clear working data?") },
-        text = { Text("Erase saved working values on every branch of this chat. Messages and files stay.") },
-        confirmButton = { TextButton({ clear = false; agent.clearWorkingData(chat.id) }) { Text("Clear", color = MaterialTheme.colorScheme.error) } },
-        dismissButton = { TextButton({ clear = false }) { Text("Cancel") } },
-    )
-    if (purge) androidx.compose.material3.AlertDialog(
-        onDismissRequest = { purge = false },
-        title = { Text("Purge chat?") },
-        text = { Text("Permanently erase this chat, its files, working data, and local database traces on this phone, and scrub its synced copy in Layer. This cannot be undone and cannot remove data already sent to cloud models.") },
-        confirmButton = {
-            TextButton({ purge = false; onBack(); agent.purge(chat.id) }) {
-                Text("Purge", color = MaterialTheme.colorScheme.error)
-            }
-        },
-        dismissButton = { TextButton({ purge = false }) { Text("Cancel") } },
-    )
+private fun ChatHeader(
+    host: Host, chat: Chat, gutter: Dp, onBack: () -> Unit, summary: GroupSummary, onOpenBoard: () -> Unit,
+    plans: List<Plan>, onView: (Viewing) -> Unit, onOpenJob: (String) -> Unit,
+) {
     LayerTopBar(
         chat.title, gutter, height = 56.dp, leadingIcon = LayerIcons.Back, leadingDescription = "Back", onLeadingClick = onBack,
         trailing = {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                if (summary.active) TextButton(onOpenBoard) {
-                    Text("Agents · ${summary.members.size}", maxLines = 1, style = MaterialTheme.typography.labelMedium)
-                }
-                LayerIconButton(LayerIcons.More, "More", onClick = { menu = true })
-                DropdownMenu(menu, { menu = false }) {
-                    if (summary.members.isNotEmpty()) DropdownMenuItem(text = { Text("Subagents & board") },
-                        onClick = { menu = false; onOpenBoard() })
-                    DropdownMenuItem(text = { Text("Copy chat") }, onClick = { menu = false; host.copy(asText(agent, chat)) })
-                    HorizontalDivider()
-                    DropdownMenuItem(text = { Text("Clear working data", color = MaterialTheme.colorScheme.error) }, onClick = { menu = false; clear = true })
-                    DropdownMenuItem(text = { Text("Delete chat", color = MaterialTheme.colorScheme.error) }, onClick = { menu = false; onBack(); agent.delete(chat.id) })
-                    DropdownMenuItem(text = { Text("Purge chat", color = MaterialTheme.colorScheme.error) }, onClick = { menu = false; purge = true })
-                }
-            }
+            ChatReviewActions(host, chat, plans, onView, onOpenJob, onBack, onOpenBoard.takeIf { summary.members.isNotEmpty() })
         },
     )
 }
 
 /** Choosing a model: for the chat, or to answer [rerun] again with. */
 private data class Picking(val rerun: String?)
-
-private fun asText(agent: Agent, chat: Chat) = chat.path.mapNotNull { e ->
-    when (e.kind) {
-        Entry.Kind.MESSAGE -> "@${e.sender}: ${e.text}"
-        Entry.Kind.OWNER -> "You: ${e.text}"
-        Entry.Kind.SAY -> e.text
-        Entry.Kind.TOOL -> if (e.tool!!.name == Compactor.NAME) null else "[${Tools.title(e.tool)}]"
-        else -> null
-    }
-}.joinToString("\n\n")
 
 @Composable
 private fun Asked(e: Entry, canEdit: Boolean, onView: (Viewing) -> Unit, onCopy: (String) -> Unit, onSelect: () -> Unit, onEdit: () -> Unit) {

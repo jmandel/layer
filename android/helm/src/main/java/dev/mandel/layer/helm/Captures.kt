@@ -66,6 +66,10 @@ internal class Captures(
     private data class Shot(val file: File, val mime: String, val expires: Long, var granted: Uri? = null)
 
     private val shots = mutableMapOf<String, Shot>()
+    var onChanged: () -> Unit = {}
+
+    @Synchronized
+    fun available(): List<File> = if (closed) emptyList() else shots.values.filter { it.expires > now() }.map { it.file }
     private var bytes = 0L
     private var count = 0
     private var closed = false
@@ -102,6 +106,7 @@ internal class Captures(
             check(valid()) { "Screen changed" }
             check(partial.renameTo(file))
             shots[path] = shot
+            onChanged()
             bytes += length
             count++
             scope.launch {
@@ -187,6 +192,7 @@ internal class Captures(
     @Synchronized
     private fun remove(path: String) {
         val shot = shots.remove(path) ?: return
+        onChanged()
         shot.granted?.let { runCatching { app.revokeUriPermission(it, READ) } }
         shot.file.delete()
         if (shots.isEmpty()) directory.delete()
@@ -195,6 +201,7 @@ internal class Captures(
     @Synchronized
     fun close() {
         closed = true
+        onChanged()
         for ((path, shot) in shots.toMap()) {
             if (shot.granted == null) remove(path)
             else

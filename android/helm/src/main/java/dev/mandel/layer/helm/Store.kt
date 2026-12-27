@@ -92,6 +92,23 @@ class Store(private val db: ChatDb) {
         if (done && save) save(id)
     }
 
+    // Organization changes preserve the time of the last conversation activity.
+    internal fun rename(id: String, title: String) {
+        val clean = title.trim()
+        require(clean.length in 1..120) { "Enter a title of 1 to 120 characters" }
+        edit(id) { it.copy(title = clean) }
+    }
+
+    internal fun setPinned(id: String, pinned: Boolean) = edit(id) {
+        it.copy(pinnedAt = if (pinned) System.currentTimeMillis() else null,
+            archivedAt = if (pinned) null else it.archivedAt)
+    }
+
+    internal fun setArchived(id: String, archived: Boolean) = edit(id) {
+        it.copy(archivedAt = if (archived) System.currentTimeMillis() else null,
+            pinnedAt = if (archived) null else it.pinnedAt)
+    }
+
     /** Has it written, by and by. */
     fun save(id: String) {
         if (run(id) != null) onRunCommit(id, open.value[id])
