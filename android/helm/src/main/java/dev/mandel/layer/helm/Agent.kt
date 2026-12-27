@@ -417,6 +417,26 @@ class Agent(private val app: Context) {
         prefs.edit().putStringSet("told", notRead()).apply()
     }
 
+    internal val activeGroups get() = store.swarm.activeGroups
+    internal fun observeSwarm(rootId: String) = store.swarm.groupSummary(rootId)
+    internal fun observeBoard(rootId: String) = store.swarm.observeBoard(rootId)
+    internal fun postBoardMessage(rootId: String, text: String) = worker.agents.postBoardAsOwner(rootId, text)
+    internal fun sendDirectInstruction(rootId: String, memberName: String, text: String) =
+        worker.agents.sendDirect(rootId, memberName, text)
+    internal fun switchAgentModel(rootId: String, memberName: String, model: ModelChoice) =
+        worker.agents.swarmModel(rootId, memberName, model)
+    internal fun stopAgent(rootId: String, memberName: String) = worker.agents.stop(rootId, memberName)
+    internal fun stopAllAgents(rootId: String) = worker.agents.stopAll(rootId)
+    internal fun childUsageSummary(rootId: String) = store.childUsageSummary(rootId)
+
+    internal fun boardUsageFlow(rootId: String) = open.map { chats ->
+        chats.values.filter { it.id == rootId || it.agent?.rootId == rootId }.associate { it.id to it.boardUsage }
+    }.distinctUntilChanged().map { childUsageSummary(rootId) }.flowOn(Dispatchers.IO)
+
+    internal fun memberModels(rootId: String) = chats.db.db {
+        all("select id,model from chats where agent_root_id=?", rootId) { getString(0) to getString(1) }.toMap()
+    }
+
     /** Has the chat on screen read from disk, for [open]. */
     fun load(id: String?) {
         store.shown = id

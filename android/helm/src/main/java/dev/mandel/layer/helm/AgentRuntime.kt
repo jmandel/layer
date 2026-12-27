@@ -119,10 +119,10 @@ internal class AgentRuntime(private val store: Store, private val worker: Worker
     }
 
     fun swarmModel(rootId: String, targetName: String, model: ModelChoice): List<String> = synchronized(worker.lock) {
-        val members = list(rootId).filter { it.kind == AgentKind.SWARM }
+        val members = list(rootId)
         val exact = members.singleOrNull { it.name == targetName }
         val targets = if (exact != null) listOf(exact) else members.filter {
-            (targetName == "all" || (it.name.startsWith("$targetName-") &&
+            it.kind == AgentKind.SWARM && (targetName == "all" || (it.name.startsWith("$targetName-") &&
                 it.name.removePrefix("$targetName-").toIntOrNull() != null)) &&
                 it.state in setOf(MemberState.Waiting, MemberState.Stopped)
         }

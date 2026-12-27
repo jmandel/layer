@@ -203,6 +203,7 @@ data class Posture(val tabletop: Boolean = false)
 @Composable
 fun HelmUi(
     host: Host, posture: Posture, chatId: String?, onChat: (String?) -> Unit,
+    boardRoot: String?, onBoard: (String?, String?) -> Unit,
     scheduled: String?, onScheduled: (String?) -> Unit,
 ) {
     val agent = LocalContext.current.agent
@@ -239,7 +240,8 @@ fun HelmUi(
     LifecycleEventEffect(Lifecycle.Event.ON_STOP) { focus.clearFocus() }
 
     BoxWithConstraints(Modifier.fillMaxSize()) {
-        val wide = maxWidth >= TwoPaneMin && maxHeight >= 480.dp
+        val boardOpen = boardRoot != null && chatId == boardRoot
+        val wide = !boardOpen && maxWidth >= TwoPaneMin && maxHeight >= 480.dp
         val split = wide || posture.tabletop
         val window = maxWidth
         val gutter = if (wide && !posture.tabletop) 16.dp else screenGutter(maxWidth)
@@ -261,13 +263,30 @@ fun HelmUi(
         val talk: @Composable (Modifier) -> Unit = { m ->
             val transient = runs[chatId]?.takeIf { chat == null && it.screen != null && it.transfer != null && list?.none { c -> c.id == chatId } == true }
             when {
+                boardRoot != null && boardOpen -> home.SaveableStateProvider("board/$boardRoot") {
+                    val back = { onBoard(null, null) }
+                    BackHandler(onBack = back)
+                    Box(m) {
+                        BoardPane(host, agent, boardRoot, gutter, back) { onBoard(boardRoot, it) }
+                    }
+                }
+                boardRoot != null && chat == null -> {
+                    BackHandler { onBoard(boardRoot, null) }
+                    Unread(chatId != null && chatId in lost, gutter, m) { onBoard(boardRoot, null) }
+                }
                 transient != null -> {
                     BackHandler { onChat(null) }
                     OwnershipRow(transient, m.padding(horizontal = gutter))
                 }
                 chat != null -> {
-                    BackHandler { onChat(null) }
-                    ChatPane(host, chat, runs[chat.id], gutter, m, showLive = !split, scheduled?.takeIf { it.startsWith("trigger/") }?.substringAfter('/')?.substringBefore('/'), { onChat(null) }, { onChat(it) }, { viewing = it }) { grown = Grown(chat.id, it) }
+                    val root = chat.agent?.rootId
+                    val back = { if (root == null) onChat(null) else onBoard(root, null) }
+                    BackHandler(onBack = back)
+                    key(chat.id) {
+                        ChatPane(host, chat, runs[chat.id], gutter, m, showLive = !split,
+                            scheduled?.takeIf { it.startsWith("trigger/") }?.substringAfter('/')?.substringBefore('/'),
+                            back, { onBoard(chat.id, null) }, { onChat(it) }, { viewing = it }) { grown = Grown(chat.id, it) }
+                    }
                 }
                 // It's still being read, or can't be.
                 chatId != null && list?.any { it.id == chatId } == true -> { BackHandler { onChat(null) }; Unread(chatId in lost, gutter, m) { onChat(null) } }
@@ -321,7 +340,7 @@ fun HelmUi(
         // Under a picture that fills the window, there's nothing for a screen reader.
         Box(Modifier.fillMaxSize().statusBarsPadding().then(if (viewing == null) Modifier else Modifier.clearAndSetSemantics {})) {
             val side = (window - 1.dp) / 2
-            if (posture.tabletop) Stage(chat, list, runs, host, onChat, Modifier.fillMaxWidth().fillMaxHeight(0.5f))
+            if (!boardOpen && posture.tabletop) Stage(chat, list, runs, host, onChat, Modifier.fillMaxWidth().fillMaxHeight(0.5f))
             else if (wide) Row(Modifier.fillMaxSize().padding(start = side)) {
                 VerticalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 Stage(chat, list, runs, host, onChat, Modifier.weight(1f).fillMaxHeight().navigationBarsPadding().imePadding())
@@ -329,6 +348,7 @@ fun HelmUi(
             // One place for it whatever the fold does, or it would start afresh and drop the keyboard and the owner's place.
             talk(
                 when {
+                    boardOpen -> Modifier.fillMaxSize()
                     posture.tabletop -> Modifier.align(Alignment.BottomStart).fillMaxWidth().fillMaxHeight(0.5f).handsBack(agent)
                     wide -> Modifier.width(side).fillMaxHeight().handsBack(agent)
                     else -> Modifier.fillMaxSize()
@@ -1091,9 +1111,12 @@ private fun Unread(lost: Boolean, gutter: Dp, modifier: Modifier, onBack: () -> 
 @Composable
 private fun ChatPane(
     host: Host, chat: Chat, run: Run?, gutter: Dp, modifier: Modifier, showLive: Boolean, triggerId: String?,
-    onBack: () -> Unit, onOpenChat: (String) -> Unit, onView: (Viewing) -> Unit, onGrow: (Rect) -> Unit,
+    onBack: () -> Unit, onOpenBoard: () -> Unit, onOpenChat: (String) -> Unit, onView: (Viewing) -> Unit, onGrow: (Rect) -> Unit,
 ) {
     val agent = LocalContext.current.agent
+    val link = chat.agent
+    val summary by boardState(link?.rootId ?: chat.id, GroupSummary(), agent::observeSwarm)
+    val memberState = summary.members.find { it.chatId == chat.id }?.state
     val state = key(chat.id) { rememberLazyListState() }
     var picking by remember { mutableStateOf<Picking?>(null) }
     var selecting by remember(chat.id) { mutableStateOf<TurnSlice?>(null) }
@@ -1114,7 +1137,7 @@ private fun ChatPane(
     val context = LocalContext.current
     val is24Hour = android.text.format.DateFormat.is24HourFormat(context)
     val focus = LocalFocusManager.current
-    val pendingEntry = if (idle) chat.pendingQuestions() else null
+    val pendingEntry = if (idle && link == null) chat.pendingQuestions() else null
     val form = remember(chat.id, pendingEntry) { pendingEntry?.let { QuestionForm(chat.id, it, agent.questionDrafts) } }
     val active = form?.takeUnless { it.draft.dismissed }
     val lastQuestion = path.indexOfLast { it.kind == Entry.Kind.OWNER }
@@ -1182,7 +1205,11 @@ private fun ChatPane(
                     ScrollAwayScaffold(
                         // New tokens and the IME can both move the last item while following a run.
                         state, Modifier.fillMaxSize(), pinned = follow && run != null,
-                        header = { ChatHeader(host, chat, gutter, onBack) },
+                        header = {
+                            if (link == null) ChatHeader(host, chat, gutter, onBack, summary, onOpenBoard)
+                            else LayerTopBar("@${link.name}", gutter, subtitle = "${memberState?.name ?: "Loading…"} · ${chat.model.label}",
+                                leadingIcon = LayerIcons.Back, leadingDescription = "Back", onLeadingClick = onBack)
+                        },
                     ) { top ->
                         LazyColumn(
                             Modifier.fillMaxSize(), state,
@@ -1202,7 +1229,7 @@ private fun ChatPane(
                                         Entry.Kind.MESSAGE -> SelectionContainer { Text("@${e.sender} · ${e.text}") }
                                         Entry.Kind.OWNER -> if (rewriting == e.id) {
                                             Rewrite(e.text, onCancel = { rewriting = null }) { rewriting = null; follow = true; agent.rewrite(chat.id, e.id, it) }
-                                        } else Asked(e, idle, onView, onCopy = host.copy, onSelect = { selecting = TurnSlice.singlePrompt(e.text) }) { rewriting = e.id }
+                                        } else Asked(e, idle && link == null, onView, onCopy = host.copy, onSelect = { selecting = TurnSlice.singlePrompt(e.text) }) { rewriting = e.id }
                                         Entry.Kind.THINKING -> Thought(
                                             id = e.id,
                                             text = e.text,
@@ -1229,7 +1256,7 @@ private fun ChatPane(
                                         else Text(e.text, Modifier.padding(vertical = 8.dp), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.error)
                                     }
                                     // Alternatives sit where the branches part: on the owner's message, or at the end of the answer they belong to.
-                                    if (versions.size > 1 && e.kind == Entry.Kind.OWNER) Versions(versions, e, idle, Modifier.align(Alignment.End)) { agent.show(chat.id, it) }
+                                    if (link == null && versions.size > 1 && e.kind == Entry.Kind.OWNER) Versions(versions, e, idle, Modifier.align(Alignment.End)) { agent.show(chat.id, it) }
                                     val ends = next == null || next.kind == Entry.Kind.OWNER
                                     if (ends && e.kind != Entry.Kind.OWNER && (idle || i < lastQuestion)) {
                                         val question = chat.question(e.id)
@@ -1237,7 +1264,7 @@ private fun ChatPane(
                                         val first = chat.path.getOrNull(qIndex + 1) ?: e
                                         val slice = TurnSlice.from(path, qIndex, i)
                                         AnswerActions(
-                                            e, chat.versions(first), first, idle, slice,
+                                            e, chat.versions(first), first, idle, slice, readOnly = link != null,
                                             onCopy = host.copy,
                                             onSelect = { selecting = slice },
                                             onRerun = { follow = true; agent.rerun(chat.id, e.id) },
@@ -1317,7 +1344,11 @@ private fun ChatPane(
                         }
                     }
                     watches[chat.id]?.let { WatchCard(agent, it) }
-                    Waiting(chat.id, run?.queued.orEmpty(), room, gutter, run?.transfer != null) { a ->
+                    if (link == null && summary.members.isNotEmpty()) {
+                        val messages by boardState(chat.id, emptyList<AgentMessage>(), agent::observeBoard)
+                        AgentCard(agent, chat.id, summary, messages.lastOrNull(), onOpenBoard)
+                    }
+                    if (link == null) Waiting(chat.id, run?.queued.orEmpty(), room, gutter, run?.transfer != null) { a ->
                         // One already being changed goes back first, as far as it's got.
                         agent.putBack(chat.id, undone = false)
                         val taken = agent.takeAsk(chat.id, a.id) != null
@@ -1371,18 +1402,21 @@ private fun ChatPane(
                 TextButton({ attached = "" }, Modifier.heightIn(min = 48.dp)) { Text("Detach") }
             }
         }
-        if (active?.editing == true && androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp < 900) {
+        val ring: @Composable () -> Unit = {
+            ContextRing(contextUsage, chat, path) { index ->
+                val id = path.getOrNull(index)?.id
+                if (id != null && id !in expandedCompactions) expandedCompactions = expandedCompactions + id
+                follow = false
+                scrollScope.launch { state.scrollToItem(index) }
+            }
+        }
+        if (link != null) {
+            ChildControls(agent, chat, memberState, gutter, ring)
+        } else if (active?.editing == true && androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp < 900) {
             TextButton({ focus.clearFocus(); changing++ }, Modifier.fillMaxWidth().heightIn(min = 48.dp)) { Text("Reply another way") }
         } else Composer(
             host, chat.id, if (run != null) "Add something" else if (form != null) "Reply another way" else "Ask for more", Modifier.padding(horizontal = gutter).padding(bottom = 12.dp),
-            contextRing = {
-                ContextRing(contextUsage, chat, path) { index ->
-                    val id = path.getOrNull(index)?.id
-                    if (id != null && id !in expandedCompactions) expandedCompactions = expandedCompactions + id
-                    follow = false
-                    scrollScope.launch { state.scrollToItem(index) }
-                }
-            },
+            contextRing = ring,
             ownership = run?.ownership,
             onStop = if (run != null) ({ agent.stop(chat.id) }) else null,
             model = chat.model.label, onModel = { picking = Picking(null) },
@@ -1421,7 +1455,7 @@ private fun ChatPane(
 }
 
 @Composable
-private fun ChatHeader(host: Host, chat: Chat, gutter: Dp, onBack: () -> Unit) {
+private fun ChatHeader(host: Host, chat: Chat, gutter: Dp, onBack: () -> Unit, summary: GroupSummary, onOpenBoard: () -> Unit) {
     val agent = LocalContext.current.agent
     var menu by remember(chat.id) { mutableStateOf(false) }
     var clear by remember(chat.id) { mutableStateOf(false) }
@@ -1447,9 +1481,14 @@ private fun ChatHeader(host: Host, chat: Chat, gutter: Dp, onBack: () -> Unit) {
     LayerTopBar(
         chat.title, gutter, height = 56.dp, leadingIcon = LayerIcons.Back, leadingDescription = "Back", onLeadingClick = onBack,
         trailing = {
-            Box {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (summary.active) TextButton(onOpenBoard) {
+                    Text("Agents · ${summary.members.size}", maxLines = 1, style = MaterialTheme.typography.labelMedium)
+                }
                 LayerIconButton(LayerIcons.More, "More", onClick = { menu = true })
                 DropdownMenu(menu, { menu = false }) {
+                    if (summary.members.isNotEmpty()) DropdownMenuItem(text = { Text("Subagents & board") },
+                        onClick = { menu = false; onOpenBoard() })
                     DropdownMenuItem(text = { Text("Copy chat") }, onClick = { menu = false; host.copy(asText(agent, chat)) })
                     HorizontalDivider()
                     DropdownMenuItem(text = { Text("Clear working data", color = MaterialTheme.colorScheme.error) }, onClick = { menu = false; clear = true })
@@ -1532,10 +1571,10 @@ private fun SmallAction(icon: Int, description: String, enabled: Boolean = true,
 @OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 @Composable
 private fun AnswerActions(
-    e: Entry, versions: List<Entry>, first: Entry, idle: Boolean, slice: TurnSlice,
+    e: Entry, versions: List<Entry>, first: Entry, idle: Boolean, slice: TurnSlice, readOnly: Boolean,
     onCopy: (String) -> Unit, onSelect: () -> Unit, onRerun: () -> Unit, onRerunWith: () -> Unit, onBranch: () -> Unit, onShow: (String) -> Unit,
 ) = androidx.compose.foundation.layout.FlowRow(Modifier.fillMaxWidth().offset(x = (-12).dp)) {
-    if (versions.size > 1) Versions(versions, first, idle, onShow = onShow)
+    if (!readOnly && versions.size > 1) Versions(versions, first, idle, onShow = onShow)
     var copyMenu by remember(e.id) { mutableStateOf(false) }
     Box {
         SmallAction(LayerIcons.Copy, "Copy or select text", enabled = !slice.isEmpty) { copyMenu = true }
@@ -1547,6 +1586,7 @@ private fun AnswerActions(
             DropdownMenuItem(text = { Text("Select text…") }, onClick = { copyMenu = false; onSelect() })
         }
     }
+    if (readOnly) return@FlowRow
     SmallAction(LayerIcons.Refresh, "Answer again", idle, onRerun)
     SmallAction(R.drawable.ic_helm_branch, "Branch into a new chat", onClick = onBranch)
     val name = e.model.ifEmpty { first.model }

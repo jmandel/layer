@@ -155,10 +155,12 @@ class SwarmBoardTest : World {
         agents.swarmModel(root, "reader", model)
         assertEquals(model, store.chat(id)!!.model)
         onAsk = { sender -> agents.postBoard(sender, "result") }
+        val feed = swarm.observeBoard(root)
         assertEquals(setOf(id), agents.postBoardAsOwner(root, "@reader continue").recipients)
         worker.join(id)
         assertEquals(MemberState.Stopped, member(id).state)
         assertEquals(listOf("coordinator", "owner", "reader"), swarm.readBoard(root).map { it.sender })
+        assertEquals(listOf("coordinator", "owner", "reader"), feed.value.map { it.sender })
         assertEquals("owner", store.chat(id)!!.path.last { it.kind == Entry.Kind.MESSAGE }.sender)
         onAsk = {}
         assertEquals(setOf(root), agents.postBoardAsOwner(root, "update?").recipients)

@@ -22,19 +22,31 @@ internal data class GroupSummary(
 
 internal data class AgentMessage(
     val rootId: String, val seq: Int, val senderId: String, val sender: String,
-    val channel: String, val body: String, val createdAt: Long,
+    val channel: String, val body: String, val createdAt: Long, val recipientId: String? = null,
 )
 
 internal data class ParkResult(val alreadyMatched: Boolean)
 
-private val mention = Regex("(?<![a-z0-9_-])@([a-z0-9][a-z0-9_-]{0,23})(?![a-z0-9_-])")
-private fun mentions(text: String) = mention.findAll(text.lowercase()).map { it.groupValues[1] }.toSet()
+private fun mentions(text: String) = boardMention.findAll(text.lowercase()).map { it.groupValues[1] }.toSet()
 
 internal data class Posted(val seq: Int, val recipients: Set<String>)
 
 /** All mutations and projection updates are serialized on ChatDb's queue. */
 internal class SwarmStore(private val db: ChatDb, private val store: Store? = null) {
     private val summaries = mutableMapOf<String, MutableStateFlow<GroupSummary>>()
+
+    private val active = MutableStateFlow<Map<String, GroupSummary>>(emptyMap())
+    val activeGroups: StateFlow<Map<String, GroupSummary>> = active
+    private val feeds = mutableMapOf<String, MutableStateFlow<List<AgentMessage>>>()
+
+    // Owner-only projection. Agents still read only public rows through readBoard.
+    private fun SQLiteDatabase.feed(root: String, since: Int) =
+        all("""select $fields from agent_messages m $senderJoin
+            where m.root_id=? and m.seq > $since order by m.seq""", root) { message() }
+
+    fun observeBoard(rootId: String): StateFlow<List<AgentMessage>> = db.db {
+        feeds.getOrPut(rootId) { MutableStateFlow(feed(rootId, 0)) }
+    }
 
     private fun SQLiteDatabase.summary(root: String): GroupSummary {
         val group = all("select generation,title from agent_groups where root_id=?", root) {
@@ -53,10 +65,23 @@ internal class SwarmStore(private val db: ChatDb, private val store: Store? = nu
         summaries.getOrPut(rootId) { MutableStateFlow(summary(rootId)) }
     }
 
-    fun forget(rootId: String) = db.on { summaries.remove(rootId)?.value = GroupSummary() }
+    fun forget(rootId: String) = db.on {
+        active.value = active.value - rootId
+        feeds.remove(rootId)?.value = emptyList()
+        summaries.remove(rootId)?.value = GroupSummary()
+    }
 
     private fun refresh(root: String) = db.on {
-        summaries[root]?.let { it.value = db.db { summary(root) } }
+        val current = db.db { summary(root) }
+        summaries[root]?.value = current
+        active.value = if (current.active) active.value + (root to current) else active.value - root
+        feeds[root]?.let { flow ->
+            val since = flow.value.lastOrNull()?.seq ?: 0
+            if (current.lastSeq != since) {
+                val added = db.db { feed(root, since) }
+                if (added.isNotEmpty()) flow.value = flow.value + added
+            }
+        }
     }
 
     private fun <T> change(root: String, block: SQLiteDatabase.() -> T): T = db.on {
@@ -132,10 +157,10 @@ internal class SwarmStore(private val db: ChatDb, private val store: Store? = nu
 
     private val fields = """m.root_id,m.seq,m.sender_id,
         case when m.sender_id='owner' then 'owner' when m.channel='board' and m.sender_id=m.root_id
-        then 'coordinator' else coalesce(a.name,'parent') end,m.channel,m.body,m.created_at"""
+        then 'coordinator' else coalesce(a.name,'parent') end,m.channel,m.body,m.created_at,m.recipient_id"""
     private val senderJoin = "left join agent_members a on a.chat_id=m.sender_id and a.root_id=m.root_id"
     private fun Cursor.message() = AgentMessage(getString(0), getInt(1), getString(2), getString(3),
-        getString(4), getString(5), getLong(6))
+        getString(4), getString(5), getLong(6), getString(7))
 
     fun pendingDeliveries(chatId: String) = db.db {
         all("""select $fields from agent_deliveries d join agent_messages m using(root_id,seq)
@@ -239,7 +264,8 @@ internal class SwarmStore(private val db: ChatDb, private val store: Store? = nu
     }
 
     fun switchModel(rootId: String, chatId: String, model: ModelChoice) = db.on {
-        val m = db.db { summary(rootId) }.live().single { it.chatId == chatId }
+        val group = db.db { summary(rootId) }
+        val m = group.members.single { it.chatId == chatId && it.generation == group.generation }
         check(m.state == MemberState.Waiting || m.state == MemberState.Stopped) { "Worker must be waiting or stopped" }
         checkNotNull(store).edit(chatId) { it.copy(model = model) }
     }
@@ -282,6 +308,8 @@ internal class SwarmStore(private val db: ChatDb, private val store: Store? = nu
     }
 
     fun working() = db.db {
+        // Rehydrate parked rosters for notifications without starting workers.
+        all("select distinct root_id from agent_members where state='waiting'") { getString(0) }.forEach { refresh(it) }
         all("select root_id,chat_id from agent_members where state='working'") { getString(0) to getString(1) }
     }
 }

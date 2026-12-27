@@ -159,6 +159,7 @@ abstract class HelmActivity : ComponentActivity() {
 
 class MainActivity : HelmActivity() {
     private var chat by mutableStateOf<String?>(null)
+    private var boardRoot by mutableStateOf<String?>(null)
     private var scheduled by mutableStateOf<String?>(null)
     private var posture by mutableStateOf(Posture())
 
@@ -167,6 +168,7 @@ class MainActivity : HelmActivity() {
         super.onCreate(savedInstanceState)
         scheduled = savedInstanceState?.getString("scheduled")
         chat = savedInstanceState?.getString("chat")
+        boardRoot = savedInstanceState?.getString(OPEN_BOARD)
         if (savedInstanceState == null) take(intent)
         session = LayerSession(this, listOf(Sync.CHAT, Sync.NOTE, Sync.SKILL)) { agent.syncNow() }
         lifecycle.addObserver(session)
@@ -180,7 +182,7 @@ class MainActivity : HelmActivity() {
         setContent {
             LayerTheme {
                 Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.surface) {
-                    HelmUi(host, posture, chat, ::show, scheduled) { scheduled = it }
+                    HelmUi(host, posture, chat, ::show, boardRoot, ::board, scheduled) { scheduled = it }
                 }
             }
         }
@@ -196,7 +198,13 @@ class MainActivity : HelmActivity() {
 
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean = super.dispatchTouchEvent(ev).also { session.active() }
 
+    private fun board(root: String?, member: String?) {
+        show(member ?: root ?: boardRoot)
+        boardRoot = root
+    }
+
     private fun show(id: String?) {
+        boardRoot = null
         chat = id
         showing = id
         if (id != null) RunService.clear(this, id)
@@ -216,7 +224,11 @@ class MainActivity : HelmActivity() {
             return
         }
         i.getStringExtra(RunService.JOB)?.let { show(null); scheduled = it }
-        i.getStringExtra(CHAT)?.let { scheduled = null; show(it) }
+        i.getStringExtra(CHAT)?.let {
+            scheduled = null
+            show(it)
+            if (i.getBooleanExtra(OPEN_BOARD, false)) boardRoot = it
+        }
         if (i.hasExtra("screen")) Phone.openedByOwner.value = i.getIntExtra("screen", -1)
         // Reopened from recents with the share that first started it, which was taken then.
         if (i.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0) return
@@ -240,6 +252,7 @@ class MainActivity : HelmActivity() {
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
         outState.putString("chat", chat)
+        outState.putString(OPEN_BOARD, boardRoot)
         outState.putString("scheduled", scheduled)
     }
 
@@ -267,6 +280,7 @@ class MainActivity : HelmActivity() {
     }
 
     companion object {
+        internal const val OPEN_BOARD = "open-board"
         private const val CHAT = "chat"
         /** The chat on screen now, which needs no notification. */
         @Volatile var showing: String? = null

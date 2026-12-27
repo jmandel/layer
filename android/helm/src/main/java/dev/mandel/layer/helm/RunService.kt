@@ -16,6 +16,9 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -57,6 +60,13 @@ class RunService : Service() {
             val watch = intent.getStringExtra(WATCH_TOKEN)
             if (id != null && watch != null) agent.stopWatching(id, watch)
         }
+        if (intent?.action == STOP_ALL) {
+            intent.getStringExtra(CHAT)?.let { root ->
+                scope.launch(Dispatchers.IO) {
+                    runCatching { agent.stopAllAgents(root) }.onFailure(jobs::failed)
+                }
+            }
+        }
         if (intent?.action == STOP) {
             intent.getStringExtra(CHAT)?.let(agent::stop)
             intent.getStringExtra(JOB)?.let(jobs::stop)
@@ -76,12 +86,24 @@ class RunService : Service() {
         if (!following) {
             following = true
             scope.launch {
+                val costs = launch {
+                    agent.activeGroups.map { it.keys }.distinctUntilChanged().collectLatest { roots ->
+                        if (roots.isEmpty()) usage.value = emptyMap()
+                        else combine(roots.map { root -> agent.boardUsageFlow(root).map { root to it } }) {
+                            it.toMap()
+                        }.collect { usage.value = it }
+                    }
+                }
                 while (true) {
                     manager(this@RunService).notify(ID, working())
-                    combine(agent.runs, jobs.foreground, resuming, agent.liveWatches) { _, _, _, _ -> idle() || shown != text() }.first { it }
+                    val boards = combine(agent.activeGroups, usage, agent.list) { _, _, _ -> Unit }
+                    combine(agent.runs, jobs.foreground, resuming, agent.liveWatches, boards) { _, _, _, _, _ ->
+                        idle() || shown != text()
+                    }.first { it }
                     delay(if (idle()) 400 else 700)
                     if (idle()) break
                 }
+                costs.cancel()
                 running = false
                 following = false
                 if (awake.isHeld) awake.release()
@@ -105,10 +127,42 @@ class RunService : Service() {
 
     private var shown: Pair<Map<String, ScreenOwnership.Transfer?>, String>? = null
 
-    private fun text() = agent.runs.value.mapValues { it.value.transfer } to (summary() + agent.liveWatches.value.values.map { it.token to it.state })
+    private val usage = MutableStateFlow<Map<String, BoardUsage>>(emptyMap())
 
-    private fun summary(): String = jobs.foreground.value.values.joinToString("") { it.plan.spec.name + "\n" } + agent.runs.value.values.sortedBy { it.startedAt }.joinToString("\n") { r ->
-        "${title(r)}: ${statusOf(r)}"
+    private fun groupTitle(root: String) = agent.list.value?.find { it.id == root }?.title
+        ?: agent.open.value[root]?.title ?: "Helm"
+
+    private fun groupStatus(root: String, group: GroupSummary) =
+        group.counts(activeOnly = true) + (usage.value[root]?.let { " · ${it.cost}" } ?: "")
+
+    private fun text() = agent.runs.value.mapValues { it.value.transfer } to buildString {
+        append(summary(ordinaryRuns()))
+        for ((root, group) in agent.activeGroups.value) {
+            append(root).append(groupTitle(root)).append(groupStatus(root, group))
+        }
+        append(agent.liveWatches.value.values.map { it.token to it.state })
+    }
+
+    private fun ordinaryRuns() = agent.runs.value.values.filter {
+        it.chatId !in agent.activeGroups.value && agent.open.value[it.chatId]?.agent == null
+    }.sortedBy { it.startedAt }
+
+    private fun summary(runs: List<Run>): String =
+        jobs.foreground.value.values.joinToString("") { it.plan.spec.name + "\n" } +
+            runs.joinToString("\n") { "${title(it)}: ${statusOf(it)}" }
+
+    private fun board(root: String, group: GroupSummary): Notification {
+        val open = PendingIntent.getActivity(this, 0, MainActivity.intent(this, root)
+            .setIdentifier("board/$root").putExtra(MainActivity.OPEN_BOARD, true), PendingIntent.FLAG_IMMUTABLE)
+        val stop = PendingIntent.getService(this, 0, Intent(this, RunService::class.java)
+            .setAction(STOP_ALL).setIdentifier(root).putExtra(CHAT, root), PendingIntent.FLAG_IMMUTABLE)
+        return Notification.Builder(this, WORKING)
+            .setSmallIcon(R.drawable.ic_helm_status).setOnlyAlertOnce(true).setOngoing(true)
+            .setContentTitle(groupTitle(root)).setContentText(groupStatus(root, group))
+            .setContentIntent(open)
+            .addAction(Notification.Action.Builder(null, "Open board", open).build())
+            .addAction(Notification.Action.Builder(null, "Stop all", stop).build())
+            .build()
     }
 
     private fun statusOf(r: Run) = r.ownerStatus
@@ -137,19 +191,26 @@ class RunService : Service() {
 
     private fun working(): Notification {
         shown = text()
-        val runs = agent.runs.value.values.sortedBy { it.startedAt }
-        val transfers = runs.filter { it.transfer != null }
+        val groups = agent.activeGroups.value
+        val runs = ordinaryRuns()
+        val primaryBoard = if (runs.isEmpty() && jobs.foreground.value.isEmpty() && agent.liveWatches.value.isEmpty())
+            groups.keys.firstOrNull() else null
+        val transfers = agent.runs.value.values.filter { it.transfer != null && agent.open.value[it.chatId]?.agent == null }
         val primary = runs.singleOrNull()?.takeIf { agent.liveWatches.value.isEmpty() && jobs.foreground.value.isEmpty() && it.transfer != null }
         val extra = transfers.filter { it != primary }.associateBy { it.chatId }
-        (additional - extra.keys).forEach { manager(this).cancel(it, WAITING) }
+        val boards = groups.filterKeys { it != primaryBoard }.mapKeys { "board/${it.key}" }
+        val tags = extra.keys + boards.keys
+        (additional - tags).forEach { manager(this).cancel(it, WAITING) }
         extra.forEach { (id, run) -> manager(this).notify(id, WAITING, waiting(run)) }
-        additional = extra.keys
+        boards.forEach { (tag, group) -> manager(this).notify(tag, WAITING, board(tag.removePrefix("board/"), group)) }
+        additional = tags
+        if (primaryBoard != null) return board(primaryBoard, groups.getValue(primaryBoard))
         if (primary != null) return waiting(primary)
         val one = runs.singleOrNull()
         val b = Notification.Builder(this, WORKING)
             .setSmallIcon(R.drawable.ic_helm_status)
             .setContentTitle(one?.let(::title) ?: if (runs.isEmpty()) "Helm" else "Working on ${runs.size} things")
-            .setContentText(one?.let(::statusOf) ?: summary().lineSequence().firstOrNull())
+            .setContentText(one?.let(::statusOf) ?: summary(runs).lineSequence().firstOrNull())
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setContentIntent(open(this, one?.chatId))
@@ -167,7 +228,7 @@ class RunService : Service() {
                 b.addAction(Notification.Action.Builder(null, "Stop", stop).build())
             }
         } else if (one == null) {
-            if (runs.isNotEmpty()) b.setStyle(Notification.BigTextStyle().bigText(summary()))
+            if (runs.isNotEmpty()) b.setStyle(Notification.BigTextStyle().bigText(summary(runs)))
         } else {
             b.setUsesChronometer(true).setWhen(one.startedAt)
             val stop = PendingIntent.getService(
@@ -205,6 +266,7 @@ class RunService : Service() {
         private const val ID = 1
         private const val WORKING = "working"
         private const val DONE = "done"
+        private const val STOP_ALL = "stop_all"
         private const val STOP = "stop"
         private const val WAITING = 4
         private const val RESUME = "resume"
@@ -287,6 +349,7 @@ class RunService : Service() {
 
         /** Tells the owner how a run ended, unless they're looking at it. */
         fun finished(ctx: Context, chat: Chat?) {
+            if (chat?.agent != null) return
             val last = chat?.path?.lastOrNull() ?: return
             if (MainActivity.showing == chat.id || last.text == Agent.STOPPED) return
             val text = chat.pendingQuestions()?.tool?.questions?.title ?: plain(last.text)

@@ -50,6 +50,17 @@ class Store(private val db: ChatDb) {
         open.value[id] ?: if (id in gone) null else db.read(id)?.also { c -> open.update { it + (id to c) }; keep(id, c) }
     }
 
+    // Forked workers start at zero. Count each chat's own charges once, even after eviction.
+    internal fun childUsageSummary(rootId: String): BoardUsage = db.db {
+        val charges = all("select id,tokens_in,tokens_out,spent from chats where id=? or agent_root_id=?", rootId, rootId) {
+            getString(0) to BoardUsage(getLong(1) + getLong(2), getLong(3))
+        }.toMap().toMutableMap()
+        for ((id, chat) in open.value) {
+            if (id == rootId || chat.agent?.rootId == rootId) charges[id] = chat.boardUsage
+        }
+        charges.values.fold(BoardUsage()) { sum, usage -> sum + usage }
+    }
+
     fun run(id: String): Run? = runs.value[id]
 
     /** A chat that's new here. It's on disk once it's saved. One that's there but can't be read stays as it is. */
