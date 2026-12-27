@@ -815,17 +815,32 @@ private fun SettingsScreen(host: Host, gutter: Dp, modifier: Modifier, onBack: (
     val ctx = LocalContext.current
     val agent = ctx.agent
     val model by agent.model.collectAsState()
+    val assistModel by agent.assistModel.collectAsState()
     val off by agent.off.collectAsState()
     val linux by agent.linux.state.collectAsState()
     val connected by Phone.server.collectAsState()
     val shell by LayerShell.state.collectAsState()
     var pickingModel by remember { mutableStateOf(false) }
+    var pickingAssistModel by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) {
         agent.linux.refresh()
         if (connected == null) Phone.connect(ctx)
     }
     if (pickingModel) {
         ModelSheet(model, "Default model", { pickingModel = false }) { pickingModel = false; agent.choose(it, null) }
+    }
+    if (pickingAssistModel) {
+        ModelSheet(
+            current = assistModel ?: ModelChoice("", "", ""),
+            title = "Assistant / Power button model",
+            onDismiss = { pickingAssistModel = false },
+            followDefaultLabel = model.label,
+            followingDefault = assistModel == null,
+            onFollowDefault = { pickingAssistModel = false; agent.chooseAssistModel(null) },
+        ) {
+            pickingAssistModel = false
+            agent.chooseAssistModel(it)
+        }
     }
     val phoneUnavailable = connected == null && shell != LayerShell.State.UNKNOWN && shell != LayerShell.State.READY
     val state = rememberLazyListState()
@@ -848,6 +863,23 @@ private fun SettingsScreen(host: Host, gutter: Dp, modifier: Modifier, onBack: (
                     Column(Modifier.weight(1f)) {
                         Text("Model", style = MaterialTheme.typography.bodyLarge)
                         Text(model.label, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    Icon(painterResource(R.drawable.ic_helm_down), null, Modifier.size(20.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+            item("assist-model") {
+                Row(
+                    Modifier.fillMaxWidth().clickable { pickingAssistModel = true }.heightIn(min = 60.dp).padding(horizontal = gutter, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Assistant / Power button", style = MaterialTheme.typography.bodyLarge)
+                        Text(
+                            assistModel?.label ?: "Same as default (${model.label.substringBefore(" · ").substringAfter(": ")})",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
                     }
                     Icon(painterResource(R.drawable.ic_helm_down), null, Modifier.size(20.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
@@ -1623,16 +1655,38 @@ private fun StepLine(icon: Int, text: String, tone: Tone, note: String? = null, 
 
 @OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
 @Composable
-private fun ModelSheet(current: ModelChoice, title: String, onDismiss: () -> Unit, onPick: (ModelChoice) -> Unit) {
+internal fun ModelSheet(
+    current: ModelChoice,
+    title: String,
+    onDismiss: () -> Unit,
+    followDefaultLabel: String? = null,
+    followingDefault: Boolean = false,
+    onFollowDefault: (() -> Unit)? = null,
+    onPick: (ModelChoice) -> Unit,
+) {
     val agent = LocalContext.current.agent
     val models by agent.models.collectAsState()
     LaunchedEffect(Unit) { agent.refreshModels() }
     ModalBottomSheet(onDismiss, containerColor = MaterialTheme.colorScheme.surfaceContainerLow) {
         Text(title, Modifier.padding(horizontal = 24.dp, vertical = 8.dp), style = MaterialTheme.typography.titleMedium)
         LazyColumn(Modifier.navigationBarsPadding()) {
-            items(models.ifEmpty { listOf(current) }) { m ->
+            if (followDefaultLabel != null && onFollowDefault != null) {
+                item("follow-default") {
+                    Row(
+                        Modifier.fillMaxWidth().selectable(followingDefault) { onFollowDefault() }.heightIn(min = 56.dp).padding(horizontal = 24.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text("Same as default", style = MaterialTheme.typography.bodyLarge)
+                            Text(followDefaultLabel, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        if (followingDefault) Icon(painterResource(LayerIcons.Check), "In use", Modifier.size(24.dp), tint = MaterialTheme.colorScheme.primary)
+                    }
+                }
+            }
+            items(models.ifEmpty { if (followingDefault) emptyList() else listOf(current) }) { m ->
                 val (name, from) = m.label.substringBefore(" · ").substringAfter(": ") to m.label.substringAfter(" · ", "")
-                val selected = m.modelId == current.modelId && m.accountId == current.accountId
+                val selected = !followingDefault && m.modelId == current.modelId && m.accountId == current.accountId
                 Row(
                     Modifier.fillMaxWidth().selectable(selected) { onPick(m) }.heightIn(min = 56.dp).padding(horizontal = 24.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,

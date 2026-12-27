@@ -746,6 +746,43 @@ class InferenceStore private constructor(context: Context) {
                     }
                 }
             }
+            if (oldVersion < 3) {
+                // One-shot upgrade from Claude 4.6 defaults/selections to Claude 5.6.
+                val upgrades = mapOf(
+                    "anthropic/claude-sonnet-4.6" to "anthropic/claude-sonnet-5.6",
+                    "anthropic/claude-opus-4.6" to "anthropic/claude-opus-5.6",
+                )
+                val accountUpdates = ArrayList<Pair<String, String>>()
+                db.rawQuery("SELECT id, meta_json FROM accounts", null).use { c ->
+                    while (c.moveToNext()) {
+                        val id = c.getString(0)
+                        val meta = runCatching { JSONObject(c.getString(1) ?: "{}") }.getOrNull() ?: continue
+                        val cur = meta.optString("model").trim()
+                        val next = upgrades[cur]
+                        if (next != null) {
+                            meta.put("model", next)
+                            accountUpdates += id to meta.toString()
+                        }
+                    }
+                }
+                for ((id, json) in accountUpdates) {
+                    val cv = ContentValues().apply { put("meta_json", json) }
+                    db.update("accounts", cv, "id = ?", arrayOf(id))
+                }
+                val offerUpdates = ArrayList<Pair<String, String>>()
+                db.rawQuery("SELECT key, value FROM settings WHERE key LIKE ?", arrayOf("$CLOUD_MODEL_OFFERS_PREFIX%")).use { c ->
+                    while (c.moveToNext()) {
+                        val key = c.getString(0)
+                        val ids = decodeOfferedModelIds(c.getString(1)) ?: continue
+                        val mapped = ids.map { upgrades[it] ?: it }.distinct()
+                        if (mapped != ids) offerUpdates += key to JSONArray(mapped).toString()
+                    }
+                }
+                for ((key, value) in offerUpdates) {
+                    val cv = ContentValues().apply { put("value", value) }
+                    db.update("settings", cv, "key = ?", arrayOf(key))
+                }
+            }
         }
     }
 
@@ -758,7 +795,7 @@ class InferenceStore private constructor(context: Context) {
         }
 
         private const val DB_NAME = "layer_inference.db"
-        private const val DB_VERSION = 2
+        private const val DB_VERSION = 3
 
         const val ACCOUNT_OPENROUTER = "openrouter"
         const val ACCOUNT_OPENAI_API = "openai_api"

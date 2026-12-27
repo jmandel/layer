@@ -218,7 +218,7 @@ class InferencePolicyAndCatalogTest {
     @Test
     fun inferenceWireRoundTripsRequestCapabilitiesAndEvents() {
         val req = InferenceRequest(
-            target = Target.Model("openrouter", "anthropic/claude-sonnet-4.6"),
+            target = Target.Model("openrouter", "anthropic/claude-sonnet-5.6"),
             parts = listOf(Part.Text("Explain this chart")),
             privacy = Privacy.ALLOW_CLOUD,
             maxOutputTokens = 640,
@@ -270,7 +270,7 @@ class InferencePolicyAndCatalogTest {
 
         val events = listOf(
             InferenceEvent.Queued(ahead = 2),
-            InferenceEvent.Started(Route(Provider.OPENROUTER, "anthropic/claude-sonnet-4.6", "Claude", local = false, upstream = "Anthropic")),
+            InferenceEvent.Started(Route(Provider.OPENROUTER, "anthropic/claude-sonnet-5.6", "Claude", local = false, upstream = "Anthropic")),
             InferenceEvent.Progress("Loading", completed = 10, total = 100, unit = "MB"),
             InferenceEvent.Delta("hello "),
             InferenceEvent.Completed(Usage(100, 42, 10, 520, CostSource.PROVIDER_REPORTED), FinishReason.LENGTH),

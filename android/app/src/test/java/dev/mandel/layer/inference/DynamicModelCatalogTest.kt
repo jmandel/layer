@@ -179,8 +179,8 @@ class DynamicModelCatalogTest {
         // Model 1: input_modalities contains "image"
         data.put(
             JSONObject()
-                .put("id", "anthropic/claude-sonnet-4.6")
-                .put("name", "Anthropic: Claude Sonnet 4.6")
+                .put("id", "anthropic/claude-sonnet-5.6")
+                .put("name", "Anthropic: Claude Sonnet 5.6")
                 .put("context_length", 200000)
                 .put("architecture", JSONObject().put("input_modalities", JSONArray().put("text").put("image"))),
         )
@@ -222,8 +222,8 @@ class DynamicModelCatalogTest {
         val parsed = OpenRouterEngine.parseModelsJson(raw)
 
         assertEquals(55, parsed.size)
-        assertEquals("anthropic/claude-sonnet-4.6", parsed[0].id)
-        assertEquals("Anthropic: Claude Sonnet 4.6", parsed[0].label)
+        assertEquals("anthropic/claude-sonnet-5.6", parsed[0].id)
+        assertEquals("Anthropic: Claude Sonnet 5.6", parsed[0].label)
         assertTrue(parsed[0].vision)
         assertTrue(parsed[0].supportsVision)
         assertEquals(200_000, parsed[0].contextTokens)
@@ -251,8 +251,8 @@ class DynamicModelCatalogTest {
     fun cloudModelsCacheRoundTripsCleanlyAndHandlesCorruptInput() {
         val original = listOf(
             CloudModelOption(
-                id = "anthropic/claude-sonnet-4.6",
-                label = "Claude Sonnet 4.6",
+                id = "anthropic/claude-sonnet-5.6",
+                label = "Claude Sonnet 5.6",
                 vision = true,
                 contextTokens = 200_000,
             ),
@@ -305,18 +305,18 @@ class DynamicModelCatalogTest {
     fun labelAndModelIdResolutionUsesCachedCatalogFirst() {
         val cached = listOf(
             CloudModelOption("openai/gpt-5.4", "OpenAI: GPT-5.4"),
-            CloudModelOption("anthropic/claude-opus-4.6", "Anthropic: Claude Opus 4.6"),
+            CloudModelOption("anthropic/claude-opus-5.6", "Anthropic: Claude Opus 5.6"),
         )
         // Label hits cache first.
-        assertEquals("Anthropic: Claude Opus 4.6", CloudModelCatalog.resolveLabel("anthropic/claude-opus-4.6", cached))
+        assertEquals("Anthropic: Claude Opus 5.6", CloudModelCatalog.resolveLabel("anthropic/claude-opus-5.6", cached))
         // Fallback strips vendor prefix without hard-coded lookup table.
         assertEquals("mystery-model-9", CloudModelCatalog.resolveLabel("acme/mystery-model-9", cached))
         assertEquals("plain-id", CloudModelCatalog.resolveLabel("plain-id", emptyList()))
 
         // InferenceService model ID resolution prefers explicit -> first cached -> fallback.
         assertEquals(
-            "anthropic/claude-opus-4.6",
-            InferenceService.resolveCloudModelId(Provider.OPENROUTER, "anthropic/claude-opus-4.6", cached),
+            "anthropic/claude-opus-5.6",
+            InferenceService.resolveCloudModelId(Provider.OPENROUTER, "anthropic/claude-opus-5.6", cached),
         )
         assertEquals(
             "openai/gpt-5.4",

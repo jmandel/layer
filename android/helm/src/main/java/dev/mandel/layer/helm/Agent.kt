@@ -239,6 +239,15 @@ class Agent(private val app: Context) {
     /** For new chats: the last one chosen. */
     val model: StateFlow<ModelChoice> = _model.asStateFlow()
 
+    private val _assistModel = MutableStateFlow(
+        prefs.getString("assistModelLabel", null)?.let { label ->
+            ModelChoice(label, prefs.getString("assistModelAccount", null), prefs.getString("assistModelId", null))
+        },
+    )
+    /** Optional default model for power-button / assistant-activated turns; null follows [model]. */
+    val assistModel: StateFlow<ModelChoice?> = _assistModel.asStateFlow()
+    fun effectiveAssistModel(): ModelChoice = _assistModel.value ?: _model.value
+
     /** Set when Layer hasn't given Helm access to its models yet. */
     val needsModelAccess = MutableStateFlow(false)
     /** Set when the Layer app is from before conversations with tools. */
@@ -528,6 +537,21 @@ class Agent(private val app: Context) {
         prefs.edit().putString("modelLabel", m.label).putString("modelAccount", m.accountId).putString("modelId", m.modelId).apply()
         if (chatId != null) store.edit(chatId) { it.copy(model = m) }
         prewarm(m)
+    }
+
+    /** Sets the default model for power-button / assistant-activated turns, or null to follow [model]. */
+    fun chooseAssistModel(m: ModelChoice?) {
+        _assistModel.value = m
+        if (m == null) {
+            prefs.edit().remove("assistModelLabel").remove("assistModelAccount").remove("assistModelId").apply()
+        } else {
+            prefs.edit()
+                .putString("assistModelLabel", m.label)
+                .putString("assistModelAccount", m.accountId)
+                .putString("assistModelId", m.modelId)
+                .apply()
+            prewarm(m)
+        }
     }
 
     /** Warms a local model into Layer's memory ahead of the user pressing Send. */

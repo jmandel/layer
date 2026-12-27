@@ -29,6 +29,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -280,7 +281,8 @@ class AssistActivity : HelmActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
-        agent.prewarm()
+        agent.refreshModels()
+        agent.prewarm(agent.effectiveAssistModel())
         if (savedInstanceState == null) agent.drafts.drop(Drafts.SHEET) // left if the last one was killed
         val screen: Deferred<String?> = lifecycleScope.async(Dispatchers.IO) {
             if (!Phone.connect(this@AssistActivity)) null
@@ -289,9 +291,21 @@ class AssistActivity : HelmActivity() {
         setContent {
             LayerTheme {
                 var app by remember { mutableStateOf<String?>(null) }
+                val defaultChatModel by agent.model.collectAsState()
+                val defaultAssistModel by agent.assistModel.collectAsState()
+                var pickedModel by remember { mutableStateOf<ModelChoice?>(null) }
+                var pickingModel by remember { mutableStateOf(false) }
+                val activeModel = pickedModel ?: defaultAssistModel ?: defaultChatModel
                 androidx.compose.runtime.LaunchedEffect(Unit) {
                     val pkg = screen.await()?.lineSequence()?.firstOrNull()?.removePrefix("App: ") ?: return@LaunchedEffect
                     app = runCatching { packageManager.getApplicationLabel(packageManager.getApplicationInfo(pkg, 0)).toString() }.getOrNull()
+                }
+                if (pickingModel) {
+                    ModelSheet(activeModel, "Assistant model", { pickingModel = false }) {
+                        pickingModel = false
+                        pickedModel = it
+                        agent.prewarm(it)
+                    }
                 }
                 Box(
                     Modifier.fillMaxSize().background(MaterialTheme.colorScheme.scrim.copy(alpha = 0.32f))
@@ -307,9 +321,16 @@ class AssistActivity : HelmActivity() {
                                 app?.let { "Viewing $it" } ?: "Helm", style = MaterialTheme.typography.labelLarge,
                                 color = MaterialTheme.colorScheme.tertiary, modifier = Modifier.padding(bottom = 12.dp),
                             )
-                            Composer(host, Drafts.SHEET, "What do you want done?", listenAtOnce = true) { d, _ ->
+                            Composer(
+                                host,
+                                Drafts.SHEET,
+                                "What do you want done?",
+                                listenAtOnce = true,
+                                model = activeModel.label,
+                                onModel = { pickingModel = true },
+                            ) { d, _ ->
                                 lifecycleScope.launch {
-                                    val id = agent.send(null, d.text.trim(), screen.await(), d.files)
+                                    val id = agent.send(null, d.text.trim(), screen.await(), d.files, model = activeModel)
                                     startActivity(MainActivity.intent(this@AssistActivity, id))
                                     finish()
                                 }

@@ -1086,7 +1086,7 @@ private data class LayerAiUi(
     }
 }
 
-/** Provenance like "Gemma 4 E2B · On device", "Claude Sonnet 4.6 · OpenRouter", "Gemini Nano · On device". */
+/** Provenance like "Gemma 4 E2B · On device", "Claude Sonnet 5.6 · OpenRouter", "Gemini Nano · On device". */
 private fun provenanceFor(state: AiDescribeState?, hasCached: Boolean, layerAi: LayerAiUi, selectedId: String?): String {
     fun layerLabel(route: String): String =
         if (" · " in route) route

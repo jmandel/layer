@@ -13,26 +13,26 @@ import java.net.UnknownHostException
 class ModelPickerTextTest {
 
     private val openRouter = listOf(
-        CloudModelOption("anthropic/claude-sonnet-4.6", "Anthropic: Claude Sonnet 4.6", vision = true, contextTokens = 1_000_000),
+        CloudModelOption("anthropic/claude-sonnet-5.6", "Anthropic: Claude Sonnet 5.6", vision = true, contextTokens = 1_000_000),
         CloudModelOption("openai/gpt-5.4-mini", "OpenAI: GPT-5.4 mini", vision = true, contextTokens = 400_000),
         CloudModelOption("deepseek/deepseek-r1", "DeepSeek: R1", vision = false, contextTokens = 163_840),
-        CloudModelOption("anthropic/claude-sonnet-4.6", "Duplicate row", vision = true),
+        CloudModelOption("anthropic/claude-sonnet-5.6", "Duplicate row", vision = true),
     )
 
     @Test
     fun emptyQueryKeepsServerOrderAndDropsDuplicateIds() {
         val out = filterModels(buildModelSearchIndex(openRouter), "", visionOnly = false)
         assertEquals(
-            listOf("anthropic/claude-sonnet-4.6", "openai/gpt-5.4-mini", "deepseek/deepseek-r1"),
+            listOf("anthropic/claude-sonnet-5.6", "openai/gpt-5.4-mini", "deepseek/deepseek-r1"),
             out.map { it.id },
         )
-        assertEquals("Anthropic: Claude Sonnet 4.6", out.first().label)
+        assertEquals("Anthropic: Claude Sonnet 5.6", out.first().label)
     }
 
     @Test
     fun queryMatchesLabelOrIdCaseInsensitivelyWithAllTerms() {
         val index = buildModelSearchIndex(openRouter)
-        assertEquals(listOf("anthropic/claude-sonnet-4.6"), filterModels(index, "  CLAUDE   sonnet ", false).map { it.id })
+        assertEquals(listOf("anthropic/claude-sonnet-5.6"), filterModels(index, "  CLAUDE   sonnet ", false).map { it.id })
         assertEquals(listOf("deepseek/deepseek-r1"), filterModels(index, "deepseek/", false).map { it.id })
         assertEquals(listOf("openai/gpt-5.4-mini"), filterModels(index, "gpt mini", false).map { it.id })
         assertTrue(filterModels(index, "claude mini", false).isEmpty())
@@ -42,7 +42,7 @@ class ModelPickerTextTest {
     fun visionFilterHidesTextOnlyModels() {
         val index = buildModelSearchIndex(openRouter)
         assertEquals(
-            listOf("anthropic/claude-sonnet-4.6", "openai/gpt-5.4-mini"),
+            listOf("anthropic/claude-sonnet-5.6", "openai/gpt-5.4-mini"),
             filterModels(index, "", visionOnly = true).map { it.id },
         )
         assertTrue(filterModels(index, "deepseek", visionOnly = true).isEmpty())

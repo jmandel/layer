@@ -61,7 +61,7 @@ class ImageReaderPolicyTest {
             id = "openrouter",
             label = "Claude Sonnet · OpenRouter",
             accountId = "openrouter",
-            modelId = "anthropic/claude-sonnet-4.6",
+            modelId = "anthropic/claude-sonnet-5.6",
             provider = Provider.OPENROUTER,
             local = false,
             inputs = setOf(InputModality.TEXT, InputModality.IMAGE),
