@@ -166,6 +166,40 @@ const learn = (name, text, opts = {}) => {
   if (opts && typeof opts === 'object' && opts.expectedRevision != null) args.expectedRevision = String(opts.expectedRevision);
   _op('learn', args);
 };
+const llm = (() => {
+  const validate = (obj, request = false) => {
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj))
+      throw new Error('Expected an llm ' + (request ? 'item' : 'options object'));
+    const allowed = ['system', 'maxTokens', 'timeoutMs'];
+    if (request) {
+      allowed.push('model', 'prompt');
+      if (typeof obj.model !== 'string' || typeof obj.prompt !== 'string')
+        throw new Error('Each request needs model and prompt strings');
+    }
+    for (const key of Object.keys(obj)) {
+      if (!allowed.includes(key)) throw new Error('Unknown llm option: ' + key);
+      if (obj[key] == null) continue;
+      if (key === 'system' && typeof obj[key] !== 'string') throw new Error('system must be a string');
+      if ((key === 'maxTokens' || key === 'timeoutMs') && !Number.isSafeInteger(obj[key]))
+        throw new Error(key + ' must be an integer');
+    }
+  };
+  return Object.freeze({
+    ask: (model, prompt, options = {}) => {
+      validate(options);
+      const result = JSON.parse(_op('llmAsk', {model: String(model ?? ''), prompt: String(prompt ?? ''), ...options}));
+      if (!result.ok) throw new Error(result.error);
+      return result;
+    },
+    askAll: (requests, options = {}) => {
+      if (!Array.isArray(requests) || requests.length > 8) throw new Error('Expected an array of up to 8 requests');
+      validate(options);
+      for (const item of requests) validate(item, true);
+      return JSON.parse(_op('llmAskAll', {requests, ...options}));
+    },
+  });
+})();
+
 const models = {
   search: (query = '', opts = {}) => JSON.parse(_op('modelSearch', {
     query: String(query ?? ''),

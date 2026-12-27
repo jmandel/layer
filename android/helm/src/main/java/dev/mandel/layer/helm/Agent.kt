@@ -22,8 +22,6 @@ import dev.mandel.layer.client.inference.InferenceRequest
 import dev.mandel.layer.client.inference.InferenceWire
 import dev.mandel.layer.client.inference.LayerInference
 import dev.mandel.layer.client.inference.Part
-import dev.mandel.layer.client.inference.Privacy
-import dev.mandel.layer.client.inference.Target
 import dev.mandel.layer.client.inference.Tier
 import dev.mandel.layer.client.inference.ToolDef
 import dev.mandel.layer.helm.server.IHelmServer
@@ -518,7 +516,8 @@ class Agent(private val app: Context) {
 
     fun refreshModels() = scope.launch { refreshModelsNow() }
 
-    internal suspend fun refreshModelsNow() = refreshMutex.withLock {
+    internal suspend fun refreshModelsNow(onlyIfEmpty: Boolean = false) = refreshMutex.withLock {
+        if (onlyIfEmpty && _models.value.isNotEmpty()) return@withLock
         val caps: Capabilities = inference.capabilities() ?: return@withLock
         layerProtocolVersion = caps.protocolVersion
         cloudGranted = caps.cloudGranted
@@ -1219,9 +1218,9 @@ class Agent(private val app: Context) {
                 bmp?.let(::imagePart)
             }
             val request = InferenceRequest(
-                target = model.modelId?.let { Target.Model(model.accountId.orEmpty(), it) } ?: Target.TierTarget(Tier.SMART_CLOUD),
+                target = targetFor(model),
                 parts = parts,
-                privacy = if (model.onPhone) Privacy.LOCAL_ONLY else Privacy.ALLOW_CLOUD,
+                privacy = privacyFor(model),
                 maxOutputTokens = outputTokensFor(model, policy.limit, asked.estimate),
                 conversation = true,
                 cacheScope = null,
@@ -1345,9 +1344,9 @@ class Agent(private val app: Context) {
             val estimate = asked.estimate
             activeContexts.update { it + (id to Snapshot(view, usage)) }
             val request = InferenceRequest(
-                target = model.modelId?.let { Target.Model(model.accountId.orEmpty(), it) } ?: Target.TierTarget(Tier.SMART_CLOUD),
+                target = targetFor(model),
                 parts = listOf(textPart(asked.encoded)) + asked.pictures.mapNotNull { chats.picture(it)?.let(::imagePart) },
-                privacy = if (model.onPhone) Privacy.LOCAL_ONLY else Privacy.ALLOW_CLOUD,
+                privacy = privacyFor(model),
                 maxOutputTokens = outputTokensFor(model, policy.limit, estimate),
                 conversation = true,
                 cacheScope = if (model.onPhone) cacheScopes.computeIfAbsent(id) { java.util.UUID.randomUUID().toString() } else null,
@@ -1799,6 +1798,22 @@ class Agent(private val app: Context) {
         return desk.report.output(said, run?.read.orEmpty(), now, still, popped)
     }
 
+    private val modelCalls = ModelCalls(
+        resolve = {
+            if (_models.value.isEmpty()) refreshModelsNow(onlyIfEmpty = true)
+            resolveModel(it)
+        },
+        textPart = ::textPart,
+        generate = { inference.generate(it) },
+    )
+
+    private fun recordDirectModel(id: String, call: DirectModelCall) {
+        val chat = store.open.value[id] ?: return
+        if (call.result.usage != null) store.edit(id, f = call::charge)
+        val turn = chat.entry(desks[id]?.entry)?.turn ?: return
+        store.trace(call.trace(id, turn))
+    }
+
     /** One call from a chat's program (assets/prelude.js). */
     private suspend fun call(id: String, server: IHelmServer?, what: String, a: JSONObject): String {
         check(!watches.provisional(id)) { "End the program after arming a Live Watch" }
@@ -1814,6 +1829,15 @@ class Agent(private val app: Context) {
             worker.check(id)
             return result
         }
+        if (what == "llmAsk" || what == "llmAskAll") {
+            awaitRunHelm(id)
+            operationError(id, what)?.let { return it }
+            val ctx = ModelCalls.Context(currentCoroutineContext()[ProgramBudget]) { recordDirectModel(id, it) }
+            val result = modelCalls.call(ctx, what, a)
+            awaitRunHelm(id)
+            operationError(id, what)?.let { return it }
+            return result
+        }
         if (what == "liveWatch") {
             awaitRunHelm(id)
             return dispatch(id, server, what, a)
@@ -1821,7 +1845,7 @@ class Agent(private val app: Context) {
         return withRunHelm(id) { dispatch(id, server, what, a) }
     }
 
-    private suspend fun dispatch(id: String, server: IHelmServer?, what: String, a: JSONObject): String {
+    private fun operationError(id: String, what: String): String? {
         val activeTrial = trials[id]
         if (activeTrial != null) {
             if (activeTrial.closed) throw CancellationException("Trial closed")
@@ -1833,6 +1857,11 @@ class Agent(private val app: Context) {
             worker.check(id)
         }
         disabled(id).firstOrNull { what in it.calls }?.let { return "error: the owner turned off ${it.label.lowercase()} for this chat" }
+        return null
+    }
+
+    private suspend fun dispatch(id: String, server: IHelmServer?, what: String, a: JSONObject): String {
+        operationError(id, what)?.let { return it }
         if (what in setOf("snapshot", "liveWatch", "liveStatus", "liveStop")) {
             check(worker.working(id) && execution(id) == null && !guests.containsKey(id) &&
                 !trials.containsKey(id) && !scripts.containsKey(id)) { "Only available in interactive chats" }
@@ -2544,7 +2573,7 @@ class Agent(private val app: Context) {
         internal fun notePackageReplaced() { packageReplaced = true }
         /** Calls that work without phone control, and the tools that don't. */
         private val NO_PHONE = setOf("http", "apps", "guide", "guideInfo", "scratch", "learn", "note", "db", "linux", "routine", "routineLinux", "routineImport", "modelSearch", "modelAdd", "modelRemove")
-        private val EXTERNAL_TRIAL_OPS = setOf("http", "sh", "shs", "read", "write", "linux", "routineLinux", "routineImport", "copy", "lookAt", "db", "recent") + Tools.SCREEN_CALLS
+        private val EXTERNAL_TRIAL_OPS = setOf("llmAsk", "llmAskAll", "http", "sh", "shs", "read", "write", "linux", "routineLinux", "routineImport", "copy", "lookAt", "db", "recent") + Tools.SCREEN_CALLS
         private val SCREEN_ACTIONS = setOf("act", "tapAt", "point", "drag", "scroll", "keys", "key", "setText", "paste", "back")
         private val NEED_PHONE = setOf(Tools.Group.PHONE)
         private const val TOO_LONG = "This chat seems to have grown too long for the model, even with old results left out. Choose one that takes more, or go on in a new chat. What it said: "

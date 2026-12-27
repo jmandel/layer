@@ -13,7 +13,7 @@ data class TurnTrace(
     val chatId: String,
     val turnId: String,
     val attempt: Int,
-    val kind: String, // "model" | "tool"
+    val kind: String, // "model" | "tool" | "direct_model"
     val entryId: String = "",
     val startedAt: Long,
     val durationMs: Long?,

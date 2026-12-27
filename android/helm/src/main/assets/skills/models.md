@@ -6,6 +6,19 @@ Start with `print(capabilities().models)`. These are the choices currently offer
 
 When the same model ID exists on more than one account, pass the account-qualified `selector` (for example `chatgpt/gpt-5.4`, `openrouter/anthropic/claude-sonnet-5.6`, or `openrouter/preset:deepseek-modal-fast`) to `schedule.add({ model })` or other model parameters.
 
+## Asking models directly
+
+Use `llm.ask(model, prompt, options)` for a single text response without chat history or tools. It throws on failure. `llm.askAll(requests, options)` runs up to eight requests in parallel and returns results in input order. A failed call gives `{ok:false, model, error}`. Cloud calls can incur charges.
+
+```js
+const prompt = "Suggest a title for a guide to urban birding.";
+print(llm.ask("auto", prompt, {maxTokens: 40}).text);
+const requests = ["Playful", "Formal"].map(system => ({model: "auto", prompt, system}));
+for (const r of llm.askAll(requests)) print(r.ok ? r.text : r.error);
+```
+
+Options are `system`, `maxTokens` and `timeoutMs` (90s default, up to 300s within the program budget). Each item can override batch options. Success returns `{ok, model, label, text, finishReason, usage}`.
+
 ## Choosing a model
 
 - **Auto** follows the owner's configured default cloud model in Layer.

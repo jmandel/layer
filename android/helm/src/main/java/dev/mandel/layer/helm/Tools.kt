@@ -54,7 +54,7 @@ object Tools {
             }
             if (scratch) add("scratch")
             if (routineWs) add("routine")
-            addAll(listOf("guide", "guideInfo", "apps", "print", "capabilities", "timeLeft", "sleep"))
+            addAll(listOf("guide", "guideInfo", "apps", "print", "capabilities", "timeLeft", "sleep", "llm.ask", "llm.askAll"))
             if (!script || Group.MEMORY !in off) add("db")
             if (script) addAll(listOf("notify", "ask"))
             else if (!guest && job?.kind == JobKind.ROUTINE) add("notify")
@@ -87,7 +87,7 @@ object Tools {
     private const val JS = """
 Runs a JavaScript program on the phone, and returns what it prints. It's how you do everything. Every function below finishes before the next line, so write plain code from top to bottom. Make one verifiable change at a time. Check the result before continuing. Stop and look when you can't tell what comes next. A failed call throws. keep lasts across programs in this run only. Store live functions directly, e.g. keep.fmt = rows => rows.join(", "). A new run or interruption can clear keep. Never evaluate code recovered from history. capabilities() lists available tools, phoneControl, linux state (READY, SETTING_UP, NOT_ALLOWED, NONE or DISABLED), scratch support and configured models. timeLeft() gives remaining milliseconds. Omit seconds ordinarily. Use 120–3600 only to extend long work. On timeout check what changed before retrying. Printed text over 14,000 characters is cut in the middle, so print what you need.
 
-print(...); apps("word") finds installed apps as "Name = package"; guideInfo(name) returns {revision,source,about,agentEditable}. Read guide(name) once per revision or guide(name, {section:"Docs"}) for one heading. For model selection or managing offered cloud models, read guide("models"). sleep(seconds) pauses only for genuine non-UI waits (never to wait for screens or routines).
+print(...); apps("word") finds installed apps as "Name = package"; guideInfo(name) returns {revision,source,about,agentEditable}. Read guide(name) once per revision or guide(name, {section:"Docs"}) for one heading. llm.ask(model, prompt, options?) and llm.askAll(requests) call models without tools or history. See guide("models") for details and model selection. sleep(seconds) pauses only for genuine non-UI waits (never to wait for screens or routines).
 When capabilities().scratch, scratch.put(key, json), scratch.get(key), scratch.keys(), scratch.remove(key) keep plain JSON state across runs (routine-scoped during routines, branch-local in chats). Missing gives undefined. Local only. Keep secrets out. Up to 64 keys, 128 KiB each, 512 KiB live, 4 MiB history.
 db("select ...", value, ...) looks things up in """
 
@@ -209,7 +209,7 @@ routine.dir is this routine's persistent Linux folder (/work/routine-<id>/; mana
             if (web) append("\nWeb: http(url, opts?).")
             if (linux) append("\nLinux: linux(bashCmd, sec?)" + if (phone) ", copy(from, to)." else ".")
             if (scheduling) append("\nDurable across restarts. schedule.wait(spec) resumes this chat once (timer, public HTTPS or notification, including timeout). schedule.add(spec) manages ongoing time, notification or phased routines. Read guide(\"scheduled-jobs\").")
-            append("\nModels: read guide(\"models\") for choosing or managing models.")
+            append("\nModels: llm.ask(model,prompt), llm.askAll(requests) without tools or history. See guide(\"models\").")
             if (memory) append("\nMemory: learn(name, text), note(fact).")
         }
         fun p(type: String, desc: String) = JSONObject().put("type", type).put("description", desc)
