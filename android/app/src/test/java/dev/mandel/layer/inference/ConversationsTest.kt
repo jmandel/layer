@@ -35,7 +35,9 @@ class ConversationsTest {
         assertEquals("Be brief.", o.getString("instructions"))
         val group = o.getJSONArray("tools").getJSONObject(0)
         assertEquals("namespace", group.getString("type"))
-        assertEquals("shell", group.getJSONArray("tools").getJSONObject(0).getString("name"))
+        val fn = group.getJSONArray("tools").getJSONObject(0)
+        assertEquals("shell", fn.getString("name"))
+        assertEquals(false, fn.getBoolean("strict"))
         val input = o.getJSONArray("input")
         assertEquals(group.getString("name"), input.getJSONObject(2).getString("namespace"))
         assertEquals("c1", input.getJSONObject(3).getString("call_id"))
@@ -43,7 +45,9 @@ class ConversationsTest {
 
     @Test fun apiKeysGetPlainFunctions() {
         val o = ResponsesChat.payload("gpt-6.1", resolved, plan = false, maxOutputTokens = 9, reasons = false)
-        assertEquals("function", o.getJSONArray("tools").getJSONObject(0).getString("type"))
+        val fn = o.getJSONArray("tools").getJSONObject(0)
+        assertEquals("function", fn.getString("type"))
+        assertEquals(false, fn.getBoolean("strict"))
         assertEquals(9, o.getInt("max_output_tokens"))
     }
 

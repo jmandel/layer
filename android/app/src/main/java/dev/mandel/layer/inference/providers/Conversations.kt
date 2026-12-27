@@ -49,7 +49,12 @@ object ResponsesChat {
         }
         val functions = JSONArray()
         for (t in c.chat.tools) functions.put(
-            JSONObject().put("type", "function").put("name", t.name).put("description", t.description).put("parameters", JSONObject(t.parameters)),
+            JSONObject()
+                .put("type", "function")
+                .put("name", t.name)
+                .put("description", t.description)
+                .put("parameters", JSONObject(t.parameters))
+                .put("strict", false),
         )
         val o = JSONObject().put("model", model).put("stream", true).put("store", false).put("instructions", c.chat.system).put("input", input)
         if (functions.length() > 0) {
