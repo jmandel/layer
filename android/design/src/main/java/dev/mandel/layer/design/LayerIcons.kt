@@ -36,6 +36,8 @@ object LayerIcons {
     @DrawableRes val Copy = R.drawable.pl_copy
     @DrawableRes val Devices = R.drawable.pl_devices
     @DrawableRes val Shield = R.drawable.pl_shield
+    @DrawableRes val Board = R.drawable.pl_board
+    @DrawableRes val Clock = R.drawable.pl_clock
     @DrawableRes val Visibility = R.drawable.pl_visibility
     @DrawableRes val VisibilityOff = R.drawable.pl_visibility_off
     @DrawableRes val QrCode = R.drawable.pl_qr_code

@@ -10,6 +10,7 @@ import android.widget.TextView
 import androidx.compose.foundation.layout.Column
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.test.*
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.test.platform.app.InstrumentationRegistry
 import java.util.UUID
@@ -44,17 +45,49 @@ class WatchFixture : Activity() {
 class WatchComposerTest {
     @get:Rule val compose = createComposeRule()
 
+    @Test fun openSheetTracksWatchAndDismissesOnReplacement() {
+        val app = InstrumentationRegistry.getInstrumentation().targetContext
+        val initial = LiveWatchView(newId(), newId(), "Find news", "Reader", 7, Shape.PHONE,
+            android.os.SystemClock.elapsedRealtime() + 300000, WatchState.Armed,
+            on = LiveTriggers(screen = true), code = "return false")
+        val watch = mutableStateOf(initial)
+        val detail = mutableStateOf<ActivityDetail?>(null)
+        compose.setContent {
+            ChatActivityStripe(watch.value, GroupSummary(), emptyList(), false, 16.dp, { detail.value = it }, {})
+            ActivitySheets(detail.value, app.agent, watch.value, emptyList(), { detail.value = null }, {})
+        }
+        compose.onNodeWithContentDescription("Live watch", substring = true).performClick()
+        compose.onNodeWithText("Check now").assertIsEnabled()
+        compose.runOnIdle { watch.value = initial.copy(checking = true) }
+        compose.onNodeWithText("Check now").assertIsNotEnabled()
+        compose.runOnIdle { watch.value = initial.copy(state = WatchState.Ready) }
+        compose.onNodeWithText("Check now").assertDoesNotExist()
+        compose.onNodeWithText("Cancel pending update").assertExists()
+        compose.onNodeWithText("View screen").assertExists()
+        compose.runOnIdle { watch.value = watch.value.copy(expired = true) }
+        compose.onNodeWithText("View screen").assertDoesNotExist()
+        compose.onNodeWithText("Screen closed. Update saved for this chat.").assertExists()
+        compose.runOnIdle { watch.value = initial.copy(token = newId()) }
+        compose.onNodeWithText("Technical details").assertDoesNotExist()
+        compose.runOnIdle { assertNull(detail.value) }
+    }
+
     @Test fun idleWatchKeepsComposerEnabledAndStopsAreIndependent() {
         val app = InstrumentationRegistry.getInstrumentation().targetContext
         val host = Host({}, {}, {}, {}, {}, {}, {}, Voice(app)) { _, _ -> }
         val chat = newId()
         val answering = mutableStateOf(false)
         val watching = mutableStateOf(true)
+        val detail = mutableStateOf<ActivityDetail?>(null)
         val view = LiveWatchView(chat, newId(), "Waiting for completion", "Example", 7, Shape.PHONE,
             android.os.SystemClock.elapsedRealtime() + 300000, WatchState.Armed, on = LiveTriggers(screen = true), code = "return false")
         compose.setContent {
             Column {
-                if (watching.value) WatchCard(app.agent, view) { watching.value = false }
+                val watch = view.takeIf { watching.value }
+                ChatActivityStripe(watch, GroupSummary(), emptyList(), false, 16.dp, { detail.value = it }, {})
+                if (watch != null && detail.value == ActivityDetail.Watch(watch.token)) {
+                    WatchSheet(app.agent, watch, { detail.value = null }) { watching.value = false }
+                }
                 Composer(host, chat, "Message", onStop = if (answering.value) ({ answering.value = false }) else null) { _, _ ->
                     answering.value = true
                 }
@@ -66,9 +99,14 @@ class WatchComposerTest {
         compose.onNode(hasSetTextAction()).performTextInput("Any news?")
         compose.onNodeWithContentDescription("Send").performClick()
         compose.onNodeWithContentDescription("Stop this answer").performClick()
-        compose.onNodeWithText("Stop watching").assertExists()
+        compose.onNodeWithContentDescription("Live watch", substring = true).performClick()
+        compose.onNodeWithText("Check now").assertIsEnabled()
+        compose.onNodeWithText("Technical details").performScrollTo().performClick()
+        compose.onNodeWithText("return false").assertExists()
+        compose.onNodeWithText("Technical details").performScrollTo().performClick()
         compose.runOnIdle { answering.value = true }
-        compose.onNodeWithText("Stop watching").performClick()
+        compose.onNodeWithText("Stop watching").performScrollTo().performClick()
+        compose.onNodeWithText("Stop watching").assertDoesNotExist()
         compose.onNodeWithContentDescription("Stop this answer").assertExists()
     }
 }

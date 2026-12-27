@@ -31,7 +31,11 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -223,15 +227,42 @@ private fun WaitControls(plan: Plan, access: Boolean) {
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-internal fun WaitCard(plan: Plan, openChat: ((String) -> Unit)? = null) {
+internal fun WaitsSheet(waits: List<Plan>, dismiss: () -> Unit, onOpenJob: (String) -> Unit) {
     val ctx = LocalContext.current
-    val jobs = ctx.jobs
-    val access by jobs.access.collectAsState()
+    val access by ctx.jobs.access.collectAsState()
     val is24Hour = DateFormat.is24HourFormat(ctx)
-    HelmCard(Modifier.padding(vertical = 8.dp)) {
-        Text(waitLabel(plan, is24Hour = is24Hour), style = MaterialTheme.typography.titleMedium.tabular)
-        if (openChat != null) ChatLink(plan, openChat)
+    ModalBottomSheet(dismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        containerColor = MaterialTheme.colorScheme.surfaceContainerLow) {
+        LazyColumn(Modifier.fillMaxWidth().navigationBarsPadding(),
+            contentPadding = PaddingValues(horizontal = 24.dp, vertical = 12.dp)) {
+            item {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Scheduled waits", Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
+                    Text(waits.size.toString(), style = MaterialTheme.typography.titleMedium.tabular)
+                }
+            }
+            items(waits, key = { it.id }) { plan ->
+                if (plan.id != waits.first().id) HorizontalDivider()
+                WaitRow(plan, access, is24Hour) {
+                    dismiss()
+                    onOpenJob(plan.id)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun WaitRow(plan: Plan, access: Boolean, is24Hour: Boolean, openJob: () -> Unit) {
+    Column(Modifier.padding(vertical = 12.dp)) {
+        Column(Modifier.fillMaxWidth().clickable(onClickLabel = "Open job", onClick = openJob).padding(vertical = 8.dp)) {
+            Text(waitLabel(plan, is24Hour = is24Hour), style = MaterialTheme.typography.titleMedium.tabular)
+            Detail("Check-in ${plan.spec.waitHop} of $MAX_WAIT_HOPS")
+            if (plan.conditionalWait && plan.deadline != Long.MAX_VALUE)
+                Detail("Expires at ${formatHumanTime(plan.deadline, is24Hour = is24Hour)}")
+        }
         WaitControls(plan, access)
     }
 }
@@ -442,7 +473,7 @@ internal fun androidx.compose.foundation.lazy.LazyListScope.routineItems(
             val jobs = ctx.jobs
             val is24Hour = DateFormat.is24HourFormat(ctx)
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                WorkRow(titles[p.source] ?: "Chat", waitLabel(p, is24Hour = is24Hour), Modifier.weight(1f)) { chat(p.source) }
+                WorkRow(titles[p.source] ?: "Chat", scheduledWaitLabel(p, is24Hour = is24Hour), Modifier.weight(1f)) { chat(p.source) }
                 Column(horizontalAlignment = Alignment.End) {
                     if (p.spec.kind == JobKind.TIMER && p.active)
                         TextButton({ jobs.change { jobs.approve(Proposal("", "runNow", p)) } }) { Text("Run now") }
@@ -537,7 +568,7 @@ internal fun androidx.compose.foundation.lazy.LazyListScope.routineItems(
     }
 }
 
-private fun waitLabel(p: Plan, now: Long = System.currentTimeMillis(), is24Hour: Boolean = false) =
+private fun scheduledWaitLabel(p: Plan, now: Long = System.currentTimeMillis(), is24Hour: Boolean = false) =
     if (!p.active) "Waiting for chat"
     else formatCadence(p.spec, is24Hour = is24Hour) + " · " + (
         if (p.next > 0) formatHumanTime(p.next, now, is24Hour = is24Hour)

@@ -3,7 +3,6 @@ package dev.mandel.layer.helm
 import android.widget.Toast
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -26,8 +25,6 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import dev.mandel.layer.design.LayerIcons
 import dev.mandel.layer.design.LayerTopBar
-import dev.mandel.layer.design.PillShape
-import dev.mandel.layer.design.TileShape
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.StateFlow
@@ -65,56 +62,6 @@ private fun StopAll(agent: Agent, rootId: String) {
     val act = boardAction()
     TextButton({ act { agent.stopAllAgents(rootId) } }) {
         Text("Stop all", color = MaterialTheme.colorScheme.error, maxLines = 1)
-    }
-}
-
-@Composable
-internal fun BoardHeaderBadge(summary: GroupSummary, onOpenBoard: () -> Unit) {
-    if (summary.members.isEmpty()) return
-    val activeCount = summary.members.count { it.state.active }
-    val active = activeCount > 0
-    val scheme = MaterialTheme.colorScheme
-    Surface(
-        onClick = onOpenBoard,
-        shape = PillShape,
-        color = if (active) scheme.primaryContainer else scheme.surfaceContainerHigh,
-    ) {
-        Text(
-            text = if (active) "◉ $activeCount" else "Board · ${summary.members.size}",
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-            style = MaterialTheme.typography.labelMedium,
-            color = if (active) scheme.onPrimaryContainer else scheme.onSurfaceVariant,
-            maxLines = 1,
-        )
-    }
-}
-
-@Composable
-internal fun BoardStrip(summary: GroupSummary, onOpenBoard: () -> Unit) {
-    val activeSummary = summary.counts(activeOnly = true).ifEmpty { return }
-    val posts = summary.lastSeq
-    val tail = if (posts > 0) " · $posts ${if (posts == 1) "post" else "posts"}" else ""
-    Surface(
-        onClick = onOpenBoard,
-        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 3.dp),
-        shape = TileShape,
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
-    ) {
-        Row(
-            Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            Text(
-                "◉ $activeSummary$tail",
-                Modifier.weight(1f),
-                style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.primary,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Text("Board ›", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
-        }
     }
 }
 
@@ -311,50 +258,5 @@ internal fun ChildControls(agent: Agent, chat: Chat, state: MemberState?, gutter
     }
     if (state != null && state != MemberState.Killed) MessageInput(chat.id, "Send instruction", gutter) {
         agent.sendDirectInstruction(link.rootId, link.name, it)
-    }
-}
-
-internal fun activitySummary(hasWatch: Boolean, waitCount: Int, workingAgents: Int, waitingAgents: Int): String? {
-    val activeItems = (if (hasWatch) 1 else 0) + waitCount + (if (workingAgents + waitingAgents > 0) 1 else 0)
-    if (activeItems < 2) return null
-    return buildList {
-        if (hasWatch) add("1 watch")
-        if (waitCount > 0) add("$waitCount ${if (waitCount == 1) "wait" else "waits"}")
-        if (workingAgents > 0) add("$workingAgents ${if (workingAgents == 1) "agent" else "agents"} working")
-        if (waitingAgents > 0) add("$waitingAgents ${if (waitingAgents == 1) "agent" else "agents"} waiting")
-    }.joinToString(" · ")
-}
-
-@Composable
-internal fun LiveActivity(
-    agent: Agent,
-    chatId: String,
-    watch: LiveWatchView?,
-    waits: List<Plan>,
-    group: GroupSummary?,
-    room: Dp,
-    onOpenBoard: () -> Unit,
-) {
-    val members = group?.members.orEmpty()
-    val working = members.count { it.state == MemberState.Working }
-    val waiting = members.count { it.state == MemberState.Waiting }
-    val label = activitySummary(watch != null, waits.size, working, waiting)
-    var expanded by rememberSaveable(chatId, label != null) { mutableStateOf(false) }
-    if (label != null) {
-        DisclosureRow(
-            "◉  $label",
-            expanded,
-            onToggle = { expanded = !expanded },
-            modifier = Modifier.padding(horizontal = 16.dp),
-        )
-        if (!expanded) return
-    }
-    val bounds = if (label == null) Modifier else Modifier.heightIn(max = room).verticalScroll(rememberScrollState())
-    Column(bounds) {
-        watch?.let { WatchCard(agent, it) }
-        waits.forEach { plan -> key(plan.id) { Box(Modifier.padding(horizontal = 16.dp)) { WaitCard(plan) } } }
-        if (group != null && group.active) {
-            BoardStrip(group, onOpenBoard)
-        }
     }
 }

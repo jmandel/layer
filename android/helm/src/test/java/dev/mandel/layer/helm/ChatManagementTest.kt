@@ -100,15 +100,6 @@ class ChatManagementTest {
         }
     }
 
-    @Test fun activityGroupsCardsAndCountsAgents() {
-        assertNull(activitySummary(true, 0, 0, 0))
-        assertNull(activitySummary(false, 0, 2, 0))
-        assertNull(activitySummary(false, 1, 0, 0))
-        assertEquals("1 watch · 2 agents working", activitySummary(true, 0, 2, 0))
-        assertEquals("1 watch · 1 wait · 1 agent waiting", activitySummary(true, 1, 0, 1))
-        assertEquals("2 waits", activitySummary(false, 2, 0, 0))
-    }
-
     @Test fun exportFormatsEachTurnAndKeepsStepsOutOfAnswers() {
         val path = listOf(
             Entry("a", null, Entry.Kind.OWNER, "Check"),

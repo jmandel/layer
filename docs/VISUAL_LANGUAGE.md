@@ -348,7 +348,7 @@ Each foreground vector uses this exact wrapper (`108 × 108 dp`, `fillColor="#FF
 - **`F` (Fill):** `fillColor="#FF000000"`
 - **`FE` (Even-Odd Fill):** `fillColor="#FF000000"`, `fillType="evenOdd"`
 
-### Verified `24 × 24` custom icon catalog (24 semantic glyphs / 25 variants)
+### Verified `24 × 24` custom icon catalog (26 semantic glyphs / 27 variants)
 
 All paths below have been visually rendered and inspected at `72 dp` (grid), `24 dp`, and `18 dp` on both light and dark surfaces.
 
@@ -379,6 +379,12 @@ All paths below have been visually rendered and inspected at `72 dp` (grid), `24
 | 22 | `More` | `pl_more.xml` | **F** · `onSurfaceVariant` | `M13.5 5.5 A1.5 1.5 0 1 1 10.5 5.5 A1.5 1.5 0 1 1 13.5 5.5 Z M13.5 12 A1.5 1.5 0 1 1 10.5 12 A1.5 1.5 0 1 1 13.5 12 Z M13.5 18.5 A1.5 1.5 0 1 1 10.5 18.5 A1.5 1.5 0 1 1 13.5 18.5 Z` |
 | 23 | `Check` | `pl_check.xml` | **S** · `primary` / `onSurface` | `M4 12.5 L9.5 18 L20.5 7` |
 | 24 | `Bell` | `pl_bell.xml` | **S** · `onSurfaceVariant` / `primary` | `M12 3 V5 M12 5 C8.1 5 5.5 7.8 5.5 12 V14 Q5.5 16 3.5 17.5 Q3 18 4 18 H20 Q21 18 20.5 17.5 Q18.5 16 18.5 14 V12 C18.5 7.8 15.9 5 12 5 Z M10 20 Q12 22 14 20` |
+| 25 | `Board` | `pl_board.xml` | **S** · `primary` / `onSurfaceVariant` | `M5 4 H19 Q21 4 21 6 V18 Q21 20 19 20 H5 Q3 20 3 18 V6 Q3 4 5 4 Z M9 4 V20 M15 4 V20` |
+| 26 | `Clock` | `pl_clock.xml` | **S** · `primary` / `onSurfaceVariant` | `M21 12 A9 9 0 1 1 3 12 A9 9 0 1 1 21 12 Z M12 7 V12 L15.5 14` |
+
+### Chat activity stripe
+
+In Helm, place one transparent row on the composer rails immediately above the input, outside the scrolling transcript. Use a single `outlineVariant` top hairline. Show Watch (`Visibility`), Board (`Board`) and scheduled waits (`Clock`) in that order, omitting absent destinations. Each segment is a separate button at least 48 dp square, with a 20 dp icon, 8 dp gap and tabular `labelMedium` text. Use `primary` for active work and `onSurfaceVariant` for Board history. Compress to counts or icons as space shrinks, preserving full accessible names. Keep the ready dot until delivery or cancellation. Animate only the whole row entering or leaving (~180 ms).
 
 ### Compose & View consumption (single source of truth)
 
@@ -415,6 +421,8 @@ object LayerIcons {
     @DrawableRes val More = R.drawable.pl_more
     @DrawableRes val Check = R.drawable.pl_check
     @DrawableRes val Bell = R.drawable.pl_bell
+    @DrawableRes val Board = R.drawable.pl_board
+    @DrawableRes val Clock = R.drawable.pl_clock
 }
 ```
 

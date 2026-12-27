@@ -1191,16 +1191,6 @@ private fun ChatPane(
         }
     }
     val approvals = jobs.pending.filter { it.plan.source == chat.id }
-    val waits by produceState(emptyList<Plan>(), jobs.plans, chat.id) {
-        val pending = jobs.plans.filter { it.state in setOf(JobState.Active, JobState.Ready, JobState.Admitting) &&
-            it.source == chat.id && it.spec.waitHop > 0 }
-        while (true) {
-            val now = System.currentTimeMillis()
-            value = pending.filter { it.deadline > now }
-            val deadline = value.minOfOrNull { it.deadline } ?: break
-            kotlinx.coroutines.delay(deadline - now)
-        }
-    }
     val issues = jobs.issues.filter { it.source == chat.id }
     val end = path.size + approvals.size + issues.size // index of "now"
     val grown = path.lastOrNull()?.let { entry ->
@@ -1377,7 +1367,6 @@ private fun ChatPane(
                             TextButton({ agent.watches.dismissNotice(chat.id) }) { Text("Dismiss") }
                         }
                     }
-                    LiveActivity(agent, chat.id, watches[chat.id], waits, summary.takeIf { link == null }, room, onOpenBoard)
                     if (link == null) Waiting(chat.id, run?.queued.orEmpty(), room, gutter, run?.transfer != null) { a ->
                         // One already being changed goes back first, as far as it's got.
                         agent.putBack(chat.id, undone = false)
@@ -1440,6 +1429,20 @@ private fun ChatPane(
                 scrollScope.launch { state.scrollToItem(index) }
             }
         }
+        if (link == null) key(chat.id) {
+            var detail by remember(chat.id) { mutableStateOf<ActivityDetail?>(null) }
+            val watch = watches[chat.id]
+            val waits by produceState(emptyList<Plan>(), jobs.plans, chat.id) {
+                while (true) {
+                    val now = System.currentTimeMillis()
+                    value = jobs.plans.filter { it.visibleWait(chat.id, now) }
+                    val deadline = value.minOfOrNull { it.deadline } ?: break
+                    kotlinx.coroutines.delay(deadline - now)
+                }
+            }
+            ChatActivityStripe(watch, summary, waits, is24Hour, gutter, { detail = it }, onOpenBoard)
+            ActivitySheets(detail, agent, watch, waits, { detail = null }, onOpenJob)
+        }
         if (link != null) {
             ChildControls(agent, chat, memberState, gutter, ring)
         } else if (active?.editing == true && androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp < 900) {
@@ -1492,10 +1495,7 @@ private fun ChatHeader(
     LayerTopBar(
         chat.title, gutter, height = 56.dp, leadingIcon = LayerIcons.Back, leadingDescription = "Back", onLeadingClick = onBack,
         trailing = {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                BoardHeaderBadge(summary, onOpenBoard)
-                ChatReviewActions(host, chat, plans, onView, onOpenJob, onBack, onOpenBoard.takeIf { summary.members.isNotEmpty() })
-            }
+            ChatReviewActions(host, chat, plans, onView, onOpenJob, onBack, onOpenBoard.takeIf { summary.members.isNotEmpty() })
         },
     )
 }
@@ -2359,71 +2359,5 @@ private fun FileRow(files: List<Attached>, onRemove: ((Attached) -> Unit)?, onVi
                 }
             }
         }
-    }
-}
-
-@Composable
-internal fun WatchCard(agent: Agent, watch: LiveWatchView, onStop: () -> Unit = {
-    agent.stopWatching(watch.chatId, watch.token)
-}) {
-    val ready = watch.state == WatchState.Ready
-    var details by remember(watch.token) { mutableStateOf(false) }
-    var viewing by remember(watch.token) { mutableStateOf(false) }
-    val seconds by produceState(0L, watch.deadline, ready) {
-        while (!ready) {
-            value = ((watch.deadline - android.os.SystemClock.elapsedRealtime() + 999) / 1000).coerceAtLeast(0)
-            kotlinx.coroutines.delay(1000)
-        }
-    }
-    Surface(
-        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
-        shape = MaterialTheme.shapes.medium,
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
-    ) {
-        Column(Modifier.padding(horizontal = 12.dp, vertical = 6.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(if (ready) "● Watch update ready" else "◉ Watching ${watch.summary}",
-                    Modifier.weight(1f), style = MaterialTheme.typography.labelLarge,
-                    color = MaterialTheme.colorScheme.primary, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                if (!ready) Text("%d:%02d".format(seconds / 60, seconds % 60), style = MaterialTheme.typography.labelMedium)
-            }
-            Text(watch.purpose, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            if (ready) Text(if (watch.expired) "Screen closed. Update saved for this chat." else "I’ll check it after this answer.",
-                style = MaterialTheme.typography.bodySmall)
-            Row(Modifier.horizontalScroll(rememberScrollState())) {
-                if (watch.on.screen && !watch.expired) TextButton({ viewing = true },
-                    Modifier.semantics { contentDescription = "View watched screen" }) { Text("View screen") }
-                if (!ready) TextButton({ agent.watches.checkNow(watch.token) },
-                    Modifier.semantics { contentDescription = "Check watch now" },
-                    enabled = watch.state == WatchState.Armed && !watch.checking) { Text("Check now") }
-                TextButton({ details = true }) { Text("Details") }
-                TextButton(onStop) { Text("Stop watching") }
-            }
-        }
-    }
-    if (details) androidx.compose.material3.AlertDialog(
-        onDismissRequest = { details = false },
-        title = { Text("Watch details") },
-        text = {
-            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(watch.purpose)
-                Text(watch.summary)
-                watch.on.notification?.let { Text(it.json().toString(2)) }
-                Text("Checks run: ${watch.checks}")
-                if (watch.resources.isNotEmpty()) Text(watch.resources.joinToString("\n"))
-                Text(watch.code, fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace)
-            }
-        },
-        confirmButton = { TextButton({ details = false }) { Text("Close") } },
-    )
-    if (viewing && watch.display != null && !watch.expired) androidx.compose.ui.window.Dialog({ viewing = false }) {
-        var retained by remember { mutableStateOf(false) }
-        DisposableEffect(watch.token) {
-            val release = agent.watches.preview(watch.token)
-            retained = release != null
-            onDispose { release?.invoke() }
-        }
-        if (retained) LiveScreen(watch.display, watch.shape,
-            Modifier.aspectRatio(watch.shape.width.toFloat() / watch.shape.height))
     }
 }
