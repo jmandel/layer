@@ -37,15 +37,18 @@ class ChatTest {
         } finally { js.close() }
     }
 
-    @Test fun liveWatchAPIOnlyAdvertisedForInteractivePhoneChats() {
+    @Test fun liveWatchAvailableWithoutPhoneOnlyInInteractiveChats() {
         for (local in listOf(false, true)) {
             fun description(phone: Boolean, interactive: Boolean): String {
                 val off = if (phone) emptySet() else setOf(Tools.Group.PHONE)
                 return (if (local) Tools.localOffered(off, interactive) else Tools.offered(off, interactive)).single().description
             }
+            for (part in listOf("live.watch({purpose,on,code,timeoutSeconds?})", "event.kind", "state", "everySeconds"))
+                assertTrue(part, part in description(false, true))
             for (api in listOf("live.watch", "live.status", "live.stop", "ui.snapshot")) {
                 assertTrue(api in description(true, true))
-                assertFalse(api in description(false, true))
+                assertEquals(api != "ui.snapshot", api in description(false, true))
+                assertEquals(api != "ui.snapshot", api in Tools.capabilities(emptySet(), false, Linux.State.NONE).toString())
                 assertFalse(api in description(true, false))
                 assertTrue(api in Tools.capabilities(emptySet(), true, Linux.State.READY).toString())
                 assertFalse(api in Tools.capabilities(emptySet(), true, Linux.State.READY, guest = true).toString())
@@ -65,7 +68,7 @@ class ChatTest {
                 "snapshot" -> sample.toString()
                 "liveWatch" -> {
                     LiveWatchSpec.parse(args)
-                    WatchProbe.evaluate(args.put("sample", sample).put("mode", "screen")).getString("value")
+                    WatchProbe.evaluate(args.put("sample", sample).put("mode", "live").put("state", "{}").put("event", JSONObject().put("kind", "start"))).getString("value")
                 }
                 else -> "{}"
             }
@@ -188,7 +191,7 @@ class ChatTest {
         val told = Regex("(?<![.\\w])(ui\\.)?([a-z][A-Za-z]+)\\(").findAll(Tools.offered(emptySet()).single().description).map { it.groupValues[1] + it.groupValues[2] }.toSet()
         for (f in told) assertTrue(f, if (f.startsWith("ui.")) Regex("\\b${f.drop(3)}\\b[:,]").containsMatchIn(prelude) else "const $f =" in prelude || Regex("\\n    $f\\(").containsMatchIn(prelude))
         val calls = Regex("_op\\('(\\w+)'").findAll(prelude).map { it.groupValues[1] }.toSet()
-        assertEquals(setOf("apps", "db", "guide", "guideInfo", "scratch", "lookAt", "schedule", "testTriage", "trial", "routine", "notify", "ask", "capabilities", "modelSearch", "modelAdd", "modelRemove", "liveStop"), calls - Tools.Group.entries.flatMap { it.calls }.toSet())
+        assertEquals(setOf("apps", "db", "guide", "guideInfo", "scratch", "lookAt", "schedule", "testTriage", "trial", "routine", "notify", "ask", "capabilities", "modelSearch", "modelAdd", "modelRemove", "liveWatch", "liveStatus", "liveStop"), calls - Tools.Group.entries.flatMap { it.calls }.toSet())
     }
 
     @Test fun whatsDescribedTakesWhatItsSaidTo() {

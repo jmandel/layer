@@ -27,7 +27,8 @@ current screen. Then arm the watch:
 ```js
 print(live.watch({
   purpose: "Wait for the task to finish",
-  check: `return sample.lines.includes("Complete")
+  on: {screen: true},
+  code: `return ui.snapshot().lines.includes("Complete")
     ? {status: "Complete"}
     : false`,
   timeoutSeconds: 300
@@ -37,8 +38,7 @@ print(live.watch({
 End the program after arming. Never use a sleep loop, repeated
 ui.see(), screenshots, OCR, or shell polling to monitor the screen.
 
-The check runs in isolation with only sample.app, sample.text,
-sample.lines, and sample.truncated. It cannot call tools or read keep.
+The code runs in isolation. Read screen text with ui.snapshot(). It cannot read keep.
 Return false to wait, true or a small JSON object to wake.
 
 On wake, read liveWake and verify the current screen before acting.

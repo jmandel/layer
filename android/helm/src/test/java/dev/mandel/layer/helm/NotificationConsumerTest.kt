@@ -308,6 +308,45 @@ class NotificationConsumerTest {
     }
 
 
+    @Test fun liveRegistrationCoexistsWithDurableRepairDeliveryAndRestart() {
+        val p = arm()
+        val token = java.util.UUID.randomUUID().toString()
+        val snapshots = mutableListOf<List<String>>()
+        var granted = true
+        fun consumer() = NotificationConsumer(db, {}, {
+            JSONObject().put("epoch", 1).put("system", "ON").put("grant", if (granted) "ALLOWED" else "DENIED")
+        }) { _, subs ->
+            snapshots += List(subs.length()) { subs.getJSONObject(it).getString("id") }
+            JSONObject().put("ok", true).put("blocked", JSONArray())
+        }
+        val c = consumer()
+        val received = mutableListOf<JSONObject?>()
+        fun subscribe() = c.subscribe(token, p.notification!!, t.now + 30000) { received.add(it) }
+        c.sync()
+        subscribe()
+        c.repair()
+        assertEquals(listOf(p.subscription, "$token/1"), snapshots.last())
+        val live = event(p).put("id", "$token/1")
+        val durable = event(p)
+        val events = JSONArray(listOf(live, durable, live))
+        send(live, durable)
+        c.deliver(events)
+        assertEquals(listOf(live), received)
+        assertEquals(1, db.get(p.id)!!.matches)
+        c.unsubscribe("stale")
+        assertEquals(2, snapshots.last().size)
+        c.unsubscribe(token)
+        assertEquals(listOf(p.subscription), snapshots.last())
+        subscribe()
+        consumer().repair()
+        assertEquals(listOf(p.subscription), snapshots.last())
+        c.deliver(JSONArray(listOf(event(p).put("kind", "REVOKED").put("epoch", 2))))
+        assertNull(received.last())
+        granted = false
+        assertTrue(runCatching { subscribe() }.exceptionOrNull()?.message.orEmpty().contains("MATCH"))
+        assertTrue(snapshots.all { p.subscription in it })
+    }
+
     @Test fun generationAndGrantBothFenceRevocation() {
         val p = competing()
         val paused = db.change(Proposal("", "pause", p), t)!!

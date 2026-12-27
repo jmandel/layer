@@ -2236,6 +2236,7 @@ internal fun WatchCard(agent: Agent, watch: LiveWatchView, onStop: () -> Unit = 
     agent.stopWatching(watch.chatId, watch.token)
 }) {
     val ready = watch.state == WatchState.Ready
+    var details by remember(watch.token) { mutableStateOf(false) }
     var viewing by remember(watch.token) { mutableStateOf(false) }
     val seconds by produceState(0L, watch.deadline, ready) {
         while (!ready) {
@@ -2250,7 +2251,7 @@ internal fun WatchCard(agent: Agent, watch: LiveWatchView, onStop: () -> Unit = 
     ) {
         Column(Modifier.padding(horizontal = 12.dp, vertical = 6.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(if (ready) "● Screen update ready" else "◉ Watching ${watch.app}",
+                Text(if (ready) "● Watch update ready" else "◉ Watching ${watch.summary}",
                     Modifier.weight(1f), style = MaterialTheme.typography.labelLarge,
                     color = MaterialTheme.colorScheme.primary, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 if (!ready) Text("%d:%02d".format(seconds / 60, seconds % 60), style = MaterialTheme.typography.labelMedium)
@@ -2259,16 +2260,32 @@ internal fun WatchCard(agent: Agent, watch: LiveWatchView, onStop: () -> Unit = 
             if (ready) Text(if (watch.expired) "Screen closed. Update saved for this chat." else "I’ll check it after this answer.",
                 style = MaterialTheme.typography.bodySmall)
             Row(Modifier.horizontalScroll(rememberScrollState())) {
-                if (!watch.expired) TextButton({ viewing = true },
+                if (watch.on.screen && !watch.expired) TextButton({ viewing = true },
                     Modifier.semantics { contentDescription = "View watched screen" }) { Text("View screen") }
                 if (!ready) TextButton({ agent.watches.checkNow(watch.token) },
-                    Modifier.semantics { contentDescription = "Check watched screen now" },
+                    Modifier.semantics { contentDescription = "Check watch now" },
                     enabled = watch.state == WatchState.Armed && !watch.checking) { Text("Check now") }
+                TextButton({ details = true }) { Text("Details") }
                 TextButton(onStop) { Text("Stop watching") }
             }
         }
     }
-    if (viewing && !watch.expired) androidx.compose.ui.window.Dialog({ viewing = false }) {
+    if (details) androidx.compose.material3.AlertDialog(
+        onDismissRequest = { details = false },
+        title = { Text("Watch details") },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(watch.purpose)
+                Text(watch.summary)
+                watch.on.notification?.let { Text(it.json().toString(2)) }
+                Text("Checks run: ${watch.checks}")
+                if (watch.resources.isNotEmpty()) Text(watch.resources.joinToString("\n"))
+                Text(watch.code, fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace)
+            }
+        },
+        confirmButton = { TextButton({ details = false }) { Text("Close") } },
+    )
+    if (viewing && watch.display != null && !watch.expired) androidx.compose.ui.window.Dialog({ viewing = false }) {
         var retained by remember { mutableStateOf(false) }
         DisposableEffect(watch.token) {
             val release = agent.watches.preview(watch.token)

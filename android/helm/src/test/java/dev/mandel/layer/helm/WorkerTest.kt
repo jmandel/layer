@@ -26,6 +26,7 @@ import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -206,11 +207,13 @@ class WorkerTest {
                 else -> error(method.name)
             }
         } as IHelmServer
-        val manager = LiveWatchManager(context, h.scope, h.worker, h.store, { allowed }, { it === server }, { serving }, { clock }, fallbackMs) { _, sample ->
+        val manager = LiveWatchManager(context, h.scope, h.worker, h.store, { allowed }, { it === server }, { serving }, { clock }, fallbackMs) { request, _ ->
             probes.incrementAndGet()
-            predicate(sample.getString("text"))
+            assertFalse(h.store.run(C)?.operations?.isLocked == true)
+            val value = predicate(request.getJSONObject("sample").getString("text"))
+            JSONObject().put("triggered", value != null).put("value", value).put("state", "{}")
         }
-        val options get() = org.json.JSONObject().put("purpose", "Wait").put("check", "return false")
+        val options get() = org.json.JSONObject().put("purpose", "Wait").put("on", JSONObject().put("screen", true)).put("code", "return false")
         val view get() = manager.watches.value.getValue(C)
         init {
             h.leaving = { manager.leave(h.store.run(C)!!) }
@@ -223,6 +226,86 @@ class WorkerTest {
             }
             h.say("wait")
             h.over()
+        }
+    }
+
+    @Test fun noScreenWatchChecksManuallyAndStopsOnlyOnUsedCapabilityRevocation() = test {
+        val h = Helm()
+        val d = Device(h)
+        val checked = CompletableDeferred<Unit>()
+        val manager = LiveWatchManager(d.context, h.scope, h.worker, h.store, { true }, { false }, { true },
+            disabled = { setOf(Tools.Group.PHONE) }, fetch = { JSONObject().put("status", 200) }) { request, observe ->
+            assertFalse(request.has("sample"))
+            observe(JSONObject("""{"op":"http","url":"https://example.org/status"}"""))
+            if (request.getJSONObject("event").getString("kind") == "manual") checked.complete(Unit)
+            JSONObject("""{"triggered":false,"state":"{}"}""")
+        }
+        h.leaving = { manager.leave(h.store.run(C)!!) }
+        h.tool = {
+            h.store.change(C) { it.copy(screen = null) }
+            val opts = d.options.put("on", JSONObject().put("everySeconds", 15))
+            manager.start(C, null, opts).also { manager.finishProgram(C, true) }
+        }
+        h.say("wait")
+        h.over()
+        manager.disabled(C, Tools.Group.PHONE)
+        val view = manager.watches.value.getValue(C)
+        assertNull(view.display)
+        assertNull(manager.preview(view.token))
+        manager.checkNow(view.token)
+        withTimeout(5000) { checked.await() }
+        assertEquals(2, manager.watches.value.getValue(C).checks)
+        assertEquals(setOf("example.org"), manager.watches.value.getValue(C).resources)
+        manager.disabled(C, Tools.Group.WEB)
+        assertTrue(manager.watches.value.isEmpty())
+    }
+
+    @Test fun liveNotificationInstalledBeforeBaselineWithAndWithoutScreen() = test {
+        for (screen in listOf(false, true)) {
+            val h = Helm()
+            val d = Device(h)
+            val events = mutableListOf<String>()
+            val removed = CompletableDeferred<String>()
+            val received = CompletableDeferred<LiveWake>()
+            val source = object : LiveNotifications {
+                override fun resolve(name: String) = name
+                override fun subscribeLive(token: String, filter: NotificationFilter, expires: Long, deliver: (JSONObject?) -> Unit) {
+                    events += "subscribed"
+                    deliver(JSONObject().put("text", "ready"))
+                }
+                override fun unsubscribeLive(token: String) { removed.complete(token) }
+                override suspend fun recent(args: JSONObject) = error("Unexpected RECENT")
+            }
+            val manager = LiveWatchManager(d.context, h.scope, h.worker, h.store, { true }, { screen }, { true },
+                notifications = { source }) { request, _ ->
+                assertEquals(screen, request.has("sample"))
+                val event = request.getJSONObject("event")
+                val kind = event.getString("kind")
+                events += kind
+                if (kind == "notification") assertEquals("ready", event.getJSONObject("notification").getString("text"))
+                JSONObject().put("triggered", kind == "notification").put("value", "true").put("state", "{}")
+            }
+            h.leaving = { manager.leave(h.store.run(C)!!) }
+            h.model = {
+                if (it == 1) calls("watch") else {
+                    received.complete(requireNotNull(h.worker.liveWake(C)))
+                    says("done")
+                }
+            }
+            h.tool = {
+                val on = JSONObject("""{"notification":{"app":"org.example.shop"},"everySeconds":15}""")
+                if (screen) on.put("screen", true) else h.store.change(C) { it.copy(screen = null) }
+                manager.start(C, d.server.takeIf { screen }, d.options.put("on", on)).also { manager.finishProgram(C, true) }
+            }
+            h.say("wait")
+            withTimeout(5000) {
+                val wake = received.await()
+                assertEquals("notification", wake.source)
+                assertEquals(wake.token, removed.await())
+            }
+            h.over()
+            assertEquals(listOf("subscribed", "start", "notification"), events)
+            assertEquals(if (screen) 2 else 0, d.samples.get())
         }
     }
 

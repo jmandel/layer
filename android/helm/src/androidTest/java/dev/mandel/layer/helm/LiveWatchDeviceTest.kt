@@ -51,7 +51,7 @@ class WatchComposerTest {
         val answering = mutableStateOf(false)
         val watching = mutableStateOf(true)
         val view = LiveWatchView(chat, newId(), "Waiting for completion", "Example", 7, Shape.PHONE,
-            android.os.SystemClock.elapsedRealtime() + 300000, WatchState.Armed)
+            android.os.SystemClock.elapsedRealtime() + 300000, WatchState.Armed, on = LiveTriggers(screen = true), code = "return false")
         compose.setContent {
             Column {
                 if (watching.value) WatchCard(app.agent, view) { watching.value = false }

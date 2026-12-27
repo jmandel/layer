@@ -295,7 +295,10 @@ const routine = (() => {
 })();
 
 const live = Object.freeze({
-  watch: opts => JSON.parse(_op('liveWatch', JSON.parse(_encode(opts)))),
+  watch: spec => {
+    if (!spec || typeof spec !== 'object' || Array.isArray(spec)) throw Error('Use live.watch({purpose,on,code,timeoutSeconds?})');
+    return JSON.parse(_op('liveWatch', JSON.parse(_encode(spec))));
+  },
   status: () => JSON.parse(_op('liveStatus')),
   stop: () => JSON.parse(_op('liveStop')),
 });

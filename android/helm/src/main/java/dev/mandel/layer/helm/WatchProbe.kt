@@ -9,6 +9,9 @@ import android.os.IBinder
 import android.os.ParcelFileDescriptor as Pipe
 import android.os.Process
 import com.dokar.quickjs.QuickJs
+import com.dokar.quickjs.binding.function
+import java.io.DataInputStream
+import java.io.DataOutputStream
 import java.net.InetAddress
 import java.net.Proxy
 import java.util.concurrent.Executors
@@ -23,13 +26,19 @@ import org.json.JSONObject
 
 private const val WIRE = 4 * 1024 * 1024
 
-private fun Pipe.readJson() =
-    Pipe.AutoCloseInputStream(this).use {
-        JSONObject(it.readNBytes(WIRE + 1).also { bytes -> require(bytes.size <= WIRE) }.decodeToString(throwOnInvalidSequence = true))
-    }
+// Length framing allows synchronous observation round trips over the same two pipes.
+private fun DataInputStream.readJson(): JSONObject {
+    val size = readInt()
+    require(size in 1..WIRE)
+    return JSONObject(ByteArray(size).also { readFully(it) }.decodeToString(throwOnInvalidSequence = true))
+}
 
-private fun Pipe.send(o: JSONObject) =
-    Pipe.AutoCloseOutputStream(this).use { it.write(o.toString().toByteArray().also { bytes -> require(bytes.size <= WIRE) }) }
+private fun DataOutputStream.send(o: JSONObject) {
+    val bytes = o.toString().toByteArray()
+    require(bytes.size <= WIRE)
+    writeInt(bytes.size)
+    write(bytes)
+}
 
 class ProbeService : Service() {
     private val executor = Executors.newSingleThreadExecutor()
@@ -39,12 +48,17 @@ class ProbeService : Service() {
 
             override fun evaluate(input: Pipe, output: Pipe) {
                 executor.execute {
-                    input.use {
-                        output.use {
-                            val answer =
-                                runCatching { runBlocking { WatchProbe.evaluate(input.readJson()) } }
-                                    .getOrElse { JSONObject().put("error", "Invalid watch check") }
-                            runCatching { output.send(answer) }
+                    DataInputStream(Pipe.AutoCloseInputStream(input)).use { reader ->
+                        DataOutputStream(Pipe.AutoCloseOutputStream(output)).use { writer ->
+                            val answer = runCatching {
+                                runBlocking {
+                                    WatchProbe.evaluate(reader.readJson()) { call ->
+                                        writer.send(JSONObject().put("call", call))
+                                        reader.readJson().get("result")
+                                    }
+                                }
+                            }.getOrElse { JSONObject().put("error", it.message?.take(512) ?: "Invalid watch check") }
+                            runCatching { writer.send(answer) }
                         }
                     }
                 }
@@ -60,11 +74,17 @@ class ProbeService : Service() {
 }
 
 internal object WatchProbe {
-    // The body is compiled separately. It has no lexical access to the wire envelope or host functions.
-    suspend fun evaluate(request: JSONObject): JSONObject {
+    // The body is compiled separately. Only live evaluations have an observation bridge.
+    suspend fun evaluate(request: JSONObject, observe: suspend (JSONObject) -> Any = { error("No observations") }): JSONObject {
         val js = QuickJs.create(Dispatchers.Default)
         try {
             js.memoryLimit = 16L shl 20
+            val live = request.optString("mode") == "live"
+            if (live) js.function("_observe") { args ->
+                val raw = args.single() as String
+                require(raw.length <= 8192)
+                JSONObject().put("value", runBlocking { observe(JSONObject(raw)) }).toString()
+            }
             val prelude =
                 """
                 (r => {
@@ -77,7 +97,11 @@ internal object WatchProbe {
                       if (typeof x !== 'object' || typeof x.then === 'function' || typeof x.toJSON === 'function') throw Error()
                       if (Array.isArray(x)) {
                         if (Reflect.ownKeys(x).length !== x.length+1) throw Error()
-                        for(let i=0;i<x.length;i++) validate(x[i],depth+1)
+                        for(let i=0;i<x.length;i++) {
+                          const d=Object.getOwnPropertyDescriptor(x,i)
+                          if(!d || !d.enumerable || !('value' in d)) throw Error()
+                          validate(d.value,depth+1)
+                        }
                       } else {
                         if (![Object.prototype,null].includes(Object.getPrototypeOf(x))) throw Error()
                         for(const k of Reflect.ownKeys(x)) {
@@ -90,14 +114,38 @@ internal object WatchProbe {
                     validate(v,0)
                     return JSON.stringify(v)
                   }
-                  if (r.mode === 'screen') {
-                    Object.freeze(r.sample.lines)
-                    const v = new Function('sample','"use strict";\n'+r.check)(Object.freeze(r.sample))
-                    if (v === false || v === null) return '{"triggered":false}'
-                    if (v !== true && (typeof v !== 'object' || Array.isArray(v))) throw Error()
-                    const value = json(v)
-                    if (value.length > 4096) throw Error()
-                    return JSON.stringify({triggered:true,value})
+                  if (r.mode === 'live') {
+                    const freeze = x => {
+                      if (x && typeof x === 'object') {
+                        Object.values(x).forEach(freeze)
+                        Object.freeze(x)
+                      }
+                      return x
+                    }
+                    const call = args => JSON.parse(_observe(JSON.stringify(args))).value
+                    const state = JSON.parse(r.state)
+                    const fn = new Function('event','state','ui','http','linux','notifications','"use strict";\n'+r.code)
+                    const v = fn(freeze(r.event), state,
+                      Object.freeze({snapshot() {
+                        if (!r.sample) throw Error('ui.snapshot requires on.screen')
+                        return freeze(r.sample)
+                      }}),
+                      (...args) => {
+                        if (args.length !== 1) throw Error('Use http(url) without options')
+                        return call({op:'http',url:args[0]})
+                      },
+                      Object.freeze({read:(path,opts)=>call({op:'read',path,opts}),stat:path=>call({op:'stat',path})}),
+                      Object.freeze({recent:(app,limit=5)=>call({op:'recent',app,limit})}))
+                    if (v === false) {
+                      try { return JSON.stringify({triggered:false,state:json(state)}) }
+                      catch (_) { throw Error('Keep state a plain JSON object up to 64 KiB') }
+                    }
+                    try {
+                      if (v !== true && (!v || typeof v !== 'object' || Array.isArray(v))) throw Error()
+                      return JSON.stringify({triggered:true,value:json(v)})
+                    } catch (_) {
+                      throw Error('Explicitly return false, true or a plain JSON object (up to 4 KiB)')
+                    }
                   }
                   const scratch = Object.freeze({
                     keys:()=>Array.from(values.keys()).sort(),
@@ -110,7 +158,17 @@ internal object WatchProbe {
                 })(JSON.parse(${JSONObject.quote(request.toString())}))
             """
             return JSONObject(js.evaluate<String>(prelude)).also {
-                if (request.optString("mode") == "screen") require(it.optString("value").toByteArray().size <= 4096)
+                if (live) {
+                    if (it.getBoolean("triggered")) {
+                        val value = it.getString("value")
+                        require(value.toByteArray().size <= 4096) { "Observation exceeds 4 KiB" }
+                        if (value != "true") JSONObject(value)
+                    } else {
+                        val state = it.getString("state")
+                        require(state.toByteArray().size <= 65536) { "Watch state exceeds 64 KiB" }
+                        JSONObject(state)
+                    }
+                }
             }
         } finally {
             js.close()
@@ -130,7 +188,7 @@ internal object WatchProbe {
             !(b[0] == 203 && b[1] == 0 && b[2] == 113)
     }
 
-    private suspend fun get(url: String): JSONObject {
+    internal suspend fun get(url: String): JSONObject {
         val client =
             OkHttpClient.Builder()
                 .proxy(Proxy.NO_PROXY)
@@ -181,24 +239,19 @@ internal object WatchProbe {
         return submit(app, request)
     }
 
-    suspend fun checkScreen(app: Context, check: String, sample: JSONObject): String? {
-        val answer = submit(app, JSONObject().put("mode", "screen").put("check", check).put("sample", sample))
-        return if (answer.getBoolean("triggered")) answer.getString("value") else null
-    }
-
     private val slot = kotlinx.coroutines.sync.Mutex()
 
-    private suspend fun submit(app: Context, request: JSONObject): JSONObject {
+    suspend fun submit(app: Context, request: JSONObject, observe: (suspend (JSONObject) -> Any)? = null): JSONObject {
         val owner = Any()
         try {
             withTimeoutOrNull(8000) { slot.lock(owner) } ?: error("Probe busy")
-            return transport(app, request)
+            return transport(app, request, observe)
         } finally {
             if (slot.holdsLock(owner)) slot.unlock(owner)
         }
     }
 
-    private suspend fun transport(app: Context, request: JSONObject): JSONObject {
+    private suspend fun transport(app: Context, request: JSONObject, observe: (suspend (JSONObject) -> Any)?): JSONObject {
         val connected = CompletableDeferred<IWatchProbe>()
         val connection =
             object : ServiceConnection {
@@ -215,18 +268,41 @@ internal object WatchProbe {
             val service = withTimeoutOrNull(5000) { connected.await() } ?: error("Probe unavailable")
             val pid = service.pid()
             check(pid > 0 && pid != Process.myPid())
-            return watchdog({ Process.killProcess(pid) }) {
-                val input = Pipe.createPipe()
-                val output = Pipe.createPipe()
-                try {
-                    service.evaluate(input[0], output[1])
-                    input[0].close()
-                    output[1].close()
-                    input[1].send(request)
-                    output[0].readJson().also { require(!it.has("error")) }
-                } finally {
-                    (input + output).forEach { it.close() }
+            val input = Pipe.createPipe()
+            val output = Pipe.createPipe()
+            try {
+                service.evaluate(input[0], output[1])
+                input[0].close()
+                output[1].close()
+                val writer = DataOutputStream(Pipe.AutoCloseOutputStream(input[1]))
+                val reader = DataInputStream(Pipe.AutoCloseInputStream(output[0]))
+                // JS can run only between a write and the next reply. Bound these
+                // slices separately so network latency never consumes the JS watchdog.
+                fun kill() {
+                    if (service.asBinder().isBinderAlive) Process.killProcess(pid)
                 }
+                suspend fun exchange(message: JSONObject) = watchdog(::kill) {
+                    writer.send(message)
+                    reader.readJson()
+                }
+                val answer = withTimeoutOrNull(40_000) {
+                    var reply = exchange(request)
+                    while (reply.has("call")) {
+                        val result = try {
+                            requireNotNull(observe)(reply.getJSONObject("call"))
+                        } catch (e: Throwable) {
+                            // Never leave a child running unmonitored after a failed host call.
+                            kill()
+                            throw e
+                        }
+                        reply = exchange(JSONObject().put("result", result))
+                    }
+                    reply
+                } ?: error("Watch check exceeded 40 seconds")
+                check(!answer.has("error")) { answer.optString("error") }
+                return answer
+            } finally {
+                (input + output).forEach { it.close() }
             }
         } finally {
             app.unbindService(connection)

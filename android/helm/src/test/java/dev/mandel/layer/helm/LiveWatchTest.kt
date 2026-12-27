@@ -8,14 +8,14 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class LiveWatchTest {
-    private fun options() = JSONObject().put("purpose", "Waiting").put("check", "return false")
+    private fun options() = JSONObject().put("purpose", "Waiting").put("on", JSONObject().put("screen", true)).put("code", "return false")
 
     @Test fun defaultsAndStrictLimits() {
         assertEquals(300, LiveWatchSpec.parse(options()).seconds)
         for (n in listOf(5, 600)) assertEquals(n, LiveWatchSpec.parse(options().put("timeoutSeconds", n)).seconds)
         for (v in listOf(4, 601, "10", 10.25, true, JSONObject.NULL))
             assertTrue(runCatching { LiveWatchSpec.parse(options().put("timeoutSeconds", v)) }.isFailure)
-        for ((k, v) in listOf("purpose" to " ", "purpose" to "a".repeat(161), "check" to "é".repeat(4097), "id" to "x"))
+        for ((k, v) in listOf("purpose" to " ", "purpose" to "a".repeat(161), "code" to "é".repeat(4097), "id" to "x"))
             assertTrue(runCatching { LiveWatchSpec.parse(options().put(k, v)) }.isFailure)
     }
 
@@ -31,25 +31,102 @@ class LiveWatchTest {
         assertTrue(runCatching { budget.delayMs(budget.cap) }.isFailure)
     }
 
-    private suspend fun evaluate(code: String) = WatchProbe.evaluate(JSONObject().put("mode", "screen")
-        .put("check", code).put("sample", JSONObject("""{"app":"task","lines":["Complete"],"text":"Complete","truncated":false}""")))
+    @Test fun triggerShapesAndTimeoutOrdering() {
+        val on = JSONObject("""{"screen":true,"notification":{"app":"org.example.shop","match":{"textContains":"ready"}},"everySeconds":15}""")
+        val spec = LiveWatchSpec.parse(options().put("on", on))
+        assertTrue(spec.on.screen)
+        assertEquals(15, spec.on.everySeconds)
+        assertEquals("ready", spec.on.notification!!.textContains)
+        for (raw in listOf("{}", "{screen:false}", "{screen:'true'}", "{everySeconds:14}", "{everySeconds:61}",
+            "{everySeconds:15.5}", "{screen:true,extra:true}", "{notification:{app:'org.foo',extra:true}}"))
+            assertTrue(raw, runCatching { LiveWatchSpec.parse(options().put("on", JSONObject(raw))) }.isFailure)
+        assertTrue(runCatching { LiveWatchSpec.parse(options().put("on", on).put("timeoutSeconds", 15)) }.isFailure)
+        assertTrue(runCatching { LiveWatchSpec.parse(options().put("check", "return true")) }.isFailure)
+    }
 
-    @Test fun isolatedDeepFrozenPredicateHasNoHostBindings() = runBlocking {
+    private val sample = JSONObject("""{"app":"task","lines":["Complete"],"text":"Complete","truncated":false}""")
+    private fun event(kind: String) = JSONObject().put("kind", kind)
+    private fun runtime(code: String, on: LiveTriggers = LiveTriggers(everySeconds = 15),
+        file: suspend (String, Boolean, Int?) -> Any = { _, _, _ -> error("Unexpected file") },
+        fetch: suspend (String) -> JSONObject = { error("Unexpected HTTP") }) =
+        LiveWatchRuntime(LiveWatchSpec("Wait", on, code, 300), { _, _ -> }, file, { JSONObject().put("limit", it.getInt("limit")) },
+            fetch, WatchProbe::evaluate)
+
+    private suspend fun evaluate(code: String) = runtime(code, LiveTriggers(screen = true)).check(event("start"), sample)
+
+    @Test fun isolatedDeepFrozenPredicateHasNoForegroundBindings() = runBlocking {
         val result = evaluate("""
-            if (!Object.isFrozen(sample) || !Object.isFrozen(sample.lines)) throw Error()
-            if ([typeof ui,typeof live,typeof sh,typeof keep,typeof scratch,typeof http,typeof now,
+            const sample = ui.snapshot()
+            if (!Object.isFrozen(event) || !Object.isFrozen(sample) || !Object.isFrozen(sample.lines)) throw Error()
+            if ([typeof ui.tap,typeof live,typeof sh,typeof keep,typeof scratch,typeof now,
                 typeof schedule,typeof routine,typeof db,typeof _call].some(x=>x!=="undefined")) throw Error()
             return sample.lines.includes("Complete") ? {status: "Complete"} : false
         """)
-        assertTrue(result.getBoolean("triggered"))
-        assertEquals("Complete", JSONObject(result.getString("value")).getString("status"))
-        assertTrue(evaluate("return true").getBoolean("triggered"))
-        for (v in listOf("false", "null")) assertFalse(evaluate("return $v").getBoolean("triggered"))
+        assertEquals("Complete", JSONObject(result!!).getString("status"))
+        assertEquals("true", evaluate("return true"))
+        assertNull(evaluate("return false"))
+        assertTrue(runCatching { runtime("return ui.snapshot()").check(event("start"), null) }.isFailure)
     }
 
     @Test fun rejectsPromisesNonJsonAndOversizedEvidence() = runBlocking {
-        for (x in listOf("Promise.resolve(true)", "undefined", "1", "[]", "({x:NaN})", "({f(){}})", "({x:'é'.repeat(3000)})"))
+        for (x in listOf("Promise.resolve(true)", "undefined", "null", "1", "[]", "({x:NaN})", "({f(){}})", "({x:'é'.repeat(3000)})"))
             assertTrue(x, runCatching { evaluate("return $x") }.isFailure)
+        assertTrue(runCatching { evaluate("state.x=1") }.exceptionOrNull()?.message.orEmpty().contains("return false"))
+        assertTrue(runCatching { evaluate("state.x='é'.repeat(33000);return false") }.isFailure)
+        assertTrue(runCatching { evaluate("state.x=state;return false") }.isFailure)
+    }
+
+    @Test fun multiFetchUsesPrivateBaselineAndPerCheckBudget() = runBlocking {
+        var version = 1
+        val urls = mutableListOf<String>()
+        val watch = runtime("""
+            const current = ['a','b'].map(h => http('https://'+h+'.example/').body).join(',')
+            if(event.kind==='start') {state.before=current; return false}
+            return state.before===current ? false : {before:state.before,current}
+        """) { url -> urls.add(url); JSONObject().put("body", version.toString()) }
+        assertNull(watch.check(event("start"), null))
+        assertNull(watch.check(event("timer"), null))
+        version++
+        val result = JSONObject(watch.check(event("timer"), null)!!)
+        assertEquals("1,1", result.getString("before"))
+        assertEquals("2,2", result.getString("current"))
+        assertEquals(6, urls.size)
+        val excess = runtime("for(let i=0;i<5;i++)http('https://a.example');return false") { urls.add(it); JSONObject() }
+        assertTrue(runCatching { excess.check(event("start"), null) }.isFailure)
+        assertEquals(10, urls.size)
+    }
+
+    @Test fun privateSourcesAndWebCannotMixEvenAcrossChecks() = runBlocking {
+        var calls = 0
+        val http = "http('https://a.example/'+state.secret)"
+        val web: suspend (String) -> JSONObject = { calls++; JSONObject() }
+        for (on in listOf(LiveTriggers(screen = true), LiveTriggers(notification = NotificationFilter.parse(JSONObject("{packageName:'a.b'}"))))) {
+            assertTrue(runCatching { runtime("return $http", on, fetch = web).check(event("start"), null) }.isFailure)
+        }
+        val watch = runtime("if(event.kind==='start'){state.secret=notifications.recent('a.b').limit;return false} return $http", fetch = web)
+        assertNull(watch.check(event("start"), null))
+        assertTrue(runCatching { watch.check(event("timer"), null) }.isFailure)
+        assertEquals(0, calls)
+        val reverse = runtime("$http;return linux.stat('file')", file = { _, _, _ -> JSONObject() }, fetch = web)
+        assertTrue(runCatching { reverse.check(event("start"), null) }.isFailure)
+        for (url in listOf("http://example.org", "https://user:pass@example.org", "file:///tmp/path"))
+            assertTrue(runCatching { LiveWatchRuntime.publicHost(url) }.isFailure)
+    }
+
+    @Test fun linuxReadsAreBoundedAndConfined() = runBlocking {
+        val watch = runtime("return {s:linux.stat('dir/log'),text:linux.read('dir/log',{tailBytes:4})}", file = { path, stat, tail ->
+            assertEquals("dir/log", path)
+            if (stat) JSONObject().put("exists", true) else { assertEquals(4, tail); "done" }
+        })
+        val result = JSONObject(watch.check(event("start"), null)!!)
+        assertTrue(result.getJSONObject("s").getBoolean("exists"))
+        assertEquals("done", result.getString("text"))
+        for (path in listOf("", ".", "..", "../other", "/etc/passwd", "a/../b", "a//b", "a\\b", "x\u0000"))
+            assertTrue(runCatching { watchPath(path) }.isFailure)
+        for (n in listOf(0, 65537, 1.2))
+            assertTrue(runCatching {
+                runtime("return linux.read('log',{tailBytes:$n})", file = { _, _, _ -> JSONObject() }).check(event("start"), null)
+            }.isFailure)
     }
 
     @Test fun holderTransferKeepsGateButForgetsObservations() {

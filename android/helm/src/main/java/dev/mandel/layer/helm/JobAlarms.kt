@@ -32,7 +32,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /** Serialize changes to the private schedule and its OS wakeups. Never hold this lock while running work. */
-internal class JobAlarms(private val app: Context) {
+internal class JobAlarms(private val app: Context) : LiveNotifications {
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     val list = MutableStateFlow(JobList())
 
@@ -215,7 +215,22 @@ internal class JobAlarms(private val app: Context) {
     private val consumer by lazy { NotificationConsumer(notifications, db, ::stop) }
     val checked = MutableStateFlow(0L)
 
-    suspend fun recent(args: JSONObject): String {
+    @Synchronized
+    override fun subscribeLive(token: String, filter: NotificationFilter, expires: Long, deliver: (JSONObject?) -> Unit) {
+        try {
+            consumer.subscribe(token, filter, expires, deliver)
+        } catch (e: Exception) {
+            runCatching { consumer.sync() }.onFailure(::retryRegistration)
+            throw e
+        }
+    }
+
+    @Synchronized
+    override fun unsubscribeLive(token: String) {
+        runCatching { consumer.unsubscribe(token) }.onFailure(::retryRegistration)
+    }
+
+    override suspend fun recent(args: JSONObject): String {
         val pkg = resolve(args.getString("app"))
         val rawLimit = args.opt("limit")
         val limit = (rawLimit as? Number)?.toDouble()?.takeIf { it.isFinite() && it == it.toInt().toDouble() }?.toInt()
@@ -256,6 +271,7 @@ internal class JobAlarms(private val app: Context) {
                 synchronized(this) {
                     val stopped = mutableListOf<String>()
                     val page = db.receive(result.getJSONArray("events"), stopped)
+                    consumer.deliver(result.getJSONArray("events"))
                     stopped.forEach(::stop)
                     refresh(strict = true)
                     page
@@ -432,7 +448,7 @@ internal class JobAlarms(private val app: Context) {
         return true
     }
 
-    private fun resolve(name: String): String {
+    override fun resolve(name: String): String {
         if (name.matches(Regex("""[a-zA-Z]\w*(\.[a-zA-Z]\w*)+"""))) return name
         return Apps.find(app, "")
             .filter { it.substringBeforeLast(" = ").equals(name, true) }

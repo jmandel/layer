@@ -180,13 +180,13 @@ class RunService : Service() {
             val ready = w.state == WatchState.Ready
             if (tasks.isEmpty()) {
                 b.setContentTitle(when {
-                    ready -> "Screen update ready"
-                    runs.isEmpty() -> "Watching ${w.app}"
+                    ready -> "Watch update ready"
+                    runs.isEmpty() -> "Watching ${w.summary}"
                     else -> "Answering your question"
                 }).setContentText(when {
                     ready -> "Will continue after this answer"
                     runs.isEmpty() -> w.purpose
-                    else -> "Also watching ${w.app}"
+                    else -> "Also watching ${w.summary}"
                 }).setContentIntent(open(this, w.chatId))
             }
             val stop = PendingIntent.getService(this, 0, Intent(this, RunService::class.java)

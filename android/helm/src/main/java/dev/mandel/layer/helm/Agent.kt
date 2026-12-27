@@ -346,10 +346,10 @@ class Agent(private val app: Context) {
         }
     }, active = activeRuns, appUpdateTime = appUpdateTime)
 
-    private fun interactivePhone(id: String) = execution(id) == null && !guests.containsKey(id) &&
-        !trials.containsKey(id) && !scripts.containsKey(id) && Tools.Group.PHONE !in disabled(id)
+    private fun interactiveWatch(id: String) = execution(id) == null && !guests.containsKey(id) &&
+        !trials.containsKey(id) && !scripts.containsKey(id)
 
-    internal val watches = LiveWatchManager(app, scope, worker, store, ::interactivePhone)
+    internal val watches = LiveWatchManager(app, scope, worker, store, ::interactiveWatch, disabled = ::without, linux = linux)
     internal val liveWatches = watches.watches
     internal fun stopWatching(id: String, token: String) = watches.stop(id, token)
 
@@ -709,7 +709,7 @@ class Agent(private val app: Context) {
         fun Set<Tools.Group>.with() = if (on) this - g else this + g
         if (chatId != null) return synchronized(worker.lock) {
             store.edit(chatId) { it.copy(off = it.off.with()) }
-            if (!on && g == Tools.Group.PHONE) watches.stop(chatId)
+            if (!on) watches.disabled(chatId, g)
             Unit
         }
         _off.update { it.with() }
@@ -890,7 +890,7 @@ class Agent(private val app: Context) {
     private fun transfer(id: String, reserve: (Run) -> ScreenOwnership.Transfer?) {
         val run = synchronized(worker.lock) {
             val reserved = store.transition(id, reserve) ?: return
-            watches.stop(id)
+            watches.stopScreen(id)
             reserved
         }
         val screen = run.screen ?: return
@@ -939,7 +939,7 @@ class Agent(private val app: Context) {
     fun preview(screen: Int, active: Boolean) {
         val run = store.runs.value.values.firstOrNull { it.screen == screen } ?: return
         synchronized(worker.lock) {
-            if (active) watches.stop(run.chatId)
+            if (active) watches.stopScreen(run.chatId)
             store.transition(run.chatId) { if (it.screen == screen && it.runToken == run.runToken) it.ownership.preview(active) else null }
         }
     }
@@ -1811,6 +1811,10 @@ class Agent(private val app: Context) {
             worker.check(id)
             return result
         }
+        if (what == "liveWatch") {
+            awaitRunHelm(id)
+            return dispatch(id, server, what, a)
+        }
         return withRunHelm(id) { dispatch(id, server, what, a) }
     }
 
@@ -1833,7 +1837,7 @@ class Agent(private val app: Context) {
                 "liveStop" -> JSONObject().put("stopped", watches.stop(id)).toString()
                 "liveStatus" -> watches.status(id)
                 "snapshot" -> watches.snapshot(requireNotNull(server), requireNotNull(store.run(id)?.screen)).toString()
-                else -> watches.start(id, requireNotNull(server), a).also { desks[id]?.usedScreen = false }
+                else -> watches.start(id, server, a).also { desks[id]?.usedScreen = false }
             }
         }
         if (what == "paste") validatePaste(a)
