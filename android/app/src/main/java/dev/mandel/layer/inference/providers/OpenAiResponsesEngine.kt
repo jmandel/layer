@@ -157,6 +157,7 @@ class OpenAiResponsesEngine(
 
         var inTokens: Long? = null
         var outTokens: Long? = null
+        var cachedTokens: Long? = null
         var finish = FinishReason.STOP
         var sawTerminal = false
         var servedTier: String? = null
@@ -227,8 +228,9 @@ class OpenAiResponsesEngine(
                                         ?.trim()?.takeIf { it.isNotEmpty() }?.let { servedTier = it }
                                     val u = respObj?.optJSONObject("usage")
                                     if (u != null) {
-                                        if (u.has("input_tokens")) inTokens = u.optLong("input_tokens")
-                                        if (u.has("output_tokens")) outTokens = u.optLong("output_tokens")
+                                        if (u.has("input_tokens") && !u.isNull("input_tokens")) inTokens = u.optLong("input_tokens")
+                                        if (u.has("output_tokens") && !u.isNull("output_tokens")) outTokens = u.optLong("output_tokens")
+                                        parseOpenAiCachedTokens(u)?.let { cachedTokens = it }
                                     }
                                     finish = FinishReason.STOP
                                     sawTerminal = true
@@ -239,8 +241,9 @@ class OpenAiResponsesEngine(
                                         ?.trim()?.takeIf { it.isNotEmpty() }?.let { servedTier = it }
                                     val u = respObj?.optJSONObject("usage")
                                     if (u != null) {
-                                        if (u.has("input_tokens")) inTokens = u.optLong("input_tokens")
-                                        if (u.has("output_tokens")) outTokens = u.optLong("output_tokens")
+                                        if (u.has("input_tokens") && !u.isNull("input_tokens")) inTokens = u.optLong("input_tokens")
+                                        if (u.has("output_tokens") && !u.isNull("output_tokens")) outTokens = u.optLong("output_tokens")
+                                        parseOpenAiCachedTokens(u)?.let { cachedTokens = it }
                                     }
                                     finish = FinishReason.LENGTH
                                     sawTerminal = true
@@ -297,6 +300,7 @@ class OpenAiResponsesEngine(
                     usage = Usage(
                         inputTokens = inTokens,
                         outputTokens = outTokens,
+                        cachedTokens = cachedTokens,
                         costMicrosUsd = null,
                         costSource = if (isChatGptPlan) CostSource.INCLUDED_IN_PLAN else CostSource.UNKNOWN,
                     ),
@@ -711,4 +715,15 @@ class OpenAiResponsesEngine(
             return InferenceError(code, msg)
         }
     }
+}
+
+internal fun parseOpenAiCachedTokens(u: JSONObject): Long? {
+    fun nonNeg(obj: JSONObject?, key: String): Long? {
+        if (obj == null || !obj.has(key) || obj.isNull(key)) return null
+        val v = obj.optLong(key, -1L)
+        return if (v >= 0L) v else null
+    }
+    return nonNeg(u.optJSONObject("input_tokens_details"), "cached_tokens")
+        ?: nonNeg(u.optJSONObject("prompt_tokens_details"), "cached_tokens")
+        ?: nonNeg(u, "cached_tokens")
 }

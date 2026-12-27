@@ -165,6 +165,7 @@ class OpenRouterEngine(
 
         var inTokens: Long? = null
         var outTokens: Long? = null
+        var cachedTokens: Long? = null
         var costMicros: Long? = null
         var finish = FinishReason.STOP
         var sawTerminal = false
@@ -251,8 +252,9 @@ class OpenRouterEngine(
                             }
 
                             obj.optJSONObject("usage")?.let { u ->
-                                if (u.has("prompt_tokens")) inTokens = u.optLong("prompt_tokens")
-                                if (u.has("completion_tokens")) outTokens = u.optLong("completion_tokens")
+                                if (u.has("prompt_tokens") && !u.isNull("prompt_tokens")) inTokens = u.optLong("prompt_tokens")
+                                if (u.has("completion_tokens") && !u.isNull("completion_tokens")) outTokens = u.optLong("completion_tokens")
+                                parseOpenRouterCachedTokens(u)?.let { cachedTokens = it }
                                 if (u.has("cost") && !u.isNull("cost")) {
                                     costMicros = (u.optDouble("cost") * 1_000_000.0).roundToLong()
                                 }
@@ -306,6 +308,7 @@ class OpenRouterEngine(
                     usage = Usage(
                         inputTokens = inTokens,
                         outputTokens = outTokens,
+                        cachedTokens = cachedTokens,
                         costMicrosUsd = costMicros,
                         costSource = if (costMicros != null) CostSource.PROVIDER_REPORTED else CostSource.UNKNOWN,
                     ),
@@ -745,4 +748,17 @@ class OpenRouterEngine(
             java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
         }
     }
+}
+
+internal fun parseOpenRouterCachedTokens(u: JSONObject): Long? {
+    fun nonNeg(obj: JSONObject?, key: String): Long? {
+        if (obj == null || !obj.has(key) || obj.isNull(key)) return null
+        val v = obj.optLong(key, -1L)
+        return if (v >= 0L) v else null
+    }
+    return nonNeg(u.optJSONObject("prompt_tokens_details"), "cached_tokens")
+        ?: nonNeg(u.optJSONObject("input_tokens_details"), "cached_tokens")
+        ?: nonNeg(u, "prompt_cache_hit_tokens")
+        ?: nonNeg(u, "cache_read_input_tokens")
+        ?: nonNeg(u, "cached_tokens")
 }
