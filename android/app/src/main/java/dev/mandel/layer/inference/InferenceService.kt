@@ -89,7 +89,7 @@ class InferenceService : Service() {
     private lateinit var chatGptAuth: ChatGptAuth
     private lateinit var openAi: OpenAiResponsesEngine
 
-    private val cloudGate = Semaphore(2)
+    private val cloudGate = Semaphore(8)
     private val activeJobs = ConcurrentHashMap<String, Job>()
     private val activeGemmaJobs = ConcurrentHashMap<String, Boolean>()
     private val activeTranscriptions = ConcurrentHashMap<String, ActiveTranscriptionHandle>()

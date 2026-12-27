@@ -155,6 +155,10 @@ internal class AgentRuntime(private val store: Store, private val worker: Worker
         swarm.boardMessages(boardRoot(callerChatId), since, limit, seqs)
 
     fun waitBoard(callerChatId: String, since: Int = 0, mentionsOnly: Boolean = true): JSONObject = synchronized(worker.lock) {
+        val caller = checkNotNull(store.chat(callerChatId)) { "Chat deleted" }
+        check(caller.agent?.kind == AgentKind.SWARM) {
+            "Only swarm workers call board.wait(); as coordinator, reply to the owner and finish your turn normally—worker posts mentioning @parent or @all wake you automatically."
+        }
         val rootId = boardRoot(callerChatId)
         if (swarm.parkWait(rootId, callerChatId, since, mentionsOnly).alreadyMatched) {
             if (swarm.pendingDeliveries(callerChatId).isNotEmpty()) worker.wake(Wake.Messages(callerChatId))

@@ -1250,7 +1250,18 @@ private fun ChatPane(
                                         }
                                     }
                                     when (e.kind) {
-                                        Entry.Kind.MESSAGE -> SelectionContainer { Text("@${e.sender} · ${e.text}") }
+                                        Entry.Kind.MESSAGE -> Surface(
+                                            modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                                            shape = TileShape,
+                                            color = MaterialTheme.colorScheme.surfaceContainerLow,
+                                        ) {
+                                            Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                                Text("@${e.sender}", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                                                SelectionContainer {
+                                                    Markdown(e.text, host.copy)
+                                                }
+                                            }
+                                        }
                                         Entry.Kind.OWNER -> if (rewriting == e.id) {
                                             Rewrite(e.text, onCancel = { rewriting = null }) { rewriting = null; follow = true; agent.rewrite(chat.id, e.id, it) }
                                         } else Asked(e, idle && link == null, onView, onCopy = host.copy, onSelect = { selecting = TurnSlice.singlePrompt(e.text) }) { rewriting = e.id }
@@ -1481,7 +1492,10 @@ private fun ChatHeader(
     LayerTopBar(
         chat.title, gutter, height = 56.dp, leadingIcon = LayerIcons.Back, leadingDescription = "Back", onLeadingClick = onBack,
         trailing = {
-            ChatReviewActions(host, chat, plans, onView, onOpenJob, onBack, onOpenBoard.takeIf { summary.members.isNotEmpty() })
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                BoardHeaderBadge(summary, onOpenBoard)
+                ChatReviewActions(host, chat, plans, onView, onOpenJob, onBack, onOpenBoard.takeIf { summary.members.isNotEmpty() })
+            }
         },
     )
 }

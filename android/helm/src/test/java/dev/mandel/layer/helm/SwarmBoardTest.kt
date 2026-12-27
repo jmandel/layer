@@ -129,7 +129,7 @@ class SwarmBoardTest : World {
         swarm.postBoard(root, "reader", "@reader")
         assertTrue(agents.waitBoard("reader", seq).getBoolean("parked"))
         assertEquals(MemberState.Waiting, member("reader").state)
-        assertTrue(agents.waitBoard(root, group.value.lastSeq).getBoolean("parked"))
+        assertTrue(runCatching { agents.waitBoard(root, group.value.lastSeq) }.isFailure)
     }
 
     @Test fun recoveryAdmitsOnlyOverflow() = runBlocking {

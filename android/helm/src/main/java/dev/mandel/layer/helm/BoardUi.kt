@@ -26,6 +26,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import dev.mandel.layer.design.LayerIcons
 import dev.mandel.layer.design.LayerTopBar
+import dev.mandel.layer.design.PillShape
 import dev.mandel.layer.design.TileShape
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -68,22 +69,51 @@ private fun StopAll(agent: Agent, rootId: String) {
 }
 
 @Composable
-internal fun AgentCard(agent: Agent, rootId: String, summary: GroupSummary, latestMessage: AgentMessage?, onOpenBoard: () -> Unit) {
-    val usage by remember(rootId) { agent.boardUsageFlow(rootId) }.collectAsState(BoardUsage())
-    Surface(onClick = onOpenBoard, modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
-        shape = TileShape, color = MaterialTheme.colorScheme.surfaceContainer) {
-        Column(Modifier.padding(horizontal = 12.dp, vertical = 6.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f)) {
-                    Text("Board ›", color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.titleSmall)
-                    Text(summary.counts(), style = MaterialTheme.typography.labelMedium)
-                }
-                if (summary.active) StopAll(agent, rootId)
-            }
-            latestMessage?.let { Text(it.preview(), maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium) }
-            val count = summary.lastSeq
-            Text("$count ${if (count == 1) "message" else "messages"} · ${usage.label}",
-                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+internal fun BoardHeaderBadge(summary: GroupSummary, onOpenBoard: () -> Unit) {
+    if (summary.members.isEmpty()) return
+    val activeCount = summary.members.count { it.state.active }
+    val active = activeCount > 0
+    val scheme = MaterialTheme.colorScheme
+    Surface(
+        onClick = onOpenBoard,
+        shape = PillShape,
+        color = if (active) scheme.primaryContainer else scheme.surfaceContainerHigh,
+    ) {
+        Text(
+            text = if (active) "◉ $activeCount" else "Board · ${summary.members.size}",
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+            style = MaterialTheme.typography.labelMedium,
+            color = if (active) scheme.onPrimaryContainer else scheme.onSurfaceVariant,
+            maxLines = 1,
+        )
+    }
+}
+
+@Composable
+internal fun BoardStrip(summary: GroupSummary, onOpenBoard: () -> Unit) {
+    val activeSummary = summary.counts(activeOnly = true).ifEmpty { return }
+    val posts = summary.lastSeq
+    val tail = if (posts > 0) " · $posts ${if (posts == 1) "post" else "posts"}" else ""
+    Surface(
+        onClick = onOpenBoard,
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 3.dp),
+        shape = TileShape,
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+    ) {
+        Row(
+            Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                "◉ $activeSummary$tail",
+                Modifier.weight(1f),
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.primary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text("Board ›", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
         }
     }
 }
@@ -323,9 +353,8 @@ internal fun LiveActivity(
     Column(bounds) {
         watch?.let { WatchCard(agent, it) }
         waits.forEach { plan -> key(plan.id) { Box(Modifier.padding(horizontal = 16.dp)) { WaitCard(plan) } } }
-        if (group != null && members.isNotEmpty() && (group.active || watch == null && waits.isEmpty())) {
-            val messages by boardState(chatId, emptyList<AgentMessage>(), agent::observeBoard)
-            AgentCard(agent, chatId, group, messages.lastOrNull(), onOpenBoard)
+        if (group != null && group.active) {
+            BoardStrip(group, onOpenBoard)
         }
     }
 }

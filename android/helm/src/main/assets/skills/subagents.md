@@ -42,6 +42,6 @@ print(page.messages)
 if (!page.hasMore) board.wait({since:page.nextSeq, mentionsOnly:true})
 ```
 
-Read subsequent pages with since set to nextSeq. Use board.read({seqs:[1,3]}) to revisit specific posts. Call wait last. It returns immediately if a matching post already arrived. Set mentionsOnly:false for any new post by someone else. Avoid polling.
+Read subsequent pages with since set to nextSeq. Use board.read({seqs:[1,3]}) to revisit specific posts. Only swarm workers call board.wait(); call it last (it returns immediately if a matching post already arrived; set mentionsOnly:false for any new post by someone else). As coordinator, NEVER call board.wait() or poll — reply to the owner and finish your turn normally so the chat stays live while workers run; worker posts addressing @parent or @all wake you automatically.
 
 Use swarm.inspect("check-1") for details. swarm.model("check","auto") changes idle shards while retaining history. Target one name or "all" as needed. swarm.kill("check-1") is permanent. swarm.stopAll() and agents.stopAll() stop the entire group including the coordinator.
