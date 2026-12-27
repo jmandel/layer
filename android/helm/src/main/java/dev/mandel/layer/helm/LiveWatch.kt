@@ -12,10 +12,10 @@ internal data class LiveTriggers(
         .put("notification", notification?.json()).put("everySeconds", everySeconds)
 }
 
-internal data class LiveWatchSpec(val purpose: String, val on: LiveTriggers, val code: String, val seconds: Int) {
+internal data class LiveWatchSpec(val purpose: String, val on: LiveTriggers, val code: String, val seconds: Int, val initialState: String = "{}") {
     companion object {
         fun parse(args: JSONObject, resolve: (String) -> String = { it }): LiveWatchSpec {
-            args.only("purpose", "on", "code", "timeoutSeconds")
+            args.only("purpose", "on", "code", "timeoutSeconds", "state")
             val purpose = args.opt("purpose") as? String
             val code = args.opt("code") as? String
             require(!purpose.isNullOrBlank() && purpose.length <= 160) { "Provide a purpose of 1–160 characters" }
@@ -28,7 +28,11 @@ internal data class LiveWatchSpec(val purpose: String, val on: LiveTriggers, val
             val interval = if (on.has("everySeconds")) on.integer("everySeconds", 15..60) else null
             val seconds = if (args.has("timeoutSeconds")) args.integer("timeoutSeconds", 5..600) else 300
             require(interval == null || seconds > interval) { "timeoutSeconds must exceed everySeconds" }
-            return LiveWatchSpec(purpose.trim(), LiveTriggers(on.has("screen"), notification, interval), code, seconds)
+            val state = if (args.has("state")) requireNotNull(args.optJSONObject("state")) {
+                "Watch state must be a plain JSON object"
+            }.toString() else "{}"
+            require(state.toByteArray().size <= 65536) { "Watch state exceeds 64 KiB" }
+            return LiveWatchSpec(purpose.trim(), LiveTriggers(on.has("screen"), notification, interval), code, seconds, state)
         }
 
         private fun JSONObject.integer(key: String, range: IntRange): Int {

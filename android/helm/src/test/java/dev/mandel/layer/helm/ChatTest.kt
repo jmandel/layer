@@ -7,9 +7,62 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ChatTest {
+    @Test fun watchAndScheduleDocumentationCoversAdvertisedMethods() {
+        fun guide(name: String, limit: Int) = java.io.File("src/main/assets/skills/$name.md").also {
+            assertTrue(name, it.length() in 1L..limit.toLong())
+        }.readText()
+        val live = guide("live-watches", 4096)
+        val jobs = guide("scheduled-jobs", 6144)
+        val caps = Tools.capabilities(emptySet(), true, Linux.State.READY).getJSONArray("tools")
+        val methods = (0 until caps.length()).map { caps.getString(it) }
+            .filter { it.startsWith("schedule.") || it.startsWith("live.") } + "ui.wait"
+        for (method in methods) {
+            val doc = if (method.startsWith("live.")) live else jobs
+            assertTrue(method, Regex(Regex.escape(method) + """\([^)]*\)""").containsMatchIn(doc))
+        }
+        for (description in listOf(Tools.offered(emptySet()), Tools.localOffered(emptySet())).map { it.single().description }) {
+            for (method in listOf("ui.wait", "live.watch", "schedule.wait", "schedule.add"))
+                assertTrue(method, "$method(" in description)
+            for (alias in listOf("schedule.watch", "schedule.waitForNotification"))
+                assertFalse(alias in description || alias in jobs || alias in methods)
+        }
+        assertEquals(4, live.split("print(live.watch(").size - 1)
+        assertEquals(3, jobs.split("print(schedule.wait(").size - 1)
+    }
+
+    @Test fun guideExamplesPassTheRealWatchAndWaitParsers() = kotlinx.coroutines.runBlocking {
+        val watches = mutableListOf<LiveWatchSpec>()
+        val jobs = mutableListOf<JobSpec>()
+        val js = JsSession({ java.io.File("src/main/assets/prelude.js").readText() }) { op, args ->
+            when (op) {
+                "http" -> """{"version":"original"}"""
+                "liveWatch" -> { watches += LiveWatchSpec.parse(args); "{}" }
+                "schedule" -> {
+                    jobs += if (args.getString("action") == "wait")
+                        JobSpec.wait("chat", args, ModelChoice(), emptySet(), 1)
+                    else JobSpec.parse(args.getJSONObject("spec"))
+                    "{}"
+                }
+                else -> error(op)
+            }
+        }
+        try {
+            for (name in listOf("live-watches", "scheduled-jobs")) {
+                val doc = java.io.File("src/main/assets/skills/$name.md").readText().substringBefore("## Named wakeup phases")
+                for (example in Regex("""```js\n([\s\S]*?)\n```""").findAll(doc)) {
+                    val output = js.run(example.groupValues[1], 3000) {}
+                    assertFalse(output, js.failed)
+                }
+            }
+            assertEquals(4, watches.size)
+            assertEquals("original", JSONObject(watches[1].initialState).getString("version"))
+            assertEquals(listOf(JobKind.TIMER, JobKind.WATCH, JobKind.NOTIFICATION_WAIT, JobKind.ROUTINE), jobs.map { it.kind })
+        } finally { js.close() }
+    }
+
     @Test fun phasedGuideAndTrialExamplesUseActualBridge() = kotlinx.coroutines.runBlocking {
         val guide = java.io.File("src/main/assets/skills/scheduled-jobs.md").readText()
-        val section = guide.substringAfter("## Named wakeup phases").substringBefore("### 3.")
+        val section = guide.substringAfter("## Named wakeup phases").substringBefore("## Management")
         val program = Regex("```js\\n([\\s\\S]*?)\\n```").findAll(section).joinToString("\n") { it.groupValues[1] }
         val calls = mutableListOf<JSONObject>()
         val js = JsSession({ java.io.File("src/main/assets/prelude.js").readText() }) { _, args ->
@@ -43,7 +96,7 @@ class ChatTest {
                 val off = if (phone) emptySet() else setOf(Tools.Group.PHONE)
                 return (if (local) Tools.localOffered(off, interactive) else Tools.offered(off, interactive)).single().description
             }
-            for (part in listOf("live.watch({purpose,on,code,timeoutSeconds?})", "event.kind", "state", "everySeconds"))
+            for (part in listOf("live.watch({purpose,on,state?,code,timeoutSeconds?})", "event.kind", "state", "everySeconds"))
                 assertTrue(part, part in description(false, true))
             for (api in listOf("live.watch", "live.status", "live.stop", "ui.snapshot")) {
                 assertTrue(api in description(true, true))

@@ -104,7 +104,8 @@ internal class TrialState private constructor(
 
     fun preview(out: JSONObject, resolved: Boolean = trigger.state == TriggerState.Resolved,
         requested: String? = trigger.requestedPhase, done: Boolean = trigger.wouldFinish,
-        failed: Boolean = trigger.state == TriggerState.Failed): JSONObject {
+        failed: Boolean = trigger.state == TriggerState.Failed,
+        at: Long = now()): JSONObject {
         val next = if (resolved) plan.successor(requested, done)
             else plan.activePhase.takeIf { failed && plan.failures < 2 }
         return out.put("phase", plan.activePhase ?: JSONObject.NULL)
@@ -112,7 +113,7 @@ internal class TrialState private constructor(
             .put("nextPhase", next ?: JSONObject.NULL)
             .put("wouldRearm", next != null)
             .put("wouldFinish", resolved && done)
-            .put("nextWakeup", next?.let { plan.spec.phase(it).json() } ?: JSONObject.NULL)
+            .put("nextWakeup", next?.let { plan.nextWakeup(it, plan.phaseDue(it, at)) } ?: JSONObject.NULL)
     }
 
     private val _notices = ArrayList<TrialNotice>()

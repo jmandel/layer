@@ -14,7 +14,7 @@ internal class LiveWatchRuntime(
     private val fetch: suspend (String) -> JSONObject = WatchProbe::get,
     private val evaluate: suspend (JSONObject, suspend (JSONObject) -> Any) -> JSONObject,
 ) {
-    private var state = "{}"
+    private var state = spec.initialState
     private var privateData = spec.on.screen || spec.on.notification != null
     private var web = false
 

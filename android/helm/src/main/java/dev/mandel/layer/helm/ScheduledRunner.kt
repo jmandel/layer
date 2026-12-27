@@ -30,6 +30,8 @@ internal class RunEffects {
     }
 }
 
+internal const val WAIT_TIMEOUT = "wait-timeout"
+
 internal data class Execution(
     val spec: JobSpec,
     val claimId: String = newId(),
@@ -110,7 +112,7 @@ internal fun checkScheduling(action: String, scheduled: JobSpec?, guest: Boolean
         "waitForNotification" ->
             if (scheduled != null) {
                 check(scheduled.waitHop < MAX_WAIT_HOPS)
-                check(action == scheduled.waitAction)
+                check(action == "wait" || action == scheduled.waitAction)
             }
         "add",
         "pause",
@@ -259,7 +261,12 @@ internal class ScheduledRunner(
 
     private suspend fun execute(run: Execution): Outcome {
         val spec = run.spec
-        if (spec.waitHop > 0) return chat(run, checkNotNull(spec.prompt))
+        if (spec.waitHop > 0) {
+            val prompt = checkNotNull(spec.prompt)
+            return chat(run, if (run.slot == WAIT_TIMEOUT)
+                "Wait timed out. The condition was not confirmed by the deadline. Original request\n$prompt"
+            else prompt)
+        }
         run.reply?.let {
             val reply = chat(run, it.text)
             return reply.copy(notice = run.effects.notice ?: reply.notice)

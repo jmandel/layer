@@ -300,7 +300,7 @@ class JobStoreTest {
             reopen()
         }
         android.database.sqlite.SQLiteDatabase.openOrCreateDatabase(file, null).use {
-            assertEquals(5, it.version)
+            assertEquals(6, it.version)
             assertEquals(1L, it.count("select count(*) from quarantine"))
         }
     }
@@ -417,12 +417,12 @@ class JobStoreTest {
                 assertEquals(p.id, store.snapshot().issues.single().id)
             }
         }
-        android.database.sqlite.SQLiteDatabase.openOrCreateDatabase(file, null).use { it.version = 6 }
+        android.database.sqlite.SQLiteDatabase.openOrCreateDatabase(file, null).use { it.version = 7 }
         assertTrue(runCatching { JobStore(file) }.isFailure)
         android.database.sqlite.SQLiteDatabase.openOrCreateDatabase(file, null).use {
-            assertEquals(6, it.version)
+            assertEquals(7, it.version)
             assertEquals(1L, it.count("select count(*) from jobs"))
-            it.version = 5
+            it.version = 6
         }
         db = JobStore(file)
     }
@@ -652,6 +652,77 @@ class JobStoreTest {
 
     private fun phased() = db.change(db.propose("origin", "add", null, phasedSpec(), t), t)!!
 
+    @Test fun shortTimeoutBudgetSurvivesReentryAlternationAndRestart() {
+        for (alternate in listOf(false, true)) {
+            val raw = JSONObject(phasedSpec().json)
+            raw.getJSONObject("phases").getJSONObject("check").put("afterSeconds", 30)
+            var p = db.change(db.propose("origin", "add", null, JobSpec.parse(raw), t), t)!!
+            for (offset in listOf(30L, 60L, 930L, 960L, 1830L)) {
+                reopen()
+                assertEquals(p, db.get(p.id))
+                assertEquals(t.now + offset * 1000, p.timeoutAt)
+                assertEquals(p.next, p.alarmDue)
+                assertEquals(t.elapsed + offset * 1000, p.elapsed)
+                val now = t.copy(now = p.next, elapsed = p.elapsed)
+                assertNull(db.claim(p.id, p.revision, p.next, now.copy(now = p.next - 1), armGeneration = p.armGeneration))
+                val c = db.claim(p.id, p.revision, p.next, now, armGeneration = p.armGeneration)!!
+                val run = Execution(p.spec, c.id, p.id, p.revision, lease = c.lease,
+                    activePhase = p.activePhase, armGeneration = p.armGeneration)
+                db.transition(run, TriggerAction.Triage)
+                val phase = if (!alternate) null else if (p.activePhase == "check") "waiting" else "check"
+                db.transition(run, TriggerAction.ScriptResolve, "{}", requestedPhase = phase)
+                p = db.complete(c.id, Outcome(ResultKind.Success, ""), now)!!.first
+            }
+        }
+    }
+
+    @Test fun versionFivePreservesArmedPhaseAndStartsWithEmptyBudget() {
+        val p = phased()
+        db.close()
+        android.database.sqlite.SQLiteDatabase.openOrCreateDatabase(file, null).use {
+            assertEquals(6, it.version)
+            it.execSQL("ALTER TABLE jobs DROP COLUMN previousShortWake")
+            it.execSQL("ALTER TABLE jobs DROP COLUMN lastShortWake")
+            it.version = 5
+        }
+        db = JobStore(file)
+        assertEquals(p, db.get(p.id))
+        checkVersionSix()
+    }
+
+    private fun checkVersionSix() {
+        android.database.sqlite.SQLiteDatabase.openOrCreateDatabase(file, null).use { assertEquals(6, it.version) }
+    }
+
+    @Test fun conditionalTimeoutResumesOnceOrLeavesAttentionOnAdmissionFailure() = runBlocking {
+        for (key in listOf("http", "notification")) for (gone in listOf(false, true)) {
+            val condition = if (key == "http") JSONObject("""{"url":"https://example.org","everySeconds":60,"check":"return false"}""")
+                else JSONObject().put("app", "org.example.app")
+            val args = JSONObject().put(key, condition).put("until", t.now + 90000).put("prompt", "Check progress")
+            val spec = JobSpec.wait("origin", args, ModelChoice(), emptySet(), 1, t.now)
+            val proposal = db.proposeWait("origin", spec.waitAction, spec, t)
+            val p = db.replaceWait("origin", spec, t, proposal, epoch = 1L) {}.second
+            if (key == "http") db.tick(p, null, p.deadline)
+            val issues = db.snapshot().issues.size
+            val task = claim(p, p.deadline)!!
+            assertNull(claim(p, p.deadline))
+            assertFalse(db.get(p.id)!!.pendingWake)
+            assertEquals("timeout", JSONObject(task.input!!).getString("kind"))
+            val run = Execution(spec, task.id, p.id, p.revision, slot = task.slot, input = task.input, fence = task.fence)
+            val runner = ScheduledRunner({ _, _ -> error("script") }, { execution, message ->
+                assertEquals("origin", execution.targetChatId)
+                assertTrue("timed out" in message && "Check progress" in message)
+                if (gone) Outcome(ResultKind.Stopped, "Chat gone") else {
+                    db.admit(execution, "origin")
+                    Outcome(ResultKind.Success, "")
+                }
+            })
+            db.finish(task.id, runner.run(run, 3000))
+            assertEquals(issues + (if (gone) 1 else 0), db.snapshot().issues.size)
+            assertNull(claim(p, p.deadline))
+        }
+    }
+
     @Test fun phasedInstallReservesOnceAndRejectsStaleApprovals() {
         val request = db.propose("origin", "add", null, phasedSpec(), t)
         var reserved = 0L
@@ -724,7 +795,7 @@ class JobStoreTest {
         android.database.sqlite.SQLiteDatabase.openOrCreateDatabase(file, null).use { sql ->
             sql.execSQL("DROP INDEX run_arm")
             for (table in listOf("jobs", "runs", "triggers", "inbox", "seen")) sql.execSQL("ALTER TABLE $table DROP COLUMN armGeneration")
-            for (column in listOf("activePhase", "timeoutAt", "armState", "phaseEpochs", "phaseTriggerId"))
+            for (column in listOf("activePhase", "timeoutAt", "armState", "phaseEpochs", "phaseTriggerId", "previousShortWake", "lastShortWake"))
                 sql.execSQL("ALTER TABLE jobs DROP COLUMN $column")
             for (table in listOf("runs", "triggers")) sql.execSQL("ALTER TABLE $table DROP COLUMN phase")
             sql.execSQL("ALTER TABLE proposals DROP COLUMN expectedGeneration")
@@ -734,6 +805,7 @@ class JobStoreTest {
             sql.version = 4
         }
         db = JobStore(file)
+        checkVersionSix()
         assertEquals(proposal.token, db.pendingProposals().single().token)
         assertEquals(0L, db.get(p.id)!!.armGeneration)
         assertTrue(db.timeline(task.id).last().finishRoutine)

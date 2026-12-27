@@ -52,16 +52,29 @@ internal data class Plan(
     val armState: ArmState = ArmState.Legacy,
     val phaseEpochs: Map<String, Long> = emptyMap(),
     val phaseTriggerId: String? = null,
+    val previousShortWake: Long? = null,
+    val lastShortWake: Long? = null,
 ) {
     val phaseSpec get() = activePhase?.let(spec::phase)
     val wakeable get() = active && (!spec.phased || armState == ArmState.Armed)
     val alarmDue get() = if (spec.phased) timeoutAt else next.takeIf { requiresExactAlarm }
     val alarmUri get() = "helm-job://$id/$revision/" + (if (spec.phased) "$armGeneration/" else "") + next
 
+    // Charge actual timeout claims only. Notifications, manual checks and missed slots cost nothing.
+    fun phaseDue(name: String, now: Long): Long? {
+        val seconds = spec.phase(name).afterSeconds ?: return null
+        val requested = Math.addExact(now, seconds * 1000)
+        return if (seconds < 900 && previousShortWake != null)
+            maxOf(requested, Math.addExact(previousShortWake, 900_000L))
+        else requested
+    }
+
+    fun nextWakeup(name: String, due: Long?) = spec.phase(name).json().put("due", due)
+
     fun armPhase(name: String, generation: Long, clock: ClockReading): Plan {
         val phase = spec.phase(name)
-        val delay = phase.afterSeconds?.let { Math.multiplyExact(it, 1000L) }
-        val due = delay?.let { Math.addExact(clock.now, it) }
+        val due = phaseDue(name, clock.now)
+        val delay = due?.minus(clock.now)
         return copy(activePhase = name, armGeneration = generation, state = JobState.Active, armState = ArmState.Armed,
             timeoutAt = due, next = due ?: 0, elapsed = delay?.let { Math.addExact(clock.elapsed, it) } ?: 0,
             boot = clock.boot, zone = clock.zone.id, phaseTriggerId = null, epoch = phase.notification?.let { phaseEpochs[it.packageName] })
@@ -72,6 +85,16 @@ internal data class Plan(
 
     val requiresExactAlarm
         get() = spec.requiresExactAlarm
+
+    val conditionalWait get() = spec.kind == JobKind.WATCH || spec.kind == JobKind.NOTIFICATION_WAIT
+    // A conditional successor becomes eligible when its parent finishes. Once claimed,
+    // the runner owns admission and completion, including a busy or missing chat.
+    val pendingWake get() = spec.waitHop > 0 && (!conditionalWait || parentRun == null) &&
+        (active || state == JobState.Ready ||
+        state == JobState.Admitting && !conditionalWait)
+
+    fun timeoutDue(at: Long) = conditionalWait && (active || state == JobState.Ready) &&
+        parentRun == null && at >= spec.until!!
 
     val deadline
         get() =
@@ -113,7 +136,11 @@ internal data class Plan(
         val wall = spec.time as? Schedule.Wall
         if (elapsed > 0 && clock.boot == boot) {
             val due = clock.now + (elapsed - clock.elapsed)
-            return if (kotlin.math.abs(next - due) > 1000) copy(next = due, timeoutAt = timeoutAt?.let { due }) else this
+            val shift = due - next
+            if (kotlin.math.abs(shift) <= 1000) return this
+            // Keep the same elapsed spacing when the owner changes the wall clock.
+            return copy(next = due, timeoutAt = timeoutAt?.let { due },
+                previousShortWake = previousShortWake?.plus(shift), lastShortWake = lastShortWake?.plus(shift))
         }
         if (wall == null) return this
         if (zone != clock.zone.id || clock.now < next) {
@@ -177,12 +204,12 @@ internal data class JobList(
 internal class JobStore(file: File, private val now: () -> Long = System::currentTimeMillis) : AutoCloseable {
     private val db = SQLiteDatabase.openOrCreateDatabase(file, null)
     private val columns =
-        "id,source,spec,revision,state,due,elapsed,boot,consumed,failures,zone,sharedChat,reason,parentRun,epoch,matches,suppressed,kind,untilMs,activePhase,armGeneration,timeoutAt,armState,phaseEpochs,phaseTriggerId"
+        "id,source,spec,revision,state,due,elapsed,boot,consumed,failures,zone,sharedChat,reason,parentRun,epoch,matches,suppressed,kind,untilMs,activePhase,armGeneration,timeoutAt,armState,phaseEpochs,phaseTriggerId,previousShortWake,lastShortWake"
 
     init {
         db.enableWriteAheadLogging()
         try {
-            check(db.version in 0..5) { "Unsupported schedule database" }
+            check(db.version in 0..6) { "Unsupported schedule database" }
             transaction { upgrade() }
         } catch (e: Throwable) {
             db.close()
@@ -236,6 +263,10 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
             db.execSQL("CREATE TABLE IF NOT EXISTS quarantine(origin TEXT,id TEXT,raw TEXT,PRIMARY KEY(origin,id))")
             db.execSQL("CREATE TABLE IF NOT EXISTS attention(id TEXT PRIMARY KEY,source TEXT,reason TEXT,at INTEGER)")
             db.execSQL("CREATE TABLE IF NOT EXISTS watch_values(chain TEXT,k TEXT,value TEXT,PRIMARY KEY(chain,k))")
+        }
+        if (db.version < 6) {
+            add("jobs", "previousShortWake INTEGER")
+            add("jobs", "lastShortWake INTEGER")
         }
         val generation = "armGeneration INTEGER NOT NULL DEFAULT 0"
         if (db.version < 5) {
@@ -304,7 +335,7 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
         // Rebuild desired identities and retain any interrupted installation for cancellation.
         db.execSQL("UPDATE alarm_registrations SET desired=0")
         rows("SELECT $columns FROM jobs WHERE timeoutAt IS NOT NULL") { plan() }.forEach { journal(it, true) }
-        db.version = 5
+        db.version = 6
     }
 
     /** Do not let one unreadable envelope disable repair of every other alarm. */
@@ -441,11 +472,12 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
             ArmState.valueOf(getString(22)), getString(23)?.let { raw ->
                 val epochs = JSONObject(raw)
                 epochs.keys().asSequence().associateWith { epochs.getLong(it) }
-            }.orEmpty(), getString(24))
+            }.orEmpty(), getString(24),
+            if (isNull(25)) null else getLong(25), if (isNull(26)) null else getLong(26))
 
     private fun save(p: Plan) {
         db.execSQL(
-            "INSERT OR REPLACE INTO jobs($columns) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "INSERT OR REPLACE INTO jobs($columns) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             arrayOf<Any?>(
                 p.id,
                 p.source,
@@ -466,7 +498,7 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
                 p.suppressed,
                 p.spec.kind.name,
                 p.spec.until, p.activePhase, p.armGeneration, p.timeoutAt, p.armState.name,
-                if (p.spec.phased) JSONObject(p.phaseEpochs).toString() else null, p.phaseTriggerId))
+                if (p.spec.phased) JSONObject(p.phaseEpochs).toString() else null, p.phaseTriggerId, p.previousShortWake, p.lastShortWake))
         if (p.spec.phased) {
             db.execSQL("UPDATE alarm_registrations SET desired=0 WHERE job=?", arrayOf(p.id))
             journal(p, true)
@@ -888,7 +920,7 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
     }
 
     fun expire(p: Plan, at: Long): Boolean = transaction {
-        if (get(p.id) != p || p.deadline > at || p.state == JobState.Finished) return@transaction false
+        if (get(p.id) != p || p.deadline > at || p.state == JobState.Finished || p.timeoutDue(at)) return@transaction false
         attention(p.id, p.source, "Wait expired")
         delete(p.id)
         sweepWatches()
@@ -1002,7 +1034,8 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
         return when (request.action) {
             "add" -> {
                 check(!running(p.id)) { "Stop the running job first" }
-                val edited = p.copy(revision = rev, sharedChat = null, consumed = old?.consumed ?: Long.MIN_VALUE)
+                val edited = p.copy(revision = rev, sharedChat = null, consumed = old?.consumed ?: Long.MIN_VALUE,
+                    previousShortWake = old?.previousShortWake, lastShortWake = old?.lastShortWake)
                 if (p.spec.phased) edited.armPhase(p.spec.initialPhase!!, newGeneration(), clock) else edited.armed(clock)
             }
             "pause" -> {
@@ -1062,7 +1095,10 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
             arrayOf<Any?>(run, p.id, slot, at, p.revision, p.spec.name, p.activePhase, p.armGeneration))
         val claim = createTrigger(Claim(run, p, at, slot, data.toString(), fence(p.source)))
         retire(p.id)
-        save(p.copy(armState = ArmState.Claimed, timeoutAt = null, next = 0, elapsed = 0, phaseTriggerId = run))
+        val charged = if (kind == WakeKind.Timeout && p.phaseSpec!!.afterSeconds!! < 900)
+            p.copy(previousShortWake = p.lastShortWake, lastShortWake = at)
+        else p
+        save(charged.copy(armState = ArmState.Claimed, timeoutAt = null, next = 0, elapsed = 0, phaseTriggerId = run))
         return claim
     }
 
@@ -1092,16 +1128,19 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
         if (p.armGeneration != armGeneration) return@transaction null
         if (p.spec.phased) return@transaction claimPhase(p, due, clock,
             if (manual) WakeKind.Manual else wake ?: if (p.timeoutAt == due && clock.now >= due) WakeKind.Timeout else WakeKind.Notification)
-        if (!manual && ((!p.active && p.state != JobState.Ready) || due != p.next || p.next > clock.now)) return@transaction null
+        val timeout = !manual && p.timeoutDue(clock.now)
+        if (!manual && ((!p.active && p.state != JobState.Ready) || due != p.next || !timeout && p.next > clock.now)) return@transaction null
         if (!manual && p.notification != null && p.spec.waitHop == 0) return@transaction notificationClaim(p, clock.now)
         val busy = running(id)
         if (manual && busy) return@transaction null
-        if (p.parentRun != null ||
-            p.spec.kind == JobKind.WATCH && p.state != JobState.Ready ||
-            (p.spec.time == null && !manual && p.state != JobState.Ready))
+        if (p.parentRun != null || (!timeout && p.spec.time == null && !manual && p.state != JobState.Ready))
             return@transaction null
         val schedule = p.spec.time
-        val slot = if (manual && schedule !is Schedule.Once) "manual-${newId()}" else p.slot(clock)
+        val slot = when {
+            timeout -> WAIT_TIMEOUT
+            manual && schedule !is Schedule.Once -> "manual-${newId()}"
+            else -> p.slot(clock)
+        }
         if (rows("SELECT 1 FROM runs WHERE job=? AND slot=?", id, slot) { true }.isNotEmpty()) return@transaction null
         if (p.spec.waitHop > 0) db.delete("proposals", "expectedWait=?", arrayOf(p.id))
         val next =
@@ -1122,13 +1161,14 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
         save(next)
         val late = !manual && p.requiresExactAlarm && clock.now - due >= p.spec.lateMs
         val input =
-            if (manual && p.notification != null) batchInput(emptyList(), 0, true)
+            if (timeout) JSONObject().put("kind", "timeout").put("until", p.spec.until).toString()
+            else if (manual && p.notification != null) batchInput(emptyList(), 0, true)
             else rows("SELECT data FROM inbox WHERE job=?", id) { getString(0) }.firstOrNull()
         val claim = Claim(newId(), p, clock.now, slot, input, fence(p.source))
         val reason =
             when {
                 busy -> "A previous run was still working"
-                late || clock.now >= p.deadline -> "Missed by ${(clock.now - due) / 1000} s"
+                late || !timeout && clock.now >= p.deadline -> "Missed by ${(clock.now - due) / 1000} s"
                 else -> ""
             }
         db.execSQL(
@@ -1397,7 +1437,10 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
             if (outcome.kind == ResultKind.Success) db.execSQL("UPDATE jobs SET parentRun=NULL WHERE parentRun=?", arrayOf(id))
             else {
                 rows("SELECT id FROM jobs WHERE parentRun=?", id) { getString(0) }.forEach(::delete)
-                attention(job, p.source, outcome.text.take(500))
+                // Once admitted, the timeout message itself is already in the chat.
+                val deliveredTimeout = p.state == JobState.Finished && p.conditionalWait &&
+                    db.count("SELECT count(*) FROM runs WHERE id=? AND slot=?", id, WAIT_TIMEOUT) == 1L
+                if (!deliveredTimeout) attention(job, p.source, outcome.text.take(500))
             }
             delete(job)
             sweepWatches()
@@ -1703,8 +1746,10 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
     fun tick(p: Plan, result: JSONObject?, at: Long) = transaction {
         if (get(p.id) != p || !p.active || at < p.next) return@transaction
         val period = p.spec.everySeconds!! * 1000
-        if (at >= p.deadline || result == null && p.failures >= 2) {
-            attention(p.id, p.source, if (at >= p.deadline) "Wait expired" else "Watch failed three times")
+        // A probe crossing until leaves the wait for the dispatcher to claim as a timeout.
+        if (at >= p.deadline) return@transaction
+        if (result == null && p.failures >= 2) {
+            attention(p.id, p.source, "Watch failed three times")
             delete(p.id)
             sweepWatches()
             return@transaction

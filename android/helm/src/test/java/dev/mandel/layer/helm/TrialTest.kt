@@ -253,6 +253,12 @@ class TrialTest {
             assertTrue(runCatching { seed("unknown", emptyMap()) }.isFailure)
             assertTrue(runCatching { seed(null, mapOf("x" to "x".repeat(131073))) }.isFailure)
             seed(null, emptyMap()).use { assertEquals("waiting", it.plan.activePhase) }
+            TrialState.create(p.copy(previousShortWake = 1000, lastShortWake = 31000), "budget",
+                store.workspace(p.id), emptyList(), emptyList(), now = { 31000L }).use {
+                val next = it.preview(JSONObject(), resolved = true).getJSONObject("nextWakeup")
+                assertEquals(901000L, next.getLong("due"))
+                assertEquals(30, next.getInt("afterSeconds"))
+            }
             val state = seed("check", mapOf("old" to "null", "attempts" to "3"))
             fun read(k: String) = state.scratch(JSONObject().put("action", "get").put("key", k))
             assertEquals("null", read("old"))

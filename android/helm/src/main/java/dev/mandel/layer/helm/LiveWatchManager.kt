@@ -191,6 +191,7 @@ internal class LiveWatchManager(
         try {
             previous?.join()
             synchronized(lock) { check(active === watch) }
+            // Initial state stays in the isolated checker, outside the owner-visible view and wake metadata.
             watch.runtime = LiveWatchRuntime(spec, { group, resource -> authorize(watch, group, resource) },
                 { path, stat, tail -> requireNotNull(linux).observe(id, path, stat, tail) },
                 { JSONObject(notifications().recent(it)) }, fetch, probe)

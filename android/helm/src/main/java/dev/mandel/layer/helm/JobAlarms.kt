@@ -487,14 +487,14 @@ internal class JobAlarms(private val app: Context) : LiveNotifications {
         if (action in setOf("wait", "watch", "waitForNotification")) {
             val now = clock()
             val spec = JobSpec.wait(source, args, model, off, (scheduled?.waitHop ?: 0) + 1, now.now, scheduled, action, ::resolve)
-            if (scheduled == null && action != "wait") {
-                val proposed = db.proposeWait(source, action, spec, now)
+            if (scheduled == null && spec.kind != JobKind.TIMER) {
+                val proposed = db.proposeWait(source, spec.waitAction, spec, now)
                 val needsNotificationAccess = spec.trigger is Trigger.Notification &&
                     runCatching { consumer.checkAccess(proposed.plan.copy(epoch = null)) }.isFailure
                 if (needsNotificationAccess) return pending(proposed)
                 approve(proposed)
                 val armed = db.get(proposed.plan.id) ?: proposed.plan
-                RunService.scheduled(app, armed, action)
+                RunService.scheduled(app, armed, spec.waitAction)
                 return JSONObject()
                     .put("id", armed.id)
                     .put("state", "Waiting")
@@ -687,7 +687,7 @@ internal class JobAlarms(private val app: Context) : LiveNotifications {
         if (p != null && p.spec.phased) {
             val name = p.activePhase ?: p.spec.initialPhase!!
             put("phase", name)
-            put("nextWakeup", if (p.wakeable || p.armGeneration == 0L) p.spec.phase(name).json() else JSONObject.NULL)
+            put("nextWakeup", if (p.wakeable || p.armGeneration == 0L) p.nextWakeup(name, p.timeoutAt) else JSONObject.NULL)
         }
     }
 
@@ -1032,7 +1032,7 @@ internal class JobAlarms(private val app: Context) : LiveNotifications {
                     task.input,
                     target,
                     task.fence,
-                    p.deadline,
+                    if (task.slot == WAIT_TIMEOUT) Long.MAX_VALUE else p.deadline,
                     background = task.id !in foreground.value,
                     lease = task.lease,
                     reply = task.reply, activePhase = p.activePhase, armGeneration = p.armGeneration, triggerInput = task.triggerInput)
@@ -1163,7 +1163,7 @@ internal class JobAlarms(private val app: Context) : LiveNotifications {
         list.value = db.snapshot()
         val at =
             list.value.plans
-                .filter { it.spec.waitHop > 0 && it.state !in setOf(JobState.Paused, JobState.Finished) }
+                .filter { it.pendingWake }
                 .minOfOrNull {
                     if ((it.spec.everySeconds != null || it.state == JobState.Ready) &&
                         it.parentRun == null &&
@@ -1211,8 +1211,7 @@ internal class JobAlarms(private val app: Context) : LiveNotifications {
                         val batch = db.nextBatch()?.takeIf { it.second <= now.now }
                         batch?.let { db.get(it.first) }
                             ?: db.plans().firstOrNull {
-                                it.spec.waitHop > 0 &&
-                                    it.state !in setOf(JobState.Paused, JobState.Finished) &&
+                                it.pendingWake &&
                                     (now.now >= it.deadline ||
                                         it.parentRun == null &&
                                             (it.spec.everySeconds != null || it.state == JobState.Ready) &&
@@ -1221,6 +1220,10 @@ internal class JobAlarms(private val app: Context) : LiveNotifications {
                                             it.next <= now.now)
                             }
                     } ?: break
+                if (p.timeoutDue(now.now)) {
+                    synchronized(this) { claim(p, now)?.also(::register) }?.let { execute(it) }
+                    continue
+                }
                 if (now.now >= p.deadline) {
                     synchronized(this) {
                         if (db.expire(p, now.now)) {

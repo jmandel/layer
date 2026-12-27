@@ -10,6 +10,32 @@ import org.junit.Test
 class LiveWatchTest {
     private fun options() = JSONObject().put("purpose", "Waiting").put("on", JSONObject().put("screen", true)).put("code", "return false")
 
+    @Test fun initialStateIsAPrivateBoundedJsonSnapshot() = runBlocking {
+        assertEquals("{}", LiveWatchSpec.parse(options()).initialState)
+        for (bad in listOf(JSONObject.NULL, "{}", 1, org.json.JSONArray(), JSONObject().put("x", "é".repeat(32768))))
+            assertTrue(runCatching { LiveWatchSpec.parse(options().put("state", bad)) }.isFailure)
+        val seed = JSONObject("""{"baseline":{"count":12}}""")
+        val spec = LiveWatchSpec.parse(options().put("state", seed)
+            .put("code", "return ++state.baseline.count === 13 ? false : {count:state.baseline.count}"))
+        seed.getJSONObject("baseline").put("count", 0)
+        val runtime = LiveWatchRuntime(spec, { _, _ -> }, { _, _, _ -> error("file") },
+            { error("recent") }, evaluate = WatchProbe::evaluate)
+        assertNull(runtime.check(event("start"), sample))
+        assertEquals(14, JSONObject(runtime.check(event("screen"), sample)!!).getInt("count"))
+    }
+
+    @Test fun bridgeRejectsLossyStateBeforeSerialization() = runBlocking {
+        var calls = 0
+        val js = JsSession({ java.io.File("src/main/assets/prelude.js").readText() }) { _, _ -> calls++; "{}" }
+        try {
+            for (state in listOf("{x:NaN}", "{x:Infinity}", "{x:undefined}", "{x:new Date()}", "{get x(){return 1}}")) {
+                js.run("""live.watch({purpose:"Test", on:{screen:true}, state:$state, code:"return false"})""", 3000) {}
+                assertTrue(state, js.failed)
+            }
+            assertEquals(0, calls)
+        } finally { js.close() }
+    }
+
     @Test fun defaultsAndStrictLimits() {
         assertEquals(300, LiveWatchSpec.parse(options()).seconds)
         for (n in listOf(5, 600)) assertEquals(n, LiveWatchSpec.parse(options().put("timeoutSeconds", n)).seconds)

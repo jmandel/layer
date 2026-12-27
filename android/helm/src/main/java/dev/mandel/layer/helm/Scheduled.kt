@@ -124,6 +124,8 @@ private fun Definition(
     if (spec.phased) {
         var showing by rememberSaveable(spec) { mutableStateOf(preview) }
         DisclosureRow(title = "Phases · starts in ${spec.initialPhase}", expanded = showing, onToggle = { showing = !showing })
+        if (showing && spec.phases.values.any { (it.afterSeconds ?: 900) < 900 })
+            Detail("Delays under 15 minutes share a limit of two timed checks per 15 minutes. The next check includes any delay.")
         if (showing) spec.phases.forEach { (name, phase) ->
             val sources = buildList {
                 phase.notification?.let { add("Notification from ${it.packageName}") }

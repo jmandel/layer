@@ -8,46 +8,22 @@ Working through an app's screens when it isn't going smoothly: links that don't 
 
 ## Waiting for a screen to change
 
-Use `ui.wait(...)` for a brief navigation or loading delay.
-
-For a change that may take minutes, use a Live Watch. It keeps the
-current hidden screen open and resumes this chat when the condition
-matches or the timeout expires. The owner can keep chatting meanwhile.
-
-First inspect the semantic text:
+Use `ui.wait(x, seconds)` for a control needed later in this program.
+For minutes of monitoring, `live.watch` keeps the hidden screen open while the owner chats. Read `guide("live-watches")`.
 
 ```js
-const s = ui.snapshot();
-print(s.lines);
+print(ui.snapshot().lines);
 ```
 
-Choose a condition that distinguishes the desired state from the
-current screen. Then arm the watch:
+Choose a line specific to completion, then end the program after arming.
 
 ```js
-print(live.watch({
-  purpose: "Wait for the task to finish",
-  on: {screen: true},
-  code: `return ui.snapshot().lines.includes("Complete")
-    ? {status: "Complete"}
-    : false`,
-  timeoutSeconds: 300
-}));
+print(live.watch({purpose:"Wait for completion", on:{screen:true},
+  code:'return ui.snapshot().lines.includes("Complete") ? {status:"Complete"} : false'}));
 ```
 
-End the program after arming. Never use a sleep loop, repeated
-ui.see(), screenshots, OCR, or shell polling to monitor the screen.
-
-The code runs in isolation. Read screen text with ui.snapshot(). It cannot read keep.
-Return false to wait, true or a small JSON object to wake.
-
-On wake, read liveWake and verify the current screen before acting.
-A timeout means the condition was not confirmed. Do not claim success.
-
-Use live.status() to inspect the current watch and live.stop() to
-cancel it. Opening another app or taking control ends screen watching.
-
-For longer, recurring, or restart-safe work, read guide("scheduled-jobs").
+On wake, check liveWake and verify the screen. A timeout leaves success unconfirmed.
+For restart-safe work read `guide("scheduled-jobs")`.
 
 ## Working with controls
 

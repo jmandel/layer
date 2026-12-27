@@ -438,7 +438,10 @@ internal class TrialSession(
         val job = currentCoroutineContext()[Job]
         activeJob = job
         try {
-            state.preview(block())
+            val output = block()
+            // Repeated inspections must show the same due time after resolution.
+            val disposition = state.trigger.events.lastOrNull()
+            if (disposition == null) state.preview(output) else state.preview(output, at = disposition.at)
         } finally {
             if (activeJob === job) activeJob = null
             touch()

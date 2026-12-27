@@ -22,6 +22,17 @@ class SkillsTest {
 
     @After fun done() { dir.deleteRecursively() }
 
+    @Test fun liveWatchGuideLoadsAlongsideSchedulingAndApps() {
+        val guides = Skills(dir, {
+            File("src/main/assets/skills").listFiles()!!.filter { it.extension == "md" }
+                .associate { it.nameWithoutExtension to it.readText() }
+        }) { time }
+        for (name in listOf("live-watches", "scheduled-jobs", "using-apps")) {
+            assertTrue(name in guides.index() && name in guides.names())
+            assertTrue("live.watch" in guides.guide(name, false, false))
+        }
+    }
+
     @Test fun guideInfoAndSectionsRespectPrivateMemory() {
         fun info(privateMemory: Boolean) = org.json.JSONObject(skills.guide("web", privateMemory, true))
         val original = info(true).getString("revision")

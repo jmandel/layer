@@ -31,9 +31,9 @@ const _fixtures = opts => {
 const schedule = {
   wait: (seconds, prompt, more = {}) => {
     if (typeof seconds !== "object" && Object.keys(more).some(k => k !== "lateSeconds")) throw new Error("Unknown wait option");
-    const args = typeof seconds === 'object' ? seconds : {seconds, prompt, lateSeconds: more.lateSeconds};
-    if (Object.keys(args).some(k => !["seconds","prompt","lateSeconds"].includes(k))) throw new Error("Unknown wait field");
-    return JSON.parse(_op('schedule', {action: 'wait', seconds: args.seconds, prompt: args.prompt, lateSeconds: args.lateSeconds}));
+    const args = typeof seconds === 'object' ? JSON.parse(_encode(seconds)) : {seconds, prompt, lateSeconds: more.lateSeconds};
+    if (!args || Array.isArray(args) || Object.keys(args).some(k => !['seconds','afterSeconds','lateSeconds','http','notification','until','prompt'].includes(k))) throw Error('Unknown wait field');
+    return JSON.parse(_op('schedule', {...args, action: 'wait'}));
   },
   watch: args => JSON.parse(_op("schedule", {...args, action:"watch"})),
   waitForNotification: args => JSON.parse(_op("schedule", {...args, action:"waitForNotification"})),
@@ -296,7 +296,7 @@ const routine = (() => {
 
 const live = Object.freeze({
   watch: spec => {
-    if (!spec || typeof spec !== 'object' || Array.isArray(spec)) throw Error('Use live.watch({purpose,on,code,timeoutSeconds?})');
+    if (!spec || typeof spec !== 'object' || Array.isArray(spec)) throw Error('Use live.watch({purpose,on,state?,code,timeoutSeconds?})');
     return JSON.parse(_op('liveWatch', JSON.parse(_encode(spec))));
   },
   status: () => JSON.parse(_op('liveStatus')),

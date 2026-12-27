@@ -23,6 +23,42 @@ internal fun phasedSpec() = JobSpec.parse(JSONObject("""{
 }"""))
 
 class ScheduleTest {
+    @Test fun unifiedWaitFormsAndLegacyCallsShareValidation() = kotlinx.coroutines.runBlocking {
+        val now = 1700000000000L
+        val specs = mutableListOf<JobSpec>()
+        val js = JsSession({ java.io.File("src/main/assets/prelude.js").readText() }) { _, args ->
+            specs += JobSpec.wait("chat", args, ModelChoice(), emptySet(), 1, now, action = args.getString("action"))
+            "{}"
+        }
+        try {
+            val output = js.run("""
+                const httpSpec = {url:"https://example.org", everySeconds:60, check:"return false"};
+                const notification = {app:"org.example.app"};
+                const common = {until:${now + 120000}, prompt:"go"};
+                schedule.wait({afterSeconds:30, lateSeconds:5, prompt:"go"});
+                schedule.wait(30,"go",{lateSeconds:5});
+                schedule.wait({...common,http:httpSpec});
+                schedule.watch({...common,...httpSpec});
+                schedule.wait({...common,notification});
+                schedule.waitForNotification({...common,...notification});
+            """, 3000) {}
+            assertTrue(output, !js.failed)
+            assertEquals(listOf(JobKind.TIMER, JobKind.WATCH, JobKind.NOTIFICATION_WAIT).flatMap { listOf(it, it) }, specs.map { it.kind })
+            assertEquals(5000L, specs.first().lateMs)
+            for ((a, b) in specs.chunked(2)) {
+                assertEquals(a.trigger, b.trigger)
+                assertEquals(a.url, b.url)
+                assertEquals(a.check, b.check)
+            }
+        } finally { js.close() }
+        for (fields in listOf("afterSeconds:30,seconds:30", "afterSeconds:30,notification:{}",
+            "http:{everySeconds:60,check:'return true'}", "http:{},notification:{}")) {
+            val args = JSONObject("{$fields}").put("prompt", "go")
+            if (!args.has("seconds")) args.put("until", now + 120000)
+            assertTrue(runCatching { JobSpec.wait("chat", args, ModelChoice(), emptySet(), 1, now) }.isFailure)
+        }
+    }
+
     @Test fun phasedDefinitionIsStrictAndRoundTrips() {
         val spec = phasedSpec()
         assertEquals(spec, JobSpec.parse(JSONObject(spec.json)))

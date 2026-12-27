@@ -353,7 +353,11 @@ internal data class JobSpec(
                 when (action) {
                     "watch" -> JobKind.WATCH
                     "waitForNotification" -> JobKind.NOTIFICATION_WAIT
-                    "wait" -> JobKind.TIMER
+                    "wait" -> when {
+                        args.has("http") -> JobKind.WATCH
+                        args.has("notification") -> JobKind.NOTIFICATION_WAIT
+                        else -> JobKind.TIMER
+                    }
                     else -> error("Unknown wait")
                 }
             val a = JSONObject(args.toString()).apply { remove("action") }
@@ -383,16 +387,30 @@ internal data class JobSpec(
                     .put("until", until)
             when (kind) {
                 JobKind.TIMER -> {
+                    if (a.has("afterSeconds")) {
+                        a.only("afterSeconds", "lateSeconds")
+                        a.put("seconds", a.remove("afterSeconds"))
+                    }
                     a.only("seconds", "lateSeconds")
                     o.put("seconds", a.number("seconds", 5, 1800))
                         .put("lateSeconds", if (a.has("lateSeconds")) a.number("lateSeconds", 1, 1800) else 300L)
                 }
                 JobKind.WATCH -> {
-                    a.only("everySeconds", "check", "url")
-                    o.put("everySeconds", a.number("everySeconds", 60, 3600)).put("check", a.text("check"))
-                    if (a.has("url")) o.put("url", a.text("url"))
+                    val http = if (action == "wait") {
+                        a.only("http")
+                        a.getJSONObject("http").also { it.text("url") }
+                    } else a
+                    http.only("everySeconds", "check", "url")
+                    o.put("everySeconds", http.number("everySeconds", 60, 3600)).put("check", http.text("check"))
+                    if (http.has("url")) o.put("url", http.text("url"))
                 }
-                else -> o.put("filter", NotificationFilter.parse(a, resolve).json())
+                else -> {
+                    val filter = if (action == "wait") {
+                        a.only("notification")
+                        a.getJSONObject("notification")
+                    } else a
+                    o.put("filter", NotificationFilter.parse(filter, resolve).json())
+                }
             }
             val next = parse(o, source = source)
             if (parent != null) {
