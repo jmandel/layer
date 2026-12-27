@@ -107,25 +107,9 @@ internal fun compactTimestamp(
     }
 }
 
-internal fun shortRoutineCadence(plans: List<Plan>): String {
+internal fun shortRoutineCadence(plans: List<Plan>, is24Hour: Boolean = false): String {
     if (plans.size > 1) return "${plans.size} routines"
-    val spec = plans.single().spec
-    val time = spec.time
-    return when {
-        time is Schedule.Interval && time.period == 3_600_000L -> "Hourly"
-        time is Schedule.Interval && time.period % 3_600_000L == 0L -> "Every ${time.period / 3_600_000L}h"
-        time is Schedule.Interval && time.period % 60_000L == 0L -> "Every ${time.period / 60_000L}m"
-        time is Schedule.Wall -> {
-            val l = time.label.lowercase(Locale.US)
-            when {
-                l.startsWith("daily") -> "Daily"
-                l.startsWith("weekdays") -> "Weekdays"
-                else -> "Weekly"
-            }
-        }
-        spec.trigger is Trigger.Notification -> "On alert"
-        else -> "Scheduled"
-    }
+    return formatCadence(plans.single().spec, compact = true, is24Hour = is24Hour)
 }
 
 internal fun chatStatusCue(
@@ -140,8 +124,12 @@ internal fun chatStatusCue(
         jobList.triggers.any { t ->
             t.chat == head.id && t.state.attention && plansById[t.job]?.revision == t.revision
         }
-    if (head.hasPendingQuestion || hasAttentionTrigger) {
-        return ChatStatusCue("● Needs you", urgent = true)
+    if (hasAttentionTrigger) {
+        return ChatStatusCue("Needs you", urgent = true)
+    }
+    if (head.hasPendingQuestion) {
+        // When summary already starts with "Question · ", Ui accents that prefix so we avoid double emphasis.
+        return if (head.summary.startsWith("Question · ")) null else ChatStatusCue("Needs you", urgent = true)
     }
     val wait =
         jobList.plans
@@ -150,10 +138,9 @@ internal fun chatStatusCue(
     if (wait != null) {
         val label =
             if (wait.next > now && wait.spec.time != null) {
-                val fmt = DateTimeFormatter.ofPattern(if (is24Hour) "HH:mm" else "h:mm a", Locale.getDefault())
-                "◷ ${fmt.format(Instant.ofEpochMilli(wait.next).atZone(zone))}"
+                "Waiting · ${formatHumanTime(wait.next, now, zone, is24Hour)}"
             } else {
-                "◷ Waiting"
+                "Waiting"
             }
         return ChatStatusCue(label, urgent = false)
     }
@@ -162,7 +149,7 @@ internal fun chatStatusCue(
             it.active && it.spec.waitHop == 0 && it.spec.threadMode == ConversationMode.THIS_CHAT && it.spec.chatId == head.id
         }
     if (attached.isNotEmpty()) {
-        return ChatStatusCue("↻ ${shortRoutineCadence(attached)}", urgent = false)
+        return ChatStatusCue(shortRoutineCadence(attached, is24Hour), urgent = false)
     }
     return null
 }

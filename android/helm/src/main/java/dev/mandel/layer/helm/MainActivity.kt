@@ -304,7 +304,7 @@ class AssistActivity : HelmActivity() {
                     ) {
                         Column(Modifier.navigationBarsPadding().imePadding().padding(horizontal = 24.dp, vertical = 16.dp)) {
                             Text(
-                                app?.let { "Can see: $it" } ?: "Helm", style = MaterialTheme.typography.labelLarge,
+                                app?.let { "Viewing $it" } ?: "Helm", style = MaterialTheme.typography.labelLarge,
                                 color = MaterialTheme.colorScheme.tertiary, modifier = Modifier.padding(bottom = 12.dp),
                             )
                             Composer(host, Drafts.SHEET, "What do you want done?", listenAtOnce = true) { d, _ ->

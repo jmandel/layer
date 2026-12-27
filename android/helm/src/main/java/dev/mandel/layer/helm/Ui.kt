@@ -667,8 +667,8 @@ private fun Home(
                 when (tab) {
                     HomeTab.CHATS -> {
                         if (needsUpdate) item("update") { Notice("Helm needs the newer Layer app to work.", null) {} }
-                        else if (needsModel) item("model") { Notice("Helm needs a model to think with.", "Allow in Layer", host.allowModels) }
-                        if (connected == null && shell != LayerShell.State.UNKNOWN && shell != LayerShell.State.READY) item("control") {
+                        else if (needsModel) item("model") { Notice("Helm needs a model to think with.", "Open Layer", host.allowModels) }
+                        if (connected == null && shell != LayerShell.State.UNKNOWN && shell != LayerShell.State.READY && !(needsUpdate && shell == LayerShell.State.OLD_LAYER)) item("control") {
                             Notice(
                                 when (shell) {
                                     LayerShell.State.HELPER_STOPPED -> "Layer's phone bridge stops when the phone restarts. Start it again in Layer."
@@ -681,7 +681,7 @@ private fun Home(
                         }
                         trouble?.let { t -> item("trouble") { Notice(t, "OK", agent::understood) } }
                         if (working.isNotEmpty()) {
-                            item("working") { SectionTitle("Working", Modifier.padding(top = 8.dp, bottom = 4.dp)) }
+                            item("working") { SectionHeader("Working", working.size.toString(), topPad = 8.dp) }
                             items(working, key = { "w" + it.id }) { c -> WorkingRow(c, runs.getValue(c.id), now, live, { onChat(c.id) }) { onGrow(c.id, it) } }
                         }
                         if (term.isNotEmpty() && shownTerm == term && results?.isEmpty() == true) item("no matches") {
@@ -692,7 +692,7 @@ private fun Home(
                         if (live && term.isEmpty() && list?.isEmpty() == true) item("ideas") { Ideas(Modifier.padding(top = 8.dp)) { onChat(agent.send(null, it)) } }
                         if (done.isNotEmpty()) {
                             if (term.isNotEmpty()) {
-                                item("matches") { ChatBucketHeader("Matches", sectionSummary(done), topPad = 12.dp) }
+                                item("matches") { SectionHeader("Matches", sectionSummary(done), topPad = 12.dp) }
                                 items(done, key = { it.id }) { c ->
                                     DoneRow(c, compactTimestamp(c.updatedAt, null, now, zone, is24Hour), chatMetaSegments(c, cues[c.id], now)) { onChat(c.id) }
                                 }
@@ -702,7 +702,7 @@ private fun Home(
                                 for (bucket in CHAT_BUCKETS) {
                                     val items = grouped[bucket].orEmpty()
                                     if (items.isEmpty()) continue
-                                    item("bucket-$bucket") { ChatBucketHeader(bucket, sectionSummary(items), topPad = 16.dp) }
+                                    item("bucket-$bucket") { SectionHeader(bucket, sectionSummary(items), topPad = 16.dp) }
                                     items(items, key = { it.id }) { c ->
                                         DoneRow(c, compactTimestamp(c.updatedAt, bucket, now, zone, is24Hour), chatMetaSegments(c, cues[c.id], now)) { onChat(c.id) }
                                     }
@@ -843,6 +843,7 @@ private fun SettingsScreen(host: Host, gutter: Dp, modifier: Modifier, onBack: (
                         phoneUnavailable = phoneUnavailable,
                         shell = shell,
                         horizontalPadding = gutter,
+                        showAccessAction = false,
                         onPhoneFix = host.startControl,
                         onLinux = host.allowLinux,
                         onAllow = { on -> agent.allow(g, on, null) },
@@ -859,8 +860,8 @@ private fun SettingsScreen(host: Host, gutter: Dp, modifier: Modifier, onBack: (
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Column(Modifier.weight(1f)) {
-                        Text("Power button shortcut", style = MaterialTheme.typography.bodyLarge)
-                        Text("Open Helm by holding the power button", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text("Power button", style = MaterialTheme.typography.bodyLarge)
+                        Text("Hold to open Helm", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
             }
@@ -937,21 +938,6 @@ private fun Notice(text: String, action: String?, onClick: () -> Unit) = Row(
 ) {
     Text(text, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
     if (action != null) FilledTonalButton(onClick, Modifier.heightIn(min = 48.dp)) { Text(action) }
-}
-
-@Composable
-private fun ChatBucketHeader(label: String, summary: String, topPad: Dp) = Row(
-    Modifier.fillMaxWidth().padding(top = topPad, bottom = 4.dp),
-    horizontalArrangement = Arrangement.spacedBy(12.dp),
-) {
-    SectionTitle(label, Modifier.weight(1f).alignByBaseline())
-    Text(
-        summary,
-        Modifier.alignByBaseline(),
-        style = MaterialTheme.typography.labelSmall.tabular,
-        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
-        maxLines = 1,
-    )
 }
 
 @Composable
@@ -1066,6 +1052,7 @@ private fun ChatPane(
     // Of steps asked for together, the one being done now. Only it moves.
     val current = if (idle) null else (path.lastOrNull { it.tool?.state == ToolRun.State.RUNNING } ?: path.lastOrNull { it.tool?.state == ToolRun.State.FORMING })?.id
     val context = LocalContext.current
+    val is24Hour = android.text.format.DateFormat.is24HourFormat(context)
     val focus = LocalFocusManager.current
     val pendingEntry = if (idle) chat.pendingQuestions() else null
     val form = remember(chat.id, pendingEntry) { pendingEntry?.let { QuestionForm(chat.id, it, agent.questionDrafts) } }
@@ -1142,8 +1129,8 @@ private fun ChatPane(
                                 val next = path.getOrNull(i + 1)
                                 val versions = chat.versions(e)
                                 Column(Modifier.fillMaxWidth()) {
-                                    linked[e.routineRunId]?.takeIf { idle }?.let { occurrence ->
-                                        InlineAction("Reply to trigger · " + localTime(occurrence.created)) {
+                                    linked[e.routineRunId]?.takeIf { idle && it.id != target?.id }?.let { occurrence ->
+                                        InlineAction("Reply to trigger · " + formatHumanTime(occurrence.created, is24Hour = is24Hour)) {
                                             attached = occurrence.id
                                             changing++
                                         }
@@ -1276,8 +1263,20 @@ private fun ChatPane(
             }
         }
         if (target != null && idle) {
-            TextButton({ attached = "" }, Modifier.fillMaxWidth().heightIn(min=48.dp)) {
-                Text("Reply to trigger · ${localTime(target.created)} · Detach", maxLines = 2, overflow = TextOverflow.Ellipsis)
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = gutter),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    "Replying to ${formatHumanTime(target.created, is24Hour = is24Hour)}",
+                    Modifier.weight(1f),
+                    style = MaterialTheme.typography.labelLarge.tabular,
+                    color = MaterialTheme.colorScheme.primary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                TextButton({ attached = "" }, Modifier.heightIn(min = 48.dp)) { Text("Detach") }
             }
         }
         if (active?.editing == true && androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp < 900) {
@@ -1350,7 +1349,7 @@ private fun ChatHeader(host: Host, chat: Chat, gutter: Dp, onBack: () -> Unit) {
                 DropdownMenu(menu, { menu = false }) {
                     DropdownMenuItem(text = { Text("Copy chat") }, onClick = { menu = false; host.copy(asText(agent, chat)) })
                     HorizontalDivider()
-                    DropdownMenuItem(text = { Text("Clear working data") }, onClick = { menu = false; clear = true })
+                    DropdownMenuItem(text = { Text("Clear working data", color = MaterialTheme.colorScheme.error) }, onClick = { menu = false; clear = true })
                     DropdownMenuItem(text = { Text("Delete chat", color = MaterialTheme.colorScheme.error) }, onClick = { menu = false; onBack(); agent.delete(chat.id) })
                     DropdownMenuItem(text = { Text("Purge chat", color = MaterialTheme.colorScheme.error) }, onClick = { menu = false; purge = true })
                 }
@@ -1502,7 +1501,7 @@ private fun ToolRow(agent: Agent, e: Entry, current: Boolean, phaseAt: Long?, on
                 shown[id]?.let { b ->
                     Image(
                         b, about(i),
-                        Modifier.width(if (open) 260.dp else 96.dp).onGloballyPositioned { spots[id] = it.spot() }.clip(TileShape).clickable(onClickLabel = "Look closer") {
+                        Modifier.width(if (open) 260.dp else 96.dp).onGloballyPositioned { spots[id] = it.spot() }.clip(TileShape).clickable(onClickLabel = "Open preview") {
                             onView(Viewing(t.pictures.mapIndexed { n, p -> Shot(about(n), agent.chats.sharpest(p), preview = shown[p]) { spots[p] ?: Rect.Zero } }, i))
                         },
                     )
@@ -1710,7 +1709,8 @@ private fun ContextSheet(
             }
             val active = "~${count(usage.activeTokens)}"
             Text(usage.tokenLimit?.let { "$active of ${count(it)} tokens" } ?: "$active tokens · limit unknown", style = MaterialTheme.typography.bodyLarge.tabular)
-            usage.tokenRatio?.let { ratio ->
+            val barRatio = usage.fill ?: usage.tokenRatio
+            barRatio?.let { ratio ->
                 val fill = ratio.coerceIn(0f, 1f)
                 val barColor = scheme.primary
                 val trackColor = scheme.surfaceContainerHighest
@@ -1722,7 +1722,8 @@ private fun ContextSheet(
                 }
             }
             if (usage.sharedRoutine || usage.wireRatio >= 0.5f || usage.limiting == ContextConstraint.WIRE) {
-                ContextLine("Request size", "${requestSize(usage.wireBytes)} / ${requestSize(usage.wireLimit)}")
+                val label = if (usage.limiting == ContextConstraint.WIRE) "Request size (limiting)" else "Request size"
+                ContextLine(label, "${requestSize(usage.wireBytes)} / ${requestSize(usage.wireLimit)}")
             }
             Text(when {
                 usage.sharedRoutine -> "Helm can omit older runs to fit the routine budget."
@@ -1737,11 +1738,22 @@ private fun ContextSheet(
             }.joinToString(", ")
             val delta = lastCompaction?.deltaLabel()
             if (usage.lastCompactionId != null && (delta != null || changes.isNotEmpty() || onView != null)) {
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text("Last compaction", style = MaterialTheme.typography.titleSmall)
-                    if (delta != null) Text(delta, style = MaterialTheme.typography.bodyMedium.tabular)
-                    if (changes.isNotEmpty()) Text(changes, style = MaterialTheme.typography.bodySmall.tabular, color = scheme.onSurfaceVariant)
-                    if (onView != null) InlineAction("View last compaction", onClick = onView)
+                Row(
+                    Modifier.fillMaxWidth()
+                        .then(if (onView != null) Modifier.clickable(onClickLabel = "Jump to last compaction", onClick = onView) else Modifier)
+                        .heightIn(min = 48.dp)
+                        .padding(vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text("Last compaction", style = MaterialTheme.typography.titleSmall)
+                        if (delta != null) Text(delta, style = MaterialTheme.typography.bodyMedium.tabular)
+                        if (changes.isNotEmpty()) Text(changes, style = MaterialTheme.typography.bodySmall.tabular, color = scheme.onSurfaceVariant)
+                    }
+                    if (onView != null) {
+                        Text("View", style = MaterialTheme.typography.labelLarge, color = scheme.primary)
+                    }
                 }
             }
             HorizontalDivider()
@@ -1827,7 +1839,7 @@ fun Composer(
                     LayerIconButton(LayerIcons.Add, "Add photos or files", onClick = { adding = true })
                     if (onStop != null && ready) Box(Modifier.weight(1f)) {
                         var choosing by remember { mutableStateOf(false) }
-                        Named(usual.queueLabel(ownership is ScreenOwnership.Transfer), "Choose when it's read", lines = 2) { choosing = true }
+                        Named(usual.queueLabel(ownership is ScreenOwnership.Transfer), "Choose delivery time", lines = 2) { choosing = true }
                         SendMenu(choosing, usual, { choosing = false }) { send(it) }
                     } else {
                         // Coloured while something is off, or error-tinted when Phone is enabled but Layer can't connect.
@@ -1889,7 +1901,7 @@ private fun SendButton(usual: How?, onSend: (How?) -> Unit) {
     val scheme = MaterialTheme.colorScheme
     Box(
         Modifier.size(TouchMin).clip(CircleShape).background(scheme.primary).combinedClickable(
-            role = Role.Button, onLongClickLabel = if (usual != null) "Choose when it's read" else null,
+            role = Role.Button, onLongClickLabel = if (usual != null) "Choose delivery time" else null,
             onLongClick = if (usual != null) ({ feel.performHapticFeedback(HapticFeedbackType.LongPress); choosing = true }) else null,
         ) { onSend(null) }.semantics {
             if (usual != null) customActions = HOWS.filter { it != usual }.map { h -> CustomAccessibilityAction(h.sending) { onSend(h); true } }
@@ -1960,7 +1972,7 @@ private fun ToolSheet(
 @Composable
 private fun ToolRow(
     g: Tools.Group, enabled: Boolean, linux: Linux.State, phoneUnavailable: Boolean, shell: LayerShell.State,
-    horizontalPadding: Dp, onPhoneFix: () -> Unit, onLinux: () -> Unit, onAllow: (Boolean) -> Unit,
+    horizontalPadding: Dp, showAccessAction: Boolean = true, onPhoneFix: () -> Unit, onLinux: () -> Unit, onAllow: (Boolean) -> Unit,
 ) {
     val linuxBlocked = g == Tools.Group.LINUX && linux != Linux.State.READY
     val phoneBlocked = g == Tools.Group.PHONE && phoneUnavailable
@@ -1986,7 +1998,7 @@ private fun ToolRow(
             }
             Text(
                 when {
-                    g == Tools.Group.LINUX && linux == Linux.State.SETTING_UP -> "Setting up Layer's Debian container. Takes a few minutes once."
+                    g == Tools.Group.LINUX && linux == Linux.State.SETTING_UP -> "Setting up Linux…"
                     else -> g.about
                 },
                 style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -2002,11 +2014,11 @@ private fun ToolRow(
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.error,
                 )
-                if (shell != LayerShell.State.OLD_LAYER) InlineAction("Open Layer", onClick = onPhoneFix)
+                if (showAccessAction && shell != LayerShell.State.OLD_LAYER) InlineAction("Open Layer", onClick = onPhoneFix)
             }
         }
         if (g == Tools.Group.LINUX && linux == Linux.State.NOT_ALLOWED) {
-            FilledTonalButton(onLinux, Modifier.heightIn(min = 48.dp)) { Text("Allow") }
+            if (showAccessAction) FilledTonalButton(onLinux, Modifier.heightIn(min = 48.dp)) { Text("Open Layer") }
         } else if (!linuxBlocked) {
             androidx.compose.material3.Switch(enabled, null)
         }
@@ -2039,7 +2051,7 @@ private fun FileRow(files: List<Attached>, onRemove: ((Attached) -> Unit)?, onVi
                 Surface(Modifier.height(72.dp), shape = TileShape, color = MaterialTheme.colorScheme.surfaceContainerHighest) {
                     if (picture != null) Image(
                         picture, a.name,
-                        Modifier.size(72.dp).onGloballyPositioned { spots[a.id] = it.spot() }.then(if (onRemove == null) Modifier.clickable(onClickLabel = "Look closer") { view(a) } else Modifier),
+                        Modifier.size(72.dp).onGloballyPositioned { spots[a.id] = it.spot() }.then(if (onRemove == null) Modifier.clickable(onClickLabel = "Open preview") { view(a) } else Modifier),
                         contentScale = ContentScale.Crop,
                     )
                     else Row(Modifier.widthIn(max = 200.dp).padding(start = 12.dp, end = if (onRemove != null) 36.dp else 12.dp), Arrangement.spacedBy(8.dp), Alignment.CenterVertically) {

@@ -179,9 +179,9 @@ class ChatDb(val file: File, private val old: File) {
         }.getOrDefault(emptyMap())
         all(
             """select id, cast(title as text), cast(summary as text), cast(updated_at as integer),
-               origin_routine_id, origin_run_id, promoted_at,
+               cast(origin_routine_id as text), cast(origin_run_id as text), cast(promoted_at as integer),
                coalesce(cast(tokens_in as integer), 0), coalesce(cast(tokens_out as integer), 0),
-               coalesce(cast(model as text), ''), account, model_id
+               coalesce(cast(model as text), ''), cast(account as text), cast(model_id as text)
                from chats where typeof(id) = 'text' order by updated_at desc""",
         ) {
             val id = getString(0)

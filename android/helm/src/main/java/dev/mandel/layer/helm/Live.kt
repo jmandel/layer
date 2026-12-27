@@ -402,7 +402,7 @@ fun Expanded(run: Run, from: Rect, onClosed: () -> Unit) {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceEvenly) {
                     OpenOnPhone(run)
                     LayerIconButton(R.drawable.ic_helm_stop, "Stop", onClick = { agent.stop(run.chatId) })
-                    LayerIconButton(R.drawable.ic_helm_down, "Shrink", onClick = onClosed)
+                    LayerIconButton(R.drawable.ic_helm_down, "Minimize preview", onClick = onClosed)
                 }
             }
         }
@@ -516,7 +516,7 @@ fun Expanded(run: Run, from: Rect, onClosed: () -> Unit) {
                     tint = Color.White,
                 )
                 LayerIconButton(R.drawable.ic_helm_stop, "Stop", onClick = { agent.stop(run.chatId) }, tint = Color.White)
-                LayerIconButton(R.drawable.ic_helm_down, "Shrink", onClick = ::close, tint = Color.White)
+                LayerIconButton(R.drawable.ic_helm_down, "Minimize preview", onClick = ::close, tint = Color.White)
             }
             FieldBox(
                 screen, use, Modifier,

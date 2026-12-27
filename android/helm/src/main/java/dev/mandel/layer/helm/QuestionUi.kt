@@ -59,9 +59,8 @@ internal fun QuestionCard(form: QuestionForm, dismiss: () -> Unit) {
     val q = form.items.getOrNull(page)
     val scheme = MaterialTheme.colorScheme
     val type = MaterialTheme.typography
-    Surface(Modifier.fillMaxWidth(), shape = TileShape, color = scheme.surfaceContainer) {
-        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            val heading = remember { FocusRequester() }
+    HelmCard {
+        val heading = remember { FocusRequester() }
             val position = "${page + 1} of ${form.items.size}"
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f).focusRequester(heading).focusable().semantics(mergeDescendants = true) { heading() }) {
@@ -106,7 +105,6 @@ internal fun QuestionCard(form: QuestionForm, dismiss: () -> Unit) {
                 }
                 if (other in answer.selected) OtherField(form, answer, focusOther) { focusOther = false }
             }
-        }
     }
 }
 
@@ -147,7 +145,7 @@ private fun OtherField(form: QuestionForm, answer: Selection, focus: Boolean, fo
     },
         Modifier.fillMaxWidth().focusRequester(cursor).bringIntoViewRequester(bring)
             .onFocusChanged { form.editing = it.isFocused },
-        label = { Text("Other") }, maxLines = 4,
+        label = { Text("Your answer") }, maxLines = 4,
         supportingText = {
             val feedback = when {
                 answer.other.codePointCount(0, answer.other.length) == limit -> "2,000 character limit reached"
@@ -178,10 +176,19 @@ internal fun QuestionActions(form: QuestionForm, visible: Boolean, gutter: Dp, r
         when {
             draft.dismissed -> {
                 fun reopen() { form.undo = false; form.go(page); returnToCard() }
-                TextButton(::reopen, target) { Text("Answer questions") }
-                if (form.undo) TextButton(::reopen, target) { Text("Undo") }
+                TextButton(::reopen, target) {
+                    Text(
+                        when {
+                            form.undo -> "Undo"
+                            count == 1 -> "Answer question"
+                            else -> "Answer questions"
+                        }
+                    )
+                }
             }
-            !visible -> TextButton(returnToCard, target) { Text("Return to question") }
+            !visible -> TextButton(returnToCard, target) {
+                Text(if (count == 1) "Return to question" else "Return to questions")
+            }
             form.sending -> {
                 var slow by remember { mutableStateOf(false) }
                 LaunchedEffect(Unit) { delay(150); slow = true }
@@ -194,12 +201,12 @@ internal fun QuestionActions(form: QuestionForm, visible: Boolean, gutter: Dp, r
                         form.draft = draft.change(Selection(other = draft.answers[page].other, skipped = true))
                         form.go(page + 1)
                     }, target) { Text("Skip") }
-                    Button({ form.go(page + 1) }, target, enabled = form.items[page].answer(draft.answers[page]) != null) {
+                    androidx.compose.material3.FilledTonalButton({ form.go(page + 1) }, target, enabled = form.items[page].answer(draft.answers[page]) != null) {
                         Text(if (page + 1 == count) "Review" else "Next")
                     }
                 } else {
                     if (count == 1) Spacer(Modifier.weight(1f))
-                    Button(send, target, enabled = form.questions.reply(draft.answers) != null) {
+                    androidx.compose.material3.FilledTonalButton(send, target, enabled = form.questions.reply(draft.answers) != null) {
                         Text(if (count == 1) "Send answer" else "Send answers")
                     }
                 }
@@ -212,14 +219,17 @@ internal fun QuestionActions(form: QuestionForm, visible: Boolean, gutter: Dp, r
 internal fun QuestionRow(e: Entry) {
     val t = e.tool ?: return
     val scheme = MaterialTheme.colorScheme
-    val body = Tools.body(t)
+    val title = Tools.title(t)
+    val body = Tools.body(t).let { raw ->
+        if (raw.startsWith(title)) raw.removePrefix(title).trimStart('\n', ' ') else raw
+    }
     var expanded by rememberSaveable(e.id) { mutableStateOf(false) }
     val action = if (body.isEmpty()) Modifier else Modifier.clickable(
         onClickLabel = if (expanded) "Hide choices" else "Show choices"
     ) { expanded = !expanded }
     Column(Modifier.fillMaxWidth().heightIn(min = 48.dp).then(action).padding(vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text(Tools.title(t), style = MaterialTheme.typography.titleSmall, color = scheme.onSurfaceVariant)
+        Text(title, style = MaterialTheme.typography.titleSmall, color = scheme.onSurfaceVariant)
         if (expanded) Text(body, style = MaterialTheme.typography.bodyMedium)
         if (t.state == ToolRun.State.FAILED || t.state == ToolRun.State.STOPPED)
             Text(t.output.removePrefix("error: ").ifBlank { "Interrupted" }, style = MaterialTheme.typography.bodyMedium)

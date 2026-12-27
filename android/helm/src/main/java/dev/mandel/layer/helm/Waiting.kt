@@ -64,14 +64,14 @@ import kotlin.math.roundToInt
 // What the owner has said to a chat that's busy, until Helm reads it.
 
 /** When a message will be read, beside it. */
-internal val How.label get() = when (this) { How.AFTER -> "When done"; How.NEXT -> "Next step"; How.NOW -> "Now" }
+internal val How.label get() = when (this) { How.AFTER -> "When done"; How.NEXT -> "Next step"; How.NOW -> "Interrupt now" }
 
 /** Choosing that for one that's waiting. */
 internal fun How.queueLabel(away: Boolean) = if (away && this == How.AFTER) "After you return the app" else label
-private val How.choice get() = when (this) { How.AFTER -> "When it's done"; How.NEXT -> "At next step"; How.NOW -> "Interrupt now" }
+private val How.choice get() = label
 
 /** Sending one so. */
-internal val How.sending get() = when (this) { How.AFTER -> "Send when it's done"; How.NEXT -> "Send at next step"; How.NOW -> "Interrupt now" }
+internal val How.sending get() = when (this) { How.AFTER -> "Send when done"; How.NEXT -> "Send at next step"; How.NOW -> "Interrupt now" }
 
 /** As in the menus, which open upwards from the thumb: what cuts work off is the furthest from it. */
 internal val HOWS = listOf(How.NOW, How.NEXT, How.AFTER)

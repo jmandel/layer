@@ -36,7 +36,7 @@ class RunService : Service() {
             manager(this)
             val initial = when {
                 token != null -> Notification.Builder(this, WORKING)
-                    .setSmallIcon(R.drawable.ic_helm_status).setContentTitle("Starting scheduled job").setOngoing(true).build()
+                    .setSmallIcon(R.drawable.ic_helm_status).setContentTitle("Starting routine").setOngoing(true).build()
                 resume -> Notification.Builder(this, WORKING)
                     .setSmallIcon(R.drawable.ic_helm_status).setContentTitle("Resuming work after update").setOngoing(true).build()
                 else -> working()
@@ -148,8 +148,8 @@ class RunService : Service() {
         if (tasks.isNotEmpty()) {
             val task = tasks.first()
             val p = task.plan
-            b.setContentTitle(if (tasks.size == 1) p.spec.name else "Working on ${tasks.size} scheduled jobs")
-                .setContentText(one?.status ?: "Scheduled work")
+            b.setContentTitle(if (tasks.size == 1) p.spec.name else "Working on ${tasks.size} routines")
+                .setContentText(one?.status ?: "Routine running")
                 .setContentIntent(openJob(this, p.id))
             if (tasks.size == 1) {
                 val stop = PendingIntent.getService(this, task.id.hashCode(),
@@ -199,16 +199,21 @@ class RunService : Service() {
 
         internal fun scheduled(ctx: Context, p: Plan, action: String) {
             if (ctx !is HelmApp) return
+            val is24Hour = android.text.format.DateFormat.is24HourFormat(ctx)
+            val cadence = formatCadence(p.spec, is24Hour = is24Hour)
             val title = when (action) {
-                "add", "resume" -> "Scheduled · ${p.spec.cadenceTag}"
-                "watch", "waitForNotification" -> "Armed · ${p.spec.cadenceTag}"
-                "pause" -> "Paused routine"
-                "remove" -> "Deleted routine"
-                "runNow" -> "Running routine"
+                "add", "resume" -> "Routine scheduled"
+                "watch", "waitForNotification" -> "Wait started"
+                "pause" -> "Routine paused"
+                "remove" -> "Routine deleted"
+                "runNow" -> "Routine running"
                 else -> return
             }
-            val nextPart = if (p.active && p.next > 0 && action in setOf("add", "resume", "watch")) " · Next ${localTime(p.next)}" else ""
-            val text = "${p.spec.name} · ${p.spec.cadenceSummary}$nextPart"
+            val nextPart = if (p.active && p.next > 0 && action in setOf("add", "resume", "watch")) {
+                val prefix = if (p.spec.time is Schedule.Interval) "Next ~" else "Next "
+                " · $prefix${formatHumanTime(p.next, is24Hour = is24Hour)}"
+            } else ""
+            val text = "${p.spec.name} · $cadence$nextPart"
             runCatching {
                 manager(ctx).notify(
                     p.id, 5,

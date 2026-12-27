@@ -55,21 +55,29 @@ class ChatListMetaTest {
 
         // Routine attached
         val routineCue = chatStatusCue(head, JobList(plans = listOf(ridePlan)), now, zone, is24Hour = true)
-        assertEquals(ChatStatusCue("↻ Hourly", urgent = false), routineCue)
+        assertEquals(ChatStatusCue("Hourly", urgent = false), routineCue)
 
         // Wait beats routine
         val waitCue = chatStatusCue(head, JobList(plans = listOf(ridePlan, waitPlan)), now, zone, is24Hour = true)
-        assertEquals(ChatStatusCue("◷ 22:30", urgent = false), waitCue)
+        assertEquals(ChatStatusCue("Waiting · 22:30", urgent = false), waitCue)
 
-        // Pending question beats wait and routine
+        // Pending question beats wait and routine (unless summary already carries "Question · ")
         val qCue = chatStatusCue(head.copy(hasPendingQuestion = true), JobList(plans = listOf(ridePlan, waitPlan)), now, zone, is24Hour = true)
-        assertEquals(ChatStatusCue("● Needs you", urgent = true), qCue)
+        assertEquals(ChatStatusCue("Needs you", urgent = true), qCue)
+        val qSuppressed = chatStatusCue(
+            head.copy(summary = "Question · Pick one", hasPendingQuestion = true),
+            JobList(plans = listOf(ridePlan, waitPlan)),
+            now,
+            zone,
+            is24Hour = true,
+        )
+        assertNull(qSuppressed)
 
         // Segment dropping preserves tokens & cue before activity/age/model
         val segs = chatMetaSegments(head, routineCue, now)
-        assertEquals(listOf("284k tok", "59 tools", "3h old", "↻ Hourly"), segs.map { it.text })
-        val narrow = fitMetaSegments(segs) { it.joinToString(" · ") { s -> s.text }.length <= 22 }
-        assertEquals(listOf("284k tok", "↻ Hourly"), narrow.map { it.text })
+        assertEquals(listOf("284k tok", "59 tools", "3h old", "Hourly"), segs.map { it.text })
+        val narrow = fitMetaSegments(segs) { it.joinToString(" · ") { s -> s.text }.length <= 20 }
+        assertEquals(listOf("284k tok", "Hourly"), narrow.map { it.text })
 
         // Section summary
         assertEquals("2 chats · 43M tok", sectionSummary(listOf(head, head.copy(id = "c2", tokensIn = 42_700_000, tokensOut = 0))))

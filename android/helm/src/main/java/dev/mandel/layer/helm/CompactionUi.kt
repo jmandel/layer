@@ -91,10 +91,10 @@ internal fun CompactionRow(
     val scheme = MaterialTheme.colorScheme
     val type = MaterialTheme.typography
     val title = when (summary?.kind) {
-        Kind.Nudge -> "Checked chat size"
-        Kind.AutoTrimmed -> "Auto-trimmed chat memory"
-        null -> "Chat memory"
-        else -> "Compacted chat memory"
+        Kind.Nudge -> "Context check"
+        Kind.AutoTrimmed -> "Auto-trimmed context"
+        null -> "Context"
+        else -> "Compacted context"
     }
     Column {
         Row(Modifier.disclosure(open, onToggle).padding(vertical = 8.dp),
@@ -102,8 +102,12 @@ internal fun CompactionRow(
             Icon(painterResource(R.drawable.ic_helm_compact), null, Modifier.size(18.dp), tint = scheme.onSurfaceVariant)
             Column(Modifier.weight(1f)) {
                 Text(title, style = type.bodyMedium)
-                val subtitle = remember(summary) { summary?.subtitle() }
-                Text(subtitle.orEmpty(), style = type.bodySmall.tabular, color = scheme.onSurfaceVariant)
+                if (!open) {
+                    val subtitle = remember(summary) { summary?.subtitle() }
+                    if (!subtitle.isNullOrBlank()) {
+                        Text(subtitle, style = type.bodySmall.tabular, color = scheme.onSurfaceVariant)
+                    }
+                }
             }
             DisclosureIcon(open)
         }
@@ -123,12 +127,8 @@ private fun DisclosureIcon(open: Boolean) {
 
 @Composable
 private fun Disclosure(label: String, content: @Composable () -> Unit) {
-    var open by rememberSaveable { mutableStateOf(false) }
-    Row(Modifier.disclosure(open) { open = !open }, verticalAlignment = Alignment.CenterVertically) {
-        Text(label, Modifier.weight(1f), style = MaterialTheme.typography.labelLarge.tabular,
-            color = MaterialTheme.colorScheme.onSurfaceVariant)
-        DisclosureIcon(open)
-    }
+    var open by rememberSaveable(label) { mutableStateOf(false) }
+    DisclosureRow(title = label, expanded = open, onToggle = { open = !open })
     if (open) content()
 }
 
@@ -138,42 +138,36 @@ internal fun CompactionCard(summary: CompactionSummary?, carry: String?, fallbac
     val type = MaterialTheme.typography
     val accent = if (summary?.kind == Kind.AutoTrimmed || summary?.kind == Kind.Nudge) scheme.tertiary else scheme.primary
     val windowTokens = summary?.windowTokens ?: fallbackWindowTokens?.takeIf { it > 0 }
-    Surface(Modifier.fillMaxWidth().padding(bottom = 8.dp), shape = TileShape, color = scheme.surfaceContainer) {
-        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            if (summary != null) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Icon(painterResource(R.drawable.ic_helm_compact), null, Modifier.size(20.dp), tint = accent)
-                    StatusBadge(summary.kind.label)
+    HelmCard(Modifier.padding(bottom = 8.dp)) {
+        if (summary != null) {
+            if (summary.nudge != null) {
+                val threshold = summary.threshold
+                val trigger = when {
+                    threshold > 0 && (summary.afterTokens ?: 0) >= threshold ->
+                        "The chat reached the ${count(threshold)} token threshold."
+                    (summary.afterBytes ?: 0) >= Room(Room.UNKNOWN).bytes.first ->
+                        "The request reached ${requestSize(summary.afterBytes!!)}."
+                    else -> "The chat was getting long."
                 }
-                if (summary.nudge != null) {
-                    val threshold = summary.threshold
-                    val trigger = when {
-                        threshold > 0 && (summary.afterTokens ?: 0) >= threshold ->
-                            "The chat reached the ${count(threshold)} token threshold."
-                        (summary.afterBytes ?: 0) >= Room(Room.UNKNOWN).bytes.first ->
-                            "The request reached ${requestSize(summary.afterBytes!!)}."
-                        else -> "The chat was getting long."
-                    }
-                    Text("$trigger Helm asked the model to review older entries.", style = type.bodyMedium.tabular)
-                    if (summary.afterTokens != null) {
-                        WindowBar(nowTokens = summary.afterTokens, wasTokens = null, windowTokens = windowTokens, accent = accent, nowLabel = "At check")
-                    }
-                    Disclosure("Full context check") { SelectionContainer { Text(summary.nudge, style = type.bodySmall.tabular) } }
-                } else {
-                    Measurements(summary, windowTokens, accent)
-                    Breakdown(summary)
+                Text("$trigger Helm asked the model to review older entries.", style = type.bodyMedium.tabular)
+                if (summary.afterTokens != null) {
+                    WindowBar(nowTokens = summary.afterTokens, wasTokens = null, windowTokens = windowTokens, accent = accent, nowLabel = "At check")
                 }
+                Disclosure("Full context check") { SelectionContainer { Text(summary.nudge, style = type.bodySmall.tabular) } }
+            } else {
+                Measurements(summary, windowTokens, accent)
+                Breakdown(summary)
             }
-            val tool = summary?.tool
-            if (tool != null || (summary?.nudge == null && carry != null)) {
-                Disclosure("Raw details") {
-                    SelectionContainer {
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            if (tool != null) {
-                                CodeBox("${tool.name} ${tool.args}")
-                                CodeBox(tool.output)
-                            } else CodeBox(carry.orEmpty())
-                        }
+        }
+        val tool = summary?.tool
+        if (tool != null || (summary?.nudge == null && carry != null)) {
+            Disclosure("Raw details") {
+                SelectionContainer {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (tool != null) {
+                            CodeBox("${tool.name} ${tool.args}")
+                            CodeBox(tool.output)
+                        } else CodeBox(carry.orEmpty())
                     }
                 }
             }
@@ -242,8 +236,8 @@ internal fun WindowBar(
             if (w > 0f) {
                 drawRoundRect(fill, topLeft = Offset.Zero, size = Size(w, size.height), cornerRadius = CornerRadius(size.height / 2f, size.height / 2f))
             }
-            if (exceeded) {
-                val limitX = (size.width * (windowTokens!!.toFloat() / scale)).coerceIn(1.dp.toPx(), size.width - 1.dp.toPx())
+            if (exceeded && windowTokens != null) {
+                val limitX = (size.width * (windowTokens.toFloat() / scale)).coerceIn(1.dp.toPx(), size.width - 1.dp.toPx())
                 drawLine(scheme.error, Offset(limitX, 0f), Offset(limitX, size.height), strokeWidth = 1.5.dp.toPx())
             }
         }
@@ -260,9 +254,6 @@ internal fun WindowBar(
                     Text("Before", style = type.labelMedium, color = scheme.onSurfaceVariant)
                     Spacer(Modifier.width(8.dp))
                     Text("${short(wasTokens)}$pct", style = type.labelMedium.tabular, color = scheme.onSurfaceVariant, modifier = Modifier.weight(1f))
-                    if (nowTokens == null && windowTokens != null) {
-                        Text("${short(windowTokens)} window", style = type.labelSmall.tabular, color = scheme.onSurfaceVariant)
-                    }
                 }
                 barTrack(wasTokens, beforeFill)
             }
@@ -308,7 +299,7 @@ private fun Breakdown(summary: CompactionSummary) {
         }, style = type.labelLarge.tabular)
     }
     if (outputs.isNotEmpty()) {
-        Text(if (outputs.size == 1) "1 tool output trimmed" else "${outputs.size} tool outputs trimmed", style = type.labelLarge.tabular)
+        Text(if (outputs.size == 1) "1 tool result trimmed" else "${outputs.size} tool results trimmed", style = type.labelLarge.tabular)
     }
     for (span in spans) {
         Surface(Modifier.fillMaxWidth(), shape = TileShape, color = scheme.surface) {
@@ -330,7 +321,7 @@ private fun Breakdown(summary: CompactionSummary) {
         }
     }
     outputs.take(4).forEach { output(it) }
-    if (outputs.size > 4) Disclosure("${outputs.size - 4} more trimmed outputs") {
+    if (outputs.size > 4) Disclosure("${outputs.size - 4} more trimmed tool results") {
         outputs.drop(4).forEach { output(it) }
     }
 }

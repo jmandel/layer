@@ -126,7 +126,7 @@ class DashboardTest {
         )
         val notifPlan = plan.copy(spec = notifSpec, failures = 1, next = 0, matches = 4)
         val notifStatus = planStatus(notifPlan, failedRec, null, false)
-        assertTrue(notifStatus.startsWith("Last run failed · Recurring · on com.example.shop notification · 4 matches"))
+        assertEquals("Last run failed · On com.example.shop notification · 4 matches", notifStatus)
         assertFalse(notifStatus.contains("Next"))
     }
 }
