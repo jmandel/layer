@@ -8,9 +8,17 @@ internal data class DirectSpec(
     val fork: Boolean = false, val tools: Set<String> = emptySet(),
 )
 
+internal data class SwarmSpec(
+    val name: String, val brief: String, val model: ModelChoice? = null,
+    val fork: Boolean = false, val tools: Set<String> = emptySet(),
+    val tasks: List<String>? = null, val n: Int? = null,
+)
+
 /** Roster transitions and wake admission share Worker.lock. Never wait for a run to finish here. */
 internal class AgentRuntime(private val store: Store, private val worker: Worker) {
     private val swarm = store.swarm
+    // Worker.lock protects admission order. The deliveries themselves survive process death.
+    private val queued = mutableMapOf<String, MutableSet<String>>()
 
     private fun root(id: String): Chat {
         val chat = checkNotNull(store.chat(id)) { "Chat deleted" }
@@ -19,7 +27,11 @@ internal class AgentRuntime(private val store: Store, private val worker: Worker
     }
 
     fun spawnDirect(parentId: String, spec: DirectSpec): AgentMember = synchronized(worker.lock) {
-        val parent = root(parentId)
+        spawn(root(parentId), spec, AgentKind.DIRECT)
+    }
+
+    private fun spawn(parent: Chat, spec: DirectSpec, kind: AgentKind): AgentMember {
+        val parentId = parent.id
         AgentPolicy.validateName(spec.name)
         AgentPolicy.validateBody(spec.task)
         val boundary = if (spec.fork) {
@@ -34,15 +46,125 @@ internal class AgentRuntime(private val store: Store, private val worker: Worker
             }.lastOrNull()?.id
         } else null
         val base = boundary?.let(parent::branch) ?: Chat(newId(), spec.name)
-        val link = AgentLink(parentId, parentId, spec.name, AgentKind.DIRECT, spec.task, boundary)
+        val link = AgentLink(parentId, parentId, spec.name, kind, spec.task, boundary)
         val child = base.copy(title = spec.name, agent = link, model = spec.model ?: parent.model,
             off = AgentPolicy.disabled(parent, spec.tools), updatedAt = System.currentTimeMillis(),
             originRoutineId = null, originRunId = null, promotedAt = null,
             spent = 0, tokensIn = 0, tokensOut = 0)
-        swarm.register(child, parent.title, spec.task)
-        val member = member(parentId, spec.name)
-        worker.wake(Wake.Messages(child.id))
-        member
+        dispatch(parentId, swarm.register(child, parent.title, spec.task))
+        return member(parentId, spec.name)
+    }
+
+    private fun dispatch(rootId: String, posted: Posted): Posted {
+        val members = swarm.groupSummary(rootId).value.members
+        for (id in posted.recipients) {
+            if (id == rootId || members.any { it.chatId == id && it.state == MemberState.Working }) {
+                queued[rootId]?.remove(id)
+                worker.wake(Wake.Messages(id))
+            } else queued.getOrPut(rootId) { linkedSetOf() }.add(id)
+        }
+        return posted
+    }
+
+    fun forgetQueued(rootId: String) {
+        queued.remove(rootId)
+    }
+
+    fun restoreQueued(deliveries: List<Pair<String, String>>) {
+        for ((root, id) in deliveries) queued.getOrPut(root) { linkedSetOf() }.add(id)
+        queued.keys.toList().forEach(::resumeQueued)
+    }
+
+    fun resumeQueued(rootId: String) {
+        val pending = queued[rootId] ?: return
+        for (id in swarm.admitQueued(rootId, pending)) {
+            pending.remove(id)
+            worker.wake(Wake.Messages(id))
+        }
+        if (pending.isEmpty()) queued.remove(rootId)
+    }
+
+    fun swarmTitle(rootId: String, title: String) = synchronized(worker.lock) {
+        swarm.setGroupTitle(root(rootId).id, title)
+    }
+
+    fun swarmSpawn(rootId: String, spec: SwarmSpec): List<AgentMember> = synchronized(worker.lock) {
+        val parent = root(rootId)
+        require(spec.tasks == null || spec.n == null) { "Choose tasks or n" }
+        AgentPolicy.validateName(spec.name)
+        AgentPolicy.validateBody(spec.brief)
+        val count = spec.tasks?.size ?: spec.n ?: 1
+        val existing = list(rootId)
+        require(count in 1..(AgentPolicy.MAX_CHILDREN - existing.size)) { "Invalid shard count or agent limit reached" }
+        val specs = (1..count).map { i ->
+            val name = if (spec.n == null && spec.tasks == null) spec.name else "${spec.name}-$i"
+            AgentPolicy.validateName(name)
+            require(existing.none { it.name == name }) { "Agent name is already taken" }
+            val slice = spec.tasks?.get(i - 1)?.also { AgentPolicy.validateBody(it) }
+                ?: spec.n?.let { "Shard $i of $it" }
+            val task = if (slice == null) spec.brief else "${spec.brief}\n$slice"
+            AgentPolicy.validateBody("@$name $task")
+            DirectSpec(name, task, spec.model, spec.fork, spec.tools)
+        }
+        specs.map { spawn(parent, it, AgentKind.SWARM) }
+    }
+
+    fun swarmStatus(rootId: String): JSONObject = synchronized(worker.lock) {
+        val group = swarm.groupSummary(root(rootId).id).value
+        JSONObject().put("title", group.title ?: root(rootId).title).put("generation", group.generation)
+            .put("lastSeq", group.lastSeq).put("members", JSONArray(group.members.map {
+                describe(it).put("waitSince", it.waitSince ?: JSONObject.NULL).put("mentionsOnly", it.mentionsOnly)
+                    .put("lastSeq", swarm.lastDelivery(rootId, it.chatId))
+            }))
+    }
+
+    fun swarmModel(rootId: String, targetName: String, model: ModelChoice): List<String> = synchronized(worker.lock) {
+        val members = list(rootId).filter { it.kind == AgentKind.SWARM }
+        val exact = members.singleOrNull { it.name == targetName }
+        val targets = if (exact != null) listOf(exact) else members.filter {
+            (targetName == "all" || (it.name.startsWith("$targetName-") &&
+                it.name.removePrefix("$targetName-").toIntOrNull() != null)) &&
+                it.state in setOf(MemberState.Waiting, MemberState.Stopped)
+        }
+        require(targets.isNotEmpty()) { "No matching idle workers" }
+        targets.map { swarm.switchModel(rootId, it.chatId, model); it.name }
+    }
+
+    fun swarmKill(rootId: String, name: String) = stop(rootId, name)
+
+    private fun boardRoot(id: String): String {
+        val link = checkNotNull(store.chat(id)) { "Chat deleted" }.agent ?: return id
+        check(link.kind == AgentKind.SWARM && member(link.rootId, link.name).state != MemberState.Killed) {
+            "Board requires a live swarm member"
+        }
+        return link.rootId
+    }
+
+    fun postBoard(senderChatId: String, text: String): Posted = synchronized(worker.lock) {
+        val rootId = boardRoot(senderChatId)
+        val posted = dispatch(rootId, swarm.postBoard(rootId, senderChatId, text))
+        worker.boardPosted(senderChatId)
+        posted
+    }
+
+    fun postBoardAsOwner(rootId: String, text: String): Posted = synchronized(worker.lock) {
+        dispatch(rootId, swarm.postBoard(root(rootId).id, "owner", text, fromOwner = true))
+    }
+
+    fun readBoard(callerChatId: String, since: Int = 0, limit: Int = 20, seqs: List<Int>? = null) =
+        swarm.boardMessages(boardRoot(callerChatId), since, limit, seqs)
+
+    fun waitBoard(callerChatId: String, since: Int = 0, mentionsOnly: Boolean = true): JSONObject = synchronized(worker.lock) {
+        val rootId = boardRoot(callerChatId)
+        if (swarm.parkWait(rootId, callerChatId, since, mentionsOnly).alreadyMatched) {
+            if (swarm.pendingDeliveries(callerChatId).isNotEmpty()) worker.wake(Wake.Messages(callerChatId))
+            JSONObject().put("wokeImmediately", true)
+        } else {
+            // An already queued direct wake still needs a slot after releasing this one.
+            if (worker.yieldAgentWait(callerChatId))
+                queued.getOrPut(rootId) { linkedSetOf() }.add(callerChatId)
+            JSONObject().put("parked", true).put("since", since).put("mentionsOnly", mentionsOnly)
+        }
     }
 
     private fun member(rootId: String, name: String) =
@@ -58,6 +180,7 @@ internal class AgentRuntime(private val store: Store, private val worker: Worker
         }
         checkNotNull(store.chat(recipient)) { "Recipient deleted" }
         val result = swarm.postMessage(rootId, senderChatId, "direct", recipient, text)
+        queued[rootId]?.remove(recipient)
         worker.wake(Wake.Messages(recipient))
         result.seq
     }
@@ -79,7 +202,8 @@ internal class AgentRuntime(private val store: Store, private val worker: Worker
         val bytes = text.toByteArray()
         val reply = if (bytes.size <= AgentPolicy.MAX_BYTES) text else
             String(bytes, 0, AgentPolicy.MAX_BYTES - 6, Charsets.UTF_8) + "…"
-        sendDirect(id, "parent", reply)
+        if (store.chat(id)?.agent?.kind == AgentKind.SWARM) postBoard(id, reply)
+        else sendDirect(id, "parent", reply)
     }
 
     fun list(rootId: String): List<AgentMember> = swarm.groupSummary(root(rootId).id).value.members
@@ -106,13 +230,16 @@ internal class AgentRuntime(private val store: Store, private val worker: Worker
     fun stop(rootId: String, name: String) = synchronized(worker.lock) {
         val id = member(root(rootId).id, name).chatId
         swarm.setMemberState(rootId, id, MemberState.Killed)
+        queued[rootId]?.remove(id)
         worker.cancelWakes(id)
         worker.stop(id)
+        resumeQueued(rootId)
     }
 
     fun stopAll(rootId: String) = synchronized(worker.lock) {
         val members = list(rootId)
         swarm.bumpGeneration(rootId)
+        queued.remove(rootId)
         for (id in members.map { it.chatId } + rootId) {
             worker.cancelWakes(id)
             worker.stop(id)

@@ -37,6 +37,20 @@ const agents = Object.freeze({
   stop: name => JSON.parse(_op('agentStop', {name})),
   stopAll: () => JSON.parse(_op('agentStopAll')),
 });
+const swarm = Object.freeze({
+  title: title => JSON.parse(_op('swarmTitle', {title})),
+  spawn: spec => JSON.parse(_op('swarmSpawn', spec)),
+  status: () => JSON.parse(_op('swarmStatus')),
+  inspect: (name, {limit} = {}) => JSON.parse(_op('swarmInspect', {name, limit})),
+  model: (name, model) => JSON.parse(_op('swarmModel', {name, model})),
+  kill: name => JSON.parse(_op('swarmKill', {name})),
+  stopAll: () => JSON.parse(_op('swarmStopAll')),
+});
+const board = Object.freeze({
+  post: text => JSON.parse(_op('boardPost', {text})),
+  read: ({since, limit, seqs} = {}) => JSON.parse(_op('boardRead', {since, limit, seqs})),
+  wait: ({since, mentionsOnly} = {}) => JSON.parse(_op('boardWait', {since, mentionsOnly})),
+});
 const schedule = {
   wait: (seconds, prompt, more = {}) => {
     if (typeof seconds !== "object" && Object.keys(more).some(k => k !== "lateSeconds")) throw new Error("Unknown wait option");

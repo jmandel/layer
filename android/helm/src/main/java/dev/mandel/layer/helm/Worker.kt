@@ -143,9 +143,10 @@ class Worker(
 
     init { store.wrote = unread::saved }
 
-    internal enum class YieldReason { ScheduledWait, TriggerDisposition, Questions }
+    internal enum class YieldReason { ScheduledWait, TriggerDisposition, Questions, AgentWait }
 
     private class Busy(val child: AgentLink?, val execution: Execution? = null, val resumable: Boolean = true, val wake: LiveWake? = null) {
+        var posted = false
         var reason: YieldReason? = null
         val scheduled get() = execution?.spec
         var remaining = scheduled?.maxSteps
@@ -211,6 +212,14 @@ class Worker(
     internal fun armed(id: String, reason: YieldReason = YieldReason.ScheduledWait) = synchronized(lock) {
         busy[id]?.reason = reason
     }
+
+    internal fun yieldAgentWait(id: String): Boolean = synchronized(lock) {
+        val run = busy[id] ?: return false
+        run.reason = YieldReason.AgentWait
+        run.child != null && messages.remove(id) != null
+    }
+
+    internal fun boardPosted(id: String) = synchronized(lock) { busy[id]?.posted = true }
 
     fun edit(id: String, ask: String, text: String, files: List<Attached>) {
         val old = synchronized(lock) {
@@ -314,10 +323,12 @@ class Worker(
      */
     fun recover(resumeActive: Boolean = false, nowMs: Long = System.currentTimeMillis()) {
         synchronized(lock) {
+            val queued = store.swarm.queuedDeliveries()
             for ((root, id) in store.swarm.working()) if (id !in busy) {
                 store.chat(id)?.let { reconcileInterruptedTools(id, it) }
                 store.swarm.setMemberState(root, id, MemberState.Stopped)
             }
+            agents.restoreQueued(queued)
         }
         val pendingRuns = active?.left.orEmpty()
         val resumed = HashSet<String>()
@@ -622,10 +633,12 @@ class Worker(
             if (b.resumable) active?.clear(id)
             if (deliver(id)) return
             b.child?.let { link ->
-                runCatching { store.swarm.setMemberState(link.rootId, id, MemberState.Stopped) }
+                if (b.reason != YieldReason.AgentWait)
+                    runCatching { store.swarm.setMemberState(link.rootId, id, MemberState.Stopped) }
             }
             store.end(id)
             unread.hold(id, emptyList())
+            b.child?.let { agents.resumeQueued(it.rootId) }
         }
         if (b.scheduled == null && b.child == null) ended(id)
     }
@@ -659,7 +672,9 @@ class Worker(
                     val turn = store.run(id)?.turnId
                     val reply = store.chat(id)?.path.orEmpty().filter { it.turn == turn && it.kind == Entry.Kind.SAY }
                         .joinToString("\n") { it.text }
-                    if (!busy.getValue(id).stopped) agents.complete(id, reply)
+                    val run = busy.getValue(id)
+                    if (!run.stopped && !run.posted) agents.complete(id, reply)
+                    run.posted = false
                 }
                 if (scheduledSpec(id) != null || (!readNext(id, done = true) && !readMessages(id))) return
                 continue

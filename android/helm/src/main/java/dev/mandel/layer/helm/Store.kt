@@ -8,7 +8,7 @@ import kotlinx.coroutines.sync.withLock
 
 /** The chats, and the work going on in them. [db] has them on disk. */
 class Store(private val db: ChatDb) {
-    internal val swarm = SwarmStore(db)
+    internal val swarm = SwarmStore(db, this)
 
     /** Every chat, for Home. Null until read from disk. */
     val list = MutableStateFlow<List<Head>?>(null)

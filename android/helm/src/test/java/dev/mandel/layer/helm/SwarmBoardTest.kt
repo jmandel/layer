@@ -1,0 +1,213 @@
+package dev.mandel.layer.helm
+
+import android.content.ContextWrapper
+import dev.mandel.layer.client.inference.InferenceEvent
+import dev.mandel.layer.client.inference.Usage
+import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.flow
+import org.json.JSONObject
+import org.junit.After
+import org.junit.Assert.*
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import java.io.File
+import java.nio.file.Files
+
+@RunWith(RobolectricTestRunner::class)
+class SwarmBoardTest : World {
+    private val dir = Files.createTempDirectory("board").toFile()
+    private val chats = Chats(object : ContextWrapper(null) { override fun getFilesDir() = dir })
+    private val store = Store(chats.db)
+    private val swarm = store.swarm
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val worker = Worker(scope, store, Drafts(File(dir, "drafts"), scope, { false }, {}),
+        Unread(File(dir, "unread")), this, System::currentTimeMillis, {})
+    private val agents = worker.agents
+    private val root = "root"
+    private val group = swarm.groupSummary(root)
+    private var onAsk: suspend (String) -> Unit = {}
+
+    init {
+        store.add(Chat(root, "Coordinator").with(Entry(parent = null, kind = Entry.Kind.OWNER, text = "start")))
+        store.save(root)
+    }
+
+    override suspend fun arrive(id: String) {}
+    override fun prepare(id: String) {}
+    override fun ask(id: String, nudge: String?) = flow<InferenceEvent> {
+        onAsk(id)
+        emit(InferenceEvent.Delta("answer"))
+        emit(InferenceEvent.Completed(Usage()))
+    }
+    override suspend fun perform(id: String, call: Entry) = error("Unexpected tool")
+    override suspend fun kill(id: String) {}
+    override suspend fun cut(id: String) = ""
+    override suspend fun leave(id: String, leaf: String?) {}
+    override fun online() = true
+
+    @After fun close() {
+        runBlocking { scope.coroutineContext.job.cancelAndJoin() }
+        chats.db.close()
+        dir.deleteRecursively()
+    }
+
+    private fun register(name: String, kind: AgentKind = AgentKind.SWARM) {
+        swarm.register(Chat(name, name, agent = AgentLink(root, root, name, kind, "go")), "group", "go")
+        agents.drain(name)
+    }
+
+    private fun member(id: String) = group.value.members.single { it.chatId == id }
+
+    @Test fun routingAndBoardOnlyPagination() {
+        register("a")
+        register("b")
+        register("private", AgentKind.DIRECT)
+        assertTrue(swarm.postBoard(root, "a", "mail@b @b-long @a").recipients.isEmpty())
+        assertEquals(setOf("b"), swarm.postBoard(root, "a", "(@B)").recipients)
+        assertEquals(setOf(root), swarm.postBoard(root, "b", "@parent").recipients)
+        assertEquals(setOf(root), swarm.postBoard(root, "b", "@coordinator").recipients)
+        assertEquals(setOf(root, "a"), swarm.postBoard(root, "b", "@all").recipients)
+        assertEquals(setOf("a", "b"), swarm.postBoard(root, root, "@all").recipients)
+        val page = agents.readBoard("a", since = 2, limit = 2)
+        assertTrue(page.getBoolean("hasMore"))
+        assertEquals(5, page.getInt("nextSeq"))
+        assertEquals(4, page.getJSONArray("messages").getJSONObject(0).getInt("seq"))
+        val exact = agents.readBoard(root, 100, 1, listOf(2, 3, 6))
+        assertFalse(exact.getBoolean("hasMore"))
+        val rows = exact.getJSONArray("messages")
+        assertEquals(2, rows.length())
+        assertEquals("coordinator", rows.getJSONObject(0).getString("from"))
+        assertEquals("@parent", rows.getJSONObject(1).getString("text"))
+        assertTrue(rows.getJSONObject(1).getLong("at") > 0)
+        assertTrue(runCatching { swarm.postBoard(root, "a", "é".repeat(4097)) }.isFailure)
+    }
+
+    @Test fun privateChildrenCannotAccessBoard() {
+        register("private", AgentKind.DIRECT)
+        for (op in listOf("boardPost", "boardRead", "boardWait")) {
+            assertFalse(AgentPolicy.permits(op, emptySet(), AgentKind.DIRECT))
+            assertTrue(AgentPolicy.permits(op, emptySet(), AgentKind.SWARM))
+        }
+        assertFalse(AgentPolicy.permits("agentSend", emptySet(), AgentKind.SWARM))
+        assertTrue(runCatching { agents.postBoard("private", "hi") }.isFailure)
+        assertTrue(runCatching { agents.readBoard("private") }.isFailure)
+        assertTrue(runCatching { agents.waitBoard("private") }.isFailure)
+        assertTrue(runCatching { swarm.postBoard(root, "private", "hi") }.isFailure)
+    }
+
+    @Test fun checkBeforeParkAndRecovery() {
+        register("a")
+        register("b")
+        val since = group.value.lastSeq
+        val post = swarm.postBoard(root, "b", "news")
+        assertTrue(swarm.parkWait(root, "a", since, false).alreadyMatched)
+        assertEquals(post.seq, swarm.pendingDeliveries("a").single().seq)
+        agents.drain("a")
+        assertTrue(swarm.parkWait(root, "a", since, false).alreadyMatched)
+        assertTrue(swarm.pendingDeliveries("a").isEmpty())
+        assertFalse(swarm.parkWait(root, "a", post.seq, false).alreadyMatched)
+        worker.recover()
+        val restored = SwarmStore(chats.db).groupSummary(root).value.members.associateBy { it.name }
+        assertEquals(MemberState.Stopped, restored.getValue("b").state)
+        val waiting = restored.getValue("a")
+        assertEquals(MemberState.Waiting, waiting.state)
+        assertEquals(post.seq.toLong(), waiting.waitSince)
+        assertFalse(waiting.mentionsOnly)
+        assertEquals(setOf("a"), swarm.postBoard(root, root, "untargeted").recipients)
+        assertEquals(MemberState.Working, member("a").state)
+        assertEquals(setOf("b"), swarm.postBoard(root, root, "@b").recipients)
+        assertEquals(MemberState.Working, member("b").state)
+    }
+
+    @Test fun runtimeWaitDetectsPreviouslyDeliveredMentionAndExcludesSelf() {
+        register("reader")
+        val seq = swarm.postBoard(root, root, "@reader check").seq
+        agents.drain("reader")
+        assertTrue(agents.waitBoard("reader", seq - 1).getBoolean("wokeImmediately"))
+        assertEquals(MemberState.Working, member("reader").state)
+        swarm.postBoard(root, "reader", "@reader")
+        assertTrue(agents.waitBoard("reader", seq).getBoolean("parked"))
+        assertEquals(MemberState.Waiting, member("reader").state)
+        assertTrue(agents.waitBoard(root, group.value.lastSeq).getBoolean("parked"))
+    }
+
+    @Test fun recoveryAdmitsOnlyOverflow() = runBlocking {
+        for (i in 1..5) {
+            val name = "task-$i"
+            swarm.register(Chat(name, name, agent = AgentLink(root, root, name, AgentKind.SWARM, "go")), "group", "go")
+        }
+        worker.recover()
+        worker.join("task-5")
+        assertEquals(listOf("task-5"), swarm.readBoard(root).filter { it.body == "answer" }.map { it.sender })
+        assertTrue(group.value.members.all { it.state == MemberState.Stopped })
+    }
+
+    @Test fun finishPreservesWaitAndOwnerRevivesWithoutDuplicateReply() = runBlocking {
+        val parked = CompletableDeferred<JSONObject>()
+        onAsk = { id -> parked.complete(agents.waitBoard(id, group.value.lastSeq)) }
+        val id = agents.swarmSpawn(root, SwarmSpec("reader", "read")).single().chatId
+        worker.join(id)
+        assertTrue(withTimeout(5000) { parked.await() }.getBoolean("parked"))
+        assertEquals(MemberState.Waiting, member(id).state)
+        assertEquals(1, group.value.lastSeq)
+        val model = ModelChoice("New", "acc", "id")
+        agents.swarmModel(root, "reader", model)
+        assertEquals(model, store.chat(id)!!.model)
+        onAsk = { sender -> agents.postBoard(sender, "result") }
+        assertEquals(setOf(id), agents.postBoardAsOwner(root, "@reader continue").recipients)
+        worker.join(id)
+        assertEquals(MemberState.Stopped, member(id).state)
+        assertEquals(listOf("coordinator", "owner", "reader"), swarm.readBoard(root).map { it.sender })
+        assertEquals("owner", store.chat(id)!!.path.last { it.kind == Entry.Kind.MESSAGE }.sender)
+        onAsk = {}
+        assertEquals(setOf(root), agents.postBoardAsOwner(root, "update?").recipients)
+        worker.join(root)
+        agents.postBoard(root, "@reader again")
+        worker.join(id)
+        assertEquals("answer", swarm.readBoard(root).last().body)
+    }
+
+    @Test fun shardsForkSwitchAndCapacity() = runBlocking {
+        val gate = CompletableDeferred<Unit>()
+        onAsk = { gate.await() }
+        agents.swarmTitle(root, "Review")
+        assertTrue(runCatching { agents.swarmSpawn(root, SwarmSpec("x", "go", tasks = listOf("a"), n = 1)) }.isFailure)
+        val pair = agents.swarmSpawn(root, SwarmSpec("read", "check", fork = true, tasks = listOf("one", "two")))
+        val trio = agents.swarmSpawn(root, SwarmSpec("write", "draft", n = 3))
+        assertEquals(listOf("read-1", "read-2"), pair.map { it.name })
+        assertEquals("start", store.chat(pair.first().chatId)!!.path.first().text)
+        assertEquals("@read-2 check\ntwo", swarm.readBoard(root)[1].body)
+        assertEquals("@write-3 draft\nShard 3 of 3", swarm.readBoard(root).last().body)
+        assertEquals("Review", agents.swarmStatus(root).getString("title"))
+        assertEquals(4, group.value.members.count { it.state == MemberState.Working })
+        assertEquals(5, swarm.pendingDeliveries(trio.last().chatId).single().seq)
+        val model = ModelChoice("New", "acc", "id")
+        assertTrue(runCatching { agents.swarmModel(root, "read-1", model) }.isFailure)
+        gate.complete(Unit)
+        (pair + trio).forEach { worker.join(it.chatId) }
+        assertEquals(5, swarm.readBoard(root).count { it.body == "answer" })
+        agents.swarmModel(root, "read", model)
+        pair.forEach { assertEquals(model, store.chat(it.chatId)!!.model) }
+        agents.swarmKill(root, "read-1")
+        assertTrue(runCatching { agents.swarmModel(root, "read-1", model) }.isFailure)
+        assertEquals(4, agents.swarmModel(root, "all", ModelChoice()).size)
+    }
+
+    @Test fun preludeRoundTrip() = runBlocking {
+        val ops = mutableListOf<Pair<String, JSONObject>>()
+        val js = JsSession({ File("src/main/assets/prelude.js").readText() }) { op, args ->
+            ops += op to args
+            JSONObject().put("op", op).toString()
+        }
+        try {
+            val output = js.run("""print(swarm.title("test").op, swarm.spawn({name:"a",brief:"go",n:2}).op,
+                swarm.status().op, swarm.inspect("a-1").op, swarm.model("a","auto").op,
+                board.post("hi").op, board.read({seqs:[3]}).op, board.wait({since:4,mentionsOnly:false}).op,
+                swarm.kill("a-1").op, swarm.stopAll().op)""", 20000) {}
+            assertEquals("swarmTitle swarmSpawn swarmStatus swarmInspect swarmModel boardPost boardRead boardWait swarmKill swarmStopAll", output)
+            assertEquals(3, ops[6].second.getJSONArray("seqs").getInt(0))
+            assertFalse(ops[7].second.getBoolean("mentionsOnly"))
+        } finally { js.close() }
+    }
+}

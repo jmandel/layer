@@ -1,6 +1,9 @@
 package dev.mandel.layer.helm
 
+import android.database.Cursor
 import android.database.sqlite.SQLiteDatabase
+import org.json.JSONArray
+import org.json.JSONObject
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 
@@ -19,13 +22,18 @@ internal data class GroupSummary(
 
 internal data class AgentMessage(
     val rootId: String, val seq: Int, val senderId: String, val sender: String,
-    val channel: String, val body: String,
+    val channel: String, val body: String, val createdAt: Long,
 )
+
+internal data class ParkResult(val alreadyMatched: Boolean)
+
+private val mention = Regex("(?<![a-z0-9_-])@([a-z0-9][a-z0-9_-]{0,23})(?![a-z0-9_-])")
+private fun mentions(text: String) = mention.findAll(text.lowercase()).map { it.groupValues[1] }.toSet()
 
 internal data class Posted(val seq: Int, val recipients: Set<String>)
 
 /** All mutations and projection updates are serialized on ChatDb's queue. */
-internal class SwarmStore(private val db: ChatDb) {
+internal class SwarmStore(private val db: ChatDb, private val store: Store? = null) {
     private val summaries = mutableMapOf<String, MutableStateFlow<GroupSummary>>()
 
     private fun SQLiteDatabase.summary(root: String): GroupSummary {
@@ -59,25 +67,30 @@ internal class SwarmStore(private val db: ChatDb) {
         count("select coalesce(max(seq),0) from agent_messages where root_id=?", root).toInt()
 
     /** The chat, roster entry, first message and inbox appear together. */
-    fun register(child: Chat, title: String, task: String) = db.on {
+    fun register(child: Chat, title: String, task: String): Posted = db.on {
         val link = requireNotNull(child.agent)
         val root = link.rootId
         AgentPolicy.validateName(link.name)
         AgentPolicy.validateBody(task)
+        lateinit var posted: Posted
         db.write(null, child, listOf({
             val now = System.currentTimeMillis()
             execSQL("insert or ignore into agent_groups(root_id,title,updated_at) values(?,?,?)", arrayOf<Any?>(root, title, now))
             val group = summary(root)
             check(group.members.size < AgentPolicy.MAX_CHILDREN) { "Agent limit reached" }
             check(group.members.none { it.name == link.name }) { "Agent name is already taken" }
-            checkCapacity(group)
+            if (link.kind == AgentKind.DIRECT) checkCapacity(group)
+            val initial = if (link.kind == AgentKind.SWARM) "stopped" else "working"
             execSQL("""insert into agent_members(root_id,chat_id,parent_id,name,kind,role,state,generation,created_at,updated_at)
-                values(?,?,?,?,?,?,'working',?,?,?)""",
-                arrayOf<Any?>(root, child.id, link.parentId, link.name, link.kind.name, link.role, group.generation, now, now))
+                values(?,?,?,?,?,?,?,?,?,?)""",
+                arrayOf<Any?>(root, child.id, link.parentId, link.name, link.kind.name, link.role, initial, group.generation, now, now))
             if (link.forkEntryId != null) branched(link.parentId, child.id)
-            post(root, link.parentId, "direct", child.id, task, setOf(child.id))
+            posted = if (link.kind == AgentKind.SWARM)
+                board(root, root, "@${link.name} $task", false)
+            else post(root, link.parentId, "direct", child.id, task, setOf(child.id))
         }))
         refresh(root)
+        posted
     }
 
     private fun checkCapacity(group: GroupSummary) {
@@ -95,10 +108,11 @@ internal class SwarmStore(private val db: ChatDb) {
             it.chatId == id && it.generation == group.generation && it.state != MemberState.Killed
         }) { "Unknown or killed agent" }
         if (senderId != rootId) member(senderId)
-        if (channel == "direct") require(recipientId != null && recipients == setOf(recipientId))
+        require(channel == "direct")
+        require(recipientId != null && recipients == setOf(recipientId))
         for (id in recipients) if (id != rootId) {
             val target = member(id)
-            if (channel == "direct" && target.state != MemberState.Working) {
+            if (target.state != MemberState.Working) {
                 checkCapacity(group)
                 state(id, MemberState.Working)
             }
@@ -116,13 +130,122 @@ internal class SwarmStore(private val db: ChatDb) {
         return Posted(seq, recipients)
     }
 
+    private val fields = """m.root_id,m.seq,m.sender_id,
+        case when m.sender_id='owner' then 'owner' when m.channel='board' and m.sender_id=m.root_id
+        then 'coordinator' else coalesce(a.name,'parent') end,m.channel,m.body,m.created_at"""
+    private val senderJoin = "left join agent_members a on a.chat_id=m.sender_id and a.root_id=m.root_id"
+    private fun Cursor.message() = AgentMessage(getString(0), getInt(1), getString(2), getString(3),
+        getString(4), getString(5), getLong(6))
+
     fun pendingDeliveries(chatId: String) = db.db {
-        all("""select m.root_id,m.seq,m.sender_id,coalesce(a.name,'parent'),m.channel,m.body
-            from agent_deliveries d join agent_messages m using(root_id,seq)
-            left join agent_members a on a.chat_id=m.sender_id and a.root_id=m.root_id
-            where d.recipient_id=? and d.delivered_entry_id is null order by m.seq""", chatId) {
-            AgentMessage(getString(0), getInt(1), getString(2), getString(3), getString(4), getString(5))
+        all("""select $fields from agent_deliveries d join agent_messages m using(root_id,seq)
+            $senderJoin where d.recipient_id=? and d.delivered_entry_id is null order by m.seq""", chatId) { message() }
+    }
+
+    fun setGroupTitle(rootId: String, title: String) = change(rootId) {
+        AgentPolicy.validateBody(title)
+        val now = System.currentTimeMillis()
+        execSQL("insert or ignore into agent_groups(root_id,title,updated_at) values(?,?,?)", arrayOf<Any?>(rootId, title, now))
+        execSQL("update agent_groups set title=?,updated_at=? where root_id=?", arrayOf<Any?>(title, now, rootId))
+    }
+
+    /** Observe groupSummary.lastSeq and read only the new board entries. */
+    fun readBoard(rootId: String, since: Int = 0, limit: Int = Int.MAX_VALUE, seqs: List<Int>? = null) = db.db {
+        val filter = if (seqs.isNullOrEmpty()) "m.seq > $since order by m.seq limit $limit"
+            else "m.seq in (${seqs.joinToString()}) order by m.seq"
+        all("""select $fields from agent_messages m $senderJoin
+            where m.root_id=? and m.channel='board' and $filter""", rootId) { message() }
+    }
+
+    fun boardMessages(rootId: String, since: Int = 0, limit: Int = 20, seqs: List<Int>? = null): JSONObject {
+        val paged = seqs.isNullOrEmpty()
+        if (paged) require(limit > 0) { "Expected a positive limit" }
+        val rows = readBoard(rootId, since, limit.coerceAtMost(Int.MAX_VALUE - 1) + 1, seqs)
+        val page = if (paged) rows.take(limit) else rows
+        return JSONObject().put("messages", JSONArray(page.map {
+            JSONObject().put("seq", it.seq).put("from", it.sender).put("channel", it.channel)
+                .put("text", it.body).put("at", it.createdAt)
+        })).put("nextSeq", page.lastOrNull()?.seq ?: since).put("hasMore", rows.size > page.size)
+    }
+
+    private fun GroupSummary.live() = members.filter {
+        it.generation == generation && it.kind == AgentKind.SWARM && it.state != MemberState.Killed
+    }
+
+    fun postBoard(rootId: String, senderId: String, body: String, fromOwner: Boolean = false) =
+        change(rootId) { board(rootId, senderId, body, fromOwner) }
+
+    private fun SQLiteDatabase.board(root: String, senderId: String, body: String, fromOwner: Boolean): Posted {
+        AgentPolicy.validateBody(body)
+        val owner = fromOwner || senderId == "owner"
+        val sender = if (owner) "owner" else senderId
+        require(!owner || senderId == "owner" || senderId == root)
+        execSQL("insert or ignore into agent_groups(root_id,updated_at) values(?,?)",
+            arrayOf<Any?>(root, System.currentTimeMillis()))
+        val group = summary(root)
+        val live = group.live()
+        check(owner || sender == root || live.any { it.chatId == sender }) { "Board requires a live swarm member" }
+        val names = mentions(body)
+        val recipients = linkedSetOf<String>()
+        var slots = AgentPolicy.MAX_RUNNING - group.members.count { it.state == MemberState.Working }
+        for (m in live) {
+            if (m.chatId == sender) continue
+            if (m.name in names || "all" in names || (m.state == MemberState.Waiting && !m.mentionsOnly)) {
+                recipients += m.chatId
+                if (m.state != MemberState.Working && slots > 0) {
+                    state(m.chatId, MemberState.Working)
+                    slots--
+                }
+            }
         }
+        if (sender != root && ("parent" in names || "coordinator" in names || "all" in names ||
+                (owner && live.none { it.name in names }))) recipients += root
+        return post(root, sender, "board", null, body, recipients)
+    }
+
+    /** Snapshot overflow before interrupted Working members are reconciled to Stopped. */
+    fun queuedDeliveries() = db.db {
+        all("""select a.root_id,a.chat_id from agent_members a join agent_deliveries d
+            on d.recipient_id=a.chat_id and d.root_id=a.root_id
+            where a.kind='SWARM' and (a.state='stopped' or (a.state='waiting' and d.seq>a.wait_since))
+            and d.delivered_entry_id is null group by a.root_id,a.chat_id order by min(d.seq)""") {
+            getString(0) to getString(1)
+        }
+    }
+
+    fun admitQueued(root: String, queued: Set<String>): List<String> = change(root) {
+        val group = summary(root)
+        val slots = AgentPolicy.MAX_RUNNING - group.members.count { it.state == MemberState.Working }
+        val eligible = group.live().filter { it.state != MemberState.Working }.map { it.chatId }
+        queued.filter { it in eligible }.take(slots.coerceAtLeast(0)).onEach { state(it, MemberState.Working) }
+    }
+
+    fun parkWait(rootId: String, chatId: String, since: Int, mentionsOnly: Boolean): ParkResult = change(rootId) {
+        val coordinator = rootId == chatId
+        val member = if (coordinator) null else summary(rootId).live().single { it.chatId == chatId }
+        val matches = all("""select seq,body from agent_messages where root_id=? and channel='board'
+            and seq>? and sender_id!=?""", rootId, since.toString(), chatId) {
+            val names = mentions(getString(1))
+            getInt(0).takeIf { !mentionsOnly || "all" in names ||
+                (if (coordinator) "parent" in names || "coordinator" in names else member!!.name in names) }
+        }.filterNotNull()
+        for (seq in matches) execSQL("insert or ignore into agent_deliveries values(?,?,?,null)",
+            arrayOf<Any?>(rootId, seq, chatId))
+        if (matches.isEmpty() && !coordinator) {
+            execSQL("""update agent_members set state='waiting',wait_since=?,mentions_only=?,updated_at=?
+                where chat_id=?""", arrayOf<Any?>(since, if (mentionsOnly) 1 else 0, System.currentTimeMillis(), chatId))
+        }
+        ParkResult(matches.isNotEmpty())
+    }
+
+    fun switchModel(rootId: String, chatId: String, model: ModelChoice) = db.on {
+        val m = db.db { summary(rootId) }.live().single { it.chatId == chatId }
+        check(m.state == MemberState.Waiting || m.state == MemberState.Stopped) { "Worker must be waiting or stopped" }
+        checkNotNull(store).edit(chatId) { it.copy(model = model) }
+    }
+
+    fun lastDelivery(rootId: String, chatId: String) = db.db {
+        count("select coalesce(max(seq),0) from agent_deliveries where root_id=? and recipient_id=?", rootId, chatId)
     }
 
     /** Pass as ChatDb.write's also so a failed transcript write leaves the inbox intact. */
@@ -136,7 +259,7 @@ internal class SwarmStore(private val db: ChatDb) {
         val now = System.currentTimeMillis()
         execSQL("""update agent_members set state=?,wait_since=?,updated_at=?
             where chat_id=? and state!='killed'""",
-            arrayOf<Any?>(state.name.lowercase(), now.takeIf { state == MemberState.Waiting }, now, chatId))
+            arrayOf<Any?>(state.name.lowercase(), 0L.takeIf { state == MemberState.Waiting }, now, chatId))
         if (state == MemberState.Killed)
             delete("agent_deliveries", "recipient_id=? and delivered_entry_id is null", arrayOf(chatId))
     }
