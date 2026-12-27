@@ -259,7 +259,6 @@ internal class LiveWatchManager(
     fun finishProgram(id: String, success: Boolean) = synchronized(lock) {
         val w = active?.takeIf { it.id == id && it.provisional } ?: return@synchronized
         if (success && store.run(id)?.runToken == w.runToken) {
-            worker.yieldWatch(id)
             w.provisional = false
         } else stop(id, w.token)
     }

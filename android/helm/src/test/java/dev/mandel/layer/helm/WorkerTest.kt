@@ -88,7 +88,7 @@ class WorkerTest {
             d.manager.notices.first { C in it }
         }
         assertTrue(d.manager.watches.value.isEmpty())
-        assertEquals(1, h.asked.size)
+        assertEquals(2, h.asked.size)
     }
 
     @Test fun watchFallbackDetectsChangesWithoutEventsAndThreeFailuresEndSampling() = test {
@@ -149,7 +149,7 @@ class WorkerTest {
             val entered = CompletableDeferred<Unit>()
             val resume = CompletableDeferred<Unit>()
             h.model = {
-                if (it == 2) flow {
+                if (it == 3) flow {
                     entered.complete(Unit)
                     resume.await()
                     emit(InferenceEvent.Delta("answer"))
@@ -170,7 +170,7 @@ class WorkerTest {
             } else h.worker.stop(C)
             h.over()
             withTimeout(5000) { d.released.await() }
-            assertEquals(if (mutate) 2 else 3, h.asked.size)
+            assertEquals(if (mutate) 3 else 4, h.asked.size)
             assertEquals(1, d.releases.get())
         }
     }
@@ -287,9 +287,13 @@ class WorkerTest {
             }
             h.leaving = { manager.leave(h.store.run(C)!!) }
             h.model = {
-                if (it == 1) calls("watch") else {
-                    received.complete(requireNotNull(h.worker.liveWake(C)))
-                    says("done")
+                when (it) {
+                    1 -> calls("watch")
+                    2 -> says("watching")
+                    else -> {
+                        received.complete(requireNotNull(h.worker.liveWake(C)))
+                        says("done")
+                    }
                 }
             }
             h.tool = {
@@ -320,7 +324,7 @@ class WorkerTest {
         val attached = mutableListOf<Int?>()
         h.model = {
             attached += h.store.run(C)?.screen
-            if (it == 3) continuation.complete(h.worker.liveWake(C))
+            if (it == 4) continuation.complete(h.worker.liveWake(C))
             says("answer")
         }
         h.say("How is it going?")
@@ -393,7 +397,7 @@ class WorkerTest {
             if (taken) d.manager.taken(7, token) else d.manager.lost(d.binder)
             withTimeout(5000) { d.released.await() }
             assertTrue(d.manager.watches.value.isEmpty())
-            assertEquals(1, h.asked.size)
+            assertEquals(2, h.asked.size)
         }
     }
 
@@ -525,16 +529,63 @@ class WorkerTest {
         assertEquals(2, h.told.size)
     }
 
-    @Test fun liveYieldSkipsLaterCallsAndLeavesChatIdle() = test {
+    @Test fun armWatchAllowsFinalReplyAndKeepsWatchIntact() = test {
         val h = Helm()
-        h.model = { calls("arm", "mutate") }
-        val calls = AtomicInteger()
-        h.tool = { calls.incrementAndGet(); h.worker.yieldWatch(C); "Armed" }
+        val d = Device(h)
+        h.model = { if (it == 1) calls("watch") else says("Here are your 30 couplets.") }
+        d.arm()
+        assertEquals(2, h.asked.size)
+        assertEquals("Here are your 30 couplets.", h.chat.path.last { it.kind == Entry.Kind.SAY }.text)
+        assertEquals(WatchState.Armed, d.view.state)
+        assertEquals(0, d.releases.get())
+        assertTrue(d.manager.stop(C, d.view.token))
+        withTimeout(5000) { d.released.await() }
+    }
+
+    @Test fun stopWatchingDuringFinalReplyDoesNotCancelAnswer() = test {
+        val h = Helm()
+        val d = Device(h)
+        val inReply = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        h.model = {
+            if (it == 1) calls("watch") else flow {
+                inReply.complete(Unit)
+                release.await()
+                emit(InferenceEvent.Delta("Finished reply."))
+                emit(InferenceEvent.Completed(Usage()))
+            }
+        }
+        h.tool = { d.manager.start(C, d.server, d.options).also { d.manager.finishProgram(C, true) } }
         h.say("watch")
+        withTimeout(5000) { inReply.await() }
+        val token = d.view.token
+        assertTrue(d.manager.stop(C, token))
+        assertTrue(d.manager.watches.value.isEmpty())
+        release.complete(Unit)
         h.over()
-        assertEquals(1, calls.get())
-        assertEquals(1, h.asked.size)
-        assertEquals(ToolRun.State.STOPPED, h.chat.path.last { it.tool != null }.tool!!.state)
+        assertEquals("Finished reply.", h.chat.path.last { it.kind == Entry.Kind.SAY }.text)
+        withTimeout(5000) { d.released.await() }
+    }
+
+    @Test fun stopAnswerDuringFinalReplyKeepsCommittedWatch() = test {
+        val h = Helm()
+        val d = Device(h)
+        val inReply = CompletableDeferred<Unit>()
+        h.model = {
+            if (it == 1) calls("watch") else flow {
+                inReply.complete(Unit)
+                awaitCancellation()
+            }
+        }
+        h.tool = { d.manager.start(C, d.server, d.options).also { d.manager.finishProgram(C, true) } }
+        h.say("watch")
+        withTimeout(5000) { inReply.await() }
+        h.worker.stop(C)
+        h.over()
+        assertEquals(WatchState.Armed, d.view.state)
+        assertEquals(0, d.releases.get())
+        assertTrue(d.manager.stop(C, d.view.token))
+        withTimeout(5000) { d.released.await() }
     }
 
     private val roots = ArrayList<File>()

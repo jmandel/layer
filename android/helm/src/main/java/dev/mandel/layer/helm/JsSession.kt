@@ -100,15 +100,25 @@ class JsSession(
             }
         }
         js.function("_nap") { a ->
-            runCatching {
+            try {
                 runBlocking(job + budget) {
                     val wanted = (a[0] as Number).toLong().coerceIn(0, 60_000)
                     val left = budget.left()
-                    try { nap(minOf(wanted, left)) } catch (e: Halt) { halt(job) }
+                    try {
+                        nap(minOf(wanted, left))
+                    } catch (e: Halt) {
+                        halt(job)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        return@runBlocking "\u0000${e.message ?: e}"
+                    }
                     if (wanted >= left) awaitCancellation()
+                    ""
                 }
+            } catch (e: CancellationException) {
+                "\u0000stopped"
             }
-            null
         }
         js.function("_done") { a -> if (!halted) {
                 if (a.size != 1) {

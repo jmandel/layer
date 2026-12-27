@@ -98,12 +98,6 @@ class Worker(
         return true
     }
 
-    internal fun yieldWatch(id: String) = synchronized(lock) {
-        val b = busy.getValue(id)
-        check(!b.stopped && !b.armed && b.execution == null)
-        b.reason = YieldReason.LiveWatch
-        active?.clear(id)
-    }
     private val busy = HashMap<String, Busy>()
     private val deferred = mutableMapOf<String,List<Ask>>()
     @Volatile internal var foreground = true
@@ -120,11 +114,10 @@ class Worker(
 
     init { store.wrote = unread::saved }
 
-    internal enum class YieldReason { ScheduledWait, TriggerDisposition, Questions, LiveWatch }
+    internal enum class YieldReason { ScheduledWait, TriggerDisposition, Questions }
 
     private class Busy(val execution: Execution? = null, val resumable: Boolean = true, val wake: LiveWake? = null) {
         var reason: YieldReason? = null
-        val liveYield get() = reason == YieldReason.LiveWatch
         val scheduled get() = execution?.spec
         var remaining = scheduled?.maxSteps
         var outcome: Outcome? = null
@@ -398,7 +391,7 @@ class Worker(
         keep(id)
         val t = b.turn ?: return
         // A committed question has already ended the turn. finish() reads this message next.
-        if (b.liveYield || t.job.isCompleted || t.job.isCancelled || (b.armed && t.running == null)) return
+        if (t.job.isCompleted || t.job.isCancelled || (b.armed && t.running == null)) return
         store.phase(id, "Interrupting", clock())
         t.job.cancel()
         if (t.running != null) kill(id, b, t.job)
@@ -592,7 +585,7 @@ class Worker(
             store.end(id)
             unread.hold(id, emptyList())
         }
-        if (b.scheduled == null && !b.liveYield) ended(id)
+        if (b.scheduled == null) ended(id)
     }
 
     private suspend fun work(id: String) {

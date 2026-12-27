@@ -11,7 +11,7 @@ Use one mechanism per goal. See `guide("live-watches")` for isolated read-only c
 
 ## Resume this chat once
 
-One wait per chat. A new wait replaces the current one. End the turn after scheduling. Use `schedule.cancelWait()` to cancel. Up to five check-ins can chain within the original deadline. Keep approved conditions unchanged.
+One wait per chat. A new wait replaces the current one. After scheduling in an interactive chat, reply normally to the owner and finish your turn without sleeping or polling. Use `schedule.cancelWait()` to cancel. Up to five check-ins can chain within the original deadline. Keep approved conditions unchanged.
 
 ### Timer
 

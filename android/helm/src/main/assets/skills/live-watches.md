@@ -12,7 +12,7 @@ The first frozen `event` has `kind:"start"`. Later kinds are `screen`, `timer`, 
 
 Seed `state` with a plain finite JSON object (default `{}`, 64 KiB). Return `false` to commit changes and keep watching. Return `true` or a plain JSON object up to 4 KiB to wake with an observation. Always return explicitly. State disappears when watching ends.
 
-Print the result. Handle an immediate Matched result now. If Armed, end the program. Use `live.status()` to inspect or `live.stop()` to cancel. On resumption inspect `liveWake` and verify before acting. A timeout leaves the condition unconfirmed.
+Print the result. Handle an immediate Matched result now. If Armed, end this JS program, reply normally to the owner (including any requested content), and finish your turn without sleeping or polling; monitoring continues in the background. Use `live.status()` to inspect or `live.stop()` to cancel. On resumption inspect `liveWake` and verify before acting. A timeout leaves the condition unconfirmed.
 
 ## Read-only checks
 

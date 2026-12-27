@@ -15,7 +15,8 @@ const print = (...a) => { _print(a.map(_str).join(' ')); };
 globalThis.console = { log: print, info: print, warn: print, error: print };
 const timeLeft = () => _timeLeft();
 const capabilities = () => JSON.parse(_op('capabilities'));
-const sleep = s => _nap(Math.round(s * 1000));
+const _sleep = ms => { const r = _nap(ms); if (r && r.startsWith('\u0000')) throw new Error(r.slice(1)); };
+const sleep = s => _sleep(Math.round(s * 1000));
 
 const notifications = {recent: (app, limit=10) => JSON.parse(_op("recent", {app, limit}))};
 const _fixtures = opts => {
@@ -367,7 +368,7 @@ const ui = (() => {
       const e = find(q);
       if (e) return e;
       if (timeLeft() <= end) throw new Error('not on the screen after ' + seconds + ' s: ' + q);
-      _nap(Math.min(300, timeLeft() - end));
+      _sleep(Math.min(300, timeLeft() - end));
     }
   };
   // Anything with a place will do, such as a line from ocr.

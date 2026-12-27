@@ -390,7 +390,7 @@ class Agent(private val app: Context) {
                     }
                 }
                 store.found { chats.db.heads() }
-                watches.recover()?.let(activeRuns::clear)
+                watches.recover()
                 Phone.watches = watches
                 ready.complete(Unit)
                 val news = notRead() - prefs.getStringSet("told", emptySet()).orEmpty()
@@ -1717,7 +1717,7 @@ class Agent(private val app: Context) {
                     "\nconst triggerData = (function freeze(x){if(x && typeof x==='object'){Object.values(x).forEach(freeze);Object.freeze(x)}return x})(JSON.parse(_triggerInput()));"
                 } ?: "")
         }, nap = {
-            if (watches.provisional(id)) throw Halt()
+            check(!watches.provisional(id)) { "End the program after arming a Live Watch" }
             desks[id]?.clearObservation()
             awaitRunHelm(id)
             worker.nap(id, it)
@@ -1883,7 +1883,7 @@ class Agent(private val app: Context) {
             val action = a.getString("action")
             val result = app.jobs.bridge(id, action, a, disabled(id), chat(id)?.model ?: model.value,
                 scheduled(id), guests.containsKey(id), execution(id))
-            if (action in setOf("wait","watch","waitForNotification") && JSONObject(result).optString("state") == "Waiting")
+            if (execution(id) != null && action in setOf("wait","watch","waitForNotification") && JSONObject(result).optString("state") == "Waiting")
                 worker.armed(id)
             return result
         }
