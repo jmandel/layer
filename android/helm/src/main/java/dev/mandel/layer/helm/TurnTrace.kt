@@ -35,6 +35,9 @@ data class TurnTrace(
     val kvCacheHit: Boolean? = null,
     val contextTokensAfter: Long? = null,
     val cacheMissReason: String? = null,
+    val offerId: String? = null,
+    val upstream: String? = null,
+    val servedTier: String? = null,
 ) {
     fun encode(): JSONObject = JSONObject().apply {
         put("turnId", turnId)
@@ -61,6 +64,9 @@ data class TurnTrace(
         kvCacheHit?.let { put("kvCacheHit", it) }
         contextTokensAfter?.let { put("contextTokensAfter", it) }
         cacheMissReason?.let { put("cacheMissReason", it) }
+        offerId?.let { put("offerId", it) }
+        upstream?.let { put("upstream", it) }
+        servedTier?.let { put("servedTier", it) }
     }
 
     companion object {
@@ -75,6 +81,9 @@ data class TurnTrace(
             modelId: String?,
             finishReason: String?,
             usage: Usage?,
+            offerId: String? = null,
+            upstream: String? = null,
+            servedTier: String? = null,
         ): TurnTrace {
             val m: InferenceMetrics? = usage?.metrics
             return TurnTrace(
@@ -102,6 +111,9 @@ data class TurnTrace(
                 kvCacheHit = m?.kvCacheHit,
                 contextTokensAfter = m?.contextTokensAfter,
                 cacheMissReason = m?.cacheMissReason,
+                offerId = offerId,
+                upstream = upstream,
+                servedTier = servedTier,
             )
         }
 

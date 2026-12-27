@@ -9,9 +9,12 @@ import dev.mandel.layer.client.inference.InferenceErrorCode
 import dev.mandel.layer.client.inference.InferenceEvent
 import dev.mandel.layer.client.inference.Provider
 import dev.mandel.layer.client.inference.Route
+import dev.mandel.layer.client.inference.ServingInfo
 import dev.mandel.layer.client.inference.Usage
 import dev.mandel.layer.inference.CloudAccount
 import dev.mandel.layer.inference.CloudModelOption
+import dev.mandel.layer.inference.CloudModelOptions
+import dev.mandel.layer.inference.CloudModelOptionsCodec
 import dev.mandel.layer.inference.awaitResponse
 import dev.mandel.layer.inference.withImmediateCancelHook
 import kotlinx.coroutines.CancellationException
@@ -56,6 +59,7 @@ class OpenAiResponsesEngine(
         maxOutputTokens: Int,
         displayLabel: String? = null,
         conversation: ResolvedConversation? = null,
+        options: CloudModelOptions = CloudModelOptions(),
     ): Flow<InferenceEvent> = channelFlow {
         if (parts.any { it.audioBytes != null && it.audioBytes.isNotEmpty() }) {
             send(
@@ -137,6 +141,8 @@ class OpenAiResponsesEngine(
         val payload = conversation?.let {
             ResponsesChat.payload(modelId, it, isChatGptPlan, maxOutputTokens, reasons = !supportsTemperature(modelId))
         } ?: single
+        val explicitReasoningEffort = options.reasoning?.effort != null
+        CloudModelOptionsCodec.applyOpenAiOptions(payload, options, isChatGptPlan)
         val toolCalls = ResponsesChat.Reader()
 
         fun request() = http.newCall(
@@ -153,17 +159,24 @@ class OpenAiResponsesEngine(
         var outTokens: Long? = null
         var finish = FinishReason.STOP
         var sawTerminal = false
+        var servedTier: String? = null
+        fun currentServing(): ServingInfo? = servedTier?.let { ServingInfo(serviceTier = it) }
 
         try {
             currentCoroutineContext().ensureActive()
             var earlyExit = false
             var answer = call.awaitResponse()
             // Nice to have, but not every model or plan takes them: drop what's refused and ask again.
+            // Never silently strip explicit reasoning.effort or service_tier requested by a model preset.
             while (answer.code == 400) {
-                val refused = refusedOption(answer.peekBody(64 * 1024L).string(), payload) ?: break
+                val refused = refusedOption(answer.peekBody(64 * 1024L).string(), payload, explicitReasoningEffort) ?: break
                 Log.i(TAG, "$modelId refused $refused; asking without it")
                 answer.close()
-                payload.remove(refused)
+                if (refused == "reasoning.summary") {
+                    payload.optJSONObject("reasoning")?.remove("summary")
+                } else {
+                    payload.remove(refused)
+                }
                 call = request()
                 answer = call.awaitResponse()
             }
@@ -200,12 +213,19 @@ class OpenAiResponsesEngine(
 
                             toolCalls.read(type, obj)?.let { send(it) }
                             when (type) {
+                                "response.created" -> {
+                                    (obj.optJSONObject("response")?.opt("service_tier") as? String)
+                                        ?.trim()?.takeIf { it.isNotEmpty() }?.let { servedTier = it }
+                                }
                                 "response.output_text.delta" -> {
                                     val delta = obj.optString("delta")
                                     if (delta.isNotEmpty()) send(InferenceEvent.Delta(delta))
                                 }
                                 "response.completed" -> {
-                                    val u = obj.optJSONObject("response")?.optJSONObject("usage")
+                                    val respObj = obj.optJSONObject("response")
+                                    (respObj?.opt("service_tier") as? String)
+                                        ?.trim()?.takeIf { it.isNotEmpty() }?.let { servedTier = it }
+                                    val u = respObj?.optJSONObject("usage")
                                     if (u != null) {
                                         if (u.has("input_tokens")) inTokens = u.optLong("input_tokens")
                                         if (u.has("output_tokens")) outTokens = u.optLong("output_tokens")
@@ -214,7 +234,10 @@ class OpenAiResponsesEngine(
                                     sawTerminal = true
                                 }
                                 "response.incomplete" -> {
-                                    val u = obj.optJSONObject("response")?.optJSONObject("usage")
+                                    val respObj = obj.optJSONObject("response")
+                                    (respObj?.opt("service_tier") as? String)
+                                        ?.trim()?.takeIf { it.isNotEmpty() }?.let { servedTier = it }
+                                    val u = respObj?.optJSONObject("usage")
                                     if (u != null) {
                                         if (u.has("input_tokens")) inTokens = u.optLong("input_tokens")
                                         if (u.has("output_tokens")) outTokens = u.optLong("output_tokens")
@@ -223,8 +246,11 @@ class OpenAiResponsesEngine(
                                     sawTerminal = true
                                 }
                                 "response.failed", "error" -> {
+                                    val respObj = obj.optJSONObject("response")
+                                    (respObj?.opt("service_tier") as? String)
+                                        ?.trim()?.takeIf { it.isNotEmpty() }?.let { servedTier = it }
                                     val errObj = obj.optJSONObject("error")
-                                        ?: obj.optJSONObject("response")?.optJSONObject("error")
+                                        ?: respObj?.optJSONObject("error")
                                     val errCodeStr = errObj?.optString("code").orEmpty()
                                     val errTypeStr = errObj?.optString("type").orEmpty()
                                     val errCode = if (
@@ -239,7 +265,7 @@ class OpenAiResponsesEngine(
                                     val msg = errObj?.optString("message").orEmpty().ifBlank {
                                         if (isChatGptPlan) "ChatGPT plan request failed." else "OpenAI request failed."
                                     }
-                                    send(InferenceEvent.Failed(InferenceError(errCode, msg)))
+                                    send(InferenceEvent.Failed(InferenceError(errCode, msg), serving = currentServing()))
                                     streamFailed = true
                                     return@read false
                                 }
@@ -260,6 +286,7 @@ class OpenAiResponsesEngine(
                             InferenceErrorCode.PROVIDER_ERROR,
                             "OpenAI stream ended unexpectedly before completion.",
                         ),
+                        serving = currentServing(),
                     ),
                 )
                 return@channelFlow
@@ -274,6 +301,7 @@ class OpenAiResponsesEngine(
                         costSource = if (isChatGptPlan) CostSource.INCLUDED_IN_PLAN else CostSource.UNKNOWN,
                     ),
                     finishReason = endOf(toolCalls.calls > 0, finish),
+                    serving = currentServing(),
                 ),
             )
         } catch (ce: CancellationException) {
@@ -586,10 +614,27 @@ class OpenAiResponsesEngine(
 
         /** Reasoning models (`o1`, `o3`, `o4`, `gpt-5*`) reject `temperature` on `/v1/responses`. */
         /** The optional field an error 400 is about, if it's one we can do without. */
-        internal fun refusedOption(errorBody: String, payload: JSONObject): String? {
+        internal fun refusedOption(
+            errorBody: String,
+            payload: JSONObject,
+            explicitReasoningEffort: Boolean = false,
+        ): String? {
             val e = runCatching { JSONObject(errorBody).optJSONObject("error") }.getOrNull()
             val about = listOf(e?.optString("param").orEmpty(), e?.optString("message").orEmpty())
-            return listOf("prompt_cache_key", "reasoning", "temperature", "max_output_tokens").firstOrNull { f -> payload.has(f) && about.any { f in it } }
+            val matched = listOf("prompt_cache_key", "reasoning", "temperature", "max_output_tokens")
+                .firstOrNull { f -> payload.has(f) && about.any { f in it } }
+                ?: return null
+            if (matched == "reasoning" && explicitReasoningEffort) {
+                val reasoning = payload.optJSONObject("reasoning")
+                val mentionsSummary = about.any { it.contains("summar", ignoreCase = true) }
+                val mentionsEffort = about.any { it.contains("effort", ignoreCase = true) }
+                return if (reasoning != null && reasoning.has("summary") && mentionsSummary && !mentionsEffort) {
+                    "reasoning.summary"
+                } else {
+                    null
+                }
+            }
+            return matched
         }
 
         internal fun supportsTemperature(modelId: String): Boolean {

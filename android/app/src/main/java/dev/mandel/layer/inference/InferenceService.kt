@@ -385,7 +385,42 @@ class InferenceService : Service() {
                 return
             }
             scope.launch {
-                val res = handleSetCloudModelOffered(callerPkg, cleanAcc, cleanModel, offered)
+                val res = handleSetCloudModelOffer(
+                    callerPkg,
+                    dev.mandel.layer.client.inference.CloudModelOfferMutation(
+                        accountId = cleanAcc,
+                        operation = if (offered) "upsert" else "remove",
+                        modelId = cleanModel,
+                    ),
+                )
+                sendBundle(callback, InferenceWire.encodeModelOfferResult(res))
+            }
+        }
+
+        override fun setCloudModelOffer(offer: Bundle?, callback: IInferenceCallback?) {
+            if (callback == null) return
+            val uid = Binder.getCallingUid()
+            val callerPkg = resolveSingleCallerPackage(packageManager.getPackagesForUid(uid))
+            val mutation = InferenceWire.decodeModelOfferMutation(offer)
+            if (callerPkg == null || callerPkg !in MODEL_MANAGEMENT_PACKAGES || InferenceStore.isCloudProhibited(callerPkg)) {
+                sendBundle(
+                    callback,
+                    InferenceWire.encodeModelOfferResult(
+                        dev.mandel.layer.client.inference.CloudModelOfferResult(
+                            accountId = mutation.accountId,
+                            modelId = mutation.modelId,
+                            offerId = mutation.presetId ?: mutation.modelId,
+                            offered = false,
+                            changed = false,
+                            errorCode = "ACCESS_DENIED",
+                            error = "This app isn't allowed to change Layer's offered models.",
+                        ),
+                    ),
+                )
+                return
+            }
+            scope.launch {
+                val res = handleSetCloudModelOffer(callerPkg, mutation)
                 sendBundle(callback, InferenceWire.encodeModelOfferResult(res))
             }
         }
@@ -465,13 +500,23 @@ class InferenceService : Service() {
                 }
             }
             val activeId = resolveCloudModelId(acc.provider, acc.meta.optString("model"), effective.models)
-            val visible = CloudModelOffers.visibleOffers(acc.provider, activeId, store.getOfferedModelIds(acc.id), effective.models)
+            val projected = CloudModelOffers.projectOffers(
+                account = acc,
+                activeModelId = activeId,
+                storedOffers = store.getOfferedModels(acc.id, acc.provider),
+                catalog = effective.models,
+            )
+            val ordinaryOffered = projected.filter { it.id == it.modelId }.mapTo(HashSet()) { it.id }
+            val presetsByModelId = projected
+                .filter { it.id.startsWith(CloudModelOffer.PRESET_PREFIX) }
+                .groupBy({ it.modelId }, { it.id })
             sources += CloudModelOffers.SearchSource(
                 accountId = acc.id,
                 provider = acc.provider,
                 activeModelId = activeId,
-                offeredIds = visible.mapTo(HashSet()) { it.id },
+                offeredIds = ordinaryOffered,
                 catalog = effective.models,
+                presetsByModelId = presetsByModelId,
             )
             statuses += dev.mandel.layer.client.inference.CloudModelSearchAccountStatus(
                 accountId = acc.id,
@@ -495,50 +540,106 @@ class InferenceService : Service() {
         )
     }
 
-    private suspend fun handleSetCloudModelOffered(
+    private suspend fun handleSetCloudModelOffer(
         callerPkg: String,
-        accountId: String,
-        modelId: String,
-        offered: Boolean,
+        m: dev.mandel.layer.client.inference.CloudModelOfferMutation,
     ): dev.mandel.layer.client.inference.CloudModelOfferResult {
+        val op = m.operation.trim().lowercase(java.util.Locale.US)
+        val accountId = m.accountId.trim()
+        val modelId = m.modelId.trim()
+        val rawOfferId = m.presetId?.trim()?.takeIf { it.isNotEmpty() } ?: modelId
+        if (op != "upsert" && op != "remove") {
+            return dev.mandel.layer.client.inference.CloudModelOfferResult(
+                accountId, modelId, false, false, "INVALID_ARGUMENT", "Operation must be 'upsert' or 'remove'.", rawOfferId,
+            )
+        }
         if (!validId(accountId) || !validId(modelId)) {
             return dev.mandel.layer.client.inference.CloudModelOfferResult(
-                accountId, modelId, false, false, "INVALID_ARGUMENT", "Valid accountId and modelId are required.",
+                accountId, modelId, false, false, "INVALID_ARGUMENT", "Valid accountId and modelId are required.", rawOfferId,
             )
         }
         if (!store.getGrant(callerPkg).cloudAllowed) {
             return dev.mandel.layer.client.inference.CloudModelOfferResult(
-                accountId, modelId, false, false, "ACCESS_REQUIRED", "Allow cloud AI access for this app in Layer → AI & Models.",
+                accountId, modelId, false, false, "ACCESS_REQUIRED", "Allow cloud AI access for this app in Layer → AI & Models.", rawOfferId,
             )
         }
         val acc = store.getAccount(accountId)
             ?: return dev.mandel.layer.client.inference.CloudModelOfferResult(
-                accountId, modelId, false, false, "ACCOUNT_NOT_CONNECTED", "Account '$accountId' is not connected in Layer.",
+                accountId, modelId, false, false, "ACCOUNT_NOT_CONNECTED", "Account '$accountId' is not connected in Layer.", rawOfferId,
             )
         if (acc.provider !in setOf(Provider.OPENROUTER, Provider.CHATGPT, Provider.OPENAI_API)) {
             return dev.mandel.layer.client.inference.CloudModelOfferResult(
-                accountId, modelId, false, false, "UNSUPPORTED_PROVIDER", "Provider '${acc.provider.wire}' does not support offered cloud models.",
+                accountId, modelId, false, false, "UNSUPPORTED_PROVIDER", "Provider '${acc.provider.wire}' does not support offered cloud models.", rawOfferId,
             )
         }
+
+        if (op == "remove") {
+            val catalog = store.getCachedCloudModels(acc.id)
+            val activeId = resolveCloudModelId(acc.provider, acc.meta.optString("model"), catalog)
+            return store.removeModelOffer(
+                accountId = acc.id,
+                provider = acc.provider,
+                activeModelId = activeId,
+                offerId = modelId,
+                catalog = catalog,
+            )
+        }
+
+        if (modelId.startsWith(CloudModelOffer.PRESET_PREFIX)) {
+            return dev.mandel.layer.client.inference.CloudModelOfferResult(
+                accountId, modelId, false, false, "INVALID_ARGUMENT",
+                "modelId must be an upstream model ID, not a preset ID; pass presetId separately.",
+                rawOfferId,
+            )
+        }
+        val parsedOptions: CloudModelOptions? = if (m.hasOptions) {
+            val rawJson = m.optionsJson
+            if (rawJson == null) {
+                CloudModelOptions()
+            } else {
+                try {
+                    CloudModelOptionsCodec.parseStrict(rawJson, acc.provider)
+                } catch (e: InvalidModelOptionException) {
+                    return dev.mandel.layer.client.inference.CloudModelOfferResult(
+                        accountId, modelId, false, false, "INVALID_OPTIONS", e.message, rawOfferId,
+                    )
+                }
+            }
+        } else {
+            null
+        }
+
         var catalog = store.getCachedCloudModels(acc.id)
-        if (offered && catalog.none { it.id == modelId }) {
+        if (catalog.none { it.id == modelId }) {
             coalescedCatalogRefresh(acc.id).onSuccess { catalog = it.models }
         }
         // Recheck grant & account before committing mutation.
         val currentAcc = store.getAccount(acc.id)
-        if (currentAcc == null || !store.getGrant(callerPkg).cloudAllowed) {
+        if (currentAcc == null || currentAcc.provider != acc.provider || !store.getGrant(callerPkg).cloudAllowed) {
             return dev.mandel.layer.client.inference.CloudModelOfferResult(
-                accountId, modelId, false, false, "ACCESS_REQUIRED", "Cloud access or account changed before commit.",
+                accountId, modelId, false, false, "ACCESS_REQUIRED", "Cloud access or account changed before commit.", rawOfferId,
             )
         }
         val activeId = resolveCloudModelId(currentAcc.provider, currentAcc.meta.optString("model"), catalog)
-        return store.setModelOffered(
+        val res = store.upsertModelOffer(
             accountId = currentAcc.id,
             provider = currentAcc.provider,
             activeModelId = activeId,
             modelId = modelId,
-            offered = offered,
+            presetId = m.presetId,
+            hasLabel = m.hasLabel,
+            label = m.label,
+            hasOptions = m.hasOptions,
+            options = parsedOptions,
             catalog = catalog,
+        )
+        if (res.errorCode != null) return res
+        val savedOpts = res.optionsJson?.let {
+            runCatching { CloudModelOptionsCodec.parseStrict(it, currentAcc.provider) }.getOrNull()
+        } ?: CloudModelOptions()
+        val effectiveOpts = CloudModelOptionsCodec.enforceAccountPolicy(currentAcc, savedOpts)
+        return res.copy(
+            effectiveOptionsJson = CloudModelOptionsCodec.encodeJsonOrNull(effectiveOpts),
         )
     }
 
@@ -803,8 +904,8 @@ class InferenceService : Service() {
                     cacheScope = req.cacheScope,
                     scopedId = scopedId,
                 )
-                Provider.OPENROUTER -> openRouter.generate(account!!, modelId, parts, req.temperature, req.maxOutputTokens, displayLabel, chat)
-                Provider.OPENAI_API, Provider.CHATGPT -> openAi.generate(account!!, modelId, parts, req.temperature, req.maxOutputTokens, displayLabel, chat)
+                Provider.OPENROUTER -> openRouter.generate(account!!, modelId, parts, req.temperature, req.maxOutputTokens, displayLabel, chat, resolved.options)
+                Provider.OPENAI_API, Provider.CHATGPT -> openAi.generate(account!!, modelId, parts, req.temperature, req.maxOutputTokens, displayLabel, chat, resolved.options)
                 else -> {
                     sendEvent(
                         callback,
@@ -944,8 +1045,10 @@ class InferenceService : Service() {
         val local: Boolean = true,
         val provider: Provider? = null,
         val modelId: String? = null,
+        val offerId: String? = null,
         val account: CloudAccount? = null,
         val displayLabel: String? = null,
+        val options: CloudModelOptions = CloudModelOptions(),
         val error: InferenceError? = null,
     )
 
@@ -993,15 +1096,33 @@ class InferenceService : Service() {
 
         fun resolveCloudAccount(acc: CloudAccount, overrideModelId: String? = null): ResolvedRoute {
             val cachedModels = store.getCachedCloudModels(acc.id)
-            val modelId = overrideModelId?.trim()?.takeIf { it.isNotEmpty() }
+            val requestedId = overrideModelId?.trim()?.takeIf { it.isNotEmpty() }
                 ?: resolveCloudModelId(acc.provider, acc.meta.optString("model"), cachedModels)
-            val label = CloudModelCatalog.resolveLabel(modelId, cachedModels)
+            val storedOffers = store.getOfferedModels(acc.id, acc.provider)
+            val matchedOffer = storedOffers?.firstOrNull { it.id == requestedId }
+            if (matchedOffer == null && requestedId.startsWith(CloudModelOffer.PRESET_PREFIX)) {
+                return ResolvedRoute(
+                    error = InferenceError(
+                        InferenceErrorCode.MODEL_MISSING,
+                        "Model preset '$requestedId' no longer exists on '${acc.id}'.",
+                    ),
+                )
+            }
+            val upstreamModelId = matchedOffer?.modelId ?: requestedId
+            val label = matchedOffer?.label?.takeIf { it.isNotBlank() }
+                ?: CloudModelCatalog.resolveLabel(upstreamModelId, cachedModels)
+            val effectiveOptions = CloudModelOptionsCodec.enforceAccountPolicy(
+                acc,
+                matchedOffer?.options ?: CloudModelOptions(),
+            )
             return ResolvedRoute(
                 local = false,
                 provider = acc.provider,
-                modelId = modelId,
+                modelId = upstreamModelId,
+                offerId = requestedId,
                 account = acc,
                 displayLabel = label,
+                options = effectiveOptions,
             )
         }
 
@@ -1148,43 +1269,46 @@ class InferenceService : Service() {
                 Provider.OPENAI_API -> " · OpenAI API"
                 else -> ""
             }
-            fun toModelInfo(acc: CloudAccount, o: CloudModelOption): ModelInfo {
-                val shortModel = CloudModelCatalog.resolveLabel(o.id, listOf(o))
+            fun toModelInfo(acc: CloudAccount, p: CloudModelOffers.ProjectedOffer): ModelInfo {
                 val label = when (acc.provider) {
-                    Provider.OPENROUTER, Provider.CHATGPT, Provider.OPENAI_API -> shortModel + suffix(acc.provider)
+                    Provider.OPENROUTER, Provider.CHATGPT, Provider.OPENAI_API -> p.label + suffix(acc.provider)
                     Provider.GEMMA, Provider.AICORE_PROMPT, Provider.AICORE_DESCRIPTION -> acc.label
                 }
-                val inputs = if (o.vision) setOf(InputModality.TEXT, InputModality.IMAGE) else setOf(InputModality.TEXT)
+                val inputs = if (p.vision) setOf(InputModality.TEXT, InputModality.IMAGE) else setOf(InputModality.TEXT)
                 return ModelInfo(
-                    id = o.id,
+                    id = p.id,
                     provider = acc.provider,
                     accountId = acc.id,
                     label = label,
                     inputs = inputs,
                     maxImages = if (InputModality.IMAGE in inputs) 4 else 0,
-                    contextTokens = o.contextTokens?.takeIf { it > 0 },
+                    contextTokens = p.contextTokens?.takeIf { it > 0 },
                     maxOutputTokens = 4096,
                     streaming = true,
                     availability = Availability.READY,
+                    upstreamModelId = p.modelId.takeIf { it != p.id },
+                    optionsJson = CloudModelOptionsCodec.encodeJsonOrNull(p.options),
+                    effectiveOptionsJson = CloudModelOptionsCodec.encodeJsonOrNull(p.effectiveOptions),
                 )
             }
             for (acc in accounts) {
                 val cachedModels = store.getCachedCloudModels(acc.id)
                 val modelId = resolveCloudModelId(acc.provider, acc.meta.optString("model"), cachedModels)
                 if (modelId.isBlank()) continue
-                val visible = CloudModelOffers.visibleOffers(
-                    provider = acc.provider,
+                val projected = CloudModelOffers.projectOffers(
+                    account = acc,
                     activeModelId = modelId,
-                    explicitOfferIds = store.getOfferedModelIds(acc.id),
+                    storedOffers = store.getOfferedModels(acc.id, acc.provider),
                     catalog = cachedModels,
                 )
-                val activeInfo = toModelInfo(acc, visible.first())
-                for (opt in visible) models += toModelInfo(acc, opt)
+                val activeProjected = projected.first()
+                val activeInfo = toModelInfo(acc, activeProjected)
+                for (p in projected) models += toModelInfo(acc, p)
                 profiles += Profile(
                     id = acc.id,
                     label = activeInfo.label,
                     accountId = acc.id,
-                    modelId = modelId,
+                    modelId = activeProjected.id,
                     provider = acc.provider,
                     local = false,
                     inputs = activeInfo.inputs,

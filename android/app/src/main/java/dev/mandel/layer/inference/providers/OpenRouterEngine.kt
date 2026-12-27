@@ -10,9 +10,12 @@ import dev.mandel.layer.client.inference.InferenceErrorCode
 import dev.mandel.layer.client.inference.InferenceEvent
 import dev.mandel.layer.client.inference.Provider
 import dev.mandel.layer.client.inference.Route
+import dev.mandel.layer.client.inference.ServingInfo
 import dev.mandel.layer.client.inference.Usage
 import dev.mandel.layer.inference.CloudAccount
 import dev.mandel.layer.inference.CloudModelOption
+import dev.mandel.layer.inference.CloudModelOptions
+import dev.mandel.layer.inference.CloudModelOptionsCodec
 import dev.mandel.layer.inference.awaitResponse
 import dev.mandel.layer.inference.withImmediateCancelHook
 import kotlinx.coroutines.CancellationException
@@ -81,6 +84,7 @@ class OpenRouterEngine(
         maxOutputTokens: Int,
         displayLabel: String? = null,
         conversation: ResolvedConversation? = null,
+        options: CloudModelOptions = CloudModelOptions(),
     ): Flow<InferenceEvent> = channelFlow {
         if (parts.any { it.audioBytes != null && it.audioBytes.isNotEmpty() }) {
             send(
@@ -107,7 +111,7 @@ class OpenRouterEngine(
             return@channelFlow
         }
 
-        val zdrOnly = account.meta.optBoolean("zdr_only", false)
+        val effectiveOptions = CloudModelOptionsCodec.enforceAccountPolicy(account, options)
         val resolvedLabel = displayLabel?.takeIf { it.isNotBlank() }
             ?: modelId.substringAfterLast('/').ifBlank { modelId }
         val baseRoute = Route(
@@ -147,15 +151,7 @@ class OpenRouterEngine(
                 ),
             )
         val toolCalls = CompletionsChat.Reader()
-        if (zdrOnly) {
-            payload.put(
-                "provider",
-                JSONObject()
-                    .put("data_collection", "deny")
-                    .put("allow_fallbacks", false)
-                    .put("zdr", true),
-            )
-        }
+        CloudModelOptionsCodec.applyOpenRouterOptions(payload, effectiveOptions)
 
         val req = Request.Builder()
             .url(chatUrl)
@@ -174,6 +170,10 @@ class OpenRouterEngine(
         var sawTerminal = false
         var startedSent = false
         var upstreamProvider: String? = null
+        var servedTier: String? = null
+        fun currentServing(): ServingInfo? =
+            ServingInfo(upstream = upstreamProvider, serviceTier = servedTier)
+                .takeIf { it.upstream != null || it.serviceTier != null }
 
         try {
             currentCoroutineContext().ensureActive()
@@ -226,16 +226,25 @@ class OpenRouterEngine(
                             }
                             val obj = runCatching { JSONObject(data) }.getOrNull() ?: return@read true
 
+                            (obj.opt("provider") as? String)?.trim()?.takeIf { it.isNotEmpty() }?.let {
+                                upstreamProvider = it
+                            }
+                            (obj.opt("service_tier") as? String)?.trim()?.takeIf { it.isNotEmpty() }?.let {
+                                servedTier = it
+                            }
+
                             obj.optJSONObject("error")?.let { err ->
                                 val msg = err.optString("message").ifBlank { "OpenRouter stream error." }
-                                send(InferenceEvent.Failed(InferenceError(InferenceErrorCode.PROVIDER_ERROR, msg)))
+                                send(
+                                    InferenceEvent.Failed(
+                                        InferenceError(InferenceErrorCode.PROVIDER_ERROR, msg),
+                                        serving = currentServing(),
+                                    ),
+                                )
                                 streamFailed = true
                                 return@read false
                             }
 
-                            if (upstreamProvider == null) {
-                                upstreamProvider = obj.optString("provider").takeIf { it.isNotBlank() }
-                            }
                             if (!startedSent) {
                                 startedSent = true
                                 send(InferenceEvent.Started(baseRoute.copy(upstream = upstreamProvider)))
@@ -282,6 +291,7 @@ class OpenRouterEngine(
                             InferenceErrorCode.PROVIDER_ERROR,
                             "OpenRouter stream ended unexpectedly before completion.",
                         ),
+                        serving = currentServing(),
                     ),
                 )
                 return@channelFlow
@@ -300,6 +310,7 @@ class OpenRouterEngine(
                         costSource = if (costMicros != null) CostSource.PROVIDER_REPORTED else CostSource.UNKNOWN,
                     ),
                     finishReason = endOf(toolCalls.any, finish),
+                    serving = currentServing(),
                 ),
             )
         } catch (ce: CancellationException) {
@@ -310,10 +321,10 @@ class OpenRouterEngine(
                 throw CancellationException("OpenRouter request cancelled", io)
             }
             Log.w(TAG, "OpenRouter network failure", io)
-            send(InferenceEvent.Failed(InferenceError(InferenceErrorCode.NETWORK, "Couldn't reach OpenRouter.")))
+            send(InferenceEvent.Failed(InferenceError(InferenceErrorCode.NETWORK, "Couldn't reach OpenRouter."), serving = currentServing()))
         } catch (t: Throwable) {
             Log.w(TAG, "OpenRouter request failed", t)
-            send(InferenceEvent.Failed(InferenceError(InferenceErrorCode.PROVIDER_ERROR, "Couldn't reach OpenRouter.")))
+            send(InferenceEvent.Failed(InferenceError(InferenceErrorCode.PROVIDER_ERROR, "Couldn't reach OpenRouter."), serving = currentServing()))
         }
     }.flowOn(Dispatchers.IO)
 

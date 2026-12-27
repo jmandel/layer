@@ -81,10 +81,18 @@ class ConversationsTest {
 
     @Test fun dropsOnlyOptionsItCanDoWithout() {
         val o = ResponsesChat.payload("m", resolved, plan = true, maxOutputTokens = 9, reasons = true)
-        fun refused(j: String) = dev.mandel.layer.inference.providers.OpenAiResponsesEngine.refusedOption(j, o)
+        fun refused(j: String, explicitEffort: Boolean = false) =
+            dev.mandel.layer.inference.providers.OpenAiResponsesEngine.refusedOption(j, o, explicitEffort)
         assertEquals("reasoning", refused("""{"error":{"param":"reasoning.summary","message":"no"}}"""))
         assertEquals("prompt_cache_key", refused("""{"error":{"message":"Unsupported parameter: prompt_cache_key"}}"""))
         assertEquals(null, refused("""{"error":{"param":"tools","message":"bad tools"}}"""))
         assertEquals(null, refused("""{"detail":"nope"}"""))
+
+        // With an explicit reasoning.effort preset, only auto-added reasoning.summary may be dropped.
+        o.getJSONObject("reasoning").put("effort", "high")
+        o.put("service_tier", "priority")
+        assertEquals("reasoning.summary", refused("""{"error":{"param":"reasoning.summary","message":"organization must be verified for summaries"}}""", explicitEffort = true))
+        assertEquals(null, refused("""{"error":{"param":"reasoning.effort","message":"unsupported effort"}}""", explicitEffort = true))
+        assertEquals(null, refused("""{"error":{"param":"service_tier","message":"unsupported service_tier"}}""", explicitEffort = true))
     }
 }

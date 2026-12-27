@@ -155,8 +155,37 @@ const models = {
     refresh: !!opts?.refresh,
     limit: opts?.limit == null ? 20 : Number(opts.limit),
   })),
-  add: (accountId, modelId) => JSON.parse(_op('modelAdd', { accountId: String(accountId), modelId: String(modelId) })),
-  remove: (accountId, modelId) => JSON.parse(_op('modelRemove', { accountId: String(accountId), modelId: String(modelId) })),
+  add: (accountId, modelId, opts) => {
+    const a = { accountId: String(accountId), modelId: String(modelId) };
+    if (opts !== undefined) {
+      if (!opts || typeof opts !== 'object' || Array.isArray(opts)) throw new Error('models.add options must be an object');
+      const allowed = new Set(['presetId', 'label', 'options']);
+      for (const k of Object.keys(opts)) {
+        if (!allowed.has(k)) throw new Error('Unknown models.add option: ' + k);
+      }
+      if (Object.hasOwn(opts, 'presetId') && opts.presetId !== undefined) {
+        if (typeof opts.presetId !== 'string') throw new Error('presetId must be a string');
+        a.presetId = opts.presetId;
+      }
+      if (Object.hasOwn(opts, 'label') && opts.label !== undefined) {
+        if (opts.label !== null && typeof opts.label !== 'string') throw new Error('label must be a string or null');
+        a.hasLabel = true;
+        a.label = opts.label;
+      }
+      if (Object.hasOwn(opts, 'options') && opts.options !== undefined) {
+        if (opts.options !== null && (typeof opts.options !== 'object' || Array.isArray(opts.options))) {
+          throw new Error('options must be an object or null');
+        }
+        a.hasOptions = true;
+        a.optionsJson = opts.options === null ? null : _encode(opts.options);
+      }
+    }
+    return JSON.parse(_op('modelAdd', a));
+  },
+  remove: (accountId, offerId) => JSON.parse(_op('modelRemove', {
+    accountId: String(accountId),
+    modelId: String(offerId),
+  })),
 };
 const note = text => { _op('note', { text }); };
 const linux = (command, seconds = 60) => _op('linux', { command, seconds });

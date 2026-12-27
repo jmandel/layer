@@ -35,6 +35,9 @@ internal interface TurnSink {
         modelId: String?,
         finishReason: String?,
         usage: Usage?,
+        offerId: String? = null,
+        upstream: String? = null,
+        servedTier: String? = null,
     )
     fun commitTurn(turnId: String, carry: String?): List<Entry>
 }
@@ -76,6 +79,9 @@ internal object ModelTurn {
             var name = chosen.label
             var routeProvider: String? = null
             var routeModelId: String? = chosen.modelId
+            val routeOfferId: String? = chosen.modelId
+            var routeUpstream: String? = null
+            var routeServedTier: String? = null
             var failure: InferenceEvent.Failed? = null
             var completed: InferenceEvent.Completed? = null
             var remoteCancelled = false
@@ -87,6 +93,9 @@ internal object ModelTurn {
                 if (recordedTrace) return
                 recordedTrace = true
                 val usage = completed?.usage ?: failure?.usage
+                val recordedOfferId = routeOfferId?.takeIf {
+                    it.isNotBlank() && (it != routeModelId || it.startsWith("preset:"))
+                }
                 sink.recordTrace(
                     attempt = attempt,
                     startedAt = attemptWallStart,
@@ -96,6 +105,9 @@ internal object ModelTurn {
                     modelId = routeModelId,
                     finishReason = completed?.finishReason?.wire,
                     usage = usage,
+                    offerId = recordedOfferId,
+                    upstream = routeUpstream,
+                    servedTier = routeServedTier,
                 )
             }
 
@@ -148,6 +160,7 @@ internal object ModelTurn {
                             name = ev.route.displayName.substringBefore(" · ").substringAfter(": ")
                             routeProvider = ev.route.provider.wire
                             routeModelId = ev.route.modelId
+                            ev.route.upstream?.takeIf { it.isNotBlank() }?.let { routeUpstream = it }
                         }
                         is InferenceEvent.Queued -> if (ev.ahead > 0) sink.phase("Waiting for the model (${ev.ahead} ahead)", clock())
                         is InferenceEvent.Delta -> say(Entry.Kind.SAY, ev.text)
@@ -158,8 +171,14 @@ internal object ModelTurn {
                             call(ev.call, more = false)
                         }
                         is InferenceEvent.Carry -> carry = ev.json
-                        is InferenceEvent.Failed -> failure = ev
+                        is InferenceEvent.Failed -> {
+                            ev.serving?.upstream?.takeIf { it.isNotBlank() }?.let { routeUpstream = it }
+                            ev.serving?.serviceTier?.takeIf { it.isNotBlank() }?.let { routeServedTier = it }
+                            failure = ev
+                        }
                         is InferenceEvent.Completed -> {
+                            ev.serving?.upstream?.takeIf { it.isNotBlank() }?.let { routeUpstream = it }
+                            ev.serving?.serviceTier?.takeIf { it.isNotBlank() }?.let { routeServedTier = it }
                             completed = ev
                             sink.recordUsage(
                                 ev.usage.costMicrosUsd ?: 0,

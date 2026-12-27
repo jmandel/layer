@@ -656,6 +656,64 @@ class LayerInference(context: Context) {
         }
     }
 
+    /** Creates/updates/removes a configurable cloud model offer or named preset (protocol v6+). */
+    suspend fun setCloudModelOffer(
+        mutation: CloudModelOfferMutation,
+        timeoutMs: Long = 15_000L,
+    ): CloudModelOfferResult = withContext(Dispatchers.IO) {
+        val needsV6 = mutation.presetId != null || mutation.hasLabel || mutation.hasOptions || mutation.modelId.startsWith("preset:")
+        if (!isAvailable(appContext)) {
+            return@withContext CloudModelOfferResult(mutation.accountId, mutation.modelId, false, false, "LAYER_UNAVAILABLE", "Layer inference service isn't installed.")
+        }
+        val svc = bindOrNull(timeoutMs.coerceAtMost(5_000L))
+            ?: return@withContext CloudModelOfferResult(mutation.accountId, mutation.modelId, false, false, "LAYER_UNAVAILABLE", "Couldn't connect to Layer inference service.")
+        val protoVersion = runCatching { svc.protocolVersion }.getOrElse { t ->
+            if (t is DeadObjectException) clearDeadService(svc)
+            return@withContext CloudModelOfferResult(mutation.accountId, mutation.modelId, false, false, "LAYER_UNAVAILABLE", "Layer inference service disconnected.")
+        }
+        if (protoVersion < InferenceWire.MODEL_PRESETS_PROTOCOL_VERSION) {
+            if (!needsV6 && protoVersion >= InferenceWire.MODEL_CATALOG_PROTOCOL_VERSION && mutation.operation in setOf("upsert", "remove")) {
+                return@withContext setCloudModelOffered(mutation.accountId, mutation.modelId, mutation.operation == "upsert", timeoutMs)
+            }
+            return@withContext CloudModelOfferResult(
+                mutation.accountId, mutation.modelId, false, false, "VERSION_UNSUPPORTED",
+                "Update Layer to configure model options or presets.",
+            )
+        }
+        val result = CompletableDeferred<CloudModelOfferResult>()
+        val deathRecipient = IBinder.DeathRecipient {
+            clearDeadService(svc)
+            result.complete(CloudModelOfferResult(mutation.accountId, mutation.modelId, false, false, "INTERRUPTED", "Layer inference service disconnected."))
+        }
+        val binder = svc.asBinder()
+        try {
+            binder.linkToDeath(deathRecipient, 0)
+        } catch (_: RemoteException) {
+            clearDeadService(svc)
+            return@withContext CloudModelOfferResult(mutation.accountId, mutation.modelId, false, false, "LAYER_UNAVAILABLE", "Layer inference service disconnected.")
+        }
+        val cb = object : IInferenceCallback.Stub() {
+            override fun onEvent(event: Bundle) {
+                if (event.getString(InferenceWire.KEY_TYPE) == InferenceWire.TYPE_MODEL_OFFER) {
+                    runCatching { InferenceWire.decodeModelOfferResult(event) }
+                        .onSuccess { result.complete(it) }
+                        .onFailure { result.complete(CloudModelOfferResult(mutation.accountId, mutation.modelId, false, false, "INVALID_RESPONSE", "Malformed model offer response.")) }
+                } else {
+                    result.complete(CloudModelOfferResult(mutation.accountId, mutation.modelId, false, false, "INVALID_RESPONSE", "Unexpected model offer response."))
+                }
+            }
+        }
+        try {
+            svc.setCloudModelOffer(InferenceWire.encodeModelOfferMutation(mutation), cb)
+            withTimeout(timeoutMs) { result.await() }
+        } catch (t: Throwable) {
+            if (t is DeadObjectException) clearDeadService(svc)
+            CloudModelOfferResult(mutation.accountId, mutation.modelId, false, false, "FAILED", t.message ?: "Updating model offer failed.")
+        } finally {
+            runCatching { binder.unlinkToDeath(deathRecipient, 0) }
+        }
+    }
+
     /** Deep-links into Layer's AI & Models 1-tap approval banner for [requestingPackage]. */
     fun requestAccessIntent(requestingPackage: String = appContext.packageName): Intent = Intent(ACTION_REQUEST_ACCESS)
         .setClassName(LayerClient.LAYER_PACKAGE, AI_SETTINGS_ACTIVITY)

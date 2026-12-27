@@ -44,6 +44,16 @@ def fmt_model_trace(tr):
     parts = [f"wall {fmt_ms(tr.get('durationMs'))}" if tr.get("durationMs") is not None else "wall ?"]
     if tr.get("totalMs") is not None:
         parts.append(f"engine {fmt_ms(tr['totalMs'])}")
+    prov = tr.get("provider")
+    up = tr.get("upstream")
+    if prov and up:
+        parts.append(f"{prov} -> {up}")
+    elif prov:
+        parts.append(prov)
+    elif up:
+        parts.append(up)
+    if tr.get("servedTier"):
+        parts.append(f"tier={tr['servedTier']}")
     if tr.get("backend"):
         parts.append(tr["backend"].upper())
     if tr.get("kvCacheHit") is True:
@@ -54,6 +64,11 @@ def fmt_model_trace(tr):
     if tr.get("outcome") and tr["outcome"] != "ok":
         parts.append(f"outcome={tr['outcome']}")
     line1 = "  TRACE MODEL  " + " · ".join(parts)
+    route_bits = []
+    if tr.get("modelId"):
+        route_bits.append(f"model={tr['modelId']}")
+    if tr.get("offerId") and tr.get("offerId") != tr.get("modelId"):
+        route_bits.append(f"offer={tr['offerId']}")
     timings = []
     if tr.get("loadMs") is not None:
         timings.append(f"load {fmt_ms(tr['loadMs'])}")
@@ -76,6 +91,8 @@ def fmt_model_trace(tr):
     if tr.get("decodeTokPerSec") is not None:
         rates.append(f"decode {tr['decodeTokPerSec']:.1f} tok/s")
     lines = [line1]
+    if route_bits:
+        lines.append("    " + "  ".join(route_bits))
     if timings:
         lines.append("    " + "  ".join(timings))
     if toks or rates:
@@ -120,6 +137,11 @@ def show(c, limit):
             print("  file:", f["name"])
     branch_turns = {e.get("turn") for e in path if e.get("turn")}
     branch_entry_ids = {e["id"] for e in path}
+    unattached = [tr for tr in traces if tr.get("kind") == "model" and tr.get("turnId") not in shown_turns and tr.get("outcome") != "ok"]
+    if unattached:
+        print("\n--- Uncommitted / failed model attempts ---")
+        for tr in unattached:
+            print(fmt_model_trace(tr))
     m_traces = [tr for tr in traces if tr.get("kind") == "model" and (tr.get("turnId") in branch_turns or tr.get("outcome") != "ok")]
     t_traces = [tr for tr in traces if tr.get("kind") == "tool" and tr.get("entryId") in branch_entry_ids]
     if m_traces or t_traces:

@@ -152,6 +152,9 @@ data class ModelInfo(
     val maxOutputTokens: Int? = null,
     val streaming: Boolean = true,
     val availability: Availability = Availability.READY,
+    val upstreamModelId: String? = null,
+    val optionsJson: String? = null,
+    val effectiveOptionsJson: String? = null,
 )
 
 data class Profile(
@@ -223,6 +226,12 @@ data class InferenceError(
     val message: String,
 )
 
+/** Terminal serving metadata actually reported by the provider/router (never fabricated from requested config). */
+data class ServingInfo(
+    val upstream: String? = null,
+    val serviceTier: String? = null,
+)
+
 sealed interface InferenceEvent {
     data class Queued(val ahead: Int) : InferenceEvent
     data class Started(val route: Route) : InferenceEvent
@@ -241,8 +250,16 @@ sealed interface InferenceEvent {
     data class ToolCall(val call: ToolUse) : InferenceEvent
     /** To send back unchanged with this turn, to the same model. */
     data class Carry(val json: String) : InferenceEvent
-    data class Completed(val usage: Usage, val finishReason: FinishReason = FinishReason.STOP) : InferenceEvent
-    data class Failed(val error: InferenceError, val usage: Usage? = null) : InferenceEvent
+    data class Completed(
+        val usage: Usage,
+        val finishReason: FinishReason = FinishReason.STOP,
+        val serving: ServingInfo? = null,
+    ) : InferenceEvent
+    data class Failed(
+        val error: InferenceError,
+        val usage: Usage? = null,
+        val serving: ServingInfo? = null,
+    ) : InferenceEvent
     data object Cancelled : InferenceEvent
 }
 
@@ -262,6 +279,7 @@ data class CloudModelSearchMatch(
     val contextTokens: Int?,
     val active: Boolean,
     val offered: Boolean,
+    val presetIds: List<String> = emptyList(),
 )
 
 data class CloudModelSearchAccountStatus(
@@ -280,6 +298,17 @@ data class CloudModelSearchResult(
     val error: String? = null,
 )
 
+data class CloudModelOfferMutation(
+    val accountId: String,
+    val operation: String, // "upsert" | "remove"
+    val modelId: String,
+    val presetId: String? = null,
+    val hasLabel: Boolean = false,
+    val label: String? = null,
+    val hasOptions: Boolean = false,
+    val optionsJson: String? = null,
+)
+
 data class CloudModelOfferResult(
     val accountId: String,
     val modelId: String,
@@ -287,6 +316,10 @@ data class CloudModelOfferResult(
     val changed: Boolean,
     val errorCode: String? = null,
     val error: String? = null,
+    val offerId: String = modelId,
+    val label: String? = null,
+    val optionsJson: String? = null,
+    val effectiveOptionsJson: String? = null,
 )
 
 /**
@@ -294,7 +327,8 @@ data class CloudModelOfferResult(
  * Binary attachments travel out-of-band in the `ParcelFileDescriptor[]` array on AIDL `submit`.
  */
 object InferenceWire {
-    const val PROTOCOL_VERSION = 5
+    const val PROTOCOL_VERSION = 6
+    const val MODEL_PRESETS_PROTOCOL_VERSION = 6
     const val MODEL_CATALOG_PROTOCOL_VERSION = 5
     const val PREWARM_PROTOCOL_VERSION = 4
     const val CONVERSATION_PROTOCOL_VERSION = 3
@@ -429,7 +463,12 @@ object InferenceWire {
                         .put("contextTokens", m.contextTokens ?: JSONObject.NULL)
                         .put("maxOutputTokens", m.maxOutputTokens ?: JSONObject.NULL)
                         .put("streaming", m.streaming)
-                        .put("availability", m.availability.wire),
+                        .put("availability", m.availability.wire)
+                        .apply {
+                            m.upstreamModelId?.let { put("upstreamModelId", it) }
+                            m.optionsJson?.let { put("optionsJson", it) }
+                            m.effectiveOptionsJson?.let { put("effectiveOptionsJson", it) }
+                        },
                 )
             }
         }
@@ -498,6 +537,9 @@ object InferenceWire {
                         maxOutputTokens = if (o.isNull("maxOutputTokens")) null else o.optInt("maxOutputTokens"),
                         streaming = o.optBoolean("streaming", true),
                         availability = Availability.fromWire(o.optString("availability")),
+                        upstreamModelId = if (o.has("upstreamModelId") && !o.isNull("upstreamModelId")) o.optString("upstreamModelId").takeIf { it.isNotBlank() } else null,
+                        optionsJson = if (o.has("optionsJson") && !o.isNull("optionsJson")) o.optString("optionsJson").takeIf { it.isNotBlank() } else null,
+                        effectiveOptionsJson = if (o.has("effectiveOptionsJson") && !o.isNull("effectiveOptionsJson")) o.optString("effectiveOptionsJson").takeIf { it.isNotBlank() } else null,
                     ),
                 )
             }
@@ -597,11 +639,13 @@ object InferenceWire {
         is InferenceEvent.Completed -> TYPE_COMPLETED to JSONObject()
             .put("usage", encodeUsage(ev.usage))
             .put("finishReason", ev.finishReason.wire)
+            .apply { ev.serving?.let { put("serving", encodeServing(it)) } }
             .toString()
         is InferenceEvent.Failed -> TYPE_FAILED to JSONObject()
             .put("code", ev.error.code.wire)
             .put("message", ev.error.message)
             .put("usage", ev.usage?.let(::encodeUsage) ?: JSONObject.NULL)
+            .apply { ev.serving?.let { put("serving", encodeServing(it)) } }
             .toString()
         InferenceEvent.Cancelled -> TYPE_CANCELLED to null
     }
@@ -648,6 +692,7 @@ object InferenceWire {
                 InferenceEvent.Completed(
                     usage = decodeUsage(o.optJSONObject("usage")),
                     finishReason = FinishReason.fromWire(o.optString("finishReason")),
+                    serving = decodeServing(o.optJSONObject("serving")),
                 )
             }
             TYPE_FAILED -> {
@@ -658,11 +703,24 @@ object InferenceWire {
                         message = o.optString("message", "Inference failed"),
                     ),
                     usage = if (o.isNull("usage")) null else decodeUsage(o.optJSONObject("usage")),
+                    serving = decodeServing(o.optJSONObject("serving")),
                 )
             }
             TYPE_CANCELLED -> InferenceEvent.Cancelled
             else -> null
         }
+    }
+
+    private fun encodeServing(s: ServingInfo): JSONObject = JSONObject().apply {
+        s.upstream?.takeIf { it.isNotBlank() }?.let { put("upstream", it) }
+        s.serviceTier?.takeIf { it.isNotBlank() }?.let { put("serviceTier", it) }
+    }
+
+    private fun decodeServing(o: JSONObject?): ServingInfo? {
+        if (o == null) return null
+        val upstream = if (o.has("upstream") && !o.isNull("upstream")) o.optString("upstream").takeIf { it.isNotBlank() } else null
+        val tier = if (o.has("serviceTier") && !o.isNull("serviceTier")) o.optString("serviceTier").takeIf { it.isNotBlank() } else null
+        return if (upstream == null && tier == null) null else ServingInfo(upstream = upstream, serviceTier = tier)
     }
 
     private fun encodeUsage(u: Usage): JSONObject = JSONObject()
@@ -766,6 +824,7 @@ object InferenceWire {
                 .put("active", m.active)
                 .put("offered", m.offered)
             if (m.contextTokens != null && m.contextTokens > 0) o.put("contextTokens", m.contextTokens)
+            if (m.presetIds.isNotEmpty()) o.put("presetIds", JSONArray(m.presetIds))
             resultsArr.put(o)
         }
         val accountsArr = JSONArray()
@@ -804,6 +863,9 @@ object InferenceWire {
                         contextTokens = if (o.has("contextTokens") && !o.isNull("contextTokens")) o.optInt("contextTokens", -1).takeIf { it > 0 } else null,
                         active = o.optBoolean("active", false),
                         offered = o.optBoolean("offered", false),
+                        presetIds = o.optJSONArray("presetIds")?.let { arr ->
+                            List(arr.length()) { idx -> arr.optString(idx) }.filter { it.isNotBlank() }
+                        }.orEmpty(),
                     ),
                 )
             }
@@ -832,27 +894,66 @@ object InferenceWire {
         )
     }
 
+    fun encodeModelOfferMutation(m: CloudModelOfferMutation): Bundle = Bundle().apply {
+        val o = JSONObject()
+            .put("accountId", m.accountId)
+            .put("operation", m.operation)
+            .put("modelId", m.modelId)
+            .put("hasLabel", m.hasLabel)
+            .put("hasOptions", m.hasOptions)
+        if (m.presetId != null) o.put("presetId", m.presetId)
+        if (m.hasLabel) o.put("label", m.label ?: JSONObject.NULL)
+        if (m.hasOptions) o.put("optionsJson", m.optionsJson ?: JSONObject.NULL)
+        putString(KEY_JSON, o.toString())
+    }
+
+    fun decodeModelOfferMutation(bundle: Bundle?): CloudModelOfferMutation {
+        val o = runCatching { JSONObject(bundle?.getString(KEY_JSON) ?: "{}") }.getOrDefault(JSONObject())
+        val hasLabel = o.optBoolean("hasLabel", false)
+        val hasOptions = o.optBoolean("hasOptions", false)
+        return CloudModelOfferMutation(
+            accountId = o.optString("accountId", "").trim(),
+            operation = o.optString("operation", "").trim(),
+            modelId = o.optString("modelId", "").trim(),
+            presetId = if (o.has("presetId") && !o.isNull("presetId")) o.optString("presetId").trim().takeIf { it.isNotEmpty() } else null,
+            hasLabel = hasLabel,
+            label = if (hasLabel && !o.isNull("label")) o.optString("label") else null,
+            hasOptions = hasOptions,
+            optionsJson = if (hasOptions && !o.isNull("optionsJson")) o.optString("optionsJson") else null,
+        )
+    }
+
     fun encodeModelOfferResult(r: CloudModelOfferResult): Bundle = Bundle().apply {
         val root = JSONObject()
             .put("accountId", r.accountId)
             .put("modelId", r.modelId)
+            .put("offerId", r.offerId)
             .put("offered", r.offered)
             .put("changed", r.changed)
         if (!r.errorCode.isNullOrBlank()) root.put("errorCode", r.errorCode)
         if (!r.error.isNullOrBlank()) root.put("error", r.error)
+        if (!r.label.isNullOrBlank()) root.put("label", r.label)
+        if (!r.optionsJson.isNullOrBlank()) root.put("optionsJson", r.optionsJson)
+        if (!r.effectiveOptionsJson.isNullOrBlank()) root.put("effectiveOptionsJson", r.effectiveOptionsJson)
         putString(KEY_TYPE, TYPE_MODEL_OFFER)
         putString(KEY_JSON, root.toString())
     }
 
     fun decodeModelOfferResult(bundle: Bundle): CloudModelOfferResult {
         val root = JSONObject(bundle.getString(KEY_JSON) ?: "{}")
+        val modelId = root.optString("modelId")
+        val offerId = if (root.has("offerId") && !root.isNull("offerId")) root.optString("offerId").ifBlank { modelId } else modelId
         return CloudModelOfferResult(
             accountId = root.optString("accountId"),
-            modelId = root.optString("modelId"),
+            modelId = modelId,
             offered = root.optBoolean("offered", false),
             changed = root.optBoolean("changed", false),
             errorCode = root.optString("errorCode").takeIf { it.isNotBlank() },
             error = root.optString("error").takeIf { it.isNotBlank() },
+            offerId = offerId,
+            label = if (root.has("label") && !root.isNull("label")) root.optString("label").takeIf { it.isNotBlank() } else null,
+            optionsJson = if (root.has("optionsJson") && !root.isNull("optionsJson")) root.optString("optionsJson").takeIf { it.isNotBlank() } else null,
+            effectiveOptionsJson = if (root.has("effectiveOptionsJson") && !root.isNull("effectiveOptionsJson")) root.optString("effectiveOptionsJson").takeIf { it.isNotBlank() } else null,
         )
     }
 }

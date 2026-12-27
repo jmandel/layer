@@ -15,6 +15,7 @@ import dev.mandel.layer.client.inference.InputModality
 import dev.mandel.layer.client.inference.Capabilities
 import dev.mandel.layer.client.inference.ChatMessage
 import dev.mandel.layer.client.inference.Conversation
+import dev.mandel.layer.client.inference.InferenceError
 import dev.mandel.layer.client.inference.InferenceErrorCode
 import dev.mandel.layer.client.inference.InferenceEvent
 import dev.mandel.layer.client.inference.InferenceRequest
@@ -139,6 +140,10 @@ internal fun resolveModelChoice(models: List<ModelChoice>, query: String): Model
         if (inAccount.isNotEmpty()) {
             val exact = inAccount.filter { it.modelId != null && it.modelId.equals(rest, ignoreCase = true) }
             if (exact.size == 1) return exact.single()
+            if (rest.startsWith("preset:", ignoreCase = true)) {
+                val known = inAccount.joinToString { "${it.label} (${it.selector()})" }
+                error("Unknown model preset '$q'. Available in $accPrefix: $known")
+            }
             val byLabel = inAccount.filter { it.label.equals(rest, ignoreCase = true) }
             if (byLabel.size == 1) return byLabel.single()
             val sub = inAccount.filter {
@@ -154,6 +159,10 @@ internal fun resolveModelChoice(models: List<ModelChoice>, query: String): Model
     val exactId = models.filter { it.modelId != null && it.modelId.equals(q, ignoreCase = true) }
     if (exactId.size == 1) return exactId.single()
     if (exactId.size > 1) error("Ambiguous model '$q'; matches: ${exactId.joinToString { "${it.label} (${it.selector()})" }}")
+    if (low.startsWith("preset:")) {
+        val known = models.joinToString { "${it.label} (${it.selector()})" }
+        error("Unknown model preset '$q'. Available: $known")
+    }
     val exactLabel = models.filter { it.label.equals(q, ignoreCase = true) }
     if (exactLabel.size == 1) return exactLabel.single()
     if (low == "auto" || low == "default") {
@@ -455,6 +464,7 @@ class Agent(private val app: Context) {
     /** Live configured models formatted for capabilities().models. */
     internal fun modelsJson(): JSONArray = JSONArray().apply {
         for (m in _models.value) {
+            val key = m.accountId to m.modelId
             put(
                 JSONObject()
                     .put("label", m.label)
@@ -462,8 +472,17 @@ class Agent(private val app: Context) {
                     .put("modelId", m.modelId)
                     .put("selector", m.selector())
                     .put("onPhone", m.onPhone)
-                    .put("vision", (m.accountId to m.modelId) !in blind)
-                    .apply { limits[m.accountId to m.modelId]?.let { put("contextTokens", it) } },
+                    .put("vision", key !in blind)
+                    .apply {
+                        limits[key]?.let { put("contextTokens", it) }
+                        upstreamModelIds[key]?.let { put("upstreamModelId", it) }
+                        val optRaw = modelOptions[key]
+                        val effRaw = modelEffectiveOptions[key]
+                        optRaw?.let { runCatching { JSONObject(it) }.getOrNull()?.let { obj -> put("options", obj) } }
+                        if (effRaw != null && effRaw != optRaw) {
+                            runCatching { JSONObject(effRaw) }.getOrNull()?.let { obj -> put("effectiveOptions", obj) }
+                        }
+                    },
             )
         }
     }
@@ -474,6 +493,9 @@ class Agent(private val app: Context) {
 
     /** How many tokens each takes, with (null, null) for the default. */
     @Volatile private var limits: Map<Pair<String?, String?>, Int> = emptyMap()
+    @Volatile private var upstreamModelIds: Map<Pair<String?, String?>, String> = emptyMap()
+    @Volatile private var modelOptions: Map<Pair<String?, String?>, String> = emptyMap()
+    @Volatile private var modelEffectiveOptions: Map<Pair<String?, String?>, String> = emptyMap()
     @Volatile private var layerProtocolVersion: Int = 0
     @Volatile private var cloudGranted: Boolean = false
     private val refreshMutex = Mutex()
@@ -496,6 +518,9 @@ class Agent(private val app: Context) {
         }
         val previousBlind = blind
         val previousLimits = limits
+        val previousUpstream = upstreamModelIds
+        val previousOptions = modelOptions
+        val previousEffective = modelEffectiveOptions
 
         // Retain last-known metadata for models on still-connected accounts (e.g. removed offers still used by old chats).
         val nextBlind = previousBlind.filterTo(HashSet()) { (acc, _) -> acc != null && acc in connectedAccounts }
@@ -504,11 +529,29 @@ class Agent(private val app: Context) {
             val acc = k.first
             if (acc != null && acc in connectedAccounts) nextLimits[k] = v
         }
+        val nextUpstream = HashMap<Pair<String?, String?>, String>()
+        for ((k, v) in previousUpstream) {
+            if (k.first != null && k.first in connectedAccounts) nextUpstream[k] = v
+        }
+        val nextOptions = HashMap<Pair<String?, String?>, String>()
+        for ((k, v) in previousOptions) {
+            if (k.first != null && k.first in connectedAccounts) nextOptions[k] = v
+        }
+        val nextEffective = HashMap<Pair<String?, String?>, String>()
+        for ((k, v) in previousEffective) {
+            if (k.first != null && k.first in connectedAccounts) nextEffective[k] = v
+        }
         for (m in caps.models) {
             val key = m.accountId to m.id
             if (InputModality.IMAGE !in m.inputs) nextBlind += key else nextBlind -= key
             val ctx = m.contextTokens?.takeIf { it > 0 }
             if (ctx != null) nextLimits[key] = ctx else nextLimits.remove(key)
+            val up = m.upstreamModelId?.takeIf { it.isNotBlank() && it != m.id }
+            if (up != null) nextUpstream[key] = up else nextUpstream.remove(key)
+            val opt = m.optionsJson?.takeIf { it.isNotBlank() }
+            if (opt != null) nextOptions[key] = opt else nextOptions.remove(key)
+            val eff = m.effectiveOptionsJson?.takeIf { it.isNotBlank() }
+            if (eff != null) nextEffective[key] = eff else nextEffective.remove(key)
         }
         val cloudProfiles = caps.profiles.filter { !it.local }
         val defaultId = caps.defaults[Tier.SMART_CLOUD]
@@ -520,8 +563,14 @@ class Agent(private val app: Context) {
         if (defaultCloud != null) {
             val key = defaultCloud.accountId to defaultCloud.modelId
             nextLimits[key]?.let { nextLimits[null to null] = it }
+            nextUpstream[key]?.let { nextUpstream[null to null] = it }
+            nextOptions[key]?.let { nextOptions[null to null] = it }
+            nextEffective[key]?.let { nextEffective[null to null] = it }
             if (key in nextBlind) nextBlind += (null to null) else nextBlind -= (null to null)
         }
+        upstreamModelIds = nextUpstream
+        modelOptions = nextOptions
+        modelEffectiveOptions = nextEffective
         if (limits != nextLimits || blind != nextBlind) {
             limits = nextLimits
             blind = nextBlind
@@ -1090,6 +1139,19 @@ class Agent(private val app: Context) {
                 Phone.server.value?.let { servers[id] = it }
             }
             val model = session.state.plan.spec.model
+            if (model.modelId?.startsWith("preset:") == true &&
+                layerProtocolVersion in 1 until InferenceWire.MODEL_PRESETS_PROTOCOL_VERSION
+            ) {
+                emit(
+                    InferenceEvent.Failed(
+                        InferenceError(
+                            InferenceErrorCode.MODEL_MISSING,
+                            "Update Layer to use model presets (${model.selector()}).",
+                        ),
+                    ),
+                )
+                return@flow
+            }
             val view = if (session.chat.model == model) session.chat else session.chat.copy(model = model)
             val policy = contextPolicy(id, model, session.execution)
             val (system, tools) = told(id)
@@ -1201,6 +1263,19 @@ class Agent(private val app: Context) {
             val chat = store.chat(id)!!
             val run = execution(id)
             val model = run?.spec?.model ?: chat.model
+            if (model.modelId?.startsWith("preset:") == true &&
+                layerProtocolVersion in 1 until InferenceWire.MODEL_PRESETS_PROTOCOL_VERSION
+            ) {
+                emit(
+                    InferenceEvent.Failed(
+                        InferenceError(
+                            InferenceErrorCode.MODEL_MISSING,
+                            "Update Layer to use model presets (${model.selector()}).",
+                        ),
+                    ),
+                )
+                return@flow
+            }
             val view = if (chat.model == model) chat else chat.copy(model = model)
             val policy = contextPolicy(id, model, run)
             val (system, tools) = told(id)
@@ -1797,7 +1872,10 @@ class Agent(private val app: Context) {
                                 .put("vision", m.vision)
                                 .put("active", m.active)
                                 .put("offered", m.offered)
-                                .apply { m.contextTokens?.let { put("contextTokens", it) } },
+                                .apply {
+                                    m.contextTokens?.let { put("contextTokens", it) }
+                                    if (m.presetIds.isNotEmpty()) put("presetIds", JSONArray(m.presetIds))
+                                },
                         )
                     }
                 })
@@ -1824,16 +1902,49 @@ class Agent(private val app: Context) {
             check(supportsModelCatalog()) { "Managing offered models requires cloud access and an updated Layer" }
             val accountId = a.text("accountId")
             val modelId = a.text("modelId")
-            val offered = what == "modelAdd"
-            val res = inference.setCloudModelOffered(accountId, modelId, offered)
+            val mutation = if (what == "modelAdd") {
+                val presetId = if (a.has("presetId") && !a.isNull("presetId")) {
+                    a.optString("presetId").trim().takeIf { it.isNotEmpty() }
+                } else null
+                val hasLabel = a.optBoolean("hasLabel", false)
+                val label = if (hasLabel && !a.isNull("label")) a.optString("label") else null
+                val hasOptions = a.optBoolean("hasOptions", false)
+                val optionsJson = if (hasOptions && !a.isNull("optionsJson")) a.optString("optionsJson") else null
+                dev.mandel.layer.client.inference.CloudModelOfferMutation(
+                    accountId = accountId,
+                    operation = "upsert",
+                    modelId = modelId,
+                    presetId = presetId,
+                    hasLabel = hasLabel,
+                    label = label,
+                    hasOptions = hasOptions,
+                    optionsJson = optionsJson,
+                )
+            } else {
+                dev.mandel.layer.client.inference.CloudModelOfferMutation(
+                    accountId = accountId,
+                    operation = "remove",
+                    modelId = modelId,
+                )
+            }
+            val res = inference.setCloudModelOffer(mutation)
             if (!res.error.isNullOrBlank()) error(res.error!!)
             refreshModelsNow()
+            val offerId = res.offerId.ifBlank { res.modelId }
             JSONObject()
                 .put("accountId", res.accountId)
+                .put("offerId", offerId)
                 .put("modelId", res.modelId)
-                .put("selector", "${res.accountId}/${res.modelId}")
+                .put("selector", "${res.accountId}/$offerId")
                 .put("offered", res.offered)
                 .put("changed", res.changed)
+                .apply {
+                    res.label?.let { put("label", it) }
+                    res.optionsJson?.let { runCatching { JSONObject(it) }.getOrNull()?.let { obj -> put("options", obj) } }
+                    if (res.effectiveOptionsJson != null && res.effectiveOptionsJson != res.optionsJson) {
+                        runCatching { JSONObject(res.effectiveOptionsJson) }.getOrNull()?.let { obj -> put("effectiveOptions", obj) }
+                    }
+                }
                 .toString()
         }
         "learn" -> {

@@ -333,17 +333,23 @@ class InferenceStore private constructor(context: Context) {
         setSetting("$CLOUD_MODELS_CACHE_PREFIX$accountId", null)
     }
 
-    // ---- Per-account explicit offered model list (missing = curated defaults, [] = active only) ----
+    // ---- Per-account explicit offered model list / presets (missing = curated defaults, [] = active only) ----
+
+    fun getOfferedModels(accountId: String, provider: Provider): List<CloudModelOffer>? =
+        decodeOfferedModels(getSetting("$CLOUD_MODEL_OFFERS_PREFIX$accountId"), provider)
 
     fun getOfferedModelIds(accountId: String): List<String>? =
-        decodeOfferedModelIds(getSetting("$CLOUD_MODEL_OFFERS_PREFIX$accountId"))
+        decodeOfferedModels(getSetting("$CLOUD_MODEL_OFFERS_PREFIX$accountId"), null)
+            ?.filter { it.offered }
+            ?.map { it.id }
 
     fun setOfferedModelIds(accountId: String, ids: List<String>?) {
         if (ids == null) {
             setSetting("$CLOUD_MODEL_OFFERS_PREFIX$accountId", null)
         } else {
-            val clean = ids.asSequence().map { it.trim() }.filter { it.isNotEmpty() }.distinct().toList()
-            setSetting("$CLOUD_MODEL_OFFERS_PREFIX$accountId", JSONArray(clean).toString())
+            val clean = ids.asSequence().map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+                .map { CloudModelOffer(it, it) }.toList()
+            setSetting("$CLOUD_MODEL_OFFERS_PREFIX$accountId", encodeOfferedModels(clean))
         }
     }
 
@@ -352,8 +358,7 @@ class InferenceStore private constructor(context: Context) {
     }
 
     /**
-     * Atomically updates the per-account offered alternatives list.
-     * Materializes curated defaults on first mutation so removing an item never snaps back.
+     * Backward-compatible v5 adapter: adds (preserving existing config) or removes an ordinary offer.
      */
     fun setModelOffered(
         accountId: String,
@@ -362,8 +367,74 @@ class InferenceStore private constructor(context: Context) {
         modelId: String,
         offered: Boolean,
         catalog: List<CloudModelOption>,
+    ): dev.mandel.layer.client.inference.CloudModelOfferResult =
+        if (offered) {
+            upsertModelOffer(
+                accountId = accountId,
+                provider = provider,
+                activeModelId = activeModelId,
+                modelId = modelId,
+                presetId = null,
+                hasLabel = false,
+                label = null,
+                hasOptions = false,
+                options = null,
+                catalog = catalog,
+            )
+        } else {
+            removeModelOffer(
+                accountId = accountId,
+                provider = provider,
+                activeModelId = activeModelId,
+                offerId = modelId,
+                catalog = catalog,
+            )
+        }
+
+    /**
+     * Atomically creates or updates an ordinary offer (`offerId == modelId`) or a named preset
+     * (`offerId == "preset:<slug>"`). Materializes curated defaults on first mutation.
+     */
+    fun upsertModelOffer(
+        accountId: String,
+        provider: Provider,
+        activeModelId: String,
+        modelId: String,
+        presetId: String?,
+        hasLabel: Boolean,
+        label: String?,
+        hasOptions: Boolean,
+        options: CloudModelOptions?,
+        catalog: List<CloudModelOption>,
     ): dev.mandel.layer.client.inference.CloudModelOfferResult {
-        val cleanId = modelId.trim()
+        val cleanModelId = modelId.trim()
+        val offerId = try {
+            if (presetId != null) CloudModelOptionsCodec.normalizePresetId(presetId) else cleanModelId
+        } catch (e: InvalidModelOptionException) {
+            return dev.mandel.layer.client.inference.CloudModelOfferResult(
+                accountId = accountId,
+                modelId = cleanModelId,
+                offerId = presetId ?: cleanModelId,
+                offered = false,
+                changed = false,
+                errorCode = "INVALID_OPTIONS",
+                error = e.message,
+            )
+        }
+        val cleanLabel = try {
+            if (hasLabel && label != null) CloudModelOptionsCodec.validateLabel(label) else null
+        } catch (e: InvalidModelOptionException) {
+            return dev.mandel.layer.client.inference.CloudModelOfferResult(
+                accountId = accountId,
+                modelId = cleanModelId,
+                offerId = offerId,
+                offered = false,
+                changed = false,
+                errorCode = "INVALID_OPTIONS",
+                error = e.message,
+            )
+        }
+
         val db = helper.writableDatabase
         db.beginTransaction()
         try {
@@ -371,87 +442,187 @@ class InferenceStore private constructor(context: Context) {
             val raw = db.rawQuery("SELECT value FROM settings WHERE key = ?", arrayOf(key)).use { c ->
                 if (c.moveToFirst()) c.getString(0) else null
             }
-            val catalogIds = catalog.mapTo(HashSet(catalog.size)) { it.id }
-            val current = (decodeOfferedModelIds(raw) ?: CloudModelOffers.defaults(provider).filter {
-                it in catalogIds && it != activeModelId
-            }).toMutableList()
-
-            if (!offered) {
-                if (cleanId == activeModelId) {
-                    return dev.mandel.layer.client.inference.CloudModelOfferResult(
-                        accountId = accountId,
-                        modelId = cleanId,
-                        offered = true,
-                        changed = false,
-                        errorCode = "ACTIVE_MODEL",
-                        error = "This is the account's active model. Change the active model in Layer → AI & Models first.",
-                    )
-                }
-                val removed = current.removeAll { it == cleanId }
-                if (removed || raw == null) {
-                    val cv = ContentValues().apply {
-                        put("key", key)
-                        put("value", JSONArray(current.distinct()).toString())
-                    }
-                    db.insertWithOnConflict("settings", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
-                }
-                db.setTransactionSuccessful()
+            val decoded = try {
+                decodeOfferedModelsStrict(raw, provider)
+            } catch (e: IllegalStateException) {
                 return dev.mandel.layer.client.inference.CloudModelOfferResult(
                     accountId = accountId,
-                    modelId = cleanId,
+                    modelId = cleanModelId,
+                    offerId = offerId,
                     offered = false,
-                    changed = removed,
+                    changed = false,
+                    errorCode = "CORRUPT_OFFERS",
+                    error = e.message,
                 )
             }
+            val catalogIds = catalog.mapTo(HashSet(catalog.size)) { it.id }
+            val current = (decoded ?: CloudModelOffers.defaults(provider).filter {
+                it in catalogIds && it != activeModelId
+            }.map { CloudModelOffer(it, it) }).toMutableList()
 
-            if (cleanId !in catalogIds) {
+            val existingIdx = current.indexOfFirst { it.id == offerId }
+            val existing = current.getOrNull(existingIdx)
+            if (existing != null && existing.modelId != cleanModelId) {
                 return dev.mandel.layer.client.inference.CloudModelOfferResult(
                     accountId = accountId,
-                    modelId = cleanId,
+                    modelId = cleanModelId,
+                    offerId = offerId,
+                    offered = existing.offered,
+                    changed = false,
+                    errorCode = "PRESET_ID_CONFLICT",
+                    error = "Preset '$offerId' already belongs to '${existing.modelId}'. Choose a different presetId or remove it first.",
+                )
+            }
+            if (cleanModelId !in catalogIds && cleanModelId != activeModelId) {
+                return dev.mandel.layer.client.inference.CloudModelOfferResult(
+                    accountId = accountId,
+                    modelId = cleanModelId,
+                    offerId = offerId,
                     offered = false,
                     changed = false,
                     errorCode = "MODEL_NOT_FOUND",
-                    error = "Model '$cleanId' was not found in $accountId's catalog.",
+                    error = "Model '$cleanModelId' was not found in $accountId's catalog.",
                 )
             }
-            if (cleanId == activeModelId || cleanId in current) {
-                if (raw == null) {
-                    val cv = ContentValues().apply {
-                        put("key", key)
-                        put("value", JSONArray(current.distinct()).toString())
-                    }
-                    db.insertWithOnConflict("settings", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
-                }
-                db.setTransactionSuccessful()
+
+            val nextLabel = if (hasLabel) cleanLabel else existing?.label
+            val nextOptions = if (hasOptions) (options ?: CloudModelOptions()) else (existing?.options ?: CloudModelOptions())
+            val nextOffer = CloudModelOffer(
+                id = offerId,
+                modelId = cleanModelId,
+                label = nextLabel,
+                options = nextOptions,
+                offered = true,
+            )
+
+            val isAlreadyVisible = offerId == activeModelId || existing?.offered == true
+            val visibleAlternatives = current.count { it.offered && it.id != activeModelId }
+            if (!isAlreadyVisible && visibleAlternatives >= CloudModelOffers.MAX_EXPLICIT_OFFERS) {
                 return dev.mandel.layer.client.inference.CloudModelOfferResult(
                     accountId = accountId,
-                    modelId = cleanId,
-                    offered = true,
-                    changed = false,
-                )
-            }
-            if (current.size >= CloudModelOffers.MAX_EXPLICIT_OFFERS) {
-                return dev.mandel.layer.client.inference.CloudModelOfferResult(
-                    accountId = accountId,
-                    modelId = cleanId,
+                    modelId = cleanModelId,
+                    offerId = offerId,
                     offered = false,
                     changed = false,
                     errorCode = "LIMIT_EXCEEDED",
                     error = "At most ${CloudModelOffers.MAX_EXPLICIT_OFFERS} offered alternatives per account. Remove one first.",
                 )
             }
-            current += cleanId
-            val cv = ContentValues().apply {
-                put("key", key)
-                put("value", JSONArray(current.distinct()).toString())
+
+            val changed = when {
+                existing != null -> existing != nextOffer
+                offerId == activeModelId -> nextLabel != null || !nextOptions.isEmpty
+                else -> true
             }
-            db.insertWithOnConflict("settings", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+            if (existingIdx >= 0) {
+                if (offerId == activeModelId && nextLabel == null && nextOptions.isEmpty) {
+                    current.removeAt(existingIdx)
+                } else {
+                    current[existingIdx] = nextOffer
+                }
+            } else if (offerId != activeModelId || nextLabel != null || !nextOptions.isEmpty) {
+                current += nextOffer
+            }
+
+            if (changed || raw == null) {
+                val cv = ContentValues().apply {
+                    put("key", key)
+                    put("value", encodeOfferedModels(current))
+                }
+                db.insertWithOnConflict("settings", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+            }
             db.setTransactionSuccessful()
             return dev.mandel.layer.client.inference.CloudModelOfferResult(
                 accountId = accountId,
-                modelId = cleanId,
+                modelId = cleanModelId,
+                offerId = offerId,
                 offered = true,
-                changed = true,
+                changed = changed,
+                label = nextLabel,
+                optionsJson = CloudModelOptionsCodec.encodeJsonOrNull(nextOptions),
+            )
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    /**
+     * Atomically removes an offer or preset.
+     * - Active ordinary model returns `ACTIVE_MODEL`.
+     * - Named presets (`preset:*`) are deleted completely (existing chats fail closed with `MODEL_MISSING`).
+     * - Configured ordinary offers are marked `offered = false` (hidden from picker, retaining
+     *   their routing/privacy config for existing chats referencing that raw `modelId`).
+     */
+    fun removeModelOffer(
+        accountId: String,
+        provider: Provider,
+        activeModelId: String,
+        offerId: String,
+        catalog: List<CloudModelOption>,
+    ): dev.mandel.layer.client.inference.CloudModelOfferResult {
+        val cleanId = offerId.trim()
+        val db = helper.writableDatabase
+        db.beginTransaction()
+        try {
+            val key = "$CLOUD_MODEL_OFFERS_PREFIX$accountId"
+            val raw = db.rawQuery("SELECT value FROM settings WHERE key = ?", arrayOf(key)).use { c ->
+                if (c.moveToFirst()) c.getString(0) else null
+            }
+            val decoded = try {
+                decodeOfferedModelsStrict(raw, provider)
+            } catch (e: IllegalStateException) {
+                return dev.mandel.layer.client.inference.CloudModelOfferResult(
+                    accountId = accountId,
+                    modelId = cleanId,
+                    offerId = cleanId,
+                    offered = false,
+                    changed = false,
+                    errorCode = "CORRUPT_OFFERS",
+                    error = e.message,
+                )
+            }
+            if (cleanId == activeModelId) {
+                return dev.mandel.layer.client.inference.CloudModelOfferResult(
+                    accountId = accountId,
+                    modelId = cleanId,
+                    offerId = cleanId,
+                    offered = true,
+                    changed = false,
+                    errorCode = "ACTIVE_MODEL",
+                    error = "This is the account's active model. Change the active model in Layer → AI & Models first.",
+                )
+            }
+            val catalogIds = catalog.mapTo(HashSet(catalog.size)) { it.id }
+            val current = (decoded ?: CloudModelOffers.defaults(provider).filter {
+                it in catalogIds && it != activeModelId
+            }.map { CloudModelOffer(it, it) }).toMutableList()
+
+            val idx = current.indexOfFirst { it.id == cleanId }
+            val existing = current.getOrNull(idx)
+            var changed = false
+            if (existing != null) {
+                if (existing.isPreset || (existing.options.isEmpty && existing.label == null)) {
+                    current.removeAt(idx)
+                    changed = existing.offered || existing.isPreset
+                } else if (existing.offered) {
+                    current[idx] = existing.copy(offered = false)
+                    changed = true
+                }
+            }
+            if (changed || raw == null) {
+                val cv = ContentValues().apply {
+                    put("key", key)
+                    put("value", encodeOfferedModels(current))
+                }
+                db.insertWithOnConflict("settings", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+            }
+            db.setTransactionSuccessful()
+            return dev.mandel.layer.client.inference.CloudModelOfferResult(
+                accountId = accountId,
+                modelId = existing?.modelId ?: cleanId,
+                offerId = cleanId,
+                offered = false,
+                changed = changed,
             )
         } finally {
             db.endTransaction()
@@ -773,9 +944,13 @@ class InferenceStore private constructor(context: Context) {
                 db.rawQuery("SELECT key, value FROM settings WHERE key LIKE ?", arrayOf("$CLOUD_MODEL_OFFERS_PREFIX%")).use { c ->
                     while (c.moveToNext()) {
                         val key = c.getString(0)
-                        val ids = decodeOfferedModelIds(c.getString(1)) ?: continue
-                        val mapped = ids.map { upgrades[it] ?: it }.distinct()
-                        if (mapped != ids) offerUpdates += key to JSONArray(mapped).toString()
+                        val offers = decodeOfferedModels(c.getString(1), null) ?: continue
+                        val mapped = offers.map { o ->
+                            val nextModel = upgrades[o.modelId] ?: o.modelId
+                            val nextId = if (!o.isPreset && o.id == o.modelId) nextModel else o.id
+                            o.copy(id = nextId, modelId = nextModel)
+                        }.distinctBy { it.id }
+                        if (mapped != offers) offerUpdates += key to encodeOfferedModels(mapped)
                     }
                 }
                 for ((key, value) in offerUpdates) {
@@ -804,18 +979,74 @@ class InferenceStore private constructor(context: Context) {
         internal const val CLOUD_MODELS_CACHE_PREFIX = "cloud_models_cache:"
         internal const val CLOUD_MODEL_OFFERS_PREFIX = "cloud_model_offers:"
         internal const val KEY_PREFERRED_ASR_MODEL = "asr:preferred_model_id"
+        private const val OFFERS_SCHEMA_VERSION = 2
 
-        fun decodeOfferedModelIds(raw: String?): List<String>? {
+        fun encodeOfferedModels(offers: List<CloudModelOffer>): String {
+            val arr = JSONArray()
+            for (o in offers) {
+                val obj = JSONObject()
+                    .put("id", o.id)
+                    .put("modelId", o.modelId)
+                o.label?.let { obj.put("label", it) }
+                if (!o.options.isEmpty) obj.put("options", CloudModelOptionsCodec.encode(o.options))
+                if (!o.offered) obj.put("offered", false)
+                arr.put(obj)
+            }
+            return JSONObject()
+                .put("version", OFFERS_SCHEMA_VERSION)
+                .put("offers", arr)
+                .toString()
+        }
+
+        /** Lenient read decoder: returns null on missing or corrupt settings. */
+        fun decodeOfferedModels(raw: String?, provider: Provider?): List<CloudModelOffer>? =
+            runCatching { decodeOfferedModelsStrict(raw, provider) }.getOrNull()
+
+        /** Strict decoder used on mutations so corrupt or future-version data is never clobbered. */
+        fun decodeOfferedModelsStrict(raw: String?, provider: Provider?): List<CloudModelOffer>? {
             if (raw == null) return null
-            val arr = runCatching { JSONArray(raw) }.getOrNull() ?: return null
-            val out = ArrayList<String>(arr.length())
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty()) error("Stored model offers are empty/corrupt.")
+            if (trimmed.startsWith("[")) {
+                val arr = runCatching { JSONArray(trimmed) }.getOrNull() ?: error("Stored model offers JSON is corrupt.")
+                val out = ArrayList<CloudModelOffer>(arr.length())
+                val seen = HashSet<String>(arr.length())
+                for (i in 0 until arr.length()) {
+                    val elem = arr.get(i)
+                    if (elem !is String) error("Unexpected non-string entry in legacy model offers.")
+                    val id = elem.trim()
+                    if (id.isNotEmpty() && seen.add(id)) out += CloudModelOffer(id, id)
+                }
+                return out
+            }
+            val root = runCatching { JSONObject(trimmed) }.getOrNull() ?: error("Stored model offers JSON is corrupt.")
+            val version = root.optInt("version", -1)
+            if (version != OFFERS_SCHEMA_VERSION) error("Unsupported model offers schema version: $version.")
+            val arr = root.optJSONArray("offers") ?: error("Missing offers array in stored model offers.")
+            val out = ArrayList<CloudModelOffer>(arr.length())
             val seen = HashSet<String>(arr.length())
             for (i in 0 until arr.length()) {
-                val id = arr.optString(i).trim()
-                if (id.isNotEmpty() && seen.add(id)) out += id
+                val o = arr.optJSONObject(i) ?: error("Invalid offer object at index $i.")
+                val id = (o.opt("id") as? String)?.trim().orEmpty()
+                val modelId = (o.opt("modelId") as? String)?.trim().orEmpty()
+                if (id.isEmpty() || modelId.isEmpty()) error("Offer at index $i is missing id or modelId.")
+                if (!seen.add(id)) continue
+                val label = (o.opt("label") as? String)?.trim()?.takeIf { it.isNotEmpty() }
+                val offered = if (o.has("offered")) o.optBoolean("offered", true) else true
+                val optObj = o.optJSONObject("options")
+                val options = if (optObj != null) {
+                    val p = provider ?: Provider.OPENROUTER
+                    CloudModelOptionsCodec.parseStrict(optObj, p)
+                } else {
+                    CloudModelOptions()
+                }
+                out += CloudModelOffer(id = id, modelId = modelId, label = label, options = options, offered = offered)
             }
             return out
         }
+
+        fun decodeOfferedModelIds(raw: String?): List<String>? =
+            decodeOfferedModels(raw, null)?.filter { it.offered }?.map { it.id }
 
         /** Normalizes a preferred ASR model ID against [ModelCatalog.ASR_MODELS], returning null if blank/unknown. */
         fun normalizePreferredAsrModelId(raw: String?): String? {

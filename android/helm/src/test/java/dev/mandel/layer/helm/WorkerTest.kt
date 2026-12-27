@@ -816,8 +816,8 @@ class WorkerTest {
 
     /** Six steps that fill it, and what the model does when it's told. */
     private fun filling(h: Helm, then: (Int) -> Flow<InferenceEvent>) {
-        h.limit = 20_000
-        h.tool = { "long ".repeat(3_000) } // 3,750 tokens; the first nudge is at 13,600
+        h.limit = 40_000
+        h.tool = { "long ".repeat(6_000) } // 7,500 tokens; the first nudge is at 27,200
         h.model = { n -> if (h.asked.last().any { it is ChatMessage.User && "From Helm" in it.text }) then(n) else if (h.asked.last().any { it is ChatMessage.User && "your own summary" in it.text }) says("done") else calls("x") }
     }
 
@@ -832,7 +832,7 @@ class WorkerTest {
         assertEquals(listOf(true, true, true, true, false), sizes)
         assertEquals(1, h.left.get())
         // As the owner sees it, nothing has changed.
-        assertEquals(4, h.chat.path.count { it.tool?.output == "long ".repeat(3_000) })
+        assertEquals(4, h.chat.path.count { it.tool?.output == "long ".repeat(6_000) })
         val again = h.again()
         assertEquals(h.chat, again.chat)
         assertEquals(h.history.of(h.chat), again.history.of(again.chat))
@@ -863,7 +863,7 @@ class WorkerTest {
                 emit(InferenceEvent.ToolCall(ToolUse("a", "js", "{\"code\":\"wait\"}"))); emit(InferenceEvent.ToolCall(ToolUse("b", Compactor.NAME, ALL)))
                 emit(InferenceEvent.Carry("[\"signed\"]")); emit(InferenceEvent.Completed(Usage()))
             } }
-            h.tool = { if ("wait" in it) { inCall.complete(Unit); go.await(); "ok" } else "long ".repeat(3_000) }
+            h.tool = { if ("wait" in it) { inCall.complete(Unit); go.await(); "ok" } else "long ".repeat(6_000) }
             h.say("start"); withTimeout(20_000) { inCall.await() }; h.say("hello", how); go.complete(Unit); h.over()
             h.asked.forEach(::paired)
             assertTrue(h.results.toString(), "Skipped: the owner sent a message." in h.results) // the first time

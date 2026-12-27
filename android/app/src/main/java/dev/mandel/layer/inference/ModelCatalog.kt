@@ -174,9 +174,19 @@ object CloudModelOffers {
         else -> emptyList()
     }
 
+    data class ProjectedOffer(
+        val id: String,
+        val modelId: String,
+        val label: String,
+        val vision: Boolean,
+        val contextTokens: Int?,
+        val options: CloudModelOptions,
+        val effectiveOptions: CloudModelOptions,
+        val active: Boolean,
+    )
+
     /**
-     * Projects the active model plus curated/explicit offered alternatives that exist in [catalog].
-     * Never fabricates unknown context window sizes.
+     * Backward-compatible overload projecting bare [CloudModelOption]s for existing callers/tests.
      */
     fun visibleOffers(
         provider: Provider,
@@ -201,12 +211,63 @@ object CloudModelOffers {
         return listOf(active) + alternatives
     }
 
+    /**
+     * Unified projection for capabilities, search, and routing.
+     * - Active entry always appears first, preserving any configured options/label for `activeModelId`.
+     * - Configured alternatives (including `preset:` variants) appear in stored order when their
+     *   upstream `modelId` is present in [catalog] (or equals [activeModelId]).
+     * - Hidden entries (`offered == false`) are excluded from picker projection but retained for
+     *   direct route resolution so existing chats keep their privacy/routing config.
+     */
+    fun projectOffers(
+        account: CloudAccount,
+        activeModelId: String,
+        storedOffers: List<CloudModelOffer>?,
+        catalog: List<CloudModelOption>,
+    ): List<ProjectedOffer> {
+        val byId = catalog.associateBy { it.id }
+        val storedById = storedOffers?.associateBy { it.id }.orEmpty()
+
+        fun toProjected(offer: CloudModelOffer, isActive: Boolean): ProjectedOffer? {
+            val cat = byId[offer.modelId]
+            if (!isActive && cat == null && offer.modelId != activeModelId) return null
+            val resolvedLabel = offer.label?.takeIf { it.isNotBlank() }
+                ?: cat?.label?.takeIf { it.isNotBlank() }
+                ?: CloudModelCatalog.resolveLabel(offer.modelId, catalog)
+            val eff = CloudModelOptionsCodec.enforceAccountPolicy(account, offer.options)
+            return ProjectedOffer(
+                id = offer.id,
+                modelId = offer.modelId,
+                label = resolvedLabel,
+                vision = cat?.vision ?: true,
+                contextTokens = cat?.contextTokens?.takeIf { it > 0 },
+                options = offer.options,
+                effectiveOptions = eff,
+                active = isActive,
+            )
+        }
+
+        val activeOffer = storedById[activeModelId] ?: CloudModelOffer(activeModelId, activeModelId)
+        val out = ArrayList<ProjectedOffer>()
+        toProjected(activeOffer, isActive = true)?.let(out::add)
+
+        val candidates: List<CloudModelOffer> = storedOffers
+            ?: defaults(account.provider).map { CloudModelOffer(it, it) }
+        val seen = hashSetOf(activeModelId)
+        for (offer in candidates) {
+            if (!offer.offered || !seen.add(offer.id)) continue
+            toProjected(offer, isActive = false)?.let(out::add)
+        }
+        return out
+    }
+
     data class SearchSource(
         val accountId: String,
         val provider: Provider,
         val activeModelId: String,
         val offeredIds: Set<String>,
         val catalog: List<CloudModelOption>,
+        val presetsByModelId: Map<String, List<String>> = emptyMap(),
     )
 
     fun search(
@@ -251,6 +312,7 @@ object CloudModelOffers {
                         contextTokens = opt.contextTokens?.takeIf { it > 0 },
                         active = isActive,
                         offered = isOffered,
+                        presetIds = src.presetsByModelId[opt.id].orEmpty(),
                     ),
                 )
             }

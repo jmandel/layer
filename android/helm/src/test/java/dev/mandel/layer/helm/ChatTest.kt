@@ -178,14 +178,26 @@ class ChatTest {
             ModelChoice("GPT-5.4 · ChatGPT plan", "chatgpt", "gpt-5.4"),
             ModelChoice("GPT-5.4 · OpenAI API", "openai_api", "gpt-5.4"),
             ModelChoice("Claude Sonnet 5.6 · OpenRouter", "openrouter", "anthropic/claude-sonnet-5.6"),
+            ModelChoice("DeepSeek Modal Fast · OpenRouter", "openrouter", "preset:deepseek-modal-fast"),
             ModelChoice("Gemma 4 E4B · On this phone", ModelChoice.ON_PHONE, "gemma-4-e4b"),
         )
         assertEquals("chatgpt", resolveModelChoice(choices, "chatgpt/gpt-5.4").accountId)
         assertEquals("openai_api", resolveModelChoice(choices, "openai_api/gpt-5.4").accountId)
         assertEquals("anthropic/claude-sonnet-5.6", resolveModelChoice(choices, "openrouter/anthropic/claude-sonnet-5.6").modelId)
+        assertEquals("preset:deepseek-modal-fast", resolveModelChoice(choices, "openrouter/preset:deepseek-modal-fast").modelId)
+        assertEquals("preset:deepseek-modal-fast", resolveModelChoice(choices, "preset:deepseek-modal-fast").modelId)
         assertEquals("gemma-4-e4b", resolveModelChoice(choices, "local").modelId)
         val amb = org.junit.Assert.assertThrows(IllegalStateException::class.java) { resolveModelChoice(choices, "gpt-5.4") }
         assertTrue(amb.message!!.contains("chatgpt/gpt-5.4") && amb.message!!.contains("openai_api/gpt-5.4"))
+        // Missing preset selectors must fail closed rather than fuzzy-matching another model/preset.
+        val missingPreset = org.junit.Assert.assertThrows(IllegalStateException::class.java) {
+            resolveModelChoice(choices, "openrouter/preset:deepseek")
+        }
+        assertTrue(missingPreset.message!!.contains("Unknown model preset"))
+        val missingBarePreset = org.junit.Assert.assertThrows(IllegalStateException::class.java) {
+            resolveModelChoice(choices, "preset:deepseek")
+        }
+        assertTrue(missingBarePreset.message!!.contains("Unknown model preset"))
 
         // Context capability boundaries and output clamping.
         assertFalse(hasFullContext(31_999, onPhone = false))

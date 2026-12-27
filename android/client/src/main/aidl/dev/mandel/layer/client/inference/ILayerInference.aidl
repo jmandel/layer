@@ -33,4 +33,9 @@ interface ILayerInference {
         boolean offered,
         IInferenceCallback callback
     );
+
+    oneway void setCloudModelOffer(
+        in Bundle offer,
+        IInferenceCallback callback
+    );
 }

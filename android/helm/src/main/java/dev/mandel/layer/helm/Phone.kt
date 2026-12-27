@@ -133,8 +133,11 @@ class ServerProvider : ContentProvider() {
                     if (agent.models.value.size <= 1) runBlocking(Dispatchers.IO) { agent.refreshModels().join() }
                     runCatching { agent.resolveModel(spec) }.getOrElse {
                         val parts = spec.split("/", limit = 2)
-                        if (parts.size == 2) ModelChoice(parts[1] + if (parts[0] == "local") " · On this phone" else "", parts[0], parts[1])
-                        else throw it
+                        if (parts.size == 2 && !parts[1].startsWith("preset:", ignoreCase = true)) {
+                            ModelChoice(parts[1] + if (parts[0] == "local") " · On this phone" else "", parts[0], parts[1])
+                        } else {
+                            throw it
+                        }
                     }
                 }
                 putString("chat", agent.send(extras?.getString("chat"), arg, how = extras?.getString("how")?.let(How::valueOf) ?: DEFAULT_ENQUEUED_HOW, model = chosen))

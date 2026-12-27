@@ -738,6 +738,9 @@ class Worker(
                 modelId: String?,
                 finishReason: String?,
                 usage: dev.mandel.layer.client.inference.Usage?,
+                offerId: String?,
+                upstream: String?,
+                servedTier: String?,
             ) {
                 store.trace(
                     TurnTrace.model(
@@ -751,6 +754,9 @@ class Worker(
                         modelId = modelId,
                         finishReason = finishReason,
                         usage = usage,
+                        offerId = offerId,
+                        upstream = upstream,
+                        servedTier = servedTier,
                     ),
                 )
             }

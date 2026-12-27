@@ -148,6 +148,7 @@ internal class TrialSession(
             override fun recordTrace(
                 attempt: Int, startedAt: Long, durationMs: Long, outcome: String,
                 provider: String?, modelId: String?, finishReason: String?, usage: Usage?,
+                offerId: String?, upstream: String?, servedTier: String?,
             ) {}
             override fun commitTurn(turnId: String, carry: String?): List<Entry> {
                 val made = chat.path.filter { it.turn == turnId }

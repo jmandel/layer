@@ -19,7 +19,8 @@ class AgentTest {
             val model = ModelChoice("model", account, if (account == null) null else "test")
             for (size in listOf(null, -1, 0, 4096, 16384, 31999, 32000, 128000)) {
                 val limits = if (size == null) emptyMap() else mapOf((model.accountId to model.modelId) to size)
-                assertEquals("$account $size", size == null || size <= 0 || size >= 32000, hasContextForQuestions(model, limits))
+                val expected = if (size != null && size > 0) size >= 32000 else !model.onPhone
+                assertEquals("$account $size", expected, hasContextForQuestions(model, limits))
             }
         }
     }
