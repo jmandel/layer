@@ -80,17 +80,24 @@ object ResponsesChat {
         private var thought = false
 
         fun read(type: String, o: JSONObject): InferenceEvent? = when (type) {
-            "response.reasoning_summary_text.delta" -> { thought = true; InferenceEvent.Thinking(o.optString("delta")) }
+            "response.reasoning_summary_text.delta" -> o.nonNullString("delta")?.takeIf { it.isNotEmpty() }?.let {
+                thought = true
+                InferenceEvent.Thinking(it)
+            }
             "response.reasoning_summary_part.added" -> if (thought) InferenceEvent.Thinking("\n\n") else null
             "response.output_item.added" -> o.optJSONObject("item")?.takeIf { it.optString("type") == "function_call" }?.let {
                 val b = Building(it.optString("call_id"), it.optString("name"))
                 open[it.optString("id")] = b
                 InferenceEvent.ToolDelta(b.id, b.name, "")
             }
-            "response.function_call_arguments.delta" -> open[o.optString("item_id")]?.let { InferenceEvent.ToolDelta(it.id, it.name, o.optString("delta")) }
+            "response.function_call_arguments.delta" -> open[o.optString("item_id")]?.let { b ->
+                val piece = o.nonNullString("delta").orEmpty()
+                InferenceEvent.ToolDelta(b.id, b.name, piece)
+            }
             "response.output_item.done" -> o.optJSONObject("item")?.takeIf { it.optString("type") == "function_call" }?.let {
                 calls++
-                InferenceEvent.ToolCall(ToolUse(it.optString("call_id"), it.optString("name"), it.optString("arguments")))
+                open.remove(it.optString("id"))
+                InferenceEvent.ToolCall(ToolUse(it.optString("call_id"), it.optString("name"), it.nonNullString("arguments").orEmpty()))
             }
             else -> null
         }
@@ -121,7 +128,12 @@ object CompletionsChat {
                                 .put("function", JSONObject().put("name", u.name).put("arguments", u.arguments.ifBlank { "{}" })),
                         )
                     })
-                    m.carry?.let { put("reasoning_details", JSONArray(it)) }
+                    m.carry?.let { raw ->
+                        runCatching { JSONArray(raw) }.getOrNull()?.let { arr ->
+                            val merged = mergeReasoningDetails(arr)
+                            if (merged.length() > 0) put("reasoning_details", merged)
+                        }
+                    }
                 },
             )
             is ChatMessage.ToolResult -> messages.put(JSONObject().put("role", "tool").put("tool_call_id", m.callId).put("content", m.output))
@@ -146,23 +158,152 @@ object CompletionsChat {
         return o
     }
 
+    /**
+     * Merges streaming `reasoning_details` fragments into whole blocks keyed by `(type, index, format, id)`.
+     *
+     * OpenRouter streams `reasoning.text` and `reasoning.summary` token-by-token as repeated items with the
+     * same `index`. Sending unmerged fragments back on the next turn causes OpenRouter to join them with `\n`,
+     * corrupting multi-turn reasoning history. `reasoning.encrypted` and signed blocks are preserved intact.
+     */
+    internal fun mergeReasoningDetails(raw: JSONArray): JSONArray {
+        val acc = ReasoningDetailsAccumulator()
+        acc.addAll(raw)
+        return acc.toJsonArray()
+    }
+
+    internal class ReasoningDetailsAccumulator {
+        private val items = ArrayList<Any>()
+
+        val isEmpty: Boolean get() = items.isEmpty()
+
+        fun addAll(array: JSONArray) {
+            for (i in 0 until array.length()) {
+                add(array.get(i))
+            }
+        }
+
+        fun add(raw: Any) {
+            if (raw !is JSONObject) {
+                items += raw
+                return
+            }
+            val type = raw.nonNullString("type")
+            if (type != "reasoning.text" && type != "reasoning.summary") {
+                items += JSONObject(raw.toString())
+                return
+            }
+            val incomingIndex = raw.optIntOrNull("index")
+            val incomingFormat = raw.nonNullString("format")
+            val incomingId = raw.nonNullString("id")
+            val incomingText = if (type == "reasoning.text") raw.nonNullString("text") else raw.nonNullString("summary")
+            val incomingSig = if (type == "reasoning.text") raw.nonNullString("signature") else null
+
+            val target = findMergeTarget(
+                type = type,
+                index = incomingIndex,
+                format = incomingFormat,
+                id = incomingId,
+                hasNewText = !incomingText.isNullOrEmpty(),
+            )
+            if (target == null) {
+                items += JSONObject(raw.toString())
+                return
+            }
+
+            // Copy any metadata fields missing on the target block.
+            val keys = raw.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                if (k == "text" || k == "summary" || k == "signature") continue
+                val v = raw.opt(k)
+                if (v != null && v !== JSONObject.NULL && (!target.has(k) || target.isNull(k))) {
+                    target.put(k, v)
+                }
+            }
+            if (type == "reasoning.text") {
+                if (incomingText != null) {
+                    val prevText = target.nonNullString("text").orEmpty()
+                    target.put("text", prevText + incomingText)
+                }
+                if (!incomingSig.isNullOrEmpty()) {
+                    target.put("signature", incomingSig)
+                }
+            } else {
+                if (incomingText != null) {
+                    val prevSummary = target.nonNullString("summary").orEmpty()
+                    target.put("summary", prevSummary + incomingText)
+                }
+            }
+        }
+
+        private fun findMergeTarget(
+            type: String,
+            index: Int?,
+            format: String?,
+            id: String?,
+            hasNewText: Boolean,
+        ): JSONObject? {
+            // Unindexed fragments only merge with the immediately preceding block.
+            val candidates = if (index == null) {
+                listOfNotNull(items.lastOrNull() as? JSONObject)
+            } else {
+                items.asReversed().filterIsInstance<JSONObject>()
+            }
+            for (prev in candidates) {
+                if (prev.nonNullString("type") != type) continue
+                if (prev.optIntOrNull("index") != index) continue
+                val prevFormat = prev.nonNullString("format")
+                if (prevFormat != null && format != null && prevFormat != format) continue
+                val prevId = prev.nonNullString("id")
+                if (prevId != null && id != null && prevId != id) continue
+                // A non-empty signature closes a signed thinking block; never append new text into it.
+                if (type == "reasoning.text" && hasNewText && !prev.nonNullString("signature").isNullOrEmpty()) continue
+                return prev
+            }
+            return null
+        }
+
+        fun toJsonArray(): JSONArray = JSONArray().apply {
+            for (item in items) {
+                put(if (item is JSONObject) JSONObject(item.toString()) else item)
+            }
+        }
+    }
+
     /** Collects tool calls and reasoning, which arrive in pieces keyed by index. */
     class Reader {
         private class Building(var id: String = "", var name: String = "", val args: StringBuilder = StringBuilder())
         private val open = sortedMapOf<Int, Building>()
-        private val details = JSONArray()
+        private val details = ReasoningDetailsAccumulator()
 
         fun read(delta: JSONObject): List<InferenceEvent> = buildList {
-            delta.optString("reasoning").takeIf { it.isNotEmpty() && !delta.isNull("reasoning") }?.let { add(InferenceEvent.Thinking(it)) }
-            delta.optJSONArray("reasoning_details")?.let { a -> for (i in 0 until a.length()) details.put(a.get(i)) }
+            val directReasoning = delta.nonNullString("reasoning")?.takeIf { it.isNotEmpty() }
+                ?: delta.nonNullString("reasoning_content")?.takeIf { it.isNotEmpty() }
+            if (directReasoning != null) {
+                add(InferenceEvent.Thinking(directReasoning))
+            }
+            delta.optJSONArray("reasoning_details")?.let { a ->
+                details.addAll(a)
+                if (directReasoning == null) {
+                    for (i in 0 until a.length()) {
+                        val item = a.optJSONObject(i) ?: continue
+                        val piece = when (item.nonNullString("type")) {
+                            "reasoning.text" -> item.nonNullString("text")
+                            "reasoning.summary" -> item.nonNullString("summary")
+                            else -> null
+                        }
+                        if (!piece.isNullOrEmpty()) add(InferenceEvent.Thinking(piece))
+                    }
+                }
+            }
             val calls = delta.optJSONArray("tool_calls") ?: return@buildList
             for (i in 0 until calls.length()) {
                 val c = calls.getJSONObject(i)
                 val b = open.getOrPut(c.optInt("index", i)) { Building() }
-                c.optString("id").takeIf { it.isNotEmpty() && !c.isNull("id") }?.let { b.id = it }
+                c.nonNullString("id")?.takeIf { it.isNotEmpty() }?.let { b.id = it }
                 val f = c.optJSONObject("function") ?: continue
-                f.optString("name").takeIf { it.isNotEmpty() && !f.isNull("name") }?.let { b.name = it }
-                val piece = if (f.isNull("arguments")) "" else f.optString("arguments")
+                f.nonNullString("name")?.takeIf { it.isNotEmpty() }?.let { b.name = it }
+                val piece = f.nonNullString("arguments").orEmpty()
                 b.args.append(piece)
                 if (b.id.isEmpty()) b.id = "call_${c.optInt("index", i)}_${System.nanoTime()}"
                 add(InferenceEvent.ToolDelta(b.id, b.name, piece))
@@ -171,10 +312,16 @@ object CompletionsChat {
 
         fun finish(): List<InferenceEvent> =
             open.values.map { InferenceEvent.ToolCall(ToolUse(it.id, it.name, it.args.toString())) } +
-                listOfNotNull(if (details.length() > 0) InferenceEvent.Carry(details.toString()) else null)
+                listOfNotNull(if (!details.isEmpty) InferenceEvent.Carry(details.toJsonArray().toString()) else null)
 
         val any get() = open.isNotEmpty()
     }
 }
+
+private fun JSONObject.nonNullString(key: String): String? =
+    if (has(key) && !isNull(key)) optString(key) else null
+
+private fun JSONObject.optIntOrNull(key: String): Int? =
+    if (has(key) && !isNull(key)) (opt(key) as? Number)?.toInt() else null
 
 internal fun endOf(calls: Boolean, otherwise: FinishReason) = if (calls) FinishReason.TOOL_CALLS else otherwise

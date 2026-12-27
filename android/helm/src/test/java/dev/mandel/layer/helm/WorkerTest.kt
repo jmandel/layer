@@ -1223,4 +1223,29 @@ class WorkerTest {
         assertEquals(ResultKind.Failed, h.worker.scheduled("deleted-chat", missingRun, "Check fares").kind)
         assertNull(h.store.chat("deleted-chat"))
     }
+
+    @Test
+    fun historyDropsForeignCarryImmediatelyWhenSwitchingModels() {
+        val h = Helm()
+        val carry = """[{"type":"reasoning.text","text":"prior thought","index":0}]"""
+        val q1 = Entry("q1", null, Entry.Kind.OWNER, "first")
+        val t1 = Entry("t1", "q1", Entry.Kind.THINKING, "prior thought", turn = "turn1", model = "DeepSeek V4.1 Flash", carry = carry)
+        val a1 = Entry("a1", "t1", Entry.Kind.SAY, "answer", turn = "turn1", model = "DeepSeek V4.1 Flash")
+        val q2 = Entry("q2", "a1", Entry.Kind.OWNER, "follow up")
+        val sameModelChat = Chat(
+            id = "c1",
+            title = "Switch",
+            entries = listOf(q1, t1, a1, q2),
+            leaf = "q2",
+            model = ModelChoice("DeepSeek V4.1 Flash · OpenRouter", "openrouter", "deepseek/deepseek-v4.1-flash-1214"),
+        ).numbered()
+        val sameMsgs = h.history.of(sameModelChat).first
+        assertEquals(carry, (sameMsgs[1] as ChatMessage.Assistant).carry)
+
+        val switchedChat = sameModelChat.copy(
+            model = ModelChoice("Claude Sonnet 5.6 · OpenRouter", "openrouter", "anthropic/claude-sonnet-5.6"),
+        )
+        val switchedMsgs = h.history.of(switchedChat).first
+        assertNull((switchedMsgs[1] as ChatMessage.Assistant).carry)
+    }
 }

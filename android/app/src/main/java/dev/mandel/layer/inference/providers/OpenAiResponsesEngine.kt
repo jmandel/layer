@@ -218,7 +218,7 @@ class OpenAiResponsesEngine(
                                         ?.trim()?.takeIf { it.isNotEmpty() }?.let { servedTier = it }
                                 }
                                 "response.output_text.delta" -> {
-                                    val delta = obj.optString("delta")
+                                    val delta = if (obj.isNull("delta")) "" else obj.optString("delta")
                                     if (delta.isNotEmpty()) send(InferenceEvent.Delta(delta))
                                 }
                                 "response.completed" -> {

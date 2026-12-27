@@ -95,7 +95,7 @@ class History(private val chats: Chats, private val sees: (ModelChoice) -> Boole
             val said = ChatMessage.Assistant(
                 r.entries.filter { it.kind == Entry.Kind.SAY }.joinToString("\n\n") { it.text },
                 calls.map { ToolUse(it.tool!!.callId, it.tool.name, it.tool.args.takeIf(::isJson) ?: "{}") },
-                e.carry?.takeIf { whole && e.model.isNotEmpty() && lastModel(path) == e.model },
+                e.carry?.takeIf { whole && carryMatchesTarget(c.model, path, e.model) },
             )
             if (said.text.isEmpty() && said.calls.isEmpty()) return emptyList()
             val results = calls.map { k ->
@@ -134,6 +134,13 @@ class History(private val chats: Chats, private val sees: (ModelChoice) -> Boole
     }
 
     private fun lastModel(path: List<Entry>) = path.lastOrNull { it.model.isNotEmpty() }?.model
+
+    private fun carryMatchesTarget(target: ModelChoice, path: List<Entry>, entryModel: String): Boolean {
+        if (entryModel.isEmpty()) return false
+        if (target.modelId == null) return lastModel(path) == entryModel
+        val chosen = target.label.substringBefore(" · ").substringAfter(": ")
+        return chosen == entryModel || chosen.substringAfterLast('/') == entryModel
+    }
 
     private fun isJson(s: String) = runCatching { JSONObject(s) }.isSuccess
 

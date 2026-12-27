@@ -927,7 +927,8 @@ class InferenceService : Service() {
                 val h = held
                 held = when {
                     h is InferenceEvent.Thinking && ev is InferenceEvent.Thinking -> InferenceEvent.Thinking(h.text + ev.text)
-                    h is InferenceEvent.ToolDelta && ev is InferenceEvent.ToolDelta && h.id == ev.id -> h.copy(arguments = h.arguments + ev.arguments)
+                    h is InferenceEvent.ToolDelta && ev is InferenceEvent.ToolDelta && h.id == ev.id ->
+                        h.copy(name = ev.name.ifEmpty { h.name }, arguments = h.arguments + ev.arguments)
                     else -> {
                         flushHeld()
                         heldAt = System.currentTimeMillis()
@@ -982,6 +983,8 @@ class InferenceService : Service() {
                     }
                 }
             }
+            flushHeld()
+            flushDeltas()
         }
 
         try {

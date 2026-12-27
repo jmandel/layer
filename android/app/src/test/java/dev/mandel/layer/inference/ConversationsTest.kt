@@ -95,4 +95,86 @@ class ConversationsTest {
         assertEquals(null, refused("""{"error":{"param":"reasoning.effort","message":"unsupported effort"}}""", explicitEffort = true))
         assertEquals(null, refused("""{"error":{"param":"service_tier","message":"unsupported service_tier"}}""", explicitEffort = true))
     }
+
+    @Test fun completionsStreamMergesReasoningDetailsAndPreventsFragmentReplay() {
+        val r = CompletionsChat.Reader()
+        val ev1 = r.read(JSONObject("""{"reasoning":"The","reasoning_details":[{"type":"reasoning.text","text":"The","format":"unknown","index":0}]}"""))
+        val ev2 = r.read(JSONObject("""{"reasoning":" owner asks","reasoning_details":[{"type":"reasoning.text","text":" owner asks","format":"unknown","index":0}]}"""))
+        val ev3 = r.read(JSONObject("""{"reasoning":" about ride","reasoning_details":[{"type":"reasoning.text","text":" about ride","format":"unknown","index":0}]}"""))
+        assertEquals(listOf(InferenceEvent.Thinking("The")), ev1)
+        assertEquals(listOf(InferenceEvent.Thinking(" owner asks")), ev2)
+        assertEquals(listOf(InferenceEvent.Thinking(" about ride")), ev3)
+
+        val carry = r.finish().filterIsInstance<InferenceEvent.Carry>().single()
+        val arr = org.json.JSONArray(carry.json)
+        assertEquals(1, arr.length())
+        val block = arr.getJSONObject(0)
+        assertEquals("reasoning.text", block.getString("type"))
+        assertEquals("The owner asks about ride", block.getString("text"))
+        assertEquals("unknown", block.getString("format"))
+        assertEquals(0, block.getInt("index"))
+    }
+
+    @Test fun completionsMergesSignedSummaryAndPreservesEncryptedBlocks() {
+        val r = CompletionsChat.Reader()
+        // Fallback thinking when delta.reasoning is absent (only reasoning_details or reasoning_content present).
+        assertEquals(
+            listOf(InferenceEvent.Thinking("Step 1")),
+            r.read(JSONObject("""{"reasoning_details":[{"type":"reasoning.text","text":"Step 1","format":"anthropic-claude-v1","index":0}]}""")),
+        )
+        assertEquals(
+            listOf(InferenceEvent.Thinking(" -> done")),
+            r.read(JSONObject("""{"reasoning_content":" -> done","reasoning_details":[{"type":"reasoning.text","text":" -> done","format":"anthropic-claude-v1","index":0}]}""")),
+        )
+        // Closing signature attaches to index 0; subsequent text at index 0 opens a new block instead of mutating signed text.
+        assertEquals(
+            emptyList<InferenceEvent>(),
+            r.read(JSONObject("""{"reasoning_details":[{"type":"reasoning.text","text":"","signature":"sig-1","format":"anthropic-claude-v1","index":0}]}""")),
+        )
+        r.read(JSONObject("""{"reasoning_details":[{"type":"reasoning.text","text":"Next block","format":"anthropic-claude-v1","index":0}]}"""))
+        // Encrypted blocks remain separate; summaries merge cleanly.
+        r.read(JSONObject("""{"reasoning_details":[{"type":"reasoning.encrypted","data":"encA","index":1}]}"""))
+        r.read(JSONObject("""{"reasoning_details":[{"type":"reasoning.encrypted","data":"encB","index":2}]}"""))
+        r.read(JSONObject("""{"reasoning_details":[{"type":"reasoning.summary","summary":"Short ","index":3}]}"""))
+        r.read(JSONObject("""{"reasoning_details":[{"type":"reasoning.summary","summary":"summary","index":3}]}"""))
+
+        val carry = r.finish().filterIsInstance<InferenceEvent.Carry>().single()
+        val arr = org.json.JSONArray(carry.json)
+        assertEquals(5, arr.length())
+        assertEquals("Step 1 -> done", arr.getJSONObject(0).getString("text"))
+        assertEquals("sig-1", arr.getJSONObject(0).getString("signature"))
+        assertEquals("Next block", arr.getJSONObject(1).getString("text"))
+        assertFalse(arr.getJSONObject(1).has("signature"))
+        assertEquals("encA", arr.getJSONObject(2).getString("data"))
+        assertEquals("encB", arr.getJSONObject(3).getString("data"))
+        assertEquals("Short summary", arr.getJSONObject(4).getString("summary"))
+    }
+
+    @Test fun completionsPayloadHealsLegacyUnmergedCarryOnReplay() {
+        val legacyCarry = """[
+            {"type":"reasoning.text","text":"The","format":"unknown","index":0},
+            {"type":"reasoning.text","text":" owner","format":"unknown","index":0},
+            {"type":"reasoning.text","text":" asks.","format":"unknown","index":0}
+        ]"""
+        val legacyChat = Conversation(
+            "Be brief.",
+            listOf(
+                ChatMessage.User("hi"),
+                ChatMessage.Assistant("ok", emptyList(), legacyCarry),
+                ChatMessage.User("next"),
+            ),
+        )
+        val payload = CompletionsChat.payload("deepseek/deepseek-v4.1-flash-1214", ResolvedConversation(legacyChat, emptyList()), 512)
+        val details = payload.getJSONArray("messages").getJSONObject(2).getJSONArray("reasoning_details")
+        assertEquals(1, details.length())
+        assertEquals("The owner asks.", details.getJSONObject(0).getString("text"))
+    }
+
+    @Test fun responsesReaderIgnoresJsonNullDeltas() {
+        val r = ResponsesChat.Reader()
+        assertEquals(null, r.read("response.reasoning_summary_text.delta", JSONObject("""{"delta":null}""")))
+        assertEquals(null, r.read("response.reasoning_summary_part.added", JSONObject("{}")))
+        assertEquals(InferenceEvent.Thinking("Hi"), r.read("response.reasoning_summary_text.delta", JSONObject("""{"delta":"Hi"}""")))
+        assertEquals(InferenceEvent.Thinking("\n\n"), r.read("response.reasoning_summary_part.added", JSONObject("{}")))
+    }
 }
