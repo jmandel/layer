@@ -155,6 +155,55 @@ internal class ScriptEffects(private val legacy: Boolean = true) {
     }
 }
 
+internal sealed interface TriageNext {
+    data class Finish(val outcome: Outcome, val transitionData: String?) : TriageNext
+    data class Escalate(val execution: Execution, val prompt: String, val transitionData: String?, val prefixOutput: String?) : TriageNext
+}
+
+internal fun resolveAfterScript(
+    activeRun: Execution,
+    effective: EffectiveScript?,
+    result: Outcome?,
+    effects: ScriptEffects,
+    canFallback: Boolean,
+    onWorkspaceTriageError: (Execution, String, String) -> Unit,
+): TriageNext {
+    val spec = activeRun.spec
+    val isTriage = effective?.triage == true
+    val workspaceEntry = effective?.workspaceEntry
+    if (workspaceEntry != null) {
+        val failedReason = when {
+            result != null && result.kind != ResultKind.Success -> result.text.ifBlank { "Automatic check failed" }
+            effects.decision == null -> "Return Resolved(data) or Agent(data)"
+            effects.decision == "Agent" && spec.prompt == null -> "Agent needs an approved prompt"
+            else -> null
+        }
+        if (failedReason != null) {
+            onWorkspaceTriageError(activeRun, workspaceEntry, failedReason)
+            if (!canFallback || spec.prompt == null) {
+                return TriageNext.Finish(result ?: Outcome(ResultKind.Failed, failedReason), null)
+            }
+            val diag = JSONObject()
+                .put("triageError", failedReason.take(1000))
+                .put("triageFile", workspaceEntry)
+                .toString()
+            val input = triggerContext(activeRun.input, diag)
+            return TriageNext.Escalate(activeRun.copy(input = input), spec.prompt, diag, null)
+        }
+    }
+    if (result != null && result.kind != ResultKind.Success) {
+        return TriageNext.Finish(result, null)
+    }
+    if (isTriage) checkNotNull(effects.decision) { "Return Resolved(data) or Agent(data)" }
+    val prompt = spec.prompt ?: effects.followUp
+    if (effects.decision == "Resolved" || prompt == null) {
+        check(effects.decision != "Agent") { "Agent needs an approved prompt" }
+        return TriageNext.Finish(checkNotNull(result).copy(notice = effects.notice), effects.data)
+    }
+    val input = if (effects.followUp != null) effects.data ?: activeRun.input else triggerContext(activeRun.input, effects.data)
+    return TriageNext.Escalate(activeRun.copy(input = input), prompt, effects.data, result?.text)
+}
+
 internal class ScheduledRunner(
     private val script: suspend (Execution, ScriptEffects) -> Outcome,
     private val chat: suspend (Execution, String) -> Outcome,
@@ -184,43 +233,20 @@ internal class ScheduledRunner(
         transition(activeRun, TriggerAction.Triage, null)
         val effects = ScriptEffects(legacy = !isTriage)
         val result = if (effective != null) script(activeRun, effects) else null
-        val workspaceEntry = effective?.workspaceEntry
-        if (workspaceEntry != null) {
-            val failedReason = when {
-                result != null && result.kind != ResultKind.Success -> result.text.ifBlank { "Automatic check failed" }
-                effects.decision == null -> "Return Resolved(data) or Agent(data)"
-                effects.decision == "Agent" && spec.prompt == null -> "Agent needs an approved prompt"
-                else -> null
+        val budget = currentCoroutineContext()[ProgramBudget]
+        val canFallback = currentCoroutineContext().isActive && (budget == null || budget.left() > 5_000L)
+        return when (val next = resolveAfterScript(activeRun, effective, result, effects, canFallback, onWorkspaceTriageError)) {
+            is TriageNext.Finish -> {
+                if (next.outcome.kind == ResultKind.Success) transition(activeRun, TriggerAction.ScriptResolve, next.transitionData)
+                next.outcome
             }
-            if (failedReason != null) {
-                val budget = currentCoroutineContext()[ProgramBudget]
-                val canFallback = currentCoroutineContext().isActive &&
-                    (budget == null || budget.left() > 5_000L) &&
-                    spec.prompt != null
-                onWorkspaceTriageError(activeRun, workspaceEntry, failedReason)
-                if (!canFallback) return result ?: Outcome(ResultKind.Failed, failedReason)
-                val diag = JSONObject()
-                    .put("triageError", failedReason.take(1000))
-                    .put("triageFile", workspaceEntry)
-                    .toString()
-                transition(activeRun, TriggerAction.Escalate, diag)
-                val input = triggerContext(run.input, diag)
-                return chat(activeRun.copy(input = input), spec.prompt!!)
+            is TriageNext.Escalate -> {
+                transition(activeRun, TriggerAction.Escalate, next.transitionData)
+                val reply = chat(next.execution, next.prompt)
+                val output = listOfNotNull(next.prefixOutput, reply.text).filter { it.isNotBlank() }.joinToString("\n")
+                reply.copy(text = output, notice = effects.notice)
             }
         }
-        if (result != null && result.kind != ResultKind.Success) return result
-        if (isTriage) checkNotNull(effects.decision) { "Return Resolved(data) or Agent(data)" }
-        val prompt = spec.prompt ?: effects.followUp
-        if (effects.decision == "Resolved" || prompt == null) {
-            check(effects.decision != "Agent") { "Agent needs an approved prompt" }
-            transition(activeRun, TriggerAction.ScriptResolve, effects.data)
-            return checkNotNull(result).copy(notice = effects.notice)
-        }
-        transition(activeRun, TriggerAction.Escalate, effects.data)
-        val input = if (effects.followUp != null) effects.data ?: run.input else triggerContext(run.input, effects.data)
-        val reply = chat(activeRun.copy(input = input), prompt)
-        val output = listOfNotNull(result?.text, reply.text).filter { it.isNotBlank() }.joinToString("\n")
-        return reply.copy(text = output, notice = effects.notice)
     }
 
     suspend fun run(spec: JobSpec, timeoutMs: Long = 60 * 60_000L) = run(Execution(spec), timeoutMs)

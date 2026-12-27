@@ -30,7 +30,40 @@ const schedule = {
   cancelWait: () => JSON.parse(_op('schedule', {action: 'cancelWait'})),
   add: spec => JSON.parse(_op('schedule', {action: 'add', spec})),
   list: () => JSON.parse(_op('schedule', {action: 'list'})),
-  testTriage: (id, triggerData = null) => JSON.parse(_op('testTriage', {id, triggerData: triggerData == null ? null : _encode(triggerData)})),
+  testTriage: (id, triggerData = null, opts = {}) => JSON.parse(_op('testTriage', {
+    id: String(id),
+    triggerData: triggerData == null ? null : _encode(triggerData),
+    live: !!opts?.live,
+  })),
+  trial: (id, opts = {}) => {
+    const start = JSON.parse(_op('trial', {
+      action: 'start',
+      id: String(id),
+      triggerData: opts?.triggerData == null ? null : _encode(opts.triggerData),
+      prompt: opts?.prompt == null ? null : String(opts.prompt),
+      history: opts?.history == null ? 'auto' : String(opts.history),
+    }));
+    const tid = start.id;
+    return {
+      id: tid,
+      step: () => JSON.parse(_op('trial', {action: 'step', trialId: tid})),
+      run: () => JSON.parse(_op('trial', {action: 'run', trialId: tid})),
+      reply: result => {
+        const a = {action: 'reply', trialId: tid};
+        if (result && typeof result === 'object' && !Array.isArray(result)) {
+          if ('error' in result) a.error = String(result.error);
+          if ('decision' in result) a.decision = String(result.decision);
+          if ('data' in result) a.data = JSON.parse(_encode(result.data));
+          if (!('error' in result) && !('decision' in result)) a.output = _str(result);
+        } else {
+          a.output = _str(result);
+        }
+        return JSON.parse(_op('trial', a));
+      },
+      inspect: () => JSON.parse(_op('trial', {action: 'inspect', trialId: tid})),
+      close: () => JSON.parse(_op('trial', {action: 'close', trialId: tid})),
+    };
+  },
   workspace: id => {
     const call = (op, more = {}) => JSON.parse(_op('schedule', {action: 'workspace', id, op, ...more}));
     return {
@@ -42,6 +75,13 @@ const schedule = {
       remove: path => call('remove', {path: String(path)}).removed,
       get triage() { return call('getTriage').path ?? null; },
       set triage(path) { call('setTriage', {path: path == null ? null : String(path)}); },
+      scratch: {
+        keys: () => call('scratchKeys'),
+        get: key => { const r = call('scratchGet', {key: String(key)}); return r.found ? JSON.parse(r.json) : undefined; },
+        put: (key, value) => { call('scratchPut', {key: String(key), json: _encode(value)}); },
+        remove: key => { call('scratchRemove', {key: String(key)}); },
+        clear: () => { call('scratchClear'); },
+      },
     };
   },
   ...Object.fromEntries(['get', 'pause', 'resume', 'remove', 'runNow'].map(action =>

@@ -1065,6 +1065,8 @@ private fun ChatPane(
     val path = chat.path
     val compactions = remember(path) { CompactionSummary.Branch(path) }
     val contextUsage by remember(agent, chat.id) { agent.observeContext(chat.id) }.collectAsState()
+    val trialPreviews by agent.trialPreviews.collectAsState()
+    val trialPreview = trialPreviews[chat.id]
     var expandedCompactions by rememberSaveable(chat.id) { mutableStateOf(emptyList<String>()) }
     val idle = run == null
     // Of steps asked for together, the one being done now. Only it moves.
@@ -1225,6 +1227,21 @@ private fun ChatPane(
                                         Column(Modifier.padding(top = 12.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                                             Miniature(run.screen, run.shape, Modifier.width(168.dp), run.preview, onGrow)
                                             OpenOnPhone(run)
+                                        }
+                                    }
+                                    if (showLive && trialPreview != null) {
+                                        HelmCard(Modifier.padding(top = 12.dp)) {
+                                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                                Text(
+                                                    "Testing · ${trialPreview.name}",
+                                                    Modifier.weight(1f),
+                                                    style = MaterialTheme.typography.titleSmall,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                                TextButton({ agent.stopTrial(chat.id) }) { Text("Stop") }
+                                            }
+                                            Miniature(trialPreview.screen, trialPreview.shape, Modifier.width(168.dp), trialPreview.preview) {}
                                         }
                                     }
                                     // A gesture under way finishes first, so an interruption can take some seconds. Last, where it's sure to show.

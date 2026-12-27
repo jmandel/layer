@@ -51,7 +51,7 @@ object Tools {
             if (!script || Group.MEMORY !in off) add("db")
             if (script) addAll(listOf("notify", "ask"))
             if (!script && !guest && job == null && Group.PHONE !in off) add("notifications.recent")
-            if (!guest && job == null) addAll(listOf("schedule.add", "schedule.pause", "schedule.resume", "schedule.remove", "schedule.runNow", "schedule.workspace", "schedule.testTriage"))
+            if (!guest && job == null) addAll(listOf("schedule.add", "schedule.pause", "schedule.resume", "schedule.remove", "schedule.runNow", "schedule.workspace", "schedule.testTriage", "schedule.trial"))
             if (!guest && (job == null || job.waitHop > 0)) {
                 addAll(listOf("schedule.list","schedule.get","schedule.cancelWait"))
                 if (job == null) addAll(listOf("schedule.wait","schedule.watch","schedule.waitForNotification"))

@@ -1,0 +1,225 @@
+package dev.mandel.layer.helm
+
+import dev.mandel.layer.client.inference.FinishReason
+import dev.mandel.layer.client.inference.InferenceError
+import dev.mandel.layer.client.inference.InferenceErrorCode
+import dev.mandel.layer.client.inference.InferenceEvent
+import dev.mandel.layer.client.inference.ToolUse
+import dev.mandel.layer.client.inference.Usage
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.withTimeoutOrNull
+
+/**
+ * Target sink for [ModelTurn.run]. Production [Worker] streams into [Store];
+ * [TrialSession] accumulates into a private in-memory [Chat] without persistence.
+ */
+internal interface TurnSink {
+    fun currentChat(): Chat?
+    fun addEntry(entry: Entry)
+    fun updateEntry(entryId: String, transform: (Entry) -> Entry)
+    fun updateTool(entryId: String, transform: (ToolRun) -> ToolRun)
+    fun rollbackTurn(turnId: String, beforeLeaf: String?)
+    fun recordUsage(costMicrosUsd: Long, inputTokens: Long, outputTokens: Long)
+    fun phase(status: String, at: Long)
+    suspend fun awaitReady()
+    fun recordTrace(
+        attempt: Int,
+        startedAt: Long,
+        durationMs: Long,
+        outcome: String,
+        provider: String?,
+        modelId: String?,
+        finishReason: String?,
+        usage: Usage?,
+    )
+    fun commitTurn(turnId: String, carry: String?): List<Entry>
+}
+
+internal data class ModelTurnResult(
+    val calls: List<Entry>,
+    val usage: Usage?,
+    val modelName: String,
+)
+
+/**
+ * Shared model-turn collection, streaming assembly, completion validation, and transient-error retry loop
+ * used identically by production [Worker.answer] and [TrialSession].
+ */
+internal object ModelTurn {
+    suspend fun run(
+        turnId: String,
+        chosen: ModelChoice,
+        sink: TurnSink,
+        clock: () -> Long,
+        online: () -> Boolean,
+        ask: () -> Flow<InferenceEvent>,
+        offlineLimitMs: Long,
+        failingLimitMs: Long,
+        allowRetry: Boolean = true,
+    ): ModelTurnResult {
+        var tries = 0
+        var attempt = 0
+        var failingSince = 0L
+        var offlineSince = 0L
+        while (true) {
+            attempt++
+            val before = sink.currentChat() ?: throw CancellationException("deleted")
+            val open = LinkedHashMap<String, String>() // call id -> entry id
+            val finalized = HashSet<String>()
+            var talking: String? = null
+            var talkingAs: Entry.Kind? = null
+            var carry: String? = null
+            var name = chosen.label
+            var routeProvider: String? = null
+            var routeModelId: String? = chosen.modelId
+            var failure: InferenceEvent.Failed? = null
+            var completed: InferenceEvent.Completed? = null
+            var remoteCancelled = false
+            val attemptWallStart = System.currentTimeMillis()
+            val attemptMonoStart = clock()
+            var recordedTrace = false
+
+            fun recordModelTrace(outcome: String) {
+                if (recordedTrace) return
+                recordedTrace = true
+                val usage = completed?.usage ?: failure?.usage
+                sink.recordTrace(
+                    attempt = attempt,
+                    startedAt = attemptWallStart,
+                    durationMs = (clock() - attemptMonoStart).coerceAtLeast(0L),
+                    outcome = outcome,
+                    provider = routeProvider,
+                    modelId = routeModelId,
+                    finishReason = completed?.finishReason?.wire,
+                    usage = usage,
+                )
+            }
+
+            fun say(kind: Entry.Kind, text: String) {
+                val at = talking
+                if (at != null && talkingAs == kind) {
+                    sink.updateEntry(at) { it.copy(text = it.text + text) }
+                } else if (text.isNotBlank()) {
+                    val e = Entry(parent = sink.currentChat()?.leaf, kind = kind, text = text.trimStart(), turn = turnId, model = name)
+                    sink.addEntry(e)
+                    talking = e.id
+                    talkingAs = kind
+                    sink.phase(if (kind == Entry.Kind.SAY) "Answering" else "Thinking", clock())
+                }
+            }
+
+            fun call(u: ToolUse, more: Boolean) {
+                talking = null
+                talkingAs = null
+                val at = open[u.id]
+                if (at == null) {
+                    val e = Entry(
+                        parent = sink.currentChat()?.leaf,
+                        kind = Entry.Kind.TOOL,
+                        turn = turnId,
+                        model = name,
+                        tool = ToolRun(u.id, u.name, u.arguments),
+                    )
+                    open[u.id] = e.id
+                    sink.addEntry(e)
+                    if (more) sink.phase("Preparing a step", clock())
+                } else {
+                    sink.updateTool(at) {
+                        it.copy(
+                            name = u.name.ifEmpty { it.name },
+                            args = if (more) it.args + u.arguments else u.arguments,
+                        )
+                    }
+                }
+            }
+
+            sink.phase("Waiting for the model", clock())
+            sink.awaitReady()
+            try {
+                ask().collect { ev ->
+                    sink.awaitReady()
+                    currentCoroutineContext().ensureActive()
+                    when (ev) {
+                        is InferenceEvent.Started -> {
+                            name = ev.route.displayName.substringBefore(" · ").substringAfter(": ")
+                            routeProvider = ev.route.provider.wire
+                            routeModelId = ev.route.modelId
+                        }
+                        is InferenceEvent.Queued -> if (ev.ahead > 0) sink.phase("Waiting for the model (${ev.ahead} ahead)", clock())
+                        is InferenceEvent.Delta -> say(Entry.Kind.SAY, ev.text)
+                        is InferenceEvent.Thinking -> say(Entry.Kind.THINKING, ev.text)
+                        is InferenceEvent.ToolDelta -> call(ToolUse(ev.id, ev.name, ev.arguments), more = true)
+                        is InferenceEvent.ToolCall -> {
+                            finalized += ev.call.id
+                            call(ev.call, more = false)
+                        }
+                        is InferenceEvent.Carry -> carry = ev.json
+                        is InferenceEvent.Failed -> failure = ev
+                        is InferenceEvent.Completed -> {
+                            completed = ev
+                            sink.recordUsage(
+                                ev.usage.costMicrosUsd ?: 0,
+                                ev.usage.inputTokens ?: 0,
+                                ev.usage.outputTokens ?: 0,
+                            )
+                        }
+                        is InferenceEvent.Progress -> {}
+                        is InferenceEvent.Cancelled -> remoteCancelled = true
+                    }
+                }
+            } catch (ce: CancellationException) {
+                recordModelTrace("cancelled")
+                throw ce
+            } catch (e: Throwable) {
+                recordModelTrace("error")
+                throw e
+            }
+
+            currentCoroutineContext().ensureActive()
+
+            val done = completed
+            val incompleteTool = open.isNotEmpty() && open.keys.any { it !in finalized }
+            if (failure == null && !remoteCancelled && done != null && open.isNotEmpty() && done.finishReason == FinishReason.LENGTH) {
+                recordModelTrace("length")
+                throw IllegalStateException("$name hit its output limit before finishing a step.")
+            }
+            val f = failure ?: when {
+                remoteCancelled -> InferenceEvent.Failed(InferenceError(InferenceErrorCode.INTERRUPTED, "Inference was interrupted."))
+                done == null -> InferenceEvent.Failed(InferenceError(InferenceErrorCode.INTERRUPTED, "The model connection ended early."))
+                incompleteTool -> InferenceEvent.Failed(InferenceError(InferenceErrorCode.INTERRUPTED, "A step was cut off before it finished."))
+                done.finishReason == FinishReason.ERROR || done.finishReason == FinishReason.CANCELLED ->
+                    InferenceEvent.Failed(InferenceError(InferenceErrorCode.INTERRUPTED, "Inference ended before completion."))
+                else -> null
+            }
+            if (f == null) {
+                val made = sink.currentChat()?.path.orEmpty().filter { it.turn == turnId }
+                if (made.isEmpty()) {
+                    recordModelTrace("empty")
+                    throw IllegalStateException("$name sent an empty answer.")
+                }
+                recordModelTrace("ok")
+                val calls = sink.commitTurn(turnId, carry)
+                return ModelTurnResult(calls = calls, usage = done?.usage, modelName = name)
+            }
+            recordModelTrace(if (remoteCancelled) "cancelled" else f.error.code.wire)
+            val at = clock()
+            if (tries++ == 0) failingSince = at
+            val offline = f.error.code == InferenceErrorCode.NETWORK && !online()
+            if (offline && offlineSince == 0L) offlineSince = at
+            val expired = if (offline) at - offlineSince >= offlineLimitMs else at - failingSince > failingLimitMs
+            if (!allowRetry || !Worker.isRetryable(f.error) || expired) throw IllegalStateException(f.error.message)
+            sink.rollbackTurn(turnId, before.leaf)
+            sink.phase(if (offline) "Waiting for a connection" else if (tries <= 1) "Trying again" else "Trying again (attempt $tries)", clock())
+            if (offline) {
+                withTimeoutOrNull(30_000) { while (!online()) delay(1_000) }
+                tries = 0
+            } else {
+                delay(minOf(30_000L, 1_000L shl minOf(tries, 5)))
+            }
+        }
+    }
+}

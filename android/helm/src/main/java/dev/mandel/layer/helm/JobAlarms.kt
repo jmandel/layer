@@ -548,6 +548,31 @@ internal class JobAlarms(private val app: Context) {
                 db.get(requireNotNull(id))?.takeIf { it.spec.waitHop == 0 && (allRoutines || it.source == source) } ?: error("No such job")
             require(p.spec.recurring) { "Routine workspaces are only available for recurring routines" }
             val op = args.text("op")
+            if (op.startsWith("scratch") && app is HelmApp) {
+                return when (op) {
+                    "scratchKeys" -> JSONArray(app.agent.routineScratchKeys(p.id)).toString()
+                    "scratchGet" -> {
+                        val raw = app.agent.routineScratchCall(p.id, JSONObject().put("action", "get").put("key", args.text("key")))
+                        JSONObject().put("found", raw.isNotEmpty()).put("json", raw).toString()
+                    }
+                    "scratchPut" -> {
+                        app.agent.routineScratchCall(p.id, JSONObject().put("action", "put").put("key", args.text("key")).put("json", args.text("json")))
+                        workspaceRevision.value++
+                        JSONObject().put("ok", true).toString()
+                    }
+                    "scratchRemove" -> {
+                        app.agent.routineScratchCall(p.id, JSONObject().put("action", "remove").put("key", args.text("key")))
+                        workspaceRevision.value++
+                        JSONObject().put("ok", true).toString()
+                    }
+                    "scratchClear" -> {
+                        app.agent.clearRoutine(p.id)
+                        workspaceRevision.value++
+                        JSONObject().put("ok", true).toString()
+                    }
+                    else -> error("Unknown routine scratch operation: $op")
+                }
+            }
             val inner = JSONObject(args.toString()).put("action", op)
             val result = db.callWorkspaceInteractive(p.id, p.spec, inner, "Owner")
             if (op in setOf("setPlaybook", "write", "remove", "setTriage")) workspaceRevision.value++
@@ -804,6 +829,10 @@ internal class JobAlarms(private val app: Context) {
 
     @Synchronized
     fun workspaceFiles(jobId: String): List<RoutineFile> = db.workspaceFiles(jobId)
+
+    @Synchronized
+    fun workspaceBundle(jobId: String): Pair<WorkspaceSnapshot, List<RoutineFile>> =
+        db.workspace(jobId) to db.workspaceFiles(jobId)
 
     @Synchronized
     fun setWorkspacePlaybook(jobId: String, text: String, actor: String = "Owner", expectedRevision: Long? = null): WorkspaceSnapshot =

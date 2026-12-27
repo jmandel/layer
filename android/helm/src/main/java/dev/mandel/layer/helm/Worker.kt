@@ -703,163 +703,81 @@ class Worker(
 
     /** One turn of the model, written into the chat as it arrives. */
     private suspend fun answer(id: String, t: Turn, nudge: String?) {
-        var tries = 0
-        var attempt = 0
-        var failingSince = 0L
         val scheduled = synchronized(lock) { busy[id]?.takeIf { it.scheduled != null } }
         scheduled?.remaining?.let {
             check(it > 0) { "Reached the scheduled step limit" }
             scheduled.remaining = it - 1
         }
-        var offlineSince = 0L
-        while (true) {
-            attempt++
-            val before = store.chat(id) ?: throw CancellationException("deleted")
-            val open = LinkedHashMap<String, String>() // call id → entry id
-            val finalized = HashSet<String>()
-            var talking: String? = null
-            var talkingAs: Entry.Kind? = null
-            var carry: String? = null
-            val chosen = scheduled?.scheduled?.model ?: before.model
-            var name = chosen.label
-            var routeProvider: String? = null
-            var routeModelId: String? = chosen.modelId
-            var failure: InferenceEvent.Failed? = null
-            var completed: InferenceEvent.Completed? = null
-            var remoteCancelled = false
-            val attemptWallStart = System.currentTimeMillis()
-            val attemptMonoStart = clock()
-            var recordedTrace = false
-            fun recordModelTrace(outcome: String) {
-                if (recordedTrace) return
-                recordedTrace = true
-                val usage = completed?.usage ?: failure?.usage
+        val before = store.chat(id) ?: throw CancellationException("deleted")
+        val chosen = scheduled?.scheduled?.model ?: before.model
+        val sink = object : TurnSink {
+            override fun currentChat(): Chat? = store.chat(id)
+            override fun addEntry(entry: Entry) = store.edit(id, save = false) { it.with(entry) }
+            override fun updateEntry(entryId: String, transform: (Entry) -> Entry) =
+                store.edit(id, save = false) { c -> c.update(entryId, transform) }
+            override fun updateTool(entryId: String, transform: (ToolRun) -> ToolRun) =
+                store.tool(id, entryId, save = false, transform)
+            override fun rollbackTurn(turnId: String, beforeLeaf: String?) =
+                store.edit(id, save = false) { c -> c.copy(entries = c.entries.filter { it.turn != turnId }, leaf = beforeLeaf) }
+            override fun recordUsage(costMicrosUsd: Long, inputTokens: Long, outputTokens: Long) =
+                store.edit(id, save = false) {
+                    it.copy(
+                        spent = it.spent + costMicrosUsd,
+                        tokensIn = it.tokensIn + inputTokens,
+                        tokensOut = it.tokensOut + outputTokens,
+                    )
+                }
+            override fun phase(status: String, at: Long) = store.phase(id, status, at)
+            override suspend fun awaitReady() { store.awaitHelm(id) }
+            override fun recordTrace(
+                attempt: Int,
+                startedAt: Long,
+                durationMs: Long,
+                outcome: String,
+                provider: String?,
+                modelId: String?,
+                finishReason: String?,
+                usage: dev.mandel.layer.client.inference.Usage?,
+            ) {
                 store.trace(
                     TurnTrace.model(
                         chatId = id,
                         turnId = t.id,
                         attempt = attempt,
-                        startedAt = attemptWallStart,
-                        durationMs = (clock() - attemptMonoStart).coerceAtLeast(0L),
+                        startedAt = startedAt,
+                        durationMs = durationMs,
                         outcome = outcome,
-                        provider = routeProvider,
-                        modelId = routeModelId,
-                        finishReason = completed?.finishReason?.wire,
+                        provider = provider,
+                        modelId = modelId,
+                        finishReason = finishReason,
                         usage = usage,
                     ),
                 )
             }
-
-            fun say(kind: Entry.Kind, text: String) {
-                val at = talking
-                if (at != null && talkingAs == kind) {
-                    store.edit(id, save = false) { c -> c.update(at) { it.copy(text = it.text + text) } }
-                } else if (text.isNotBlank()) {
-                    val e = Entry(parent = store.chat(id)?.leaf, kind = kind, text = text.trimStart(), turn = t.id, model = name)
-                    store.edit(id, save = false) { it.with(e) }
-                    talking = e.id
-                    talkingAs = kind
-                    store.phase(id, if (kind == Entry.Kind.SAY) "Answering" else "Thinking", clock())
-                }
-            }
-            fun call(u: ToolUse, more: Boolean) {
-                talking = null
-                talkingAs = null
-                val at = open[u.id]
-                if (at == null) {
-                    val e = Entry(parent = store.chat(id)?.leaf, kind = Entry.Kind.TOOL, turn = t.id, model = name, tool = ToolRun(u.id, u.name, u.arguments))
-                    open[u.id] = e.id
-                    store.edit(id, save = false) { it.with(e) }
-                    if (more) store.phase(id, "Preparing a step", clock())
-                } else store.tool(id, at) { it.copy(name = u.name.ifEmpty { it.name }, args = if (more) it.args + u.arguments else u.arguments) }
-            }
-
-            store.phase(id, "Waiting for the model", clock())
-            store.awaitHelm(id)
-            try {
-                world.ask(id, nudge).collect { ev ->
-                    store.awaitHelm(id)
-                    currentCoroutineContext().ensureActive()
-                    when (ev) {
-                        is InferenceEvent.Started -> {
-                            name = ev.route.displayName.substringBefore(" · ").substringAfter(": ")
-                            routeProvider = ev.route.provider.wire
-                            routeModelId = ev.route.modelId
-                        }
-                        is InferenceEvent.Queued -> if (ev.ahead > 0) store.phase(id, "Waiting for the model (${ev.ahead} ahead)", clock())
-                        is InferenceEvent.Delta -> say(Entry.Kind.SAY, ev.text)
-                        is InferenceEvent.Thinking -> say(Entry.Kind.THINKING, ev.text)
-                        is InferenceEvent.ToolDelta -> call(ToolUse(ev.id, ev.name, ev.arguments), more = true)
-                        is InferenceEvent.ToolCall -> {
-                            finalized += ev.call.id
-                            call(ev.call, more = false)
-                        }
-                        is InferenceEvent.Carry -> carry = ev.json
-                        is InferenceEvent.Failed -> failure = ev
-                        is InferenceEvent.Completed -> {
-                            completed = ev
-                            store.edit(id, save = false) {
-                                it.copy(spent = it.spent + (ev.usage.costMicrosUsd ?: 0), tokensIn = it.tokensIn + (ev.usage.inputTokens ?: 0), tokensOut = it.tokensOut + (ev.usage.outputTokens ?: 0))
-                            }
-                        }
-                        is InferenceEvent.Progress -> {}
-                        is InferenceEvent.Cancelled -> remoteCancelled = true
+            override fun commitTurn(turnId: String, carry: String?): List<Entry> {
+                val made = store.chat(id)?.path.orEmpty().filter { it.turn == turnId }
+                carry?.let { j ->
+                    made.firstOrNull()?.let { first ->
+                        store.edit(id, save = false) { c -> c.update(first.id) { it.copy(carry = j) } }
                     }
                 }
-            } catch (ce: CancellationException) {
-                recordModelTrace("cancelled")
-                throw ce
-            } catch (e: Throwable) {
-                recordModelTrace("error")
-                throw e
-            }
-            // A stream that was cut off can end without saying so. From here to its calls nothing can cut in.
-            currentCoroutineContext().ensureActive()
-
-            val done = completed
-            val incompleteTool = open.isNotEmpty() && open.keys.any { it !in finalized }
-            if (failure == null && !remoteCancelled && done != null && open.isNotEmpty() && done.finishReason == FinishReason.LENGTH) {
-                recordModelTrace("length")
-                throw IllegalStateException("$name hit its output limit before finishing a step.")
-            }
-            val f = failure ?: when {
-                remoteCancelled -> InferenceEvent.Failed(InferenceError(InferenceErrorCode.INTERRUPTED, "Inference was interrupted."))
-                done == null -> InferenceEvent.Failed(InferenceError(InferenceErrorCode.INTERRUPTED, "The model connection ended early."))
-                incompleteTool -> InferenceEvent.Failed(InferenceError(InferenceErrorCode.INTERRUPTED, "A step was cut off before it finished."))
-                done.finishReason == FinishReason.ERROR || done.finishReason == FinishReason.CANCELLED ->
-                    InferenceEvent.Failed(InferenceError(InferenceErrorCode.INTERRUPTED, "Inference ended before completion."))
-                else -> null
-            }
-            if (f == null) {
-                val made = store.chat(id)?.path.orEmpty().filter { it.turn == t.id }
-                if (made.isEmpty()) {
-                    recordModelTrace("empty")
-                    throw IllegalStateException("$name sent an empty answer.")
-                }
-                recordModelTrace("ok")
-                carry?.let { j -> store.edit(id, save = false) { c -> c.update(made.first().id) { it.copy(carry = j) } } }
                 store.save(id)
-                val calls = store.chat(id)?.path.orEmpty().filter { it.turn == t.id && it.kind == Entry.Kind.TOOL }
+                val calls = store.chat(id)?.path.orEmpty().filter { it.turn == turnId && it.kind == Entry.Kind.TOOL }
                 if (calls.isNotEmpty()) runCatching { store.flush() }
-                t.calls = calls
-                return
+                return calls
             }
-            recordModelTrace(if (remoteCancelled) "cancelled" else f.error.code.wire)
-            val at = clock()
-            if (tries++ == 0) failingSince = at
-            val offline = f.error.code == InferenceErrorCode.NETWORK && !world.online()
-            if (offline && offlineSince == 0L) offlineSince = at
-            val offlineLimit = if (scheduled == null) OFFLINE_MS else 30_000L
-            val expired = if (offline) at - offlineSince >= offlineLimit else at - failingSince > FAILING_MS
-            if (!isRetryable(f.error) || expired) throw IllegalStateException(f.error.message)
-            // Start the turn over; what arrived of it is dropped.
-            store.edit(id, save = false) { c -> c.copy(entries = c.entries.filter { it.turn != t.id }, leaf = before.leaf) }
-            store.phase(id, if (offline) "Waiting for a connection" else if (tries <= 1) "Trying again" else "Trying again (attempt $tries)", clock())
-            if (offline) {
-                withTimeoutOrNull(30_000) { while (!world.online()) delay(1_000) }
-                tries = 0
-            } else delay(minOf(30_000L, 1_000L shl minOf(tries, 5)))
         }
+        val result = ModelTurn.run(
+            turnId = t.id,
+            chosen = chosen,
+            sink = sink,
+            clock = clock,
+            online = world::online,
+            ask = { world.ask(id, nudge) },
+            offlineLimitMs = if (scheduled == null) OFFLINE_MS else 30_000L,
+            failingLimitMs = FAILING_MS,
+        )
+        t.calls = result.calls
     }
 
     companion object {

@@ -350,6 +350,18 @@ public final class HelmServer extends IHelmServer.Stub {
             if (PKG.equals(pkg)) return "error: that's Helm itself";
             if (pkg != null && reserved(pkg)) return "error: the owner has that app on the phone";
             if (pkg != null && pkg.equals(ownerApp())) return "error: the owner is using that app right now; do something else or ask";
+            if (pkg != null) {
+                for (Object t : (List<?>) tasks.getClass().getMethod("getAllRootTaskInfos").invoke(tasks)) {
+                    android.content.ComponentName base = (android.content.ComponentName) field(t, "baseActivity");
+                    if (base == null || !pkg.equals(base.getPackageName())) continue;
+                    int on = (Integer) field(t, "displayId");
+                    synchronized (screens) {
+                        if (on != id && screens.get(on) != null) {
+                            return "error: another of your chats is using that app; wait, or do something else first";
+                        }
+                    }
+                }
+            }
             List<String> cmd = new ArrayList<>(List.of("am", "start", "-W", "--display", "" + id));
             cmd.addAll(List.of(intent));
             String out = exec(cmd, null, 15_000);

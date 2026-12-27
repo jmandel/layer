@@ -97,6 +97,31 @@ internal object RoutineWorkspace {
         )
     }
 
+    fun seed(db: SQLiteDatabase, snapshot: WorkspaceSnapshot, files: List<RoutineFile>) {
+        if (!snapshot.isEmpty || snapshot.revision > 0L) {
+            db.execSQL(
+                """INSERT OR REPLACE INTO routine_workspace(job, playbook, triage, triageNote, revision, updatedAt, updatedBy)
+                   VALUES(?,?,?,?,?,?,?)""",
+                arrayOf<Any?>(
+                    snapshot.job,
+                    snapshot.playbook,
+                    snapshot.triage,
+                    snapshot.triageNote,
+                    snapshot.revision,
+                    snapshot.updatedAt,
+                    snapshot.updatedBy,
+                ),
+            )
+        }
+        for (f in files) {
+            db.execSQL(
+                """INSERT OR REPLACE INTO routine_files(job, path, body, bytes, revision, updatedAt, updatedBy)
+                   VALUES(?,?,?,?,?,?,?)""",
+                arrayOf<Any?>(snapshot.job, f.path, f.body, f.bytes, f.revision, f.updatedAt, f.updatedBy),
+            )
+        }
+    }
+
     fun linuxFolderName(jobId: String): String {
         require(jobId.isNotBlank() && jobId.all { it.isLetterOrDigit() || it == '-' || it == '_' }) {
             "Invalid routine identifier"
