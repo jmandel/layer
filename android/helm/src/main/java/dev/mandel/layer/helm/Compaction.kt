@@ -67,8 +67,37 @@ class Row(val entries: MutableList<Entry>, val note: String? = null, val nudge: 
     val compacts get() = calls.isNotEmpty() && calls.all { it.tool!!.name == Compactor.NAME }
 }
 
-/** [path] in rows, and the ids of calls whose results are left out. Without [compact], as if nothing ever had been. */
-fun rows(path: List<Entry>, compact: Boolean): Pair<List<Row>, Set<String>> {
+internal const val MIN_FULL_CONTEXT_TOKENS = 32_000
+
+internal fun hasFullContext(limit: Int?, onPhone: Boolean = false): Boolean = when {
+    limit != null && limit > 0 -> limit >= MIN_FULL_CONTEXT_TOKENS
+    onPhone -> false
+    else -> true
+}
+
+/** Resolved context strategy for one model and run, shared across History, Compactor, Agent and UI. */
+data class ContextPolicy(
+    val limit: Int?,
+    val small: Boolean,
+    val shared: Boolean,
+    val canCompact: Boolean,
+) {
+    companion object {
+        fun resolve(limit: Int?, onPhone: Boolean, shared: Boolean, guest: Boolean = false): ContextPolicy {
+            val known = limit?.takeIf { it > 0 }
+            val full = hasFullContext(known, onPhone)
+            return ContextPolicy(
+                limit = known,
+                small = !full,
+                shared = shared,
+                canCompact = full && !shared && !guest,
+            )
+        }
+    }
+}
+
+/** [path] in rows, and the ids of calls whose results are left out. */
+fun rows(path: List<Entry>, compact: Boolean, includeNudges: Boolean = compact): Pair<List<Row>, Set<String>> {
     val rows = ArrayList<Row>()
     val trimmed = HashSet<String>()
     var before: Entry? = null
@@ -77,8 +106,9 @@ fun rows(path: List<Entry>, compact: Boolean): Pair<List<Row>, Set<String>> {
         when {
             e.kind == Entry.Kind.COMPACTION -> {
                 val c = if (compact) Compaction.of(e) else null
-                if (c?.nudge != null) rows += Row(mutableListOf(e), nudge = c)
-                else if (c != null) {
+                if (c?.nudge != null) {
+                    if (includeNudges) rows += Row(mutableListOf(e), nudge = c)
+                } else if (c != null) {
                     // What led to it has done its part, but for the call itself.
                     rows.removeAll { it.nudge != null || it.compacts && it !== last }
                     trimmed += c.trim
@@ -145,7 +175,7 @@ enum class ContextConstraint { TOKENS, WIRE }
 /** A single request on the selected branch, independent of cumulative billing. */
 data class ContextUsage(
     val activeTokens: Int, val tokenLimit: Int?, val wireBytes: Int, val wireLimit: Int,
-    val onPhone: Boolean = false, val sharedRoutine: Boolean = false,
+    val smallContext: Boolean = false, val sharedRoutine: Boolean = false,
     val trimmedCount: Int = 0, val collapsedCount: Int = 0, val lastCompactionId: String? = null,
 ) {
     val tokenRatio = tokenLimit?.let { activeTokens.toFloat() / it }
@@ -201,9 +231,12 @@ class Compactor(private val store: Store, private val history: History, private 
         if (tokens != null && tokens > 0) reports[id] = Report(model, leaf, tokens.coerceAtMost(Int.MAX_VALUE / 2L).toInt(), estimate)
     }
 
-    private fun size(c: Chat): Size {
+    private fun policyFor(c: Chat, override: ContextPolicy? = null): ContextPolicy =
+        override ?: ContextPolicy.resolve(limit(c.model), c.model.onPhone, shared = false)
+
+    private fun size(c: Chat, policy: ContextPolicy = policyFor(c)): Size {
         val (system, tools) = told(c.id)
-        return calibratedSize(c, history.request(c, system, tools, null, null, limit(c.model)))
+        return calibratedSize(c, history.request(c, system, tools, null, null, policy.limit, policy))
     }
 
     private fun calibratedSize(c: Chat, asked: History.Request): Size {
@@ -219,7 +252,7 @@ class Compactor(private val store: Store, private val history: History, private 
         val last = c.path.asReversed().firstNotNullOfOrNull { e ->
             Compaction.of(e)?.takeIf { it.nudge == null }?.let { e.id to it }
         }
-        return ContextUsage(size.tokens, budget.tokens, size.bytes, budget.bytes, c.model.onPhone, budget.shared,
+        return ContextUsage(size.tokens, budget.tokens, size.bytes, budget.bytes, asked.policy.small, budget.shared,
             last?.second?.trim?.size ?: 0, last?.second?.collapse?.size ?: 0, last?.first)
     }
 
@@ -239,18 +272,19 @@ class Compactor(private val store: Store, private val history: History, private 
     private fun effective(id: String, model: ModelChoice?) = store.chat(id)?.let { if (model == null) it else it.copy(model = model) }
 
     /** Before a request: tells the model if it's time to make room. */
-    fun prepare(id: String, model: ModelChoice? = null) {
+    fun prepare(id: String, model: ModelChoice? = null, policy: ContextPolicy? = null) {
         full -= id
         val c = effective(id, model) ?: return
-        if (c.model.onPhone) return
-        val room = room(c)
-        val size = size(c)
+        val resolved = policyFor(c, policy)
+        if (!resolved.canCompact) return
+        val room = Room(resolved.limit ?: Room.UNKNOWN)
+        val size = size(c, resolved)
         val last = c.path.lastOrNull { it.kind == Entry.Kind.COMPACTION }
         val was = last?.let(Compaction::of)
         val told = if (was?.first != room.tokens.first) -1 else minOf(room.level(was.size), lowest[id]?.takeIf { it.first == last.id }?.second ?: Int.MAX_VALUE)
         // One that only wavers around a line isn't told twice.
         if (room.levelAbove(size) < told) lowest[id] = last!!.id to room.levelAbove(size)
-        val shed = room.over(size) && shed(c, room, size)
+        val shed = room.over(size) && shed(c, room, size, resolved)
         // An early invitation only. Neither the protected tail nor emergency shedding moves.
         val soft = room.level(size) < 0
         if (soft) {
@@ -263,23 +297,23 @@ class Compactor(private val store: Store, private val history: History, private 
                 if (size.tokens - was.size.tokens < growth) return
             }
         } else if (room.level(size) <= told && !shed) return
-        val view = view(if (shed) effective(id, model) ?: return else c, room)
+        val view = view(if (shed) effective(id, model) ?: return else c, room, resolved)
         if (view.old.isEmpty()) return
         if (soft && view.old.sumOf { r -> view.bulky(r).sumOf { (it.tool!!.result.length - BULKY) / CHARS } } < 24_000) return
         measure?.invoke(Sample(size.tokens, size.bytes, room.tokens.most, soft, shed))
         val said = "(From Helm, not the owner.) This chat now takes about ${n(size.tokens)} tokens. If there's much in it you no longer need, make room with $NAME once you're between steps, and then go on with the job.\n\n" + index(view, room, if (shed) null else was?.until)
-        add(id, Compaction(nudge = said, until = view.recent.firstOrNull()?.from?.id, size = size, first = room.tokens.first, limit = knownLimit(c)))
+        add(id, Compaction(nudge = said, until = view.recent.firstOrNull()?.from?.id, size = size, first = room.tokens.first, limit = resolved.limit ?: 0))
     }
 
     /** Leaves out the oldest results, until the chat is as small as before the first nudge. False if that gains too little to be worth a step. */
-    private fun shed(c: Chat, room: Room, size: Size): Boolean {
-        val v = view(c, room)
+    private fun shed(c: Chat, room: Room, size: Size, policy: ContextPolicy): Boolean {
+        val v = view(c, room, policy)
         var left = size
         val gone = v.old.flatMap { v.bulky(it) }.takeWhile { e ->
             (room.level(left) >= 0).also { left = Size(left.tokens - e.tool!!.result.length / CHARS, left.bytes - bytes(JSONObject.quote(e.tool.result))) }
         }
-        val change = Compaction(trim = gone.map { it.id }, before = size, limit = knownLimit(c))
-        val after = if (gone.isEmpty()) size else size(c.with(change.entry().copy(parent = c.leaf)))
+        val change = Compaction(trim = gone.map { it.id }, before = size, limit = policy.limit ?: 0)
+        val after = if (gone.isEmpty()) size else size(c.with(change.entry().copy(parent = c.leaf)), policy)
         val worth = size.tokens - after.tokens >= room.tokens.step / 2 || size.bytes - after.bytes >= room.bytes.step / 2
         val go = gone.isNotEmpty() && (worth || room.tooMuch(size))
         if (room.over(if (go) after else size)) full += c.id
@@ -292,11 +326,13 @@ class Compactor(private val store: Store, private val history: History, private 
     // ---- the tool ----
 
     /** Does a [call] of it. If the chat stays as it is, what this gives says so. */
-    fun run(id: String, call: Entry, model: ModelChoice? = null): String {
+    fun run(id: String, call: Entry, model: ModelChoice? = null, policy: ContextPolicy? = null): String {
         val c = effective(id, model) ?: return "error: this chat was deleted"
+        val resolved = policyFor(c, policy)
+        if (!resolved.canCompact) return "error: compaction isn't available for this model or run"
         val a = runCatching { JSONObject(call.tool!!.args.ifBlank { "{}" }) }.getOrElse { return "error: the arguments weren't valid JSON" }
-        val room = room(c)
-        val view = view(c, room)
+        val room = Room(resolved.limit ?: Room.UNKNOWN)
+        val view = view(c, room, resolved)
         val problems = ArrayList<String>()
         val trim = list(a, "trim", problems)
         val collapse = list(a, "collapse", problems)
@@ -306,11 +342,11 @@ class Compactor(private val store: Store, private val history: History, private 
             "compact" -> {}
             else -> problems += "action \"$what\": use index, compact or skip"
         }
-        val k = Compaction(view.trims(trim, problems), view.spans(collapse, problems), first = room.tokens.first, limit = knownLimit(c))
+        val k = Compaction(view.trims(trim, problems), view.spans(collapse, problems), first = room.tokens.first, limit = resolved.limit ?: 0)
         if (problems.isEmpty() && k.trim.isEmpty() && k.collapse.isEmpty()) problems += "nothing to compact: give trim, collapse or both, or use skip"
         if (problems.isNotEmpty()) return "error: nothing was changed. " + (if (problems.size == 1) "There's 1 problem" else "There are ${problems.size} problems") + ":\n" + problems.joinToString("\n") { "- $it" } + "\nPut ${if (problems.size == 1) "it" else "them"} right and send all of it again; keep the notes that were fine."
-        val before = size(c)
-        val after = size(c.with(k.entry().copy(parent = c.leaf)))
+        val before = size(c, resolved)
+        val after = size(c.with(k.entry().copy(parent = c.leaf)), resolved)
         val said = "Done. This chat went from about ${n(before.tokens)} to ${n(after.tokens)} tokens. Go on with the job."
         val e = k.copy(before = before, size = after).entry()
         // Together, so that no end of Helm comes between them.
@@ -377,8 +413,8 @@ class Compactor(private val store: Store, private val history: History, private 
         }
     }
 
-    private fun view(c: Chat, room: Room): View {
-        val shown = history.shown(c)
+    private fun view(c: Chat, room: Room, policy: ContextPolicy = policyFor(c)): View {
+        val shown = history.shown(c, policy)
         // Not what's about compacting: that goes by itself, and what's recent doesn't depend on it.
         val rows = shown.rows.filter { (r, m) -> m.isNotEmpty() && r.nudge == null && !r.compacts }.map { it.first }
         val tokens = shown.rows.associate { (r, m) -> r to tokens(m) }

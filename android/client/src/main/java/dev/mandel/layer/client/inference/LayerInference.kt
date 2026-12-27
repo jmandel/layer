@@ -552,6 +552,110 @@ class LayerInference(context: Context) {
         }
     }
 
+    /** Searches Layer's cached/live catalogs across connected cloud accounts (protocol v5+). */
+    suspend fun searchCloudModels(
+        query: CloudModelSearchQuery = CloudModelSearchQuery(),
+        timeoutMs: Long = 15_000L,
+    ): CloudModelSearchResult = withContext(Dispatchers.IO) {
+        if (!isAvailable(appContext)) {
+            return@withContext CloudModelSearchResult(errorCode = "LAYER_UNAVAILABLE", error = "Layer inference service isn't installed.")
+        }
+        val svc = bindOrNull(timeoutMs.coerceAtMost(5_000L))
+            ?: return@withContext CloudModelSearchResult(errorCode = "LAYER_UNAVAILABLE", error = "Couldn't connect to Layer inference service.")
+        val protoVersion = runCatching { svc.protocolVersion }.getOrElse { t ->
+            if (t is DeadObjectException) clearDeadService(svc)
+            return@withContext CloudModelSearchResult(errorCode = "LAYER_UNAVAILABLE", error = "Layer inference service disconnected.")
+        }
+        if (protoVersion < InferenceWire.MODEL_CATALOG_PROTOCOL_VERSION) {
+            return@withContext CloudModelSearchResult(errorCode = "VERSION_UNSUPPORTED", error = "Update Layer to search cloud model catalogs.")
+        }
+        val result = CompletableDeferred<CloudModelSearchResult>()
+        val deathRecipient = IBinder.DeathRecipient {
+            clearDeadService(svc)
+            result.complete(CloudModelSearchResult(errorCode = "INTERRUPTED", error = "Layer inference service disconnected."))
+        }
+        val binder = svc.asBinder()
+        try {
+            binder.linkToDeath(deathRecipient, 0)
+        } catch (_: RemoteException) {
+            clearDeadService(svc)
+            return@withContext CloudModelSearchResult(errorCode = "LAYER_UNAVAILABLE", error = "Layer inference service disconnected.")
+        }
+        val cb = object : IInferenceCallback.Stub() {
+            override fun onEvent(event: Bundle) {
+                if (event.getString(InferenceWire.KEY_TYPE) == InferenceWire.TYPE_MODEL_SEARCH) {
+                    runCatching { InferenceWire.decodeModelSearchResult(event) }
+                        .onSuccess { result.complete(it) }
+                        .onFailure { result.complete(CloudModelSearchResult(errorCode = "INVALID_RESPONSE", error = "Malformed model search response.")) }
+                } else {
+                    result.complete(CloudModelSearchResult(errorCode = "INVALID_RESPONSE", error = "Unexpected model search response."))
+                }
+            }
+        }
+        try {
+            svc.searchCloudModels(InferenceWire.encodeModelSearchQuery(query), cb)
+            withTimeout(timeoutMs) { result.await() }
+        } catch (t: Throwable) {
+            if (t is DeadObjectException) clearDeadService(svc)
+            CloudModelSearchResult(errorCode = "FAILED", error = t.message ?: "Model search failed.")
+        } finally {
+            runCatching { binder.unlinkToDeath(deathRecipient, 0) }
+        }
+    }
+
+    /** Adds or removes an offered model for a connected cloud account (protocol v5+). */
+    suspend fun setCloudModelOffered(
+        accountId: String,
+        modelId: String,
+        offered: Boolean,
+        timeoutMs: Long = 15_000L,
+    ): CloudModelOfferResult = withContext(Dispatchers.IO) {
+        if (!isAvailable(appContext)) {
+            return@withContext CloudModelOfferResult(accountId, modelId, offered, false, "LAYER_UNAVAILABLE", "Layer inference service isn't installed.")
+        }
+        val svc = bindOrNull(timeoutMs.coerceAtMost(5_000L))
+            ?: return@withContext CloudModelOfferResult(accountId, modelId, offered, false, "LAYER_UNAVAILABLE", "Couldn't connect to Layer inference service.")
+        val protoVersion = runCatching { svc.protocolVersion }.getOrElse { t ->
+            if (t is DeadObjectException) clearDeadService(svc)
+            return@withContext CloudModelOfferResult(accountId, modelId, offered, false, "LAYER_UNAVAILABLE", "Layer inference service disconnected.")
+        }
+        if (protoVersion < InferenceWire.MODEL_CATALOG_PROTOCOL_VERSION) {
+            return@withContext CloudModelOfferResult(accountId, modelId, offered, false, "VERSION_UNSUPPORTED", "Update Layer to manage offered models.")
+        }
+        val result = CompletableDeferred<CloudModelOfferResult>()
+        val deathRecipient = IBinder.DeathRecipient {
+            clearDeadService(svc)
+            result.complete(CloudModelOfferResult(accountId, modelId, offered, false, "INTERRUPTED", "Layer inference service disconnected."))
+        }
+        val binder = svc.asBinder()
+        try {
+            binder.linkToDeath(deathRecipient, 0)
+        } catch (_: RemoteException) {
+            clearDeadService(svc)
+            return@withContext CloudModelOfferResult(accountId, modelId, offered, false, "LAYER_UNAVAILABLE", "Layer inference service disconnected.")
+        }
+        val cb = object : IInferenceCallback.Stub() {
+            override fun onEvent(event: Bundle) {
+                if (event.getString(InferenceWire.KEY_TYPE) == InferenceWire.TYPE_MODEL_OFFER) {
+                    runCatching { InferenceWire.decodeModelOfferResult(event) }
+                        .onSuccess { result.complete(it) }
+                        .onFailure { result.complete(CloudModelOfferResult(accountId, modelId, offered, false, "INVALID_RESPONSE", "Malformed model offer response.")) }
+                } else {
+                    result.complete(CloudModelOfferResult(accountId, modelId, offered, false, "INVALID_RESPONSE", "Unexpected model offer response."))
+                }
+            }
+        }
+        try {
+            svc.setCloudModelOffered(accountId, modelId, offered, cb)
+            withTimeout(timeoutMs) { result.await() }
+        } catch (t: Throwable) {
+            if (t is DeadObjectException) clearDeadService(svc)
+            CloudModelOfferResult(accountId, modelId, offered, false, "FAILED", t.message ?: "Updating offered models failed.")
+        } finally {
+            runCatching { binder.unlinkToDeath(deathRecipient, 0) }
+        }
+    }
+
     /** Deep-links into Layer's AI & Models 1-tap approval banner for [requestingPackage]. */
     fun requestAccessIntent(requestingPackage: String = appContext.packageName): Intent = Intent(ACTION_REQUEST_ACCESS)
         .setClassName(LayerClient.LAYER_PACKAGE, AI_SETTINGS_ACTIVITY)

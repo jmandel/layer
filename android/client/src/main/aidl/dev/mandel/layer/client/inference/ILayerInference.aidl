@@ -21,4 +21,16 @@ interface ILayerInference {
     oneway void reprioritize(in String requestId, long anchorMs);
 
     oneway void prewarm(in String modelId, in boolean chat);
+
+    oneway void searchCloudModels(
+        in Bundle query,
+        IInferenceCallback callback
+    );
+
+    oneway void setCloudModelOffered(
+        in String accountId,
+        in String modelId,
+        boolean offered,
+        IInferenceCallback callback
+    );
 }

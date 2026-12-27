@@ -143,7 +143,21 @@ const scratch = (() => {
 })();
 // Every row, as an object. What was left out is printed.
 const db = (sql, ...params) => { const r = JSON.parse(_op('db', { sql: String(sql), params: params.flat() })); if (r.note) print(r.note); return r.rows; };
-const learn = (name, text) => { _op('learn', { name, text }); };
+const learn = (name, text, opts = {}) => {
+  const args = { name, text };
+  if (opts && typeof opts === 'object' && opts.expectedRevision != null) args.expectedRevision = String(opts.expectedRevision);
+  _op('learn', args);
+};
+const models = {
+  search: (query = '', opts = {}) => JSON.parse(_op('modelSearch', {
+    query: String(query ?? ''),
+    accountId: opts?.accountId == null ? null : String(opts.accountId),
+    refresh: !!opts?.refresh,
+    limit: opts?.limit == null ? 20 : Number(opts.limit),
+  })),
+  add: (accountId, modelId) => JSON.parse(_op('modelAdd', { accountId: String(accountId), modelId: String(modelId) })),
+  remove: (accountId, modelId) => JSON.parse(_op('modelRemove', { accountId: String(accountId), modelId: String(modelId) })),
+};
 const note = text => { _op('note', { text }); };
 const linux = (command, seconds = 60) => _op('linux', { command, seconds });
 const copy = (from, to) => { _op('copy', { from, to }); };

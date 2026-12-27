@@ -117,7 +117,7 @@ class ChatTest {
         val told = Regex("(?<![.\\w])(ui\\.)?([a-z][A-Za-z]+)\\(").findAll(Tools.offered(emptySet()).single().description).map { it.groupValues[1] + it.groupValues[2] }.toSet()
         for (f in told) assertTrue(f, if (f.startsWith("ui.")) Regex("\\b${f.drop(3)}\\b[:,]").containsMatchIn(prelude) else "const $f =" in prelude || Regex("\\n    $f\\(").containsMatchIn(prelude))
         val calls = Regex("_op\\('(\\w+)'").findAll(prelude).map { it.groupValues[1] }.toSet()
-        assertEquals(setOf("apps", "db", "guide", "guideInfo", "scratch", "lookAt", "schedule", "testTriage", "trial", "routine", "notify", "ask", "capabilities"), calls - Tools.Group.entries.flatMap { it.calls }.toSet())
+        assertEquals(setOf("apps", "db", "guide", "guideInfo", "scratch", "lookAt", "schedule", "testTriage", "trial", "routine", "notify", "ask", "capabilities", "modelSearch", "modelAdd", "modelRemove"), calls - Tools.Group.entries.flatMap { it.calls }.toSet())
     }
 
     @Test fun whatsDescribedTakesWhatItsSaidTo() {
@@ -170,5 +170,29 @@ class ChatTest {
             ),
             b,
         )
+    }
+
+    @Test fun resolveModelChoiceSupportsAccountQualifiedSelectorsAndBoundaries() {
+        val choices = listOf(
+            ModelChoice(),
+            ModelChoice("GPT-5.4 · ChatGPT plan", "chatgpt", "gpt-5.4"),
+            ModelChoice("GPT-5.4 · OpenAI API", "openai_api", "gpt-5.4"),
+            ModelChoice("Claude Sonnet 5.6 · OpenRouter", "openrouter", "anthropic/claude-sonnet-5.6"),
+            ModelChoice("Gemma 4 E4B · On this phone", ModelChoice.ON_PHONE, "gemma-4-e4b"),
+        )
+        assertEquals("chatgpt", resolveModelChoice(choices, "chatgpt/gpt-5.4").accountId)
+        assertEquals("openai_api", resolveModelChoice(choices, "openai_api/gpt-5.4").accountId)
+        assertEquals("anthropic/claude-sonnet-5.6", resolveModelChoice(choices, "openrouter/anthropic/claude-sonnet-5.6").modelId)
+        assertEquals("gemma-4-e4b", resolveModelChoice(choices, "local").modelId)
+        val amb = org.junit.Assert.assertThrows(IllegalStateException::class.java) { resolveModelChoice(choices, "gpt-5.4") }
+        assertTrue(amb.message!!.contains("chatgpt/gpt-5.4") && amb.message!!.contains("openai_api/gpt-5.4"))
+
+        // Context capability boundaries and output clamping.
+        assertFalse(hasFullContext(31_999, onPhone = false))
+        assertTrue(hasFullContext(32_000, onPhone = true))
+        assertFalse(hasFullContext(null, onPhone = true))
+        assertTrue(hasFullContext(null, onPhone = false))
+        assertEquals(6_700, outputTokensFor(ModelChoice("Cloud", "chatgpt", "m"), 32_000, 22_000))
+        assertEquals(2_048, outputTokensFor(ModelChoice("Local", ModelChoice.ON_PHONE, "g"), 32_000, 10_000))
     }
 }

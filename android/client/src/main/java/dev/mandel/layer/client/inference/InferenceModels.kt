@@ -246,12 +246,56 @@ sealed interface InferenceEvent {
     data object Cancelled : InferenceEvent
 }
 
+data class CloudModelSearchQuery(
+    val query: String = "",
+    val accountId: String? = null,
+    val refresh: Boolean = false,
+    val limit: Int = 20,
+)
+
+data class CloudModelSearchMatch(
+    val accountId: String,
+    val provider: Provider,
+    val modelId: String,
+    val label: String,
+    val vision: Boolean,
+    val contextTokens: Int?,
+    val active: Boolean,
+    val offered: Boolean,
+)
+
+data class CloudModelSearchAccountStatus(
+    val accountId: String,
+    val provider: Provider,
+    val source: String,
+    val updatedAtMs: Long,
+    val error: String? = null,
+)
+
+data class CloudModelSearchResult(
+    val results: List<CloudModelSearchMatch> = emptyList(),
+    val more: Boolean = false,
+    val accounts: List<CloudModelSearchAccountStatus> = emptyList(),
+    val errorCode: String? = null,
+    val error: String? = null,
+)
+
+data class CloudModelOfferResult(
+    val accountId: String,
+    val modelId: String,
+    val offered: Boolean,
+    val changed: Boolean,
+    val errorCode: String? = null,
+    val error: String? = null,
+)
+
 /**
  * Lossless Bundle codec shared between `:client` and `:app` (`:inference` process).
  * Binary attachments travel out-of-band in the `ParcelFileDescriptor[]` array on AIDL `submit`.
  */
 object InferenceWire {
-    const val PROTOCOL_VERSION = 4
+    const val PROTOCOL_VERSION = 5
+    const val MODEL_CATALOG_PROTOCOL_VERSION = 5
     const val PREWARM_PROTOCOL_VERSION = 4
     const val CONVERSATION_PROTOCOL_VERSION = 3
     const val MIN_PROTOCOL_VERSION = 1
@@ -261,6 +305,8 @@ object InferenceWire {
     const val KEY_JSON = "j"
 
     const val TYPE_CAPABILITIES = "caps"
+    const val TYPE_MODEL_SEARCH = "model_search"
+    const val TYPE_MODEL_OFFER = "model_offer"
     const val TYPE_QUEUED = "queued"
     const val TYPE_STARTED = "started"
     const val TYPE_PROGRESS = "progress"
@@ -687,5 +733,126 @@ object InferenceWire {
             InputModality.fromWire(arr.optString(i))?.let(out::add)
         }
         return if (out.isEmpty()) setOf(InputModality.TEXT) else out
+    }
+
+    fun encodeModelSearchQuery(q: CloudModelSearchQuery): Bundle = Bundle().apply {
+        val o = JSONObject()
+            .put("query", q.query)
+            .put("refresh", q.refresh)
+            .put("limit", q.limit)
+        if (!q.accountId.isNullOrBlank()) o.put("accountId", q.accountId.trim())
+        putString(KEY_JSON, o.toString())
+    }
+
+    fun decodeModelSearchQuery(bundle: Bundle?): CloudModelSearchQuery {
+        val o = runCatching { JSONObject(bundle?.getString(KEY_JSON) ?: "{}") }.getOrDefault(JSONObject())
+        return CloudModelSearchQuery(
+            query = o.optString("query", "").take(120),
+            accountId = o.optString("accountId", "").trim().takeIf { it.isNotEmpty() },
+            refresh = o.optBoolean("refresh", false),
+            limit = o.optInt("limit", 20).coerceIn(1, 50),
+        )
+    }
+
+    fun encodeModelSearchResult(r: CloudModelSearchResult): Bundle = Bundle().apply {
+        val resultsArr = JSONArray()
+        for (m in r.results) {
+            val o = JSONObject()
+                .put("accountId", m.accountId)
+                .put("provider", m.provider.wire)
+                .put("modelId", m.modelId)
+                .put("label", m.label)
+                .put("vision", m.vision)
+                .put("active", m.active)
+                .put("offered", m.offered)
+            if (m.contextTokens != null && m.contextTokens > 0) o.put("contextTokens", m.contextTokens)
+            resultsArr.put(o)
+        }
+        val accountsArr = JSONArray()
+        for (a in r.accounts) {
+            val o = JSONObject()
+                .put("accountId", a.accountId)
+                .put("provider", a.provider.wire)
+                .put("source", a.source)
+                .put("updatedAtMs", a.updatedAtMs)
+            if (!a.error.isNullOrBlank()) o.put("error", a.error)
+            accountsArr.put(o)
+        }
+        val root = JSONObject()
+            .put("results", resultsArr)
+            .put("more", r.more)
+            .put("accounts", accountsArr)
+        if (!r.errorCode.isNullOrBlank()) root.put("errorCode", r.errorCode)
+        if (!r.error.isNullOrBlank()) root.put("error", r.error)
+        putString(KEY_TYPE, TYPE_MODEL_SEARCH)
+        putString(KEY_JSON, root.toString())
+    }
+
+    fun decodeModelSearchResult(bundle: Bundle): CloudModelSearchResult {
+        val root = JSONObject(bundle.getString(KEY_JSON) ?: "{}")
+        val results = buildList {
+            val arr = root.optJSONArray("results") ?: return@buildList
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                add(
+                    CloudModelSearchMatch(
+                        accountId = o.optString("accountId"),
+                        provider = Provider.fromWire(o.optString("provider")),
+                        modelId = o.optString("modelId"),
+                        label = o.optString("label"),
+                        vision = o.optBoolean("vision", true),
+                        contextTokens = if (o.has("contextTokens") && !o.isNull("contextTokens")) o.optInt("contextTokens", -1).takeIf { it > 0 } else null,
+                        active = o.optBoolean("active", false),
+                        offered = o.optBoolean("offered", false),
+                    ),
+                )
+            }
+        }
+        val accounts = buildList {
+            val arr = root.optJSONArray("accounts") ?: return@buildList
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                add(
+                    CloudModelSearchAccountStatus(
+                        accountId = o.optString("accountId"),
+                        provider = Provider.fromWire(o.optString("provider")),
+                        source = o.optString("source"),
+                        updatedAtMs = o.optLong("updatedAtMs", 0L),
+                        error = o.optString("error").takeIf { it.isNotBlank() },
+                    ),
+                )
+            }
+        }
+        return CloudModelSearchResult(
+            results = results,
+            more = root.optBoolean("more", false),
+            accounts = accounts,
+            errorCode = root.optString("errorCode").takeIf { it.isNotBlank() },
+            error = root.optString("error").takeIf { it.isNotBlank() },
+        )
+    }
+
+    fun encodeModelOfferResult(r: CloudModelOfferResult): Bundle = Bundle().apply {
+        val root = JSONObject()
+            .put("accountId", r.accountId)
+            .put("modelId", r.modelId)
+            .put("offered", r.offered)
+            .put("changed", r.changed)
+        if (!r.errorCode.isNullOrBlank()) root.put("errorCode", r.errorCode)
+        if (!r.error.isNullOrBlank()) root.put("error", r.error)
+        putString(KEY_TYPE, TYPE_MODEL_OFFER)
+        putString(KEY_JSON, root.toString())
+    }
+
+    fun decodeModelOfferResult(bundle: Bundle): CloudModelOfferResult {
+        val root = JSONObject(bundle.getString(KEY_JSON) ?: "{}")
+        return CloudModelOfferResult(
+            accountId = root.optString("accountId"),
+            modelId = root.optString("modelId"),
+            offered = root.optBoolean("offered", false),
+            changed = root.optBoolean("changed", false),
+            errorCode = root.optString("errorCode").takeIf { it.isNotBlank() },
+            error = root.optString("error").takeIf { it.isNotBlank() },
+        )
     }
 }

@@ -124,12 +124,36 @@ internal fun validatePaste(options: JSONObject) {
     require(!options.has("image")) { "Image paste is unsupported. Share with ui.open or edit the document in Linux." }
 }
 
+internal fun ModelChoice.selector(): String =
+    if (accountId != null && modelId != null) "$accountId/$modelId" else "auto"
+
 internal fun resolveModelChoice(models: List<ModelChoice>, query: String): ModelChoice {
     val q = query.trim()
     require(q.isNotEmpty()) { "Model name is required" }
     val low = q.lowercase(Locale.US)
+    val slash = q.indexOf('/')
+    if (slash > 0) {
+        val accPrefix = q.substring(0, slash)
+        val rest = q.substring(slash + 1)
+        val inAccount = models.filter { it.accountId != null && it.accountId.equals(accPrefix, ignoreCase = true) }
+        if (inAccount.isNotEmpty()) {
+            val exact = inAccount.filter { it.modelId != null && it.modelId.equals(rest, ignoreCase = true) }
+            if (exact.size == 1) return exact.single()
+            val byLabel = inAccount.filter { it.label.equals(rest, ignoreCase = true) }
+            if (byLabel.size == 1) return byLabel.single()
+            val sub = inAccount.filter {
+                it.label.lowercase(Locale.US).contains(rest.lowercase(Locale.US)) ||
+                    (it.modelId?.lowercase(Locale.US)?.contains(rest.lowercase(Locale.US)) == true)
+            }
+            if (sub.size == 1) return sub.single()
+            if (sub.size > 1) error("Ambiguous model '$q'; matches: ${sub.joinToString { "${it.label} (${it.selector()})" }}")
+            val known = inAccount.joinToString { "${it.label} (${it.selector()})" }
+            error("Unknown model '$q'. Available in $accPrefix: $known")
+        }
+    }
     val exactId = models.filter { it.modelId != null && it.modelId.equals(q, ignoreCase = true) }
     if (exactId.size == 1) return exactId.single()
+    if (exactId.size > 1) error("Ambiguous model '$q'; matches: ${exactId.joinToString { "${it.label} (${it.selector()})" }}")
     val exactLabel = models.filter { it.label.equals(q, ignoreCase = true) }
     if (exactLabel.size == 1) return exactLabel.single()
     if (low == "auto" || low == "default") {
@@ -140,15 +164,15 @@ internal fun resolveModelChoice(models: List<ModelChoice>, query: String): Model
         val locals = models.filter { it.onPhone }
         if (locals.size == 1) return locals.single()
         require(locals.isNotEmpty()) { "No on-device model is ready" }
-        error("Ambiguous on-device model '$q'; matches: ${locals.joinToString { it.label }}")
+        error("Ambiguous on-device model '$q'; matches: ${locals.joinToString { "${it.label} (${it.selector()})" }}")
     }
     val matches = models.filter {
         it.label.lowercase(Locale.US).contains(low) ||
             (it.modelId?.lowercase(Locale.US)?.contains(low) == true)
     }
     if (matches.size == 1) return matches.single()
-    if (matches.size > 1) error("Ambiguous model '$q'; matches: ${matches.joinToString { it.label }}")
-    val known = models.joinToString { it.modelId?.let { id -> "${it.label} ($id)" } ?: it.label }
+    if (matches.size > 1) error("Ambiguous model '$q'; matches: ${matches.joinToString { "${it.label} (${it.selector()})" }}")
+    val known = models.joinToString { "${it.label} (${it.selector()})" }
     error("Unknown model '$q'. Available: $known")
 }
 
@@ -166,11 +190,16 @@ internal fun defaultBrowserArgs(target: String, named: String?, action: String):
         listOf("-p", BROWSER, "-c", Intent.CATEGORY_BROWSABLE)
     else emptyList()
 
-internal const val MIN_ASK_USER_CONTEXT_TOKENS = 32_000
+internal const val MIN_ASK_USER_CONTEXT_TOKENS = MIN_FULL_CONTEXT_TOKENS
 
-internal fun hasContextForQuestions(model: ModelChoice, limits: Map<Pair<String?, String?>, Int>): Boolean {
-    val limit = limits[model.accountId to model.modelId]?.takeIf { it > 0 }
-    return limit == null || limit >= MIN_ASK_USER_CONTEXT_TOKENS
+internal fun hasContextForQuestions(model: ModelChoice, limits: Map<Pair<String?, String?>, Int>): Boolean =
+    hasFullContext(limits[model.accountId to model.modelId], model.onPhone)
+
+internal fun outputTokensFor(model: ModelChoice, limit: Int?, estimatedInput: Int): Int {
+    val base = if (model.onPhone) 2_048 else 16_000
+    val window = limit?.takeIf { it > 0 } ?: return base
+    val headroom = (window - (estimatedInput + estimatedInput * 3 / 20)).coerceAtLeast(1_024)
+    return minOf(base, headroom)
 }
 
 /** Runs chats: streams the model's answer, does what it calls for, and goes on until it's done talking. */
@@ -268,16 +297,16 @@ class Agent(private val app: Context) {
             if (chat == null) return@transformLatest emit(null)
             val run = execution(chatId)
             val model = run?.spec?.model ?: chat.model
-            val limit = limits[model.accountId to model.modelId]
+            val policy = contextPolicy(chatId, model, run)
             val reading = snapshot?.request?.let {
-                // Limits can arrive mid-stream. Preserve the exact messages, including any nudge.
-                it.copy(tokenLimit = ContextBudget(limit, it.sharedRoutine).tokens)
+                // Limits can arrive mid-stream. Preserve the exact messages and strategy sent.
+                it.copy(tokenLimit = ContextBudget(policy.limit, it.sharedRoutine).tokens)
             } ?: try {
                 // Coalesce closely spaced saves and allow a prepared request to supersede this preview.
                 delay(75)
                 val view = if (chat.model == model) chat else chat.copy(model = model)
                 val (system, tools) = told(chatId)
-                compactor.usage(view, history.request(view, system, tools, null, run, limit))
+                compactor.usage(view, history.request(view, system, tools, null, run, policy.limit, policy))
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
@@ -422,6 +451,7 @@ class Agent(private val app: Context) {
                     .put("label", m.label)
                     .put("accountId", m.accountId)
                     .put("modelId", m.modelId)
+                    .put("selector", m.selector())
                     .put("onPhone", m.onPhone)
                     .put("vision", (m.accountId to m.modelId) !in blind)
                     .apply { limits[m.accountId to m.modelId]?.let { put("contextTokens", it) } },
@@ -435,19 +465,57 @@ class Agent(private val app: Context) {
 
     /** How many tokens each takes, with (null, null) for the default. */
     @Volatile private var limits: Map<Pair<String?, String?>, Int> = emptyMap()
+    @Volatile private var layerProtocolVersion: Int = 0
+    @Volatile private var cloudGranted: Boolean = false
+    private val refreshMutex = Mutex()
 
-    fun refreshModels() = scope.launch {
-        val caps: Capabilities = inference.capabilities() ?: return@launch
+    private fun supportsModelCatalog(): Boolean =
+        cloudGranted && layerProtocolVersion >= InferenceWire.MODEL_CATALOG_PROTOCOL_VERSION
+
+    fun refreshModels() = scope.launch { refreshModelsNow() }
+
+    internal suspend fun refreshModelsNow() = refreshMutex.withLock {
+        val caps: Capabilities = inference.capabilities() ?: return@withLock
+        layerProtocolVersion = caps.protocolVersion
+        cloudGranted = caps.cloudGranted
         needsLayerUpdate.value = caps.protocolVersion < InferenceWire.CONVERSATION_PROTOCOL_VERSION
         needsModelAccess.value = !caps.cloudGranted
+        val connectedAccounts = if (caps.cloudGranted) {
+            caps.profiles.filter { !it.local }.mapTo(HashSet()) { it.accountId } + setOf(ModelChoice.ON_PHONE)
+        } else {
+            setOf(ModelChoice.ON_PHONE)
+        }
         val previousBlind = blind
-        blind = caps.models.filter { InputModality.IMAGE !in it.inputs }.map { it.accountId to it.id }.toSet()
-        val known = HashMap<Pair<String?, String?>, Int>()
-        for (m in caps.models) m.contextTokens?.takeIf { it > 0 }?.let { known[m.accountId to m.id] = it }
-        val cloud = caps.profiles.filter { !it.local }
-        cloud.filter { it.id == caps.defaults[Tier.SMART_CLOUD] }.ifEmpty { cloud }.mapNotNull { known[it.accountId to it.modelId] }.minOrNull()?.let { known[null to null] = it }
-        if (limits != known || blind != previousBlind) {
-            limits = known
+        val previousLimits = limits
+
+        // Retain last-known metadata for models on still-connected accounts (e.g. removed offers still used by old chats).
+        val nextBlind = previousBlind.filterTo(HashSet()) { (acc, _) -> acc != null && acc in connectedAccounts }
+        val nextLimits = HashMap<Pair<String?, String?>, Int>()
+        for ((k, v) in previousLimits) {
+            val acc = k.first
+            if (acc != null && acc in connectedAccounts) nextLimits[k] = v
+        }
+        for (m in caps.models) {
+            val key = m.accountId to m.id
+            if (InputModality.IMAGE !in m.inputs) nextBlind += key else nextBlind -= key
+            val ctx = m.contextTokens?.takeIf { it > 0 }
+            if (ctx != null) nextLimits[key] = ctx else nextLimits.remove(key)
+        }
+        val cloudProfiles = caps.profiles.filter { !it.local }
+        val defaultId = caps.defaults[Tier.SMART_CLOUD]
+        val defaultCloud = cloudProfiles.firstOrNull { it.id == defaultId }
+            ?: cloudProfiles.firstOrNull { it.id == "openrouter" }
+            ?: cloudProfiles.firstOrNull { it.id == "chatgpt" }
+            ?: cloudProfiles.firstOrNull { it.id == "openai_api" }
+            ?: cloudProfiles.firstOrNull()
+        if (defaultCloud != null) {
+            val key = defaultCloud.accountId to defaultCloud.modelId
+            nextLimits[key]?.let { nextLimits[null to null] = it }
+            if (key in nextBlind) nextBlind += (null to null) else nextBlind -= (null to null)
+        }
+        if (limits != nextLimits || blind != nextBlind) {
+            limits = nextLimits
+            blind = nextBlind
             capabilityRevision.update { it + 1 }
         }
         _models.value = listOf(ModelChoice()) + caps.models.filter { !it.provider.local || it.availability == Availability.READY }
@@ -999,9 +1067,9 @@ class Agent(private val app: Context) {
             }
             val model = session.state.plan.spec.model
             val view = if (session.chat.model == model) session.chat else session.chat.copy(model = model)
-            val limit = limits[model.accountId to model.modelId]
+            val policy = contextPolicy(id, model, session.execution)
             val (system, tools) = told(id)
-            val asked = history.request(view, system, tools, null, session.execution, limit)
+            val asked = history.request(view, system, tools, null, session.execution, policy.limit, policy)
             val parts = listOf(textPart(asked.encoded)) + asked.pictures.mapNotNull { picId ->
                 val bmp = session.pictureFiles[picId]?.takeIf { it.exists() }?.let { android.graphics.BitmapFactory.decodeFile(it.path) }
                     ?: chats.picture(picId)
@@ -1011,7 +1079,7 @@ class Agent(private val app: Context) {
                 target = model.modelId?.let { Target.Model(model.accountId.orEmpty(), it) } ?: Target.TierTarget(Tier.SMART_CLOUD),
                 parts = parts,
                 privacy = if (model.onPhone) Privacy.LOCAL_ONLY else Privacy.ALLOW_CLOUD,
-                maxOutputTokens = if (model.onPhone) 2_048 else 16_000,
+                maxOutputTokens = outputTokensFor(model, policy.limit, asked.estimate),
                 conversation = true,
                 cacheScope = null,
             )
@@ -1096,7 +1164,12 @@ class Agent(private val app: Context) {
             findFunctions(server, id)
         }
 
-        override fun prepare(id: String) { if (execution(id)?.shared != true) compactor.prepare(id, scheduled(id)?.model) }
+        override fun prepare(id: String) {
+            val run = execution(id)
+            val model = run?.spec?.model ?: chat(id)?.model ?: return
+            val policy = contextPolicy(id, model, run)
+            if (policy.canCompact) compactor.prepare(id, run?.spec?.model, policy)
+        }
 
         override fun ask(id: String, nudge: String?): Flow<InferenceEvent> = flow {
             store.phase(id, "Preparing history")
@@ -1105,9 +1178,9 @@ class Agent(private val app: Context) {
             val run = execution(id)
             val model = run?.spec?.model ?: chat.model
             val view = if (chat.model == model) chat else chat.copy(model = model)
-            val limit = limits[model.accountId to model.modelId]
+            val policy = contextPolicy(id, model, run)
             val (system, tools) = told(id)
-            val asked = history.request(view, system, tools, nudge, run, limit)
+            val asked = history.request(view, system, tools, nudge, run, policy.limit, policy)
             val usage = compactor.usage(view, asked)
             val estimate = asked.estimate
             activeContexts.update { it + (id to Snapshot(view, usage)) }
@@ -1115,7 +1188,7 @@ class Agent(private val app: Context) {
                 target = model.modelId?.let { Target.Model(model.accountId.orEmpty(), it) } ?: Target.TierTarget(Tier.SMART_CLOUD),
                 parts = listOf(textPart(asked.encoded)) + asked.pictures.mapNotNull { chats.picture(it)?.let(::imagePart) },
                 privacy = if (model.onPhone) Privacy.LOCAL_ONLY else Privacy.ALLOW_CLOUD,
-                maxOutputTokens = if (model.onPhone) 2_048 else 16_000,
+                maxOutputTokens = outputTokensFor(model, policy.limit, estimate),
                 conversation = true,
                 cacheScope = if (model.onPhone) cacheScopes.computeIfAbsent(id) { java.util.UUID.randomUUID().toString() } else null,
             )
@@ -1126,7 +1199,7 @@ class Agent(private val app: Context) {
                 val why = (it as? InferenceEvent.Failed)?.error
                 if (why?.code == InferenceErrorCode.ACCESS_REQUIRED) needsModelAccess.value = true
                 val tooLong = why?.code == InferenceErrorCode.CONTEXT_TOO_LARGE || why?.code == InferenceErrorCode.PROVIDER_ERROR && compactor.full(id)
-                if (why != null && tooLong && !model.onPhone) it.copy(error = why.copy(message = TOO_LONG + why.message)) else it
+                if (why != null && tooLong && policy.canCompact) it.copy(error = why.copy(message = TOO_LONG + why.message)) else it
             })
         }
 
@@ -1164,8 +1237,12 @@ class Agent(private val app: Context) {
             if (call.tool!!.name == Questions.NAME) {
                 check(canAskUser(id)) { "ask_user is unavailable in this run" }
                 Questions.RECEIPT
-            } else if (call.tool.name == Compactor.NAME && compacts(id)) {
-                store.withHelm(id) { compactor.run(id, call, scheduled(id)?.model) }
+            } else if (call.tool.name == Compactor.NAME) {
+                val run = execution(id)
+                val model = run?.spec?.model ?: chat(id)?.model
+                val policy = model?.let { contextPolicy(id, it, run) }
+                if (policy?.canCompact != true) "error: compaction isn't available in this run"
+                else store.withHelm(id) { compactor.run(id, call, run?.spec?.model, policy) }
             } else program(id, call, servers[id])
         } finally { keepWholes(id) }
 
@@ -1182,8 +1259,18 @@ class Agent(private val app: Context) {
         }
     }
 
-    /** A model on the phone holds too little for that, and what a guest holds isn't Helm's to change. */
-    private fun compacts(id: String) = execution(id)?.shared != true && (scheduled(id)?.model ?: chat(id)?.model)?.onPhone == false && !guests.containsKey(id)
+    private fun contextPolicy(id: String, model: ModelChoice? = null, run: Execution? = execution(id)): ContextPolicy {
+        val effective = model ?: run?.spec?.model ?: chat(id)?.model ?: ModelChoice()
+        val limit = limits[effective.accountId to effective.modelId]
+        return ContextPolicy.resolve(
+            limit = limit,
+            onPhone = effective.onPhone,
+            shared = run?.shared == true,
+            guest = guests.containsKey(id) || trials.containsKey(id),
+        )
+    }
+
+    private fun compacts(id: String) = contextPolicy(id).canCompact
 
     private fun canAskUser(id: String): Boolean {
         val model = chat(id)?.model ?: return false
@@ -1611,7 +1698,8 @@ class Agent(private val app: Context) {
             val off = disabled(id)
             if (Tools.Group.LINUX !in off) linux.refresh()
             return Tools.capabilities(off, server?.asBinder()?.isBinderAlive == true, linux.state.value,
-                scheduled(id), guests.containsKey(id), scripts.containsKey(id), id, models = modelsJson()).toString()
+                scheduled(id), guests.containsKey(id), scripts.containsKey(id), id, models = modelsJson(),
+                modelCatalog = supportsModelCatalog() && !trials.containsKey(id)).toString()
         }
         if (what == "lookAt") {
             val path = a.getString("path")
@@ -1658,9 +1746,76 @@ class Agent(private val app: Context) {
                 else -> chats.db.on { scratch.call(chat(id) ?: error("Chat deleted"), entry, a) }
             }
         }
+        "modelSearch" -> {
+            check(execution(id) == null && !guests.containsKey(id) && !scripts.containsKey(id) && !trials.containsKey(id)) {
+                "Model catalog search is only available in interactive owner chats"
+            }
+            if (layerProtocolVersion == 0) refreshModelsNow()
+            check(supportsModelCatalog()) { "Cloud model search requires cloud access and an updated Layer" }
+            val q = dev.mandel.layer.client.inference.CloudModelSearchQuery(
+                query = a.optString("query", ""),
+                accountId = a.optString("accountId", "").trim().takeIf { it.isNotEmpty() && it != "null" },
+                refresh = a.optBoolean("refresh", false),
+                limit = a.optInt("limit", 20).coerceIn(1, 50),
+            )
+            val res = inference.searchCloudModels(q)
+            if (!res.error.isNullOrBlank()) error(res.error!!)
+            JSONObject()
+                .put("results", JSONArray().apply {
+                    for (m in res.results) {
+                        put(
+                            JSONObject()
+                                .put("accountId", m.accountId)
+                                .put("provider", m.provider.wire)
+                                .put("modelId", m.modelId)
+                                .put("selector", "${m.accountId}/${m.modelId}")
+                                .put("label", m.label)
+                                .put("vision", m.vision)
+                                .put("active", m.active)
+                                .put("offered", m.offered)
+                                .apply { m.contextTokens?.let { put("contextTokens", it) } },
+                        )
+                    }
+                })
+                .put("more", res.more)
+                .put("accounts", JSONArray().apply {
+                    for (acc in res.accounts) {
+                        put(
+                            JSONObject()
+                                .put("accountId", acc.accountId)
+                                .put("provider", acc.provider.wire)
+                                .put("source", acc.source)
+                                .put("updatedAtMs", acc.updatedAtMs)
+                                .apply { if (!acc.error.isNullOrBlank()) put("error", acc.error) },
+                        )
+                    }
+                })
+                .toString()
+        }
+        "modelAdd", "modelRemove" -> {
+            check(execution(id) == null && !guests.containsKey(id) && !scripts.containsKey(id) && !trials.containsKey(id)) {
+                "Changing offered models is only available in interactive owner chats"
+            }
+            if (layerProtocolVersion == 0) refreshModelsNow()
+            check(supportsModelCatalog()) { "Managing offered models requires cloud access and an updated Layer" }
+            val accountId = a.text("accountId")
+            val modelId = a.text("modelId")
+            val offered = what == "modelAdd"
+            val res = inference.setCloudModelOffered(accountId, modelId, offered)
+            if (!res.error.isNullOrBlank()) error(res.error!!)
+            refreshModelsNow()
+            JSONObject()
+                .put("accountId", res.accountId)
+                .put("modelId", res.modelId)
+                .put("selector", "${res.accountId}/${res.modelId}")
+                .put("offered", res.offered)
+                .put("changed", res.changed)
+                .toString()
+        }
         "learn" -> {
             if (trials.containsKey(id)) return "error: learn is disabled during a trial"
-            skills.learn(a.getString("name"), a.getString("text"))
+            val expectedRevision = a.opt("expectedRevision")?.takeUnless { it == JSONObject.NULL }?.toString()?.takeIf { it.isNotBlank() }
+            skills.learn(a.getString("name"), a.getString("text"), expectedRevision)
             syncNow()
             ""
         }
@@ -2127,7 +2282,7 @@ class Agent(private val app: Context) {
         @Volatile private var packageReplaced = false
         internal fun notePackageReplaced() { packageReplaced = true }
         /** Calls that work without phone control, and the tools that don't. */
-        private val NO_PHONE = setOf("http", "apps", "guide", "guideInfo", "scratch", "learn", "note", "db", "linux", "routine", "routineLinux", "routineImport")
+        private val NO_PHONE = setOf("http", "apps", "guide", "guideInfo", "scratch", "learn", "note", "db", "linux", "routine", "routineLinux", "routineImport", "modelSearch", "modelAdd", "modelRemove")
         private val EXTERNAL_TRIAL_OPS = setOf("http", "sh", "shs", "read", "write", "linux", "routineLinux", "routineImport", "copy", "lookAt", "db", "recent") + Tools.SCREEN_CALLS
         private val SCREEN_ACTIONS = setOf("act", "tapAt", "point", "drag", "scroll", "keys", "key", "setText", "paste", "back")
         private val NEED_PHONE = setOf(Tools.Group.PHONE)

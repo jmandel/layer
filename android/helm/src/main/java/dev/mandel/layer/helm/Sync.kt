@@ -104,6 +104,19 @@ class Sync(ctx: Context, private val chats: Chats, private val store: Store, pri
             skills.migrateDeletes(legacy.map { it.substringAfter('/') }.toSet())
             prefs.edit().putStringSet("gone", gone() - legacy.toSet()).commit()
         }
+        val policyRecords = layer.listAllPaged(SKILL_POLICY)
+        val remotePolicies = HashMap<String, SkillPolicy>()
+        for (name in policyRecords.keys()) {
+            val r = policyRecords.getJSONObject(name)
+            if (r.has("allowAgentUpdate")) {
+                remotePolicies[name] = SkillPolicy(r.optBoolean("allowAgentUpdate", false), r.optLong("at"))
+            }
+        }
+        for ((name, policy) in skills.reconcilePolicies(remotePolicies)) {
+            if (!skills.stillPendingPolicy(name, policy)) continue
+            layer.set(SKILL_POLICY, name, policy.json())
+            skills.sentPolicy(name, policy)
+        }
         val records = layer.listAllPaged(SKILL)
         val remote = layer.deleted(SKILL).associate { it.id to SkillVersion(null, it.deletedAt) }.toMutableMap()
         for (name in records.keys()) {
@@ -126,6 +139,7 @@ class Sync(ctx: Context, private val chats: Chats, private val store: Store, pri
         runCatching {
             layer.describe(CHAT, "Helm", listOf("title"), emptyList())
             layer.describe(SKILL, "Helm", listOf("text"), emptyList())
+            layer.describe(SKILL_POLICY, "Helm", emptyList(), emptyList())
         }
     }
 
@@ -133,6 +147,7 @@ class Sync(ctx: Context, private val chats: Chats, private val store: Store, pri
         const val CHAT = "helm.chat"
         const val NOTE = "helm.note"
         const val SKILL = "helm.skill"
+        const val SKILL_POLICY = "helm.skillPolicy"
         private const val ENTRIES_MAX = 400
 
         fun hash(s: String) = MessageDigest.getInstance("SHA-256").digest(s.toByteArray()).take(8).joinToString("") { "%02x".format(it) }

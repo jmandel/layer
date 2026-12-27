@@ -93,6 +93,7 @@ class InferenceService : Service() {
     private val activeJobs = ConcurrentHashMap<String, Job>()
     private val activeGemmaJobs = ConcurrentHashMap<String, Boolean>()
     private val activeTranscriptions = ConcurrentHashMap<String, ActiveTranscriptionHandle>()
+    private val catalogRefreshes = ConcurrentHashMap<String, kotlinx.coroutines.Deferred<Result<CachedCloudCatalog>>>()
     private val prewarmLock = Any()
     private var prewarmJob: Job? = null
     private var prewarmModelId: String? = null
@@ -337,6 +338,208 @@ class InferenceService : Service() {
                 }
             }
         }
+
+        override fun searchCloudModels(query: Bundle?, callback: IInferenceCallback?) {
+            if (callback == null) return
+            val uid = Binder.getCallingUid()
+            val callerPkg = resolveSingleCallerPackage(packageManager.getPackagesForUid(uid))
+            if (callerPkg == null || callerPkg !in MODEL_MANAGEMENT_PACKAGES || InferenceStore.isCloudProhibited(callerPkg)) {
+                sendBundle(
+                    callback,
+                    InferenceWire.encodeModelSearchResult(
+                        dev.mandel.layer.client.inference.CloudModelSearchResult(
+                            errorCode = "ACCESS_DENIED",
+                            error = "This app isn't allowed to search Layer's cloud model catalog.",
+                        ),
+                    ),
+                )
+                return
+            }
+            val parsed = InferenceWire.decodeModelSearchQuery(query)
+            scope.launch {
+                val res = handleSearchCloudModels(callerPkg, parsed)
+                sendBundle(callback, InferenceWire.encodeModelSearchResult(res))
+            }
+        }
+
+        override fun setCloudModelOffered(accountId: String?, modelId: String?, offered: Boolean, callback: IInferenceCallback?) {
+            if (callback == null) return
+            val uid = Binder.getCallingUid()
+            val callerPkg = resolveSingleCallerPackage(packageManager.getPackagesForUid(uid))
+            val cleanAcc = accountId?.trim().orEmpty()
+            val cleanModel = modelId?.trim().orEmpty()
+            if (callerPkg == null || callerPkg !in MODEL_MANAGEMENT_PACKAGES || InferenceStore.isCloudProhibited(callerPkg)) {
+                sendBundle(
+                    callback,
+                    InferenceWire.encodeModelOfferResult(
+                        dev.mandel.layer.client.inference.CloudModelOfferResult(
+                            accountId = cleanAcc,
+                            modelId = cleanModel,
+                            offered = false,
+                            changed = false,
+                            errorCode = "ACCESS_DENIED",
+                            error = "This app isn't allowed to change Layer's offered models.",
+                        ),
+                    ),
+                )
+                return
+            }
+            scope.launch {
+                val res = handleSetCloudModelOffered(callerPkg, cleanAcc, cleanModel, offered)
+                sendBundle(callback, InferenceWire.encodeModelOfferResult(res))
+            }
+        }
+    }
+
+    private fun sendBundle(callback: IInferenceCallback, bundle: Bundle) {
+        try {
+            callback.onEvent(bundle)
+        } catch (_: RemoteException) {
+            // Client died; ignore.
+        }
+    }
+
+    private fun validId(s: String): Boolean =
+        s.isNotEmpty() && s.length <= 200 && s.none { it.code < 0x20 || it.code == 0x7f || it.isWhitespace() }
+
+    private suspend fun coalescedCatalogRefresh(accountId: String): Result<CachedCloudCatalog> {
+        val existing = catalogRefreshes[accountId]?.takeIf { it.isActive }
+        if (existing != null) return existing.await()
+        val deferred = kotlinx.coroutines.CompletableDeferred<Result<CachedCloudCatalog>>()
+        val prev = catalogRefreshes.putIfAbsent(accountId, deferred)
+        if (prev != null && prev.isActive) return prev.await()
+        return try {
+            val result = CloudModelCatalog.refreshCatalogOnly(store, chatGptAuth, accountId)
+            deferred.complete(result)
+            result
+        } catch (t: Throwable) {
+            if (t is CancellationException) {
+                deferred.cancel(t)
+                throw t
+            }
+            val failed = Result.failure<CachedCloudCatalog>(t)
+            deferred.complete(failed)
+            failed
+        } finally {
+            catalogRefreshes.remove(accountId, deferred)
+        }
+    }
+
+    private suspend fun handleSearchCloudModels(
+        callerPkg: String,
+        q: dev.mandel.layer.client.inference.CloudModelSearchQuery,
+    ): dev.mandel.layer.client.inference.CloudModelSearchResult {
+        if (!store.getGrant(callerPkg).cloudAllowed) {
+            return dev.mandel.layer.client.inference.CloudModelSearchResult(
+                errorCode = "ACCESS_REQUIRED",
+                error = "Allow cloud AI access for this app in Layer → AI & Models.",
+            )
+        }
+        val accounts = store.listAccounts().filter { acc ->
+            acc.provider in setOf(Provider.OPENROUTER, Provider.CHATGPT, Provider.OPENAI_API) &&
+                (q.accountId == null || acc.id.equals(q.accountId, ignoreCase = true) || acc.provider.wire.equals(q.accountId, ignoreCase = true))
+        }
+        if (q.accountId != null && accounts.isEmpty()) {
+            return dev.mandel.layer.client.inference.CloudModelSearchResult(
+                errorCode = "ACCOUNT_NOT_CONNECTED",
+                error = "Account '${q.accountId}' is not connected in Layer.",
+            )
+        }
+        val nowMs = System.currentTimeMillis()
+        val sources = ArrayList<CloudModelOffers.SearchSource>(accounts.size)
+        val statuses = ArrayList<dev.mandel.layer.client.inference.CloudModelSearchAccountStatus>(accounts.size)
+        for (acc in accounts) {
+            val cached = store.getCachedCloudCatalog(acc.id)
+            val stale = cached.models.isEmpty() || cached.updatedAtMs <= 0L || (nowMs - cached.updatedAtMs) >= CATALOG_TTL_MS
+            var effective = cached
+            var sourceLabel = "cache"
+            var errMsg: String? = null
+            if (q.refresh || stale) {
+                val refreshed = coalescedCatalogRefresh(acc.id)
+                refreshed.onSuccess {
+                    effective = it
+                    sourceLabel = "live"
+                }.onFailure { t ->
+                    sourceLabel = if (cached.models.isNotEmpty()) "stale_cache" else "error"
+                    errMsg = (t.message ?: "Refresh failed").take(160)
+                }
+            }
+            val activeId = resolveCloudModelId(acc.provider, acc.meta.optString("model"), effective.models)
+            val visible = CloudModelOffers.visibleOffers(acc.provider, activeId, store.getOfferedModelIds(acc.id), effective.models)
+            sources += CloudModelOffers.SearchSource(
+                accountId = acc.id,
+                provider = acc.provider,
+                activeModelId = activeId,
+                offeredIds = visible.mapTo(HashSet()) { it.id },
+                catalog = effective.models,
+            )
+            statuses += dev.mandel.layer.client.inference.CloudModelSearchAccountStatus(
+                accountId = acc.id,
+                provider = acc.provider,
+                source = sourceLabel,
+                updatedAtMs = effective.updatedAtMs,
+                error = errMsg,
+            )
+        }
+        if (!store.getGrant(callerPkg).cloudAllowed) {
+            return dev.mandel.layer.client.inference.CloudModelSearchResult(
+                errorCode = "ACCESS_REQUIRED",
+                error = "Allow cloud AI access for this app in Layer → AI & Models.",
+            )
+        }
+        val (matches, more) = CloudModelOffers.search(q.query, sources, q.limit)
+        return dev.mandel.layer.client.inference.CloudModelSearchResult(
+            results = matches,
+            more = more,
+            accounts = statuses,
+        )
+    }
+
+    private suspend fun handleSetCloudModelOffered(
+        callerPkg: String,
+        accountId: String,
+        modelId: String,
+        offered: Boolean,
+    ): dev.mandel.layer.client.inference.CloudModelOfferResult {
+        if (!validId(accountId) || !validId(modelId)) {
+            return dev.mandel.layer.client.inference.CloudModelOfferResult(
+                accountId, modelId, false, false, "INVALID_ARGUMENT", "Valid accountId and modelId are required.",
+            )
+        }
+        if (!store.getGrant(callerPkg).cloudAllowed) {
+            return dev.mandel.layer.client.inference.CloudModelOfferResult(
+                accountId, modelId, false, false, "ACCESS_REQUIRED", "Allow cloud AI access for this app in Layer → AI & Models.",
+            )
+        }
+        val acc = store.getAccount(accountId)
+            ?: return dev.mandel.layer.client.inference.CloudModelOfferResult(
+                accountId, modelId, false, false, "ACCOUNT_NOT_CONNECTED", "Account '$accountId' is not connected in Layer.",
+            )
+        if (acc.provider !in setOf(Provider.OPENROUTER, Provider.CHATGPT, Provider.OPENAI_API)) {
+            return dev.mandel.layer.client.inference.CloudModelOfferResult(
+                accountId, modelId, false, false, "UNSUPPORTED_PROVIDER", "Provider '${acc.provider.wire}' does not support offered cloud models.",
+            )
+        }
+        var catalog = store.getCachedCloudModels(acc.id)
+        if (offered && catalog.none { it.id == modelId }) {
+            coalescedCatalogRefresh(acc.id).onSuccess { catalog = it.models }
+        }
+        // Recheck grant & account before committing mutation.
+        val currentAcc = store.getAccount(acc.id)
+        if (currentAcc == null || !store.getGrant(callerPkg).cloudAllowed) {
+            return dev.mandel.layer.client.inference.CloudModelOfferResult(
+                accountId, modelId, false, false, "ACCESS_REQUIRED", "Cloud access or account changed before commit.",
+            )
+        }
+        val activeId = resolveCloudModelId(currentAcc.provider, currentAcc.meta.optString("model"), catalog)
+        return store.setModelOffered(
+            accountId = currentAcc.id,
+            provider = currentAcc.provider,
+            activeModelId = activeId,
+            modelId = modelId,
+            offered = offered,
+            catalog = catalog,
+        )
     }
 
     private fun submitTranscription(
@@ -938,67 +1141,53 @@ class InferenceService : Service() {
             (callerPkg != null && !InferenceStore.isCloudProhibited(callerPkg) && grant.cloudAllowed)
 
         if (canSeeCloud) {
-            for (acc in store.listAccounts()) {
-                val cachedModels = store.getCachedCloudModels(acc.id)
-                val modelId = resolveCloudModelId(acc.provider, acc.meta.optString("model"), cachedModels)
-                if (modelId.isBlank()) continue
-                val matchedOption = cachedModels.firstOrNull { it.id == modelId }
-                val shortModel = CloudModelCatalog.resolveLabel(modelId, cachedModels)
+            val accounts = store.listAccounts()
+            fun suffix(provider: Provider) = when (provider) {
+                Provider.OPENROUTER -> " · OpenRouter"
+                Provider.CHATGPT -> " · ChatGPT plan"
+                Provider.OPENAI_API -> " · OpenAI API"
+                else -> ""
+            }
+            fun toModelInfo(acc: CloudAccount, o: CloudModelOption): ModelInfo {
+                val shortModel = CloudModelCatalog.resolveLabel(o.id, listOf(o))
                 val label = when (acc.provider) {
-                    Provider.OPENROUTER -> "$shortModel · OpenRouter"
-                    Provider.CHATGPT -> "$shortModel · ChatGPT plan"
-                    Provider.OPENAI_API -> "$shortModel · OpenAI API"
+                    Provider.OPENROUTER, Provider.CHATGPT, Provider.OPENAI_API -> shortModel + suffix(acc.provider)
                     Provider.GEMMA, Provider.AICORE_PROMPT, Provider.AICORE_DESCRIPTION -> acc.label
                 }
-                val inputs = if (matchedOption != null && !matchedOption.vision) {
-                    setOf(InputModality.TEXT)
-                } else {
-                    setOf(InputModality.TEXT, InputModality.IMAGE)
-                }
-                val contextTokens = matchedOption?.contextTokens ?: 128_000
-                models += ModelInfo(
-                    id = modelId,
+                val inputs = if (o.vision) setOf(InputModality.TEXT, InputModality.IMAGE) else setOf(InputModality.TEXT)
+                return ModelInfo(
+                    id = o.id,
                     provider = acc.provider,
                     accountId = acc.id,
                     label = label,
                     inputs = inputs,
                     maxImages = if (InputModality.IMAGE in inputs) 4 else 0,
-                    contextTokens = contextTokens,
+                    contextTokens = o.contextTokens?.takeIf { it > 0 },
                     maxOutputTokens = 4096,
                     streaming = true,
                     availability = Availability.READY,
                 )
-                // Others on this account worth offering, so an app can switch models without a trip to Layer.
-                val offered = when (acc.provider) {
-                    Provider.OPENROUTER -> OpenRouterEngine.CURATED_MODELS.map { o ->
-                        cachedModels.firstOrNull { it.id == o.id } ?: CloudModelOption(o.id, o.label, vision = true, contextTokens = 1_000_000)
-                    }
-                    else -> cachedModels.take(OFFERED_MAX)
-                }
-                for (o in offered) if (o.id != modelId) models += ModelInfo(
-                    id = o.id,
+            }
+            for (acc in accounts) {
+                val cachedModels = store.getCachedCloudModels(acc.id)
+                val modelId = resolveCloudModelId(acc.provider, acc.meta.optString("model"), cachedModels)
+                if (modelId.isBlank()) continue
+                val visible = CloudModelOffers.visibleOffers(
                     provider = acc.provider,
-                    accountId = acc.id,
-                    label = CloudModelCatalog.resolveLabel(o.id, listOf(o)) + when (acc.provider) {
-                        Provider.OPENROUTER -> " · OpenRouter"
-                        Provider.CHATGPT -> " · ChatGPT plan"
-                        else -> " · OpenAI API"
-                    },
-                    inputs = if (o.vision) setOf(InputModality.TEXT, InputModality.IMAGE) else setOf(InputModality.TEXT),
-                    maxImages = if (o.vision) 4 else 0,
-                    contextTokens = o.contextTokens ?: 128_000,
-                    maxOutputTokens = 4096,
-                    streaming = true,
-                    availability = Availability.READY,
+                    activeModelId = modelId,
+                    explicitOfferIds = store.getOfferedModelIds(acc.id),
+                    catalog = cachedModels,
                 )
+                val activeInfo = toModelInfo(acc, visible.first())
+                for (opt in visible) models += toModelInfo(acc, opt)
                 profiles += Profile(
                     id = acc.id,
-                    label = label,
+                    label = activeInfo.label,
                     accountId = acc.id,
                     modelId = modelId,
                     provider = acc.provider,
                     local = false,
-                    inputs = inputs,
+                    inputs = activeInfo.inputs,
                     availability = Availability.READY,
                 )
             }
@@ -1006,7 +1195,17 @@ class InferenceService : Service() {
 
         for (tier in Tier.entries) {
             if (tier == Tier.SMART_CLOUD && !canSeeCloud) continue
-            store.getDefaultProfile(tier)?.let { defaults[tier] = it }
+            val explicit = store.getDefaultProfile(tier)
+            if (explicit != null) {
+                defaults[tier] = explicit
+            } else if (tier == Tier.SMART_CLOUD) {
+                val byId = profiles.filter { !it.local }.associateBy { it.id }
+                val fallback = byId[InferenceStore.ACCOUNT_OPENROUTER]
+                    ?: byId[InferenceStore.ACCOUNT_CHATGPT]
+                    ?: byId[InferenceStore.ACCOUNT_OPENAI_API]
+                    ?: profiles.firstOrNull { !it.local }
+                fallback?.let { defaults[tier] = it.id }
+            }
         }
 
         return Capabilities(
@@ -1127,7 +1326,11 @@ class InferenceService : Service() {
         private const val TAG = "LayerInferenceService"
         private const val MAX_REQUEST_ID_LEN = 128
         const val MAX_PARTS = 12
-        private const val OFFERED_MAX = 10
+        private const val CATALOG_TTL_MS = 15 * 60_000L
+        private val MODEL_MANAGEMENT_PACKAGES = setOf(
+            "dev.mandel.layer",
+            "dev.mandel.layer.helm",
+        )
         private const val MAX_INLINE_TEXT_CHARS = 200_000
         private const val MAX_IMAGE_BYTES = 12 * 1024 * 1024
         private const val MAX_AUDIO_BYTES = 20 * 1024 * 1024

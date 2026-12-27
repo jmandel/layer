@@ -254,6 +254,7 @@ class InferenceStore private constructor(context: Context) {
     fun deleteAccount(id: String) {
         helper.writableDatabase.delete("accounts", "id = ?", arrayOf(id))
         clearCachedCloudModels(id)
+        clearOfferedModelIds(id)
     }
 
     private fun decodeAccountRow(c: android.database.Cursor): CloudAccount? {
@@ -330,6 +331,131 @@ class InferenceStore private constructor(context: Context) {
 
     fun clearCachedCloudModels(accountId: String) {
         setSetting("$CLOUD_MODELS_CACHE_PREFIX$accountId", null)
+    }
+
+    // ---- Per-account explicit offered model list (missing = curated defaults, [] = active only) ----
+
+    fun getOfferedModelIds(accountId: String): List<String>? =
+        decodeOfferedModelIds(getSetting("$CLOUD_MODEL_OFFERS_PREFIX$accountId"))
+
+    fun setOfferedModelIds(accountId: String, ids: List<String>?) {
+        if (ids == null) {
+            setSetting("$CLOUD_MODEL_OFFERS_PREFIX$accountId", null)
+        } else {
+            val clean = ids.asSequence().map { it.trim() }.filter { it.isNotEmpty() }.distinct().toList()
+            setSetting("$CLOUD_MODEL_OFFERS_PREFIX$accountId", JSONArray(clean).toString())
+        }
+    }
+
+    fun clearOfferedModelIds(accountId: String) {
+        setSetting("$CLOUD_MODEL_OFFERS_PREFIX$accountId", null)
+    }
+
+    /**
+     * Atomically updates the per-account offered alternatives list.
+     * Materializes curated defaults on first mutation so removing an item never snaps back.
+     */
+    fun setModelOffered(
+        accountId: String,
+        provider: Provider,
+        activeModelId: String,
+        modelId: String,
+        offered: Boolean,
+        catalog: List<CloudModelOption>,
+    ): dev.mandel.layer.client.inference.CloudModelOfferResult {
+        val cleanId = modelId.trim()
+        val db = helper.writableDatabase
+        db.beginTransaction()
+        try {
+            val key = "$CLOUD_MODEL_OFFERS_PREFIX$accountId"
+            val raw = db.rawQuery("SELECT value FROM settings WHERE key = ?", arrayOf(key)).use { c ->
+                if (c.moveToFirst()) c.getString(0) else null
+            }
+            val catalogIds = catalog.mapTo(HashSet(catalog.size)) { it.id }
+            val current = (decodeOfferedModelIds(raw) ?: CloudModelOffers.defaults(provider).filter {
+                it in catalogIds && it != activeModelId
+            }).toMutableList()
+
+            if (!offered) {
+                if (cleanId == activeModelId) {
+                    return dev.mandel.layer.client.inference.CloudModelOfferResult(
+                        accountId = accountId,
+                        modelId = cleanId,
+                        offered = true,
+                        changed = false,
+                        errorCode = "ACTIVE_MODEL",
+                        error = "This is the account's active model. Change the active model in Layer → AI & Models first.",
+                    )
+                }
+                val removed = current.removeAll { it == cleanId }
+                if (removed || raw == null) {
+                    val cv = ContentValues().apply {
+                        put("key", key)
+                        put("value", JSONArray(current.distinct()).toString())
+                    }
+                    db.insertWithOnConflict("settings", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+                }
+                db.setTransactionSuccessful()
+                return dev.mandel.layer.client.inference.CloudModelOfferResult(
+                    accountId = accountId,
+                    modelId = cleanId,
+                    offered = false,
+                    changed = removed,
+                )
+            }
+
+            if (cleanId !in catalogIds) {
+                return dev.mandel.layer.client.inference.CloudModelOfferResult(
+                    accountId = accountId,
+                    modelId = cleanId,
+                    offered = false,
+                    changed = false,
+                    errorCode = "MODEL_NOT_FOUND",
+                    error = "Model '$cleanId' was not found in $accountId's catalog.",
+                )
+            }
+            if (cleanId == activeModelId || cleanId in current) {
+                if (raw == null) {
+                    val cv = ContentValues().apply {
+                        put("key", key)
+                        put("value", JSONArray(current.distinct()).toString())
+                    }
+                    db.insertWithOnConflict("settings", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+                }
+                db.setTransactionSuccessful()
+                return dev.mandel.layer.client.inference.CloudModelOfferResult(
+                    accountId = accountId,
+                    modelId = cleanId,
+                    offered = true,
+                    changed = false,
+                )
+            }
+            if (current.size >= CloudModelOffers.MAX_EXPLICIT_OFFERS) {
+                return dev.mandel.layer.client.inference.CloudModelOfferResult(
+                    accountId = accountId,
+                    modelId = cleanId,
+                    offered = false,
+                    changed = false,
+                    errorCode = "LIMIT_EXCEEDED",
+                    error = "At most ${CloudModelOffers.MAX_EXPLICIT_OFFERS} offered alternatives per account. Remove one first.",
+                )
+            }
+            current += cleanId
+            val cv = ContentValues().apply {
+                put("key", key)
+                put("value", JSONArray(current.distinct()).toString())
+            }
+            db.insertWithOnConflict("settings", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+            db.setTransactionSuccessful()
+            return dev.mandel.layer.client.inference.CloudModelOfferResult(
+                accountId = accountId,
+                modelId = cleanId,
+                offered = true,
+                changed = true,
+            )
+        } finally {
+            db.endTransaction()
+        }
     }
 
     /**
@@ -639,7 +765,20 @@ class InferenceStore private constructor(context: Context) {
         const val ACCOUNT_CHATGPT = "chatgpt"
 
         internal const val CLOUD_MODELS_CACHE_PREFIX = "cloud_models_cache:"
+        internal const val CLOUD_MODEL_OFFERS_PREFIX = "cloud_model_offers:"
         internal const val KEY_PREFERRED_ASR_MODEL = "asr:preferred_model_id"
+
+        fun decodeOfferedModelIds(raw: String?): List<String>? {
+            if (raw == null) return null
+            val arr = runCatching { JSONArray(raw) }.getOrNull() ?: return null
+            val out = ArrayList<String>(arr.length())
+            val seen = HashSet<String>(arr.length())
+            for (i in 0 until arr.length()) {
+                val id = arr.optString(i).trim()
+                if (id.isNotEmpty() && seen.add(id)) out += id
+            }
+            return out
+        }
 
         /** Normalizes a preferred ASR model ID against [ModelCatalog.ASR_MODELS], returning null if blank/unknown. */
         fun normalizePreferredAsrModelId(raw: String?): String? {

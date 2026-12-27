@@ -240,4 +240,64 @@ class SkillsTest {
         assertFalse(open().detail("web")!!.agentEditable)
         rejected { skills.learn("web", "cannot overwrite built-in") }
     }
+
+    @Test fun editableBuiltInModelsGuideRequiresExpectedRevisionAndSyncsOwnerLock() {
+        val dirA = Files.createTempDirectory("skills-a").toFile()
+        val dirB = Files.createTempDirectory("skills-b").toFile()
+        val bundled = mapOf("web" to "Web\n", "models" to "Choosing a model\n\nDefault advice.\n")
+        var clockA = 100L
+        var clockB = 200L
+        val a = Skills(dirA, { bundled }) { ++clockA }
+        val b = Skills(dirB, { bundled }) { ++clockB }
+        try {
+            // Fresh stock models built-in is agent-editable by default and toggleable.
+            val stock = a.detail("models")!!
+            assertEquals(SkillSource.BUILT_IN, stock.source)
+            assertTrue(stock.agentEditable)
+            assertTrue(stock.canToggleAgentEdit)
+            assertFalse(a.detail("web")!!.canToggleAgentEdit)
+            assertTrue(org.json.JSONObject(a.guide("models", privateMemory = false, info = true)).getBoolean("agentEditable"))
+
+            // Agent learn() on editable built-in requires expectedRevision.
+            rejected { a.learn("models", "Updated without revision") }
+            rejected { a.learn("models", "Updated with stale revision", expectedRevision = "stale") }
+            a.learn("models", "Updated by agent", expectedRevision = stock.revision)
+            assertEquals(SkillSource.CUSTOMIZED, a.detail("models")!!.source)
+            assertTrue(a.detail("models")!!.agentEditable)
+
+            // Device B locks models WITHOUT changing text: stays BUILT_IN, agentEditable becomes false.
+            val stockB = b.detail("models")!!
+            b.save("models", "models", stockB.text, stockB.revision, allowAgentUpdate = false)
+            val lockedB = b.detail("models")!!
+            assertEquals(SkillSource.BUILT_IN, lockedB.source)
+            assertFalse(lockedB.agentEditable)
+            rejected { b.learn("models", "blocked", expectedRevision = lockedB.revision) }
+
+            // Sync: device B publishes policy lock; device A reconciles policy BEFORE content.
+            val pushedPolicies = b.reconcilePolicies(emptyMap())
+            assertEquals(false, pushedPolicies["models"]?.allowAgentUpdate)
+            b.sentPolicy("models", pushedPolicies.getValue("models"))
+
+            a.reconcilePolicies(pushedPolicies)
+            assertFalse(a.detail("models")!!.agentEditable)
+            // Device A's offline agent edit must NOT be published over device B's lock!
+            val pushedContentFromA = a.reconcile(emptyMap())
+            assertFalse("models" in pushedContentFromA)
+            assertTrue(a.conflicts().any { it.name == "models" })
+
+            // Owner edits then resets on device B: reset restores stock text while PRESERVING the lock!
+            val lockedRev = b.detail("models")!!.revision
+            b.save("models", "models", "Owner custom text", lockedRev, allowAgentUpdate = false)
+            assertEquals(SkillSource.CUSTOMIZED, b.detail("models")!!.source)
+            b.remove("models", b.detail("models")!!.revision, reset = true)
+            val afterReset = b.detail("models")!!
+            assertEquals(SkillSource.BUILT_IN, afterReset.source)
+            assertEquals("Choosing a model\n\nDefault advice.\n", afterReset.text)
+            assertFalse(afterReset.agentEditable)
+            rejected { b.learn("models", "still locked", expectedRevision = afterReset.revision) }
+        } finally {
+            dirA.deleteRecursively()
+            dirB.deleteRecursively()
+        }
+    }
 }

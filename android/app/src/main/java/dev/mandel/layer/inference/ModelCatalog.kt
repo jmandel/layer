@@ -74,6 +74,59 @@ object CloudModelCatalog {
     }
 
     /**
+     * Fetches the live model list for [account] without mutating [InferenceStore].
+     */
+    suspend fun fetchModels(
+        account: CloudAccount,
+        chatGptAuth: ChatGptAuth,
+    ): Result<List<CloudModelOption>> = when (account.provider) {
+        Provider.OPENROUTER -> OpenRouterEngine.fetchAllModels(account.secret)
+        Provider.OPENAI_API -> OpenAiResponsesEngine.fetchOpenAiApiModels(account.secret)
+        Provider.CHATGPT -> {
+            val token = chatGptAuth.getValidAccessToken().getOrElse { e ->
+                if (e is CancellationException) throw e
+                return Result.failure(e)
+            }
+            OpenAiResponsesEngine.fetchChatGptModels(token)
+        }
+        else -> Result.failure(IllegalArgumentException("Unsupported cloud provider: ${account.provider}"))
+    }
+
+    /**
+     * Refreshes ONLY the cached catalog for [accountId] without changing the account's active
+     * `meta.model`. If `meta.model` was blank and a prior cached fallback was active and still
+     * exists in the refreshed catalog, pins it so the active model never silently shifts.
+     */
+    suspend fun refreshCatalogOnly(
+        store: InferenceStore,
+        chatGptAuth: ChatGptAuth,
+        accountId: String,
+    ): Result<CachedCloudCatalog> {
+        val account = withContext(Dispatchers.IO) { store.getAccount(accountId) }
+            ?: return Result.failure(IllegalStateException("Account '$accountId' is not connected."))
+        val priorCache = withContext(Dispatchers.IO) { store.getCachedCloudCatalog(accountId) }
+        val fetched = fetchModels(account, chatGptAuth)
+        return fetched.map { models ->
+            val nowMs = System.currentTimeMillis()
+            withContext(Dispatchers.IO) {
+                val freshAcc = store.getAccount(accountId)
+                if (freshAcc != null) {
+                    val explicit = freshAcc.meta.optString("model").trim()
+                    if (explicit.isEmpty() && priorCache.models.isNotEmpty()) {
+                        val priorFirst = priorCache.models.first().id
+                        if (models.any { it.id == priorFirst }) {
+                            val updatedMeta = org.json.JSONObject(freshAcc.meta.toString()).put("model", priorFirst)
+                            store.updateAccountMeta(freshAcc.id, updatedMeta)
+                        }
+                    }
+                    store.saveCachedCloudModels(accountId, models, nowMs)
+                }
+            }
+            CachedCloudCatalog(models = models, updatedAtMs = nowMs)
+        }
+    }
+
+    /**
      * Fetches the live model catalog for connected [accountId], saves it in [InferenceStore],
      * and reconciles the account's active `meta.model` if unset or no longer present.
      */
@@ -84,18 +137,7 @@ object CloudModelCatalog {
     ): Result<CloudModelRefreshResult> {
         val account = withContext(Dispatchers.IO) { store.getAccount(accountId) }
             ?: return Result.failure(IllegalStateException("Account '$accountId' is not connected."))
-        val fetched = when (account.provider) {
-            Provider.OPENROUTER -> OpenRouterEngine.fetchAllModels(account.secret)
-            Provider.OPENAI_API -> OpenAiResponsesEngine.fetchOpenAiApiModels(account.secret)
-            Provider.CHATGPT -> {
-                val token = chatGptAuth.getValidAccessToken().getOrElse { e ->
-                    if (e is CancellationException) throw e
-                    return Result.failure(e)
-                }
-                OpenAiResponsesEngine.fetchChatGptModels(token)
-            }
-            else -> return Result.failure(IllegalArgumentException("Unsupported cloud provider: ${account.provider}"))
-        }
+        val fetched = fetchModels(account, chatGptAuth)
         return fetched.map { models ->
             val selected = withContext(Dispatchers.IO) {
                 store.applyLiveCloudModels(accountId, models)
@@ -106,6 +148,116 @@ object CloudModelCatalog {
                 selectedModelId = selected,
             )
         }
+    }
+}
+
+/**
+ * Curated per-provider defaults, projection, and local search for Layer's offered cloud models.
+ */
+object CloudModelOffers {
+    const val MAX_EXPLICIT_OFFERS = 20
+
+    fun defaults(provider: Provider): List<String> = when (provider) {
+        Provider.OPENROUTER -> listOf(
+            "anthropic/claude-sonnet-5.6",
+            "anthropic/claude-opus-5.6",
+            "anthropic/claude-haiku-5.5",
+        )
+        Provider.CHATGPT -> listOf(
+            "gpt-5.4",
+            "gpt-5.4-mini",
+        )
+        Provider.OPENAI_API -> listOf(
+            "gpt-5.4",
+            "gpt-5.4-mini",
+        )
+        else -> emptyList()
+    }
+
+    /**
+     * Projects the active model plus curated/explicit offered alternatives that exist in [catalog].
+     * Never fabricates unknown context window sizes.
+     */
+    fun visibleOffers(
+        provider: Provider,
+        activeModelId: String,
+        explicitOfferIds: List<String>?,
+        catalog: List<CloudModelOption>,
+    ): List<CloudModelOption> {
+        val byId = catalog.associateBy { it.id }
+        val active = byId[activeModelId] ?: CloudModelOption(
+            id = activeModelId,
+            label = CloudModelCatalog.resolveLabel(activeModelId, catalog),
+            vision = true,
+            contextTokens = null,
+        )
+        val ids = explicitOfferIds ?: defaults(provider)
+        val alternatives = ids.asSequence()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() && it != activeModelId }
+            .distinct()
+            .mapNotNull(byId::get)
+            .toList()
+        return listOf(active) + alternatives
+    }
+
+    data class SearchSource(
+        val accountId: String,
+        val provider: Provider,
+        val activeModelId: String,
+        val offeredIds: Set<String>,
+        val catalog: List<CloudModelOption>,
+    )
+
+    fun search(
+        query: String,
+        sources: List<SearchSource>,
+        limit: Int = 20,
+    ): Pair<List<dev.mandel.layer.client.inference.CloudModelSearchMatch>, Boolean> {
+        val q = query.trim().lowercase(java.util.Locale.US)
+        val capped = limit.coerceIn(1, 50)
+        data class Ranked(
+            val rank: Int,
+            val offered: Boolean,
+            val order: Int,
+            val match: dev.mandel.layer.client.inference.CloudModelSearchMatch,
+        )
+        val hits = ArrayList<Ranked>()
+        var seq = 0
+        for (src in sources) {
+            for (opt in src.catalog) {
+                val idLow = opt.id.lowercase(java.util.Locale.US)
+                val labelLow = opt.label.lowercase(java.util.Locale.US)
+                val rank = when {
+                    q.isEmpty() -> if (opt.id == src.activeModelId) 0 else if (opt.id in src.offeredIds) 1 else 2
+                    idLow == q -> 0
+                    labelLow == q -> 1
+                    idLow.startsWith(q) || labelLow.startsWith(q) -> 2
+                    idLow.contains(q) || labelLow.contains(q) -> 3
+                    else -> continue
+                }
+                val isActive = opt.id == src.activeModelId
+                val isOffered = isActive || opt.id in src.offeredIds
+                hits += Ranked(
+                    rank = rank,
+                    offered = isOffered,
+                    order = seq++,
+                    match = dev.mandel.layer.client.inference.CloudModelSearchMatch(
+                        accountId = src.accountId,
+                        provider = src.provider,
+                        modelId = opt.id,
+                        label = opt.label,
+                        vision = opt.vision,
+                        contextTokens = opt.contextTokens?.takeIf { it > 0 },
+                        active = isActive,
+                        offered = isOffered,
+                    ),
+                )
+            }
+        }
+        hits.sortWith(compareBy<Ranked>({ it.rank }, { if (it.offered) 0 else 1 }, { it.order }))
+        val more = hits.size > capped
+        return hits.take(capped).map { it.match } to more
     }
 }
 

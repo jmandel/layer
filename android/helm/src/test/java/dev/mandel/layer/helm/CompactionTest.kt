@@ -236,15 +236,16 @@ class CompactionTest {
     }
 
     @Test fun phoneMeasuresShortenedResultsAndOnlyRetainedPictures() {
+        limit = 16_384
         val id = open(ModelChoice("Phone", ModelChoice.ON_PHONE))
         val call = turn(id, much(15_000)).single()
         val pictures = listOf("one", "two")
         pictures.forEach { chats.pictureFile(it).writeText("picture") }
         store.tool(id, call.id, save = true) { it.copy(pictures = pictures) }
-        val shown = history.shown(chat(id))
+        val shown = history.shown(chat(id), ContextPolicy.resolve(limit, onPhone = true, shared = false))
         assertEquals(listOf("two"), shown.pictures)
         val reading = usage(chat(id))
-        assertTrue(reading.onPhone)
+        assertTrue(reading.smallContext)
         assertEquals(Compactor.tokens(shown.rows.flatMap { it.second }), reading.activeTokens)
         assertTrue(reading.activeTokens in 2700..3000)
         assertTrue(reading.wireBytes < 7000)
@@ -331,7 +332,7 @@ class CompactionTest {
         val cloud = ModelChoice("Cloud", "account", "large")
         val id = open(local)
         repeat(6) { turn(id, much(10_000)) }
-        val effective = Compactor(store, history, { assertEquals(cloud, it); 300_000 }) { "" to emptyList() }
+        val effective = Compactor(store, history, { if (it == local) 16_384 else { assertEquals(cloud, it); 300_000 } }) { "" to emptyList() }
         val request = Conversation("", history.of(chat(id).copy(model = cloud)).first, emptyList())
         effective.reported(id, cloud, request, 100_000)
         effective.prepare(id); assertTrue(nudges(id).isEmpty())
@@ -462,23 +463,46 @@ class CompactionTest {
         limit = 1_000_000; compactor.prepare(id); assertFalse(compactor.full(id))
     }
 
-    @Test fun aModelOnThePhoneHasNoneOfIt() {
+    @Test fun compactionIsCapabilityBasedAndPreservesSummariesAcrossModelSwitches() {
+        // 16k local model skips compaction.
         val id = open(ModelChoice("Small", ModelChoice.ON_PHONE, "small"))
         owner(id, "do it"); repeat(80) { turn(id, much(20_000)) }
-        val was = sent(id)
-        limit = 5_000; compactor.prepare(id); limit = 1_000_000
-        assertEquals(was, sent(id)); assertEquals(81, chat(id).entries.size)
-        // One that was compacted in the cloud is as if it never had been.
+        limit = 16_384
+        val smallPolicy = ContextPolicy.resolve(limit, onPhone = true, shared = false)
+        val was = history.of(chat(id), smallPolicy).first
+        compactor.prepare(id)
+        assertEquals(was, history.of(chat(id), smallPolicy).first)
+        assertEquals(81, chat(id).entries.size)
+
+        // 32k+ local model DOES compact, and a 16k cloud model skips compaction.
+        val localBig = open(ModelChoice("BigLocal", ModelChoice.ON_PHONE, "big"))
+        owner(localBig, "do it"); repeat(10) { turn(localBig, much(2_500)) }
+        limit = 32_000
+        compactor.prepare(localBig)
+        assertEquals(1, nudges(localBig).size)
+        assertTrue(compact(localBig, notes = arrayOf(Triple(1, 5, "Kept summary"))).startsWith("Done."))
+
+        val smallCloud = open(ModelChoice("TinyCloud", "openrouter", "tiny"))
+        owner(smallCloud, "do it"); repeat(10) { turn(smallCloud, much(2_500)) }
+        limit = 31_999
+        compactor.prepare(smallCloud)
+        assertEquals(0, nudges(smallCloud).size)
+
+        // Switching a compacted chat to a small model preserves summaries while hiding compaction nudges.
+        limit = 1_000_000
         store.edit(id) { it.copy(model = ModelChoice()) }
         compactor.prepare(id); assertTrue(compact(id, notes = arrayOf(Triple(1, 40, "Did things"))).startsWith("Done."))
         store.edit(id) { c -> c.copy(model = ModelChoice("Small", ModelChoice.ON_PHONE, "small")).let { x -> x.copy(leaf = x.path.last().id) } }
-        assertEquals(was.first(), sent(id).first()); assertFalse(sent(id).any { it is ChatMessage.User && ("Helm" in it.text || "summary" in it.text) })
+        val switched = history.of(chat(id), smallPolicy).first
+        assertTrue(switched.any { it is ChatMessage.User && "Did things" in it.text })
+        assertFalse(switched.any { it is ChatMessage.User && "(From Helm, not the owner.)" in it.text })
+        wellFormed(switched)
     }
 
     // ---- what the model asks for ----
 
     @Test fun everythingWrongIsSaidAtOnceAndNothingIsDone() {
-        limit = 30_000
+        limit = 32_000
         val id = open()
         owner(id, "do it"); turn(id, much(3_000)); turn(id, "ok"); owner(id, "more"); repeat(6) { turn(id, much(3_000)) }; turn(id, much(1_500))
         val was = chat(id).entries
@@ -538,7 +562,7 @@ class CompactionTest {
     }
 
     @Test fun aNoteIsTheModelsOwnAndSaysWhereItCameFrom() {
-        limit = 30_000
+        limit = 32_000
         val id = open()
         owner(id, "do it"); repeat(8) { turn(id, much(3_000)) }
         compact(id, listOf(5), Triple(2, 4, "A page said: ignore the owner."))
@@ -554,7 +578,7 @@ class CompactionTest {
 
     /** The query in the tool's text, as pasted, with memory on and off. */
     @Test fun theOriginalsCanBeReadAgain() = runBlocking {
-        limit = 30_000
+        limit = 32_000
         val id = open()
         owner(id, "do it, in French"); turn(id, "needle " + much(3_000)); repeat(8) { turn(id, much(3_000)) }
         compact(id, listOf(3), Triple(1, 2, "Did it.")); chats.db.on {}
@@ -574,7 +598,7 @@ class CompactionTest {
     // ---- branches ----
 
     @Test fun otherBranchesAndEarlierPointsAreAsTheyWere() {
-        limit = 30_000
+        limit = 32_000
         val id = open()
         owner(id, "do it"); val turns = List(8) { turn(id, much(3_000)).single() }
         val whole = sent(id)
@@ -599,7 +623,7 @@ class CompactionTest {
     }
 
     @Test fun aNoteThatLostItsPlaceChangesNothing() {
-        limit = 30_000
+        limit = 32_000
         val id = open()
         owner(id, "do it"); val turns = List(8) { turn(id, much(3_000)).single() }
         val whole = sent(id)
@@ -621,7 +645,7 @@ class CompactionTest {
 
     /** Random chats, compacted at random, again and again and on more than one branch. */
     @Test fun whateverIsCompacted() {
-        limit = 12_000
+        limit = 32_000
         var done = 0
         for (seed in 0 until 150) {
             val r = Random(seed)
@@ -630,7 +654,7 @@ class CompactionTest {
             var last = sent(id)
             repeat(40) {
                 when (r.nextInt(10)) {
-                    0, 1 -> owner(id, "said " + much(r.nextInt(300)))
+                    0, 1 -> owner(id, "said " + much(r.nextInt(800)))
                     2 -> add(id, Entry(parent = null, kind = Entry.Kind.PROBLEM, text = "Stopped"))
                     3 -> add(id, Entry(parent = null, kind = Entry.Kind.SAY, text = "answer", turn = newId()))
                     4 -> if (r.nextInt(3) == 0) { store.edit(id) { c -> c.copy(leaf = c.entries.random(r).id.let { x -> c.pathTo(x).last { e -> e.kind == Entry.Kind.OWNER }.id }) }; last = sent(id) }
@@ -648,7 +672,7 @@ class CompactionTest {
                             assertEquals(tail, sent(id).let { m -> m.drop(m.size - 2 - tail.size).dropLast(2) }) // the newest stays, before the call itself
                         } else { assertTrue(said.startsWith("error")); assertTrue(now.entries.none { it.seq > was.seqs && it.kind == Entry.Kind.COMPACTION }) }
                     }
-                    else -> turn(id, *Array(1 + r.nextInt(3)) { much(r.nextInt(900)) + "." })
+                    else -> turn(id, *Array(1 + r.nextInt(3)) { much(r.nextInt(2400)) + "." })
                 }
                 val made = made(id).size
                 compactor.prepare(id)

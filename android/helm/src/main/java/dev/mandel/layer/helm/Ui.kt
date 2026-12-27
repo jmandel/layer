@@ -1762,7 +1762,7 @@ private fun ContextSheet(
             }
             Text(when {
                 usage.sharedRoutine -> "Helm can omit older runs to fit the routine budget."
-                usage.onPhone -> "On this phone, long tool results are shortened to fit."
+                usage.smallContext -> "Long tool results are shortened to fit this model."
                 else -> "Helm can shorten older context while keeping your chat intact."
             }, style = MaterialTheme.typography.bodyMedium, color = scheme.onSurfaceVariant)
             val changes = buildList {

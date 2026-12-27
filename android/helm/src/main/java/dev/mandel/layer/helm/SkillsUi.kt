@@ -275,6 +275,7 @@ private fun SkillEditor(
     val original by rememberSaveable { mutableStateOf(item?.text?.removeSuffix("\n").orEmpty()) }
     val locked by rememberSaveable { mutableStateOf(item?.original != null) }
     val initialEditable by rememberSaveable { mutableStateOf(item?.agentEditable ?: false) }
+    val toggleAllowed by rememberSaveable { mutableStateOf(item?.canToggleAgentEdit ?: true) }
     var fork by rememberSaveable { mutableStateOf(false) }
     var name by rememberSaveable { mutableStateOf(base ?: prefillName) }
     var body by rememberSaveable(stateSaver = TextFieldValue.Saver) { mutableStateOf(TextFieldValue(if (item != null) original else prefillBody)) }
@@ -282,7 +283,7 @@ private fun SkillEditor(
     var discard by rememberSaveable { mutableStateOf(false) }
     val from = base.takeUnless { fork }
     val stale = from != null && revision != item?.revision
-    val canAgentUpdate = !(locked && !fork)
+    val canAgentUpdate = fork || toggleAllowed
     val dirty = body.text != original || name != base.orEmpty() || (canAgentUpdate && allowAgent != initialEditable)
     val problem = Skills.problem(name, body.text, from, names)
     fun leave() { if (!busy) { if (dirty) discard = true else back() } }
