@@ -13,7 +13,7 @@ internal class ProgramBudget(val ms: Long, private val now: () -> Long = { Syste
 
     companion object Key : CoroutineContext.Key<ProgramBudget> {
         fun modelSeconds(args: JSONObject): Int {
-            if (!args.has("seconds")) return 120
+            if (!args.has("seconds") || args.isNull("seconds")) return 120
             val n = args.get("seconds") as? Number ?: error("seconds must be a positive integer")
             require(n.toLong() > 0 && n.toLong().toDouble() == n.toDouble()) { "seconds must be a positive integer" }
             return n.toLong().coerceAtMost(3600).toInt()

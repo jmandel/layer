@@ -624,4 +624,29 @@ class JobStoreTest {
         assertNull(db.trigger(c.id))
         assertTrue(db.history(second.id).isEmpty())
     }
+
+    @Test
+    fun pendingAddProposalsCanBeUpdatedListedAndCancelledById() {
+        val initial = db.propose("chat-1", "add", null, spec(delay), t)
+        assertEquals(initial.plan.id, db.pendingProposal(initial.plan.id)?.plan?.id)
+        assertEquals(1, db.pendingProposals().size)
+
+        // Updating a pending add proposal by id replaces its spec and token in place.
+        val updatedSpec = JobSpec.parse(
+            JSONObject("""{"name":"Corrected","when":$delay,"ask":{"prompt":"Say today"}}"""),
+            source = "chat-1",
+        )
+        val updated = db.propose("chat-1", "add", initial.plan.id, updatedSpec, t)
+        assertEquals(initial.plan.id, updated.plan.id)
+        assertNotEquals(initial.token, updated.token)
+        assertEquals(1, db.pendingProposals().size)
+        assertEquals("Corrected", db.pendingProposal(initial.plan.id)?.plan?.spec?.name)
+
+        // Another chat without allowAnySource cannot cancel it, while the owning chat can.
+        assertNull(db.cancelPendingAdd(initial.plan.id, "other-chat", allowAnySource = false))
+        val cancelled = db.cancelPendingAdd(initial.plan.id, "chat-1", allowAnySource = false)
+        assertEquals(updated.token, cancelled?.token)
+        assertNull(db.pendingProposal(initial.plan.id))
+        assertTrue(db.pendingProposals().isEmpty())
+    }
 }

@@ -555,6 +555,19 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
 
     fun plans() = rows("SELECT $columns FROM jobs ORDER BY due") { plan() }
 
+    fun pendingProposals(): List<Proposal> = proposals()
+
+    fun pendingProposal(id: String): Proposal? = proposals().singleOrNull { it.plan.id == id }
+
+    fun cancelPendingAdd(id: String, source: String, allowAnySource: Boolean = false): Proposal? = transaction {
+        if (get(id) != null) return@transaction null
+        val prop = pendingProposal(id)?.takeIf {
+            it.action == "add" && it.plan.spec.waitHop == 0 && (allowAnySource || it.plan.source == source)
+        } ?: return@transaction null
+        cancel(prop.token)
+        prop
+    }
+
     private fun proposals() =
         rows("SELECT token,action,id,source,spec,revision,expectedWait FROM proposals WHERE stage='Pending'") {
             val existing = get(getString(2))
@@ -744,10 +757,15 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
         allowAnySource: Boolean = false
     ): Proposal = transaction {
         require(spec == null || spec.waitHop == 0) { "Use schedule.wait for a check-in" }
-        val old = id?.let { get(it)?.takeIf { p -> p.spec.waitHop == 0 && (allowAnySource || p.source == source) } ?: error("No such job") }
-        val linksPersonal = spec?.threadMode == ConversationMode.THIS_CHAT || old?.spec?.threadMode == ConversationMode.THIS_CHAT
+        val old = id?.let { get(it)?.takeIf { p -> p.spec.waitHop == 0 && (allowAnySource || p.source == source) } }
+        val pendingAdd = if (old == null && id != null && action == "add") {
+            pendingProposal(id)?.takeIf { it.action == "add" && it.plan.spec.waitHop == 0 && (allowAnySource || it.plan.source == source) }
+        } else null
+        if (id != null && old == null && pendingAdd == null) error("No such job")
+        val target = old ?: pendingAdd?.plan
+        val linksPersonal = spec?.threadMode == ConversationMode.THIS_CHAT || target?.spec?.threadMode == ConversationMode.THIS_CHAT
         if (action in setOf("add", "resume", "runNow")) {
-            require(!linksPersonal || old == null || old.source == source) {
+            require(!linksPersonal || target == null || target.source == source) {
                 "Manage this personal-chat routine from its originating chat"
             }
         }
@@ -763,7 +781,7 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
             if (action == "add") {
                 Plan(
                         id ?: newId(),
-                        old?.source ?: source,
+                        target?.source ?: source,
                         requireNotNull(spec),
                         old?.revision ?: 0,
                         JobState.Paused,

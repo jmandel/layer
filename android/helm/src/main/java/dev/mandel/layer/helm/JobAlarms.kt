@@ -503,12 +503,15 @@ internal class JobAlarms(private val app: Context) {
         }
         val allRoutines = scheduled == null && Tools.Group.MEMORY !in off
         val existing = id?.let { db.get(it)?.takeIf { p -> p.spec.waitHop == 0 && (allRoutines || p.source == source) } }
+        val pendingExisting = if (existing == null && id != null) {
+            db.pendingProposal(id)?.takeIf { prop -> prop.action == "add" && prop.plan.spec.waitHop == 0 && (allRoutines || prop.plan.source == source) }
+        } else null
         raw?.let {
             it.only(
                 "id", "name", "when", "trigger", "bindings", "threadMode", "lateSeconds", "ask", "agent", "js", "model", "memory", "off")
             it.remove("id")
             if (action == "add" && !it.has("threadMode")) {
-                it.put("threadMode", existing?.spec?.threadMode?.name ?: ConversationMode.SHARED.name)
+                it.put("threadMode", (existing ?: pendingExisting?.plan)?.spec?.threadMode?.name ?: ConversationMode.SHARED.name)
             }
             resolveModelField(it)
             if (it.has("js")) it.put("triage", true)
@@ -532,15 +535,35 @@ internal class JobAlarms(private val app: Context) {
                 .put("state", p.state.name)
                 .put("threadMode", p.spec.threadMode.name)
                 .put("next", if (p.active && p.next > 0) localTime(p.next) else null)
-        if (action == "list")
-            return JSONArray(db.plans().filter { it.spec.waitHop == 0 && (allRoutines || it.source == source) }.map(::summary)).toString()
+        fun summaryPending(prop: Proposal) =
+            JSONObject()
+                .put("id", prop.plan.id)
+                .put("name", prop.plan.spec.name)
+                .put("state", "Pending")
+                .put("token", prop.token)
+                .put("threadMode", prop.plan.spec.threadMode.name)
+                .put("next", null)
+        if (action == "list") {
+            val plans = db.plans().filter { it.spec.waitHop == 0 && (allRoutines || it.source == source) }
+            val planIds = plans.mapTo(mutableSetOf()) { it.id }
+            val pendingAdds = db.pendingProposals().filter {
+                it.action == "add" && it.plan.spec.waitHop == 0 && it.plan.id !in planIds && (allRoutines || it.plan.source == source)
+            }
+            return JSONArray(plans.map(::summary) + pendingAdds.map(::summaryPending)).toString()
+        }
         if (action == "get") {
-            val p =
-                db.get(requireNotNull(id))?.takeIf { it.spec.waitHop == 0 && (allRoutines || it.source == source) } ?: error("No such job")
-            val last = db.history(id).firstOrNull()
-            val out = summary(p).put("spec", JSONObject(p.spec.json)).put("last", last?.result?.kind?.name)
-            if (p.spec.recurring) out.put("workspace", RoutineWorkspace.summaryJson(db.workspace(p.id)))
-            return out.toString()
+            val p = existing
+            if (p != null) {
+                val last = db.history(requireNotNull(id)).firstOrNull()
+                val out = summary(p).put("spec", JSONObject(p.spec.json)).put("last", last?.result?.kind?.name)
+                if (p.spec.recurring) out.put("workspace", RoutineWorkspace.summaryJson(db.workspace(p.id)))
+                return out.toString()
+            }
+            val prop = pendingExisting ?: error("No such job")
+            return summaryPending(prop)
+                .put("spec", JSONObject(prop.plan.spec.json))
+                .put("last", JSONObject.NULL)
+                .toString()
         }
         if (action == "workspace") {
             check(scheduled == null) { "Only an interactive chat may access another routine's workspace via schedule.workspace()" }
@@ -579,6 +602,16 @@ internal class JobAlarms(private val app: Context) {
             return result
         }
         require(action == "add" || id != null) { "Job id required" }
+        if (action == "remove" && existing == null) {
+            val removed = db.cancelPendingAdd(requireNotNull(id), source, allRoutines) ?: error("No such job")
+            refresh()
+            return JSONObject()
+                .put("id", removed.plan.id)
+                .put("state", "Removed")
+                .put("threadMode", removed.plan.spec.threadMode.name)
+                .put("recurring", removed.plan.spec.recurring)
+                .toString()
+        }
         val spec = raw?.let { JobSpec.parse(it, off, model, source = source) }
         if (spec?.threadMode == ConversationMode.THIS_CHAT) {
             require(app.agent.chat(source)?.head?.personal == true) { "THIS_CHAT requires an existing personal chat" }
