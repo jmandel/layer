@@ -851,7 +851,7 @@ class Worker(
             if (offline && offlineSince == 0L) offlineSince = at
             val offlineLimit = if (scheduled == null) OFFLINE_MS else 30_000L
             val expired = if (offline) at - offlineSince >= offlineLimit else at - failingSince > FAILING_MS
-            if (f.error.code !in RETRY || expired) throw IllegalStateException(f.error.message)
+            if (!isRetryable(f.error) || expired) throw IllegalStateException(f.error.message)
             // Start the turn over; what arrived of it is dropped.
             store.edit(id, save = false) { c -> c.copy(entries = c.entries.filter { it.turn != t.id }, leaf = before.leaf) }
             store.phase(id, if (offline) "Waiting for a connection" else if (tries <= 1) "Trying again" else "Trying again (attempt $tries)", clock())
@@ -871,6 +871,26 @@ class Worker(
         private val RETRY = setOf(
             InferenceErrorCode.NETWORK, InferenceErrorCode.RATE_LIMITED, InferenceErrorCode.INTERRUPTED, InferenceErrorCode.BUSY,
         )
+        private val TRANSIENT_HTTP = Regex("\\bHTTP\\s+(?:408|429|500|502|503|504|52\\d)\\b", RegexOption.IGNORE_CASE)
+        private val TRANSIENT_PHRASES = listOf(
+            "temporarily unavailable",
+            "service unavailable",
+            "overloaded",
+            "try again later",
+            "try again shortly",
+            "bad gateway",
+            "gateway timeout",
+            "empty response",
+            "couldn't reach",
+        )
+
+        internal fun isRetryable(error: InferenceError): Boolean {
+            if (error.code in RETRY) return true
+            if (error.code != InferenceErrorCode.PROVIDER_ERROR) return false
+            val lower = error.message.lowercase()
+            if ("grown too long" in lower) return false
+            return TRANSIENT_HTTP.containsMatchIn(error.message) || TRANSIENT_PHRASES.any { it in lower }
+        }
     }
 }
 

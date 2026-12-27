@@ -462,6 +462,26 @@ class WorkerTest {
         assertEquals(listOf("start", "now"), h.told)
     }
 
+    @Test fun transientProviderErrorsRetryWhilePermanentProviderErrorsFailFast() = test {
+        assertTrue(Worker.isRetryable(InferenceError(InferenceErrorCode.PROVIDER_ERROR, "OpenAI returned HTTP 503. The ChatGPT user is temporarily unavailable. Please try again later.")))
+        assertTrue(Worker.isRetryable(InferenceError(InferenceErrorCode.PROVIDER_ERROR, "OpenAI returned HTTP 502. Bad gateway")))
+        assertTrue(Worker.isRetryable(InferenceError(InferenceErrorCode.PROVIDER_ERROR, "Empty response from OpenAI.")))
+        assertFalse(Worker.isRetryable(InferenceError(InferenceErrorCode.PROVIDER_ERROR, "OpenAI returned HTTP 400. Invalid schema")))
+        assertFalse(Worker.isRetryable(InferenceError(InferenceErrorCode.PROVIDER_ERROR, "broken")))
+        assertFalse(Worker.isRetryable(InferenceError(InferenceErrorCode.PROVIDER_ERROR, "This chat seems to have grown too long. OpenAI returned HTTP 503.")))
+
+        val h = Helm()
+        h.model = {
+            if (it == 1) flow {
+                emit(InferenceEvent.Failed(InferenceError(InferenceErrorCode.PROVIDER_ERROR, "OpenAI returned HTTP 503. The ChatGPT user is temporarily unavailable. Please try again later.")))
+            } else says("recovered")
+        }
+        h.say("start")
+        withTimeout(5_000) { h.over() }
+        assertEquals(2, h.asked.size)
+        assertEquals("recovered", h.chat.path.last().text)
+    }
+
     // ---- what goes back to the draft ----
 
     @Test fun stoppingPutsThemUnderTheDraftWithTheirFiles() = test {
