@@ -86,4 +86,25 @@ class RoutinePresentationTest {
         assertEquals("Shared chat", routineThreadLabel(shared))
         assertEquals("New chat per run", routineThreadLabel(perRun))
     }
+
+    @Test
+    fun extractTriggerFindingsFormatsStructuredPayloadsAndUntruncatedSummary() {
+        val longOutcome = "Status updated across checkpoints: " + "verified ".repeat(30)
+        val events = listOf(
+            TriggerEvent(1, 1000L, "System", "Triggered", """{"scheduled":1000}""", "r1"),
+            TriggerEvent(2, 2000L, "Agent", "Update", """{"finding":"Checked portal","etaMinutes":12}""", "r1"),
+            TriggerEvent(3, 3000L, "Agent", "Resolved", JSONObject().put("outcome", longOutcome).put("pickup_time", "12:45 PM").toString(), "r1"),
+        )
+        val findings = extractTriggerFindings(events)
+        assertEquals(2, findings.size)
+        assertEquals("Checked portal", findings[0].headline)
+        assertEquals(listOf("Eta minutes" to "12"), findings[0].fields)
+        assertEquals(longOutcome.trim(), findings[1].headline)
+        assertEquals(listOf("Pickup time" to "12:45 PM"), findings[1].fields)
+
+        val occ = Occurrence("o1", "job-1", 1, "s1", 1000L, 3000L, TriggerState.Resolved, "c1", 3, "Watch", summary = longOutcome.take(180))
+        assertEquals(longOutcome.trim(), triggerFullSummary(occ, events))
+        assertEquals("Pickup time", humanizeFieldKey("pickup_time"))
+        assertEquals("Estimated dropoff", humanizeFieldKey("estimatedDropoff"))
+    }
 }

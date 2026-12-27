@@ -603,8 +603,22 @@ internal fun Scheduled(
     val wsRevision by jobs.workspaceRevision.collectAsState()
     if (selected.startsWith("trigger/")) {
         val id = selected.substringAfter('/').substringBefore('/')
-        val back = { navigate(selected.substringAfter(id).removePrefix("/")) }
-        key(id) { TriggerDetail(list, id, gutter, modifier, back, openChat) }
+        val backTarget = selected.substringAfter(id).removePrefix("/")
+        val back = { navigate(backTarget) }
+        key(id) {
+            TriggerDetail(
+                list = list,
+                id = id,
+                gutter = gutter,
+                modifier = modifier,
+                back = back,
+                openChat = openChat,
+                openRoutine = if (backTarget.isEmpty()) { jobId -> navigate(jobId) } else null,
+                openTrigger = { tid ->
+                    navigate(if (backTarget.isNotEmpty()) "trigger/$tid/$backTarget" else "trigger/$tid")
+                },
+            )
+        }
         return
     }
     val access by jobs.access.collectAsState()
@@ -783,7 +797,7 @@ internal fun Scheduled(
                         onResetWorkspace = { resettingWorkspace = true },
                     )
                     if (triggers.isNotEmpty()) {
-                        item("triggers-header") { SectionHeader("Triggers", triggers.size.toString(), topPad = 24.dp) }
+                        item("triggers-header") { SectionHeader("Results", triggers.size.toString(), topPad = 24.dp) }
                         items(triggers, key = { "trigger:${it.id}" }) { t ->
                             TriggerRow(t, showName = false) { navigate("$it/${p.id}") }
                         }
@@ -918,7 +932,47 @@ private fun TriggerRow(t: Occurrence, showName: Boolean, open: (String) -> Unit)
         TriggerState.Failed -> scheme.error
         TriggerState.NeedsOwner, TriggerState.Unresolved -> scheme.primary
         TriggerState.Working, TriggerState.Triaging -> scheme.tertiary
-        else -> scheme.onSurface
+        else -> scheme.onSurfaceVariant
+    }
+    if (!showName) {
+        val primary = t.summary.ifBlank { stateText }
+        val muted = t.state == TriggerState.Resolved && t.quiet
+        val meta = buildList {
+            if (t.state != TriggerState.Resolved) add(stateText)
+            t.phase?.let { add(it) }
+        }.joinToString(" · ")
+        Column(
+            Modifier.fillMaxWidth().clickable { open("trigger/${t.id}") }.heightIn(min = 48.dp).padding(vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text(
+                    primary,
+                    Modifier.weight(1f).alignByBaseline(),
+                    style = MaterialTheme.typography.bodyMedium.tabular,
+                    color = if (muted) scheme.onSurfaceVariant else scheme.onSurface,
+                    maxLines = 3,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    timeText,
+                    Modifier.alignByBaseline(),
+                    style = MaterialTheme.typography.labelSmall.tabular,
+                    color = scheme.onSurfaceVariant.copy(alpha = 0.72f),
+                    maxLines = 1,
+                )
+            }
+            if (meta.isNotBlank()) {
+                Text(
+                    meta,
+                    style = MaterialTheme.typography.labelSmall.tabular,
+                    color = stateColor,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+        return
     }
     Column(
         Modifier.fillMaxWidth().clickable { open("trigger/${t.id}") }.heightIn(min = 56.dp).padding(vertical = 10.dp),
@@ -926,10 +980,10 @@ private fun TriggerRow(t: Occurrence, showName: Boolean, open: (String) -> Unit)
     ) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             Text(
-                if (showName) t.name else stateText,
+                t.name,
                 Modifier.weight(1f).alignByBaseline(),
                 style = MaterialTheme.typography.bodyLarge.tabular,
-                color = if (showName) scheme.onSurface else stateColor,
+                color = scheme.onSurface,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -941,7 +995,7 @@ private fun TriggerRow(t: Occurrence, showName: Boolean, open: (String) -> Unit)
                 maxLines = 1,
             )
         }
-        val body = if (showName) listOf(stateText, t.summary).filter(String::isNotBlank).joinToString(" · ") else t.summary
+        val body = listOf(if (t.state == TriggerState.Resolved) "" else stateText, t.summary).filter(String::isNotBlank).joinToString(" · ")
         if (body.isNotBlank()) {
             Text(
                 body,
@@ -955,7 +1009,16 @@ private fun TriggerRow(t: Occurrence, showName: Boolean, open: (String) -> Unit)
 }
 
 @Composable
-private fun TriggerDetail(list: JobList, id: String, gutter: Dp, modifier: Modifier, back: () -> Unit, openChat: (String) -> Unit) {
+private fun TriggerDetail(
+    list: JobList,
+    id: String,
+    gutter: Dp,
+    modifier: Modifier,
+    back: () -> Unit,
+    openChat: (String) -> Unit,
+    openRoutine: ((String) -> Unit)? = null,
+    openTrigger: (String) -> Unit = {},
+) {
     val ctx = LocalContext.current
     val jobs = ctx.jobs
     val is24Hour = DateFormat.is24HourFormat(ctx)
@@ -965,7 +1028,20 @@ private fun TriggerDetail(list: JobList, id: String, gutter: Dp, modifier: Modif
         produceState(emptyList<TriggerEvent>(), t?.version) {
             value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { jobs.timeline(id) }
         }
-    var timelineOpen by rememberSaveable(id) { mutableStateOf(false) }
+    val runRecord by
+        produceState<Record?>(null, t?.id, t?.job, t?.version) {
+            value = t?.let { occ ->
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    jobs.history(occ.job).firstOrNull { it.id == occ.id }
+                }
+            }
+        }
+    val findings = remember(events) { extractTriggerFindings(events) }
+    val fullSummary = remember(t, events) { t?.let { triggerFullSummary(it, events) }.orEmpty() }
+    val siblingResults = remember(list.triggers, t?.job, t?.id) {
+        if (t == null) emptyList() else list.triggers.filter { it.job == t.job && it.id != t.id }.take(10)
+    }
+    var technicalOpen by rememberSaveable(id) { mutableStateOf(false) }
     var closing by remember(t?.version) { mutableStateOf<kotlinx.coroutines.Job?>(null) }
     var pendingLabel by remember { mutableStateOf("") }
     fun close(current: Occurrence, disposition: TriggerState) {
@@ -992,7 +1068,7 @@ private fun TriggerDetail(list: JobList, id: String, gutter: Dp, modifier: Modif
         modifier.navigationBarsPadding(),
         header = {
             LayerTopBar(
-                t?.name ?: "Trigger",
+                t?.name ?: "Result",
                 gutter,
                 height = 56.dp,
                 leadingIcon = LayerIcons.Back,
@@ -1001,14 +1077,22 @@ private fun TriggerDetail(list: JobList, id: String, gutter: Dp, modifier: Modif
         }) { top ->
             LazyColumn(Modifier.fillMaxWidth(), state, contentPadding = PaddingValues(gutter, top + 8.dp, gutter, 24.dp)) {
                 if (t == null) {
-                    if (list.loaded) item { Detail("Trigger no longer available") }
+                    if (list.loaded) item { Detail("Result no longer available") }
                     return@LazyColumn
                 }
-                item {
+                val hasPlan = list.plans.any { it.id == t.job }
+                val extraRecordText = runRecord?.result?.text?.trim()
+                    ?.takeIf { it.isNotBlank() && it != fullSummary && it != t.summary }
+                item("summary") {
                     HelmCard {
                         StatusBadge(triggerStateLabel(t.state))
                         t.phase?.let { Detail("Phase · $it") }
-                        if (t.summary.isNotBlank()) Text(t.summary, style = MaterialTheme.typography.bodyLarge)
+                        if (fullSummary.isNotBlank()) {
+                            SelectionContainer { Text(fullSummary, style = MaterialTheme.typography.bodyLarge) }
+                        }
+                        if (extraRecordText != null) {
+                            SelectionContainer { Detail(extraRecordText) }
+                        }
                         Detail(formatHumanTime(t.updated, is24Hour = is24Hour))
                     }
                     FlowRow(Modifier.padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1026,6 +1110,9 @@ private fun TriggerDetail(list: JobList, id: String, gutter: Dp, modifier: Modif
                             val canReply = list.plans.any { it.canContinue(t) }
                             if (canReply && !composing) FilledTonalButton({ t.chat?.let(openChat) ?: run { composing = true } }) { Text("Reply in chat") }
                             else if (!canReply) t.chat?.let { OutlinedButton({ openChat(it) }) { Text("Open chat") } }
+                            if (openRoutine != null && hasPlan) {
+                                OutlinedButton({ openRoutine(t.job) }) { Text("Open routine") }
+                            }
                             if (!t.state.closed) {
                                 OutlinedButton({ close(t, TriggerState.Resolved) }) { Text("Resolve") }
                                 TextButton({ close(t, TriggerState.Dismissed) }) { Text("Dismiss") }
@@ -1044,43 +1131,63 @@ private fun TriggerDetail(list: JobList, id: String, gutter: Dp, modifier: Modif
                             TextButton({ composing = false; reply = "" }) { Text("Cancel") }
                         }
                     }
-                    if (events.isNotEmpty()) {
+                }
+                val showFindings = findings.size > 1 || findings.any { it.fields.isNotEmpty() }
+                if (showFindings) {
+                    item("findings-header") { SectionHeader("Findings", findings.size.toString(), topPad = 20.dp) }
+                    items(findings, key = { "finding:${it.seq}" }) { f ->
+                        Column(Modifier.fillMaxWidth().padding(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                Text(
+                                    f.headline.ifBlank { triggerEventLabel(f.kind) },
+                                    Modifier.weight(1f).alignByBaseline(),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                )
+                                Text(
+                                    formatHumanTime(f.at, is24Hour = is24Hour),
+                                    Modifier.alignByBaseline(),
+                                    style = MaterialTheme.typography.labelSmall.tabular,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
+                                )
+                            }
+                            f.fields.forEach { (label, value) ->
+                                SelectionContainer { Detail("$label · $value") }
+                            }
+                        }
+                    }
+                }
+                if (siblingResults.isNotEmpty()) {
+                    item("other-results-header") { SectionHeader("Recent results", siblingResults.size.toString(), topPad = 20.dp) }
+                    items(siblingResults, key = { "sibling:${it.id}" }) { other ->
+                        TriggerRow(other, showName = false) { openTrigger(other.id) }
+                    }
+                }
+                if (events.isNotEmpty()) {
+                    item("technical-toggle") {
                         DisclosureRow(
-                            title = "Timeline",
-                            expanded = timelineOpen,
-                            onToggle = { timelineOpen = !timelineOpen },
+                            title = "Technical details",
+                            expanded = technicalOpen,
+                            onToggle = { technicalOpen = !technicalOpen },
                             modifier = Modifier.padding(top = 16.dp),
                             summary = pluralize(events.size, "event"),
                         )
                     }
                 }
-                if (timelineOpen) {
-                    items(events, key = { it.seq }) { e ->
+                if (technicalOpen) {
+                    items(events, key = { "event:${it.seq}" }) { e ->
                         Column(Modifier.padding(vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             Text(
                                 formatDiagnosticTime(e.at, is24Hour = is24Hour) + " · " + e.actor + " · " + triggerEventLabel(e.kind),
                                 style = MaterialTheme.typography.bodyMedium.tabular,
                             )
-                            e.summary.takeIf { it.isNotEmpty() }?.let { Detail(it) }
+                            e.data?.let { raw ->
+                                SelectionContainer {
+                                    Text(raw, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                            }
                         }
                     }
                 }
-                item { TriggerData("Trigger data", events.take(1)) }
-                item { TriggerData("Raw findings", events.drop(1)) }
-            }
-        }
-}
-
-@Composable
-private fun TriggerData(title: String, events: List<TriggerEvent>) {
-    var expanded by rememberSaveable(title) { mutableStateOf(false) }
-    if (events.none { it.data != null }) return
-    DisclosureRow(title = title, expanded = expanded, onToggle = { expanded = !expanded })
-    if (expanded)
-        events.forEach { event ->
-            event.data?.let {
-                Detail(triggerEventLabel(event.kind))
-                SelectionContainer { Text(it, style = MaterialTheme.typography.bodySmall) }
             }
         }
 }

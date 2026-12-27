@@ -1317,6 +1317,7 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
         val state: TriggerState? = null,
         val finishRoutine: Boolean = false,
         val requestedPhase: String? = null,
+        val summary: String = "",
     )
 
     private fun finishTrigger(run: String, result: Outcome): TriggerFinish {
@@ -1329,13 +1330,14 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
                     WHERE triggerId=? AND (runId=? OR actor='Owner') ORDER BY seq DESC LIMIT 1""", id, run
             ) { Triple(getString(0), getInt(1) != 0, getString(2)) }.single()
             return if (actor == "Owner" || t.state == TriggerState.Unresolved) {
-                TriggerFinish(Outcome(ResultKind.Stopped, "Stopped by owner"), t.state, finishRoutine = false)
+                TriggerFinish(Outcome(ResultKind.Stopped, "Stopped by owner"), t.state, finishRoutine = false, summary = t.summary)
             } else {
                 TriggerFinish(
                     outcome = result.copy(kind = ResultKind.Success),
                     state = t.state,
                     finishRoutine = finishRoutine && t.state == TriggerState.Resolved,
                     requestedPhase = requestedPhase,
+                    summary = t.summary,
                 )
             }
         }
@@ -1347,7 +1349,7 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
             }
         val reason = if (result.kind == ResultKind.Success) "Finished without a disposition" else result.text.take(500)
         append(t, next, "System", run, JSONObject().put("reason", reason).toString())
-        return TriggerFinish(result, next, finishRoutine = false)
+        return TriggerFinish(result, next, finishRoutine = false, summary = reason)
     }
 
     private fun trim(id: String) {
@@ -1376,11 +1378,14 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
             (finish.state == TriggerState.Resolved ||
                 (finish.state == null && finish.outcome.chat == null && finish.outcome.text.isBlank()))
         val outcome = finish.outcome.copy(quiet = quiet)
+        val recordedOutput = outcome.text
+            .ifBlank { outcome.notice?.replace("\n", " — ")?.trim().orEmpty() }
+            .ifBlank { finish.summary }
         db.execSQL(
             "UPDATE runs SET kind=?,output=?,chat=coalesce(?,chat),ended=?,quiet=? WHERE id=?",
             arrayOf<Any?>(
                 outcome.kind.name,
-                outcome.text.take(14_000),
+                recordedOutput.take(14_000),
                 outcome.chat,
                 now(),
                 if (quiet) 1 else 0,

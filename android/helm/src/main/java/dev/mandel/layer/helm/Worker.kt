@@ -529,13 +529,24 @@ class Worker(
         keep(id)
         if (spec == null) began()
         // Even one stopped at once has to run its ending.
+        val beforeLeaf = if (spec != null) store.chat(id)?.leaf else null
         b.job = scope.launch(start = CoroutineStart.ATOMIC) {
             try {
                 currentCoroutineContext().ensureActive()
                 val work = runCatching { doing() }
                 if (work.exceptionOrNull() !is CancellationException) store.finishWork(id)
                 work.getOrThrow()
-                if (spec != null) b.outcome = Outcome(ResultKind.Success, store.chat(id)?.summary.orEmpty())
+                if (spec != null) {
+                    val path = store.chat(id)?.path.orEmpty()
+                    val start = beforeLeaf?.let { leaf ->
+                        val idx = path.indexOfLast { it.id == leaf }
+                        if (idx >= 0) idx + 1 else 0
+                    } ?: 0
+                    val added = if (start in 0..path.size) path.subList(start, path.size) else path
+                    val said = plain(added.lastOrNull { it.kind == Entry.Kind.SAY || it.kind == Entry.Kind.PROBLEM }?.text.orEmpty())
+                        .lineSequence().firstOrNull().orEmpty()
+                    b.outcome = Outcome(ResultKind.Success, said)
+                }
             } catch (e: CancellationException) {
                 b.outcome = Outcome(ResultKind.Stopped, STOPPED)
                 withContext(NonCancellable) { over(id, b, STOPPED) }

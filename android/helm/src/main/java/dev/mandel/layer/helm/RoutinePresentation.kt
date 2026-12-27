@@ -80,3 +80,73 @@ internal fun PhaseTransition.description() = when {
     from != to -> "$from → $to"
     else -> "$to · $cause"
 }
+
+internal data class TriggerFinding(
+    val seq: Int,
+    val at: Long,
+    val kind: String,
+    val headline: String,
+    val fields: List<Pair<String, String>> = emptyList(),
+)
+
+private val FINDING_PRIMARY_KEYS = listOf("outcome", "finding", "question", "reason", "status", "summary", "message")
+private val FINDING_KINDS = setOf("Update", "Resolved", "NeedsOwner", "Failed", "Unresolved")
+private val CAMEL_BOUNDARY = Regex("([a-z0-9])([A-Z])")
+
+internal fun humanizeFieldKey(key: String): String {
+    val spaced = key.replace('_', ' ').replace('-', ' ').replace(CAMEL_BOUNDARY, "$1 $2").trim().lowercase()
+    return spaced.replaceFirstChar { if (it.isLowerCase()) it.titlecase() else it.toString() }
+}
+
+private fun formatFieldValue(v: Any?): String = when (v) {
+    null, org.json.JSONObject.NULL -> ""
+    is org.json.JSONArray -> List(v.length()) { formatFieldValue(v.opt(it)) }.filter { it.isNotBlank() }.joinToString(", ")
+    is org.json.JSONObject -> {
+        val parts = mutableListOf<String>()
+        val it = v.keys()
+        while (it.hasNext()) {
+            val k = it.next()
+            val formatted = formatFieldValue(v.opt(k))
+            if (formatted.isNotBlank()) parts += "${humanizeFieldKey(k)}: $formatted"
+        }
+        parts.joinToString(" · ")
+    }
+    else -> v.toString().trim()
+}
+
+/** Extracts clean, human-readable findings/results from a trigger's event stream (no raw JSON dumps). */
+internal fun extractTriggerFindings(events: List<TriggerEvent>): List<TriggerFinding> {
+    val out = mutableListOf<TriggerFinding>()
+    for (e in events) {
+        if (e.seq == 1 || e.kind !in FINDING_KINDS) continue
+        val raw = e.data?.trim().orEmpty()
+        if (raw.isEmpty()) continue
+        val obj = runCatching { org.json.JSONObject(raw) }.getOrNull()
+        if (obj == null) {
+            out += TriggerFinding(e.seq, e.at, e.kind, raw)
+            continue
+        }
+        val primaryKey = FINDING_PRIMARY_KEYS.firstOrNull { key ->
+            (obj.opt(key) as? String)?.isNotBlank() == true
+        }
+        val headline = primaryKey?.let { obj.optString(it).trim() }.orEmpty()
+        val fields = mutableListOf<Pair<String, String>>()
+        val keys = obj.keys()
+        while (keys.hasNext()) {
+            val k = keys.next()
+            if (k == primaryKey) continue
+            val value = formatFieldValue(obj.opt(k))
+            if (value.isNotBlank()) fields += humanizeFieldKey(k) to value
+        }
+        if (headline.isNotBlank() || fields.isNotEmpty()) {
+            out += TriggerFinding(e.seq, e.at, e.kind, headline, fields)
+        }
+    }
+    return out
+}
+
+/** Full untruncated primary outcome text for a trigger, falling back to its stored summary. */
+internal fun triggerFullSummary(t: Occurrence, events: List<TriggerEvent>): String {
+    val last = extractTriggerFindings(events).lastOrNull { it.headline.isNotBlank() }
+    return last?.headline?.takeIf { it.isNotBlank() } ?: t.summary
+}
