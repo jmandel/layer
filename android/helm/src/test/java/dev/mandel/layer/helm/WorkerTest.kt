@@ -371,13 +371,15 @@ class WorkerTest {
             val h = Helm()
             val d = Device(h)
             if (match) d.text = "Complete"
+            var rolledBack = false
             h.tool = {
                 val state = org.json.JSONObject(d.manager.start(C, d.server, d.options)).getString("state")
-                d.manager.finishProgram(C, match)
+                rolledBack = d.manager.finishProgram(C, match)
                 state
             }
             h.say("wait")
             h.over()
+            assertEquals(!match, rolledBack)
             assertEquals(if (match) "Matched" else "Armed", h.results.single())
             assertTrue(d.manager.watches.value.isEmpty())
             assertEquals(2, h.asked.size)

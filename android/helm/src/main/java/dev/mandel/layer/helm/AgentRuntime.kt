@@ -201,13 +201,31 @@ internal class AgentRuntime(private val store: Store, private val worker: Worker
         })
     }
 
+    private fun capBody(text: String): String {
+        val bytes = text.toByteArray()
+        if (bytes.size <= AgentPolicy.MAX_BYTES) return text
+        var end = text.length
+        while (end > 0 && text.substring(0, end).toByteArray().size > AgentPolicy.MAX_BYTES - 6) end--
+        return text.substring(0, end) + "…"
+    }
+
     fun complete(id: String, text: String) {
         if (text.isBlank()) return
-        val bytes = text.toByteArray()
-        val reply = if (bytes.size <= AgentPolicy.MAX_BYTES) text else
-            String(bytes, 0, AgentPolicy.MAX_BYTES - 6, Charsets.UTF_8) + "…"
+        val reply = capBody(text)
         if (store.chat(id)?.agent?.kind == AgentKind.SWARM) postBoard(id, reply)
         else sendDirect(id, "parent", reply)
+    }
+
+    fun fail(id: String, why: String) = synchronized(worker.lock) {
+        val link = store.chat(id)?.agent ?: return@synchronized
+        val current = swarm.groupSummary(link.rootId).value.members.singleOrNull { it.chatId == id } ?: return@synchronized
+        if (current.state == MemberState.Killed) return@synchronized
+        val reason = why.trim().ifEmpty { "Unknown error" }.take(1024)
+        if (link.kind == AgentKind.SWARM) {
+            postBoard(id, capBody("@parent [Worker @${link.name} failed] $reason — inspect with swarm.inspect(\"${link.name}\"), switch model with swarm.model(...), or re-trigger via @${link.name}."))
+        } else {
+            sendDirect(id, "parent", capBody("[Agent @${link.name} failed] $reason — inspect with agents.inspect(\"${link.name}\"), retry with agents.send(...), or stop it."))
+        }
     }
 
     fun list(rootId: String): List<AgentMember> = swarm.groupSummary(root(rootId).id).value.members

@@ -196,6 +196,26 @@ class SwarmBoardTest : World {
         assertEquals(4, agents.swarmModel(root, "all", ModelChoice()).size)
     }
 
+    @Test fun failedSwarmWorkerPostsActionableErrorAndWakesCoordinator() = runBlocking {
+        val woke = CompletableDeferred<Unit>()
+        onAsk = { id ->
+            if (id == root) woke.complete(Unit)
+            else error("Provider returned HTTP 503")
+        }
+        val id = agents.swarmSpawn(root, SwarmSpec("astra", "draft couplets")).single().chatId
+        worker.join(id)
+        withTimeout(5000) { woke.await() }
+        worker.join(root)
+        assertEquals(MemberState.Stopped, member(id).state)
+        val alert = swarm.readBoard(root).last()
+        assertEquals("astra", alert.sender)
+        assertTrue(alert.body.contains("@parent [Worker @astra failed]"))
+        assertTrue(alert.body.contains("Provider returned HTTP 503"))
+        assertTrue(alert.body.contains("swarm.inspect(\"astra\")"))
+        assertTrue(alert.body.contains("swarm.model(...)"))
+        assertEquals(alert.body, store.chat(root)!!.path.last { it.kind == Entry.Kind.MESSAGE }.text)
+    }
+
     @Test fun preludeRoundTrip() = runBlocking {
         val ops = mutableListOf<Pair<String, JSONObject>>()
         val js = JsSession({ File("src/main/assets/prelude.js").readText() }) { op, args ->

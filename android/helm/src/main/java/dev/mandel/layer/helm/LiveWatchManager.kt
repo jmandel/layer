@@ -256,11 +256,15 @@ internal class LiveWatchManager(
 
     fun provisional(id: String) = synchronized(lock) { active?.let { it.id == id && it.provisional } == true }
 
-    fun finishProgram(id: String, success: Boolean) = synchronized(lock) {
-        val w = active?.takeIf { it.id == id && it.provisional } ?: return@synchronized
+    fun finishProgram(id: String, success: Boolean): Boolean = synchronized(lock) {
+        val w = active?.takeIf { it.id == id && it.provisional } ?: return@synchronized false
         if (success && store.run(id)?.runToken == w.runToken) {
             w.provisional = false
-        } else stop(id, w.token)
+            false
+        } else {
+            stop(id, w.token)
+            true
+        }
     }
 
     private class ScreenUnavailable(cause: Exception) : Exception("Screen unavailable", cause)

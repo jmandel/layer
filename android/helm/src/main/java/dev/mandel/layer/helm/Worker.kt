@@ -639,6 +639,9 @@ class Worker(
             store.end(id)
             unread.hold(id, emptyList())
             b.child?.let { agents.resumeQueued(it.rootId) }
+            if (b.child != null && !b.stopped && b.outcome?.kind == ResultKind.Failed) {
+                runCatching { agents.fail(id, b.outcome?.text.orEmpty()) }
+            }
         }
         if (b.scheduled == null && b.child == null) ended(id)
     }

@@ -34,6 +34,7 @@ class AgentRuntimeTest : World {
     private val release = CompletableDeferred<Unit>()
     private val coordinator = CompletableDeferred<Unit>()
     private val asks = CopyOnWriteArrayList<String>()
+    private var childFailure: String? = null
 
     init {
         worker.attachScreen = { attached.add(it.chatId); it }
@@ -48,6 +49,7 @@ class AgentRuntimeTest : World {
         if (id == root) coordinator.complete(Unit) else {
             requested.complete(Unit)
             release.await()
+            childFailure?.let { error(it) }
         }
         emit(InferenceEvent.Delta(if (id == root) "received" else "answer"))
         emit(InferenceEvent.Completed(Usage()))
@@ -168,6 +170,25 @@ class AgentRuntimeTest : World {
         val tools = List(caps.length()) { caps.getString(it) }
         assertEquals(listOf("agents.send"), tools.filter { it.startsWith("agents.") })
         assertTrue("db" in tools && "http" in tools && "ui" !in tools)
+    }
+
+    @Test fun failedDirectChildWakesCoordinatorWithActionableError() = runBlocking {
+        withTimeout(10000) {
+            childFailure = "Reached the child turn limit"
+            val id = agents.spawnDirect(root, DirectSpec("reader", "read")).chatId
+            requested.await()
+            release.complete(Unit)
+            coordinator.await()
+            worker.join(id)
+            worker.join(root)
+            assertEquals(MemberState.Stopped, agents.list(root).single().state)
+            val reply = store.chat(root)!!.path.single { it.kind == Entry.Kind.MESSAGE }
+            assertEquals("reader", reply.sender)
+            assertTrue(reply.text.contains("[Agent @reader failed]"))
+            assertTrue(reply.text.contains("Reached the child turn limit"))
+            assertTrue(reply.text.contains("agents.inspect(\"reader\")"))
+            assertTrue(store.chat(id)!!.path.any { it.kind == Entry.Kind.PROBLEM && it.text == "Reached the child turn limit" })
+        }
     }
 
     @Test fun preludeRoundTrip() = runBlocking {

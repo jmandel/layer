@@ -1791,7 +1791,7 @@ class Agent(private val app: Context) {
                 } ?: "")
         }, nap = {
             check(worker.child(id) == null) { "sleep is unavailable to child agents" }
-            check(!watches.provisional(id)) { "End the program after arming a Live Watch" }
+            check(!watches.provisional(id)) { "End the program after arming a Live Watch (making another call aborts the program and rolls back the watch; call live.watch(...) last)" }
             desks[id]?.clearObservation()
             awaitRunHelm(id)
             worker.nap(id, it)
@@ -1820,12 +1820,13 @@ class Agent(private val app: Context) {
         desk.clearObservation()
         desk.trialShown = null
         awaitRunHelm(id)
+        var watchRolledBack = false
         val ran = try {
             desk.session.model(a) { printed ->
                 if (!isTrial) store.tool(id, e.id) { it.copy(output = printed.takeLast(LIVE_TAIL)) }
             }.also {
                 currentCoroutineContext().ensureActive()
-                watches.finishProgram(id, !desk.session.failed)
+                watchRolledBack = watches.finishProgram(id, !desk.session.failed)
             }
         } catch (e: Throwable) {
             watches.finishProgram(id, false)
@@ -1833,7 +1834,10 @@ class Agent(private val app: Context) {
         }
         awaitRunHelm(id)
         if (!isTrial) desk.session.whole()?.let { store.printed(id, e.id, it) }
-        val said = if (desk.session.halted) (Told.halted(desk.session.did) + "\n" + ran).trim() else ran
+        val base = if (desk.session.halted) (Told.halted(desk.session.did) + "\n" + ran).trim() else ran
+        val said = if (watchRolledBack) {
+            ("error: Live Watch NOT armed — rolled back because this program failed. Re-arm live.watch(...) as the final call in a new program.\n" + base).trim()
+        } else base
         val screen = runState(id)?.screen?.takeIf { desk.usedScreen && server != null } ?: return said.ifEmpty { "(It printed nothing.)" }
         return withRunHelm(id) { reportScreen(id, e, desk, said, screen, server!!) }
     }
@@ -1891,7 +1895,7 @@ class Agent(private val app: Context) {
 
     /** One call from a chat's program (assets/prelude.js). */
     private suspend fun call(id: String, server: IHelmServer?, what: String, a: JSONObject): String {
-        check(!watches.provisional(id)) { "End the program after arming a Live Watch" }
+        check(!watches.provisional(id)) { "End the program after arming a Live Watch (making another call aborts the program and rolls back the watch; call live.watch(...) last)" }
         worker.child(id)?.let { AgentPolicy.checkChild(what, disabled(id), it.kind) }
         if (what.startsWith("agent") || what.startsWith("swarm") || what.startsWith("board")) {
             awaitRunHelm(id)
