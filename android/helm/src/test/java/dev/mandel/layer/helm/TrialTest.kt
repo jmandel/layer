@@ -209,10 +209,37 @@ class TrialTest {
             val done = session2.step()
             assertEquals("done", done.getString("kind"))
             assertEquals("Unresolved", done.getJSONObject("trigger").getString("state"))
+            assertFalse(done.getBoolean("wouldFinish"))
             assertEquals(2, asks)
             assertEquals("done", session2.inspect().getString("status"))
             session2.close()
             assertTrue(cleaned)
+
+            // Triage synthetic reply with done=true sets wouldFinish without modifying the real Plan.
+            val st3 = TrialState.create(p, "t-finish", s.workspace(p.id), s.workspaceFiles(p.id), emptyList())
+            val session3 = TrialSession(
+                id = "t-finish",
+                parentChatId = "chat-1",
+                state = st3,
+                initialExecution = Execution(p.spec, jobId = p.id, revision = p.revision, source = p.source, dryRun = true),
+                initialChat = Chat("t-finish", p.spec.name),
+                promptOverride = null,
+                driver = object : TrialDriver {
+                    override fun clock(): Long = 0L
+                    override fun online(): Boolean = true
+                    override fun ask(session: TrialSession): Flow<InferenceEvent> = error("unused")
+                    override suspend fun runTriage(session: TrialSession, effective: EffectiveScript, effects: ScriptEffects): Outcome = error("unused")
+                    override suspend fun runTool(session: TrialSession, call: Entry): Pair<String, String?> = error("unused")
+                    override suspend fun cleanup(session: TrialSession) {}
+                },
+            )
+            assertEquals("triage", session3.step().getString("kind"))
+            val res3 = session3.reply(JSONObject().put("decision", "Resolved").put("data", JSONObject().put("ok", true)).put("done", true))
+            assertTrue(res3.getBoolean("done"))
+            assertTrue(res3.getBoolean("wouldFinish"))
+            assertTrue(session3.inspect().getBoolean("wouldFinish"))
+            assertEquals(JobState.Active, s.get(p.id)!!.state)
+            session3.close()
         }
     }
 }

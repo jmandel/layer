@@ -91,12 +91,32 @@ internal fun triggerSummary(data: String?): String {
 
 internal const val TRIGGER_BRIDGE =
     """
-const trigger = Object.freeze(Object.fromEntries(['resolve','needsOwner','update'].map(action =>
-  [action, (...args) => {
+const trigger = Object.freeze({
+  resolve: (...args) => {
+    if (args.length < 1 || args.length > 2) throw new Error('trigger.resolve(data, {done?}?)');
+    const a = {action: 'resolve', json: _encode(args[0])};
+    if (args.length === 2 && args[1] !== undefined) {
+      const opts = args[1];
+      if (!opts || typeof opts !== 'object' || Array.isArray(opts)) throw new Error('trigger.resolve options must be an object');
+      const keys = Object.keys(opts);
+      if (!keys.length) throw new Error('trigger.resolve options cannot be empty');
+      for (const k of keys) {
+        if (k !== 'done') throw new Error('Unknown trigger.resolve option: ' + k);
+      }
+      if (typeof opts.done !== 'boolean') throw new Error('done must be a boolean');
+      if (opts.done) a.done = true;
+    }
+    _op('trigger', a);
+  },
+  needsOwner: (...args) => {
     if (args.length !== 1) throw new Error('Pass only data');
-    _op('trigger', {action, json:_encode(args[0])});
-  }]
-)));
+    _op('trigger', {action: 'needsOwner', json: _encode(args[0])});
+  },
+  update: (...args) => {
+    if (args.length !== 1) throw new Error('Pass only data');
+    _op('trigger', {action: 'update', json: _encode(args[0])});
+  },
+});
 """
 
 internal fun Execution?.triggerAgent(guest: Boolean, script: Boolean): Execution? =

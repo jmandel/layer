@@ -18,14 +18,22 @@ internal class TrialTrigger(private val now: () -> Long = System::currentTimeMil
     val events: List<TriggerEvent> get() = _events
     var lastData: String? = null
         private set
+    var wouldFinish: Boolean = false
+        private set
 
     fun seed(input: String?) {
         if (_events.isNotEmpty()) return
         _events += TriggerEvent(1, now(), "System", "Triggered", input, null, "")
     }
 
-    fun transition(action: TriggerAction, actor: String, json: String?, enforcePayload: Boolean) {
-        if (state == action.to && (state.closed || state == TriggerState.NeedsOwner)) return
+    fun transition(action: TriggerAction, actor: String, json: String?, enforcePayload: Boolean, done: Boolean = false) {
+        require(!done || action in setOf(TriggerAction.Resolve, TriggerAction.ScriptResolve)) {
+            "done is only valid on resolve"
+        }
+        if (state == action.to && (state.closed || state == TriggerState.NeedsOwner)) {
+            check(wouldFinish == done) { "Conflicting terminal resolve options" }
+            return
+        }
         check(state == action.from) { "Invalid trigger transition ${action.name} from ${state.name}" }
         if (action == TriggerAction.Update) {
             check(_events.count { it.kind == "Update" } < 64) { "Progress limit reached" }
@@ -37,6 +45,7 @@ internal class TrialTrigger(private val now: () -> Long = System::currentTimeMil
         }
         state = action.to
         if (json != null) lastData = json
+        if (done) wouldFinish = true
         _events += TriggerEvent(_events.size + 1, now(), actor, action.event, json, null)
     }
 
@@ -52,6 +61,7 @@ internal class TrialTrigger(private val now: () -> Long = System::currentTimeMil
 
     fun toJson(): JSONObject = JSONObject().apply {
         put("state", state.name)
+        if (wouldFinish) put("wouldFinish", true)
         val summary = _events.lastOrNull()?.summary.orEmpty()
         if (summary.isNotEmpty()) put("summary", summary)
         lastData?.let { raw ->

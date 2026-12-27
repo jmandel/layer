@@ -39,9 +39,9 @@ internal class JobAlarms(private val app: Context) {
     fun timeline(id: String) = db.timeline(id)
 
     @Synchronized
-    fun transition(run: Execution, action: TriggerAction, json: String?) {
+    fun transition(run: Execution, action: TriggerAction, json: String?, done: Boolean = false) {
         check(stops[run.claimId]?.isActive == true)
-        db.transition(run, action, json)
+        db.transition(run, action, json, done = done)
         list.value = db.snapshot()
     }
 
@@ -215,8 +215,11 @@ internal class JobAlarms(private val app: Context) {
 
     suspend fun recent(args: JSONObject): String {
         val pkg = resolve(args.getString("app"))
-        val limit = args.getInt("limit")
-        require(limit in 1..20 && args.get("limit") is Number && args.getDouble("limit") == limit.toDouble())
+        val rawLimit = args.opt("limit")
+        val limit = (rawLimit as? Number)?.toDouble()?.takeIf { it.isFinite() && it == it.toInt().toDouble() }?.toInt()
+        require(limit != null && limit in 1..20) {
+            "notifications.recent(app, limit): limit must be an integer from 1 to 20; got $rawLimit"
+        }
         val result = notifications.recent(pkg, limit)
         check(result.optBoolean("ok")) { "Check RECENT access in Layer" }
         return result.toString()
@@ -602,6 +605,15 @@ internal class JobAlarms(private val app: Context) {
             return result
         }
         require(action == "add" || id != null) { "Job id required" }
+        if (action == "runNow" &&
+            existing?.spec?.threadMode == ConversationMode.THIS_CHAT &&
+            existing.spec.chatId == source
+        ) {
+            error(
+                "This routine runs in the current chat and cannot start until this turn ends. " +
+                    "To test it now, use schedule.trial(\"${existing.id}\"). Do not sleep or poll schedule.get().",
+            )
+        }
         if (action == "remove" && existing == null) {
             val removed = db.cancelPendingAdd(requireNotNull(id), source, allRoutines) ?: error("No such job")
             refresh()

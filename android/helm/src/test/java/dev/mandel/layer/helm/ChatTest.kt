@@ -207,4 +207,15 @@ class ChatTest {
         assertEquals(6_700, outputTokensFor(ModelChoice("Cloud", "chatgpt", "m"), 32_000, 22_000))
         assertEquals(2_048, outputTokensFor(ModelChoice("Local", ModelChoice.ON_PHONE, "g"), 32_000, 10_000))
     }
+
+    @Test fun liveThoughtPreviewStaysSingleParagraphAndBoundedOnNoisyCoT() {
+        val noisy = ("We\n need\n routine\n every\n 900 seconds\n with **bold** status.\n").repeat(200)
+        assertTrue(noisy.length > 9_000)
+        val preview = liveThoughtPreview(noisy)
+        assertTrue(preview.startsWith("…"))
+        assertFalse('\n' in preview)
+        assertFalse("**" in preview)
+        assertTrue(preview.length <= 121)
+        assertEquals("Short thought", liveThoughtPreview("  Short\n\t**thought**  "))
+    }
 }

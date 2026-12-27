@@ -116,6 +116,7 @@ internal data class Outcome(
     val chat: String? = null,
     val notice: String? = null,
     val neutral: Boolean = false,
+    val quiet: Boolean = false,
 )
 
 internal data class Record(
@@ -147,7 +148,7 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
     init {
         db.enableWriteAheadLogging()
         try {
-            check(db.version in 0..3) { "Unsupported schedule database" }
+            check(db.version in 0..4) { "Unsupported schedule database" }
             transaction { upgrade() }
         } catch (e: Throwable) {
             db.close()
@@ -233,6 +234,13 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
         if (db.version < 3) {
             RoutineWorkspace.createTables(db)
             db.version = 3
+        }
+        if (db.version < 4) {
+            val cols = rows("PRAGMA table_info(trigger_events)") { getString(1) }
+            if ("finishRoutine" !in cols) {
+                db.execSQL("ALTER TABLE trigger_events ADD COLUMN finishRoutine INTEGER NOT NULL DEFAULT 0")
+            }
+            db.version = 4
         }
     }
 
@@ -977,7 +985,9 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
         db.execSQL(
             "INSERT INTO triggers VALUES(?,?,?,?,?,?,'Triggered',?,NULL,1)",
             arrayOf<Any>(c.id, c.plan.id, c.plan.revision, c.slot, c.at, c.at, data))
-        db.execSQL("INSERT INTO trigger_events VALUES(?,1,?,'System','Triggered',?,?)", arrayOf<Any>(c.id, c.at, data, c.id))
+        db.execSQL(
+            "INSERT INTO trigger_events(triggerId,seq,at,actor,kind,dataJson,runId,finishRoutine) VALUES(?,1,?,'System','Triggered',?,?,0)",
+            arrayOf<Any>(c.id, c.at, data, c.id))
         return c.copy(input = data, lease = TriggerLease(c.id, 1))
     }
 
@@ -988,7 +998,8 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
         run: String?,
         data: String? = null,
         kind: String = state.name,
-        chat: String? = t.chat
+        chat: String? = t.chat,
+        finishRoutine: Boolean = false,
     ): Int {
         check(!t.state.closed || kind == "Chat deleted")
         val seq = t.version + 1
@@ -996,7 +1007,9 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
         db.execSQL(
             "UPDATE triggers SET updated=?,state=?,dataJson=?,chat=?,version=? WHERE id=? AND version=?",
             arrayOf<Any?>(at, state.name, data, chat, seq, t.id, t.version))
-        db.execSQL("INSERT INTO trigger_events VALUES(?,?,?,?,?,?,?)", arrayOf<Any?>(t.id, seq, at, actor, kind, data, run))
+        db.execSQL(
+            "INSERT INTO trigger_events(triggerId,seq,at,actor,kind,dataJson,runId,finishRoutine) VALUES(?,?,?,?,?,?,?,?)",
+            arrayOf<Any?>(t.id, seq, at, actor, kind, data, run, if (finishRoutine) 1 else 0))
         if (state.closed) {
             rows(
                     """SELECT id FROM triggers WHERE state IN ('Resolved','Dismissed')
@@ -1022,7 +1035,10 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
         }
     }
 
-    fun transition(run: Execution, action: TriggerAction, json: String? = null) = transaction {
+    fun transition(run: Execution, action: TriggerAction, json: String? = null, done: Boolean = false) = transaction {
+        require(!done || action in setOf(TriggerAction.Resolve, TriggerAction.ScriptResolve)) {
+            "done is only valid on resolve"
+        }
         val lease = checkNotNull(run.lease)
         val agent = action.from == TriggerState.Working
         check(claimed(run)) { "Expired trigger execution" }
@@ -1033,11 +1049,12 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
             check(
                 db.count(
                     """SELECT count(*) FROM trigger_events WHERE triggerId=? AND seq=?
-                AND actor=? AND coalesce(dataJson,'')=?""",
+                AND actor=? AND coalesce(dataJson,'')=? AND finishRoutine=?""",
                     t.id,
                     t.version.toString(),
                     actor,
-                    json.orEmpty()) == 1L)
+                    json.orEmpty(),
+                    if (done) "1" else "0") == 1L)
             return@transaction
         }
         check(t.state == action.from && (!agent || t.chat != null))
@@ -1047,7 +1064,7 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
             }
         if (agent || (run.spec.triage || run.effectiveScript?.triage == true) && action != TriggerAction.Triage) triggerPayload(requireNotNull(json))
         else if (json != null) require(json.toByteArray().size <= 400000 && ScratchStore.valid(json))
-        lease.version = append(t, action.to, actor, run.claimId, json, action.event)
+        lease.version = append(t, action.to, actor, run.claimId, json, action.event, finishRoutine = done)
     }
 
     fun closeTrigger(expected: Occurrence, state: TriggerState): List<Plan> = transaction {
@@ -1089,13 +1106,30 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
         Claim(run, p, at, slot, input, lease = TriggerLease(t.id, version), reply = reply, target = t.chat)
     }
 
-    private fun finishTrigger(run: String, result: Outcome): Outcome {
-        val id = rows("SELECT triggerId FROM trigger_events WHERE runId=? LIMIT 1", run) { getString(0) }.firstOrNull() ?: return result
-        val t = trigger(id) ?: return result
+    private data class TriggerFinish(
+        val outcome: Outcome,
+        val state: TriggerState? = null,
+        val finishRoutine: Boolean = false,
+    )
+
+    private fun finishTrigger(run: String, result: Outcome): TriggerFinish {
+        val id = rows("SELECT triggerId FROM trigger_events WHERE runId=? LIMIT 1", run) { getString(0) }.firstOrNull()
+            ?: return TriggerFinish(result)
+        val t = trigger(id) ?: return TriggerFinish(result)
         if (t.state.closed || t.state.attention) {
-            val actor = rows("SELECT actor FROM trigger_events WHERE triggerId=? ORDER BY seq DESC LIMIT 1", id) { getString(0) }.single()
-            return if (actor == "Owner" || t.state == TriggerState.Unresolved) Outcome(ResultKind.Stopped, "Stopped by owner")
-            else result.copy(kind = ResultKind.Success)
+            val (actor, finishRoutine) = rows(
+                "SELECT actor, finishRoutine FROM trigger_events WHERE triggerId=? ORDER BY seq DESC LIMIT 1",
+                id,
+            ) { getString(0) to (getInt(1) != 0) }.single()
+            return if (actor == "Owner" || t.state == TriggerState.Unresolved) {
+                TriggerFinish(Outcome(ResultKind.Stopped, "Stopped by owner"), t.state, finishRoutine = false)
+            } else {
+                TriggerFinish(
+                    outcome = result.copy(kind = ResultKind.Success),
+                    state = t.state,
+                    finishRoutine = finishRoutine && t.state == TriggerState.Resolved,
+                )
+            }
         }
         val next =
             when {
@@ -1105,7 +1139,7 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
             }
         val reason = if (result.kind == ResultKind.Success) "Finished without a disposition" else result.text.take(500)
         append(t, next, "System", run, JSONObject().put("reason", reason).toString())
-        return result
+        return TriggerFinish(result, next, finishRoutine = false)
     }
 
     private fun trim(id: String) {
@@ -1122,7 +1156,15 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
         val (job, revision) =
             rows("SELECT job,revision FROM runs WHERE id=? AND kind='Running'", id) { getString(0) to getInt(1) }.singleOrNull()
                 ?: return@transaction null
-        val outcome = finishTrigger(id, result)
+        val finish = finishTrigger(id, result)
+        val p = get(job)
+        val isWait = p?.spec?.waitHop?.let { it > 0 } == true
+        val quiet = !isWait &&
+            finish.outcome.kind == ResultKind.Success &&
+            finish.outcome.notice == null &&
+            (finish.state == TriggerState.Resolved ||
+                (finish.state == null && finish.outcome.chat == null && finish.outcome.text.isBlank()))
+        val outcome = finish.outcome.copy(quiet = quiet)
         db.execSQL(
             "UPDATE runs SET kind=?,output=?,chat=coalesce(?,chat),ended=?,quiet=? WHERE id=?",
             arrayOf<Any?>(
@@ -1130,15 +1172,10 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
                 outcome.text.take(14_000),
                 outcome.chat,
                 now(),
-                if (outcome.kind == ResultKind.Success &&
-                    outcome.chat == null &&
-                    outcome.notice == null &&
-                    (outcome.text.isBlank() || trigger(id)?.state == TriggerState.Resolved))
-                    1
-                else 0,
+                if (quiet) 1 else 0,
                 id))
         db.execSQL("UPDATE starts SET ended=? WHERE run=?", arrayOf<Any>(now(), id))
-        val p = get(job) ?: return@transaction null
+        if (p == null) return@transaction null
         if (revision != p.revision && revision != 0) return@transaction null
         if (p.spec.waitHop > 0) {
             if (outcome.kind == ResultKind.Success) db.execSQL("UPDATE jobs SET parentRun=NULL WHERE parentRun=?", arrayOf(id))
@@ -1151,7 +1188,7 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
             return@transaction p.copy(state = JobState.Finished) to outcome
         }
         trim(job)
-        if (result.kind == ResultKind.Stopped && !result.neutral && outcome == result) dropBatch(job)
+        if (result.kind == ResultKind.Stopped && !result.neutral && finish.outcome == result) dropBatch(job)
         val failures =
             when (outcome.kind) {
                 ResultKind.Failed -> p.failures + 1
@@ -1159,15 +1196,29 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
                 else -> p.failures
             }
         val pause = failures >= 3 && p.active
+        val finishPlan = !pause && finish.finishRoutine && outcome.kind == ResultKind.Success && p.active
         if (pause) {
             db.delete("inbox", "job=?", arrayOf(job))
             attention(job, p.source, "Paused after three failures")
+        } else if (finishPlan) {
+            db.delete("inbox", "job=?", arrayOf(job))
+        }
+        val nextState = when {
+            pause -> JobState.Paused
+            finishPlan -> JobState.Finished
+            else -> p.state
+        }
+        val nextRevision = if (pause || finishPlan) p.revision + 1 else p.revision
+        val nextReason = when {
+            pause -> "Paused after three failures"
+            finishPlan -> null
+            else -> p.reason
         }
         p.copy(
-                reason = if (pause) "Paused after three failures" else p.reason,
+                reason = nextReason,
                 failures = failures,
-                state = if (pause) JobState.Paused else p.state,
-                revision = if (pause) p.revision + 1 else p.revision)
+                state = nextState,
+                revision = nextRevision)
             .also(::save) to outcome
     }
 

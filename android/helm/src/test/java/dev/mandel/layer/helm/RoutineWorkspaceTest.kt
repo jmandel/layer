@@ -198,7 +198,7 @@ class RoutineWorkspaceTest {
                 Outcome(ResultKind.Success, "")
             },
             chat = { _, _ -> error("Model should not be called on Resolved") },
-            transition = { _, action, _ -> phases += action },
+            transition = { _, action, _, _ -> phases += action },
             onWorkspaceTriageError = { _, file, msg -> disabledNotes += file to msg },
         )
         val okExec = Execution(
@@ -218,7 +218,7 @@ class RoutineWorkspaceTest {
                 agentCalls += prompt to run.input
                 Outcome(ResultKind.Success, "Handled by agent", "chat-1")
             },
-            transition = { _, action, _ -> phases += action },
+            transition = { _, action, _, _ -> phases += action },
             onWorkspaceTriageError = { _, file, msg -> disabledNotes += file to msg },
         )
         val brokenOutcome = runnerRecover.run(okExec, 10_000L)

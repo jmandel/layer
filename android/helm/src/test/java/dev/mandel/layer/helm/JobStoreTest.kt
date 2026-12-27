@@ -300,7 +300,7 @@ class JobStoreTest {
             reopen()
         }
         android.database.sqlite.SQLiteDatabase.openOrCreateDatabase(file, null).use {
-            assertEquals(3, it.version)
+            assertEquals(4, it.version)
             assertEquals(1L, it.count("select count(*) from quarantine"))
         }
     }
@@ -417,12 +417,12 @@ class JobStoreTest {
                 assertEquals(p.id, store.snapshot().issues.single().id)
             }
         }
-        android.database.sqlite.SQLiteDatabase.openOrCreateDatabase(file, null).use { it.version = 4 }
+        android.database.sqlite.SQLiteDatabase.openOrCreateDatabase(file, null).use { it.version = 5 }
         assertTrue(runCatching { JobStore(file) }.isFailure)
         android.database.sqlite.SQLiteDatabase.openOrCreateDatabase(file, null).use {
-            assertEquals(4, it.version)
+            assertEquals(5, it.version)
             assertEquals(1L, it.count("select count(*) from jobs"))
-            it.version = 3
+            it.version = 4
         }
         db = JobStore(file)
     }

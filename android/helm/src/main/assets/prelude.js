@@ -266,6 +266,13 @@ const routine = (() => {
     },
     get triage() { return call('getTriage').path ?? null; },
     set triage(path) { call('setTriage', {path: path == null ? null : String(path)}); },
+    scratch: {
+      keys: () => scratch.keys(),
+      get: key => scratch.get(key),
+      put: (key, value) => { scratch.put(key, value); },
+      remove: key => { scratch.remove(key); },
+      clear: () => { for (const k of scratch.keys()) scratch.remove(k); },
+    },
   };
 })();
 
@@ -421,12 +428,27 @@ const ui = (() => {
 
 const _Async = (async () => {}).constructor;
 const _decisions = new WeakMap();
-const _decision = kind => data => {
+const Resolved = (data, opts) => {
+  let done = false;
+  if (opts !== undefined) {
+    if (!opts || typeof opts !== 'object' || Array.isArray(opts)) throw new Error('Resolved options must be an object');
+    const keys = Object.keys(opts);
+    if (!keys.length) throw new Error('Resolved options cannot be empty');
+    for (const k of keys) {
+      if (k !== 'done') throw new Error('Unknown Resolved option: ' + k);
+    }
+    if (typeof opts.done !== 'boolean') throw new Error('done must be a boolean');
+    done = opts.done;
+  }
   const token = Object.freeze({});
-  _decisions.set(token, [kind, _encode(data)]);
+  _decisions.set(token, ['Resolved', _encode(data), done]);
   return token;
 };
-const Resolved = _decision('Resolved'), Agent = _decision('Agent');
+const Agent = data => {
+  const token = Object.freeze({});
+  _decisions.set(token, ['Agent', _encode(data), false]);
+  return token;
+};
 const _run = (code, triage) => {
   const bad = e => _done('error: ' + e + (e && e.stack ? '\n' + String(e.stack).split('\n').filter(l => /<input>|eval|anonymous/.test(l)).slice(0, 2).map(l => l.trim()).join('\n') : ''));
   try { new _Async(code)().then(v => {

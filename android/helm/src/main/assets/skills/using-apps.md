@@ -2,6 +2,7 @@ Working through an app's screens when it isn't going smoothly: links that don't 
 
 - Go straight to the right page. An https link for the app's own site usually opens inside it: ui.open("<url>", {app: "<name>"}). Others: geo:0,0?q=<place>, google.navigation:q=<place>, mailto:, sms:<number>?body=<text>, tel:, market://details?id=<package>. Check you landed there: some apps drop a link and show their home page. If Canary starts on New Tab, wait for startup and check again. If still there, open the link once more and verify the destination.
 - Find the screens and links an app takes: sh("dumpsys package <package> | grep -A2 -E 'scheme|Action:'").
+- Screen actions automatically return the settled screen when the program ends. Usually end right after ui.open, ui.tap, or navigation—do not add sleep() or trailing print(ui.see()).
 - Look first. Wait for expected controls and verify one change at a time. Omit seconds ordinarily. Use timeLeft() before another edit.
     ui.type("Search", "<words>", true); ui.wait("<something the results have>"); print(ui.rows());
 - Name controls by their words, not numbers, when a program goes on past the first change: numbers are only good for the screen you last saw.

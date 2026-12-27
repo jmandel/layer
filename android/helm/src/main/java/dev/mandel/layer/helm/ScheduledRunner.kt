@@ -21,6 +21,15 @@ internal data class EffectiveScript(
     val workspaceEntry: String? = null,
 )
 
+internal class RunEffects {
+    @Volatile var notice: String? = null
+        private set
+
+    fun notify(title: String, body: String) {
+        notice = title.take(120) + "\n" + body.take(2000)
+    }
+}
+
 internal data class Execution(
     val spec: JobSpec,
     val claimId: String = newId(),
@@ -43,6 +52,7 @@ internal data class Execution(
             JobKind.WATCH -> ScratchScope.Watch(spec.chain!!)
             else -> ScratchScope.Conversation
         },
+    val effects: RunEffects = RunEffects(),
 ) {
     val off
         get() = spec.off
@@ -118,29 +128,36 @@ internal val JobSpec.waitAction
             else -> error("Not a wait")
         }
 
-internal class ScriptEffects(private val legacy: Boolean = true) {
+internal class ScriptEffects(
+    private val legacy: Boolean = true,
+    private val runEffects: RunEffects = RunEffects(),
+) {
     var decision: String? = null
         private set
 
-    fun returned(kind: String, json: String) {
+    var done: Boolean = false
+        private set
+
+    fun returned(kind: String, json: String, done: Boolean = false) {
         require(!legacy && decision == null && kind in setOf("Resolved", "Agent"))
+        require(!done || kind == "Resolved") { "done is only valid on Resolved" }
         require(json.toByteArray().size <= 16384)
         decision = kind
         data = json
+        this.done = done
     }
 
     var data: String? = null
         private set
 
-    var notice: String? = null
-        private set
+    val notice: String? get() = runEffects.notice
 
     var followUp: String? = null
         private set
 
     fun call(what: String, a: JSONObject): String {
         when (what) {
-            "notify" -> notice = a.getString("title").take(120) + "\n" + a.getString("body").take(2000)
+            "notify" -> runEffects.notify(a.getString("title"), a.getString("body"))
             "ask" -> {
                 check(legacy) { "Return Agent(data) with approved instructions" }
                 check(followUp == null) { "Only one follow-up per run" }
@@ -208,43 +225,46 @@ internal class ScheduledRunner(
     private val script: suspend (Execution, ScriptEffects) -> Outcome,
     private val chat: suspend (Execution, String) -> Outcome,
     private val onWorkspaceTriageError: (Execution, String, String) -> Unit,
-    private val transition: (Execution, TriggerAction, String?) -> Unit,
+    private val transition: (Execution, TriggerAction, String?, Boolean) -> Unit,
 ) {
     constructor(
         script: suspend (Execution, ScriptEffects) -> Outcome,
         chat: suspend (Execution, String) -> Outcome,
         transition: (Execution, TriggerAction, String?) -> Unit,
-    ) : this(script, chat, { _, _, _ -> }, transition)
+    ) : this(script, chat, { _, _, _ -> }, { run, action, json, _ -> transition(run, action, json) })
 
     constructor(
         script: suspend (Execution, ScriptEffects) -> Outcome,
         chat: suspend (Execution, String) -> Outcome
-    ) : this(script, chat, { _, _, _ -> }, { run, _, _ -> check(run.lease == null) })
+    ) : this(script, chat, { _, _, _ -> }, { run, _, _, _ -> check(run.lease == null) })
 
     private suspend fun execute(run: Execution): Outcome {
         val spec = run.spec
         if (spec.waitHop > 0) return chat(run, checkNotNull(spec.prompt))
         run.reply?.let {
-            return chat(run, it.text)
+            val reply = chat(run, it.text)
+            return reply.copy(notice = run.effects.notice ?: reply.notice)
         }
         val effective = run.effectiveScript ?: spec.code?.let { EffectiveScript(it, spec.triage) }
         val isTriage = effective?.triage == true
         val activeRun = if (effective != null && run.effectiveScript != effective) run.copy(effectiveScript = effective) else run
-        transition(activeRun, TriggerAction.Triage, null)
-        val effects = ScriptEffects(legacy = !isTriage)
+        transition(activeRun, TriggerAction.Triage, null, false)
+        val effects = ScriptEffects(legacy = !isTriage, runEffects = activeRun.effects)
         val result = if (effective != null) script(activeRun, effects) else null
         val budget = currentCoroutineContext()[ProgramBudget]
         val canFallback = currentCoroutineContext().isActive && (budget == null || budget.left() > 5_000L)
         return when (val next = resolveAfterScript(activeRun, effective, result, effects, canFallback, onWorkspaceTriageError)) {
             is TriageNext.Finish -> {
-                if (next.outcome.kind == ResultKind.Success) transition(activeRun, TriggerAction.ScriptResolve, next.transitionData)
+                if (next.outcome.kind == ResultKind.Success) {
+                    transition(activeRun, TriggerAction.ScriptResolve, next.transitionData, effects.done)
+                }
                 next.outcome
             }
             is TriageNext.Escalate -> {
-                transition(activeRun, TriggerAction.Escalate, next.transitionData)
+                transition(activeRun, TriggerAction.Escalate, next.transitionData, false)
                 val reply = chat(next.execution, next.prompt)
                 val output = listOfNotNull(next.prefixOutput, reply.text).filter { it.isNotBlank() }.joinToString("\n")
-                reply.copy(text = output, notice = effects.notice)
+                reply.copy(text = output, notice = next.execution.effects.notice ?: reply.notice)
             }
         }
     }

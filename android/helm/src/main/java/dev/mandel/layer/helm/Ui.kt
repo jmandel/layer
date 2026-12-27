@@ -1,8 +1,13 @@
 package dev.mandel.layer.helm
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.LinearProgressIndicator
@@ -1148,7 +1153,10 @@ private fun ChatPane(
     }
     val issues = jobs.issues.filter { it.source == chat.id }
     val end = path.size + approvals.size + issues.size + if (wait == null) 0 else 1 // index of "now"
-    val grown = path.lastOrNull()?.let { it.text.length + (it.tool?.let { t -> t.args.length + t.output.length } ?: 0) } ?: 0
+    val grown = path.lastOrNull()?.let { entry ->
+        if (entry.kind == Entry.Kind.THINKING) 0
+        else entry.text.length + (entry.tool?.let { t -> t.args.length + t.output.length } ?: 0)
+    } ?: 0
     val interrupting = run?.status == "Interrupting"
     LaunchedEffect(chat.id, chat.leaf, end, grown, run?.screen, run?.transfer, run?.queued, interrupting, active?.id, active?.draft?.page) {
         if (active != null) {
@@ -1191,7 +1199,12 @@ private fun ChatPane(
                                         Entry.Kind.OWNER -> if (rewriting == e.id) {
                                             Rewrite(e.text, onCancel = { rewriting = null }) { rewriting = null; follow = true; agent.rewrite(chat.id, e.id, it) }
                                         } else Asked(e, idle, onView, onCopy = host.copy) { rewriting = e.id }
-                                        Entry.Kind.THINKING -> Thought(e.text, live = run != null && next == null)
+                                        Entry.Kind.THINKING -> Thought(
+                                            id = e.id,
+                                            text = e.text,
+                                            live = run != null && next == null,
+                                            phaseAt = run?.takeIf { next == null && e.turn == run.turnId }?.statusAt,
+                                        )
                                         Entry.Kind.SAY -> SelectionContainer { Markdown(e.text, host.copy, Modifier.padding(vertical = 8.dp).widthIn(max = 600.dp)) }
                                         Entry.Kind.COMPACTION -> CompactionRow(
                                             e, compactions, i,
@@ -1508,17 +1521,67 @@ private fun AnswerActions(
     }
 }
 
-/** The model's thinking: the latest of it while it's going, then folded away. */
+private val THOUGHT_WHITESPACE = Regex("\\s+")
+
+/** Normalizes a bounded suffix of streaming thought text into a calm single-paragraph preview. */
+internal fun liveThoughtPreview(text: String, maxChars: Int = 120): String {
+    val clean = text.takeLast(512).replace("**", "").replace(THOUGHT_WHITESPACE, " ").trim()
+    if (clean.length <= maxChars) return clean
+    val tail = clean.takeLast(maxChars)
+    val cut = tail.indexOf(' ')
+    val body = if (cut in 1 until tail.length - 8) tail.substring(cut + 1) else tail
+    return "…$body"
+}
+
+/** The model's thinking: a fixed-height calm 2-line preview while streaming, folded cleanly when done. */
 @Composable
-private fun Thought(text: String, live: Boolean) {
+private fun Thought(id: String, text: String, live: Boolean, phaseAt: Long? = null) {
     if (text.isBlank()) return
-    var open by rememberSaveable { mutableStateOf(false) }
+    var open by rememberSaveable(id) { mutableStateOf(false) }
+    val latest by rememberUpdatedState(text)
+    val preview by produceState(initialValue = liveThoughtPreview(text), id, live, open) {
+        if (!live || open) {
+            value = liveThoughtPreview(latest)
+            return@produceState
+        }
+        while (true) {
+            value = liveThoughtPreview(latest)
+            kotlinx.coroutines.delay(220)
+        }
+    }
+    val elapsed = if (live && phaseAt != null) rememberElapsedLabel(id, phaseAt) else null
     val scheme = MaterialTheme.colorScheme
     Column(Modifier.fillMaxWidth().clickable { open = !open }) {
-        StepLine(R.drawable.ic_helm_now, if (live) "Thinking" else "Thought about it", if (live) Tone.NOW else Tone.PAST)
-        if (open || live) {
-            val shown = if (open) text else text.trimEnd().takeLast(240).let { if (it.length < text.trimEnd().length) "…" + it.substringAfter(' ') else it }
-            Text(shown.replace("**", ""), Modifier.padding(start = 30.dp, bottom = 8.dp), style = MaterialTheme.typography.bodyMedium, color = scheme.onSurfaceVariant)
+        StepLine(
+            R.drawable.ic_helm_now,
+            if (live) "Thinking" else "Thought about it",
+            if (live) Tone.NOW else Tone.PAST,
+            trailing = elapsed,
+        )
+        AnimatedVisibility(
+            visible = live && !open,
+            enter = EnterTransition.None,
+            exit = if (open) ExitTransition.None else fadeOut(tween(140)) + shrinkVertically(tween(200)),
+        ) {
+            Text(
+                text = preview,
+                modifier = Modifier.padding(start = 30.dp, bottom = 8.dp),
+                style = MaterialTheme.typography.bodyMedium,
+                color = scheme.onSurfaceVariant,
+                minLines = 2,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        if (open) {
+            SelectionContainer {
+                Text(
+                    text = text.replace("**", ""),
+                    modifier = Modifier.padding(start = 30.dp, bottom = 8.dp),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = scheme.onSurfaceVariant,
+                )
+            }
         }
     }
 }

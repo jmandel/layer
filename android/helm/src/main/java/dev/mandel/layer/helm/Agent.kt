@@ -866,6 +866,7 @@ class Agent(private val app: Context) {
         val run = store.transition(id, reserve) ?: return
         val screen = run.screen ?: return
         val pending = run.ownership as ScreenOwnership.Transfer
+        desks[id]?.clearObservation()
         scope.launch {
             run.operations.withLock {
                 if (store.run(id)?.ownership != pending) return@withLock
@@ -940,7 +941,7 @@ class Agent(private val app: Context) {
         onWorkspaceTriageError = { run, file, err ->
             app.jobs.disableWorkspaceTriage(run.jobId, "Disabled after error in $file: ${err.take(220)}", "System")
         },
-        transition = { run, action, json -> app.jobs.transition(run, action, json) },
+        transition = { run, action, json, done -> app.jobs.transition(run, action, json, done = done) },
     )
 
     /** A transient Run lets scripts use the exact same display, Linux and tool dispatcher as chats. */
@@ -1594,6 +1595,16 @@ class Agent(private val app: Context) {
         var actedOnScreen = false
         /** The screen as the program last read it, if it did nothing since. */
         var saw: String? = null
+        var sawAt: Long = 0L
+        var sawScreen: Int = -1
+        fun clearObservation() { saw = null; sawAt = 0L; sawScreen = -1 }
+        fun recordObservation(screen: Int, text: String) {
+            saw = text
+            sawScreen = screen
+            sawAt = SystemClock.elapsedRealtime()
+        }
+        fun freshObservation(screen: Int): String? =
+            saw?.takeIf { sawScreen == screen && sawAt > 0L && (SystemClock.elapsedRealtime() - sawAt) in 0L..FRESH_SEE_MS }
         /** Model-facing screen receipt captured for transient trial runs without writing to Store. */
         var trialShown: String? = null
         /** Pictures to keep for the owner as they were before the model's copy was made. */
@@ -1631,7 +1642,7 @@ class Agent(private val app: Context) {
                 (scripts[id]?.first?.let {
                     "\nconst triggerData = (function freeze(x){if(x && typeof x==='object'){Object.values(x).forEach(freeze);Object.freeze(x)}return x})(JSON.parse(_triggerInput()));"
                 } ?: "")
-        }, nap = { awaitRunHelm(id); worker.nap(id, it); awaitRunHelm(id) }) { what, args -> call(id, server, what, args) }
+        }, nap = { desks[id]?.clearObservation(); awaitRunHelm(id); worker.nap(id, it); awaitRunHelm(id) }) { what, args -> call(id, server, what, args) }
         js.triggerInput = scripts[id]?.first?.input ?: trials[id]?.takeIf { it.inTriageScript }?.execution?.input
         Desk(js, Lookup.One(chats.db, id, File(lookups, "$id.db")))
     }
@@ -1652,7 +1663,7 @@ class Agent(private val app: Context) {
         desk.report = ScreenReport()
         desk.usedScreen = false
         desk.actedOnScreen = false
-        desk.saw = null
+        desk.clearObservation()
         desk.trialShown = null
         awaitRunHelm(id)
         val ran = desk.session.model(a) { printed ->
@@ -1666,7 +1677,7 @@ class Agent(private val app: Context) {
     }
 
     private fun reportScreen(id: String, e: Entry, desk: Desk, said: String, screen: Int, server: IHelmServer): String {
-        val now = server.see(screen)
+        val now = desk.freshObservation(screen) ?: server.see(screen)
         val preview = server.availability(screen)
         val unavailable = preview != PreviewAvailability.Visible
         val topApp = runCatching { server.topApp(screen) }.getOrNull()
@@ -1752,13 +1763,19 @@ class Agent(private val app: Context) {
         }
         if (what == "trigger") {
             val run = checkNotNull(triggerAgent(id)) { "No active routine trigger" }
-            a.only("action","json")
+            a.only("action", "json", "done")
             val action = TriggerAction.agent(a.text("action"))
+            val done = if (a.has("done") && !a.isNull("done")) {
+                val raw = a.get("done")
+                require(raw is Boolean) { "done must be a boolean" }
+                raw
+            } else false
+            require(!done || action == TriggerAction.Resolve) { "done is only valid on trigger.resolve" }
             val trial = trials[id]
             if (trial != null) {
-                trial.state.trigger.transition(action, "Agent", a.text("json"), enforcePayload = true)
+                trial.state.trigger.transition(action, "Agent", a.text("json"), enforcePayload = true, done = done)
             } else {
-                app.jobs.transition(run, action, a.text("json"))
+                app.jobs.transition(run, action, a.text("json"), done = done)
                 if (action != TriggerAction.Update) worker.armed(id)
             }
             return ""
@@ -1778,8 +1795,16 @@ class Agent(private val app: Context) {
                 scripts[id]?.second?.call(what, a)
                 return ""
             }
-            return scripts[id]?.second?.call(what, a)
-                ?: "error: only available in a scheduled script"
+            scripts[id]?.second?.let { return it.call(what, a) }
+            if (what == "notify") {
+                val run = triggerAgent(id)
+                if (run != null) {
+                    run.effects.notify(a.getString("title"), a.getString("body"))
+                    return ""
+                }
+                return "error: notify is only available inside a routine"
+            }
+            return "error: only available in a scheduled script"
         }
         val desk = desks.getValue(id)
         if (what == "report") {
@@ -1791,7 +1816,9 @@ class Agent(private val app: Context) {
             if (what in SCREEN_ACTIONS) desk.actedOnScreen = true
             if (what == "open") desk.actedOnScreen = false
             desk.report.action(what, a.optString("name"), a.optString("action"))
-            if (what !in setOf("nodes", "item", "again", "look", "ocr", "scale")) desk.saw = null
+            if (what !in setOf("nodes", "item", "again", "look", "ocr", "scale", "see")) desk.clearObservation()
+        } else if (what in setOf("sh", "shs", "http", "linux", "routineLinux")) {
+            desk.clearObservation()
         }
         if (what == "capabilities") {
             val off = disabled(id)
@@ -2071,7 +2098,7 @@ class Agent(private val app: Context) {
             else -> {
                 val s = existing(id, server) ?: return "error: nothing is open on your screen; use ui.open"
                 when (what) {
-                    "see" -> server.see(s).also { desk.saw = it }
+                    "see" -> server.see(s).also { desk.recordObservation(s, it) }
                     "nodes" -> ParcelFileDescriptor.AutoCloseInputStream(server.nodes(s)).use { String(it.readAllBytes()) }
                     "act" -> {
                         val action = a.optString("action")
@@ -2429,6 +2456,7 @@ class Agent(private val app: Context) {
         private const val MODEL_SIDE = 1400 // of a picture, at most
         const val PER_PROGRAM = 4 // pictures
         private const val GUEST_IDLE_MS = 10 * 60_000L
+        private const val FRESH_SEE_MS = 500L
     }
 }
 

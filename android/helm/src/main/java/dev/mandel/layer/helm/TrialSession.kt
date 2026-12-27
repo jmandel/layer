@@ -236,7 +236,8 @@ internal class TrialSession(
                 val decision = args.optString("decision").ifBlank { null }
                     ?: error("For a triage proposal, pass {decision:'Resolved'|'Agent', data:...} or {error:'...'}")
                 val rawData = if (args.has("data") && !args.isNull("data")) args.get("data").toString() else "{}"
-                effects.returned(decision, rawData)
+                val done = args.optBoolean("done", false)
+                effects.returned(decision, rawData, done = done)
                 Outcome(ResultKind.Success, "")
             }
             return@withOperation applyTriageResult(eff, outcome, effects, source = "synthetic")
@@ -273,6 +274,7 @@ internal class TrialSession(
             .put("turns", turns)
             .put("remainingSteps", remainingSteps ?: JSONObject.NULL)
             .put("trigger", state.trigger.toJson())
+            .put("wouldFinish", state.trigger.wouldFinish)
             .put("notifications", state.notificationsJson())
             .put("scratchChanges", state.scratchChangesJson())
             .put("workspaceChanges", state.workspaceChangesJson())
@@ -334,13 +336,19 @@ internal class TrialSession(
         when (next) {
             is TriageNext.Finish -> {
                 if (next.outcome.kind == ResultKind.Success) {
-                    state.trigger.transition(TriggerAction.ScriptResolve, "Script", next.transitionData, enforcePayload = eff.triage)
+                    state.trigger.transition(
+                        TriggerAction.ScriptResolve,
+                        "Script",
+                        next.transitionData,
+                        enforcePayload = eff.triage,
+                        done = effects.done,
+                    )
                 } else {
                     state.trigger.finishAgentWithoutDisposition(next.outcome.text)
                     out.put("error", next.outcome.text)
                 }
                 terminalOutcome = next.outcome
-                out.put("done", true).put("trigger", state.trigger.toJson())
+                out.put("done", true).put("wouldFinish", state.trigger.wouldFinish).put("trigger", state.trigger.toJson())
             }
             is TriageNext.Escalate -> {
                 state.trigger.transition(TriggerAction.Escalate, "Script", next.transitionData, enforcePayload = eff.triage)
@@ -410,6 +418,7 @@ internal class TrialSession(
         .put("text", outcome.text.take(4_000))
         .put("outcome", outcome.kind.name)
         .put("trigger", state.trigger.toJson())
+        .put("wouldFinish", state.trigger.wouldFinish)
         .put("notifications", state.notificationsJson())
         .put("scratchChanges", state.scratchChangesJson())
         .put("workspaceChanges", state.workspaceChangesJson())

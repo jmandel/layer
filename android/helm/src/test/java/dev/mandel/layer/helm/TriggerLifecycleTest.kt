@@ -163,4 +163,45 @@ class TriggerLifecycleTest {
         db.finish(run.claimId, Outcome(ResultKind.Stopped, "Paused"))
         reject { db.continueTrigger(state(run), reply) }
     }
+
+    @Test
+    fun quietByDefaultExplicitNotifyAndSelfFinishInvariants() {
+        // 1. Resolved without notify() stays quiet EVEN with a linked chat, and routine remains Active.
+        val quietRun = working()
+        db.transition(quietRun, TriggerAction.Resolve, """{"outcome":"still waiting"}""")
+        val (afterQuiet, quietOut) = db.complete(quietRun.claimId, Outcome(ResultKind.Success, "Checked", chat = "chat-1"))!!
+        assertTrue(quietOut.quiet)
+        assertEquals(JobState.Active, afterQuiet.state)
+        assertTrue(db.history(plan.id).first().quiet)
+
+        // 2. Resolved WITH notify() is NOT quiet, and routine remains Active when done=false.
+        val alertRun = working()
+        db.transition(alertRun, TriggerAction.Resolve, """{"outcome":"changed"}""")
+        val (afterAlert, alertOut) = db.complete(
+            alertRun.claimId,
+            Outcome(ResultKind.Success, "Changed", chat = "chat-1", notice = "Alert\nChanged"),
+        )!!
+        assertFalse(alertOut.quiet)
+        assertEquals(JobState.Active, afterAlert.state)
+
+        // 3. NeedsOwner is NEVER quiet (owner attention required).
+        val helpRun = working()
+        db.transition(helpRun, TriggerAction.NeedsOwner, """{"question":"Which account?"}""")
+        val (_, helpOut) = db.complete(helpRun.claimId, Outcome(ResultKind.Success, "Need input", chat = "chat-1"))!!
+        assertFalse(helpOut.quiet)
+
+        // 4. Conflicting done flag on duplicate resolve is rejected; done=true finishes the routine cleanly.
+        val doneRun = working()
+        db.transition(doneRun, TriggerAction.Resolve, """{"outcome":"complete"}""", done = true)
+        // Identical duplicate with done=true is idempotent; conflicting done=false is rejected.
+        db.transition(doneRun, TriggerAction.Resolve, """{"outcome":"complete"}""", done = true)
+        reject { db.transition(doneRun, TriggerAction.Resolve, """{"outcome":"complete"}""", done = false) }
+        val (afterDone, doneOut) = db.complete(
+            doneRun.claimId,
+            Outcome(ResultKind.Success, "Complete", chat = "chat-1", notice = "Complete\nAll set"),
+        )!!
+        assertFalse(doneOut.quiet)
+        assertEquals(JobState.Finished, afterDone.state)
+        assertEquals(JobState.Finished, db.get(plan.id)!!.state)
+    }
 }

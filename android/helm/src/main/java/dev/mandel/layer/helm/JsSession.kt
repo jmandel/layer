@@ -111,7 +111,8 @@ class JsSession(
             null
         }
         js.function("_done") { a -> if (!halted) {
-                if (a.size == 3) triage?.returned(a[1] as String, a[2] as String)
+                if (a.size == 3) triage?.returned(a[1] as String, a[2] as String, done = false)
+                else if (a.size == 4) triage?.returned(a[1] as String, a[2] as String, done = a[3] as? Boolean == true)
                 problem = a[0] as String
             }
             null }

@@ -212,11 +212,101 @@ class ScheduledRunnerTest {
         } finally {
             js.close()
         }
+        val resolveDones = mutableListOf<Boolean>()
+        val jsDone =
+            JsSession({ prelude + TRIGGER_BRIDGE }) { what, args ->
+                assertEquals("trigger", what)
+                args.only("action", "json", "done")
+                resolveDones += args.optBoolean("done", false)
+                ""
+            }
+        try {
+            jsDone.run("trigger.resolve({outcome:'done'}, {done:true})", 3000) {}
+            assertFalse(jsDone.failed)
+            jsDone.run("trigger.resolve({outcome:'ok'}, {done:false})", 3000) {}
+            assertFalse(jsDone.failed)
+            jsDone.run("trigger.resolve({outcome:'bad'}, {bad:1})", 3000) {}
+            assertTrue(jsDone.failed)
+            jsDone.run("trigger.resolve({outcome:'bad'}, {done:'yes'})", 3000) {}
+            assertTrue(jsDone.failed)
+            assertEquals(listOf(true, false), resolveDones)
+        } finally {
+            jsDone.close()
+        }
         val ordinary = JsSession({ prelude }) { _, _ -> error("unexpected") }
         try {
             assertEquals("undefined", ordinary.run("print(typeof trigger)", 3000) {})
         } finally {
             ordinary.close()
+        }
+    }
+
+    @Test
+    fun unifiedNotifyAndDoneWorkAcrossTriageAndAgentRuns() = runBlocking {
+        // Direct ask: routine agent calls notify() via shared RunEffects -> Outcome preserves notice.
+        val askSpec = spec("""{"everySeconds":900}""", """"ask":{"prompt":"Check status"}""")
+        val askRun = Execution(askSpec, lease = TriggerLease("t1", 1))
+        val askRunner = ScheduledRunner(
+            script = { _, _ -> error("unexpected script") },
+            chat = { exec, _ ->
+                exec.effects.notify("Task complete", "All items ready")
+                Outcome(ResultKind.Success, "Done", chat = "c1")
+            },
+            onWorkspaceTriageError = { _, _, _ -> },
+            transition = { _, _, _, _ -> },
+        )
+        val askOut = askRunner.run(askRun, 5_000L)
+        assertEquals("Task complete\nAll items ready", askOut.notice)
+
+        // Triage script returns Resolved(data, {done: true}) and passes done=true to transition.
+        val prelude = File("src/main/assets/prelude.js").readText()
+        val triageSpec = spec("""{"everySeconds":900}""", """"triage":true,"js":{"code":"notify('Done','Ready'); return Resolved({status:'done'}, {done:true})"}""")
+        var sawDone = false
+        val triageRunner = ScheduledRunner(
+            script = { _, effects ->
+                val js = JsSession({ prelude }) { op, a ->
+                    if (op == "notify") effects.call(op, a) else ""
+                }
+                js.triage = effects
+                try {
+                    val out = js.run(triageSpec.code!!, 5_000L) {}
+                    Outcome(if (js.failed) ResultKind.Failed else ResultKind.Success, out)
+                } finally {
+                    js.close()
+                }
+            },
+            chat = { _, _ -> error("should not escalate") },
+            onWorkspaceTriageError = { _, _, _ -> },
+            transition = { _, action, _, done ->
+                if (action == TriggerAction.ScriptResolve) sawDone = done
+            },
+        )
+        val triageOut = triageRunner.run(Execution(triageSpec, lease = TriggerLease("t2", 1)), 5_000L)
+        assertTrue(sawDone)
+        assertEquals("Done\nReady", triageOut.notice)
+
+        // routine.scratch delegates cleanly to scratch op.
+        val bag = mutableMapOf<String, String>()
+        val jsScratch = JsSession({ prelude }) { op, a ->
+            check(op == "scratch")
+            when (a.getString("action")) {
+                "keys" -> org.json.JSONArray(bag.keys.sorted()).toString()
+                "get" -> bag[a.getString("key")].orEmpty()
+                "put" -> { bag[a.getString("key")] = a.getString("json"); "" }
+                "remove" -> { bag.remove(a.getString("key")); "" }
+                else -> error(op)
+            }
+        }
+        try {
+            val out = jsScratch.run("""
+                routine.scratch.put("k", {n: 2});
+                print(routine.scratch.get("k").n, routine.scratch.keys().join(","));
+                routine.scratch.clear();
+                print(routine.scratch.keys().length);
+            """.trimIndent(), 3000) {}
+            assertEquals("2 k\n0", out)
+        } finally {
+            jsScratch.close()
         }
     }
 

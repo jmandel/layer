@@ -441,12 +441,12 @@ internal object RoutineWorkspace {
         return buildString {
             append("Recurring routine workspace\n")
             if (onPhone) {
-                append("Reuse saved helpers first. Save repeatable steps in routine files or routine.playbook; keep state in scratch.")
+                append("Reuse saved helpers first. Save repeatable steps in routine files or routine.playbook; keep state in routine.scratch.")
             } else {
                 append(
                     "This routine keeps persistent tools and notes across runs. " +
                         "Reuse working helpers first. When a procedure stabilizes, save it as a helper file or short playbook note. " +
-                        "Keep changing state in scratch. " +
+                        "Keep changing state in routine.scratch. " +
                         (if (hasExplicitJs) "Call saved helpers from your js script with routine.run(...). "
                         else "When a reliable check can decide whether model work is needed, set routine.triage to skip future model calls on uneventful runs. ") +
                         "Update the workspace only when useful.",
@@ -482,7 +482,7 @@ internal object RoutineWorkspace {
                     append(joined)
                 } else {
                     append(joined.take(maxScratch).trimEnd(',', ' '))
-                    append(" … (call scratch.keys())")
+                    append(" … (call routine.scratch.keys())")
                 }
             }
             if (snapshot.triage != null) {
