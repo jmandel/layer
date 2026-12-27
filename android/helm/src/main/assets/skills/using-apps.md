@@ -5,6 +5,52 @@ Working through an app's screens when it isn't going smoothly: links that don't 
 - Screen actions automatically return the settled screen when the program ends. Usually end right after ui.open, ui.tap, or navigation—do not add sleep() or trailing print(ui.see()).
 - Look first. Wait for expected controls and verify one change at a time. Omit seconds ordinarily. Use timeLeft() before another edit.
     ui.type("Search", "<words>", true); ui.wait("<something the results have>"); print(ui.rows());
+
+## Waiting for a screen to change
+
+Use `ui.wait(...)` for a brief navigation or loading delay.
+
+For a change that may take minutes, use a Live Watch. It keeps the
+current hidden screen open and resumes this chat when the condition
+matches or the timeout expires. The owner can keep chatting meanwhile.
+
+First inspect the semantic text:
+
+```js
+const s = ui.snapshot();
+print(s.lines);
+```
+
+Choose a condition that distinguishes the desired state from the
+current screen. Then arm the watch:
+
+```js
+print(live.watch({
+  purpose: "Wait for the task to finish",
+  check: `return sample.lines.includes("Complete")
+    ? {status: "Complete"}
+    : false`,
+  timeoutSeconds: 300
+}));
+```
+
+End the program after arming. Never use a sleep loop, repeated
+ui.see(), screenshots, OCR, or shell polling to monitor the screen.
+
+The check runs in isolation with only sample.app, sample.text,
+sample.lines, and sample.truncated. It cannot call tools or read keep.
+Return false to wait, true or a small JSON object to wake.
+
+On wake, read liveWake and verify the current screen before acting.
+A timeout means the condition was not confirmed. Do not claim success.
+
+Use live.status() to inspect the current watch and live.stop() to
+cancel it. Opening another app or taking control ends screen watching.
+
+For longer, recurring, or restart-safe work, read guide("scheduled-jobs").
+
+## Working with controls
+
 - Name controls by their words, not numbers, when a program goes on past the first change: numbers are only good for the screen you last saw.
 - Read a whole list with ui.rows() before you say what's best, cheapest, newest or missing. Sort and compare in the program. If it picks the wrong list, name one by the id shown: ui.rows("id:<id>").
 - What to do depends on what comes up: const x = ui.find("Not now"); if (x) x.tap();

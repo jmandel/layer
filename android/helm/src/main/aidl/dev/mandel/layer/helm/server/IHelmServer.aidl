@@ -80,4 +80,8 @@ interface IHelmServer {
     String handoffToOwner(int screen);
     String reclaimFromOwner(int screen, int expectedTaskId);
     String reopen(int screen, int closedTaskId);
+    void startScreenWatch(int screen, String token);
+    void stopScreenWatch(int screen, String token);
+    String snapshotScreenText(int screen);
+    void resetScreenReading(int screen);
 }

@@ -17,6 +17,8 @@ class Store(private val db: ChatDb) {
     val problem = MutableStateFlow<String?>(null)
     /** The chat on screen. It stays open, as do those being worked in. Of the rest, only the last few do. */
     @Volatile var shown: String? = null
+    /** Keep a watched chat resident so wake admission never has to load it under Worker.lock. */
+    @Volatile internal var watched: String? = null
     /** Told of a chat as it now is on disk. */
     var wrote: (Chat) -> Unit = {}
 
@@ -140,7 +142,7 @@ class Store(private val db: ChatDb) {
     private fun keep(id: String, c: Chat) {
         saved.remove(id)
         saved[id] = c
-        for ((k, old) in saved.entries.take(maxOf(0, saved.size - OPEN)).map { it.toPair() }) if (k != shown && run(k) == null) {
+        for ((k, old) in saved.entries.take(maxOf(0, saved.size - OPEN)).map { it.toPair() }) if (k != shown && k != watched && run(k) == null) {
             open.update { m -> if (m[k] === old) m - k else m }
             if (k !in open.value) saved.remove(k)
         }
@@ -202,7 +204,7 @@ class Store(private val db: ChatDb) {
             val run = awaitHelm(id)
             run.operations.withLock {
                 val current = this.run(id)
-                if (current?.operations !== run.operations) throw kotlinx.coroutines.CancellationException("Run changed")
+                if (current?.runToken != run.runToken || current.operations !== run.operations) throw kotlinx.coroutines.CancellationException("Run changed")
                 if (current.ownership == ScreenOwnership.Helm) return work()
             }
         }

@@ -16,6 +16,7 @@ import android.media.ImageReader;
 import android.os.Binder;
 import android.os.Bundle;
 import android.os.Handler;
+import android.view.accessibility.AccessibilityEvent;
 import android.os.HandlerThread;
 import android.os.IBinder;
 import android.os.Looper;
@@ -56,7 +57,7 @@ import java.util.concurrent.TimeUnit;
  */
 @SuppressLint({"PrivateApi", "SoonBlockedPrivateApi", "BlockedPrivateApi"})
 public final class HelmServer extends IHelmServer.Stub {
-    public static final int VERSION = 22;
+    public static final int VERSION = 23;
     public static final int PORT = 28417;
     static final String PKG = "dev.mandel.layer.helm";
     static final String AUTHORITY = PKG + ".server";
@@ -77,7 +78,7 @@ public final class HelmServer extends IHelmServer.Stub {
     private final SparseArray<VirtualDisplay> mirrors = new SparseArray<>();
     private int nextMirror = 1;
     private int helmUid = -1;
-    private IHelmListener listener;
+    private volatile IHelmListener listener;
     private UiAutomation ui;
 
     private final Object input;
@@ -97,6 +98,7 @@ public final class HelmServer extends IHelmServer.Stub {
         volatile Reading reading = new Reading(List.of());
         final List<Integer> taskIds = new ArrayList<>();
         volatile Transfer transfer;
+        volatile boolean taken;
         volatile String preview = "Unknown";
         /** Elements scripts were given, by ref. Refs aren't reused, so an old one can't mean something else. */
         private final java.util.LinkedHashMap<Integer, AccessibilityNodeInfo> kept = new java.util.LinkedHashMap<>();
@@ -119,6 +121,9 @@ public final class HelmServer extends IHelmServer.Stub {
         HandlerThread t = new HandlerThread("frames");
         t.start();
         frames = new Handler(t.getLooper());
+        HandlerThread observer = new HandlerThread("screen-watch");
+        observer.start();
+        signals = new Handler(observer.getLooper());
         Class<?> im = Class.forName("android.hardware.input.InputManagerGlobal");
         input = im.getMethod("getInstance").invoke(null);
         inject = im.getMethod("injectInputEvent", InputEvent.class, int.class);
@@ -209,7 +214,7 @@ public final class HelmServer extends IHelmServer.Stub {
         checkCaller();
         synchronized (screens) {
             Screen s = screens.get(id);
-            if (s == null) throw new IllegalArgumentException("no such screen");
+            if (s == null || s.taken) throw new IllegalArgumentException("no such screen");
             return s;
         }
     }
@@ -220,12 +225,150 @@ public final class HelmServer extends IHelmServer.Stub {
 
     @Override public void setListener(IHelmListener l) {
         checkCaller();
-        listener = l;
-        try {
-            l.asBinder().linkToDeath(() -> { if (listener == l) { listener = null; releaseAll(); } }, 0);
-        } catch (Exception e) {
-            releaseAll();
+        synchronized (ownership) {
+            clearWatch(null, null);
+            listener = l;
+            try {
+                l.asBinder().linkToDeath(() -> {
+                    synchronized (ownership) {
+                        if (listener == l) { listener = null; releaseAll(); }
+                    }
+                }, 0);
+            } catch (Exception e) {
+                listener = null;
+                releaseAll();
+            }
         }
+    }
+
+    private final Object watchLock = new Object();
+    private final Handler signals;
+    private ScreenWatch watch;
+
+    private final class ScreenWatch implements Runnable {
+        final Screen screen;
+        final String token;
+        final IHelmListener target;
+        final String pkg;
+        final ScreenSignal signal = new ScreenSignal();
+        ScreenWatch(Screen s, String token, String pkg) {
+            screen = s;
+            this.token = token;
+            this.pkg = pkg;
+            target = java.util.Objects.requireNonNull(listener);
+        }
+        @Override public void run() {
+            synchronized (watchLock) {
+                if (watch != this || SystemClock.uptimeMillis() < signal.due) return;
+                signal.delivered();
+                signals.removeCallbacks(this);
+            }
+            try { target.onScreenDirty(screen.id, token); } catch (Exception ignored) {}
+        }
+    }
+
+    private static final int DIRTY = AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
+        | AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED | AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
+        | AccessibilityEvent.TYPE_WINDOWS_CHANGED;
+
+    private void dirty(int display) {
+        synchronized (watchLock) {
+            if (watch == null || watch.screen.id != display) return;
+            long now = SystemClock.uptimeMillis();
+            if (watch.signal.due > 0 && watch.signal.due <= now) return;
+            long due = watch.signal.dirty(now);
+            signals.removeCallbacks(watch);
+            signals.postAtTime(watch, due);
+        }
+    }
+
+    private ScreenWatch clearWatch(Screen screen, String token) {
+        synchronized (watchLock) {
+            ScreenWatch old = watch;
+            if (old == null || (screen != null && screen != old.screen)
+                    || (token != null && !token.equals(old.token))) return null;
+            watch = null;
+            signals.removeCallbacks(old);
+            return old;
+        }
+    }
+
+    @Override public void startScreenWatch(int id, String token) {
+        Screen s = screen(id);
+        if (id <= 0 || token == null || token.length() != 36 ||
+                !java.util.UUID.fromString(token).toString().equals(token)) throw new IllegalArgumentException();
+        long me = Binder.clearCallingIdentity();
+        try { ui(); } catch (Exception e) { throw new IllegalStateException(e); }
+        finally { Binder.restoreCallingIdentity(me); }
+        synchronized (ownership) {
+            if (screen(id) != s || s.transfer != null || s.taken) throw new IllegalStateException();
+            String pkg = topApp(id);
+            if (pkg == null || PKG.equals(pkg)) throw new IllegalStateException("Unknown foreground app");
+            synchronized (watchLock) {
+                if (watch == null) watch = new ScreenWatch(s, token, pkg);
+                else if (watch.screen != s || !watch.token.equals(token))
+                    throw new IllegalStateException("Already watching another screen");
+            }
+        }
+    }
+
+    @Override public void stopScreenWatch(int id, String token) {
+        checkCaller();
+        synchronized (screens) {
+            if (token != null && screens.get(id) != null) clearWatch(screens.get(id), token);
+        }
+    }
+
+    @Override public void resetScreenReading(int id) {
+        Screen s = screen(id);
+        synchronized (s) {
+            s.reading = new Reading(List.of());
+            s.kept.clear();
+        }
+    }
+
+    private static final String UNAVAILABLE = "{\"error\":\"unavailable\"}";
+
+    @Override public String snapshotScreenText(int id) {
+        Screen s = screen(id);
+        if (id <= 0 || s.transfer != null || s.taken) return UNAVAILABLE;
+        String app = topApp(id);
+        if (app == null || PKG.equals(app)) return UNAVAILABLE;
+        long me = Binder.clearCallingIdentity();
+        String result;
+        try {
+            List<AccessibilityWindowInfo> ws = ui().getWindowsOnAllDisplays().get(id);
+            if (ws == null) return UNAVAILABLE;
+            ScreenSignal.Text text = new ScreenSignal.Text();
+            boolean found = false;
+            for (AccessibilityWindowInfo w : ws) {
+                if (w.getDisplayId() != id || w.getType() != AccessibilityWindowInfo.TYPE_APPLICATION) continue;
+                AccessibilityNodeInfo root = w.getRoot();
+                if (root == null || !ScreenSignal.window(id, w.getDisplayId(), app, root.getPackageName(), PKG)) continue;
+                found = true;
+                if (!collect(root, text, 0)) break;
+            }
+            if (!found) return UNAVAILABLE;
+            result = text.encode(app);
+        } catch (Exception e) { return UNAVAILABLE; }
+        finally { Binder.restoreCallingIdentity(me); }
+        synchronized (ownership) {
+            return screen(id) == s && s.transfer == null && !s.taken && app.equals(topApp(id)) ? result : UNAVAILABLE;
+        }
+    }
+
+    private boolean collect(AccessibilityNodeInfo node, ScreenSignal.Text text, int depth) {
+        if (!text.visit()) return false;
+        if (node == null || !ScreenSignal.readable(node.isPassword(), node.getPackageName(), PKG)) return true;
+        if (node.isVisibleToUser()) {
+            text.add(node.getText());
+            text.add(node.getContentDescription());
+            text.add(node.getStateDescription());
+        }
+        if (depth >= 128) { text.truncated = true; return false; }
+        for (int i = 0; i < node.getChildCount(); i++)
+            if (!collect(node.getChild(i), text, depth+1)) return false;
+        return true;
     }
 
     @Override public int createScreen(int width, int height, int dpi) {
@@ -283,6 +426,7 @@ public final class HelmServer extends IHelmServer.Stub {
     }
 
     private void close(Screen s) {
+        clearWatch(s, null);
         long me = Binder.clearCallingIdentity();
         try {
             s.display.release();
@@ -516,6 +660,20 @@ public final class HelmServer extends IHelmServer.Stub {
                             if (s.transfer != null) continue;
                             boolean ours;
                             synchronized (s.taskIds) { ours = s.taskIds.contains(task); }
+                            if (s.taken) continue;
+                            if (!ours) {
+                                android.content.ComponentName top = (android.content.ComponentName) field(t, "topActivity");
+                                synchronized (watchLock) {
+                                    if (watch == null || watch.screen != s || top == null ||
+                                            !watch.pkg.equals(top.getPackageName())) continue;
+                                }
+                            }
+                            ScreenWatch old = clearWatch(s, null);
+                            if (old != null) {
+                                s.taken = true;
+                                old.target.onWatchTaken(s.id, old.token);
+                                continue;
+                            }
                             if (!ours) continue;
                             tasks.getClass().getMethod("moveRootTaskToDisplay", int.class, int.class).invoke(tasks, task, s.id);
                             exec(List.of("am", "start", "-n", PKG + "/.MainActivity", "--ei", "screen", "" + s.id), null, 5000);
@@ -567,10 +725,12 @@ public final class HelmServer extends IHelmServer.Stub {
                 | android.accessibilityservice.AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS
                 // Without this, the words beside a web page's boxes and in many apps' rows are left out.
                 | android.accessibilityservice.AccessibilityServiceInfo.FLAG_INCLUDE_NOT_IMPORTANT_VIEWS;
+        i.eventTypes |= DIRTY | AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED;
         u.setServiceInfo(i);
         SystemClock.sleep(500);
         // Toasts are gone before the screen is next read.
         u.setOnAccessibilityEventListener(e -> {
+            if ((e.getEventType() & DIRTY) != 0) dirty(e.getDisplayId());
             if (e.getEventType() != android.view.accessibility.AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED || !String.valueOf(e.getClassName()).contains("Toast")) return;
             String text = String.join(" ", e.getText().stream().map(String::valueOf).toList());
             synchronized (toasts) { toasts.add(new String[] {String.valueOf(e.getPackageName()), text}); if (toasts.size() > 50) toasts.remove(0); }
@@ -761,6 +921,7 @@ public final class HelmServer extends IHelmServer.Stub {
     @Override public String handoffToOwner(int id) {
         synchronized (ownership) {
             Screen s = screen(id);
+            clearWatch(s, null);
             long me = Binder.clearCallingIdentity();
             try {
                 if (s.transfer == null) {

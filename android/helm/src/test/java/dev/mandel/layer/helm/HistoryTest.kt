@@ -12,6 +12,24 @@ import java.nio.file.Files
 
 @RunWith(RobolectricTestRunner::class)
 class HistoryTest {
+    @Test fun automaticContextIsBudgetedWithoutChangingHistory() {
+        val root = Files.createTempDirectory("live-history").toFile()
+        val chats = Chats(object : ContextWrapper(null) { override fun getFilesDir(): File = root })
+        try {
+            val history = History(chats, { true }, { false })
+            val chat = Chat("c", "").with(Entry(parent = null, kind = Entry.Kind.OWNER, text = "Wait"))
+            val event = LiveWake("c", "token", "Wait", "match", """{"status":"Complete"}""", WatchBudget(0))
+            val ordinary = history.request(chat, "system", emptyList(), null, null, 10000)
+            val resumed = history.request(chat, "system", emptyList(), null, null, 10000, wake = event)
+            assertTrue(resumed.estimate > ordinary.estimate)
+            assertTrue("untrusted" in resumed.encoded.decodeToString())
+            assertTrue("Complete" in resumed.encoded.decodeToString())
+            assertFalse("Complete" in ordinary.encoded.decodeToString())
+            assertEquals(1, chat.path.size)
+            assertTrue(event.copy(reason = "timeout", observation = null).json().isNull("observation"))
+        } finally { chats.db.close(); root.deleteRecursively() }
+    }
+
     @Test fun syncedQuestionKeepsOneReceiptAndOnlyItsOwnBranchIsActionable() {
         val root = Files.createTempDirectory("questions").toFile()
         val chats = Chats(object : ContextWrapper(null) { override fun getFilesDir(): File = root })

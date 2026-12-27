@@ -294,6 +294,11 @@ const routine = (() => {
   };
 })();
 
+const live = Object.freeze({
+  watch: opts => JSON.parse(_op('liveWatch', JSON.parse(_encode(opts)))),
+  status: () => JSON.parse(_op('liveStatus')),
+  stop: () => JSON.parse(_op('liveStop')),
+});
 const ui = (() => {
   const clean = s => String(s ?? '').replace(/\s+/g, ' ').trim();
   const low = s => clean(s).toLowerCase();
@@ -400,6 +405,7 @@ const ui = (() => {
       if ('image' in options) throw new Error("Image paste is unsupported. Share with ui.open or edit the document in Linux.");
       return _op('paste', {text:options.text, html:options.html});
     },
+    snapshot: () => JSON.parse(_op('snapshot')),
     see: (...a) => { if (a.length) throw new Error('ui.see() takes no arguments. The full current screen is already shown above—read the answer from it directly instead of calling ui.see() again.'); return _op('see'); },
     look: q => { const note = _op('look', q == null ? {} : { at: el(q).at }); if (note) print(note); },
     ocr: q => ocr(q == null ? null : Array.isArray(q) ? q : el(q).at),

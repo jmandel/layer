@@ -7,6 +7,77 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ChatTest {
+    @Test fun phasedGuideAndTrialExamplesUseActualBridge() = kotlinx.coroutines.runBlocking {
+        val guide = java.io.File("src/main/assets/skills/scheduled-jobs.md").readText()
+        val section = guide.substringAfter("## Named wakeup phases").substringBefore("### 3.")
+        val program = Regex("```js\\n([\\s\\S]*?)\\n```").findAll(section).joinToString("\n") { it.groupValues[1] }
+        val calls = mutableListOf<JSONObject>()
+        val js = JsSession({ java.io.File("src/main/assets/prelude.js").readText() }) { _, args ->
+            calls += args
+            """{"id":"job"}"""
+        }
+        try {
+            val output = js.run(program, 3000) {}
+            assertFalse(output, js.failed)
+            val spec = calls.first().getJSONObject("spec")
+            val phases = spec.getJSONObject("phases")
+            for (name in phases.keys().asSequence().toList()) {
+                phases.put(name, PhaseSpec.parse(phases.getJSONObject(name)) { it }.json())
+            }
+            val job = JobSpec.parse(spec)
+            assertTrue(job.phased)
+            assertTrue("phase" in Tools.triggerPrompt(job))
+            assertFalse("phase" in Tools.triggerPrompt(waitSpec("chat")))
+            val caps = Tools.capabilities(emptySet(), true, Linux.State.READY, job, phase = "checking")
+            assertEquals("checking", caps.getString("phase"))
+            assertEquals(2, caps.getJSONArray("phases").length())
+            assertFalse("live.watch" in caps.toString())
+            assertEquals("checking", calls[1].getString("phase"))
+            assertEquals("waiting", calls.single { it.optString("action") == "reply" }.getString("phase"))
+        } finally { js.close() }
+    }
+
+    @Test fun liveWatchAPIOnlyAdvertisedForInteractivePhoneChats() {
+        for (local in listOf(false, true)) {
+            fun description(phone: Boolean, interactive: Boolean): String {
+                val off = if (phone) emptySet() else setOf(Tools.Group.PHONE)
+                return (if (local) Tools.localOffered(off, interactive) else Tools.offered(off, interactive)).single().description
+            }
+            for (api in listOf("live.watch", "live.status", "live.stop", "ui.snapshot")) {
+                assertTrue(api in description(true, true))
+                assertFalse(api in description(false, true))
+                assertFalse(api in description(true, false))
+                assertTrue(api in Tools.capabilities(emptySet(), true, Linux.State.READY).toString())
+                assertFalse(api in Tools.capabilities(emptySet(), true, Linux.State.READY, guest = true).toString())
+                assertFalse(api in Tools.capabilities(emptySet(), true, Linux.State.READY, script = true).toString())
+            }
+        }
+    }
+
+    @Test fun guideExampleUsesRealBridgeAndIsolatedSample() = kotlinx.coroutines.runBlocking {
+        val guide = java.io.File("src/main/assets/skills/using-apps.md").readText()
+        val examples = Regex("```js\\n([\\s\\S]*?)\\n```").findAll(guide.substringAfter("## Waiting for a screen")).take(2)
+        val sample = JSONObject("""{"app":"task","text":"Complete","lines":["Complete"],"truncated":false}""")
+        val calls = mutableListOf<String>()
+        val js = JsSession({ java.io.File("src/main/assets/prelude.js").readText() }) { op, args ->
+            calls += op
+            when (op) {
+                "snapshot" -> sample.toString()
+                "liveWatch" -> {
+                    LiveWatchSpec.parse(args)
+                    WatchProbe.evaluate(args.put("sample", sample).put("mode", "screen")).getString("value")
+                }
+                else -> "{}"
+            }
+        }
+        try {
+            val output = js.run(examples.joinToString("\n") { it.groupValues[1] } + "\nlive.status();live.stop()", 3000) {}
+            assertFalse(output, js.failed)
+            assertTrue(output, "status" in output && "Complete" in output)
+            assertEquals(listOf("snapshot", "liveWatch", "liveStatus", "liveStop"), calls)
+        } finally { js.close() }
+    }
+
     private fun e(id: String, parent: String?, kind: Entry.Kind, at: Long, text: String = id, turn: String = "") = Entry(id, parent, kind, text, turn = turn, at = at)
     private val chat = Chat(
         "c", "T", listOf(
@@ -117,7 +188,7 @@ class ChatTest {
         val told = Regex("(?<![.\\w])(ui\\.)?([a-z][A-Za-z]+)\\(").findAll(Tools.offered(emptySet()).single().description).map { it.groupValues[1] + it.groupValues[2] }.toSet()
         for (f in told) assertTrue(f, if (f.startsWith("ui.")) Regex("\\b${f.drop(3)}\\b[:,]").containsMatchIn(prelude) else "const $f =" in prelude || Regex("\\n    $f\\(").containsMatchIn(prelude))
         val calls = Regex("_op\\('(\\w+)'").findAll(prelude).map { it.groupValues[1] }.toSet()
-        assertEquals(setOf("apps", "db", "guide", "guideInfo", "scratch", "lookAt", "schedule", "testTriage", "trial", "routine", "notify", "ask", "capabilities", "modelSearch", "modelAdd", "modelRemove"), calls - Tools.Group.entries.flatMap { it.calls }.toSet())
+        assertEquals(setOf("apps", "db", "guide", "guideInfo", "scratch", "lookAt", "schedule", "testTriage", "trial", "routine", "notify", "ask", "capabilities", "modelSearch", "modelAdd", "modelRemove", "liveStop"), calls - Tools.Group.entries.flatMap { it.calls }.toSet())
     }
 
     @Test fun whatsDescribedTakesWhatItsSaidTo() {

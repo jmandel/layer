@@ -1103,6 +1103,8 @@ private fun ChatPane(
     val compactions = remember(path) { CompactionSummary.Branch(path) }
     val contextUsage by remember(agent, chat.id) { agent.observeContext(chat.id) }.collectAsState()
     val trialPreviews by agent.trialPreviews.collectAsState()
+    val watches by agent.liveWatches.collectAsState()
+    val notices by agent.watches.notices.collectAsState()
     val trialPreview = trialPreviews[chat.id]
     var expandedCompactions by rememberSaveable(chat.id) { mutableStateOf(emptyList<String>()) }
     val idle = run == null
@@ -1305,6 +1307,13 @@ private fun ChatPane(
                 }
                 // By the box they came from, and out of the way of what's being read.
                 key(chat.id) {
+                    notices[chat.id]?.let { message ->
+                        Row(Modifier.padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Text(message, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
+                            TextButton({ agent.watches.dismissNotice(chat.id) }) { Text("Dismiss") }
+                        }
+                    }
+                    watches[chat.id]?.let { WatchCard(agent, it) }
                     Waiting(chat.id, run?.queued.orEmpty(), room, gutter, run?.transfer != null) { a ->
                         // One already being changed goes back first, as far as it's got.
                         agent.putBack(chat.id, undone = false)
@@ -2023,9 +2032,9 @@ fun Composer(
                         tint = if (host.voice.listening) scheme.primary else scheme.onSurfaceVariant,
                     )
                     if (onStop != null && ownership !is ScreenOwnership.RecoveryRequired) {
-                        if (ready) LayerIconButton(R.drawable.ic_helm_stop, "Stop", onClick = onStop)
+                        if (ready) LayerIconButton(R.drawable.ic_helm_stop, "Stop this answer", onClick = onStop)
                         else IconButton(onStop, Modifier.size(TouchMin), colors = IconButtonDefaults.iconButtonColors(containerColor = scheme.primary, contentColor = scheme.onPrimary)) {
-                            Icon(painterResource(R.drawable.ic_helm_stop), "Stop", Modifier.size(24.dp))
+                            Icon(painterResource(R.drawable.ic_helm_stop), "Stop this answer", Modifier.size(24.dp))
                         }
                     }
                     if (ready) SendButton(if (onStop != null) usual else null) { send(it) }
@@ -2219,5 +2228,54 @@ private fun FileRow(files: List<Attached>, onRemove: ((Attached) -> Unit)?, onVi
                 }
             }
         }
+    }
+}
+
+@Composable
+internal fun WatchCard(agent: Agent, watch: LiveWatchView, onStop: () -> Unit = {
+    agent.stopWatching(watch.chatId, watch.token)
+}) {
+    val ready = watch.state == WatchState.Ready
+    var viewing by remember(watch.token) { mutableStateOf(false) }
+    val seconds by produceState(0L, watch.deadline, ready) {
+        while (!ready) {
+            value = ((watch.deadline - android.os.SystemClock.elapsedRealtime() + 999) / 1000).coerceAtLeast(0)
+            kotlinx.coroutines.delay(1000)
+        }
+    }
+    Surface(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
+        shape = MaterialTheme.shapes.medium,
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+    ) {
+        Column(Modifier.padding(horizontal = 12.dp, vertical = 6.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(if (ready) "● Screen update ready" else "◉ Watching ${watch.app}",
+                    Modifier.weight(1f), style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.primary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                if (!ready) Text("%d:%02d".format(seconds / 60, seconds % 60), style = MaterialTheme.typography.labelMedium)
+            }
+            Text(watch.purpose, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            if (ready) Text(if (watch.expired) "Screen closed. Update saved for this chat." else "I’ll check it after this answer.",
+                style = MaterialTheme.typography.bodySmall)
+            Row(Modifier.horizontalScroll(rememberScrollState())) {
+                if (!watch.expired) TextButton({ viewing = true },
+                    Modifier.semantics { contentDescription = "View watched screen" }) { Text("View screen") }
+                if (!ready) TextButton({ agent.watches.checkNow(watch.token) },
+                    Modifier.semantics { contentDescription = "Check watched screen now" },
+                    enabled = watch.state == WatchState.Armed && !watch.checking) { Text("Check now") }
+                TextButton(onStop) { Text("Stop watching") }
+            }
+        }
+    }
+    if (viewing && !watch.expired) androidx.compose.ui.window.Dialog({ viewing = false }) {
+        var retained by remember { mutableStateOf(false) }
+        DisposableEffect(watch.token) {
+            val release = agent.watches.preview(watch.token)
+            retained = release != null
+            onDispose { release?.invoke() }
+        }
+        if (retained) LiveScreen(watch.display, watch.shape,
+            Modifier.aspectRatio(watch.shape.width.toFloat() / watch.shape.height))
     }
 }

@@ -213,6 +213,8 @@ internal class ContextBudget(limit: Int?, val shared: Boolean) {
  * besides the chat: the instructions and the tools.
  */
 class Compactor(private val store: Store, private val history: History, private val limit: (ModelChoice) -> Int?, private val told: (String) -> Pair<String, List<ToolDef>>) {
+    internal var liveWake: (String) -> LiveWake? = { null }
+
     /** What the provider counted in the last request, and what it was taken for here. */
     private class Report(val model: ModelChoice, val leaf: String?, val tokens: Int, val estimate: Int)
     private val reports = ConcurrentHashMap<String, Report>()
@@ -236,7 +238,7 @@ class Compactor(private val store: Store, private val history: History, private 
 
     private fun size(c: Chat, policy: ContextPolicy = policyFor(c)): Size {
         val (system, tools) = told(c.id)
-        return calibratedSize(c, history.request(c, system, tools, null, null, policy.limit, policy))
+        return calibratedSize(c, history.request(c, system, tools, null, null, policy.limit, policy, liveWake(c.id)))
     }
 
     private fun calibratedSize(c: Chat, asked: History.Request): Size {

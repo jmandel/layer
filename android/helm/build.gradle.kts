@@ -15,6 +15,7 @@ android {
     defaultConfig {
         applicationId = "dev.mandel.layer.helm"
         minSdk = 34
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         targetSdk = 35
         versionCode = 1
         versionName = "0.1"
@@ -64,6 +65,11 @@ dependencies {
     implementation("io.github.dokar3:quickjs-kt:1.1.4")
     // Reads text that apps draw without describing it. The model comes with Google Play services.
     implementation("com.google.android.gms:play-services-mlkit-text-recognition:19.0.2")
+
+    androidTestImplementation(compose)
+    androidTestImplementation("androidx.compose.ui:ui-test-junit4")
+    androidTestImplementation("androidx.test:runner:1.5.0")
+    debugImplementation("androidx.compose.ui:ui-test-manifest")
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")

@@ -50,12 +50,29 @@ object Phone {
     @Volatile private var appContext: Context? = null
     @Volatile private var staleEvicted: CompletableDeferred<Unit>? = null
 
-    private val listener = object : IHelmListener.Stub() {
-        override fun onOpenedByOwner(screen: Int) { openedByOwner.value = screen; ownerTook.tryEmit(screen) }
-        override fun onPreview(screen: Int, availability: String) { frames.tryEmit(screen to PreviewAvailability.valueOf(availability)) }
+    @Volatile internal var watches: LiveWatchManager? = null
+    internal val screenDirty = kotlinx.coroutines.flow.MutableSharedFlow<Pair<Int, String>>(
+        extraBufferCapacity = 1, onBufferOverflow = kotlinx.coroutines.channels.BufferOverflow.DROP_OLDEST,
+    )
+
+    init {
+        scope.launch { screenDirty.collect { (display, token) -> watches?.dirty(display, token) } }
     }
 
-    internal fun attach(binder: IBinder) {
+    private fun listenerFor(binder: IBinder) = object : IHelmListener.Stub() {
+        override fun onScreenDirty(screen: Int, token: String) { screenDirty.tryEmit(screen to token) }
+        override fun onWatchTaken(screen: Int, token: String) { watches?.taken(screen, token) }
+        override fun onOpenedByOwner(screen: Int) {
+            if (_server.value?.asBinder() !== binder) return
+            openedByOwner.value = screen
+            ownerTook.tryEmit(screen)
+        }
+        override fun onPreview(screen: Int, availability: String) {
+            if (_server.value?.asBinder() === binder) frames.tryEmit(screen to PreviewAvailability.valueOf(availability))
+        }
+    }
+
+    @Synchronized internal fun attach(binder: IBinder) {
         val s = IHelmServer.Stub.asInterface(binder)
         // A server from before an update runs the old code: replace it immediately.
         if (runCatching { s.version() }.getOrNull() != HelmServer.VERSION) {
@@ -63,14 +80,17 @@ object Phone {
             staleEvicted?.complete(Unit)
             return
         }
+        if (_server.value?.asBinder() === binder) return
         runCatching {
-            binder.linkToDeath({
+            binder.linkToDeath({ synchronized(Phone) {
                 if (_server.value?.asBinder() === binder) {
                     _server.value = null
+                    watches?.lost(binder)
                     appContext?.let { ctx -> scope.launch { connect(ctx) } }
                 }
-            }, 0)
-            s.setListener(listener)
+            } }, 0)
+            s.setListener(listenerFor(binder))
+            _server.value?.let { watches?.lost(it.asBinder()) }
             _server.value = s
         }
     }

@@ -69,11 +69,45 @@ class Worker(
     internal var linked: (Execution,String) -> Unit = { _,_ -> }
     internal var promoted: (String) -> Unit = {}
     internal var personalAdmissionWaitMs: Long = 90_000L
-    private val lock = Any()
+    internal val lock = Any()
+    internal var attachScreen: (Run) -> Run = { it }
+    internal var retireWatch: (String) -> Unit = {}
+    internal var ready: (LiveWake) -> Boolean = { false }
+    internal var delivered: (LiveWake) -> Unit = {}
+    private val pending = mutableMapOf<String, LiveWake>()
+
+    internal fun liveWake(id: String) = synchronized(lock) { busy[id]?.wake }
+    internal fun cancelWake(id: String, token: String) = synchronized(lock) {
+        if (pending[id]?.token == token) pending.remove(id)
+    }
+
+    internal fun wake(event: LiveWake): Boolean = synchronized(lock) {
+        val id = event.chatId
+        if (!ready(event) || id in pending || store.open.value[id] == null) return false
+        pending[id] = event
+        deliver(id)
+        true
+    }
+
+    private fun deliver(id: String): Boolean {
+        val event = pending[id] ?: return false
+        if (id in busy || id in deferred || store.open.value[id]?.pendingQuestions() != null) return false
+        pending.remove(id)
+        if (!ready(event) || store.open.value[id] == null) return false
+        launchRun(id, emptyList(), null, resumable = false, wake = event) { work(id) }
+        return true
+    }
+
+    internal fun yieldWatch(id: String) = synchronized(lock) {
+        val b = busy.getValue(id)
+        check(!b.stopped && !b.armed && b.execution == null)
+        b.reason = YieldReason.LiveWatch
+        active?.clear(id)
+    }
     private val busy = HashMap<String, Busy>()
     private val deferred = mutableMapOf<String,List<Ask>>()
     @Volatile internal var foreground = true
-    internal fun forgetQueued(id: String) { synchronized(lock) { deferred.remove(id) } }
+    internal fun forgetQueued(id: String) { synchronized(lock) { retireWatch(id); deferred.remove(id) } }
 
     internal fun resumeQueued() = synchronized(lock) {
         if (!foreground) return@synchronized
@@ -86,7 +120,11 @@ class Worker(
 
     init { store.wrote = unread::saved }
 
-    private class Busy(val execution: Execution? = null, val resumable: Boolean = true) {
+    internal enum class YieldReason { ScheduledWait, TriggerDisposition, Questions, LiveWatch }
+
+    private class Busy(val execution: Execution? = null, val resumable: Boolean = true, val wake: LiveWake? = null) {
+        var reason: YieldReason? = null
+        val liveYield get() = reason == YieldReason.LiveWatch
         val scheduled get() = execution?.spec
         var remaining = scheduled?.maxSteps
         var outcome: Outcome? = null
@@ -96,7 +134,7 @@ class Worker(
         var now: List<Ask> = emptyList()
         var killer: Job? = null
         var stopped = false
-        var armed = false
+        val armed get() = reason != null
     }
 
     private class Turn(val id: String = newId()) {
@@ -148,8 +186,8 @@ class Worker(
         promoted(id)
     }
 
-    internal fun armed(id: String) = synchronized(lock) {
-        busy[id]?.armed = true
+    internal fun armed(id: String, reason: YieldReason = YieldReason.ScheduledWait) = synchronized(lock) {
+        busy[id]?.reason = reason
     }
 
     fun edit(id: String, ask: String, text: String, files: List<Attached>) {
@@ -325,6 +363,7 @@ class Worker(
 
     /** The owner asks something again in other words, as [e]. */
     fun rewrite(id: String, e: Entry) = idle(id, go = true) {
+        retireWatch(id)
         promote(id)
         unread.read(id, listOf(Ask(e.id, e.text, e.files, How.NEXT)))
         store.edit(id) { it.with(e) }
@@ -359,7 +398,7 @@ class Worker(
         keep(id)
         val t = b.turn ?: return
         // A committed question has already ended the turn. finish() reads this message next.
-        if (t.job.isCompleted || t.job.isCancelled || (b.armed && t.running == null)) return
+        if (b.liveYield || t.job.isCompleted || t.job.isCancelled || (b.armed && t.running == null)) return
         store.phase(id, "Interrupting", clock())
         t.job.cancel()
         if (t.running != null) kill(id, b, t.job)
@@ -478,11 +517,14 @@ class Worker(
         resumable: Boolean = spec == null,
         startedAt: Long = System.currentTimeMillis(),
         resumeCount: Int = 0,
+        wake: LiveWake? = null,
         doing: suspend () -> Unit,
     ): Busy {
-        val b = Busy(spec, resumable = spec == null && resumable)
+        val b = Busy(spec, resumable = spec == null && resumable, wake = wake)
         busy[id] = b
-        store.begin(Run(id, startedAt, "Starting", statusAt = clock(), queued = queued))
+        val run = Run(id, startedAt, "Starting", statusAt = clock(), queued = queued)
+        store.begin(if (spec == null) attachScreen(run) else run)
+        if (wake != null) delivered(wake)
         if (b.resumable) active?.mark(id, startedAt, appUpdateTime, resumeCount)
         keep(id)
         if (spec == null) began()
@@ -534,11 +576,12 @@ class Worker(
                 if (read(id, listOf(first))) return start(id, rest)
                 if (rest.isNotEmpty()) read(id, rest)
             }
+            if (b.resumable) active?.clear(id)
+            if (deliver(id)) return
             store.end(id)
             unread.hold(id, emptyList())
-            if (b.resumable) active?.clear(id)
         }
-        if (b.scheduled == null) ended(id)
+        if (b.scheduled == null && !b.liveYield) ended(id)
     }
 
     private suspend fun work(id: String) {
@@ -686,7 +729,7 @@ class Worker(
                     t.job.ensureActive()
                     val text = checkNotNull(presented.questions).fallback
                     store.edit(id) { c -> c.update(e.id) { it.copy(text = text, tool = presented) } }
-                    busy.getValue(id).armed = true
+                    busy.getValue(id).reason = YieldReason.Questions
                     t.running = null
                 }
             } else {

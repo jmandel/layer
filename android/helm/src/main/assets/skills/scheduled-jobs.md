@@ -4,13 +4,28 @@ Start with `print(schedule.list())` so you never duplicate an existing job. Call
 
 ## Choose the smallest job that fits
 
-- One-time check back in this chat (5–1800 s, up to 5 hops): `schedule.wait(seconds, prompt)` (end this turn after setting it; cancel with `schedule.cancelWait()`).
-- One-time wait in this chat (fires once on first match, then ends):
-  - Simple public HTTPS poll (60–3600 s, deadline <= 24 h):
-    `print(schedule.watch({everySeconds:60, until:Date.now()+3600000, url:"https://build.example/status", check:"return JSON.parse(sample.body).done", prompt:"Summarize the completed build"}))`
-  - Notification wait:
-    `print(schedule.waitForNotification({app:"com.example.shop", channel:"orders", match:{titleContains:"Shipped", exclude:["promotion"]}, until:Date.now()+3600000, prompt:"Tell me which order shipped"}))`
-- Recurring checks, multi-step app checks, or standalone scheduled jobs: `schedule.add(spec)`.
+| Goal | Use |
+|---|---|
+| Wait briefly for a control after navigation | `ui.wait(...)` |
+| Watch an open app screen for a few minutes | `live.watch(...)` |
+| Check back once in this chat | `schedule.wait(seconds,prompt)` |
+| React once to a matching notification | `schedule.waitForNotification(...)` |
+| Check a public HTTPS condition | `schedule.watch(...)` |
+| Run on a fixed schedule or notification | `schedule.add({when,...})` or `schedule.add({trigger,...})` |
+| Change the next wakeup as work progresses | `schedule.add({initialPhase,phases,...})` |
+
+Live Watches keep the current screen open. Durable routines survive
+restarts and reopen what they need on each execution.
+
+Use one mechanism per goal. Never monitor by looping, sleeping, or
+repeatedly calling schedule.get().
+
+For one-time check-ins use 5–1800 seconds, up to five hops.
+Public HTTPS checks run every 60–3600 seconds with a deadline within
+24 hours. A notification wait also needs a deadline within 24 hours.
+
+Use schedule.cancelWait() for a scheduled chat wait and live.stop()
+for a Live Watch.
 
 ## Core routine patterns
 
@@ -58,6 +73,104 @@ print(keep.test.inspect()); // transcript, notifications, wouldFinish, scratch/w
 keep.test.close();
 ```
 
+## Named wakeup phases
+
+Use phases when different stages need different wakeups. Each phase
+can listen for a notification, wait afterSeconds, or do both.
+The first accepted wakeup wins.
+
+```js
+const job = schedule.add({
+  name: "Follow task progress",
+  initialPhase: "waiting",
+  phases: {
+    waiting: {
+      notification: {
+        app: "com.example.app",
+        match: {textContains: "Complete"}
+      },
+      afterSeconds: 900
+    },
+    checking: {afterSeconds: 120}
+  },
+  js: {
+    code: `
+      if (phase === "waiting") {
+        return Resolved(
+          {outcome: "Time to verify", wake: triggerData.kind},
+          {phase: "checking"}
+        );
+      }
+
+      return Agent({reason: "Verify the current task status"});
+    `
+  },
+  agent: {
+    prompt: `Verify the task status in the app.
+If complete, report the result and call
+trigger.resolve({outcome:"Complete"}, {done:true}).
+If still pending, call
+trigger.resolve({outcome:"Pending"}, {phase:"waiting"}).
+If owner input is required, call trigger.needsOwner({question}).`
+  }
+});
+print(job);
+```
+
+Replace the example package with the installed app's package or
+unique label.
+
+- `phase` is the current phase.
+- `triggerData.kind` is `"notification"`, `"timeout"`, or `"manual"`.
+- `triggerData.events` contains the matching notification batch.
+- `Resolved(data)` or `trigger.resolve(data)` rearms the current phase.
+- `{phase:"name"}` selects the next phase.
+- `{done:true}` ends the entire routine.
+- Never combine `phase` and `done`.
+- Store progress in `routine.scratch`. Do not edit the definition to
+  advance a phase.
+
+Use `afterSeconds` for a delay relative to phase entry, from 30 seconds
+to 30 days. Use `when` for a fixed clock or recurring schedule.
+
+## Test a particular phase
+
+Use a private trial to exercise a later phase directly.
+
+```js
+keep.test = schedule.trial(job.id, {
+  phase: "checking",
+  scratch: {attempts: 2},
+  triggerData: {kind: "timeout"}
+});
+
+print(keep.test.step());
+```
+
+Inspect the proposed action. To simulate a triage decision:
+
+```js
+print(keep.test.reply({
+  decision: "Resolved",
+  data: {outcome: "Still pending"},
+  phase: "waiting"
+}));
+
+print(keep.test.inspect());
+keep.test.close();
+```
+
+Inspect phase, requestedPhase, nextPhase, wouldRearm, wouldFinish,
+and nextWakeup. Also check scratchChanges, workspaceChanges, and
+notifications.
+
+Trial scratch overrides apply only to the private copy. A trial never
+changes the real routine's phase or schedule.
+
+Use reply(...) for simulated observations. run() executes the proposed
+action and may use real external tools. For isolated JS triage testing,
+use schedule.testTriage(id, sample, {phase, scratch}).
+
 ### 3. Deterministic recurring check with `js` triage and `routine.scratch`
 
 ```js
@@ -78,27 +191,10 @@ print(schedule.add({
 
 Add `agent: {prompt, maxSteps?}` alongside `js` when triage should escalate via `return Agent(data)` only on interesting changes.
 
-## Named phases
-
-Use phases when the next wakeup depends on the outcome of a check. Supply `initialPhase` and 1–16 named phases in place of `when` or `trigger`. Each phase takes a notification filter, an integer `afterSeconds` from 30 through 2592000, or both. Up to eight apps can participate.
-
-```js
-schedule.add({
-  name: "Follow shipment",
-  initialPhase: "waiting",
-  phases: {
-    waiting: {notification: {app: "com.example.shop"}, afterSeconds: 900},
-    checking: {afterSeconds: 120}
-  },
-  ask: {prompt: "Check delivery status. If in transit, call trigger.resolve({outcome:'in transit'}, {phase:'checking'}). When delivered, notify me and resolve with {done:true}."}
-})
-```
-
-The first wakeup consumes both sources. A matching notification received by Helm and observed by the deadline wins a tie. Triage and agent JS can read `phase`, `routine.phase` and frozen `triggerData` with `kind` of `notification`, `timeout` or `manual`. The agent also has `trigger.phase`. Resolve with no options to repeat, with `{phase:"checking"}` to switch or with `{done:true}` to finish. These options apply to both `Resolved` in triage and `trigger.resolve` in agent JS. Waiting for owner input suspends wakeups. Failures rearm the same phase until the third consecutive failure pauses it.
-
-Try `schedule.trial(id, {phase:"checking", scratch:{attempts:2}, triggerData:{kind:"timeout"}})`. Scratch fixtures merge into a private copy before tracking changes. Inspect `nextPhase`, `wouldRearm`, `wouldFinish` and `nextWakeup`. To simulate a decision, use `trial.reply({decision:"Resolved", data:"checked", phase:"waiting"})`. Live trial steps can still take real external actions.
-
 ## Reference
+
+- Use `initialPhase` and `phases` instead of `when` or `trigger`. Define 1–16 phases across up to eight apps. Each `afterSeconds` runs from phase entry, including reentry. Resolving without options repeats the current phase. Waiting for owner input suspends wakeups.
+- `schedule.trial(id, {phase, scratch, triggerData})` and `schedule.testTriage(id, sample, {phase, scratch})` default to the current phase and merge scratch fixtures privately.
 
 - **Thread modes (`threadMode`, never pass `chatId`):**
   - `"SHARED"` (default): reuses one dedicated routine chat, separate from this conversation.

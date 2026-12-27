@@ -42,6 +42,7 @@ class RunService : Service() {
                 else -> working()
             }
             startForeground(ID, initial, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+            running = true
             if (!following) awake.acquire(6 * 60 * 60_000L)
         } catch (e: Exception) {
             if (resume) resuming.value = false
@@ -50,6 +51,11 @@ class RunService : Service() {
             return START_NOT_STICKY
         } finally {
             JobReceiver.release(intent?.getStringExtra(HANDOFF))
+        }
+        if (intent?.action == STOP_WATCH) {
+            val id = intent.getStringExtra(CHAT)
+            val watch = intent.getStringExtra(WATCH_TOKEN)
+            if (id != null && watch != null) agent.stopWatching(id, watch)
         }
         if (intent?.action == STOP) {
             intent.getStringExtra(CHAT)?.let(agent::stop)
@@ -72,10 +78,11 @@ class RunService : Service() {
             scope.launch {
                 while (true) {
                     manager(this@RunService).notify(ID, working())
-                    combine(agent.runs, jobs.foreground, resuming) { _, _, _ -> idle() || shown != text() }.first { it }
+                    combine(agent.runs, jobs.foreground, resuming, agent.liveWatches) { _, _, _, _ -> idle() || shown != text() }.first { it }
                     delay(if (idle()) 400 else 700)
                     if (idle()) break
                 }
+                running = false
                 following = false
                 if (awake.isHeld) awake.release()
                 stopForeground(STOP_FOREGROUND_REMOVE)
@@ -85,9 +92,11 @@ class RunService : Service() {
         return START_NOT_STICKY
     }
 
-    private fun idle() = !resuming.value && jobs.foreground.value.isEmpty() && agent.runs.value.isEmpty()
+    private fun idle() = !resuming.value && jobs.foreground.value.isEmpty() && agent.runs.value.isEmpty() && agent.liveWatches.value.isEmpty()
 
     override fun onDestroy() {
+        if (running) agent.watches.serviceEnded()
+        running = false
         additional.forEach { manager(this).cancel(it, WAITING) }
         scope.cancel()
         if (awake.isHeld) awake.release()
@@ -96,7 +105,7 @@ class RunService : Service() {
 
     private var shown: Pair<Map<String, ScreenOwnership.Transfer?>, String>? = null
 
-    private fun text() = agent.runs.value.mapValues { it.value.transfer } to summary()
+    private fun text() = agent.runs.value.mapValues { it.value.transfer } to (summary() + agent.liveWatches.value.values.map { it.token to it.state })
 
     private fun summary(): String = jobs.foreground.value.values.joinToString("") { it.plan.spec.name + "\n" } + agent.runs.value.values.sortedBy { it.startedAt }.joinToString("\n") { r ->
         "${title(r)}: ${statusOf(r)}"
@@ -130,7 +139,7 @@ class RunService : Service() {
         shown = text()
         val runs = agent.runs.value.values.sortedBy { it.startedAt }
         val transfers = runs.filter { it.transfer != null }
-        val primary = runs.singleOrNull()?.takeIf { jobs.foreground.value.isEmpty() && it.transfer != null }
+        val primary = runs.singleOrNull()?.takeIf { agent.liveWatches.value.isEmpty() && jobs.foreground.value.isEmpty() && it.transfer != null }
         val extra = transfers.filter { it != primary }.associateBy { it.chatId }
         (additional - extra.keys).forEach { manager(this).cancel(it, WAITING) }
         extra.forEach { (id, run) -> manager(this).notify(id, WAITING, waiting(run)) }
@@ -157,19 +166,42 @@ class RunService : Service() {
                     PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
                 b.addAction(Notification.Action.Builder(null, "Stop", stop).build())
             }
-        } else if (one == null) b.setStyle(Notification.BigTextStyle().bigText(summary()))
-        else {
+        } else if (one == null) {
+            if (runs.isNotEmpty()) b.setStyle(Notification.BigTextStyle().bigText(summary()))
+        } else {
             b.setUsesChronometer(true).setWhen(one.startedAt)
             val stop = PendingIntent.getService(
                 this, one.chatId.hashCode(), Intent(this, RunService::class.java).setAction(STOP).putExtra(CHAT, one.chatId),
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
             )
-            b.addAction(Notification.Action.Builder(null, "Stop", stop).build())
+            b.addAction(Notification.Action.Builder(null, "Stop answer", stop).build())
+        }
+        agent.liveWatches.value.values.firstOrNull()?.let { w ->
+            val ready = w.state == WatchState.Ready
+            if (tasks.isEmpty()) {
+                b.setContentTitle(when {
+                    ready -> "Screen update ready"
+                    runs.isEmpty() -> "Watching ${w.app}"
+                    else -> "Answering your question"
+                }).setContentText(when {
+                    ready -> "Will continue after this answer"
+                    runs.isEmpty() -> w.purpose
+                    else -> "Also watching ${w.app}"
+                }).setContentIntent(open(this, w.chatId))
+            }
+            val stop = PendingIntent.getService(this, 0, Intent(this, RunService::class.java)
+                .setAction(STOP_WATCH).setIdentifier(w.token).putExtra(CHAT, w.chatId).putExtra(WATCH_TOKEN, w.token),
+                PendingIntent.FLAG_IMMUTABLE)
+            b.addAction(Notification.Action.Builder(null, "Stop watching", stop).build())
         }
         return b.build()
     }
 
     companion object {
+        @Volatile internal var running = false
+            private set
+        private const val STOP_WATCH = "stop_watch"
+        private const val WATCH_TOKEN = "watch_token"
         private const val ID = 1
         private const val WORKING = "working"
         private const val DONE = "done"

@@ -452,7 +452,6 @@ internal object RoutineWorkspace {
                         "Update the workspace only when useful.",
                 )
             }
-            append("\nIn a phased routine, triage can read phase and triggerData and return Resolved(data, {phase: name}) or Resolved(data, {done:true}).")
             if (snapshot.playbook.isNotBlank()) {
                 append("\n\nPlaybook\n")
                 if (snapshot.playbook.length <= maxPlaybook) {

@@ -47,6 +47,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -104,6 +105,8 @@ data class Run(
     val screenApp: String? = null,
     /** Consecutive failed or no-op screen interactions on the current screen. */
     val screenErrors: Int = 0,
+    val sessionId: String? = null,
+    val runToken: String = newId(),
 )
 
 internal val Run.transfer get() = ownership as? ScreenOwnership.Transfer
@@ -324,7 +327,7 @@ class Agent(private val app: Context) {
                 delay(75)
                 val view = if (chat.model == model) chat else chat.copy(model = model)
                 val (system, tools) = told(chatId)
-                compactor.usage(view, history.request(view, system, tools, null, run, policy.limit, policy))
+                compactor.usage(view, history.request(view, system, tools, null, run, policy.limit, policy, worker.liveWake(chatId)))
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
@@ -342,6 +345,13 @@ class Agent(private val app: Context) {
             syncNow()
         }
     }, active = activeRuns, appUpdateTime = appUpdateTime)
+
+    private fun interactivePhone(id: String) = execution(id) == null && !guests.containsKey(id) &&
+        !trials.containsKey(id) && !scripts.containsKey(id) && Tools.Group.PHONE !in disabled(id)
+
+    internal val watches = LiveWatchManager(app, scope, worker, store, ::interactivePhone)
+    internal val liveWatches = watches.watches
+    internal fun stopWatching(id: String, token: String) = watches.stop(id, token)
 
     private val sync: Sync = Sync(app, chats, store, skills, idle = { id, f -> worker.idle(id, go = false, f) }, drop = ::remove)
 
@@ -364,6 +374,7 @@ class Agent(private val app: Context) {
     }
 
     init {
+        compactor.liveWake = worker::liveWake
         scope.launch {
             try {
                 val waiting = drafts.files + unread.files // before the chats, or one sent meanwhile would be in neither
@@ -379,6 +390,8 @@ class Agent(private val app: Context) {
                     }
                 }
                 store.found { chats.db.heads() }
+                watches.recover()?.let(activeRuns::clear)
+                Phone.watches = watches
                 ready.complete(Unit)
                 val news = notRead() - prefs.getStringSet("told", emptySet()).orEmpty()
                 _trouble.value = when {
@@ -694,7 +707,11 @@ class Agent(private val app: Context) {
     /** Turns a group of tools on or off, in [chatId] or, with none, for new chats. */
     fun allow(g: Tools.Group, on: Boolean, chatId: String?) {
         fun Set<Tools.Group>.with() = if (on) this - g else this + g
-        if (chatId != null) return store.edit(chatId) { it.copy(off = it.off.with()) }
+        if (chatId != null) return synchronized(worker.lock) {
+            store.edit(chatId) { it.copy(off = it.off.with()) }
+            if (!on && g == Tools.Group.PHONE) watches.stop(chatId)
+            Unit
+        }
         _off.update { it.with() }
         prefs.edit().putStringSet("off", _off.value.map { it.name }.toSet()).apply()
     }
@@ -751,6 +768,7 @@ class Agent(private val app: Context) {
     fun rerun(chatId: String, entryId: String, model: ModelChoice? = null) {
         val q = chat(chatId)?.question(entryId) ?: return
         worker.idle(chatId, go = true) {
+            watches.stop(chatId)
             if (model != null) choose(model, chatId)
             store.edit(chatId) { it.copy(leaf = q.id) }
         }
@@ -763,11 +781,15 @@ class Agent(private val app: Context) {
     }
 
     /** Shows the branch through [entryId]. */
-    fun show(chatId: String, entryId: String) = worker.idle(chatId, go = false) { store.edit(chatId) { it.copy(leaf = it.newestLeaf(entryId)) } }
+    fun show(chatId: String, entryId: String) = worker.idle(chatId, go = false) {
+        watches.stop(chatId)
+        store.edit(chatId) { it.copy(leaf = it.newestLeaf(entryId)) }
+    }
 
     /** Copies the chat up to [entryId] into a new one. Returns its id. */
     fun branch(chatId: String, entryId: String): String? {
         val from = chat(chatId) ?: return null
+        watches.stop(chatId)
         val c = from.branch(entryId)
         store.branch(chatId, c)
         workingData { this.branch(chatId, c) }
@@ -776,6 +798,7 @@ class Agent(private val app: Context) {
     }
 
     fun delete(id: String) {
+        watches.stop(id)
         stop(id)
         store.list.update { l -> l?.filter { it.id != id } }
         drafts.drop(id)
@@ -792,6 +815,7 @@ class Agent(private val app: Context) {
     }
 
     internal suspend fun purgeNow(id: String) {
+        watches.stop(id)
         stop(id)
         cacheScopes.remove(id)
         runCatching { RunService.clear(app, id) }
@@ -821,6 +845,7 @@ class Agent(private val app: Context) {
     }
 
     private fun remove(id: String) {
+        watches.stop(id)
         cacheScopes.remove(id)
         questionDrafts.drop(id)
         val files = store.delete(id)
@@ -863,7 +888,11 @@ class Agent(private val app: Context) {
     }
 
     private fun transfer(id: String, reserve: (Run) -> ScreenOwnership.Transfer?) {
-        val run = store.transition(id, reserve) ?: return
+        val run = synchronized(worker.lock) {
+            val reserved = store.transition(id, reserve) ?: return
+            watches.stop(id)
+            reserved
+        }
         val screen = run.screen ?: return
         val pending = run.ownership as ScreenOwnership.Transfer
         desks[id]?.clearObservation()
@@ -887,7 +916,7 @@ class Agent(private val app: Context) {
                 if (next == ScreenOwnership.Helm) activeRuns.resume(id)
                 val preview = if (next == ScreenOwnership.Helm) servers[id]?.availability(screen) else null
                 store.change(id) {
-                    if (it.ownership != pending || it.screen != screen) it
+                    if (it.runToken != run.runToken || it.ownership != pending || it.screen != screen) it
                     else it.copy(ownership = next, appLabel = label, screenApp = pkg, screenErrors = 0,
                         preview = preview ?: PreviewAvailability.Unknown, read = "", looked = null, pictureScale = null)
                 }
@@ -901,7 +930,7 @@ class Agent(private val app: Context) {
             Phone.frames.collect { (screen, availability) ->
                 val run = store.runs.value.values.firstOrNull { it.screen == screen } ?: return@collect
                 store.change(run.chatId) {
-                    if (it.screen != screen || it.ownership is ScreenOwnership.Transfer) it else it.copy(preview = availability)
+                    if (it.runToken != run.runToken || it.screen != screen || it.ownership is ScreenOwnership.Transfer) it else it.copy(preview = availability)
                 }
             }
         }
@@ -909,14 +938,17 @@ class Agent(private val app: Context) {
 
     fun preview(screen: Int, active: Boolean) {
         val run = store.runs.value.values.firstOrNull { it.screen == screen } ?: return
-        store.transition(run.chatId) { if (it.screen == screen) it.ownership.preview(active) else null }
+        synchronized(worker.lock) {
+            if (active) watches.stop(run.chatId)
+            store.transition(run.chatId) { if (it.screen == screen && it.runToken == run.runToken) it.ownership.preview(active) else null }
+        }
     }
 
     suspend fun ownerInput(screen: Int, action: (IHelmServer) -> Unit) {
         val run = store.runs.value.values.firstOrNull { it.screen == screen } ?: return
         run.operations.withLock {
             val current = store.run(run.chatId)
-            if (current?.screen == screen && current.ownership == ScreenOwnership.OwnerPreview) servers[run.chatId]?.let(action)
+            if (current?.runToken == run.runToken && current.screen == screen && current.ownership == ScreenOwnership.OwnerPreview) servers[run.chatId]?.let(action)
         }
     }
 
@@ -1271,6 +1303,10 @@ class Agent(private val app: Context) {
             if (Tools.Group.PHONE in off) return
             if (Phone.server.value?.asBinder()?.isBinderAlive != true) store.phase(id, "Connecting phone")
             val server = (if (Phone.connect(app)) Phone.server.value else null) ?: return
+            store.run(id)?.takeIf { it.sessionId != null }?.let { run ->
+                check(watches.attached(run, server)) { "Screen disconnected" }
+                store.withHelm(id) { run.screen?.let(server::resetScreenReading) }
+            }
             servers[id] = server
             findFunctions(server, id)
         }
@@ -1304,7 +1340,7 @@ class Agent(private val app: Context) {
             val view = if (chat.model == model) chat else chat.copy(model = model)
             val policy = contextPolicy(id, model, run)
             val (system, tools) = told(id)
-            val asked = history.request(view, system, tools, nudge, run, policy.limit, policy)
+            val asked = history.request(view, system, tools, nudge, run, policy.limit, policy, worker.liveWake(id))
             val usage = compactor.usage(view, asked)
             val estimate = asked.estimate
             activeContexts.update { it + (id to Snapshot(view, usage)) }
@@ -1343,9 +1379,14 @@ class Agent(private val app: Context) {
                 trials.remove(tid)?.let { session -> scope.launch { session.close() } }
             }
             guests[id]?.work?.cancel()
-            desks.remove(id)?.let { d -> scope.launch { d.close(); if (desks.isEmpty()) lookup.rest() } }
+            desks.remove(id)?.let { d -> runCatching { d.close(); if (desks.isEmpty()) lookup.rest() } }
             val server = servers.remove(id)
-            val screen = store.run(id)?.screen ?: return
+            val leaving = store.run(id) ?: return
+            if (leaving.sessionId != null && (liveWatches.value.containsKey(id) || server == null)) {
+                watches.leave(leaving)
+                return
+            }
+            val screen = leaving.screen ?: return
             if (server == null) return
             if (store.run(id)?.ownership == ScreenOwnership.Finished && server.availability(screen) == PreviewAvailability.Visible) {
                 runCatching { server.picture(screen, 900) }.getOrNull()?.let { b ->
@@ -1354,7 +1395,7 @@ class Agent(private val app: Context) {
                     store.edit(id) { it.copy(pictureAt = leaf) }
                 }
             }
-            runCatching { server.releaseScreen(screen) }
+            if (leaving.sessionId != null) watches.leave(leaving) else runCatching { server.releaseScreen(screen) }
         }
 
         override suspend fun perform(id: String, call: Entry): String = try {
@@ -1415,7 +1456,7 @@ class Agent(private val app: Context) {
         val hasWorkspace = !guests.containsKey(id) && job?.kind == JobKind.ROUTINE && job.recurring
         val system = buildString {
             append(system(id, phone, local))
-            if (triggerAgent(id) != null) append("\n" + Tools.TRIGGER)
+            if (triggerAgent(id) != null) append("\n" + Tools.triggerPrompt(job!!))
             if (hasWorkspace && run != null) {
                 val trial = trials[id]
                 val block = if (trial != null) {
@@ -1447,7 +1488,7 @@ class Agent(private val app: Context) {
         }
         val toolOff = without(id) + if (phone) emptySet() else NEED_PHONE
         return system to buildList {
-            addAll(if (local) Tools.localOffered(toolOff, scheduling = interactive, routineWorkspace = hasWorkspace) else Tools.offered(toolOff, scheduling = interactive, routineWorkspace = hasWorkspace))
+            addAll(if (local) Tools.localOffered(toolOff, scheduling = interactive, routineWorkspace = hasWorkspace, phased = job?.phased == true) else Tools.offered(toolOff, scheduling = interactive, routineWorkspace = hasWorkspace, phased = job?.phased == true))
             if (compacts(id)) add(Compactor.TOOL)
             if (canAskUser(id)) add(Questions.TOOL)
         }
@@ -1664,12 +1705,21 @@ class Agent(private val app: Context) {
             ?: triggerAgent(id)?.takeIf { it.spec.phased }
         val js = JsSession({
             app.assets.open("prelude.js").bufferedReader().use { it.readText() } + "\ndb.chat = ${JSONObject.quote(id)};" +
+                (worker.liveWake(id)?.let {
+                    "\nconst liveWake = (function freeze(x){if(x && typeof x==='object'){Object.values(x).forEach(freeze);Object.freeze(x)}return x})(JSON.parse(${JSONObject.quote(it.json().toString())}));"
+                } ?: "") +
                 (if (triggerAgent(id) != null) TRIGGER_BRIDGE else "") +
                 (context?.let { run ->
                     (run.activePhase?.let { "\nconst phase = ${JSONObject.quote(it)};" } ?: "") +
                     "\nconst triggerData = (function freeze(x){if(x && typeof x==='object'){Object.values(x).forEach(freeze);Object.freeze(x)}return x})(JSON.parse(_triggerInput()));"
                 } ?: "")
-        }, nap = { desks[id]?.clearObservation(); awaitRunHelm(id); worker.nap(id, it); awaitRunHelm(id) }) { what, args -> call(id, server, what, args) }
+        }, nap = {
+            if (watches.provisional(id)) throw Halt()
+            desks[id]?.clearObservation()
+            awaitRunHelm(id)
+            worker.nap(id, it)
+            awaitRunHelm(id)
+        }) { what, args -> call(id, server, what, args) }
         js.triggerInput = context?.triggerInput
         Desk(js, Lookup.One(chats.db, id, File(lookups, "$id.db")))
     }
@@ -1693,8 +1743,16 @@ class Agent(private val app: Context) {
         desk.clearObservation()
         desk.trialShown = null
         awaitRunHelm(id)
-        val ran = desk.session.model(a) { printed ->
-            if (!isTrial) store.tool(id, e.id) { it.copy(output = printed.takeLast(LIVE_TAIL)) }
+        val ran = try {
+            desk.session.model(a) { printed ->
+                if (!isTrial) store.tool(id, e.id) { it.copy(output = printed.takeLast(LIVE_TAIL)) }
+            }.also {
+                currentCoroutineContext().ensureActive()
+                watches.finishProgram(id, !desk.session.failed)
+            }
+        } catch (e: Throwable) {
+            watches.finishProgram(id, false)
+            throw e
         }
         awaitRunHelm(id)
         if (!isTrial) desk.session.whole()?.let { store.printed(id, e.id, it) }
@@ -1740,6 +1798,7 @@ class Agent(private val app: Context) {
 
     /** One call from a chat's program (assets/prelude.js). */
     private suspend fun call(id: String, server: IHelmServer?, what: String, a: JSONObject): String {
+        check(!watches.provisional(id)) { "End the program after arming a Live Watch" }
         if (what == "trial" || what == "testTriage") {
             store.withHelm(id) {
                 worker.check(id)
@@ -1767,7 +1826,18 @@ class Agent(private val app: Context) {
             worker.check(id)
         }
         disabled(id).firstOrNull { what in it.calls }?.let { return "error: the owner turned off ${it.label.lowercase()} for this chat" }
+        if (what in setOf("snapshot", "liveWatch", "liveStatus", "liveStop")) {
+            check(worker.working(id) && execution(id) == null && !guests.containsKey(id) &&
+                !trials.containsKey(id) && !scripts.containsKey(id)) { "Only available in interactive chats" }
+            return when (what) {
+                "liveStop" -> JSONObject().put("stopped", watches.stop(id)).toString()
+                "liveStatus" -> watches.status(id)
+                "snapshot" -> watches.snapshot(requireNotNull(server), requireNotNull(store.run(id)?.screen)).toString()
+                else -> watches.start(id, requireNotNull(server), a).also { desks[id]?.usedScreen = false }
+            }
+        }
         if (what == "paste") validatePaste(a)
+        if ((what == "open" || what in SCREEN_ACTIONS) && runState(id)?.sessionId != null) watches.beforeMutation(id)
         if(what=="capture" || what=="open" && a.optString("target").trim().startsWith(CACHE,true)){
             check(!guests.containsKey(id) && runState(id)?.ownership==ScreenOwnership.Helm)
             (app as? HelmApp)?.capturesReady?.await()
@@ -1798,7 +1868,7 @@ class Agent(private val app: Context) {
                 trial.state.trigger.transition(action, "Agent", a.text("json"), enforcePayload = true, done = done, requestedPhase = requestedPhase)
             } else {
                 app.jobs.transition(run, action, a.text("json"), done = done, requestedPhase = requestedPhase)
-                if (action != TriggerAction.Update) worker.armed(id)
+                if (action != TriggerAction.Update) worker.armed(id, Worker.YieldReason.TriggerDisposition)
             }
             return ""
         }
@@ -1847,7 +1917,7 @@ class Agent(private val app: Context) {
             if (Tools.Group.LINUX !in off) linux.refresh()
             return Tools.capabilities(off, server?.asBinder()?.isBinderAlive == true, linux.state.value,
                 scheduled(id), guests.containsKey(id), scripts.containsKey(id), id, models = modelsJson(),
-                modelCatalog = supportsModelCatalog() && !trials.containsKey(id)).toString()
+                modelCatalog = supportsModelCatalog() && !trials.containsKey(id), phase = execution(id)?.activePhase).toString()
         }
         if (what == "lookAt") {
             val path = a.getString("path")

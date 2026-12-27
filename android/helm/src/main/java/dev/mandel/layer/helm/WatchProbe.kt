@@ -68,7 +68,7 @@ internal object WatchProbe {
             val prelude =
                 """
                 (r => {
-                  const changes = new Map(), values = new Map(Object.entries(r.scratch))
+                  const changes = new Map(), values = new Map(Object.entries(r.scratch || {}))
                   function json(v) {
                     function validate(x, depth) {
                       if (depth > 64) throw Error()
@@ -90,6 +90,15 @@ internal object WatchProbe {
                     validate(v,0)
                     return JSON.stringify(v)
                   }
+                  if (r.mode === 'screen') {
+                    Object.freeze(r.sample.lines)
+                    const v = new Function('sample','"use strict";\n'+r.check)(Object.freeze(r.sample))
+                    if (v === false || v === null) return '{"triggered":false}'
+                    if (v !== true && (typeof v !== 'object' || Array.isArray(v))) throw Error()
+                    const value = json(v)
+                    if (value.length > 4096) throw Error()
+                    return JSON.stringify({triggered:true,value})
+                  }
                   const scratch = Object.freeze({
                     keys:()=>Array.from(values.keys()).sort(),
                     get:k=>values.has(k)?JSON.parse(values.get(k)):undefined,
@@ -100,7 +109,9 @@ internal object WatchProbe {
                   return JSON.stringify({triggered:!!value,value:value?json(value):undefined,changes:Array.from(changes.values())})
                 })(JSON.parse(${JSONObject.quote(request.toString())}))
             """
-            return JSONObject(js.evaluate<String>(prelude))
+            return JSONObject(js.evaluate<String>(prelude)).also {
+                if (request.optString("mode") == "screen") require(it.optString("value").toByteArray().size <= 4096)
+            }
         } finally {
             js.close()
         }
@@ -167,6 +178,27 @@ internal object WatchProbe {
                 .put("scratch", scratch)
                 .put("sample", spec.url?.let { get(it) } ?: JSONObject.NULL)
         currentCoroutineContext().ensureActive()
+        return submit(app, request)
+    }
+
+    suspend fun checkScreen(app: Context, check: String, sample: JSONObject): String? {
+        val answer = submit(app, JSONObject().put("mode", "screen").put("check", check).put("sample", sample))
+        return if (answer.getBoolean("triggered")) answer.getString("value") else null
+    }
+
+    private val slot = kotlinx.coroutines.sync.Mutex()
+
+    private suspend fun submit(app: Context, request: JSONObject): JSONObject {
+        val owner = Any()
+        try {
+            withTimeoutOrNull(8000) { slot.lock(owner) } ?: error("Probe busy")
+            return transport(app, request)
+        } finally {
+            if (slot.holdsLock(owner)) slot.unlock(owner)
+        }
+    }
+
+    private suspend fun transport(app: Context, request: JSONObject): JSONObject {
         val connected = CompletableDeferred<IWatchProbe>()
         val connection =
             object : ServiceConnection {

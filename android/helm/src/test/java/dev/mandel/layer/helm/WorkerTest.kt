@@ -1,6 +1,7 @@
 package dev.mandel.layer.helm
 
 import android.content.ContextWrapper
+import dev.mandel.layer.helm.server.IHelmServer
 import android.database.sqlite.SQLiteDatabase
 import dev.mandel.layer.client.inference.ChatMessage
 import dev.mandel.layer.client.inference.InferenceError
@@ -43,6 +44,416 @@ import kotlin.random.Random
 /** What becomes of what the owner says to a chat that's working. */
 @RunWith(RobolectricTestRunner::class)
 class WorkerTest {
+    @Test fun watchFailedInstallationUnwindsAndOwnerCanStopDuringBaseline() = test {
+        for (stop in listOf(false, true)) {
+            val h = Helm()
+            val d = Device(h)
+            if (stop) d.register = { token -> d.manager.stop(C, token) }
+            else d.available = false
+            d.arm()
+            assertTrue(d.manager.watches.value.isEmpty())
+            assertTrue(h.results.single().startsWith("error"))
+            withTimeout(5000) { d.released.await() }
+            assertEquals(1, d.stops.get())
+            assertEquals(1, d.releases.get())
+        }
+    }
+
+    @Test fun watchOwnerNowHasPriorityWhileWakeWaitsForLeave() = test {
+        val h = Helm()
+        val wake = h.event()
+        val leaving = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val contexts = mutableListOf<LiveWake?>()
+        h.model = { contexts += h.worker.liveWake(C); says("answer") }
+        h.leaving = { leaving.complete(Unit); release.await() }
+        h.say("first")
+        withTimeout(5000) { leaving.await() }
+        assertTrue(h.worker.wake(wake))
+        h.say("now", How.NOW)
+        release.complete(Unit)
+        h.over()
+        assertEquals(listOf("first", "now"), h.told)
+        assertEquals(listOf(null, null, wake), contexts)
+    }
+
+    @Test fun watchServiceLossCancelsAndPostsLocalNotice() = test {
+        val h = Helm()
+        val d = Device(h)
+        d.arm()
+        d.manager.serviceEnded()
+        withTimeout(5000) {
+            d.released.await()
+            d.manager.notices.first { C in it }
+        }
+        assertTrue(d.manager.watches.value.isEmpty())
+        assertEquals(1, h.asked.size)
+    }
+
+    @Test fun watchFallbackDetectsChangesWithoutEventsAndThreeFailuresEndSampling() = test {
+        for (available in listOf(true, false)) {
+            val h = Helm()
+            val d = Device(h, fallbackMs = 100)
+            d.arm()
+            val result = CompletableDeferred<LiveWake>()
+            h.model = { result.complete(requireNotNull(h.worker.liveWake(C))); says("answer") }
+            d.available = available
+            d.text = "Complete"
+            val event = withTimeout(5000) { result.await() }
+            assertEquals(if (available) "match" else "unavailable", event.reason)
+            assertEquals(if (available) 2 else 4, d.samples.get())
+            h.over()
+        }
+    }
+
+    @Test fun watchTimeoutWinsLateCheckAndDirtyDuringCheckOnlySchedulesOneFollowup() = test {
+        val h = Helm()
+        val d = Device(h)
+        d.arm()
+        val entered = CompletableDeferred<Unit>()
+        val resume = CompletableDeferred<Unit>()
+        val result = CompletableDeferred<LiveWake>()
+        h.model = { result.complete(requireNotNull(h.worker.liveWake(C))); says("done") }
+        val token = d.view.token
+        val deadline = d.view.deadline
+        d.predicate = {
+            if (it == "First") {
+                entered.complete(Unit)
+                resume.await()
+                null
+            } else {
+                d.clock = deadline
+                "true"
+            }
+        }
+        d.text = "First"
+        d.manager.dirty(7, token)
+        withTimeout(5000) { entered.await() }
+        d.text = "Second"
+        repeat(50) { d.manager.dirty(7, token) }
+        assertEquals(2, d.probes.get())
+        resume.complete(Unit)
+        val event = withTimeout(5000) { result.await() }
+        assertEquals("timeout", event.reason)
+        assertNull(event.observation)
+        assertEquals(3, d.probes.get())
+        h.over()
+    }
+
+    @Test fun watchReadyCanBeCancelledBeforeMutationOrDeliveredAfterAnswerStop() = test {
+        for (mutate in listOf(true, false)) {
+            val h = Helm()
+            val d = Device(h)
+            d.arm()
+            val entered = CompletableDeferred<Unit>()
+            val resume = CompletableDeferred<Unit>()
+            h.model = {
+                if (it == 2) flow {
+                    entered.complete(Unit)
+                    resume.await()
+                    emit(InferenceEvent.Delta("answer"))
+                    emit(InferenceEvent.Completed(Usage()))
+                } else says("continued")
+            }
+            h.say("How is it going?")
+            withTimeout(5000) { entered.await() }
+            d.text = "Complete"
+            d.manager.checkNow(d.view.token)
+            withTimeout(5000) { d.manager.watches.first { it[C]?.state == WatchState.Ready } }
+            assertEquals(0, h.kills.get())
+            if (mutate) {
+                d.manager.beforeMutation(C)
+                assertEquals(1, d.stops.get())
+                assertEquals(0, d.releases.get())
+                resume.complete(Unit)
+            } else h.worker.stop(C)
+            h.over()
+            withTimeout(5000) { d.released.await() }
+            assertEquals(if (mutate) 2 else 3, h.asked.size)
+            assertEquals(1, d.releases.get())
+        }
+    }
+
+    private inner class Device(val h: Helm, fallbackMs: Long = 12000) {
+        @Volatile var clock = 0L
+        val context = object : ContextWrapper(null) {
+            override fun getNoBackupFilesDir() = h.root
+        }
+        val released = CompletableDeferred<Unit>()
+        val stops = AtomicInteger()
+        val releases = AtomicInteger()
+        val samples = AtomicInteger()
+        val probes = AtomicInteger()
+        val binder = android.os.Binder()
+        @Volatile var text = "Waiting"
+        @Volatile var available = true
+        @Volatile var allowed = true
+        @Volatile var serving = true
+        var register: (String) -> Unit = {}
+        var predicate: suspend (String) -> String? = { if (it == "Complete") "true" else null }
+        val server = java.lang.reflect.Proxy.newProxyInstance(javaClass.classLoader, arrayOf(IHelmServer::class.java)) { _, method, args ->
+            when (method.name) {
+                "asBinder" -> binder
+                "topApp" -> "task"
+                "startScreenWatch" -> register(args!![1] as String)
+                "stopScreenWatch" -> stops.incrementAndGet()
+                "releaseScreen" -> { releases.incrementAndGet(); released.complete(Unit) }
+                "snapshotScreenText" -> {
+                    samples.incrementAndGet()
+                    if (available) """{"app":"task","text":"$text","lines":["$text"],"truncated":false}"""
+                    else """{"error":"unavailable"}"""
+                }
+                else -> error(method.name)
+            }
+        } as IHelmServer
+        val manager = LiveWatchManager(context, h.scope, h.worker, h.store, { allowed }, { it === server }, { serving }, { clock }, fallbackMs) { _, sample ->
+            probes.incrementAndGet()
+            predicate(sample.getString("text"))
+        }
+        val options get() = org.json.JSONObject().put("purpose", "Wait").put("check", "return false")
+        val view get() = manager.watches.value.getValue(C)
+        init {
+            h.leaving = { manager.leave(h.store.run(C)!!) }
+            h.model = { if (it == 1) calls("watch") else says("answer") }
+        }
+
+        suspend fun arm() {
+            h.tool = {
+                manager.start(C, server, options).also { manager.finishProgram(C, true) }
+            }
+            h.say("wait")
+            h.over()
+        }
+    }
+
+    @Test fun watchSurvivesProseAndTransfersToAutomaticContinuation() = test {
+        val h = Helm()
+        val d = Device(h)
+        d.arm()
+        assertNull(h.store.run(C))
+        assertEquals(WatchState.Armed, d.view.state)
+        val token = d.view.token
+        val continuation = CompletableDeferred<LiveWake?>()
+        val attached = mutableListOf<Int?>()
+        h.model = {
+            attached += h.store.run(C)?.screen
+            if (it == 3) continuation.complete(h.worker.liveWake(C))
+            says("answer")
+        }
+        h.say("How is it going?")
+        h.over()
+        assertEquals(token, d.view.token)
+        assertEquals(0, d.releases.get())
+        assertFalse(d.manager.stop(C, "old"))
+        d.text = "Complete"
+        d.manager.dirty(7, token)
+        assertEquals("match", withTimeout(5000) { continuation.await() }?.reason)
+        h.over()
+        withTimeout(5000) { d.released.await() }
+        assertEquals(listOf(7, 7), attached)
+        assertEquals(1, d.releases.get())
+        assertEquals(1, d.stops.get())
+        assertEquals(listOf("wait", "How is it going?"), h.told)
+    }
+
+    @Test fun watchInstallationDirtyAndCheckNowCoalesceAndRespectTokens() = test {
+        val d = Device(Helm())
+        d.register = { token -> repeat(20) { d.manager.dirty(7, token) } }
+        d.arm()
+        withTimeout(5000) { while (d.samples.get() < 2) delay(10) }
+        assertEquals(1, d.probes.get())
+        val token = d.view.token
+        d.manager.dirty(7, "stale")
+        d.manager.dirty(8, token)
+        delay(650)
+        assertEquals(2, d.samples.get())
+        d.manager.checkNow(token)
+        withTimeout(5000) { while (d.probes.get() < 2) delay(10) }
+        val dispose = d.manager.preview(token)!!
+        assertTrue(d.manager.stop(C, token))
+        assertFalse(d.manager.stop(C, token))
+        assertEquals(0, d.releases.get())
+        dispose()
+        dispose()
+        withTimeout(5000) { d.released.await() }
+        assertEquals(1, d.releases.get())
+    }
+
+    @Test fun watchInitialMatchAndFailedProgramDoNotYield() = test {
+        for (match in listOf(false, true)) {
+            val h = Helm()
+            val d = Device(h)
+            if (match) d.text = "Complete"
+            h.tool = {
+                val state = org.json.JSONObject(d.manager.start(C, d.server, d.options)).getString("state")
+                d.manager.finishProgram(C, match)
+                state
+            }
+            h.say("wait")
+            h.over()
+            assertEquals(if (match) "Matched" else "Armed", h.results.single())
+            assertTrue(d.manager.watches.value.isEmpty())
+            assertEquals(2, h.asked.size)
+            withTimeout(5000) { d.released.await() }
+        }
+    }
+
+    @Test fun watchStopAndBinderLossAreFencedByIdentity() = test {
+        for (taken in listOf(true, false)) {
+            val h = Helm()
+            val d = Device(h)
+            d.arm()
+            val token = d.view.token
+            d.manager.lost(android.os.Binder())
+            d.manager.taken(7, "stale")
+            assertEquals(token, d.view.token)
+            if (taken) d.manager.taken(7, token) else d.manager.lost(d.binder)
+            withTimeout(5000) { d.released.await() }
+            assertTrue(d.manager.watches.value.isEmpty())
+            assertEquals(1, h.asked.size)
+        }
+    }
+
+    @Test fun watchRecoveryNotifiesOnlyOnce() = test {
+        val h = Helm()
+        h.say("wait")
+        h.over()
+        val d = Device(h)
+        File(h.root, "screen-watch").writeText("""{"chatId":"chat","startedAt":0,"watchId":"old"}""")
+        assertEquals(C, d.manager.recover())
+        assertTrue(d.manager.notices.value.getValue(C).contains("watching ended"))
+        d.manager.dismissNotice(C)
+        assertNull(d.manager.recover())
+        assertTrue(d.manager.notices.value.isEmpty())
+        assertTrue(d.manager.watches.value.isEmpty())
+    }
+
+    @Test fun watchRejectsDisabledOrUnavailableServiceAndDuplicateRegistration() = test {
+        val h = Helm()
+        val d = Device(h)
+        h.tool = {
+            d.serving = false
+            assertTrue(runCatching { d.manager.start(C, d.server, d.options) }.isFailure)
+            d.serving = true
+            d.allowed = false
+            assertTrue(runCatching { d.manager.start(C, d.server, d.options) }.isFailure)
+            d.allowed = true
+            d.manager.start(C, d.server, d.options)
+            assertTrue(runCatching { d.manager.start(C, d.server, d.options) }.isFailure)
+            d.manager.finishProgram(C, true)
+            "armed"
+        }
+        h.say("wait")
+        h.over()
+        assertEquals(1, d.samples.get())
+        assertTrue(d.manager.stop(C))
+        withTimeout(5000) { d.released.await() }
+    }
+
+    private fun Helm.event(): LiveWake {
+        val event = LiveWake(C, newId(), "Wait", "match", "true", WatchBudget(0))
+        worker.ready = { it === event }
+        worker.delivered = { worker.ready = { false } }
+        worker.retireWatch = { worker.cancelWake(it, event.token) }
+        return event
+    }
+
+    @Test fun idleWakeIsInteractiveWithoutAnOwnerAskOrDuplicate() = test {
+        val h = Helm()
+        h.say("wait")
+        h.over()
+        val wake = h.event()
+        val seen = CompletableDeferred<LiveWake?>()
+        h.model = { seen.complete(h.worker.liveWake(C)); says("done") }
+        assertTrue(h.worker.wake(wake))
+        assertFalse(h.worker.wake(wake))
+        h.over()
+        assertEquals(wake, seen.await())
+        assertEquals(listOf("wait"), h.told)
+        assertEquals(2, h.asked.size)
+        assertTrue(h.unread.left.isEmpty())
+    }
+
+    @Test fun wakeDuringAnswerLeavesOwnerModelAndQueuesAlone() = test {
+        for (how in listOf(How.NEXT, How.AFTER)) {
+            val h = Helm()
+            val started = CompletableDeferred<Unit>()
+            val finish = CompletableDeferred<Unit>()
+            val wake = h.event()
+            val contexts = mutableListOf<LiveWake?>()
+            h.model = { n ->
+                contexts += h.worker.liveWake(C)
+                if (n == 1) flow {
+                    started.complete(Unit)
+                    emit(InferenceEvent.Delta("first answer"))
+                    finish.await()
+                    emit(InferenceEvent.Completed(Usage()))
+                } else says("answer")
+            }
+            h.say("first")
+            started.await()
+            assertTrue(h.worker.wake(wake))
+            assertFalse(h.worker.wake(wake))
+            h.say("second", how)
+            finish.complete(Unit)
+            h.over()
+            assertEquals(listOf(null, null, wake), contexts)
+            assertEquals(listOf("first", "second"), h.told)
+            assertEquals(0, h.kills.get())
+        }
+    }
+
+    @Test fun pendingWakeCanBeStoppedDuringToolOrLeave() = test {
+        for (duringLeave in listOf(true, false)) for (stop in listOf(true, false)) {
+            val h = Helm()
+            val entered = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
+            val wake = h.event()
+            val count = AtomicInteger()
+            h.worker.delivered = { count.incrementAndGet() }
+            h.model = { if (it == 1 && !duringLeave) calls("inspect") else says("ok") }
+            if (duringLeave) h.leaving = { entered.complete(Unit); release.await() }
+            else h.tool = { entered.complete(Unit); release.await(); "done" }
+            h.say("question")
+            entered.await()
+            assertTrue(h.worker.wake(wake))
+            h.worker.cancelWake(C, "stale")
+            if (stop) h.worker.forgetQueued(C)
+            release.complete(Unit)
+            h.over()
+            assertEquals(if (stop) 0 else 1, count.get())
+            assertEquals(0, h.cuts.get())
+            assertEquals(0, h.kills.get())
+        }
+    }
+
+    @Test fun unansweredQuestionDefersUntilOwnerAnswerFinishes() = test {
+        val h = Helm()
+        h.model = { if (it == 1) questions(Questions.NAME) else says("ok") }
+        h.say("ask")
+        h.over()
+        val q = h.chat.pendingQuestions()!!
+        val wake = h.event()
+        assertTrue(h.worker.wake(wake))
+        assertFalse(h.worker.working(C))
+        assertTrue(h.worker.answerQuestions(C, h.chat.leaf!!, q.id, listOf(Selection(setOf(1)))))
+        h.over()
+        assertEquals(3, h.asked.size)
+        assertEquals(2, h.told.size)
+    }
+
+    @Test fun liveYieldSkipsLaterCallsAndLeavesChatIdle() = test {
+        val h = Helm()
+        h.model = { calls("arm", "mutate") }
+        val calls = AtomicInteger()
+        h.tool = { calls.incrementAndGet(); h.worker.yieldWatch(C); "Armed" }
+        h.say("watch")
+        h.over()
+        assertEquals(1, calls.get())
+        assertEquals(1, h.asked.size)
+        assertEquals(ToolRun.State.STOPPED, h.chat.path.last { it.tool != null }.tool!!.state)
+    }
+
     private val roots = ArrayList<File>()
     private val scopes = ArrayList<CoroutineScope>()
     private val dbs = ArrayList<ChatDb>()
