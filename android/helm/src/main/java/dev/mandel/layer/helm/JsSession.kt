@@ -111,8 +111,16 @@ class JsSession(
             null
         }
         js.function("_done") { a -> if (!halted) {
-                if (a.size == 3) triage?.returned(a[1] as String, a[2] as String, done = false)
-                else if (a.size == 4) triage?.returned(a[1] as String, a[2] as String, done = a[3] as? Boolean == true)
+                if (a.size != 1) {
+                    require(a.size in 3..4)
+                    val kind = a[1] as String
+                    val options = if (a.size == 3) ResolutionOptions() else when (val raw = a[3]) {
+                        is Boolean -> ResolutionOptions(raw)
+                        is String -> ResolutionOptions.parse(org.json.JSONObject(raw).apply { only("done", "phase") }, kind == "Resolved")
+                        else -> error("Invalid resolution options")
+                    }
+                    triage?.returned(kind, a[2] as String, options.done, options.phase)
+                }
                 problem = a[0] as String
             }
             null }

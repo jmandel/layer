@@ -242,4 +242,49 @@ class TrialTest {
             session3.close()
         }
     }
+
+    @Test fun privatePhaseScratchAndSuccessorPreview() = runBlocking {
+        JobStore(File(temp.root, "phases.db")).use { store ->
+            val p = store.change(store.propose("chat", "add", null, phasedSpec(), clock()), clock())!!
+            store.writeWorkspaceFile(p.id, "check.js", "module.exports = () => Resolved(null)", "Owner")
+            store.setWorkspaceTriage(p.id, "check.js", "Owner")
+            fun seed(phase: String?, scratch: Map<String, String>) = TrialState.create(p, "trial", store.workspace(p.id),
+                store.workspaceFiles(p.id), listOf("old" to "1", "other" to "2"), phaseOverride = phase, scratchOverrides = scratch)
+            assertTrue(runCatching { seed("unknown", emptyMap()) }.isFailure)
+            assertTrue(runCatching { seed(null, mapOf("x" to "x".repeat(131073))) }.isFailure)
+            seed(null, emptyMap()).use { assertEquals("waiting", it.plan.activePhase) }
+            val state = seed("check", mapOf("old" to "null", "attempts" to "3"))
+            fun read(k: String) = state.scratch(JSONObject().put("action", "get").put("key", k))
+            assertEquals("null", read("old"))
+            assertEquals("2", read("other"))
+            assertEquals("3", read("attempts"))
+            assertEquals(0, state.scratchChangesJson().length())
+            val session = TrialSession("trial", "chat", state, Execution(p.spec), Chat("trial", "Trial"), null,
+                object : TrialDriver {
+                    override fun clock() = 0L
+                    override fun online() = true
+                    override fun ask(session: TrialSession): Flow<InferenceEvent> = error("unused")
+                    override suspend fun runTriage(session: TrialSession, effective: EffectiveScript, effects: ScriptEffects): Outcome = error("unused")
+                    override suspend fun runTool(session: TrialSession, call: Entry): Pair<String, String?> = error("unused")
+                    override suspend fun cleanup(session: TrialSession) {}
+                })
+            try {
+                session.step()
+                val reply = JSONObject().put("decision", "Resolved").put("phase", "missing").put("data", "ok")
+                assertTrue(runCatching { session.reply(reply) }.isFailure)
+                assertFalse(session.inspect().getBoolean("wouldRearm"))
+                val result = session.reply(reply.put("phase", "waiting"))
+                assertEquals("waiting", result.getString("requestedPhase"))
+                assertEquals(JSONObject.quote("ok"), state.trigger.lastData)
+                val preview = session.inspect()
+                assertEquals("check", preview.getString("phase"))
+                assertEquals("waiting", preview.getString("nextPhase"))
+                assertEquals(30, preview.getJSONObject("nextWakeup").getInt("afterSeconds"))
+                assertTrue(preview.getBoolean("wouldRearm"))
+                assertFalse(preview.getBoolean("wouldFinish"))
+                assertEquals(p, store.get(p.id))
+            } finally { session.close() }
+        }
+    }
+
 }

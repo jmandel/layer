@@ -48,7 +48,7 @@ internal class TrialSession(
     @Volatile var closed: Boolean = false
         private set
     @Volatile var lastActiveAt: Long = System.currentTimeMillis()
-    @Volatile var execution: Execution = initialExecution
+    @Volatile var execution: Execution = initialExecution.copy(activePhase = state.plan.activePhase)
     @Volatile var chat: Chat = initialChat
     @Volatile var inTriageScript: Boolean = false
 
@@ -188,7 +188,7 @@ internal class TrialSession(
         pendingTriage?.let { eff ->
             pendingTriage = null
             triageDone = true
-            val effects = ScriptEffects(legacy = !eff.triage)
+            val effects = ScriptEffects(legacy = !eff.triage, phases = state.plan.spec.phases.keys)
             execution = execution.copy(effectiveScript = eff)
             inTriageScript = true
             val result = try {
@@ -226,20 +226,25 @@ internal class TrialSession(
     suspend fun reply(args: JSONObject): JSONObject = withOperation {
         ensureOpen()
         pendingTriage?.let { eff ->
-            pendingTriage = null
-            triageDone = true
-            val effects = ScriptEffects(legacy = !eff.triage)
+            val effects = ScriptEffects(legacy = !eff.triage, phases = state.plan.spec.phases.keys)
             val err = if (args.has("error") && !args.isNull("error")) args.optString("error").ifBlank { null } else null
             val outcome = if (err != null) {
                 Outcome(ResultKind.Failed, err)
             } else {
                 val decision = args.optString("decision").ifBlank { null }
                     ?: error("For a triage proposal, pass {decision:'Resolved'|'Agent', data:...} or {error:'...'}")
-                val rawData = if (args.has("data") && !args.isNull("data")) args.get("data").toString() else "{}"
-                val done = args.optBoolean("done", false)
-                effects.returned(decision, rawData, done = done)
+                val rawData = when {
+                    args.has("dataJson") -> args.text("dataJson")
+                    !args.has("data") -> "{}"
+                    args.get("data") is String -> JSONObject.quote(args.getString("data"))
+                    else -> args.get("data").toString()
+                }
+                val options = ResolutionOptions.parse(args, decision == "Resolved")
+                effects.returned(decision, triggerPayload(rawData), options.done, options.phase)
                 Outcome(ResultKind.Success, "")
             }
+            pendingTriage = null
+            triageDone = true
             return@withOperation applyTriageResult(eff, outcome, effects, source = "synthetic")
         }
         val call = pendingCalls.removeFirstOrNull() ?: error("No pending proposal to reply to. Call step() first.")
@@ -259,7 +264,8 @@ internal class TrialSession(
         return@withOperation finishCallResult(output, null, err != null, source = "synthetic")
     }
 
-    fun inspect(): JSONObject {
+    suspend fun inspect(): JSONObject = withOperation {
+        ensureOpen()
         val status = when {
             closed -> "closed"
             terminalOutcome != null -> "done"
@@ -282,18 +288,22 @@ internal class TrialSession(
         state.wouldDisableTriageNote?.let { out.put("wouldDisableTriage", it) }
         pendingTriage?.let { out.put("pending", triageProposalJson(it)) }
             ?: pendingCalls.firstOrNull()?.let { out.put("pending", callProposalJson(it)) }
-        return out
+        out
     }
 
     suspend fun close() {
-        if (closed) return
-        closed = true
-        activeJob?.cancel()
+        synchronized(this) {
+            if (closed) return
+            closed = true
+            activeJob?.cancel()
+        }
         withContext(NonCancellable) {
-            runCatching { driver.cleanup(this@TrialSession) }
-            pictureFiles.values.forEach { runCatching { it.delete() } }
-            pictureFiles.clear()
-            state.close()
+            opLock.withLock {
+                runCatching { driver.cleanup(this@TrialSession) }
+                pictureFiles.values.forEach { runCatching { it.delete() } }
+                pictureFiles.clear()
+                state.close()
+            }
         }
     }
 
@@ -341,7 +351,7 @@ internal class TrialSession(
                         "Script",
                         next.transitionData,
                         enforcePayload = eff.triage,
-                        done = effects.done,
+                        done = effects.done, requestedPhase = effects.requestedPhase,
                     )
                 } else {
                     state.trigger.finishAgentWithoutDisposition(next.outcome.text)
@@ -423,12 +433,12 @@ internal class TrialSession(
         .put("scratchChanges", state.scratchChangesJson())
         .put("workspaceChanges", state.workspaceChangesJson())
 
-    private suspend fun <T> withOperation(block: suspend () -> T): T = opLock.withLock {
+    private suspend fun withOperation(block: suspend () -> JSONObject): JSONObject = opLock.withLock {
         touch()
         val job = currentCoroutineContext()[Job]
         activeJob = job
         try {
-            block()
+            state.preview(block())
         } finally {
             if (activeJob === job) activeJob = null
             touch()

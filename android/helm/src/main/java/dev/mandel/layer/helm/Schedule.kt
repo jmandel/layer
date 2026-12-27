@@ -249,6 +249,21 @@ private fun JSONObject.disabled() =
     if (!has("off")) emptySet()
     else getJSONArray("off").let { a -> List(a.length()) { Tools.Group.fromName(a.getString(it)) ?: error("Unknown tool group") }.toSet() }
 
+internal data class PhaseSpec(val notification: NotificationFilter? = null, val afterSeconds: Long? = null) {
+    val requiresExactAlarm get() = afterSeconds != null
+    fun json() = JSONObject().put("notification", notification?.json()).put("afterSeconds", afterSeconds)
+
+    companion object {
+        fun parse(o: JSONObject, resolve: ((String) -> String)? = null): PhaseSpec {
+            o.only("notification", "afterSeconds")
+            require(o.length() > 0) { "A phase needs a notification or afterSeconds" }
+            return PhaseSpec(
+                if (o.has("notification")) NotificationFilter.parse(o.getJSONObject("notification"), resolve) else null,
+                if (o.has("afterSeconds")) o.number("afterSeconds", 30, 2592000) else null)
+        }
+    }
+}
+
 internal data class JobSpec(
     val name: String,
     val trigger: Trigger?,
@@ -270,7 +285,13 @@ internal data class JobSpec(
     val threadMode: ConversationMode = ConversationMode.NEW_PER_RUN,
     val bindings: List<Binding> = emptyList(),
     val triage: Boolean = false,
+    val phases: Map<String, PhaseSpec> = emptyMap(),
+    val initialPhase: String? = null,
 ) {
+    val phased get() = phases.isNotEmpty()
+    val notificationPackages get() = phases.values.mapNotNull { it.notification?.packageName }.toSet()
+    fun phase(name: String) = requireNotNull(phases[name]) { "Unknown phase: $name" }
+
     val time
         get() = (trigger as? Trigger.Time)?.schedule
 
@@ -280,13 +301,14 @@ internal data class JobSpec(
     fun resetScratch(next: JobSpec) = prompt != next.prompt || code != next.code || bindings != next.bindings || off != next.off
 
     val label
-        get() = time?.label ?: (trigger as? Trigger.Notification)?.filter?.packageName ?: "Watch every $everySeconds s"
+        get() = if (phased) "${phases.size} phases" else time?.label ?: (trigger as? Trigger.Notification)?.filter?.packageName ?: "Watch every $everySeconds s"
 
     val recurring: Boolean
-        get() = waitHop == 0 && (time?.recurring == true || trigger is Trigger.Notification)
+        get() = waitHop == 0 && (phased || time?.recurring == true || trigger is Trigger.Notification)
 
     val cadenceTag: String
         get() = when {
+            phased -> "Multi-phase"
             kind == JobKind.WATCH -> "One-time watch"
             kind == JobKind.NOTIFICATION_WAIT -> "One-time wait"
             kind == JobKind.TIMER -> "One-time check-in"
@@ -297,6 +319,7 @@ internal data class JobSpec(
 
     val cadenceSummary: String
         get() = when {
+            phased -> "Multi-phase · $label"
             kind == JobKind.WATCH -> "One-time watch · checks every ${everySeconds ?: 0} s"
             kind == JobKind.NOTIFICATION_WAIT -> "One-time wait · $label"
             trigger is Trigger.Notification -> "Recurring · on $label notification"
@@ -306,9 +329,11 @@ internal data class JobSpec(
         }
 
     val requiresExactAlarm
-        get() = time is Schedule.Once || time is Schedule.Wall
+        get() = phases.values.any { it.requiresExactAlarm } || time is Schedule.Once || time is Schedule.Wall
 
     init {
+        require(notificationPackages.size <= 8)
+        if (phased) require(kind == JobKind.ROUTINE && initialPhase in phases && trigger == null)
         require(json.length <= 200_000) { "Oversized job" }
     }
 
@@ -394,7 +419,9 @@ internal data class JobSpec(
             val o = JSONObject(raw.toString())
             require(o.toString().length <= 200000)
             if (o.has("v")) o.number("v", 1, 1)
+            require(o.has("initialPhase") == o.has("phases"))
             if (o.optInt("waitHop") > 0) {
+                require(!o.has("phases"))
                 require(!o.has("v") && !o.has("js"))
                 val body = o.getJSONObject("ask")
                 val delay = (Schedule.parse(o.getJSONObject("when")) as Schedule.Once).delay / 1000
@@ -464,7 +491,7 @@ internal data class JobSpec(
                 "kind",
                 "when",
                 "trigger",
-                "threadMode",
+                "initialPhase", "phases", "threadMode",
                 "bindings",
                 "lateSeconds",
                 "ask",
@@ -477,13 +504,28 @@ internal data class JobSpec(
                 "waitHop")
             require(!o.has("waitHop") || o.number("waitHop", 0, 0) == 0L)
             val name = o.text("name").trim().also { require(it.length <= 160) }
-            require(o.has("when") != o.has("trigger") && o.has("js") != o.has("ask"))
-            val t = if (o.has("when")) JSONObject().put("time", o.get("when")) else o.getJSONObject("trigger")
-            require(t.length() == 1)
-            val trigger =
-                if (t.has("time")) Trigger.Time(Schedule.parse(t.getJSONObject("time")))
-                else Trigger.Notification(NotificationFilter.parse(t.getJSONObject("notification")))
-            val exact = trigger is Trigger.Time && trigger.schedule !is Schedule.Interval
+            require(listOf("when", "trigger", "phases").count(o::has) == 1 && o.has("js") != o.has("ask"))
+            val phases = sortedMapOf<String, PhaseSpec>()
+            val initial = if (o.has("phases")) {
+                val definitions = o.getJSONObject("phases")
+                require(definitions.length() in 1..16)
+                for (key in definitions.keys()) {
+                    require(key.matches(Regex("[A-Za-z][A-Za-z0-9_-]{0,39}")) && key !in setOf("constructor", "prototype"))
+                    phases[key] = PhaseSpec.parse(definitions.getJSONObject(key))
+                }
+                o.text("initialPhase").also { require(it in phases) }
+            } else null
+            val t = when {
+                initial != null -> null
+                o.has("when") -> JSONObject().put("time", o.get("when"))
+                else -> o.getJSONObject("trigger").also { require(it.length() == 1) }
+            }
+            val trigger = when {
+                t == null -> null
+                t.has("time") -> Trigger.Time(Schedule.parse(t.getJSONObject("time")))
+                else -> Trigger.Notification(NotificationFilter.parse(t.getJSONObject("notification")))
+            }
+            val exact = phases.values.any { it.requiresExactAlarm } || trigger is Trigger.Time && trigger.schedule !is Schedule.Interval
             require(exact || !o.has("lateSeconds") || legacyId != null) {
                 "lateSeconds only applies to exact schedules (at, inSeconds, daily, weekdays, weekly), not everySeconds or notifications"
             }
@@ -517,13 +559,15 @@ internal data class JobSpec(
             require(pins.length() <= 8)
             val bindings = List(pins.length()) { Binding.parse(pins.getJSONObject(it)) }
             require(bindings.sumOf { it.size } <= 16L shl 20)
-            if (trigger is Trigger.Notification) t.put("notification", trigger.filter.json())
+            if (trigger is Trigger.Notification) t!!.put("notification", trigger.filter.json())
             val json =
                 JSONObject()
                     .put("v", 1)
                     .put("kind", "ROUTINE")
                     .put("name", name)
                     .put("trigger", t)
+                    .put("initialPhase", initial)
+                    .put("phases", initial?.let { JSONObject().apply { phases.forEach { (k, v) -> put(k, v.json()) } } })
                     .put("threadMode", mode.name)
                     .put("bindings", pins)
                     .put("lateSeconds", late.takeIf { exact })
@@ -543,7 +587,7 @@ internal data class JobSpec(
                 json.toString(),
                 threadMode = mode,
                 bindings = bindings,
-                triage = triage)
+                triage = triage, phases = phases, initialPhase = initial)
         }
     }
 }

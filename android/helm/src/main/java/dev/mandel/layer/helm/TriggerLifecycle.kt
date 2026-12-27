@@ -52,8 +52,14 @@ internal data class Occurrence(
     val version: Int,
     val name: String,
     val summary: String = "",
-    val quiet: Boolean = true
+    val quiet: Boolean = true,
+    val phase: String? = null,
+    val armGeneration: Long = 0
 )
+
+internal fun Plan.canContinue(t: Occurrence) =
+    t.state.attention && id == t.job && revision == t.revision && armGeneration == t.armGeneration &&
+        (!spec.phased || phaseTriggerId == t.id && armState == ArmState.AwaitingOwner)
 
 internal data class TriggerEvent(
     val seq: Int,
@@ -62,8 +68,30 @@ internal data class TriggerEvent(
     val kind: String,
     val data: String?,
     val runId: String?,
-    val summary: String = if (seq == 1) "" else triggerSummary(data)
+    val summary: String = if (seq == 1) "" else triggerSummary(data),
+    val finishRoutine: Boolean = false,
+    val requestedPhase: String? = null,
 )
+
+internal data class ResolutionOptions(val done: Boolean = false, val phase: String? = null) {
+    fun validate(resolving: Boolean, phases: Set<String>) {
+        require(!(done && phase != null) && (resolving || !done && phase == null))
+        require(phase == null || phase in phases) { "Unknown phase: $phase" }
+    }
+
+    companion object {
+        fun parse(o: JSONObject, resolving: Boolean): ResolutionOptions {
+            require(!(o.has("phase") && o.has("done")))
+            require(resolving || !o.has("phase") && !o.has("done"))
+            return ResolutionOptions(if (o.has("done")) o.get("done") as Boolean else false,
+                if (o.has("phase")) o.text("phase") else null)
+        }
+    }
+}
+
+internal fun Plan.successor(requested: String?, done: Boolean): String? =
+    if (done) null else (requested ?: activePhase)?.also { spec.phase(it) }
+
 
 // Shared by copies of one execution. Only the transaction that appends an event advances the version.
 internal class TriggerLease(val id: String, @Volatile var version: Int)
@@ -92,21 +120,10 @@ internal fun triggerSummary(data: String?): String {
 internal const val TRIGGER_BRIDGE =
     """
 const trigger = Object.freeze({
+  get phase() { return typeof phase === "undefined" ? null : phase; },
   resolve: (...args) => {
-    if (args.length < 1 || args.length > 2) throw new Error('trigger.resolve(data, {done?}?)');
-    const a = {action: 'resolve', json: _encode(args[0])};
-    if (args.length === 2 && args[1] !== undefined) {
-      const opts = args[1];
-      if (!opts || typeof opts !== 'object' || Array.isArray(opts)) throw new Error('trigger.resolve options must be an object');
-      const keys = Object.keys(opts);
-      if (!keys.length) throw new Error('trigger.resolve options cannot be empty');
-      for (const k of keys) {
-        if (k !== 'done') throw new Error('Unknown trigger.resolve option: ' + k);
-      }
-      if (typeof opts.done !== 'boolean') throw new Error('done must be a boolean');
-      if (opts.done) a.done = true;
-    }
-    _op('trigger', a);
+    if (args.length < 1 || args.length > 2) throw new Error('trigger.resolve(data, {phase} or {done})');
+    _op('trigger', {action: 'resolve', json: _encode(args[0]), ..._resolution(args[1])});
   },
   needsOwner: (...args) => {
     if (args.length !== 1) throw new Error('Pass only data');

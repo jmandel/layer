@@ -44,12 +44,16 @@ class JobReceiver : BroadcastReceiver() {
                 if (intent.action == JobAlarms.FIRE) {
                     val uri = requireNotNull(intent.data)
                     val id = requireNotNull(uri.authority)
-                    val (rev, due) = uri.pathSegments
+                    val parts = uri.pathSegments
+                    require(uri.scheme == "helm-job" && parts.size in 2..3 && parts.all { it.matches(Regex("[0-9]+")) })
+                    val rev = parts.first()
+                    val due = parts.last()
+                    val generation = if (parts.size == 3) parts[1].toLong().also { require(it > Int.MAX_VALUE) } else 0L
                     val key = newId()
                     locks.entries.removeIf { !it.value.isHeld }
                     locks[key] = wake
                     try {
-                        handedOff = alarms.fire(id, rev.toInt(), due.toLong(), key)
+                        handedOff = alarms.fire(id, rev.toInt(), due.toLong(), key, generation)
                     } finally { if (!handedOff) locks.remove(key, wake) }
                 } else alarms.reconcile()
             } catch (e: Exception) {

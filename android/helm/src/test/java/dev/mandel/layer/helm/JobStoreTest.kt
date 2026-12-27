@@ -300,7 +300,7 @@ class JobStoreTest {
             reopen()
         }
         android.database.sqlite.SQLiteDatabase.openOrCreateDatabase(file, null).use {
-            assertEquals(4, it.version)
+            assertEquals(5, it.version)
             assertEquals(1L, it.count("select count(*) from quarantine"))
         }
     }
@@ -417,12 +417,12 @@ class JobStoreTest {
                 assertEquals(p.id, store.snapshot().issues.single().id)
             }
         }
-        android.database.sqlite.SQLiteDatabase.openOrCreateDatabase(file, null).use { it.version = 5 }
+        android.database.sqlite.SQLiteDatabase.openOrCreateDatabase(file, null).use { it.version = 6 }
         assertTrue(runCatching { JobStore(file) }.isFailure)
         android.database.sqlite.SQLiteDatabase.openOrCreateDatabase(file, null).use {
-            assertEquals(5, it.version)
+            assertEquals(6, it.version)
             assertEquals(1L, it.count("select count(*) from jobs"))
-            it.version = 4
+            it.version = 5
         }
         db = JobStore(file)
     }
@@ -649,4 +649,140 @@ class JobStoreTest {
         assertNull(db.pendingProposal(initial.plan.id))
         assertTrue(db.pendingProposals().isEmpty())
     }
+
+    private fun phased() = db.change(db.propose("origin", "add", null, phasedSpec(), t), t)!!
+
+    @Test fun phasedInstallReservesOnceAndRejectsStaleApprovals() {
+        val request = db.propose("origin", "add", null, phasedSpec(), t)
+        var reserved = 0L
+        assertTrue(runCatching { db.install(request, t) { reserved = it.armGeneration; error("offline") } }.isFailure)
+        val p = db.install(request, t) { assertEquals(reserved + 1, it.armGeneration) }
+        val pause = db.propose("origin", "pause", p.id, null, t)
+        val claim = db.claim(p.id, p.revision, 0, t, true, p.armGeneration)!!
+        assertEquals("manual", JSONObject(claim.input!!).getString("kind"))
+        val next = db.complete(claim.id, Outcome(ResultKind.Failed, "failed"), t)!!.first
+        reopen()
+        assertEquals(next, db.get(p.id))
+        assertTrue(runCatching { db.change(db.pendingProposal(p.id)!!, t) }.isFailure)
+        assertTrue(runCatching { db.change(pause, t) }.isFailure)
+        assertNull(db.claim(p.id, p.revision, next.next, t.copy(now = next.next), armGeneration = p.armGeneration))
+        assertEquals(p.revision, next.revision)
+    }
+
+    @Test fun phaseFailurePreemptionPauseResumeEditAndClockChanges() {
+        var p = phased()
+        val first = p
+        val shifted = p.adjusted(t.copy(now = t.now + 10000))
+        assertEquals(p.next + 10000, shifted.timeoutAt)
+        assertEquals(p.elapsed, shifted.elapsed)
+        assertEquals(t.elapsed + 30000, p.adjusted(t.copy(boot = 9)).elapsed)
+        for (i in listOf(1, 0, 2, 3)) {
+            val c = db.claim(p.id, p.revision, 0, t, true, p.armGeneration)!!
+            val result = if (i == 0) Outcome(ResultKind.Stopped, "preempted", neutral = true) else Outcome(ResultKind.Failed, "error")
+            p = db.complete(c.id, result, t)!!.first
+            assertEquals(if (i == 0) 1 else i, p.failures)
+        }
+        assertEquals(JobState.Paused, p.state)
+        assertNull(p.timeoutAt)
+        p = db.change(Proposal("", "resume", p), t.copy(now = t.now + 1000))!!
+        assertEquals(first.next + 1000, p.next)
+        assertEquals(first.revision, p.revision)
+        assertEquals(0, p.failures)
+        val c = db.claim(p.id, p.revision, 0, t, true, p.armGeneration)!!
+        db.pauseAll()
+        assertNull(db.complete(c.id, Outcome(ResultKind.Success, ""), t))
+        val next = db.change(db.propose("origin", "add", p.id, phasedSpec(), t), t)!!
+        assertEquals(p.revision + 1, next.revision)
+        assertTrue(next.armGeneration > p.armGeneration)
+    }
+
+    @Test fun missedPhasesRearmOnceAndHistoryIsBounded() {
+        var p = phased()
+        repeat(52) {
+            val now = t.copy(now = p.next + 1000000)
+            assertNull(db.claim(p.id, p.revision, p.next, now, armGeneration = p.armGeneration))
+            p = db.get(p.id)!!
+            assertEquals(now.now + 30000, p.next)
+        }
+        val history = db.transitions(p.id)
+        assertEquals(50, history.size)
+        assertEquals(p.armGeneration, history.first().generation)
+        assertTrue(history.all { it.cause == "missed" })
+        db.change(Proposal("", "remove", p), t)
+        db.clearOrphanHistory(p.id)
+        assertTrue(db.transitions(p.id).isEmpty())
+    }
+
+    @Test fun versionFourKeepsReceiptsProposalsAndRunningClaims() {
+        val p = arm(interval)
+        val task = claim(p)!!
+        val run = Execution(p.spec, task.id, p.id, p.revision, lease = task.lease)
+        db.transition(run, TriggerAction.Triage)
+        db.transition(run, TriggerAction.ScriptResolve, "{}", done = true)
+        val proposal = pending()
+        db.close()
+        android.database.sqlite.SQLiteDatabase.openOrCreateDatabase(file, null).use { sql ->
+            sql.execSQL("DROP INDEX run_arm")
+            for (table in listOf("jobs", "runs", "triggers", "inbox", "seen")) sql.execSQL("ALTER TABLE $table DROP COLUMN armGeneration")
+            for (column in listOf("activePhase", "timeoutAt", "armState", "phaseEpochs", "phaseTriggerId"))
+                sql.execSQL("ALTER TABLE jobs DROP COLUMN $column")
+            for (table in listOf("runs", "triggers")) sql.execSQL("ALTER TABLE $table DROP COLUMN phase")
+            sql.execSQL("ALTER TABLE proposals DROP COLUMN expectedGeneration")
+            sql.execSQL("ALTER TABLE trigger_events DROP COLUMN requestedPhase")
+            sql.execSQL("DROP TABLE phase_transitions")
+            sql.execSQL("DROP TABLE alarm_registrations")
+            sql.version = 4
+        }
+        db = JobStore(file)
+        assertEquals(proposal.token, db.pendingProposals().single().token)
+        assertEquals(0L, db.get(p.id)!!.armGeneration)
+        assertTrue(db.timeline(task.id).last().finishRoutine)
+        assertEquals(JobState.Finished, db.finish(task.id, Outcome(ResultKind.Failed, "interrupted"))!!.state)
+        reopen()
+        assertTrue(db.transitions(p.id).isEmpty())
+    }
+
+
+    @Test fun timerPhaseBridgeArmsAndFencesRealPendingIntentAcrossResume() {
+        val app = RuntimeEnvironment.getApplication()
+        val jobs = JobAlarms(app)
+        val alarms = shadowOf(app.getSystemService(AlarmManager::class.java))
+        ShadowAlarmManager.setCanScheduleExactAlarms(true)
+        val raw = JSONObject("""{"name":"Test","initialPhase":"start","phases":{"start":{"afterSeconds":60}},
+            "ask":{"prompt":"Go"}}""")
+        val added = JSONObject(jobs.bridge("origin", "add", JSONObject().put("spec", raw), emptySet(), ModelChoice(), null, false))
+        assertEquals("start", added.getString("phase"))
+        assertEquals(60, added.getJSONObject("nextWakeup").getInt("afterSeconds"))
+        val p = jobs.list.value.plans.single()
+        assertEquals(ConversationMode.SHARED, p.spec.threadMode)
+        assertEquals(p.alarmUri, shadowOf(alarms.scheduledAlarms.single().operation).savedIntent.data.toString())
+        jobs.approve(Proposal("", "pause", p))
+        assertTrue(alarms.scheduledAlarms.isEmpty())
+        jobs.approve(Proposal("", "resume", jobs.list.value.plans.single()))
+        val resumed = jobs.list.value.plans.single()
+        assertEquals(p.revision, resumed.revision)
+        assertNotEquals(p.armGeneration, resumed.armGeneration)
+        assertFalse(jobs.fire(p.id, p.revision, resumed.next, "stale", p.armGeneration))
+        assertFalse(jobs.fire(p.id, p.revision, resumed.next, "early", resumed.armGeneration))
+        jobs.reconcile()
+        assertEquals(1, alarms.scheduledAlarms.size)
+        val detail = JSONObject(jobs.bridge("origin", "get", JSONObject().put("id", p.id), emptySet(), ModelChoice(), null, false))
+        assertEquals(3, detail.getJSONArray("transitions").length())
+        jobs.approve(Proposal("", "remove", jobs.list.value.plans.single()))
+        assertTrue(alarms.scheduledAlarms.isEmpty())
+    }
+
+    @Test fun corruptActivePhaseQuarantinesOnlyThatRoutine() {
+        val p = phased()
+        val other = arm(interval)
+        db.close()
+        android.database.sqlite.SQLiteDatabase.openOrCreateDatabase(file, null).use {
+            it.execSQL("UPDATE jobs SET activePhase='bogus' WHERE id=?", arrayOf(p.id))
+        }
+        db = JobStore(file)
+        assertEquals(listOf(other), db.plans())
+        assertEquals(p.id, db.snapshot().issues.single().id)
+        assertEquals(listOf(p.alarmUri), db.retiredAlarms())
+    }
+
 }

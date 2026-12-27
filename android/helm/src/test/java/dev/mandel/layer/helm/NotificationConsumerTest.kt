@@ -242,4 +242,87 @@ class NotificationConsumerTest {
             assertEquals("00099", db.feed("Routine 99", 500).last().id)
         }
     }
+
+    private fun competing(): Plan {
+        val proposal = db.propose("chat", "add", null, phasedSpec(), t)
+        return db.change(proposal.copy(plan = proposal.plan.copy(phaseEpochs = mapOf("org.example.shop" to 1L))), t)!!
+    }
+
+    @Test fun committedBoundaryNotificationWinsConcurrentTimeout() {
+        val p = competing()
+        assertTrue(p.armGeneration > Int.MAX_VALUE)
+        assertEquals("${p.id}/${p.armGeneration}", p.subscription)
+        advance(30000)
+        send(event(p))
+        assertEquals(t.now, db.nextBatch()!!.second)
+        val pool = java.util.concurrent.Executors.newFixedThreadPool(2)
+        val barrier = java.util.concurrent.CyclicBarrier(2)
+        val winner = try {
+            listOf(WakeKind.Timeout, WakeKind.Notification).map { kind ->
+                pool.submit<Claim?> {
+                    barrier.await()
+                    db.claim(p.id, p.revision, p.next, t, armGeneration = p.armGeneration, wake = kind)
+                }
+            }.mapNotNull { it.get() }.single()
+        } finally { pool.shutdownNow() }
+        assertEquals("notification", JSONObject(winner.input!!).getString("kind"))
+        assertEquals(1, db.abandoned().size)
+        assertEquals(1, db.snapshot().triggers.size)
+        assertEquals(ArmState.Claimed, db.get(p.id)!!.armState)
+        assertNull(db.nextBatch())
+        val next = db.complete(winner.id, Outcome(ResultKind.Failed, "error"), t)!!.first
+        send(event(p))
+        assertNull(db.nextBatch())
+        assertNotEquals(p.subscription, next.subscription)
+        send(event(next))
+        assertNotNull(db.nextBatch())
+    }
+
+    @Test fun lateObservationCannotSupersedeTimeout() {
+        val p = competing()
+        advance(30001)
+        send(event(p))
+        assertNull(db.nextBatch())
+        val c = db.claim(p.id, p.revision, p.next, t, armGeneration = p.armGeneration)!!
+        val data = JSONObject(c.input!!)
+        assertEquals("timeout", data.getString("kind"))
+        assertEquals(p.timeoutAt, data.getLong("due"))
+        assertEquals("waiting", data.getString("phase"))
+        assertEquals(listOf(p.alarmUri), db.retiredAlarms())
+    }
+
+    @Test fun candidateReplacesCurrentSubscriptionAndClaimRemovesIt() {
+        val p = competing()
+        val snapshots = mutableListOf<JSONArray>()
+        val consumer = NotificationConsumer(db, {}, { error("unexpected") }) { _, subscriptions ->
+            snapshots += subscriptions
+            JSONObject().put("ok", true).put("blocked", JSONArray())
+        }
+        consumer.sync()
+        consumer.sync(p.copy(armGeneration = p.armGeneration + 1))
+        assertEquals(listOf(1, 1), snapshots.map { it.length() })
+        assertFalse(snapshots.first().getJSONObject(0).has("expiresAt"))
+        assertNotNull(db.claim(p.id, p.revision, 0, t, true, p.armGeneration))
+        consumer.sync()
+        assertEquals(0, snapshots.last().length())
+    }
+
+
+    @Test fun generationAndGrantBothFenceRevocation() {
+        val p = competing()
+        val paused = db.change(Proposal("", "pause", p), t)!!
+        val current = db.change(Proposal("", "resume", paused), t)!!
+        val consumer = NotificationConsumer(db, { stops.add(it) },
+            { JSONObject("""{"system":"ON","grant":"ALLOWED","epoch":2}""") }) { _, _ -> error("unexpected") }
+        assertTrue(runCatching { consumer.verify(p) }.isFailure)
+        assertEquals(current, db.get(p.id))
+        assertTrue(stops.isEmpty())
+        assertTrue(runCatching { consumer.verify(current) }.isFailure)
+        assertEquals(listOf(p.id), stops)
+        val revoked = db.get(p.id)!!
+        assertEquals("Review access", revoked.reason)
+        assertEquals(ArmState.Inactive, revoked.armState)
+        assertNotEquals(current.armGeneration, revoked.armGeneration)
+    }
+
 }

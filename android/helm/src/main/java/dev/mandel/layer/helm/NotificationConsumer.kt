@@ -14,9 +14,11 @@ import org.json.JSONObject
 
 internal const val HOUR = 3600000L
 internal val Plan.notification
-    get() = (spec.trigger as? Trigger.Notification)?.filter
+    get() = if (spec.phased) phaseSpec?.notification else (spec.trigger as? Trigger.Notification)?.filter
+internal val Plan.packages
+    get() = if (spec.phased) spec.notificationPackages else setOfNotNull(notification?.packageName)
 internal val Plan.subscription
-    get() = "$id/$revision"
+    get() = if (spec.phased) "$id/$armGeneration" else "$id/$revision"
 
 internal fun batchInput(events: List<JSONObject>, count: Int, manual: Boolean) =
     JSONObject().put("events", JSONArray(events)).put("count", count).put("omitted", count - events.size).put("manual", manual).toString()
@@ -74,18 +76,20 @@ internal class NotificationConsumer(
 
     private var installed: List<String>? = null
 
-    private fun desired(candidate: Plan?) = (db.plans() + listOfNotNull(candidate)).filter { it.active && it.notification != null }
+    private fun desired(candidate: Plan?) = (db.plans().filterNot { it.id == candidate?.id } + listOfNotNull(candidate))
+        .filter { it.wakeable && it.notification != null }.also { require(it.size <= 64) { "Too many notification subscriptions" } }
 
     private class AccessLost : IllegalStateException("Review access")
 
-    fun checkAccess(p: Plan): Long {
-        val pkg = requireNotNull(p.notification).packageName
+    fun checkAccess(p: Plan) = checkAccess(requireNotNull(p.notification).packageName, p.epoch)
+
+    fun checkAccess(pkg: String, expected: Long? = null): Long {
         val status = runBlocking { statusOf(pkg) }
         check(status.has("system")) { "Layer unavailable. Retry." }
         val epoch = status.getLong("epoch")
-        if (status.optString("grant") != "ALLOWED" || status.getString("system") == "OFF" || p.epoch != null && epoch != p.epoch)
+        if (status.optString("grant") != "ALLOWED" || status.getString("system") == "OFF" || expected != null && epoch != expected)
             throw AccessLost()
-        if (p.epoch == null) check(status.getString("system") == "ON") { "Layer is connecting. Retry." }
+        if (expected == null) check(status.getString("system") == "ON") { "Layer is connecting. Retry." }
         return epoch
     }
 
@@ -94,8 +98,7 @@ internal class NotificationConsumer(
         try {
             checkAccess(p)
         } catch (e: AccessLost) {
-            db.revoke(p)
-            stop(p.id)
+            if (db.revoke(p)) stop(p.id)
             throw e
         }
     }
@@ -103,7 +106,7 @@ internal class NotificationConsumer(
     fun repair() {
         installed = null
         db.plans()
-            .filter { it.notification != null && it.epoch != null }
+            .filter { it.wakeable && it.notification != null && it.epoch != null }
             .forEach { p -> runCatching { verify(p) }.onFailure { if (it !is AccessLost) throw it } }
         sync()
     }
@@ -137,8 +140,7 @@ internal class NotificationConsumer(
                 val p = plans.single { it.subscription == row.getString("id") }
                 if (p == candidate) error("Review access")
                 if (row.getString("error") in setOf("DENIED", "OFF")) {
-                    db.revoke(p)
-                    stop(p.id)
+                    if (db.revoke(p)) stop(p.id)
                 }
             }
             installed = ids

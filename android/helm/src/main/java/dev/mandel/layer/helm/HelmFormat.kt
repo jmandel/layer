@@ -64,6 +64,7 @@ internal fun formatCadence(
     compact: Boolean = false,
     is24Hour: Boolean = false,
 ): String {
+    if (spec.phased) return if (compact) spec.label else spec.cadenceSummary
     if (spec.kind == JobKind.WATCH) {
         val secs = spec.everySeconds ?: 0
         return if (compact) "Watching" else "Check every $secs sec"

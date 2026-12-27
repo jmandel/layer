@@ -121,7 +121,19 @@ private fun Definition(
         style = MaterialTheme.typography.labelLarge.tabular,
         color = if (state == JobState.Paused) scheme.onSurfaceVariant else scheme.primary,
     )
-    next?.let {
+    if (spec.phased) {
+        var showing by rememberSaveable(spec) { mutableStateOf(preview) }
+        DisclosureRow(title = "Phases · starts in ${spec.initialPhase}", expanded = showing, onToggle = { showing = !showing })
+        if (showing) spec.phases.forEach { (name, phase) ->
+            val sources = buildList {
+                phase.notification?.let { add("Notification from ${it.packageName}") }
+                phase.afterSeconds?.let { add("after $it s") }
+            }
+            Detail("$name · " + sources.joinToString(" or "))
+            phase.notification?.let { CodeBox(it.json().toString(2)) }
+        }
+    }
+    next?.takeUnless { spec.phased }?.let {
         val prefix = if (spec.time is Schedule.Interval) "Next · ~" else "Next · "
         Text(prefix + formatHumanTime(it, now, is24Hour = is24Hour), style = MaterialTheme.typography.titleMedium.tabular)
     }
@@ -253,6 +265,7 @@ internal fun JobCard(request: Proposal, openChat: ((String) -> Unit)? = null) {
         if (schedule) p.spec.time?.next(ClockReading(now, ZoneId.systemDefault(), SystemClock.elapsedRealtime(), 0), p.consumed) else null
     HelmCard(Modifier.padding(vertical = 8.dp)) {
         Text(p.spec.name, style = MaterialTheme.typography.titleMedium)
+        if (p.spec.phased) Detail("Phase · ${p.activePhase ?: p.spec.initialPhase}")
         if (!request.expectedWait.isNullOrEmpty()) Detail("Replaces the current wait")
         Definition(
             p.spec,
@@ -320,6 +333,10 @@ internal fun planStatus(
     now: Long = System.currentTimeMillis(),
     is24Hour: Boolean = false,
 ): String {
+    if (p.spec.phased) {
+        val reason = p.reason ?: issue?.reason ?: "Grant alarm access".takeIf { blocked && p.active && p.requiresExactAlarm }
+        return if (reason != null) "[${p.activePhase}] ${friendlyRoutineReason(reason)}" else p.phaseStatus(now, is24Hour)
+    }
     if (last?.result?.kind == ResultKind.Running) return "Running"
     p.reason?.let { return friendlyRoutineReason(it) }
     issue?.let { return friendlyRoutineReason(it.reason) }
@@ -529,20 +546,21 @@ private fun waitLabel(p: Plan, now: Long = System.currentTimeMillis(), is24Hour:
 private fun AccessButton(p: Plan?, approve: @Composable () -> Unit) {
     val ctx = LocalContext.current
     val jobs = ctx.jobs
-    val pkg = p?.notification?.packageName
-    if (pkg == null) {
+    val packages = p?.packages.orEmpty()
+    if (packages.isEmpty()) {
         approve()
         return
     }
     val checked by jobs.checked.collectAsState()
     val scope = androidx.compose.runtime.rememberCoroutineScope()
-    var settingUp by remember(pkg) { mutableStateOf(false) }
-    val allowed by
-        produceState<Boolean?>(null, pkg, checked) {
+    var settingUp by remember(packages) { mutableStateOf(false) }
+    val missing by produceState<List<String>?>(null, packages, checked) {
+        value = packages.filter { pkg ->
             val status = jobs.notifications.notificationStatus(pkg, Scope.MATCH)
-            value = status.optString("grant") == "ALLOWED" && status.optString("system") == "ON"
+            status.optString("grant") != "ALLOWED" || status.optString("system") != "ON"
         }
-    when (allowed) {
+    }
+    when (missing?.isEmpty()) {
         true -> approve()
         null -> {
             val show by
@@ -557,7 +575,7 @@ private fun AccessButton(p: Plan?, approve: @Composable () -> Unit) {
                 {
                     settingUp = true
                     scope.launch {
-                        jobs.notifications.requestNotificationAccess(
+                        for (pkg in missing.orEmpty()) jobs.notifications.requestNotificationAccess(
                             pkg, Scope.MATCH, "Send matching text to Helm for this approved routine or wait and its selected model")
                         runCatching { ctx.startActivity(LayerClient.accessIntent()) }
                             .onFailure { jobs.problem.value = "Install or update Layer, then retry" }
@@ -565,7 +583,7 @@ private fun AccessButton(p: Plan?, approve: @Composable () -> Unit) {
                     }
                 },
                 enabled = !settingUp) {
-                    Text(if (settingUp) "Opening…" else "Open Layer")
+                    Text(if (settingUp) "Opening…" else "Allow in Layer · ${missing.orEmpty().joinToString()}")
                 }
     }
 }
@@ -713,6 +731,14 @@ internal fun Scheduled(
                                 destination = destination,
                                 openChat = openChat,
                             )
+                            if (p.spec.phased) {
+                                Text(p.phaseStatus(System.currentTimeMillis(), is24Hour), style = MaterialTheme.typography.titleMedium)
+                                val recent = list.transitions.filter { it.job == p.id }.take(5)
+                                if (recent.isNotEmpty()) Detail("Recent transitions")
+                                recent.forEach {
+                                    Detail(formatHumanTime(it.at, is24Hour = is24Hour) + " · " + it.description())
+                                }
+                            }
                             if (triggers.isEmpty() && records.isEmpty()) {
                                 Detail("No runs yet")
                             }
@@ -862,7 +888,7 @@ private fun Actions(plan: Plan, running: Boolean, access: Boolean) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             if (running) {
                 FilledTonalButton({ jobs.change { jobs.stopRoutine(plan.id) } }, Modifier.weight(1f)) { Text("Stop") }
-            } else if (plan.state != JobState.Finished && plan.reason != "Review access" && plan.reason != "Linked chat deleted") {
+            } else if ((!plan.spec.phased || plan.wakeable) && plan.state != JobState.Finished && plan.reason != "Review access" && plan.reason != "Linked chat deleted") {
                 FilledTonalButton({ change("runNow") }, Modifier.weight(1f)) { Text("Run now") }
             }
             if (plan.active) {
@@ -981,6 +1007,7 @@ private fun TriggerDetail(list: JobList, id: String, gutter: Dp, modifier: Modif
                 item {
                     HelmCard {
                         StatusBadge(triggerStateLabel(t.state))
+                        t.phase?.let { Detail("Phase · $it") }
                         if (t.summary.isNotBlank()) Text(t.summary, style = MaterialTheme.typography.bodyLarge)
                         Detail(formatHumanTime(t.updated, is24Hour = is24Hour))
                     }
@@ -996,7 +1023,7 @@ private fun TriggerDetail(list: JobList, id: String, gutter: Dp, modifier: Modif
                                     Text("Undo")
                                 }
                         } else {
-                            val canReply = t.state.attention && list.plans.any { it.id == t.job && it.revision == t.revision }
+                            val canReply = list.plans.any { it.canContinue(t) }
                             if (canReply && !composing) FilledTonalButton({ t.chat?.let(openChat) ?: run { composing = true } }) { Text("Reply in chat") }
                             else if (!canReply) t.chat?.let { OutlinedButton({ openChat(it) }) { Text("Open chat") } }
                             if (!t.state.closed) {

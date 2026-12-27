@@ -138,7 +138,7 @@ learn("name", "text") keeps something you worked out as a guide: its first line 
     private const val ROUTINE = """
 
 Routine workspace (persists across runs regardless of threadMode):
-routine.playbook (read/assign Markdown runbook, <= 8 KiB); routine.scratch.{keys,get,put,remove,clear} (routine-scoped JSON state); routine.list(); routine.read(path); routine.write(path, text); routine.remove(path); routine.require(path) (CommonJS .js/.json loader; relative require('./b.js') works); routine.run(path, ...args) (calls module.exports function); routine.triage (get/set a .js file exporting (triggerData) => Resolved(data, {done?}?) | Agent(data), or null to disable automatic check)."""
+routine.playbook (read/assign Markdown runbook, <= 8 KiB); routine.scratch.{keys,get,put,remove,clear} (routine-scoped JSON state); routine.list(); routine.read(path); routine.write(path, text); routine.remove(path); routine.require(path) (CommonJS .js/.json loader; relative require('./b.js') works); routine.run(path, ...args) (calls module.exports function); routine.triage (get/set a .js file exporting (triggerData) => Resolved(data, {phase} or {done}) | Agent(data), or null to disable automatic check)."""
 
     private const val ROUTINE_LINUX = """
 routine.dir is this routine's persistent Linux folder (/work/routine-<id>/; managed files project into src/); routine.linux(cmd, seconds?) runs bash there; routine.import(path, linuxPath) copies a file from routine.dir back into the workspace."""

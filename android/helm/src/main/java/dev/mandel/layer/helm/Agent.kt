@@ -941,7 +941,7 @@ class Agent(private val app: Context) {
         onWorkspaceTriageError = { run, file, err ->
             app.jobs.disableWorkspaceTriage(run.jobId, "Disabled after error in $file: ${err.take(220)}", "System")
         },
-        transition = { run, action, json, done -> app.jobs.transition(run, action, json, done = done) },
+        transition = { run, action, json, done, phase -> app.jobs.transition(run, action, json, done, phase) },
     )
 
     /** A transient Run lets scripts use the exact same display, Linux and tool dispatcher as chats. */
@@ -984,14 +984,39 @@ class Agent(private val app: Context) {
         }
     }
 
+    private fun trialFixture(plan: Plan, tid: String, a: JSONObject): Pair<TrialState, String?> {
+        val phase = if (a.has("phase")) a.text("phase") else plan.activePhase ?: plan.spec.initialPhase
+        val raw = if (a.isNull("triggerData")) null else a.text("triggerData")
+        val input = if (phase == null) raw else {
+            val sources = plan.spec.phase(phase)
+            val data = JSONObject(raw ?: batchInput(emptyList(), 0, true))
+            if (data.has("phase")) require(data.text("phase") == phase)
+            val kind = if (raw == null) "manual" else data.text("kind")
+            when (kind) {
+                "manual" -> Unit
+                "notification" -> require(sources.notification != null)
+                "timeout" -> require(sources.afterSeconds != null)
+                else -> error("Invalid wake kind")
+            }
+            data.put("kind", kind).put("phase", phase).put("manual", kind == "manual").toString()
+        }
+        val scratch = if (a.has("scratch")) JSONObject(a.text("scratch")) else JSONObject()
+        val overrides = scratch.keys().asSequence().associateWith { key ->
+            when (val value = scratch.get(key)) {
+                is String -> JSONObject.quote(value)
+                else -> value.toString()
+            }
+        }
+        val (ws, files) = app.jobs.workspaceBundle(plan.id)
+        return TrialState.create(plan, tid, ws, files, routineScratchEntries(plan.id),
+            phaseOverride = phase, scratchOverrides = overrides) to input
+    }
+
     private suspend fun testTriage(chatId: String, a: JSONObject): String {
         val plan = app.jobs.routineForInteractive(chatId, a.text("id"), disabled(chatId))
-        val (ws, files) = app.jobs.workspaceBundle(plan.id)
-        val scratchEntries = runCatching { routineScratchEntries(plan.id) }.getOrDefault(emptyList())
         val tid = "triage-${newId()}"
         val live = a.optBoolean("live", false)
-        val input = if (a.isNull("triggerData")) null else a.optString("triggerData").ifBlank { null }
-        val state = TrialState.create(plan, tid, ws, files, scratchEntries)
+        val (state, input) = trialFixture(plan, tid, a)
         val effective = state.effectiveScript()
             ?: run {
                 state.close()
@@ -1018,7 +1043,7 @@ class Agent(private val app: Context) {
         ).apply { inTriageScript = true }
         trials[tid] = session
         trialRuns[tid] = Run(tid, System.currentTimeMillis(), plan.spec.name)
-        val effects = ScriptEffects(legacy = !effective.triage)
+        val effects = ScriptEffects(legacy = !effective.triage, phases = plan.spec.phases.keys)
         val timeout = minOf(60_000L, currentCoroutineContext()[ProgramBudget]?.left() ?: 60_000L)
         return try {
             val outcome = withTimeoutOrNull(timeout) {
@@ -1037,7 +1062,9 @@ class Agent(private val app: Context) {
             effects.data?.let { raw ->
                 out.put("data", runCatching { org.json.JSONTokener(raw).nextValue() }.getOrDefault(raw))
             }
-            out.toString()
+            val resolved = outcome.kind == ResultKind.Success && effects.decision == "Resolved"
+            state.preview(out, resolved, effects.requestedPhase.takeIf { resolved }, resolved && effects.done,
+                outcome.kind == ResultKind.Failed && effective.workspaceEntry == null).toString()
         } finally {
             withContext(NonCancellable) {
                 trials.remove(tid)
@@ -1054,14 +1081,11 @@ class Agent(private val app: Context) {
                 }
                 val plan = app.jobs.routineForInteractive(parentChatId, a.text("id"), disabled(parentChatId))
                 require(plan.spec.kind == JobKind.ROUTINE) { "schedule.trial() requires a routine, not a wait" }
-                val (ws, files) = app.jobs.workspaceBundle(plan.id)
-                val scratchEntries = runCatching { routineScratchEntries(plan.id) }.getOrDefault(emptyList())
                 val tid = "trial-${newId()}"
-                val input = if (a.isNull("triggerData")) null else a.optString("triggerData").ifBlank { null }
                 val promptOverride = if (a.isNull("prompt")) null else a.optString("prompt").ifBlank { null }
                 val historyMode = a.optString("history", "auto").ifBlank { "auto" }
                 require(historyMode in setOf("auto", "fresh")) { "history must be 'auto' or 'fresh'" }
-                val state = TrialState.create(plan, tid, ws, files, scratchEntries)
+                val (state, input) = trialFixture(plan, tid, a)
                 val parentChat = store.chat(parentChatId)
                 val sharedChat = plan.sharedChat?.let { store.chat(it) }
                 val initialChat = TrialSession.snapshotChat(
@@ -1636,14 +1660,17 @@ class Agent(private val app: Context) {
     private val desks = java.util.concurrent.ConcurrentHashMap<String, Desk>()
 
     private fun desk(id: String, server: IHelmServer?) = desks.getOrPut(id) {
+        val context = scripts[id]?.first ?: trials[id]?.takeIf { it.inTriageScript }?.execution
+            ?: triggerAgent(id)?.takeIf { it.spec.phased }
         val js = JsSession({
             app.assets.open("prelude.js").bufferedReader().use { it.readText() } + "\ndb.chat = ${JSONObject.quote(id)};" +
                 (if (triggerAgent(id) != null) TRIGGER_BRIDGE else "") +
-                (scripts[id]?.first?.let {
+                (context?.let { run ->
+                    (run.activePhase?.let { "\nconst phase = ${JSONObject.quote(it)};" } ?: "") +
                     "\nconst triggerData = (function freeze(x){if(x && typeof x==='object'){Object.values(x).forEach(freeze);Object.freeze(x)}return x})(JSON.parse(_triggerInput()));"
                 } ?: "")
         }, nap = { desks[id]?.clearObservation(); awaitRunHelm(id); worker.nap(id, it); awaitRunHelm(id) }) { what, args -> call(id, server, what, args) }
-        js.triggerInput = scripts[id]?.first?.input ?: trials[id]?.takeIf { it.inTriageScript }?.execution?.input
+        js.triggerInput = context?.triggerInput
         Desk(js, Lookup.One(chats.db, id, File(lookups, "$id.db")))
     }
 
@@ -1763,19 +1790,14 @@ class Agent(private val app: Context) {
         }
         if (what == "trigger") {
             val run = checkNotNull(triggerAgent(id)) { "No active routine trigger" }
-            a.only("action", "json", "done")
+            a.only("action", "json", "done", "phase")
             val action = TriggerAction.agent(a.text("action"))
-            val done = if (a.has("done") && !a.isNull("done")) {
-                val raw = a.get("done")
-                require(raw is Boolean) { "done must be a boolean" }
-                raw
-            } else false
-            require(!done || action == TriggerAction.Resolve) { "done is only valid on trigger.resolve" }
+            val (done, requestedPhase) = ResolutionOptions.parse(a, action == TriggerAction.Resolve)
             val trial = trials[id]
             if (trial != null) {
-                trial.state.trigger.transition(action, "Agent", a.text("json"), enforcePayload = true, done = done)
+                trial.state.trigger.transition(action, "Agent", a.text("json"), enforcePayload = true, done = done, requestedPhase = requestedPhase)
             } else {
-                app.jobs.transition(run, action, a.text("json"), done = done)
+                app.jobs.transition(run, action, a.text("json"), done = done, requestedPhase = requestedPhase)
                 if (action != TriggerAction.Update) worker.armed(id)
             }
             return ""

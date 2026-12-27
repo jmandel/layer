@@ -323,4 +323,40 @@ class ScheduledRunnerTest {
         assertEquals(FOREGROUND_TIMEOUT_MS, Execution(interval, background = false).timeoutMs())
         assertEquals(FOREGROUND_TIMEOUT_MS, Execution(exact, background = false).timeoutMs())
     }
+
+    @Test fun phaseDirectivesPassThroughQuickJsAndRejectInvalidOptions() = runBlocking {
+        val prelude = File("src/main/assets/prelude.js").readText()
+        val effects = ScriptEffects(legacy = false, phases = phasedSpec().phases.keys)
+        val js = JsSession({ prelude + "\nconst phase = 'waiting';" }) { _, _ -> error("no tools") }
+        js.triage = effects
+        try {
+            for (bad in listOf("Agent({}, {phase:'check'})", "Resolved({}, {phase:'missing'})",
+                "Resolved({}, {phase:'check',done:false})", "Resolved({}, {get phase(){return 'check'}})",
+                "Resolved({}, {phase:null})", "Resolved({}, {})")) {
+                js.run("return $bad", 3000) {}
+                assertTrue(bad, js.failed)
+                assertNull(effects.decision)
+            }
+            val out = js.run("return Resolved({from:routine.phase},{phase:'check'})", 3000) {}
+            assertFalse(out, js.failed)
+            assertEquals("check", effects.requestedPhase)
+            assertEquals("""{"from":"waiting"}""", effects.data)
+        } finally { js.close() }
+    }
+
+    @Test fun escalationPreservesRawWakeData() = runBlocking {
+        val raw = """{"phase":"waiting","kind":"timeout"}"""
+        val runner = ScheduledRunner({ _, effects ->
+            effects.returned("Agent", "{}")
+            Outcome(ResultKind.Success, "")
+        }, { run, _ ->
+            assertEquals(raw, run.triggerInput)
+            assertEquals("waiting", run.activePhase)
+            assertEquals(triggerContext(raw, "{}"), run.input)
+            Outcome(ResultKind.Success, "")
+        })
+        val spec = phasedSpec().copy(code = "return Agent({})", triage = true)
+        assertEquals(ResultKind.Success, runner.run(Execution(spec, input = raw), 5000).kind)
+    }
+
 }

@@ -1126,7 +1126,7 @@ private fun ChatPane(
     val jobs by LocalContext.current.jobs.list.collectAsState()
     val linked = remember(jobs,chat.id) {
         jobs.triggers.filter { t ->
-            t.chat == chat.id && t.state.attention && jobs.plans.any { it.id == t.job && it.revision == t.revision }
+            t.chat == chat.id && jobs.plans.any { it.canContinue(t) }
         }.associateBy { it.id }
     }
     var attached by rememberSaveable(chat.id, triggerId) { mutableStateOf(triggerId) }

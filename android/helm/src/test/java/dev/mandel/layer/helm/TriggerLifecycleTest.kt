@@ -24,7 +24,8 @@ class TriggerLifecycleTest {
         root.deleteRecursively()
     }
 
-    private fun Claim.execution() = Execution(plan.spec, id, plan.id, plan.revision, input = input, lease = lease, reply = reply)
+    private fun Claim.execution() = Execution(plan.spec, id, plan.id, plan.revision, input = input, lease = lease, reply = reply,
+        activePhase = plan.activePhase, armGeneration = plan.armGeneration, triggerInput = triggerInput)
 
     private fun claim() = db.claim(plan.id, plan.revision, plan.next, time, true)!!.execution()
 
@@ -204,4 +205,77 @@ class TriggerLifecycleTest {
         assertEquals(JobState.Finished, afterDone.state)
         assertEquals(JobState.Finished, db.get(plan.id)!!.state)
     }
+
+    private fun phasedRun(): Execution {
+        val p = db.change(db.propose("origin", "add", null, phasedSpec(), time), time)!!
+        val run = db.claim(p.id, p.revision, 0, time, true, p.armGeneration)!!.execution()
+        db.transition(run, TriggerAction.Triage)
+        db.transition(run, TriggerAction.Escalate)
+        db.admit(run, "agent")
+        return run
+    }
+
+    @Test fun phasedResolutionIsDurableIdempotentAndAppliedOnce() {
+        val run = phasedRun()
+        reject { db.transition(run, TriggerAction.Update, "{}", requestedPhase = "check") }
+        reject { db.transition(run, TriggerAction.NeedsOwner, "{}", requestedPhase = "check") }
+        reject { db.transition(run, TriggerAction.Resolve, "{}", true, "check") }
+        reject { db.transition(run, TriggerAction.Resolve, "{}", requestedPhase = "unknown") }
+        repeat(2) { db.transition(run, TriggerAction.Resolve, "{}", requestedPhase = "check") }
+        reject { db.transition(run, TriggerAction.Resolve, "{}", requestedPhase = "waiting") }
+        assertEquals("waiting", db.get(run.jobId)!!.activePhase)
+        JobStore(File(root, "scheduled.db")) { time.now }.use { recovered ->
+            assertEquals("check", recovered.timeline(run.claimId).last().requestedPhase)
+            val outcome = Outcome(ResultKind.Failed, "interrupted")
+            val p = recovered.complete(run.claimId, outcome, time)!!.first
+            assertEquals("check", p.activePhase)
+            assertEquals(time.now + 120000, p.timeoutAt)
+            assertEquals(run.revision, p.revision)
+            assertNotEquals(run.armGeneration, p.armGeneration)
+            assertNull(recovered.complete(run.claimId, outcome, time))
+            assertEquals(2, recovered.transitions(p.id).size)
+        }
+    }
+
+    @Test fun ownerContinuationUsesOriginalArmAndWakeData() {
+        val run = phasedRun()
+        db.transition(run, TriggerAction.NeedsOwner, "{}")
+        val p = db.complete(run.claimId, Outcome(ResultKind.Success, ""), time)!!.first
+        assertEquals(ArmState.AwaitingOwner, p.armState)
+        assertNull(db.claim(p.id, p.revision, 0, time, true, p.armGeneration))
+        val continuation = db.continueTrigger(state(run), reply).execution()
+        assertEquals(run.triggerInput, continuation.triggerInput)
+        assertEquals(run.armGeneration, continuation.armGeneration)
+        db.transition(continuation, TriggerAction.Resolve, "{}", done = true)
+        assertEquals(JobState.Finished, db.finish(continuation.claimId, Outcome(ResultKind.Success, ""))!!.state)
+    }
+
+    @Test fun ownerDismissalInvalidatesUnwindingRun() {
+        val run = phasedRun()
+        db.closeTrigger(state(run), TriggerState.Dismissed, time)
+        reject { db.transition(run, TriggerAction.Resolve, "{}", done = true) }
+        val p = db.get(run.jobId)!!
+        assertTrue(p.wakeable)
+        assertNull(db.claim(p.id, p.revision, 0, time, true, p.armGeneration))
+        assertNull(db.finish(run.claimId, Outcome(ResultKind.Failed, "cancelled")))
+        assertNotNull(db.claim(p.id, p.revision, 0, time, true, p.armGeneration))
+    }
+
+
+    @Test fun ordinaryResolutionRepeatsAndEditStartsAtNewInitialPhase() {
+        val run = phasedRun()
+        db.transition(run, TriggerAction.Resolve, "{}")
+        val p = db.complete(run.claimId, Outcome(ResultKind.Success, ""), time)!!.first
+        assertEquals("waiting", p.activePhase)
+        assertTrue(p.armGeneration > run.armGeneration)
+        assertEquals(run.revision, p.revision)
+        val edited = JobSpec.parse(JSONObject(p.spec.json).put("initialPhase", "check"))
+        assertFalse(p.spec.resetScratch(edited))
+        val next = db.change(db.propose("origin", "add", p.id, edited, time), time)!!
+        assertEquals("check", next.activePhase)
+        assertNull(next.notification)
+        assertEquals(time.now + 120000, next.next)
+        assertTrue(next.armGeneration > p.armGeneration)
+    }
+
 }

@@ -15,7 +15,35 @@ internal fun spec(whenJson: String, body: String = """ "js":{"code":"print(42)"}
 internal fun waitSpec(source: String, hop: Int = 1) =
     JobSpec.wait(source, JSONObject().put("seconds", 120).put("prompt", "check"), ModelChoice(), emptySet(), hop, reading("2027-03-12T20:00:00Z").now)
 
+internal fun phasedSpec() = JobSpec.parse(JSONObject("""{
+    "name":"Track","initialPhase":"waiting",
+    "phases":{"waiting":{"notification":{"packageName":"org.example.shop"},"afterSeconds":30},
+        "check":{"afterSeconds":120}},
+    "ask":{"prompt":"Check status"}
+}"""))
+
 class ScheduleTest {
+    @Test fun phasedDefinitionIsStrictAndRoundTrips() {
+        val spec = phasedSpec()
+        assertEquals(spec, JobSpec.parse(JSONObject(spec.json)))
+        assertEquals(listOf("check", "waiting"), spec.phases.keys.toList())
+        assertTrue(spec.recurring && spec.requiresExactAlarm)
+        assertNull(spec.trigger)
+        fun reject(edit: (JSONObject) -> Unit) {
+            val raw = JSONObject(spec.json)
+            edit(raw)
+            assertTrue(raw.toString(), runCatching { JobSpec.parse(raw) }.isFailure)
+        }
+        reject { it.remove("initialPhase") }
+        reject { it.put("initialPhase", "missing") }
+        reject { it.put("when", JSONObject().put("inSeconds", 90)) }
+        reject { it.getJSONObject("phases").put("constructor", JSONObject().put("afterSeconds", 30)) }
+        reject { it.getJSONObject("phases").put("check", JSONObject()) }
+        for (v in listOf(29, 2592001, 30.5, "30", JSONObject.NULL))
+            reject { it.getJSONObject("phases").getJSONObject("check").put("afterSeconds", v) }
+        reject { it.getJSONObject("phases").getJSONObject("check").put("when", 30) }
+    }
+
     @Test fun waitsHaveBoundedDelaysPromptsAndHops() {
         fun wait(seconds: Any?, prompt: Any? = "check", late: Any? = null) = JobSpec.wait("here",
             JSONObject().put("seconds", seconds).put("prompt", prompt).put("lateSeconds", late), ModelChoice(), emptySet(), 1)

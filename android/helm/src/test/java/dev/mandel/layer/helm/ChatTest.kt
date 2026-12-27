@@ -218,4 +218,28 @@ class ChatTest {
         assertTrue(preview.length <= 121)
         assertEquals("Short thought", liveThoughtPreview("  Short\n\t**thought**  "))
     }
+
+    @Test fun trialBridgeForwardsEncodedFixturesAndDirectives() = kotlinx.coroutines.runBlocking {
+        val requests = mutableListOf<JSONObject>()
+        val js = JsSession({ java.io.File("src/main/assets/prelude.js").readText() }) { _, args ->
+            requests += args
+            """{"id":"trial"}"""
+        }
+        try {
+            val output = js.run("""
+                const t = schedule.trial("job", {phase:"check",scratch:{n:null}});
+                t.reply({decision:"Resolved",data:"text",phase:"waiting"});
+                t.reply({decision:"Resolved",data:false,done:true});
+                schedule.testTriage("job",{kind:"timeout"},{phase:"check",scratch:{n:2}});
+            """, 3000) {}
+            assertFalse(output, js.failed)
+            assertEquals("check", requests.first().getString("phase"))
+            assertEquals("""{"n":null}""", requests.first().getString("scratch"))
+            assertEquals(JSONObject.quote("text"), requests[1].getString("dataJson"))
+            assertEquals("waiting", requests[1].getString("phase"))
+            assertTrue(requests[2].getBoolean("done"))
+            assertEquals("""{"n":2}""", requests.last().getString("scratch"))
+        } finally { js.close() }
+    }
+
 }

@@ -11,7 +11,7 @@ internal data class TrialNotice(val title: String, val body: String)
  * In-memory simulated trigger lifecycle mirroring [TriggerLifecycle] and [JobStore.transition]/[JobStore.finishTrigger]
  * without writing any rows to scheduled.db.
  */
-internal class TrialTrigger(private val now: () -> Long = System::currentTimeMillis) {
+internal class TrialTrigger(private val now: () -> Long = System::currentTimeMillis, private val phases: Set<String> = emptySet()) {
     var state: TriggerState = TriggerState.Triggered
         private set
     private val _events = ArrayList<TriggerEvent>()
@@ -21,17 +21,20 @@ internal class TrialTrigger(private val now: () -> Long = System::currentTimeMil
     var wouldFinish: Boolean = false
         private set
 
+    var requestedPhase: String? = null
+        private set
+
     fun seed(input: String?) {
         if (_events.isNotEmpty()) return
         _events += TriggerEvent(1, now(), "System", "Triggered", input, null, "")
     }
 
-    fun transition(action: TriggerAction, actor: String, json: String?, enforcePayload: Boolean, done: Boolean = false) {
-        require(!done || action in setOf(TriggerAction.Resolve, TriggerAction.ScriptResolve)) {
-            "done is only valid on resolve"
-        }
+    fun transition(action: TriggerAction, actor: String, json: String?, enforcePayload: Boolean, done: Boolean = false, requestedPhase: String? = null) {
+        ResolutionOptions(done, requestedPhase).validate(action.to == TriggerState.Resolved, phases)
         if (state == action.to && (state.closed || state == TriggerState.NeedsOwner)) {
-            check(wouldFinish == done) { "Conflicting terminal resolve options" }
+            val last = events.last()
+            check(last.actor == actor && last.kind == action.event && last.data == json &&
+                wouldFinish == done && this.requestedPhase == requestedPhase) { "Conflicting terminal resolve options" }
             return
         }
         check(state == action.from) { "Invalid trigger transition ${action.name} from ${state.name}" }
@@ -45,8 +48,9 @@ internal class TrialTrigger(private val now: () -> Long = System::currentTimeMil
         }
         state = action.to
         if (json != null) lastData = json
+        this.requestedPhase = requestedPhase
         if (done) wouldFinish = true
-        _events += TriggerEvent(_events.size + 1, now(), actor, action.event, json, null)
+        _events += TriggerEvent(_events.size + 1, now(), actor, action.event, json, null, finishRoutine = done, requestedPhase = requestedPhase)
     }
 
     fun finishAgentWithoutDisposition(errorText: String? = null) {
@@ -96,7 +100,21 @@ internal class TrialState private constructor(
     private val initialFiles: Map<String, String>,
     private val now: () -> Long,
 ) : AutoCloseable {
-    val trigger = TrialTrigger(now)
+    val trigger = TrialTrigger(now, plan.spec.phases.keys)
+
+    fun preview(out: JSONObject, resolved: Boolean = trigger.state == TriggerState.Resolved,
+        requested: String? = trigger.requestedPhase, done: Boolean = trigger.wouldFinish,
+        failed: Boolean = trigger.state == TriggerState.Failed): JSONObject {
+        val next = if (resolved) plan.successor(requested, done)
+            else plan.activePhase.takeIf { failed && plan.failures < 2 }
+        return out.put("phase", plan.activePhase ?: JSONObject.NULL)
+            .put("requestedPhase", requested ?: JSONObject.NULL)
+            .put("nextPhase", next ?: JSONObject.NULL)
+            .put("wouldRearm", next != null)
+            .put("wouldFinish", resolved && done)
+            .put("nextWakeup", next?.let { plan.spec.phase(it).json() } ?: JSONObject.NULL)
+    }
+
     private val _notices = ArrayList<TrialNotice>()
     val notices: List<TrialNotice> get() = _notices
     var wouldDisableTriageNote: String? = null
@@ -239,15 +257,21 @@ internal class TrialState private constructor(
             files: List<RoutineFile>,
             scratchEntries: List<Pair<String, String>>,
             now: () -> Long = System::currentTimeMillis,
+            phaseOverride: String? = null,
+            scratchOverrides: Map<String, String> = emptyMap(),
         ): TrialState {
+            val phase = phaseOverride ?: plan.activePhase ?: plan.spec.initialPhase
+            phase?.let { plan.spec.phase(it) }
+            val seed = scratchEntries.toMap() + scratchOverrides
             val db = SQLiteDatabase.create(null)
             try {
                 db.transact {
                     RoutineWorkspace.createTables(db)
                     db.execSQL("CREATE TABLE routine_values(job TEXT, k TEXT, value TEXT, PRIMARY KEY(job, k))")
                     RoutineWorkspace.seed(db, workspace, files)
-                    for ((k, v) in scratchEntries) {
-                        db.execSQL("INSERT INTO routine_values(job, k, value) VALUES(?,?,?)", arrayOf(plan.id, k, v))
+                    for ((k, v) in seed) {
+                        db.scoped("routine_values", "job", plan.id, JSONObject()
+                            .put("action", "put").put("key", k).put("json", v))
                     }
                 }
             } catch (t: Throwable) {
@@ -255,10 +279,10 @@ internal class TrialState private constructor(
                 throw t
             }
             return TrialState(
-                plan = plan,
+                plan = plan.copy(activePhase = phase),
                 linuxFolder = "trial-$trialId",
                 db = db,
-                initialScratch = scratchEntries.toMap(),
+                initialScratch = seed,
                 initialWorkspace = workspace,
                 initialFiles = files.associate { it.path to it.body },
                 now = now,

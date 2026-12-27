@@ -53,6 +53,9 @@ internal data class Execution(
             else -> ScratchScope.Conversation
         },
     val effects: RunEffects = RunEffects(),
+    val activePhase: String? = spec.initialPhase,
+    val armGeneration: Long = 0,
+    val triggerInput: String? = input,
 ) {
     val off
         get() = spec.off
@@ -131,6 +134,7 @@ internal val JobSpec.waitAction
 internal class ScriptEffects(
     private val legacy: Boolean = true,
     private val runEffects: RunEffects = RunEffects(),
+    private val phases: Set<String> = emptySet(),
 ) {
     var decision: String? = null
         private set
@@ -138,10 +142,15 @@ internal class ScriptEffects(
     var done: Boolean = false
         private set
 
-    fun returned(kind: String, json: String, done: Boolean = false) {
+    var requestedPhase: String? = null
+        private set
+
+    fun returned(kind: String, json: String, done: Boolean = false, requestedPhase: String? = null) {
+        ResolutionOptions(done, requestedPhase).validate(kind == "Resolved", phases)
         require(!legacy && decision == null && kind in setOf("Resolved", "Agent"))
         require(!done || kind == "Resolved") { "done is only valid on Resolved" }
         require(json.toByteArray().size <= 16384)
+        this.requestedPhase = requestedPhase
         decision = kind
         data = json
         this.done = done
@@ -225,8 +234,18 @@ internal class ScheduledRunner(
     private val script: suspend (Execution, ScriptEffects) -> Outcome,
     private val chat: suspend (Execution, String) -> Outcome,
     private val onWorkspaceTriageError: (Execution, String, String) -> Unit,
-    private val transition: (Execution, TriggerAction, String?, Boolean) -> Unit,
+    private val transition: (Execution, TriggerAction, String?, Boolean, String?) -> Unit,
 ) {
+    constructor(
+        script: suspend (Execution, ScriptEffects) -> Outcome,
+        chat: suspend (Execution, String) -> Outcome,
+        onWorkspaceTriageError: (Execution, String, String) -> Unit,
+        transition: (Execution, TriggerAction, String?, Boolean) -> Unit,
+    ) : this(script, chat, onWorkspaceTriageError, { run, action, json, done, phase ->
+        check(phase == null)
+        transition(run, action, json, done)
+    })
+
     constructor(
         script: suspend (Execution, ScriptEffects) -> Outcome,
         chat: suspend (Execution, String) -> Outcome,
@@ -248,20 +267,20 @@ internal class ScheduledRunner(
         val effective = run.effectiveScript ?: spec.code?.let { EffectiveScript(it, spec.triage) }
         val isTriage = effective?.triage == true
         val activeRun = if (effective != null && run.effectiveScript != effective) run.copy(effectiveScript = effective) else run
-        transition(activeRun, TriggerAction.Triage, null, false)
-        val effects = ScriptEffects(legacy = !isTriage, runEffects = activeRun.effects)
+        transition(activeRun, TriggerAction.Triage, null, false, null)
+        val effects = ScriptEffects(legacy = !isTriage, runEffects = activeRun.effects, phases = spec.phases.keys)
         val result = if (effective != null) script(activeRun, effects) else null
         val budget = currentCoroutineContext()[ProgramBudget]
         val canFallback = currentCoroutineContext().isActive && (budget == null || budget.left() > 5_000L)
         return when (val next = resolveAfterScript(activeRun, effective, result, effects, canFallback, onWorkspaceTriageError)) {
             is TriageNext.Finish -> {
                 if (next.outcome.kind == ResultKind.Success) {
-                    transition(activeRun, TriggerAction.ScriptResolve, next.transitionData, effects.done)
+                    transition(activeRun, TriggerAction.ScriptResolve, next.transitionData, effects.done, effects.requestedPhase)
                 }
                 next.outcome
             }
             is TriageNext.Escalate -> {
-                transition(activeRun, TriggerAction.Escalate, next.transitionData, false)
+                transition(activeRun, TriggerAction.Escalate, next.transitionData, false, null)
                 val reply = chat(next.execution, next.prompt)
                 val output = listOfNotNull(next.prefixOutput, reply.text).filter { it.isNotBlank() }.joinToString("\n")
                 reply.copy(text = output, notice = next.execution.effects.notice ?: reply.notice)

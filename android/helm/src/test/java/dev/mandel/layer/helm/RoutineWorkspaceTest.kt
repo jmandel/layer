@@ -261,4 +261,15 @@ class RoutineWorkspaceTest {
         assertTrue(promoted.contains("## rides.js"))
         assertTrue(promoted.contains("```js"))
     }
+
+    @Test fun commonJsSeesPhaseWithoutTriggerAuthority() = runBlocking {
+        val js = JsSession({ File("src/main/assets/prelude.js").readText() + "\nconst phase = 'waiting';" }) { _, _ ->
+            JSONObject().put("found", true).put("text",
+                "module.exports = () => [phase, routine.phase, typeof trigger].join('/')").toString()
+        }
+        try {
+            assertEquals("waiting/waiting/undefined", js.run("print(routine.run('check.js'))", 3000) {})
+        } finally { js.close() }
+    }
+
 }

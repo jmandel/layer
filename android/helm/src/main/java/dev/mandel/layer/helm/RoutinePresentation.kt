@@ -58,3 +58,25 @@ internal fun friendlyRoutineReason(reason: String): String =
         "Review conversation mode" -> "Review chat settings"
         else -> reason
     }
+
+internal fun Plan.phaseStatus(now: Long, is24Hour: Boolean): String {
+    val status = when (armState) {
+        ArmState.Claimed -> "Running"
+        ArmState.AwaitingOwner -> "Needs your input"
+        ArmState.Inactive -> state.name
+        else -> buildList {
+            notification?.let { add("Notification from ${it.packageName}") }
+            timeoutAt?.let {
+                val time = formatHumanTime(it, now, is24Hour = is24Hour)
+                add(if (notification == null) "Next check $time" else "timeout $time")
+            }
+        }.joinToString(" or ")
+    }
+    return "[$activePhase] $status"
+}
+
+internal fun PhaseTransition.description() = when {
+    from == null -> "Started in $to"
+    from != to -> "$from → $to"
+    else -> "$to · $cause"
+}

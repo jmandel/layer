@@ -122,7 +122,7 @@ internal fun chatStatusCue(
     val plansById = jobList.plans.associateBy { it.id }
     val hasAttentionTrigger =
         jobList.triggers.any { t ->
-            t.chat == head.id && t.state.attention && plansById[t.job]?.revision == t.revision
+            t.chat == head.id && plansById[t.job]?.canContinue(t) == true
         }
     if (hasAttentionTrigger) {
         return ChatStatusCue("Needs you", urgent = true)

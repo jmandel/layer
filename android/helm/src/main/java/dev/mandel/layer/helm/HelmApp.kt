@@ -9,7 +9,10 @@ class HelmApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
-        if (getProcessName() == packageName) capturesReady
+        if (getProcessName() == packageName) {
+            capturesReady
+            jobs.repair()
+        }
     }
 
     internal val jobs by lazy { JobAlarms(this) }

@@ -18,6 +18,16 @@ const capabilities = () => JSON.parse(_op('capabilities'));
 const sleep = s => _nap(Math.round(s * 1000));
 
 const notifications = {recent: (app, limit=10) => JSON.parse(_op("recent", {app, limit}))};
+const _fixtures = opts => {
+  const out = {};
+  if (Object.hasOwn(opts, 'phase')) Object.assign(out, _resolution({phase: opts.phase}));
+  if (Object.hasOwn(opts, 'scratch')) {
+    const d = Object.getOwnPropertyDescriptor(opts, 'scratch');
+    if (!d.value || typeof d.value !== 'object' || Array.isArray(d.value)) throw Error('Expected scratch object');
+    out.scratch = _encode(d.value, new Set(), {left: 550000});
+  }
+  return out;
+};
 const schedule = {
   wait: (seconds, prompt, more = {}) => {
     if (typeof seconds !== "object" && Object.keys(more).some(k => k !== "lateSeconds")) throw new Error("Unknown wait option");
@@ -33,11 +43,11 @@ const schedule = {
   testTriage: (id, triggerData = null, opts = {}) => JSON.parse(_op('testTriage', {
     id: String(id),
     triggerData: triggerData == null ? null : _encode(triggerData),
-    live: !!opts?.live,
+    ..._fixtures(opts), live: !!opts?.live,
   })),
   trial: (id, opts = {}) => {
     const start = JSON.parse(_op('trial', {
-      action: 'start',
+      action: 'start', ..._fixtures(opts),
       id: String(id),
       triggerData: opts?.triggerData == null ? null : _encode(opts.triggerData),
       prompt: opts?.prompt == null ? null : String(opts.prompt),
@@ -53,7 +63,14 @@ const schedule = {
         if (result && typeof result === 'object' && !Array.isArray(result)) {
           if ('error' in result) a.error = String(result.error);
           if ('decision' in result) a.decision = String(result.decision);
-          if ('data' in result) a.data = JSON.parse(_encode(result.data));
+          if ('data' in result) a.dataJson = _encode(result.data);
+          if ('phase' in result || 'done' in result) {
+            if (a.decision !== 'Resolved' || 'error' in result) throw Error('Only Resolved accepts options');
+            const opts = {};
+            for (const k of ['phase', 'done']) if (k in result)
+              Object.defineProperty(opts, k, Object.getOwnPropertyDescriptor(result, k));
+            Object.assign(a, _resolution(opts));
+          }
           if (!('error' in result) && !('decision' in result)) a.output = _str(result);
         } else {
           a.output = _str(result);
@@ -243,6 +260,7 @@ const routine = (() => {
     }
   };
   return {
+    get phase() { return typeof phase === 'undefined' ? null : phase; },
     get playbook() { return call('getPlaybook').text; },
     set playbook(text) { call('setPlaybook', {text: String(text)}); },
     list: () => call('list'),
@@ -428,25 +446,29 @@ const ui = (() => {
 
 const _Async = (async () => {}).constructor;
 const _decisions = new WeakMap();
-const Resolved = (data, opts) => {
-  let done = false;
-  if (opts !== undefined) {
-    if (!opts || typeof opts !== 'object' || Array.isArray(opts)) throw new Error('Resolved options must be an object');
-    const keys = Object.keys(opts);
-    if (!keys.length) throw new Error('Resolved options cannot be empty');
-    for (const k of keys) {
-      if (k !== 'done') throw new Error('Unknown Resolved option: ' + k);
-    }
-    if (typeof opts.done !== 'boolean') throw new Error('done must be a boolean');
-    done = opts.done;
-  }
+const _resolution = opts => {
+  if (opts === undefined) return {};
+  if (!opts || typeof opts !== 'object' || Array.isArray(opts) ||
+      ![Object.prototype, null].includes(Object.getPrototypeOf(opts))) throw Error('Expected resolution options');
+  const keys = Reflect.ownKeys(opts);
+  if (keys.length !== 1) throw Error('Pass exactly one of done or phase');
+  const k = keys[0], d = Object.getOwnPropertyDescriptor(opts, k);
+  if (!d.enumerable || !Object.hasOwn(d, 'value')) throw Error('Expected a plain option');
+  if (k === 'done' && typeof d.value === 'boolean') return {done: d.value};
+  if (k === 'phase' && typeof d.value === 'string' && /^[A-Za-z][A-Za-z0-9_-]{0,39}$/.test(d.value)) return {phase: d.value};
+  throw Error('Invalid resolution option');
+};
+const Resolved = (...args) => {
+  if (args.length < 1 || args.length > 2) throw Error('Expected data and optional resolution options');
+  const [data, opts] = args;
   const token = Object.freeze({});
-  _decisions.set(token, ['Resolved', _encode(data), done]);
+  _decisions.set(token, ['Resolved', _encode(data), JSON.stringify(_resolution(opts))]);
   return token;
 };
-const Agent = data => {
+const Agent = (...args) => {
+  if (args.length !== 1) throw Error('Pass only data');
   const token = Object.freeze({});
-  _decisions.set(token, ['Agent', _encode(data), false]);
+  _decisions.set(token, ['Agent', _encode(args[0]), '{}']);
   return token;
 };
 const _run = (code, triage) => {
