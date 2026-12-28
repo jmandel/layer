@@ -18,6 +18,46 @@ class ActivityPresentationTest {
     private fun segments(watches: List<WatchView> = emptyList(), board: GroupSummary = GroupSummary()) =
         activitySegments(watches, board, now, true, zone)
 
+    @Test fun planUsesTheFirstOpenStepAndHidesOnCompletion() {
+        val plan = Checklist(listOf(Checklist.Step("Find"), Checklist.Step("Book", true)))
+        fun show(c: Checklist, idle: Boolean) = activitySegments(emptyList(), group(), checklist = c, idle = idle)
+        val segment = show(plan, false).single()
+        assertEquals("1/2 · Find", segment.full)
+        assertEquals("1/2", segment.label { it.length <= 3 })
+        assertNull(segment.label { false })
+        assertFalse(segment.historical)
+        assertTrue(show(plan, true).single().historical)
+        assertTrue(show(Checklist(plan.steps.map { it.copy(done = true) }), true).isEmpty())
+    }
+
+    @Test fun allSevenCombinationsFallBackToTheWidestFittingLabelOrIcon() {
+        val plan = Checklist(listOf(Checklist.Step("Find a free slot")))
+        for (mask in 1..7) {
+            val expected = ActivityKind.entries.filterIndexed { index, _ -> mask and (1 shl index) != 0 }
+            val items = activitySegments(
+                if (ActivityKind.Watch in expected) listOf(watch) else emptyList(),
+                if (ActivityKind.Board in expected) group(MemberState.Working) else group(),
+                checklist = plan.takeIf { ActivityKind.Plan in expected })
+            assertEquals(expected, items.map { it.kind })
+            for (width in listOf(220, 360)) {
+                // 16dp gutters, 8dp button padding, 16dp icon, 16dp breathing room and 6dp gap.
+                val available = (width - 32) / items.size - 8 - 16 - 16 - 6
+                for (item in items) {
+                    val label = item.label { it.length * 7 <= available }
+                    val expectedLabel = when {
+                        width == 360 && items.size == 1 -> item.full
+                        item.kind == ActivityKind.Board -> if (width == 220 && items.size > 1) "1" else "1 working"
+                        width == 220 && items.size == 3 -> null
+                        item.kind == ActivityKind.Plan -> "0/1"
+                        else -> "○ ~15m"
+                    }
+                    assertEquals("$width dp, $expected", expectedLabel, label)
+                    assertNull(item.label { false })
+                }
+            }
+        }
+    }
+
     @Test fun destinationsStayInOrderAcrossAllCombinations() {
         for (watches in listOf(emptyList(), listOf(watch), listOf(watch, watch.copy(id = "b")))) {
             for (board in listOf(group(), group(MemberState.Working), group(MemberState.Stopped))) {

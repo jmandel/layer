@@ -213,6 +213,11 @@ internal class ContextBudget(limit: Int?, val routine: Boolean) {
  * besides the chat: the instructions and the tools.
  */
 class Compactor(private val store: Store, private val history: History, private val limit: (ModelChoice) -> Int?, private val told: (String) -> Pair<String, List<ToolDef>>) {
+    internal var hasOpenPlan: (Chat) -> Boolean = { false }
+
+    private fun planHint(chat: Chat) = if (hasOpenPlan(chat))
+        "\nOpen plan: check scratch.get(\"plan\") for current steps." else ""
+
     internal var watchWake: (String) -> WatchWake? = { null }
 
     /** What the provider counted in the last request, and what it was taken for here. */
@@ -304,7 +309,7 @@ class Compactor(private val store: Store, private val history: History, private 
         if (soft && view.old.sumOf { r -> view.bulky(r).sumOf { (it.tool!!.result.length - BULKY) / CHARS } } < 24_000) return
         measure?.invoke(Sample(size.tokens, size.bytes, room.tokens.most, soft, shed))
         val said = "(From Helm, not the owner.) This chat now takes about ${n(size.tokens)} tokens. If there's much in it you no longer need, make room with $NAME once you're between steps, and then go on with the job.\n\n" + index(view, room, if (shed) null else was?.until)
-        add(id, Compaction(nudge = said, until = view.recent.firstOrNull()?.from?.id, size = size, first = room.tokens.first, limit = resolved.limit ?: 0))
+        add(id, Compaction(nudge = said + (if (shed) planHint(c) else ""), until = view.recent.firstOrNull()?.from?.id, size = size, first = room.tokens.first, limit = resolved.limit ?: 0))
     }
 
     /** Leaves out the oldest results, until the chat is as small as before the first nudge. False if that gains too little to be worth a step. */
@@ -349,7 +354,7 @@ class Compactor(private val store: Store, private val history: History, private 
         if (problems.isNotEmpty()) return "error: nothing was changed. " + (if (problems.size == 1) "There's 1 problem" else "There are ${problems.size} problems") + ":\n" + problems.joinToString("\n") { "- $it" } + "\nPut ${if (problems.size == 1) "it" else "them"} right and send all of it again; keep the notes that were fine."
         val before = size(c, resolved)
         val after = size(c.with(k.entry().copy(parent = c.leaf)), resolved)
-        val said = "Done. This chat went from about ${n(before.tokens)} to ${n(after.tokens)} tokens. Go on with the job."
+        val said = "Done. This chat went from about ${n(before.tokens)} to ${n(after.tokens)} tokens. Go on with the job." + planHint(c)
         val e = k.copy(before = before, size = after).entry()
         // Together, so that no end of Helm comes between them.
         store.edit(id) { now -> now.with(e.copy(parent = now.leaf)).update(call.id) { it.copy(tool = it.tool!!.copy(output = said, state = ToolRun.State.DONE)) } }

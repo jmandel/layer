@@ -49,6 +49,41 @@ import kotlin.random.Random
 /** What becomes of what the owner says to a chat that's working. */
 @RunWith(RobolectricTestRunner::class)
 class WorkerTest {
+    @Test fun runningJsPublishesPlanChangesButOwnerClearWaitsForIdle() = test {
+        val h = Helm()
+        ScratchStore(h.root.resolve("scratch.db"), h.store::chat).use { scratch ->
+            val written = CompletableDeferred<Unit>()
+            val finish = CompletableDeferred<Unit>()
+            h.model = { if (it == 1) calls("plan") else says("done") }
+            h.tool = {
+                val chat = h.chat
+                h.chats.db.on {
+                    scratch.call(chat, chat.leaf!!, JSONObject().put("action", "put").put("key", "plan")
+                        .put("json", """[{"text":"Still running"}]"""))
+                }
+                written.complete(Unit)
+                finish.await()
+                "ok"
+            }
+            fun clear() {
+                val leaf = h.chat.leaf!!
+                h.worker.idle(C, go = false) { h.chats.db.on { scratch.clearPlan(C, leaf) } }
+            }
+            h.say("start")
+            withTimeout(5000) { written.await() }
+            val revision = scratch.revision.value
+            assertTrue(revision > 0)
+            clear()
+            assertEquals(revision, scratch.revision.value)
+            assertTrue(scratch.checklist(h.chat)!!.active)
+            finish.complete(Unit)
+            h.worker.join(C)
+            clear()
+            assertTrue(scratch.revision.value > revision)
+            assertNull(scratch.chatKey(h.chat, "plan"))
+        }
+    }
+
     @Test fun explicitNoticeUsesOnePrivateChatSlotEvenWhenVisible() {
         val app = RuntimeEnvironment.getApplication()
         val manager = app.getSystemService(NotificationManager::class.java)

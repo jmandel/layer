@@ -9,6 +9,8 @@ import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
@@ -35,10 +37,13 @@ internal fun ChatActivityStripe(
     onDetail: (ActivityDetail) -> Unit,
     onOpenBoard: () -> Unit,
     boardSelected: Boolean = false,
+    checklist: Checklist? = null,
+    idle: Boolean = false,
 ) {
     val is24Hour = DateFormat.is24HourFormat(LocalContext.current)
-    val segments = remember(watches, group, is24Hour, boardSelected) {
-        activitySegments(watches, group, System.currentTimeMillis(), is24Hour, boardSelected = boardSelected)
+    val segments = remember(watches, group, is24Hour, boardSelected, checklist, idle) {
+        activitySegments(watches, group, System.currentTimeMillis(), is24Hour, boardSelected = boardSelected,
+            checklist = checklist, idle = idle)
     }
     AnimatedVisibility(
         visible = segments.isNotEmpty(),
@@ -59,6 +64,7 @@ internal fun ChatActivityStripe(
                     key(item.kind) {
                         ActivityButton(item, Modifier.weight(1f), segments.isNotEmpty()) {
                             when (item.kind) {
+                                ActivityKind.Plan -> onDetail(ActivityDetail.Plan)
                                 ActivityKind.Watch -> onDetail(ActivityDetail.Watches)
                                 ActivityKind.Board -> onOpenBoard()
                             }
@@ -79,6 +85,7 @@ private fun ActivityButton(
     val style = MaterialTheme.typography.labelMedium.tabular
     val measurer = rememberTextMeasurer()
     val icon = when (item.kind) {
+        ActivityKind.Plan -> R.drawable.ic_helm_checklist
         ActivityKind.Watch -> LayerIcons.Visibility
         ActivityKind.Board -> LayerIcons.Board
     }
@@ -123,10 +130,58 @@ private fun ActivityButton(
 
 @Composable
 internal fun ActivitySheets(
-    detail: ActivityDetail?, agent: Agent, watches: List<WatchView>, dismiss: () -> Unit,
+    detail: ActivityDetail?, agent: Agent, watches: List<WatchView>, checklist: Checklist?,
+    idle: Boolean, onClear: () -> Unit, dismiss: () -> Unit,
 ) {
-    if (detail == ActivityDetail.Watches) {
-        if (watches.isEmpty()) LaunchedEffect(detail) { dismiss() }
-        else WatchSheet(agent, watches, dismiss)
+    when (detail) {
+        ActivityDetail.Watches -> if (watches.isEmpty()) LaunchedEffect(detail) { dismiss() }
+            else WatchSheet(agent, watches, dismiss)
+        ActivityDetail.Plan -> if (checklist == null) LaunchedEffect(detail) { dismiss() }
+            else ChecklistSheet(checklist, idle, onClear, dismiss)
+        null -> Unit
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ChecklistSheet(checklist: Checklist, idle: Boolean, onClear: () -> Unit, dismiss: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    ModalBottomSheet(dismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        containerColor = colors.surfaceContainerLow) {
+        Column(Modifier.fillMaxWidth().navigationBarsPadding().verticalScroll(rememberScrollState())
+            .padding(horizontal = 20.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("Plan", style = MaterialTheme.typography.titleLarge)
+                    Text("${checklist.completed} of ${checklist.steps.size} complete",
+                        style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
+                }
+                TextButton(onClick = onClear, enabled = idle) { Text("Clear") }
+            }
+            HorizontalDivider()
+            checklist.steps.forEachIndexed { index, step ->
+                val current = index == checklist.currentIndex
+                val status = when {
+                    step.done -> "Done"
+                    current -> "Current"
+                    else -> "Pending"
+                }
+                val tint = if (current) colors.onPrimaryContainer else colors.onSurfaceVariant
+                Row(Modifier.fillMaxWidth()
+                    .then(if (current) Modifier.background(colors.primaryContainer, RoundedCornerShape(12.dp)) else Modifier)
+                    .semantics(mergeDescendants = true) { stateDescription = status }
+                    .padding(12.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Box(Modifier.size(24.dp), contentAlignment = Alignment.Center) {
+                        if (step.done) Icon(painterResource(LayerIcons.Check), null, Modifier.size(20.dp), tint = tint)
+                        else Text("${index + 1}", style = MaterialTheme.typography.labelLarge, color = tint)
+                    }
+                    Column(Modifier.weight(1f)) {
+                        if (current) Text("Current", style = MaterialTheme.typography.labelMedium, color = tint)
+                        Text(step.text, style = MaterialTheme.typography.bodyLarge,
+                            color = if (current || step.done) tint else colors.onSurface)
+                    }
+                }
+            }
+        }
     }
 }

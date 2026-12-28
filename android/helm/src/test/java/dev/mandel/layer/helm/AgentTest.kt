@@ -4,6 +4,17 @@ import org.junit.Assert.assertEquals
 import org.junit.Test
 
 class AgentTest {
+    @Test fun onlyInteractiveAndResumingChatsAdvertiseTheChecklist() {
+        for (authority in TurnAuthority.entries) {
+            val expected = authority == TurnAuthority.Interactive || authority == TurnAuthority.Resumption
+            val cloud = Tools.offered(emptySet(), authority).single().description
+            val local = Tools.localOffered(emptySet(), authority).single().description
+            assertEquals(authority.name, expected, """scratch.put("plan", [{text, done?}])""" in cloud)
+            assertEquals(authority.name, expected, """scratch.put("plan",[{text,done?}])""" in local)
+            assertEquals(expected, """scratch.remove("plan")""" in cloud)
+        }
+    }
+
     @Test fun onlyDefaultHttpLinksUseTheBrowsableCanaryRoute() {
         val url = "https://example.org/path?q=one&v=2"
         val browser = listOf("-p", "com.chrome.canary", "-c", "android.intent.category.BROWSABLE")

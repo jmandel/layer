@@ -30,6 +30,50 @@ class CompactionTest {
 
     @After fun done() { chats.db.close(); root.deleteRecursively() }
 
+    private val hint = """Open plan: check scratch.get("plan") for current steps."""
+
+    @Test fun planChangesPreserveTheRequestAndOnlyFreezeAPointerOnCompaction() {
+        val id = open()
+        val old = turn(id, much(30000)).single()
+        owner(id, much(21000))
+        ScratchStore(root.resolve("scratch.db")).use { scratch ->
+            compactor.hasOpenPlan = { scratch.checklist(it)?.active == true }
+            fun update(done: Boolean) {
+                scratch.call(chat(id), old.id, JSONObject().put("action", "put").put("key", "plan")
+                    .put("json", """[{"text":"Private step","done":$done}]"""))
+            }
+            fun request() = history.request(chat(id), Tools.localSystem("web", emptyList(), "Pixel"),
+                Tools.localOffered(emptySet()), null, null, limit).conversation.encode()
+            val before = request()
+            update(false)
+            assertEquals(before, request())
+            val receipt = compact(id, listOf(old.seq))
+            assertTrue(receipt, receipt.endsWith(hint))
+            assertFalse("Private step" in receipt)
+            val frozen = request()
+            assertTrue("Open plan:" in frozen)
+            assertFalse("Private step" in frozen)
+            update(true)
+            assertEquals(frozen, request())
+            val more = turn(id, much(30000)).single()
+            owner(id, much(21000))
+            val complete = compact(id, listOf(more.seq))
+            assertTrue(complete, complete.startsWith("Done.") && hint !in complete)
+        }
+    }
+
+    @Test fun automaticSheddingFreezesThePointerInItsNudge() {
+        limit = 100_000
+        val id = open()
+        turn(id, much(80000))
+        owner(id, much(9000))
+        compactor.hasOpenPlan = { true }
+        compactor.prepare(id)
+        assertEquals(1, made(id).size)
+        compactor.hasOpenPlan = { false }
+        assertTrue(nudges(id).single().endsWith(hint))
+    }
+
     @Test fun compactionSizesRoundTripAndOldCarriesRemainReadable() {
         val c = Compaction(trim = listOf("step"), first = 80000, size = Size(30000, 95000), before = Size(101000, 410000), limit = 200_000)
         val e = c.entry()

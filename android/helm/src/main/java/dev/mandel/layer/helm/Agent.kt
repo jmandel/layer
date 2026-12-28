@@ -261,7 +261,7 @@ class Agent(private val app: Context) {
     private val prefs = app.getSharedPreferences("helm", Context.MODE_PRIVATE)
 
     private val store = Store(chats.db)
-    private val scratch = ScratchStore(File(app.noBackupFilesDir, "scratch.db"))
+    private val scratch = ScratchStore(File(app.noBackupFilesDir, "scratch.db")) { store.open.value[it] }
     /** Opaque, in-memory KV-cache scopes per chat id. Never persisted; discarded on purge/delete. */
     private val cacheScopes = java.util.concurrent.ConcurrentHashMap<String, String>()
 
@@ -271,6 +271,26 @@ class Agent(private val app: Context) {
     }
 
     fun chatScratch(chat: Chat) = chats.db.on { scratch.chatEntries(chat) }
+    private fun checklist(chat: Chat): Checklist? = runCatching {
+        chats.db.on { scratch.checklist(chat) }
+    }.onFailure { _trouble.value = "Couldn't read working data." }.getOrNull()
+
+    internal fun observeChecklist(chat: Chat): Flow<Checklist?> =
+        scratch.revision.map { checklist(chat) }.distinctUntilChanged().flowOn(Dispatchers.IO)
+
+    fun clearPlan(chatId: String) {
+        val leaf = open.value[chatId]?.leaf ?: return
+        if (store.run(chatId) != null || worker.working(chatId)) return
+        scope.launch {
+            // Keep run admission and version switches out until the marker commits.
+            worker.idle(chatId, go = false) {
+                if (store.run(chatId) != null) return@idle
+                runCatching { chats.db.on { scratch.clearPlan(chatId, leaf) } }
+                    .onFailure { _trouble.value = "Couldn't clear the plan." }
+            }
+        }
+    }
+
     fun deleteScratchKey(chatId: String, key: String) = workingData { deleteChatKey(chatId, key) }
     suspend fun chatLinuxFiles(chatId: String): List<ChatLinuxFile> = linux.chatFiles(chatId)
     suspend fun readChatLinuxFile(chatId: String, path: String): String {
@@ -340,6 +360,7 @@ class Agent(private val app: Context) {
     }.getOrDefault(0L)
     private val history = History(chats, sees = { (it.accountId to it.modelId) !in blind }, linux = { linux.ready })
     private val compactor = Compactor(store, history, limit = { limits[it.accountId to it.modelId] }, told = ::told).apply {
+        hasOpenPlan = { checklist(it)?.active == true }
         measure = { if (Log.isLoggable("HelmCompaction", Log.DEBUG)) Log.d("HelmCompaction", it.toString()) }
     }
     // One immutable snapshot per active run. Its identity is the committed revision,

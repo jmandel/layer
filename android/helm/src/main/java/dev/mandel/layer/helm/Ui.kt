@@ -1603,8 +1603,9 @@ private fun ChatPane(
         if (link == null) key(chat.id) {
             var detail by remember(chat.id) { mutableStateOf<ActivityDetail?>(null) }
             val watch = watches[chat.id].orEmpty()
-            ChatActivityStripe(watch, summary, gutter, { detail = it }, onOpenBoard, boardSelected)
-            ActivitySheets(detail, agent, watch) { detail = null }
+            val checklist by remember(agent, chat.id, chat.leaf) { agent.observeChecklist(chat) }.collectAsState(null)
+            ChatActivityStripe(watch, summary, gutter, { detail = it }, onOpenBoard, boardSelected, checklist, idle)
+            ActivitySheets(detail, agent, watch, checklist, idle, { agent.clearPlan(chat.id) }) { detail = null }
         }
         if (link != null) {
             ChildControls(agent, drafts, chat, memberState, gutter, ring)

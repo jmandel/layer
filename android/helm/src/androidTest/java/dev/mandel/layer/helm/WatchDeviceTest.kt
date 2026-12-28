@@ -8,6 +8,8 @@ import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.width
+import androidx.compose.ui.Modifier
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.test.*
 import androidx.compose.ui.unit.dp
@@ -45,6 +47,58 @@ class WatchFixture : Activity() {
 class WatchComposerTest {
     @get:Rule val compose = createComposeRule()
 
+    @Test fun stripeKeepsAllDestinationsVisibleAtBothWidths() {
+        val watch = WatchView("root", "watch", "News", WatchTrigger.Poll(30), "return false", Long.MAX_VALUE)
+        val member = AgentMember("root", "child", "root", "agent", AgentKind.SWARM, "read", MemberState.Working, 1, null, true)
+        val plan = Checklist(listOf(Checklist.Step("x".repeat(120))))
+        val width = mutableStateOf(360.dp)
+        val kinds = mutableStateOf(ActivityKind.entries.toList())
+        compose.setContent {
+            Column(Modifier.width(width.value)) {
+                ChatActivityStripe(
+                    listOfNotNull(watch.takeIf { ActivityKind.Watch in kinds.value }),
+                    GroupSummary(members = listOfNotNull(member.takeIf { ActivityKind.Board in kinds.value })),
+                    16.dp, {}, {}, checklist = plan.takeIf { ActivityKind.Plan in kinds.value })
+            }
+        }
+        for (size in listOf(220, 360)) for (mask in 1..7) {
+            val visible = ActivityKind.entries.filterIndexed { i, _ -> mask and (1 shl i) != 0 }
+            compose.runOnIdle { width.value = size.dp; kinds.value = visible }
+            val bounds = visible.map { kind ->
+                val prefix = when (kind) {
+                    ActivityKind.Plan -> "Plan,"
+                    ActivityKind.Watch -> "Watch,"
+                    ActivityKind.Board -> "Subagent board,"
+                }
+                compose.onNodeWithContentDescription(prefix, substring = true).assertIsDisplayed()
+                    .fetchSemanticsNode().boundsInRoot
+            }
+            assertTrue(bounds.zipWithNext().all { (a, b) -> a.right <= b.left })
+        }
+    }
+
+    @Test fun checklistStaysOpenOnCompletionAndClearRequiresIdle() {
+        val app = InstrumentationRegistry.getInstrumentation().targetContext
+        val plan = mutableStateOf<Checklist?>(Checklist(listOf(Checklist.Step("Find flights"))))
+        val idle = mutableStateOf(false)
+        val detail = mutableStateOf<ActivityDetail?>(null)
+        compose.setContent {
+            ChatActivityStripe(emptyList(), GroupSummary(), 16.dp, { detail.value = it }, {},
+                checklist = plan.value, idle = idle.value)
+            ActivitySheets(detail.value, app.agent, emptyList(), plan.value, idle.value, { plan.value = null }) {
+                detail.value = null
+            }
+        }
+        compose.onNodeWithContentDescription("Plan, 0/1 · Find flights").performClick()
+        compose.onNodeWithText("Clear").assertIsNotEnabled()
+        compose.runOnIdle { plan.value = Checklist(listOf(Checklist.Step("Find flights", true))) }
+        compose.onNodeWithContentDescription("Plan, 0/1 · Find flights").assertDoesNotExist()
+        compose.onNodeWithText("1 of 1 complete").assertExists()
+        compose.runOnIdle { idle.value = true }
+        compose.onNodeWithText("Clear").assertIsEnabled().performClick()
+        compose.runOnIdle { assertNull(detail.value) }
+    }
+
     @Test fun sheetTracksLiveCoastAndIndependentStops() {
         val app = InstrumentationRegistry.getInstrumentation().targetContext
         val poll = WatchView(newId(), newId(), "News", WatchTrigger.Poll(30), "return false",
@@ -59,7 +113,7 @@ class WatchComposerTest {
                 WatchSheet(app.agent, watches.value, { detail.value = null }) { w ->
                     watches.value = watches.value.filterNot { it.id == w.id }
                 }
-            } else ActivitySheets(detail.value, app.agent, watches.value) { detail.value = null }
+            } else ActivitySheets(detail.value, app.agent, watches.value, null, true, {}) { detail.value = null }
         }
         compose.onNodeWithContentDescription("2 watches", substring = true).performClick()
         compose.onNodeWithText("Live for", substring = true).assertExists()

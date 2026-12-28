@@ -21,6 +21,109 @@ class ScratchStoreTest {
     private fun rejects(f: () -> Unit) = assertTrue(runCatching(f).isFailure)
     @After fun done() { store.close(); root.deleteRecursively() }
 
+    private val plan = """[ { "text": "First" } ]"""
+    private val next = """[{"text":"Next"}]"""
+
+    @Test fun planWritesAreAtomicAndOnlyReserveTheChatKey() {
+        put("a", plan, "plan")
+        for (bad in listOf("[]", "42", "[{}]", """[{"text":"a","status":"active"}]""",
+            """[{"text":"a","done":null}]""", """[{"text":"a","done":"true"}]""")) {
+            val revision = store.revision.value
+            rejects { put("a", bad, "plan") }
+            assertEquals(plan, call("a", key = "plan"))
+            assertEquals(revision, store.revision.value)
+            val args = JSONObject().put("action", "put").put("key", "plan").put("json", bad)
+            store.routine("job", args)
+            assertEquals(bad, store.routine("job", args.put("action", "get")))
+        }
+        val done = """[{"text":"First","done":true}]"""
+        put("a", done, "plan")
+        assertEquals(done, store.chatKey(chat, "plan"))
+        assertFalse(store.checklist(chat)!!.active)
+        call("a", "remove", key = "plan")
+        assertNull(store.chatKey(chat, "plan"))
+    }
+
+    @Test fun upgradeKeepsUnrelatedPlansReadable() {
+        android.database.sqlite.SQLiteDatabase.openOrCreateDatabase(file, null).use {
+            it.execSQL("create table changes(chat text,entry text,k text,value text,primary key(chat,entry,k))")
+            it.execSQL("insert into changes values('here','a','plan','42')")
+            it.execSQL("insert into changes values('here','b','plan',?)", arrayOf("""[{"text":"Legacy"}] trailing"""))
+            it.version = 1
+        }
+        assertEquals("42", call("redo", key = "plan"))
+        assertEquals(listOf("plan" to "42"), store.chatEntries(chat))
+        assertNull(store.checklist(chat))
+        assertNull(store.checklist(chat.copy(leaf = "b")))
+        assertEquals("""[{"text":"Legacy"}] trailing""", call("b", key = "plan"))
+        store.close()
+        android.database.sqlite.SQLiteDatabase.openOrCreateDatabase(file, null).use { assertEquals(2, it.version) }
+        store = ScratchStore(file)
+    }
+
+    @Test fun clearFollowsTheLeafAcrossRetriesForksAndVersionSwitches() {
+        var selected = chat.copy(leaf = "c")
+        store = ScratchStore(file) { selected }
+        fun checkPlan(c: Chat, expected: String?) {
+            assertEquals(expected.orEmpty(), call(c.leaf!!, key = "plan", c = c))
+            assertEquals(if (expected == null) "[]" else """["plan"]""", call(c.leaf!!, "keys", c = c))
+            assertEquals(expected, store.chatEntries(c).toMap()["plan"])
+            assertEquals(expected, store.chatKey(c, "plan"))
+            assertEquals(expected?.let { Checklist.parse(it) }, store.checklist(c))
+        }
+        put("a", plan, "plan")
+        put("c", next, "plan")
+        val before = selected.branch("c")
+        store.branch(chat.id, before)
+        val revision = store.revision.value
+        assertFalse(store.clearPlan(chat.id, "redo"))
+        assertTrue(store.clearPlan(chat.id, "c"))
+        assertTrue(store.revision.value > revision)
+        checkPlan(selected, null)
+        checkPlan(before, next)
+        checkPlan(chat, plan)
+        checkPlan(chat.step("retry", "b"), plan)
+        val early = selected.branch("b")
+        store.branch(chat.id, early)
+        checkPlan(early, plan)
+        val after = selected.branch("c")
+        store.branch(chat.id, after)
+        checkPlan(after, null)
+        store.close()
+        android.database.sqlite.SQLiteDatabase.openOrCreateDatabase(file, null).use { db ->
+            assertEquals(listOf(next), db.all("select value from changes where chat='here' and entry='c' and k='plan'") { getString(0) })
+        }
+        store = ScratchStore(file) { selected }
+        selected = chat.copy(leaf = "b")
+        assertFalse(store.clearPlan(chat.id, "b"))
+        selected = chat.copy(leaf = "c")
+        checkPlan(selected, null)
+        selected = selected.step("later")
+        put("later", plan, "plan", selected)
+        checkPlan(selected, plan)
+        store.deleteChatKey(chat.id, "plan")
+        put("c", next, "plan")
+        checkPlan(selected, next)
+        store.clear(after.id)
+        put("c", plan, "plan", after)
+        checkPlan(after, plan)
+    }
+
+    @Test fun ownerClearOnANonJsLeafFreesQuotaAndCopiesToFork() {
+        val end = chat.with(Entry("end", chat.leaf, Entry.Kind.SAY, text = "Done"))
+        store = ScratchStore(file) { end }
+        put("a", plan, "plan")
+        repeat(63) { put("a", "0", "key$it") }
+        assertTrue(store.clearPlan(end.id, "end"))
+        val fork = end.branch("end")
+        store.branch(end.id, fork)
+        assertNull(store.chatKey(fork, "plan"))
+        val later = fork.step("new")
+        put("new", "1", c = later)
+        assertEquals(64, store.chatEntries(later).size)
+        rejects { put("new", next, "plan", later) }
+    }
+
     @Test fun deltasFollowOnlyThePathAndSurviveReopening() {
         put("a", "null"); put("b", """{"done":true}"""); call("c", "remove")
         store.close(); store = ScratchStore(file)

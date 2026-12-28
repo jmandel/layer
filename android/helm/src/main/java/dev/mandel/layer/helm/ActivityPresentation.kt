@@ -3,10 +3,11 @@ package dev.mandel.layer.helm
 import java.time.ZoneId
 
 internal sealed interface ActivityDetail {
+    data object Plan : ActivityDetail
     data object Watches : ActivityDetail
 }
 
-internal enum class ActivityKind { Watch, Board }
+internal enum class ActivityKind { Plan, Watch, Board }
 
 internal data class ActivitySegment(
     val kind: ActivityKind,
@@ -68,8 +69,12 @@ private fun GroupSummary.boardSegment(selected: Boolean): ActivitySegment {
 internal fun activitySegments(
     watches: List<WatchView>, group: GroupSummary, now: Long = System.currentTimeMillis(),
     is24Hour: Boolean = false, zone: ZoneId = ZoneId.systemDefault(),
-    boardSelected: Boolean = false,
+    boardSelected: Boolean = false, checklist: Checklist? = null, idle: Boolean = false,
 ): List<ActivitySegment> = buildList {
+    checklist?.current?.let { step ->
+        val label = "${checklist.progress} · ${step.text}"
+        add(ActivitySegment(ActivityKind.Plan, "Plan, $label", label, checklist.progress, historical = idle))
+    }
     if (watches.size == 1) add(watches.single().watchSegment(now, is24Hour, zone))
     else if (watches.isNotEmpty()) {
         val label = "${watches.size} watches"
