@@ -32,10 +32,11 @@ internal fun ChatActivityStripe(
     gutter: Dp,
     onDetail: (ActivityDetail) -> Unit,
     onOpenBoard: () -> Unit,
+    boardSelected: Boolean = false,
 ) {
     val is24Hour = DateFormat.is24HourFormat(LocalContext.current)
-    val segments = remember(watches, group, is24Hour) {
-        activitySegments(watches, group, System.currentTimeMillis(), is24Hour)
+    val segments = remember(watches, group, is24Hour, boardSelected) {
+        activitySegments(watches, group, System.currentTimeMillis(), is24Hour, boardSelected = boardSelected)
     }
     AnimatedVisibility(
         visible = segments.isNotEmpty(),
@@ -80,9 +81,12 @@ private fun ActivityButton(
         ActivityKind.Board -> LayerIcons.Board
     }
     BoxWithConstraints(
-        modifier.height(TouchMin).clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+        modifier.height(TouchMin)
+            .then(if (item.selected) Modifier.background(scheme.secondaryContainer) else Modifier)
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
             .clearAndSetSemantics {
                 contentDescription = item.description
+                if (item.kind == ActivityKind.Board) selected = item.selected
                 if (item.ready) liveRegion = LiveRegionMode.Polite
             },
         contentAlignment = Alignment.Center,

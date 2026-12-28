@@ -128,7 +128,10 @@ class AgentRuntimeTest : World {
             assertEquals("reader", reply.sender)
             assertEquals("answer", reply.text)
             assertEquals(MemberState.Stopped, agents.list(root).single().state)
-            agents.sendDirect(root, "reader", "more")
+            assertTrue(runCatching {
+                agents.sendDirect(root, "reader", "stale", expectedRecipient = "previous-reader")
+            }.isFailure)
+            agents.sendDirect(root, "reader", "more", expectedRecipient = id)
             worker.join(id)
             worker.join(root)
             assertEquals(listOf(id, root, id, root), asks.toList())

@@ -196,7 +196,7 @@ internal class AgentRuntime(
     private fun member(rootId: String, name: String) =
         swarm.groupSummary(rootId).value.members.singleOrNull { it.name == name } ?: error("Unknown agent @$name")
 
-    fun sendDirect(senderChatId: String, target: String, text: String): Int = synchronized(worker.lock) {
+    fun sendDirect(senderChatId: String, target: String, text: String, expectedRecipient: String? = null): Int = synchronized(worker.lock) {
         val sender = checkNotNull(store.chat(senderChatId)) { "Chat deleted" }
         val link = sender.agent
         val rootId = link?.rootId ?: senderChatId
@@ -205,6 +205,7 @@ internal class AgentRuntime(
             require(target == "parent") { "Send only to parent" }
             link.parentId
         }
+        check(expectedRecipient == null || recipient == expectedRecipient) { "Agent changed. Choose the recipient again." }
         checkNotNull(store.chat(recipient)) { "Recipient deleted" }
         val result = swarm.postMessage(rootId, senderChatId, "direct", recipient, text)
         queued[rootId]?.remove(recipient)

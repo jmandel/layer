@@ -41,6 +41,21 @@ class ActivityPresentationTest {
         assertTrue(history.description.contains("1 killed"))
     }
 
+    @Test fun boardSelectionIsIndependentOfActivityAndLeavesWatchUntouched() {
+        val ready = watch.copy(pending = 1)
+        for (state in MemberState.entries) {
+            val board = group(state)
+            val normal = segments(listOf(ready), board)
+            val selected = activitySegments(listOf(ready), board, now, true, zone, boardSelected = true)
+            assertFalse(normal.any { it.selected })
+            assertEquals(normal.first(), selected.first())
+            assertTrue(selected.first().ready)
+            assertEquals(normal.last().copy(selected = true), selected.last())
+            assertEquals(!state.active, selected.last().historical)
+        }
+        assertEquals(segments(listOf(watch)), activitySegments(listOf(watch), group(), now, true, zone, boardSelected = true))
+    }
+
     @Test fun watchModesAndActions() {
         assertTrue(watch.canCheck && watch.canAccelerate)
         assertFalse(watch.copy(checking = true).canCheck)

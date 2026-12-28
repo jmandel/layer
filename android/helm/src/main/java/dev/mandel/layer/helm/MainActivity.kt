@@ -158,17 +158,17 @@ abstract class HelmActivity : ComponentActivity() {
 }
 
 class MainActivity : HelmActivity() {
-    private var chat by mutableStateOf<String?>(null)
-    private var boardRoot by mutableStateOf<String?>(null)
+    private val boardDrafts by lazy { androidx.lifecycle.ViewModelProvider(this)[BoardDrafts::class.java] }
+    private var workspace by mutableStateOf<Workspace?>(null)
+    private val chat get() = workspace?.chatId
     private var scheduled by mutableStateOf<String?>(null)
-    private var posture by mutableStateOf(Posture())
+    private var posture by mutableStateOf<Posture?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         scheduled = savedInstanceState?.getString("scheduled")
-        chat = savedInstanceState?.getString("chat")
-        boardRoot = savedInstanceState?.getString(OPEN_BOARD)
+        workspace = savedInstanceState?.getSerializable("workspace", Workspace::class.java)
         if (savedInstanceState == null) take(intent)
         session = LayerSession(this, listOf(Sync.CHAT, Sync.NOTE, Sync.SKILL)) { agent.syncNow() }
         lifecycle.addObserver(session)
@@ -176,13 +176,19 @@ class MainActivity : HelmActivity() {
         lifecycleScope.launch {
             WindowInfoTracker.getOrCreate(this@MainActivity).windowLayoutInfo(this@MainActivity).collect { info ->
                 val fold = info.displayFeatures.filterIsInstance<FoldingFeature>().firstOrNull()
-                posture = Posture(tabletop = fold?.state == FoldingFeature.State.HALF_OPENED && fold.orientation == FoldingFeature.Orientation.HORIZONTAL)
+                posture = fold?.let {
+                    val bounds = it.bounds
+                    Posture(bounds.left, bounds.top, bounds.right, bounds.bottom,
+                        horizontal = it.orientation == FoldingFeature.Orientation.HORIZONTAL,
+                        halfOpen = it.state == FoldingFeature.State.HALF_OPENED,
+                        separating = it.isSeparating, occluding = it.occlusionType == FoldingFeature.OcclusionType.FULL)
+                }
             }
         }
         setContent {
             LayerTheme {
                 Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.surface) {
-                    HelmUi(host, posture, chat, ::show, boardRoot, ::board, scheduled) { scheduled = it }
+                    HelmUi(host, boardDrafts, posture, workspace, ::navigate, scheduled) { scheduled = it }
                 }
             }
         }
@@ -198,14 +204,11 @@ class MainActivity : HelmActivity() {
 
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean = super.dispatchTouchEvent(ev).also { session.active() }
 
-    private fun board(root: String?, member: String?) {
-        show(member ?: root ?: boardRoot)
-        boardRoot = root
-    }
-
-    private fun show(id: String?) {
-        boardRoot = null
-        chat = id
+    private fun navigate(next: Workspace?) {
+        val id = next?.chatId
+        val changed = chat != id
+        workspace = next
+        if (!changed) return
         showing = id
         if (id != null) RunService.clear(this, id)
         agent.prewarm(id?.let { agent.chat(it)?.model } ?: agent.model.value)
@@ -220,25 +223,24 @@ class MainActivity : HelmActivity() {
             if (agent.runs.value[id]?.ownership?.requestReturn(token) == null) return
             agent.reclaimFromOwner(id, token)
             scheduled = null
-            show(id)
+            navigate(Workspace(id).openStage())
             return
         }
-        i.getStringExtra(RunService.JOB)?.let { show(null); scheduled = it }
+        i.getStringExtra(RunService.JOB)?.let { navigate(null); scheduled = it }
         i.getStringExtra(CHAT)?.let {
             scheduled = null
-            show(it)
-            if (i.getBooleanExtra(OPEN_BOARD, false)) boardRoot = it
+            navigate(if (i.getBooleanExtra(OPEN_BOARD, false)) Workspace(it).openBoard() else Workspace(it))
         }
         if (i.hasExtra("screen")) Phone.openedByOwner.value = i.getIntExtra("screen", -1)
         // Reopened from recents with the share that first started it, which was taken then.
         if (i.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0) return
         if (i.action == Intent.ACTION_SEND) {
-            show(null)
+            navigate(null)
             agent.drafts.add(null, listOfNotNull(i.getStringExtra(Intent.EXTRA_SUBJECT), i.getStringExtra(Intent.EXTRA_TEXT)).joinToString("\n"))
             IntentCompat.getParcelableExtra(i, Intent.EXTRA_STREAM, Uri::class.java)?.let { attach(null, listOf(it)) }
         }
         if (i.action == Intent.ACTION_SEND_MULTIPLE) {
-            show(null)
+            navigate(null)
             IntentCompat.getParcelableArrayListExtra(i, Intent.EXTRA_STREAM, Uri::class.java)?.let { attach(null, it) }
         }
     }
@@ -251,8 +253,7 @@ class MainActivity : HelmActivity() {
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
-        outState.putString("chat", chat)
-        outState.putString(OPEN_BOARD, boardRoot)
+        outState.putSerializable("workspace", workspace)
         outState.putString("scheduled", scheduled)
     }
 

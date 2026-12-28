@@ -459,8 +459,8 @@ class Agent(private val app: Context) {
     internal fun observeSwarm(rootId: String) = store.swarm.groupSummary(rootId)
     internal fun observeBoard(rootId: String) = store.swarm.observeBoard(rootId)
     internal fun postBoardMessage(rootId: String, text: String) = worker.agents.postBoardAsOwner(rootId, text)
-    internal fun sendDirectInstruction(rootId: String, memberName: String, text: String) =
-        worker.agents.sendDirect(rootId, memberName, text)
+    internal fun sendDirectInstruction(rootId: String, memberId: String, memberName: String, text: String) =
+        worker.agents.sendDirect(rootId, memberName, text, expectedRecipient = memberId)
     internal fun switchAgentModel(rootId: String, memberName: String, model: ModelChoice) =
         worker.agents.swarmModel(rootId, memberName, model)
     internal fun stopAgent(rootId: String, memberName: String) = worker.agents.stop(rootId, memberName)

@@ -25,3 +25,10 @@ internal fun mentionSpans(text: String) = boardMention.findAll(text).map { it.ra
 
 internal val AgentMessage.byline get() = if (senderId == "owner") "You" else "@$sender"
 internal fun AgentMessage.preview(): String = "$byline · ${body.trim().replace(Regex("\\s+"), " ")}"
+
+internal val AgentMessage.conversationId get() = if (senderId == "owner") rootId else senderId
+
+internal fun GroupSummary.boardTitle(rootTitle: String?, companion: Boolean): String {
+    val custom = title?.takeIf { it.isNotBlank() && it != rootTitle }
+    return custom ?: if (companion) "Swarm Board" else rootTitle ?: "Board"
+}

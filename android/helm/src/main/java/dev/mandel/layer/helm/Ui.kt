@@ -77,8 +77,15 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextField
 import androidx.compose.material3.TextFieldDefaults
-import androidx.compose.material3.VerticalDivider
+import androidx.compose.foundation.layout.consumeWindowInsets
+import androidx.compose.foundation.focusGroup
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.requiredWidthIn
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -153,7 +160,6 @@ import dev.mandel.layer.design.PillShape
 import dev.mandel.layer.design.TileShape
 import dev.mandel.layer.design.TouchMin
 import dev.mandel.layer.design.SectionTitle
-import dev.mandel.layer.design.TwoPaneMin
 import dev.mandel.layer.design.screenGutter
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
@@ -197,21 +203,19 @@ enum class Pick { CAMERA, PHOTOS, FILES }
 
 private data class Grown(val chatId: String, val from: Rect)
 
-/** How the window is folded: [tabletop] is half open with the crease across it, so the top half stands up like a screen. */
-data class Posture(val tabletop: Boolean = false)
-
 @Composable
-fun HelmUi(
-    host: Host, posture: Posture, chatId: String?, onChat: (String?) -> Unit,
-    boardRoot: String?, onBoard: (String?, String?) -> Unit,
+internal fun HelmUi(
+    host: Host, drafts: BoardDrafts, posture: Posture?, workspace: Workspace?, navigate: (Workspace?) -> Unit,
     scheduled: String?, onScheduled: (String?) -> Unit,
 ) {
+    val chatId = workspace?.chatId
+    val onChat: (String?) -> Unit = { navigate(it?.let { id -> Workspace(id) }) }
     val agent = LocalContext.current.agent
     val runs by agent.runs.collectAsState()
     val list by agent.list.collectAsState()
     val open by agent.open.collectAsState()
     val lost by agent.lost.collectAsState()
-    var grown by remember { mutableStateOf<Grown?>(null) }
+    var grown by remember(chatId) { mutableStateOf<Grown?>(null) }
     val jobs = LocalContext.current.jobs
     val problem by jobs.problem.collectAsState()
     val ctx = LocalContext.current
@@ -240,13 +244,80 @@ fun HelmUi(
     LifecycleEventEffect(Lifecycle.Event.ON_STOP) { focus.clearFocus() }
 
     BoxWithConstraints(Modifier.fillMaxSize()) {
-        val boardOpen = boardRoot != null && chatId == boardRoot
-        val wide = !boardOpen && maxWidth >= TwoPaneMin && maxHeight >= 480.dp
-        val split = wide || posture.tabletop
-        val window = maxWidth
-        val gutter = if (wide && !posture.tabletop) 16.dp else screenGutter(maxWidth)
-        val home = rememberSaveableStateHolder()
+        val slots = rememberSaveableStateHolder()
         val chat = chatId?.let { open[it] }
+        // A notification can enter a worker directly, before its agent link is loaded.
+        val rootId = chat?.agent?.rootId ?: workspace?.rootId
+        val current = if (workspace != null && rootId != null) workspace.copy(rootId = rootId) else null
+        val summary = rootId?.let { boardState<GroupSummary?>(it, null, agent::observeSwarm).value }
+        val group = summary ?: GroupSummary()
+        val live = runs[chatId]?.screen != null
+        var boardWasVisible by remember(rootId) { mutableStateOf(false) }
+        val pane = current?.resolveCompanion(group.active, live, boardWasVisible)
+        val lanes = when {
+            current == null -> Lanes.Home
+            pane == null -> Lanes.Threads
+            else -> Lanes.Companion
+        }
+        val threads = rememberSplitPosition(Lanes.Threads)
+        val companion = rememberSplitPosition(Lanes.Companion)
+        val wall = rememberSplitPosition(Lanes.Home)
+        val position = when (lanes) {
+            Lanes.Threads -> threads
+            Lanes.Companion -> companion
+            Lanes.Home -> wall
+        }
+        val layout = workspaceLayout(posture, lanes, position)
+        val split = layout.split
+        val density = LocalDensity.current
+        var primaryFocused by remember(chatId) { mutableStateOf(false) }
+        val raised = layout.tabletop && layout.raiseEditor(WindowInsets.ime.getBottom(density) / density.density, primaryFocused)
+        val compact = if (split) null else current?.compactDestination(live)
+        val boardVisible = if (split) !raised && pane == CompanionPane.Board else compact == Foreground.Board
+        val stageVisible = split && !raised && pane is CompanionPane.Screen
+        val gutter = if (split) 16.dp else screenGutter(layout.primary.width.dp)
+        val back = { navigate(current?.navigateBack(split, live)) }
+        BackHandler(current != null, onBack = back)
+        fun closeCompanion(collapse: Boolean = false) {
+            agent.handBack()
+            threads.target = if (collapse) 0f else SIDEBAR
+            companion.target = BALANCED
+            navigate(current?.closeCompanion())
+        }
+        fun openBoard() {
+            agent.handBack()
+            navigate(current?.openBoard(replacingScreen = stageVisible))
+        }
+        fun openScreen(id: String) {
+            navigate(if (current != null && (current.chatId == id || current.rootId == id))
+                current.openStage(fromBoard = boardVisible, id = id) else Workspace(id).openStage())
+        }
+
+        // Reserve the virtual display before launch, including while Board or Threads is visible.
+        val nav = WindowInsets.navigationBars.getBottom(density) / density.density
+        val stage = if (lanes == Lanes.Threads) workspaceLayout(posture, Lanes.Companion, companion).secondary
+            else layout.secondary
+        val room = stage?.let {
+            val bars = if (layout.tabletop) 0f else nav
+            val header = if (current == null) 0f else 56f
+            Shape.filling((it.width - 32).coerceAtLeast(1f),
+                (it.height - bars - header - 16 - CAPTION.value - 48).coerceAtLeast(48f))
+        }
+        DisposableEffect(agent) { onDispose { agent.stage = null } }
+        SideEffect {
+            boardWasVisible = split && pane == CompanionPane.Board
+            agent.stage = room
+        }
+
+        // Do not dismiss a screen intent before the first run projection has arrived.
+        var hadScreen by remember(chatId) { mutableStateOf(false) }
+        LaunchedEffect(current, summary, live) {
+            if (current == null) return@LaunchedEffect
+            val next = if (hadScreen && !live) current.screenEnded() else current
+            hadScreen = live
+            val resolved = next.reconcile(summary)
+            if (resolved != workspace) navigate(resolved)
+        }
         LaunchedEffect(chatId, list == null) { agent.load(chatId) }
         LaunchedEffect(chatId) { chatId?.let(agent.watches::ownerOpened) }
 
@@ -255,43 +326,28 @@ fun HelmUi(
             Phone.openedByOwner.value = null
             skillScreen = null
             settingsOpen = false
-            onChat(run.chatId)
-            if (!split) grown = Grown(run.chatId, Rect.Zero)
+            openScreen(run.chatId)
         }
-        LaunchedEffect(split) { if (split) grown = null }
+        LaunchedEffect(split, chatId) {
+            val preview = grown
+            if (split && preview != null && current == null) openScreen(preview.chatId)
+            if (split) grown = null
+        }
 
-        // The conversation keeps its place on the left (or below) whatever happens on the stage.
         val talk: @Composable (Modifier) -> Unit = { m ->
             val transient = runs[chatId]?.takeIf { chat == null && it.screen != null && it.transfer != null && list?.none { c -> c.id == chatId } == true }
             when {
-                boardRoot != null && boardOpen -> home.SaveableStateProvider("board/$boardRoot") {
-                    val back = { onBoard(null, null) }
-                    BackHandler(onBack = back)
-                    Box(m) {
-                        BoardPane(host, agent, boardRoot, gutter, back) { onBoard(boardRoot, it) }
+                transient != null -> OwnershipRow(transient, m.padding(horizontal = gutter))
+                chat != null -> slots.SaveableStateProvider("chat/${chat.id}") {
+                    ChatPane(host, drafts, chat, runs[chat.id], group, boardVisible, gutter, m, !stageVisible,
+                        scheduled?.takeIf { it.startsWith("trigger/") }?.substringAfter('/')?.substringBefore('/'),
+                        back, { openBoard() }, { onChat(it) }, { onChat(null); onScheduled(it) }, { viewing = it }) {
+                        if (!split) grown = Grown(chat.id, it)
+                        openScreen(chat.id)
                     }
                 }
-                boardRoot != null && chat == null -> {
-                    BackHandler { onBoard(boardRoot, null) }
-                    Unread(chatId != null && chatId in lost, gutter, m) { onBoard(boardRoot, null) }
-                }
-                transient != null -> {
-                    BackHandler { onChat(null) }
-                    OwnershipRow(transient, m.padding(horizontal = gutter))
-                }
-                chat != null -> {
-                    val root = chat.agent?.rootId
-                    val back = { if (root == null) onChat(null) else onBoard(root, null) }
-                    BackHandler(onBack = back)
-                    key(chat.id) {
-                        ChatPane(host, chat, runs[chat.id], gutter, m, showLive = !split,
-                            scheduled?.takeIf { it.startsWith("trigger/") }?.substringAfter('/')?.substringBefore('/'),
-                            back, { onBoard(chat.id, null) }, { onChat(it) }, { onChat(null); onScheduled(it) }, { viewing = it }) { grown = Grown(chat.id, it) }
-                    }
-                }
-                // It's still being read, or can't be.
-                chatId != null && list?.any { it.id == chatId } == true -> { BackHandler { onChat(null) }; Unread(chatId in lost, gutter, m) { onChat(null) } }
-                !scheduled.isNullOrEmpty() -> home.SaveableStateProvider("scheduled-detail") {
+                chatId != null -> Unread(chatId in lost, gutter, m, back)
+                !scheduled.isNullOrEmpty() -> slots.SaveableStateProvider("scheduled-detail") {
                     Scheduled(
                         scheduled, gutter, m,
                         navigate = { next ->
@@ -309,7 +365,7 @@ fun HelmUi(
                         },
                     )
                 }
-                skillScreen != null -> home.SaveableStateProvider("skill-detail") {
+                skillScreen != null -> slots.SaveableStateProvider("skill-detail") {
                     SkillDetailScreen(
                         skillScreen!!,
                         gutter,
@@ -322,11 +378,11 @@ fun HelmUi(
                         skillPrefillBody = ""
                     }
                 }
-                settingsOpen -> home.SaveableStateProvider("settings") {
+                settingsOpen -> slots.SaveableStateProvider("settings") {
                     BackHandler { settingsOpen = false }
                     SettingsScreen(host, gutter, m) { settingsOpen = false }
                 }
-                else -> home.SaveableStateProvider("home") {
+                else -> slots.SaveableStateProvider("home") {
                     Home(
                         host, list, runs, tab, { tab = it }, gutter, m, live = !split,
                         onChat = onChat,
@@ -338,28 +394,84 @@ fun HelmUi(
                 }
             }
         }
-        // Under a picture that fills the window, there's nothing for a screen reader.
+        // Each destination has a single call site through every posture and lane change.
         Box(Modifier.fillMaxSize().statusBarsPadding().then(if (viewing == null) Modifier else Modifier.clearAndSetSemantics {})) {
-            val side = (window - 1.dp) / 2
-            if (!boardOpen && posture.tabletop) Stage(chat, list, runs, host, onChat, Modifier.fillMaxWidth().fillMaxHeight(0.5f))
-            else if (wide) Row(Modifier.fillMaxSize().padding(start = side)) {
-                VerticalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                Stage(chat, list, runs, host, onChat, Modifier.weight(1f).fillMaxHeight().navigationBarsPadding().imePadding())
+            val side = layout.secondary
+            // Clip the last few dp of a collapsing lane instead of reflowing fields into zero width.
+            val secondary = side?.let {
+                val bottom = (layout.primary.y + layout.primary.height - it.height).coerceAtLeast(0f)
+                it.modifier().requiredWidthIn(min = 168.dp).consumeWindowInsets(PaddingValues(bottom = bottom.dp))
             }
-            // One place for it whatever the fold does, or it would start afresh and drop the keyboard and the owner's place.
-            talk(
-                when {
-                    boardOpen -> Modifier.fillMaxSize()
-                    posture.tabletop -> Modifier.align(Alignment.BottomStart).fillMaxWidth().fillMaxHeight(0.5f).handsBack(agent)
-                    wide -> Modifier.width(side).fillMaxHeight().handsBack(agent)
-                    else -> Modifier.fillMaxSize()
-                },
-            )
+            if (compact != Foreground.Board) {
+                val touch = onPaneTouch {
+                    if (split) agent.handBack()
+                    if (current != null && current.foreground != Foreground.Conversation)
+                        navigate(current.copy(foreground = Foreground.Conversation))
+                }
+                val bounds = if (raised) requireNotNull(secondary) else layout.primary.modifier()
+                talk(bounds.then(touch).onFocusChanged { primaryFocused = it.hasFocus }.focusGroup())
+            }
+            if (boardVisible && current != null) {
+                val root = current.rootId
+                val screenId = when {
+                    live -> current.chatId
+                    runs[root]?.screen != null -> root
+                    else -> null
+                }
+                val mode = if (split) BoardMode.Companion(current.chatId, { closeCompanion() },
+                    screenId?.let { id -> { openScreen(id) } }, screenId == root && current.chatId != root)
+                else BoardMode.Standalone(back)
+                val touch = onPaneTouch {
+                    agent.handBack()
+                    if (current.foreground != Foreground.Board) navigate(current.openBoard())
+                }
+                Box((secondary ?: layout.primary.modifier()).then(touch)) {
+                    slots.SaveableStateProvider("board/$root") {
+                        BoardPane(host, agent, drafts, root, group, mode, gutter) { id ->
+                            navigate(current.selectMember(id))
+                        }
+                    }
+                }
+            }
+            if (!raised && side != null && secondary != null && side.width > 0f) {
+                when (lanes) {
+                    Lanes.Threads -> Box(secondary) {
+                        slots.SaveableStateProvider("threads") {
+                            ThreadList(list.orEmpty(), requireNotNull(chatId), onChat)
+                        }
+                    }
+                    Lanes.Home -> HomeStage(list, runs, { openScreen(it) }, { onChat(it) }, secondary)
+                    Lanes.Companion -> if (pane is CompanionPane.Screen && current != null) {
+                        val touch = onPaneTouch {
+                            if (current.foreground != Foreground.Screen) navigate(current.copy(foreground = Foreground.Screen))
+                        }
+                        Column(secondary.then(touch).navigationBarsPadding().imePadding()) {
+                            LayerTopBar("Live screen", gutter, height = 56.dp, trailing = {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    if (group.members.isNotEmpty()) TextButton({ openBoard() }) { Text("Board") }
+                                    LayerIconButton(LayerIcons.Close, "Close screen", { closeCompanion() })
+                                }
+                            })
+                            Box(Modifier.weight(1f).padding(horizontal = gutter, vertical = 8.dp)) {
+                                Wall(listOfNotNull(runs[pane.chatId]), list.orEmpty(), alone = true) { openScreen(it) }
+                            }
+                        }
+                    }
+                }
+            }
+            if (!raised) WorkspaceDivider(layout, lanes, position) {
+                if (lanes == Lanes.Companion) closeCompanion(collapse = true)
+            }
         }
-        grown?.let { g ->
-            val run = runs[g.chatId]
-            if (run?.screen == null || run.transfer != null) LaunchedEffect(g) { grown = null }
-            else Expanded(run, g.from) { grown = null }
+        val preview = if (current == null) grown else if (compact == Foreground.Screen)
+            Grown(current.chatId, grown?.from ?: Rect.Zero) else null
+        if (!split && preview != null) {
+            val run = runs[preview.chatId]
+            if (run?.screen == null || run.transfer != null) LaunchedEffect(preview) { grown = null }
+            else Expanded(run, preview.from) {
+                grown = null
+                if (current != null) back()
+            }
         }
         viewing?.let { v -> Viewer(v) { viewing = null } }
     }
@@ -367,44 +479,30 @@ fun HelmUi(
 
 // ---- the other half of an open Fold ----
 
-/** What Helm is doing, large and live: this chat's screen, or every running job's when no chat is open. */
 @Composable
-private fun Stage(chat: Chat?, list: List<Head>?, runs: Map<String, Run>, host: Host, onChat: (String) -> Unit, modifier: Modifier) {
+private fun HomeStage(
+    list: List<Head>?, runs: Map<String, Run>, openScreen: (String) -> Unit, onChat: (String) -> Unit, modifier: Modifier,
+) {
     val agent = LocalContext.current.agent
-    BoxWithConstraints(modifier.padding(horizontal = 16.dp, vertical = 8.dp), contentAlignment = Alignment.Center) {
-        val room = Shape.filling(maxWidth.value, (maxHeight - CAPTION - 48.dp).coerceAtLeast(48.dp).value)
-        DisposableEffect(room) { agent.stage = room; onDispose { agent.stage = null } }
-        val live = if (chat != null) listOfNotNull(runs[chat.id]?.takeIf { it.screen != null })
-        else runs.values.filter { it.screen != null }.sortedBy { it.startedAt }
-        when {
-            live.isNotEmpty() -> Wall(live, list.orEmpty(), alone = chat != null, onChat)
-            chat != null && chat.pictureAt != null && chat.pictureAt == chat.leaf && chat.id !in runs -> {
-                val picture = rememberPicture(chat)
-                picture?.let {
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        Caption(if (chat.lastApp != null) "How Helm left it. Tap to open the app." else "How Helm left it.")
-                        Image(
-                            it, "The app as Helm left it",
-                            Modifier.weight(1f, fill = false).aspectRatio(it.width.toFloat() / it.height).clip(TileShape)
-                                .then(chat.lastApp?.let { app -> Modifier.clickable { host.openApp(app) } } ?: Modifier),
-                        )
-                    }
-                }
-            }
-            chat != null -> Caption(if (chat.id in runs) "No app needed so far." else "")
-            else -> Ideas(Modifier.widthIn(max = 420.dp)) { onChat(agent.send(null, it)) }
-        }
+    Box(modifier.navigationBarsPadding().imePadding().padding(horizontal = 16.dp, vertical = 8.dp), contentAlignment = Alignment.Center) {
+        val live = runs.values.filter { it.screen != null }.sortedBy { it.startedAt }
+        if (live.isNotEmpty()) Wall(live, list.orEmpty(), alone = false, openScreen)
+        else Ideas(Modifier.widthIn(max = 420.dp)) { onChat(agent.send(null, it)) }
     }
 }
 
 /** Room for the line above a live screen. */
 private val CAPTION = 48.dp
 
-/** Touching this pane gives the live screen back to Helm at once. The touch still does what it does. */
-private fun Modifier.handsBack(agent: Agent) = pointerInput(agent) {
-    awaitEachGesture {
-        awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
-        agent.handBack()
+/** Observe a deliberate touch without consuming the child's scroll, selection or click. */
+@Composable
+private fun onPaneTouch(onTouch: () -> Unit): Modifier {
+    val latest by rememberUpdatedState(onTouch)
+    return Modifier.pointerInput(Unit) {
+        awaitEachGesture {
+            awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+            latest()
+        }
     }
 }
 
@@ -1130,12 +1228,12 @@ private fun Unread(lost: Boolean, gutter: Dp, modifier: Modifier, onBack: () -> 
 
 @Composable
 private fun ChatPane(
-    host: Host, chat: Chat, run: Run?, gutter: Dp, modifier: Modifier, showLive: Boolean, triggerId: String?,
+    host: Host, drafts: BoardDrafts, chat: Chat, run: Run?, summary: GroupSummary, boardSelected: Boolean,
+    gutter: Dp, modifier: Modifier, showLive: Boolean, triggerId: String?,
     onBack: () -> Unit, onOpenBoard: () -> Unit, onOpenChat: (String) -> Unit, onOpenJob: (String) -> Unit, onView: (Viewing) -> Unit, onGrow: (Rect) -> Unit,
 ) {
     val agent = LocalContext.current.agent
     val link = chat.agent
-    val summary by boardState(link?.rootId ?: chat.id, GroupSummary(), agent::observeSwarm)
     val memberState = summary.members.find { it.chatId == chat.id }?.state
     val state = key(chat.id) { rememberLazyListState() }
     var picking by remember { mutableStateOf<Picking?>(null) }
@@ -1162,10 +1260,10 @@ private fun ChatPane(
     val lastQuestion = path.indexOfLast { it.kind == Entry.Kind.OWNER }
 
     // Stay with the newest line while it grows, unless the owner has scrolled up to read.
-    var follow by remember(chat.id) { mutableStateOf(true) }
+    var follow by rememberSaveable(chat.id) { mutableStateOf(true) }
     LaunchedEffect(state) {
         snapshotFlow { state.isScrollInProgress to state.canScrollForward }.collect { (moving, more) ->
-            if (!more) follow = true else if (moving) follow = false
+            if (!more && state.layoutInfo.totalItemsCount > 0) follow = true else if (moving) follow = false
         }
     }
     val jobs by LocalContext.current.jobs.list.collectAsState()
@@ -1425,11 +1523,11 @@ private fun ChatPane(
         if (link == null) key(chat.id) {
             var detail by remember(chat.id) { mutableStateOf<ActivityDetail?>(null) }
             val watch = watches[chat.id].orEmpty()
-            ChatActivityStripe(watch, summary, gutter, { detail = it }, onOpenBoard)
+            ChatActivityStripe(watch, summary, gutter, { detail = it }, onOpenBoard, boardSelected)
             ActivitySheets(detail, agent, watch) { detail = null }
         }
         if (link != null) {
-            ChildControls(agent, chat, memberState, gutter, ring)
+            ChildControls(agent, drafts, chat, memberState, gutter, ring)
         } else if (active?.editing == true && androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp < 900) {
             TextButton({ focus.clearFocus(); changing++ }, Modifier.fillMaxWidth().heightIn(min = 48.dp)) { Text("Reply another way") }
         } else Composer(
@@ -1993,7 +2091,7 @@ fun Composer(
     val keyboard = LocalSoftwareKeyboardController.current
     LaunchedEffect(focus) { if (focus > 0) { cursor.requestFocus(); keyboard?.show() } }
     // What's put in from elsewhere leaves the cursor after it.
-    var typed by remember(chat) { mutableStateOf(TextFieldValue(draft.text, TextRange(draft.text.length))) }
+    var typed by rememberSaveable(chat, stateSaver = TextFieldValue.Saver) { mutableStateOf(TextFieldValue(draft.text, TextRange(draft.text.length))) }
     val value = if (typed.text == draft.text) typed else TextFieldValue(draft.text, TextRange(draft.text.length)).also { typed = it }
     Surface(modifier.fillMaxWidth(), shape = SearchShape, color = scheme.surfaceContainerHigh) {
         Column {

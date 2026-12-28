@@ -21,6 +21,14 @@ class BoardPresentationTest {
         assertFalse(group().active)
     }
 
+    @Test fun companionAvoidsRepeatingTheChatTitleAndPreservesCustomSwarmNames() {
+        val summary = GroupSummary(title = "Project")
+        assertEquals("Project", summary.boardTitle("Project", companion = false))
+        assertEquals("Swarm Board", summary.boardTitle("Project", companion = true))
+        assertEquals("Reviewers", summary.copy(title = "Reviewers").boardTitle("Project", companion = true))
+        assertEquals("Swarm Board", GroupSummary().boardTitle(null, companion = true))
+    }
+
     @Test fun usageAddsMicrosBeforeRounding() {
         val usage = BoardUsage(1200, 61_000) + BoardUsage(34, 64_000)
         assertEquals("1,234 tokens · $0.13", usage.label)
@@ -34,6 +42,9 @@ class BoardPresentationTest {
 
     @Test fun latestPreviewCollapsesWhitespaceAndLabelsOwner() {
         val row = AgentMessage("root", 7, "id", "reader", "board", "  first\n  second  ", 0)
+        assertEquals("id", row.conversationId)
+        assertEquals("root", row.copy(senderId = "owner").conversationId)
+        assertEquals("root", row.copy(senderId = "root").conversationId)
         assertEquals("@reader · first second", row.preview())
         assertEquals("You · first second", row.copy(senderId = "owner", sender = "owner").preview())
     }

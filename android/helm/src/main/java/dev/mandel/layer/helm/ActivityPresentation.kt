@@ -16,6 +16,7 @@ internal data class ActivitySegment(
     val minimal: String? = null,
     val ready: Boolean = false,
     val historical: Boolean = false,
+    val selected: Boolean = false,
 ) {
     fun label(fits: (String) -> Boolean): String? =
         listOfNotNull(full, compact, minimal).distinct().firstOrNull(fits)
@@ -48,7 +49,7 @@ internal fun WatchView.watchSegment(now: Long = System.currentTimeMillis(), is24
         compact, ready = pending > 0)
 }
 
-private fun GroupSummary.boardSegment(): ActivitySegment {
+private fun GroupSummary.boardSegment(selected: Boolean): ActivitySegment {
     val active = members.count { it.state.active }
     val allWaiting = members.none { it.state == MemberState.Working }
     val total = "${members.size} ${if (members.size == 1) "agent" else "agents"}"
@@ -60,13 +61,14 @@ private fun GroupSummary.boardSegment(): ActivitySegment {
     return ActivitySegment(
         ActivityKind.Board, "Subagent board, $total, ${counts()}",
         if (active == 0) "Board · $total" else counts(activeOnly = true),
-        compact, (if (active == 0) members.size else active).toString(), historical = active == 0,
+        compact, (if (active == 0) members.size else active).toString(), historical = active == 0, selected = selected,
     )
 }
 
 internal fun activitySegments(
     watches: List<WatchView>, group: GroupSummary, now: Long = System.currentTimeMillis(),
     is24Hour: Boolean = false, zone: ZoneId = ZoneId.systemDefault(),
+    boardSelected: Boolean = false,
 ): List<ActivitySegment> = buildList {
     if (watches.size == 1) add(watches.single().watchSegment(now, is24Hour, zone))
     else if (watches.isNotEmpty()) {
@@ -74,5 +76,5 @@ internal fun activitySegments(
         add(ActivitySegment(ActivityKind.Watch, "$label, " + watches.joinToString { it.watchSegment(now, is24Hour, zone).description },
             label, watches.size.toString(), ready = watches.any { it.pending > 0 }))
     }
-    if (group.members.isNotEmpty()) add(group.boardSegment())
+    if (group.members.isNotEmpty()) add(group.boardSegment(boardSelected))
 }
