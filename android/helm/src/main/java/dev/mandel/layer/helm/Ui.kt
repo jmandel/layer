@@ -1320,10 +1320,16 @@ private fun ChatPane(
     val active = form?.takeUnless { it.draft.dismissed }
     val lastQuestion = path.indexOfLast { it.kind == Entry.Kind.OWNER }
 
+    val zone = ZoneId.systemDefault()
+    val spineIndex = remember(path, link != null, zone) { ChatSpine(path, link != null, zone) }
+    val spine = rememberSpineState(state)
+    val accent = MaterialTheme.colorScheme.primary
+
     // Stay with the newest line while it grows, unless the owner has scrolled up to read.
     var follow by rememberSaveable(chat.id) { mutableStateOf(true) }
     LaunchedEffect(state) {
         snapshotFlow { state.isScrollInProgress to state.canScrollForward }.collect { (moving, more) ->
+            if (spine.visible) return@collect
             if (!more && state.layoutInfo.totalItemsCount > 0) follow = true else if (moving) follow = false
         }
     }
@@ -1363,7 +1369,7 @@ private fun ChatPane(
     val interrupting = run?.status == "Interrupting"
     LaunchedEffect(chat.id, chat.leaf, end, grown, run?.screen, run?.transfer, run?.queued, interrupting, active?.id, active?.draft?.page) {
         if (active != null) {
-            if (follow || active.focusHeading) state.scrollToItem(end)
+            if (follow || (active.focusHeading && !spine.visible)) state.scrollToItem(end)
         } else if (follow) state.scrollToItem(end, Int.MAX_VALUE / 2)
     }
     // The keyboard and the messages waiting take room from below, where the newest line is.
@@ -1381,12 +1387,14 @@ private fun ChatPane(
                 Box(Modifier.weight(1f)) {
                     ScrollAwayScaffold(
                         // New tokens and the IME can both move the last item while following a run.
-                        state, Modifier.fillMaxSize(), pinned = follow && run != null,
+                        state, Modifier.fillMaxSize(), pinned = spine.visible || (follow && run != null),
                         header = {
-                            if (link == null) ChatHeader(host, chat, gutter, onBack, summary, onOpenBoard, jobs.plans, onView, onOpenJob)
-                            else LayerTopBar("@${link.name}", gutter, subtitle = "${memberState?.name ?: "Loading…"} · ${chat.model.label}",
-                                leadingIcon = LayerIcons.Back, leadingDescription = "Back", onLeadingClick = onBack,
-                                trailing = { WorkerSideMenu(chat.id) })
+                            SpineHeader(spine, spineIndex, is24Hour, gutter) {
+                                if (link == null) ChatHeader(host, chat, gutter, onBack, summary, onOpenBoard, jobs.plans, onView, onOpenJob)
+                                else LayerTopBar("@${link.name}", gutter, subtitle = "${memberState?.name ?: "Loading…"} · ${chat.model.label}",
+                                    leadingIcon = LayerIcons.Back, leadingDescription = "Back", onLeadingClick = onBack,
+                                    trailing = { WorkerSideMenu(chat.id) })
+                            }
                         },
                     ) { top ->
                         LazyColumn(
@@ -1396,7 +1404,7 @@ private fun ChatPane(
                             itemsIndexed(path, key = { _, e -> e.id }) { i, e ->
                                 val next = path.getOrNull(i + 1)
                                 val versions = chat.versions(e)
-                                Column(Modifier.fillMaxWidth()) {
+                                Column(Modifier.fillMaxWidth().spineAccent(spine, spineIndex, i, accent)) {
                                     linked[e.routineRunId]?.takeIf { idle && it.id != target?.id }?.let { occurrence ->
                                         InlineAction("Reply to trigger · " + formatHumanTime(occurrence.created, is24Hour = is24Hour)) {
                                             attached = occurrence.id
@@ -1512,8 +1520,9 @@ private fun ChatPane(
                                 } else if (showLive && active == null) LeftBehind(host, chat)
                             }
                         }
+                        SpineOverlay(spineIndex, state, spine, top) { follow = false }
                     }
-                    if (active == null && !follow && state.canScrollForward) {
+                    if (active == null && !spine.visible && !follow && state.canScrollForward) {
                         val scope = androidx.compose.runtime.rememberCoroutineScope()
                         Surface(
                             onClick = { follow = true; scope.launch { state.animateScrollToItem(end, Int.MAX_VALUE / 2) } },

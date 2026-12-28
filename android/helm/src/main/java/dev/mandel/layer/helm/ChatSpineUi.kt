@@ -1,0 +1,364 @@
+package dev.mandel.layer.helm
+
+import android.os.SystemClock
+import android.view.HapticFeedbackConstants
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.stopScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.AbsoluteAlignment
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.text.drawText
+import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlin.math.abs
+
+internal class SpineState {
+    var armed by mutableStateOf(false)
+    var visible by mutableStateOf(false)
+    var turn by mutableIntStateOf(0)
+    var origin by mutableIntStateOf(0)
+    var gear by mutableStateOf(SpineGear.FULL)
+    var guides by mutableStateOf(false)
+    val targets = MutableSharedFlow<Int>(extraBufferCapacity = 1, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+}
+
+@Composable
+internal fun rememberSpineState(list: LazyListState): SpineState {
+    val spine = remember(list) { SpineState() }
+    LaunchedEffect(spine) {
+        spine.targets.collectLatest { entry ->
+            if (entry < 0) list.stopScroll() else list.scrollToItem(entry)
+        }
+    }
+    LaunchedEffect(spine, spine.armed, spine.visible) {
+        if (!spine.armed && spine.visible) {
+            delay(350)
+            spine.visible = false
+        }
+    }
+    return spine
+}
+
+@Composable
+internal fun SpineHeader(
+    spine: SpineState, index: ChatSpine, is24Hour: Boolean, gutter: Dp, header: @Composable () -> Unit,
+) {
+    // The original header alone determines the measured height, including worker subtitles.
+    val opacity by animateFloatAsState(if (spine.visible) 1f else 0f, tween(if (spine.visible) 90 else 180), label = "Masthead")
+    Box {
+        header()
+        if (opacity > 0f && index.turns.isNotEmpty()) {
+            val i = spine.turn.coerceAtMost(index.turns.lastIndex)
+            val t = index.turns[i]
+            val readout = remember(index, i, is24Hour) { index.masthead(i, is24Hour) }
+            val colors = MaterialTheme.colorScheme
+            val dim = colors.onSurfaceVariant.copy(alpha = .55f)
+            val style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum", fontSize = 11.sp)
+            Surface(Modifier.matchParentSize().graphicsLayer { alpha = opacity }) {
+                Column(Modifier.padding(horizontal = gutter), verticalArrangement = Arrangement.Center) {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Text(readout.position, style = style, maxLines = 1, fontSize = 15.sp, fontWeight = FontWeight.Bold, color = colors.primary)
+                        if (spine.gear != SpineGear.FULL) {
+                            Text(spine.gear.badge, Modifier.padding(start = 8.dp), style = style, color = colors.primary)
+                        }
+                        Spacer(Modifier.weight(1f))
+                        Text(readout.time, style = style, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text(readout.era, maxLines = 1, color = if (index.eras > 1) colors.onSurfaceVariant else dim, style = style)
+                        Text(readout.tools, maxLines = 1, color = if (t.tools > 0) colors.onSurface else dim, style = style)
+                        Text(readout.errors, maxLines = 1, color = if (t.errors > 0) colors.error else dim, style = style)
+                        readout.routine?.let {
+                            Text(it, color = colors.tertiary, style = style, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+internal fun Modifier.spineAccent(spine: SpineState, index: ChatSpine, entry: Int, accent: Color) = drawBehind {
+    if (!spine.visible) return@drawBehind
+    val start = index.turns.getOrNull(spine.turn)?.start ?: return@drawBehind
+    val end = index.turns.getOrNull(spine.turn + 1)?.start ?: Int.MAX_VALUE
+    if (entry in start until end) {
+        drawRect(accent, Offset(-6.dp.toPx(), 0f), Size(2.5.dp.toPx(), size.height))
+    }
+}
+
+@Composable
+internal fun SpineOverlay(
+    index: ChatSpine, list: LazyListState, spine: SpineState, top: Dp, onArm: () -> Unit,
+) {
+    if (index.turns.size < 4 || !(list.canScrollBackward || list.canScrollForward)) return
+    val current by remember(index, list, spine) {
+        derivedStateOf { if (spine.visible) spine.turn else index.turnAt(list.firstVisibleItemIndex) }
+    }
+    val view = LocalView.current
+    val latestIndex by rememberUpdatedState(index)
+    val arm by rememberUpdatedState(onArm)
+    val colors = MaterialTheme.colorScheme
+    Box(Modifier.fillMaxSize().padding(top = top)) {
+        if (spine.armed && spine.guides) {
+            Canvas(Modifier.matchParentSize()) {
+                for (lane in listOf(48.dp, 112.dp)) {
+                    val x = size.width - 6.dp.toPx() - lane.toPx()
+                    drawLine(colors.primary.copy(alpha = .18f), Offset(x, 0f), Offset(x, size.height), 1.dp.toPx())
+                }
+            }
+        }
+        if (spine.armed && spine.gear != SpineGear.FULL) {
+            SpineDock(index, spine.turn, spine.gear, Modifier.align(Alignment.BottomCenter))
+        }
+        SpineRail(index, spine, current)
+        Box(Modifier.align(AbsoluteAlignment.CenterRight).width(32.dp).fillMaxHeight().pointerInput(spine, view) {
+            val slop = viewConfiguration.touchSlop
+            val scale = density
+            var lastTick = -28L
+            fun haptic(code: Int) { view.performHapticFeedback(code) }
+            awaitEachGesture {
+                val down = awaitFirstDown(requireUnconsumed = false)
+                val deadline = SystemClock.uptimeMillis() + 260L
+                var pos = down.position
+                // AwaitPointerEventScope's timeout also fires when the finger is completely still.
+                while (true) {
+                    val wait = deadline - SystemClock.uptimeMillis()
+                    if (wait <= 0) break
+                    val event = withTimeoutOrNull(wait) { awaitPointerEvent() } ?: break
+                    val change = event.changes.firstOrNull { it.id == down.id } ?: return@awaitEachGesture
+                    if (!change.pressed || change.isConsumed) return@awaitEachGesture
+                    pos = change.position
+                    val dx = abs(pos.x - down.position.x)
+                    val dy = abs(pos.y - down.position.y)
+                    if (dx > slop && dx >= dy) return@awaitEachGesture
+                    if (dy > slop) {
+                        change.consume()
+                        break
+                    }
+                }
+
+                // Freeze the map for this grab. Streaming text must not restart pointer input.
+                val map = latestIndex
+                if (map.turns.size < 4) return@awaitEachGesture
+                val viewport = size.height / scale
+                val origin = if (spine.visible) spine.turn.coerceAtMost(map.turns.lastIndex)
+                    else map.turnAt(list.firstVisibleItemIndex)
+                val drag = SpineDrag(map, origin, viewport - 32f, pos.y / scale)
+                arm()
+                spine.targets.tryEmit(-1) // Stop any fling without aligning the grabbed row.
+                spine.origin = origin
+                spine.turn = origin
+                spine.gear = SpineGear.FULL
+                spine.armed = true
+                spine.visible = true
+                haptic(HapticFeedbackConstants.GESTURE_THRESHOLD_ACTIVATE)
+                var previous = SystemClock.uptimeMillis()
+                var edge = 0
+                var advanceAt = 0L
+                try {
+                    while (true) {
+                        val wait = advanceAt - SystemClock.uptimeMillis()
+                        val event = when {
+                            edge == 0 -> awaitPointerEvent()
+                            wait <= 0 -> null
+                            else -> withTimeoutOrNull(wait) { awaitPointerEvent() }
+                        }
+                        val now = SystemClock.uptimeMillis()
+                        val wasLocked = drag.locked
+                        if (event == null) {
+                            drag.advance(edge, pos.y / scale)
+                            advanceAt = now + 250L
+                        } else {
+                            val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                            event.changes.forEach { it.consume() }
+                            if (!change.pressed) break
+                            val elapsed = (now - previous).coerceAtLeast(1L)
+                            val speed = abs(change.position.y - pos.y) / scale * 1000f / elapsed
+                            previous = now
+                            pos = change.position
+                            val pull = (down.position.x - pos.x) / scale
+                            drag.move(pos.y / scale, pull, speed)
+                            spine.guides = pull > 12f || drag.gear != SpineGear.FULL
+                            val direction = drag.edge(pos.y / scale, viewport)
+                            if (direction != edge) advanceAt = now + 250L
+                            edge = direction
+                        }
+                        val old = spine.turn
+                        val from = map.turns[old]
+                        val to = map.turns[drag.turn]
+                        if (drag.gear != spine.gear || drag.locked && !wasLocked || from.day != to.day || from.era != to.era) {
+                            haptic(HapticFeedbackConstants.CONTEXT_CLICK)
+                        } else if (old != drag.turn && now - lastTick >= 28L) {
+                            lastTick = now
+                            haptic(if (abs(old - drag.turn) > 1) HapticFeedbackConstants.SEGMENT_FREQUENT_TICK
+                                else HapticFeedbackConstants.SEGMENT_TICK)
+                        }
+                        spine.gear = drag.gear
+                        if (old != drag.turn) {
+                            spine.turn = drag.turn
+                            spine.targets.tryEmit(to.start)
+                        }
+                    }
+                } finally {
+                    spine.armed = false
+                    spine.guides = false
+                    haptic(HapticFeedbackConstants.GESTURE_END)
+                }
+            }
+        })
+    }
+}
+
+@Composable
+private fun SpineRail(index: ChatSpine, spine: SpineState, turn: Int) {
+    val colors = MaterialTheme.colorScheme
+    val muted = colors.onSurfaceVariant
+    val accent = colors.primary
+    val active = spine.visible
+    val measurer = rememberTextMeasurer()
+    val style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp, lineHeight = 14.sp)
+    val fraction by animateFloatAsState(
+        turn.coerceAtMost(index.turns.lastIndex).toFloat() / index.turns.lastIndex,
+        tween(if (spine.armed) 0 else 150), label = "Spine thumb",
+    )
+    Box(Modifier.fillMaxSize().padding(vertical = 16.dp)) {
+        SpineMap(index, active)
+        if (active) {
+            Box(Modifier.matchParentSize().drawWithCache {
+                val labels = index.labels(size.height / density, maxOf(20f, 16f * fontScale)).map { label ->
+                    val text = measurer.measure(label.text, style.copy(color = if (label.era) accent else muted))
+                    val point = Offset(size.width - 28.dp.toPx() - text.size.width, label.y * density - text.size.height / 2f)
+                    text to point
+                }
+                onDrawBehind {
+                    for ((text, point) in labels) {
+                        drawRoundRect(colors.surface.copy(alpha = .94f), point - Offset(3.dp.toPx(), 0f),
+                            Size(text.size.width + 6.dp.toPx(), text.size.height.toFloat()), CornerRadius(4.dp.toPx()))
+                        drawText(text, topLeft = point)
+                    }
+                }
+            })
+        }
+        Canvas(Modifier.matchParentSize()) {
+            val x = size.width - 6.dp.toPx()
+            val w = if (active) 7.dp.toPx() else 4.dp.toPx()
+            val h = if (active) 32.dp.toPx() else 24.dp.toPx()
+            drawRoundRect(if (active) accent else muted.copy(alpha = .48f),
+                Offset(x - w / 2, fraction * size.height - h / 2), Size(w, h), CornerRadius(w / 2))
+            if (active) {
+                val origin = Offset(x, size.height * spine.origin.coerceAtMost(index.turns.lastIndex) / index.turns.lastIndex)
+                drawCircle(colors.surface, 4.dp.toPx(), origin)
+                drawCircle(accent, 4.dp.toPx(), origin, style = Stroke(1.5.dp.toPx()))
+            }
+        }
+    }
+}
+
+@Composable
+private fun SpineMap(index: ChatSpine, active: Boolean) {
+    val colors = MaterialTheme.colorScheme
+    Box(Modifier.fillMaxSize().drawWithCache {
+        val x = size.width - 6.dp.toPx()
+        val buckets = index.buckets(size.height / density)
+        val muted = colors.onSurfaceVariant
+        onDrawBehind {
+            drawLine(muted.copy(alpha = if (active) .75f else .25f), Offset(x, 0f), Offset(x, size.height), 2.dp.toPx())
+            for (b in buckets) {
+                val y = b.y * density
+                if (active && b.tools >= 4) {
+                    val len = (3 + b.tools.coerceAtMost(10)).dp.toPx()
+                    drawLine(muted.copy(alpha = .65f), Offset(x - len, y), Offset(x, y), 1.dp.toPx())
+                }
+                if (b.era) drawLine(colors.primary.copy(alpha = if (active) .95f else .48f),
+                    Offset(x - 10.dp.toPx(), y), Offset(x + 4.dp.toPx(), y), 2.dp.toPx())
+                if (active && b.routine) drawCircle(colors.tertiary, 2.dp.toPx(), Offset(x - 13.dp.toPx(), y))
+                if (b.error) drawCircle(colors.error.copy(alpha = if (active) 1f else .6f),
+                    2.5.dp.toPx(), Offset(x - 7.dp.toPx(), y))
+            }
+        }
+    })
+}
+
+@Composable
+private fun SpineDock(index: ChatSpine, turn: Int, gear: SpineGear, modifier: Modifier) {
+    val colors = MaterialTheme.colorScheme
+    Column(modifier.fillMaxWidth().height(56.dp).background(colors.surfaceContainerHigh).padding(horizontal = 26.dp),
+        verticalArrangement = Arrangement.Center) {
+        Text("${gear.badge}     ${turn + 1} / ${index.turns.size}", color = colors.primary,
+            style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"))
+        Canvas(Modifier.fillMaxWidth().height(26.dp)) {
+            for (step in -10..10) {
+                val t = index.turns.getOrNull(turn + step) ?: continue
+                val x = size.width * (step + 10) / 20
+                val length = when {
+                    t.eraStart -> 14.dp
+                    step % 5 == 0 -> 10.dp
+                    t.tools >= 4 -> 7.dp
+                    else -> 4.dp
+                }
+                drawLine(if (step == 0 || t.eraStart) colors.primary else colors.outline,
+                    Offset(x, 0f), Offset(x, length.toPx()), 1.5.dp.toPx())
+                if (t.errors > 0 || t.routine != null) {
+                    drawCircle(if (t.errors > 0) colors.error else colors.tertiary, 2.5.dp.toPx(), Offset(x, 7.dp.toPx()))
+                }
+            }
+            val mid = center.x
+            val marker = Path().apply {
+                moveTo(mid, 15.dp.toPx())
+                lineTo(mid - 5.dp.toPx(), 22.dp.toPx())
+                lineTo(mid + 5.dp.toPx(), 22.dp.toPx())
+                close()
+            }
+            drawPath(marker, colors.primary)
+        }
+    }
+}
