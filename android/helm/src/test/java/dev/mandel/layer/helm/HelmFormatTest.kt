@@ -99,7 +99,6 @@ class HelmFormatTest {
             assertEquals("3 runs", pluralize(3, "run"))
             assertEquals("1 match", pluralize(1, "match", "matches"))
             assertEquals("0 matches", pluralize(0, "match", "matches"))
-            assertTrue(formatCadence(waitSpec("src"), compact = true).isNotBlank())
         } finally {
             Locale.setDefault(prev)
         }

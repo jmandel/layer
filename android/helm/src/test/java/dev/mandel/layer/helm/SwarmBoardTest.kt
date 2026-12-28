@@ -354,12 +354,12 @@ class SwarmBoardTest : World {
         try {
             val output = js.run("""print(swarm.title("test").op, swarm.spawn({name:"a",brief:"go",n:2,tools:{linux:true}}).op,
                 swarm.status().op, swarm.inspect("a-1").op, swarm.model("a","auto").op,
-                board.post("hi").op, board.read({seqs:[3]}).op, board.wait({since:4,mentionsOnly:false}).op,
+                board.post("hi").op, board.read({seqs:[3]}).op,
                 swarm.kill("a-1").op, swarm.stopAll().op)""", 20000) {}
-            assertEquals("swarmTitle swarmSpawn swarmStatus swarmInspect swarmModel boardPost boardRead boardWait swarmKill swarmStopAll", output)
+            assertEquals("swarmTitle swarmSpawn swarmStatus swarmInspect swarmModel boardPost boardRead swarmKill swarmStopAll", output)
             assertTrue(ops[1].second.swarmSpec(null).tools.linux)
             assertEquals(3, ops[6].second.getJSONArray("seqs").getInt(0))
-            assertFalse(ops[7].second.getBoolean("mentionsOnly"))
+            assertEquals("undefined", js.run("print(typeof board.wait)", 3000) {})
             val errors = js.run("""
                 try { board.post("finding", "@parent") } catch (e) { print(e.message) }
                 for (const f of [()=>board.post(), ()=>board.post(1), ()=>board.read(7),
@@ -371,10 +371,10 @@ class SwarmBoardTest : World {
                   ()=>board.wait({limit:1}), ()=>board.wait(new Date())]) {
                   try { f(); print("accepted") } catch (e) { if (!(e instanceof TypeError)) print(e) }
                 }
-                print(board.read().op, board.wait().op, board.read({since:0,limit:1}).op)
+                print(board.read().op, board.read({since:0,limit:1}).op)
             """, 5000) {}
-            assertEquals("board.post(text) takes one string; include @parent or @name inside text\nboardRead boardWait boardRead", errors)
-            assertEquals(13, ops.size)
+            assertEquals("board.post(text) takes one string; include @parent or @name inside text\nboardRead boardRead", errors)
+            assertEquals(11, ops.size)
         } finally { js.close() }
     }
 }

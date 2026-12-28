@@ -9,8 +9,6 @@ import org.json.JSONObject
 internal enum class JobState {
     Active,
     Paused,
-    Ready,
-    Admitting,
     Finished
 }
 
@@ -41,7 +39,6 @@ internal data class Plan(
     val failures: Int = 0,
     val zone: String = "",
     val reason: String? = null,
-    val parentRun: String? = null,
     val epoch: Long? = null,
     val matches: Int = 0,
     val suppressed: Int = 0,
@@ -85,26 +82,6 @@ internal data class Plan(
     val requiresExactAlarm
         get() = spec.requiresExactAlarm
 
-    val conditionalWait get() = spec.kind == JobKind.WATCH || spec.kind == JobKind.NOTIFICATION_WAIT
-    // A conditional successor becomes eligible when its parent finishes. Once claimed,
-    // the runner owns admission and completion, including a busy or missing chat.
-    val pendingWake get() = spec.waitHop > 0 && (!conditionalWait || parentRun == null) &&
-        (active || state == JobState.Ready ||
-        state == JobState.Admitting && !conditionalWait)
-
-    fun timeoutDue(at: Long) = conditionalWait && (active || state == JobState.Ready) &&
-        parentRun == null && at >= spec.until!!
-
-    val deadline
-        get() =
-            minOf(
-                spec.until ?: Long.MAX_VALUE,
-                when {
-                    spec.kind == JobKind.TIMER -> next + spec.lateMs
-                    spec.kind == JobKind.NOTIFICATION_WAIT && next > 0 -> next + HOUR
-                    else -> Long.MAX_VALUE
-                })
-
     fun slot(clock: ClockReading): String =
         when (spec.time) {
             null -> "event-$revision"
@@ -115,8 +92,7 @@ internal data class Plan(
 
     fun armed(clock: ClockReading): Plan {
         if (spec.phased) return armPhase(activePhase ?: spec.initialPhase!!, armGeneration, clock)
-        val next = spec.time?.next(clock, consumed) ?: spec.everySeconds?.let { clock.now + it * 1000 } ?: 0L
-        if (spec.until != null) require(maxOf(clock.now, next) < spec.until) { "Wait expires before first check" }
+        val next = spec.time?.next(clock, consumed) ?: 0L
         require(next == 0L || next > clock.now) { "That time has passed" }
         val delay = (spec.time as? Schedule.Once)?.delay ?: 0
         return copy(
@@ -151,7 +127,7 @@ internal data class Plan(
     }
 }
 
-internal data class Proposal(val token: String, val action: String, val plan: Plan, val expectedWait: String? = null, val expectedGeneration: Long = plan.armGeneration)
+internal data class Proposal(val token: String, val action: String, val plan: Plan, val expectedGeneration: Long = plan.armGeneration)
 
 internal data class Claim(
     val id: String,
@@ -159,7 +135,6 @@ internal data class Claim(
     val at: Long,
     val slot: String = "",
     val input: String? = null,
-    val fence: Long = 0,
     val lease: TriggerLease? = null,
     val reply: Ask? = null,
     val target: String? = null,
@@ -203,13 +178,14 @@ internal data class JobList(
 /** One app process, one connection. All callers off main. An approved revision never changes its work. */
 internal class JobStore(file: File, private val now: () -> Long = System::currentTimeMillis) : AutoCloseable {
     private val db = SQLiteDatabase.openOrCreateDatabase(file, null)
+    val watches = WatchStore(db, now)
     private val columns =
-        "id,source,spec,revision,state,due,elapsed,boot,consumed,failures,zone,reason,parentRun,epoch,matches,suppressed,kind,untilMs,activePhase,armGeneration,timeoutAt,armState,phaseEpochs,phaseTriggerId,previousShortWake,lastShortWake"
+        "id,source,spec,revision,state,due,elapsed,boot,consumed,failures,zone,reason,epoch,matches,suppressed,activePhase,armGeneration,timeoutAt,armState,phaseEpochs,phaseTriggerId,previousShortWake,lastShortWake"
 
     init {
         db.enableWriteAheadLogging()
         try {
-            check(db.version in 0..7) { "Unsupported schedule database" }
+            check(db.version in 0..8) { "Unsupported schedule database" }
             transaction { upgrade() }
         } catch (e: Throwable) {
             db.close()
@@ -236,13 +212,10 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
         }
         if (db.version == 0) {
             add("jobs", "kind TEXT NOT NULL DEFAULT 'ROUTINE'")
-            add("jobs", "untilMs INTEGER")
             add("jobs", "epoch INTEGER")
             add("jobs", "reason TEXT")
             add("jobs", "matches INTEGER NOT NULL DEFAULT 0")
             add("jobs", "suppressed INTEGER NOT NULL DEFAULT 0")
-            add("jobs", "parentRun TEXT")
-            add("proposals", "expectedWait TEXT")
             add("proposals", "stage TEXT NOT NULL DEFAULT 'Pending'")
             add("proposals", "epoch INTEGER")
             add("runs", "revision INTEGER NOT NULL DEFAULT 0")
@@ -261,7 +234,6 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
             db.execSQL("CREATE INDEX IF NOT EXISTS rate ON starts(at)")
             db.execSQL("CREATE TABLE IF NOT EXISTS quarantine(origin TEXT,id TEXT,raw TEXT,PRIMARY KEY(origin,id))")
             db.execSQL("CREATE TABLE IF NOT EXISTS attention(id TEXT PRIMARY KEY,source TEXT,reason TEXT,at INTEGER)")
-            db.execSQL("CREATE TABLE IF NOT EXISTS watch_values(chain TEXT,k TEXT,value TEXT,PRIMARY KEY(chain,k))")
         }
         if (db.version < 6) {
             add("jobs", "previousShortWake INTEGER")
@@ -280,15 +252,10 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
         }
         db.execSQL("""CREATE TABLE IF NOT EXISTS alarm_registrations(uri TEXT PRIMARY KEY, job TEXT NOT NULL,
             revision INTEGER NOT NULL, generation INTEGER NOT NULL, due INTEGER NOT NULL, desired INTEGER NOT NULL)""")
+        if (db.version < 8) discardLegacyWaits()
+        watches.create()
         if (db.version < 7) migrateConversationModes()
-        if (db.version == 0) {
-            backfill()
-            db.execSQL(
-                "CREATE UNIQUE INDEX IF NOT EXISTS one_wait ON jobs(source) WHERE kind!='ROUTINE' AND state IN ('Active','Ready','Admitting')")
-            db.execSQL(
-                "CREATE UNIQUE INDEX IF NOT EXISTS one_proposal ON proposals(source) WHERE action IN ('wait','watch','waitForNotification')")
-        }
-        db.execSQL("DELETE FROM proposals WHERE stage='Installing' AND action='wait'")
+        if (db.version == 0) backfill()
         db.execSQL("UPDATE proposals SET stage='Pending' WHERE stage='Installing'")
         rows("SELECT id,job,kind FROM runs WHERE kind IS NULL OR kind NOT IN ('Running','Success','Failed','Missed','Stopped')") {
             val id = getString(0)
@@ -347,7 +314,44 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
         // Rebuild desired identities and retain any interrupted installation for cancellation.
         db.execSQL("UPDATE alarm_registrations SET desired=0")
         rows("SELECT $columns FROM jobs WHERE timeoutAt IS NOT NULL") { plan() }.forEach { journal(it, true) }
-        db.version = 7
+        db.version = 8
+    }
+
+    private fun discardLegacyWaits() {
+        val kinds = setOf("TIMER", "WATCH", "NOTIFICATION_WAIT")
+        fun legacy(raw: String?) = runCatching {
+            val json = JSONObject(raw ?: return@runCatching false)
+            json.optString("kind") in kinds || json.optInt("waitHop") > 0
+        }.getOrDefault(false)
+        val ids = rows("SELECT id,kind,spec FROM jobs") {
+            getString(0).takeIf { getString(1) in kinds || legacy(getString(2)) }
+        }.filterNotNull().toSet()
+        val proposals = rows("SELECT id,action,spec FROM proposals") {
+            getString(0).takeIf { it in ids || getString(1) in setOf("wait","watch","waitForNotification") || legacy(getString(2)) }
+        }.filterNotNull()
+        proposals.forEach { db.delete("proposals", "id=?", arrayOf(it)) }
+        val orphans = proposals.filter { db.count("SELECT count(*) FROM jobs WHERE id=?", it) == 0L }
+        for (id in ids + orphans) {
+            for (table in listOf("inbox", "seen", "runs", "starts", "alarm_registrations"))
+                db.delete(table, "job=?", arrayOf(id))
+            db.delete("jobs", "id=?", arrayOf(id))
+        }
+        // Some early routine envelopes explicitly stored a zero hop count.
+        for (table in listOf("jobs", "proposals")) {
+            rows("SELECT id,spec FROM $table WHERE spec LIKE '%waitHop%'") {
+                getString(0) to runCatching { JSONObject(getString(1)) }.getOrNull()
+            }.forEach { (id, obj) ->
+                if (obj != null && obj.opt("waitHop") == 0) {
+                    obj.remove("waitHop")
+                    db.execSQL("UPDATE $table SET spec=? WHERE id=?", arrayOf(obj.toString(), id))
+                }
+            }
+        }
+        db.execSQL("DELETE FROM meta WHERE k LIKE 'wait/%'")
+        db.execSQL("DELETE FROM runs WHERE routine=0")
+        db.execSQL("DROP TABLE IF EXISTS watch_values")
+        db.execSQL("DROP INDEX IF EXISTS one_wait")
+        db.execSQL("DROP INDEX IF EXISTS one_proposal")
     }
 
     private fun migrateConversationModes() {
@@ -382,9 +386,8 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
                     require(o.has("v") && o.has("kind") && source.isNotBlank())
                     val spec = JobSpec.parse(o, source = source)
                     if (table == "jobs") {
-                        require(spec.kind.name == getString(3))
-                        val state = JobState.valueOf(getString(4))
-                        require(spec.waitHop > 0 || state !in setOf(JobState.Ready, JobState.Admitting))
+                        require(getString(3) == "ROUTINE")
+                        JobState.valueOf(getString(4))
                         require(spec.time == null || !isNull(5))
                         if (spec.phased) {
                             val plan = requireNotNull(get(id))
@@ -404,9 +407,7 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
                         }
                     } else {
                         require(getString(4) in setOf("Pending", "Installing"))
-                        require(
-                            if (spec.waitHop > 0) getString(3) == spec.waitAction || getString(4) == "Installing"
-                            else getString(3) in setOf("add", "pause", "resume", "remove", "runNow"))
+                        require(getString(3) in setOf("add", "pause", "resume", "remove", "runNow"))
                     }
                 } catch (_: Exception) {
                     db.execSQL("INSERT OR REPLACE INTO quarantine(origin,id,raw) VALUES(?,?,?)", arrayOf(table, id, raw))
@@ -421,7 +422,6 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
         db.execSQL("INSERT OR REPLACE INTO attention(id,source,reason,at) VALUES(?,?,?,?)", arrayOf<Any>(id, source, reason, now()))
 
     private fun backfill() {
-        val live = mutableSetOf<String>()
         for (table in listOf("jobs", "proposals")) {
             val extra = if (table == "jobs") "due,state" else "0,action"
             rows("SELECT id,source,spec,$extra FROM $table ORDER BY rowid DESC") {
@@ -433,7 +433,7 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
                     try {
                         require(source.isNotBlank() && id.isNotBlank())
                         if (table == "jobs") JobState.valueOf(state)
-                        JobSpec.parse(JSONObject(raw), source = source, legacyId = id, due = getLong(3))
+                        JobSpec.parse(JSONObject(raw), source = source, legacyId = id)
                     } catch (_: Exception) {
                         db.execSQL("INSERT OR REPLACE INTO quarantine(origin,id,raw) VALUES(?,?,?)", arrayOf(table, id, raw))
                         attention(id, source, "Invalid schedule. Review before recreating.")
@@ -442,26 +442,19 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
                     }
                 val explicit = listOf("ask", "js").any { JSONObject(raw).optJSONObject(it)?.has("chatId") == true }
                 if (table == "proposals") {
-                    if (spec.waitHop > 0 ||
-                        explicit ||
+                    if (explicit ||
                         state !in setOf("add", "remove", "pause", "resume", "runNow") ||
-                        (state != "add" && get(id)?.spec?.waitHop != 0))
+                        (state != "add" && get(id) == null))
                         db.delete(table, "id=?", arrayOf(id))
                     else db.execSQL("UPDATE proposals SET spec=?,token=? WHERE id=?", arrayOf(spec.json, newId(), id))
                     return@rows
                 }
-                db.execSQL("UPDATE runs SET name=?,routine=? WHERE job=?", arrayOf(spec.name, if (spec.waitHop > 0) 0 else 1, id))
-                if (spec.waitHop > 0) {
-                    if (running(id) || state != "Active" || now() >= spec.until!! || !live.add(source)) {
-                        if (state != "Finished" || running(id)) attention(id, source, "Previous wait ended during upgrade")
-                        delete(id)
-                        return@rows
-                    }
-                } else if (explicit) {
+                db.execSQL("UPDATE runs SET name=?,routine=? WHERE job=?", arrayOf(spec.name, 1, id))
+                if (explicit) {
                     db.execSQL("UPDATE jobs SET state='Paused',reason='Review conversation mode' WHERE id=?", arrayOf(id))
                     attention(id, source, "Review conversation mode")
                 }
-                db.execSQL("UPDATE jobs SET spec=?,kind=?,untilMs=? WHERE id=?", arrayOf<Any?>(spec.json, spec.kind.name, spec.until, id))
+                db.execSQL("UPDATE jobs SET spec=? WHERE id=?", arrayOf(spec.json, id))
             }
         }
     }
@@ -495,19 +488,18 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
             getInt(9),
             getString(10).orEmpty(),
             getString(11),
-            getString(12),
-            if (isNull(13)) null else getLong(13),
-            getInt(14),
-            getInt(15), getString(18), getLong(19), if (isNull(20)) null else getLong(20),
-            ArmState.valueOf(getString(21)), getString(22)?.let { raw ->
+            if (isNull(12)) null else getLong(12),
+            getInt(13),
+            getInt(14), getString(15), getLong(16), if (isNull(17)) null else getLong(17),
+            ArmState.valueOf(getString(18)), getString(19)?.let { raw ->
                 val epochs = JSONObject(raw)
                 epochs.keys().asSequence().associateWith { epochs.getLong(it) }
-            }.orEmpty(), getString(23),
-            if (isNull(24)) null else getLong(24), if (isNull(25)) null else getLong(25))
+            }.orEmpty(), getString(20),
+            if (isNull(21)) null else getLong(21), if (isNull(22)) null else getLong(22))
 
     private fun save(p: Plan) {
         db.execSQL(
-            "INSERT OR REPLACE INTO jobs($columns) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "INSERT OR REPLACE INTO jobs($columns) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             arrayOf<Any?>(
                 p.id,
                 p.source,
@@ -521,12 +513,10 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
                 p.failures,
                 p.zone,
                 p.reason,
-                p.parentRun,
                 p.epoch,
                 p.matches,
                 p.suppressed,
-                p.spec.kind.name,
-                p.spec.until, p.activePhase, p.armGeneration, p.timeoutAt, p.armState.name,
+                p.activePhase, p.armGeneration, p.timeoutAt, p.armState.name,
                 if (p.spec.phased) JSONObject(p.phaseEpochs).toString() else null, p.phaseTriggerId, p.previousShortWake, p.lastShortWake))
         if (p.spec.phased) {
             db.execSQL("UPDATE alarm_registrations SET desired=0 WHERE job=?", arrayOf(p.id))
@@ -592,13 +582,8 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
         if (current == null || current.revision != p.revision || current.armGeneration != p.armGeneration ||
             current.reason == "Linked chat deleted") return@transaction false
         db.delete("inbox", "job=?", arrayOf(p.id))
-        if (p.spec.waitHop > 0) {
-            delete(p.id)
-            bump(p.source)
-        } else {
-            move(current, current.inactive("Review access").copy(epoch = null), "revoked")
-            db.delete("proposals", "id=?", arrayOf(p.id))
-        }
+        move(current, current.inactive("Review access").copy(epoch = null), "revoked")
+        db.delete("proposals", "id=?", arrayOf(p.id))
         attention(p.id, p.source, "Review access")
         true
     }
@@ -616,7 +601,9 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
             val pkg = e.optString("packageName")
             val epoch = e.getLong("epoch")
             when (e.getString("kind")) {
-                "REVOKED" ->
+                "REVOKED" -> {
+                    watches.list().filter { it.epoch != null && it.epoch <= epoch &&
+                        (pkg.isEmpty() || it.spec.on.notification?.packageName == pkg) }.forEach { watches.stop(it.id) }
                     plans()
                         .filter {
                             it.notification != null &&
@@ -628,14 +615,18 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
                             revoke(it)
                             stopped.add(it.id)
                         }
+                }
                 "MATCH" -> {
                     val id = e.getString("id")
+                    if (id.startsWith("watch/")) {
+                        watches.enqueueInput(e)
+                        return@List event
+                    }
                     val p = get(id.substringBefore('/')) ?: return@List event
                     if (!p.wakeable || e.getLong("observedAt") > (p.timeoutAt ?: Long.MAX_VALUE) ||
                         p.subscription != id ||
                         p.epoch != epoch ||
                         p.notification?.packageName != pkg ||
-                        at >= p.deadline ||
                         e.getLong("observedAt") <= at - HOUR)
                         return@List event
                     val key = e.getString("notificationKey")
@@ -647,28 +638,22 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
                     db.execSQL(
                         "DELETE FROM seen WHERE rowid IN (SELECT rowid FROM seen WHERE job=? ORDER BY at DESC,rowid DESC LIMIT -1 OFFSET 512)",
                         arrayOf(p.id))
-                    if (p.spec.waitHop > 0) {
-                        db.execSQL("INSERT INTO inbox(job,rev,firstId,ready,count,data) VALUES(?,?,?,?,1,?)", arrayOf<Any>(p.id, p.revision, event, at, e.toString()))
-                        save(p.copy(state = JobState.Ready, next = minOf(at, e.getLong("observedAt"))))
-                        db.delete("proposals", "expectedWait=?", arrayOf(p.id))
-                    } else {
-                        val prior = inbox(p)
-                        val bodies =
-                            (listOf(e) + prior?.events.orEmpty())
-                                .sortedByDescending { it.getLong("observedAt") }
-                                .distinctBy { it.getString("notificationKey") }
-                                .take(8)
-                        db.execSQL(
-                            "INSERT OR REPLACE INTO inbox(job,rev,firstId,ready,count,data,armGeneration) VALUES(?,?,?,?,?,?,?)",
-                            arrayOf<Any>(
-                                p.id,
-                                p.revision,
-                                prior?.first ?: event,
-                                prior?.ready ?: (at + 15000),
-                                (prior?.count ?: 0) + 1,
-                                JSONArray(bodies).toString(), p.armGeneration))
-                        save(p.copy(matches = p.matches + 1))
-                    }
+                    val prior = inbox(p)
+                    val bodies =
+                        (listOf(e) + prior?.events.orEmpty())
+                            .sortedByDescending { it.getLong("observedAt") }
+                            .distinctBy { it.getString("notificationKey") }
+                            .take(8)
+                    db.execSQL(
+                        "INSERT OR REPLACE INTO inbox(job,rev,firstId,ready,count,data,armGeneration) VALUES(?,?,?,?,?,?,?)",
+                        arrayOf<Any>(
+                            p.id,
+                            p.revision,
+                            prior?.first ?: event,
+                            prior?.ready ?: (at + 15000),
+                            (prior?.count ?: 0) + 1,
+                            JSONArray(bodies).toString(), p.armGeneration))
+                    save(p.copy(matches = p.matches + 1))
                 }
                 "GAP",
                 "OVERFLOW" ->
@@ -692,7 +677,7 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
             .singleOrNull()
 
     fun dropBatch(job: String) {
-        db.delete("inbox", "job=? AND job IN (SELECT id FROM jobs WHERE kind='ROUTINE')", arrayOf(job))
+        db.delete("inbox", "job=?", arrayOf(job))
     }
 
     fun hasBatch(p: Plan) = inbox(p) != null
@@ -700,7 +685,7 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
     fun nextBatch() =
         rows(
                 """SELECT i.job,min(i.ready,coalesce(j.timeoutAt,i.ready)) AS eligible FROM inbox i JOIN jobs j ON j.id=i.job AND j.revision=i.rev
-        WHERE i.armGeneration=j.armGeneration AND j.armState IN ('Legacy','Armed') AND j.kind='ROUTINE' AND j.state='Active' AND NOT EXISTS(SELECT 1 FROM runs r WHERE r.job=i.job AND r.kind='Running')
+        WHERE i.armGeneration=j.armGeneration AND j.armState IN ('Legacy','Armed') AND j.state='Active' AND NOT EXISTS(SELECT 1 FROM runs r WHERE r.job=i.job AND r.kind='Running')
         ORDER BY eligible LIMIT 1""") {
                     getString(0) to getLong(1)
                 }
@@ -759,7 +744,7 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
         db.execSQL(
             "INSERT INTO runs(id,job,slot,at,kind,output,revision,name) VALUES(?,?,?,?,'Running','',?,?)",
             arrayOf<Any>(run, p.id, slot, at, p.revision, p.spec.name))
-        return createTrigger(Claim(run, p, at, slot, batchInput(events, b.count, false), fence(p.source)))
+        return createTrigger(Claim(run, p, at, slot, batchInput(events, b.count, false)))
     }
 
     fun get(id: String) = rows("SELECT $columns FROM jobs WHERE id=?", id) { plan() }.singleOrNull()
@@ -773,14 +758,14 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
     fun cancelPendingAdd(id: String, source: String, allowAnySource: Boolean = false): Proposal? = transaction {
         if (get(id) != null) return@transaction null
         val prop = pendingProposal(id)?.takeIf {
-            it.action == "add" && it.plan.spec.waitHop == 0 && (allowAnySource || it.plan.source == source)
+            it.action == "add" && (allowAnySource || it.plan.source == source)
         } ?: return@transaction null
         cancel(prop.token)
         prop
     }
 
     private fun proposals() =
-        rows("SELECT token,action,id,source,spec,revision,expectedWait,expectedGeneration FROM proposals WHERE stage='Pending'") {
+        rows("SELECT token,action,id,source,spec,revision,expectedGeneration FROM proposals WHERE stage='Pending'") {
             val existing = get(getString(2))
             Proposal(
                 getString(0),
@@ -794,7 +779,7 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
                     0,
                     consumed = existing?.consumed ?: Long.MIN_VALUE,
                     activePhase = existing?.activePhase.takeUnless { getString(1) == "add" }),
-                getString(6), getLong(7))
+                getLong(6))
         }
 
     private fun records(where: String = "", vararg args: String, limit: Int = 100) =
@@ -862,108 +847,11 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
         db.delete("attention", "id=?", arrayOf(id))
     }
 
-    private fun pendingWait(source: String) =
-        rows("SELECT $columns FROM jobs WHERE source=? AND kind!='ROUTINE' AND state IN ('Active','Ready','Admitting')", source) { plan() }
-            .firstOrNull { it.spec.waitHop > 0 }
-
     private fun delete(id: String) {
         retire(id)
         db.execSQL("DELETE FROM jobs WHERE id=?", arrayOf(id))
-        db.execSQL("DELETE FROM runs WHERE job=? AND routine=0", arrayOf(id))
         db.execSQL("DELETE FROM inbox WHERE job=?", arrayOf(id))
-        db.delete("proposals", "expectedWait=?", arrayOf(id))
         db.execSQL("DELETE FROM proposals WHERE id=?", arrayOf(id))
-    }
-
-    fun fence(source: String) = rows("SELECT n FROM meta WHERE k=?", "wait/$source") { getLong(0) }.singleOrNull() ?: 0L
-
-    private fun bump(source: String) =
-        db.execSQL("INSERT OR REPLACE INTO meta(k,n) VALUES(?,?)", arrayOf<Any>("wait/$source", fence(source) + 1))
-
-    fun proposeWait(source: String, action: String, spec: JobSpec, clock: ClockReading): Proposal = transaction {
-        require(spec.waitHop == 1 && spec.chatId == source && action in setOf("watch", "waitForNotification"))
-        val plan = Plan(newId(), source, spec, 0, JobState.Paused, 0).armed(clock)
-        val q = Proposal(newId(), action, plan, pendingWait(source)?.id.orEmpty())
-        db.execSQL(
-            "INSERT OR REPLACE INTO proposals(token,action,id,source,spec,revision,expectedWait) VALUES(?,?,?,?,?,0,?)",
-            arrayOf(q.token, action, plan.id, source, spec.json, q.expectedWait))
-        q
-    }
-
-    fun replaceWait(
-        source: String,
-        spec: JobSpec,
-        clock: ClockReading,
-        request: Proposal? = null,
-        parent: Execution? = null,
-        epoch: Long? = null,
-        arm: (Plan) -> Unit
-    ): Pair<Plan?, Plan> {
-        require(spec.waitHop in 1..MAX_WAIT_HOPS && spec.chatId == source)
-        val previous = pendingWait(source)
-        if (request != null) {
-            check(previous == null || previous.active) { "The previous wait already fired" }
-            check(request.action == spec.waitAction && request.plan.revision == 0 && request.plan.source == source)
-        }
-        val token = request?.token ?: newId()
-        val plan =
-            Plan(request?.plan?.id ?: newId(), source, spec, 1, JobState.Active, 0, epoch = epoch, parentRun = parent?.claimId).armed(clock)
-        val before = fence(source)
-        transaction {
-            if (parent != null) check(parent.fence == before && previous == null && running(parent.jobId))
-            if (request != null) {
-                check(
-                    proposals().any {
-                        it.token == token &&
-                            it.expectedWait == previous?.id.orEmpty() &&
-                            it.plan.source == source &&
-                            it.plan.id == plan.id &&
-                            it.plan.spec == spec &&
-                            it.plan.revision == 0
-                    })
-                db.execSQL("UPDATE proposals SET stage='Installing' WHERE token=?", arrayOf(token))
-            } else
-                db.execSQL(
-                    "INSERT OR REPLACE INTO proposals(token,action,id,source,spec,revision,expectedWait,stage) VALUES(?,'wait',?,?,?,0,?,'Installing')",
-                    arrayOf(token, plan.id, source, spec.json, previous?.id.orEmpty()))
-        }
-        try {
-            arm(plan)
-            return transaction {
-                check(
-                    before == fence(source) &&
-                        pendingWait(source) == previous &&
-                        db.count("SELECT count(*) FROM proposals WHERE token=? AND stage='Installing'", token) == 1L)
-                previous?.let { delete(it.id) }
-                cancel(token)
-                save(plan)
-                db.delete("attention", "source=? AND id NOT IN (SELECT id FROM jobs WHERE kind='ROUTINE')", arrayOf(source))
-                sweepWatches()
-                bump(source)
-                previous to plan
-            }
-        } catch (e: Throwable) {
-            if (request == null) cancel(token) else db.execSQL("UPDATE proposals SET stage='Pending' WHERE token=?", arrayOf(token))
-            throw e
-        }
-    }
-
-    fun expire(p: Plan, at: Long): Boolean = transaction {
-        if (get(p.id) != p || p.deadline > at || p.state == JobState.Finished || p.timeoutDue(at)) return@transaction false
-        attention(p.id, p.source, "Wait expired")
-        delete(p.id)
-        sweepWatches()
-        true
-    }
-
-    fun cancelWait(source: String, expected: String? = null): Plan? = transaction {
-        if (expected == null) bump(source)
-        pendingWait(source)
-            ?.takeIf { expected == null || it.id == expected }
-            ?.also {
-                bump(source)
-                delete(it.id)
-            }
     }
 
     fun propose(
@@ -974,10 +862,9 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
         clock: ClockReading,
         allowAnySource: Boolean = false
     ): Proposal = transaction {
-        require(spec == null || spec.waitHop == 0) { "Use schedule.wait for a check-in" }
-        val old = id?.let { get(it)?.takeIf { p -> p.spec.waitHop == 0 && (allowAnySource || p.source == source) } }
+        val old = id?.let { get(it)?.takeIf { p -> (allowAnySource || p.source == source) } }
         val pendingAdd = if (old == null && id != null && action == "add") {
-            pendingProposal(id)?.takeIf { it.action == "add" && it.plan.spec.waitHop == 0 && (allowAnySource || it.plan.source == source) }
+            pendingProposal(id)?.takeIf { it.action == "add" && (allowAnySource || it.plan.source == source) }
         } else null
         if (id != null && old == null && pendingAdd == null) error("No such job")
         val target = old ?: pendingAdd?.plan
@@ -1073,7 +960,6 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
             }
             "resume" -> {
                 check(old != null && old.state == JobState.Paused) { "Job isn't paused" }
-                if (old.spec.waitHop > 0) check(pendingWait(old.source) == null) { "This chat already has a check-in" }
                 check(old.reason != "Review conversation mode" && old.reason != "Linked chat deleted") {
                     old.reason ?: "Job cannot be resumed"
                 }
@@ -1122,7 +1008,7 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
         val slot = "phase/${p.revision}/${p.armGeneration}"
         db.execSQL("INSERT INTO runs(id,job,slot,at,kind,output,revision,name,phase,armGeneration) VALUES(?,?,?,?,'Running','',?,?,?,?)",
             arrayOf<Any?>(run, p.id, slot, at, p.revision, p.spec.name, p.activePhase, p.armGeneration))
-        val claim = createTrigger(Claim(run, p, at, slot, data.toString(), fence(p.source)))
+        val claim = createTrigger(Claim(run, p, at, slot, data.toString()))
         retire(p.id)
         val charged = if (kind == WakeKind.Timeout && p.phaseSpec!!.afterSeconds!! < 900)
             p.copy(previousShortWake = p.lastShortWake, lastShortWake = at)
@@ -1152,29 +1038,24 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
     fun claim(id: String, revision: Int, due: Long, clock: ClockReading, manual: Boolean = false,
         armGeneration: Long = 0, wake: WakeKind? = null): Claim? = transaction {
         val p = get(id) ?: return@transaction null
-        if (manual && p.spec.waitHop > 0 && p.spec.kind != JobKind.TIMER) return@transaction null
         if (p.revision != revision || p.state == JobState.Finished) return@transaction null
         if (p.armGeneration != armGeneration) return@transaction null
         if (p.spec.phased) return@transaction claimPhase(p, due, clock,
             if (manual) WakeKind.Manual else wake ?: if (p.timeoutAt == due && clock.now >= due) WakeKind.Timeout else WakeKind.Notification)
-        val timeout = !manual && p.timeoutDue(clock.now)
-        if (!manual && ((!p.active && p.state != JobState.Ready) || due != p.next || !timeout && p.next > clock.now)) return@transaction null
-        if (!manual && p.notification != null && p.spec.waitHop == 0) return@transaction notificationClaim(p, clock.now)
+        if (!manual && (!p.active || due != p.next || p.next > clock.now)) return@transaction null
+        if (!manual && p.notification != null) return@transaction notificationClaim(p, clock.now)
         val busy = running(id)
         if (manual && busy) return@transaction null
-        if (p.parentRun != null || (!timeout && p.spec.time == null && !manual && p.state != JobState.Ready))
+        if (p.spec.time == null && !manual)
             return@transaction null
         val schedule = p.spec.time
         val slot = when {
-            timeout -> WAIT_TIMEOUT
             manual && schedule !is Schedule.Once -> "manual-${newId()}"
             else -> p.slot(clock)
         }
         if (rows("SELECT 1 FROM runs WHERE job=? AND slot=?", id, slot) { true }.isNotEmpty()) return@transaction null
-        if (p.spec.waitHop > 0) db.delete("proposals", "expectedWait=?", arrayOf(p.id))
         val next =
             when {
-                p.spec.waitHop > 0 -> p.copy(state = JobState.Admitting)
                 schedule is Schedule.Once -> p.copy(state = JobState.Finished)
                 manual -> p
                 schedule is Schedule.Wall -> {
@@ -1190,14 +1071,13 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
         save(next)
         val late = !manual && p.requiresExactAlarm && clock.now - due >= p.spec.lateMs
         val input =
-            if (timeout) JSONObject().put("kind", "timeout").put("until", p.spec.until).toString()
-            else if (manual && p.notification != null) batchInput(emptyList(), 0, true)
+            if (manual && p.notification != null) batchInput(emptyList(), 0, true)
             else rows("SELECT data FROM inbox WHERE job=?", id) { getString(0) }.firstOrNull()
-        val claim = Claim(newId(), p, clock.now, slot, input, fence(p.source))
+        val claim = Claim(newId(), p, clock.now, slot, input)
         val reason =
             when {
                 busy -> "A previous run was still working"
-                late || !timeout && clock.now >= p.deadline -> "Missed by ${(clock.now - due) / 1000} s"
+                late -> "Missed by ${(clock.now - due) / 1000} s"
                 else -> ""
             }
         db.execSQL(
@@ -1211,13 +1091,9 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
                 reason,
                 p.revision,
                 p.spec.name,
-                if (p.spec.waitHop == 0) 1 else 0))
-        if (reason.isNotEmpty() && p.spec.waitHop > 0) {
-            attention(id, p.source, reason)
-            delete(id)
-        }
+                1))
         if (reason.isNotEmpty()) trim(id)
-        if (reason.isNotEmpty()) null else if (p.spec.waitHop == 0) createTrigger(claim) else claim
+        if (reason.isNotEmpty()) null else createTrigger(claim)
     }
 
     // Used during upgrade, before properties below the init block are initialized.
@@ -1338,27 +1214,15 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
 
     private fun reading() = ClockReading(now(), java.time.ZoneId.systemDefault(), android.os.SystemClock.elapsedRealtime(), -1)
 
-    fun closeTrigger(expected: Occurrence, state: TriggerState, clock: ClockReading = reading()): List<Plan> = transaction {
+    fun closeTrigger(expected: Occurrence, state: TriggerState, clock: ClockReading = reading()): Unit = transaction {
         require(state.closed)
         val t = checkNotNull(trigger(expected.id))
-        if (t.state == state) return@transaction emptyList()
+        if (t.state == state) return@transaction
         check(!t.state.closed && t.version == expected.version) { "Trigger changed" }
-        val waits =
-            rows(
-                "SELECT $columns FROM jobs WHERE kind!='ROUTINE' AND parentRun IN (SELECT runId FROM trigger_events WHERE triggerId=?)",
-                t.id) {
-                    plan()
-                }
-        waits.forEach {
-            delete(it.id)
-            bump(it.source)
-        }
-        if (waits.isNotEmpty()) sweepWatches()
         append(t, state, "Owner", null)
         val p = get(t.job)
         if (p != null && p.phaseTriggerId == t.id && p.armGeneration == t.armGeneration && p.revision == t.revision)
             move(p, p.armPhase(p.activePhase!!, newGeneration(), clock), "dismissed")
-        waits
     }
 
     fun continueTrigger(expected: Occurrence, reply: Ask): Claim = transaction {
@@ -1440,8 +1304,7 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
                 ?: return@transaction null
         val finish = finishTrigger(id, result)
         val p = get(job)
-        val isWait = p?.spec?.waitHop?.let { it > 0 } == true
-        val quiet = !isWait &&
+        val quiet =
             finish.outcome.kind == ResultKind.Success &&
             finish.outcome.notice == null &&
             (finish.state == TriggerState.Resolved ||
@@ -1462,19 +1325,6 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
         db.execSQL("UPDATE starts SET ended=? WHERE run=?", arrayOf<Any>(now(), id))
         if (p == null) return@transaction null
         if (revision != p.revision && (revision != 0 || p.spec.phased)) return@transaction null
-        if (p.spec.waitHop > 0) {
-            if (outcome.kind == ResultKind.Success) db.execSQL("UPDATE jobs SET parentRun=NULL WHERE parentRun=?", arrayOf(id))
-            else {
-                rows("SELECT id FROM jobs WHERE parentRun=?", id) { getString(0) }.forEach(::delete)
-                // Once admitted, the timeout message itself is already in the chat.
-                val deliveredTimeout = p.state == JobState.Finished && p.conditionalWait &&
-                    db.count("SELECT count(*) FROM runs WHERE id=? AND slot=?", id, WAIT_TIMEOUT) == 1L
-                if (!deliveredTimeout) attention(job, p.source, outcome.text.take(500))
-            }
-            delete(job)
-            sweepWatches()
-            return@transaction p.copy(state = JobState.Finished) to outcome
-        }
         trim(job)
         if (result.originMissing && p.spec.chatId == p.source && generation == p.armGeneration) {
             return@transaction pauseMissingOrigin(p) to outcome
@@ -1548,10 +1398,10 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
     }
 
     fun pauseAll() = transaction {
-        val active = plans().filter { it.active && it.spec.kind == JobKind.ROUTINE }
+        val active = plans().filter { it.active }
         active.forEach { move(it, it.inactive(), "paused") }
-        db.execSQL("DELETE FROM inbox WHERE job IN (SELECT id FROM jobs WHERE kind='ROUTINE')")
-        db.execSQL("DELETE FROM proposals WHERE action NOT IN ('watch','wait','waitForNotification')")
+        db.execSQL("DELETE FROM inbox")
+        db.execSQL("DELETE FROM proposals")
         active
     }
 
@@ -1559,7 +1409,7 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
         db.execSQL("UPDATE runs SET chat=? WHERE id=? AND chat IS NULL", arrayOf(chat, run))
     }
 
-    data class ChatRemoval(val triggers: Set<String>, val wait: Plan?, val routines: List<Plan> = emptyList())
+    data class ChatRemoval(val triggers: Set<String>, val routines: List<Plan> = emptyList())
 
     private fun pauseMissingOrigin(p: Plan): Plan {
         db.delete("inbox", "job=?", arrayOf(p.id))
@@ -1581,18 +1431,18 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
                 null)
         }
         db.execSQL("UPDATE runs SET chat=NULL,output='' WHERE chat=?", arrayOf(source))
-        val wait = cancelWait(source)
+        watches.deleteChat(source)
         db.delete("proposals", "source=?", arrayOf(source))
         db.delete("attention", "source=?", arrayOf(source))
-        val bound = plans().filter { it.spec.waitHop == 0 && it.source == source && it.spec.threadMode == ConversationMode.THIS_CHAT }
+        val bound = plans().filter { it.source == source && it.spec.threadMode == ConversationMode.THIS_CHAT }
         bound.forEach { pauseMissingOrigin(it) }
-        ChatRemoval(linked.map { it.id }.toSet(), wait, bound)
+        ChatRemoval(linked.map { it.id }.toSet(), bound)
     }
 
     fun purgeChat(source: String): ChatRemoval {
         val result = transaction {
             db.pragma("PRAGMA secure_delete = ON")
-            val bound = plans().filter { it.spec.waitHop == 0 && it.source == source && it.spec.threadMode == ConversationMode.THIS_CHAT }
+            val bound = plans().filter { it.source == source && it.spec.threadMode == ConversationMode.THIS_CHAT }
             val linked = rows("SELECT id FROM triggers WHERE chat=?", source) { getString(0) }.toMutableSet()
             plans().filter { it.phaseTriggerId in linked && it !in bound }.forEach {
                 move(it, it.inactive("Linked chat deleted"), "paused")
@@ -1610,10 +1460,10 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
                 RoutineWorkspace.clear(db, p.id, queueLinuxCleanup = true)
                 delete(p.id)
             }
-            val wait = cancelWait(source)
+            watches.deleteChat(source)
             db.delete("proposals", "source=?", arrayOf(source))
             db.delete("attention", "source=?", arrayOf(source))
-            ChatRemoval(linked, wait, bound)
+            ChatRemoval(linked, bound)
         }
         db.scrub()
         return result
@@ -1651,7 +1501,7 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
 
     fun valid(run: Execution) =
         claimed(run) &&
-            (run.spec.waitHop > 0 || current(run)?.state in setOf(TriggerState.Triggered, TriggerState.Triaging, TriggerState.Working))
+            (current(run)?.state in setOf(TriggerState.Triggered, TriggerState.Triaging, TriggerState.Working))
 
     private fun claimed(run: Execution): Boolean =
         get(run.jobId)?.let {
@@ -1659,23 +1509,18 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
                 (!it.spec.phased || it.armState == ArmState.Claimed && it.phaseTriggerId == run.lease?.id && it.activePhase == run.activePhase) &&
                 it.spec == run.spec &&
                 (!run.targetsOrigin || it.source == run.source && run.spec.chatId == it.source) &&
-                db.count("SELECT count(*) FROM runs WHERE id=? AND job=? AND kind='Running'", run.claimId, it.id) == 1L &&
-                (it.spec.waitHop == 0 || it.state == JobState.Admitting && now() < run.deadline && run.fence == fence(run.source))
+                db.count("SELECT count(*) FROM runs WHERE id=? AND job=? AND kind='Running'", run.claimId, it.id) == 1L
         } == true
 
     fun admit(run: Execution, chat: String) = transaction {
         check(valid(run)) { "Expired or cancelled" }
         if (run.targetsOrigin) check(chat == run.source && chat == run.spec.chatId) { "Invalid originating chat target" }
-        if (run.spec.waitHop > 0) db.execSQL("UPDATE jobs SET state='Finished' WHERE id=?", arrayOf(run.jobId))
-        if (run.spec.waitHop == 0) {
-            val t = checkNotNull(current(run))
-            check(t.state == TriggerState.Working && (t.chat == null || t.chat == chat))
-            run.lease!!.version = append(t, t.state, "System", run.claimId, kind = "Chat linked", chat = chat)
-        }
+        val t = checkNotNull(current(run))
+        check(t.state == TriggerState.Working && (t.chat == null || t.chat == chat))
+        run.lease!!.version = append(t, t.state, "System", run.claimId, kind = "Chat linked", chat = chat)
         db.execSQL("UPDATE runs SET chat=? WHERE id=?", arrayOf(chat, run.claimId))
     }
 
-    fun watchScratch(chain: String, args: JSONObject) = transaction { db.scoped("watch_values", "chain", chain, args) }
 
     fun workspace(jobId: String): WorkspaceSnapshot = RoutineWorkspace.snapshot(db, jobId)
 
@@ -1755,47 +1600,5 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
             triage = true,
             workspaceEntry = entry,
         )
-    }
-
-    fun sweepWatches() = transaction {
-        val live = plans().mapNotNull { it.spec.chain }.toSet()
-        rows("SELECT DISTINCT chain FROM watch_values") { getString(0) }
-            .filterNot(live::contains)
-            .forEach { db.delete("watch_values", "chain=?", arrayOf(it)) }
-    }
-
-    fun scratchInput(p: Plan) =
-        JSONObject().apply { rows("SELECT k,value FROM watch_values WHERE chain=?", p.spec.chain!!) { put(getString(0), getString(1)) } }
-
-    fun tick(p: Plan, result: JSONObject?, at: Long) = transaction {
-        if (get(p.id) != p || !p.active || at < p.next) return@transaction
-        val period = p.spec.everySeconds!! * 1000
-        // A probe crossing until leaves the wait for the dispatcher to claim as a timeout.
-        if (at >= p.deadline) return@transaction
-        if (result == null && p.failures >= 2) {
-            attention(p.id, p.source, "Watch failed three times")
-            delete(p.id)
-            sweepWatches()
-            return@transaction
-        }
-        if (result == null) {
-            save(p.copy(next = at + (period shl (p.failures + 1)), failures = p.failures + 1))
-            return@transaction
-        }
-        val changes = result.getJSONArray("changes")
-        require(changes.length() <= 128)
-        repeat(changes.length()) {
-            val delta = changes.getJSONObject(it)
-            delta.only("key", "json")
-            watchScratch(p.spec.chain!!, delta.put("action", if (delta.has("json")) "put" else "remove"))
-        }
-        if (result.get("triggered") as Boolean) {
-            val value = result.text("value")
-            require(value.toByteArray().size <= 8192 && ScratchStore.valid(value))
-            db.execSQL(
-                "INSERT INTO inbox(job,rev,firstId,ready,count,data) VALUES(?,?,?,?,1,?)",
-                arrayOf<Any>(p.id, p.revision, newId(), at, value))
-            save(p.copy(next = at, state = JobState.Ready, failures = 0))
-        } else save(p.copy(next = p.next + (1 + (at - p.next) / period) * period, failures = 0))
     }
 }

@@ -6,7 +6,7 @@ internal data class Dashboard(
     val issues: List<Attention>,
     val handoffs: List<String>,
     val attention: List<Plan>,
-    val waits: List<Plan>,
+    val watching: List<WatchView>,
     val active: List<Plan>,
     val paused: List<Plan>,
     val needsOwner: List<Occurrence>,
@@ -22,7 +22,7 @@ internal data class Dashboard(
             open.isEmpty() &&
                 recent.isEmpty() &&
                 !needsAttention &&
-                waits.isEmpty() &&
+                watching.isEmpty() &&
                 active.isEmpty() &&
                 paused.isEmpty() &&
                 runs.isEmpty()
@@ -35,7 +35,8 @@ internal fun dashboard(
     access: Boolean,
     term: String,
     now: Long,
-    feed: List<Record> = list.history
+    feed: List<Record> = list.history,
+    watches: List<WatchView> = emptyList(),
 ): Dashboard {
     val chats = heads.associateBy { it.id }
     fun matches(value: String?) = term.isBlank() || value?.contains(term, true) == true
@@ -44,7 +45,7 @@ internal fun dashboard(
     val issues = list.issues.associateBy { it.id }
     val plans =
         list.plans.filter {
-            (it.spec.waitHop == 0 || it.deadline > now && it.state != JobState.Finished) && (matchesPlan(it) || matches(it.reason))
+            (matchesPlan(it) || matches(it.reason))
         }
     val planIds = plans.mapTo(mutableSetOf()) { it.id }
     val (attention, others) =
@@ -54,7 +55,7 @@ internal fun dashboard(
                 it.active && it.requiresExactAlarm && !access ||
                 it.state == JobState.Paused && it.failures >= 3
         }
-    val routines = others.filter { it.spec.waitHop == 0 }
+    val routines = others
     val occurrences = list.triggers.filter { matches(it.name) || matches(it.summary) || matches(it.state.name) || it.job in planIds }
     val zone = java.time.ZoneId.systemDefault()
     val recent =
@@ -81,9 +82,7 @@ internal fun dashboard(
             .keys
             .toList(),
         attention,
-        others
-            .filter { it.spec.waitHop > 0 && it.deadline > now && it.state != JobState.Finished }
-            .sortedBy { if (it.next > 0) it.next else it.deadline },
+        watches.filter { matches(it.purpose) || matchesChat(it.chatId) || matches(it.chatId) },
         routines
             .filter { it.active }
             .sortedWith(

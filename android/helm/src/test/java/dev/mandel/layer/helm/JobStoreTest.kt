@@ -1,9 +1,6 @@
 package dev.mandel.layer.helm
 
 import android.app.AlarmManager
-import android.app.NotificationManager
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.*
@@ -12,7 +9,6 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
-import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowAlarmManager
 import java.io.File
 import java.nio.file.Files
@@ -34,124 +30,6 @@ class JobStoreTest {
     private fun reopen() { db.close(); db = JobStore(file) }
 
     @After fun done() { db.close(); root.deleteRecursively() }
-
-    @Test fun waitBridgeRequiresAccessAndKeepsOneRealAlarmOutsideForegroundWork() {
-        val app = RuntimeEnvironment.getApplication()
-        val jobs = JobAlarms(app)
-        val alarms = shadowOf(app.getSystemService(AlarmManager::class.java))
-        val args = JSONObject().put("seconds", 120).put("prompt", "check")
-        fun call(action: String, run: JobSpec? = null) =
-            JSONObject(jobs.bridge("origin", action, args, emptySet(), ModelChoice(), run, false))
-        ShadowAlarmManager.setCanScheduleExactAlarms(false)
-        val denial = runCatching { call("wait") }.exceptionOrNull()
-        assertTrue(denial?.message.orEmpty().contains("Alarms & reminders"))
-        assertTrue(jobs.list.value.plans.isEmpty())
-        ShadowAlarmManager.setCanScheduleExactAlarms(true)
-        val first = call("wait")
-        val p = jobs.list.value.plans.single()
-        assertEquals(p.id, first.getString("id"))
-        assertEquals("Waiting", first.getString("state"))
-        assertEquals(localTime(p.next), first.getString("next"))
-        assertEquals(1, first.getInt("hop"))
-        assertEquals(5, first.getInt("maxHops"))
-        assertEquals(2, call("wait", p.spec).getInt("hop"))
-        assertEquals(1, alarms.scheduledAlarms.size)
-        assertTrue(jobs.foreground.value.isEmpty())
-        assertFalse(jobs.fire(p.id, p.revision, p.next, "stale"))
-        assertTrue(call("cancelWait").getBoolean("cancelled"))
-        assertFalse(call("cancelWait").getBoolean("cancelled"))
-        assertTrue(alarms.scheduledAlarms.isEmpty())
-        assertTrue(jobs.list.value.plans.isEmpty())
-    }
-
-    @Test fun runNowConsumesTheAlarmAndChatDeletionStopsBothFiredAndPendingWaits() = runBlocking {
-        val app = RuntimeEnvironment.getApplication()
-        val jobs = JobAlarms(app)
-        val alarms = shadowOf(app.getSystemService(AlarmManager::class.java))
-        ShadowAlarmManager.setCanScheduleExactAlarms(true)
-        fun schedule() {
-            val args = JSONObject().put("seconds", 120).put("prompt", "check")
-            jobs.bridge("origin", "wait", args, emptySet(), ModelChoice(), null, false)
-        }
-        schedule()
-        val plan = jobs.list.value.plans.single()
-        jobs.approve(Proposal("", "runNow", plan))
-        val task = jobs.foreground.value.values.single()
-        assertEquals(plan.id, task.plan.id)
-        assertTrue(alarms.scheduledAlarms.isEmpty())
-        schedule()
-        jobs.chatDeleted("origin")
-        launch { jobs.execute(task) }.join()
-        assertTrue(jobs.foreground.value.isEmpty())
-        assertTrue(alarms.scheduledAlarms.isEmpty())
-        assertTrue(jobs.list.value.plans.isEmpty())
-        assertTrue(jobs.list.value.history.isEmpty())
-    }
-
-    @Config(application = HelmApp::class)
-    @Test fun completedCheckInPostsAChatNotification() {
-        val app = RuntimeEnvironment.getApplication()
-        val p = db.replaceWait("origin", waitSpec("origin"), t) {}.second
-        RunService.report(app, p, Outcome(ResultKind.Success, "done", p.source))
-        val notice = shadowOf(app.getSystemService(NotificationManager::class.java)).getNotification(p.id, 3)
-        assertEquals("done", notice.channelId)
-        assertEquals(p.source, shadowOf(notice.contentIntent).savedIntent.getStringExtra("chat"))
-    }
-
-    @Test fun pendingWaitIsDurableReplaceableAndScopedToOneChat() {
-        val normal = arm()
-        val other = db.replaceWait("other", waitSpec("other"), t) {}.second
-        val (none, first) = db.replaceWait("origin", waitSpec("origin"), t) {}
-        assertNull(none)
-        assertTrue(first.active)
-        assertEquals(t.now + 120000, first.next)
-        assertTrue(db.snapshot().pending.isEmpty())
-        reopen()
-        assertEquals(first, db.get(first.id))
-        val (old, next) = db.replaceWait("origin", waitSpec("origin", 2), t) {}
-        assertEquals(first, old)
-        assertNull(claim(first))
-        assertNull(db.cancelWait("origin", first.id))
-        assertEquals(setOf(normal, other, next), db.plans().toSet())
-        assertEquals(next, db.cancelWait("origin"))
-        assertNull(db.cancelWait("origin"))
-        assertNull(claim(next))
-        assertEquals(setOf(normal, other), db.plans().toSet())
-    }
-
-    @Test fun failedAlarmRegistrationKeepsThePreviousWait() {
-        val first = db.replaceWait("origin", waitSpec("origin"), t) {}.second
-        val failure = runCatching { db.replaceWait("origin", waitSpec("origin"), t) { error("no alarm access") } }
-        assertEquals("no alarm access", failure.exceptionOrNull()?.message)
-        reopen()
-        assertEquals(first, db.plans().single())
-        assertNotNull(claim(first))
-    }
-
-    @Test fun checkInSuccessorStaysOutsideRoutineHistory() {
-        val p = db.replaceWait("origin", waitSpec("origin"), t) {}.second
-        val task = claim(p, t.now, manual = true)!!
-        db.admit(Execution(p.spec,task.id,p.id,p.revision,fence = task.fence),p.source)
-        val (old, next) = db.replaceWait("origin", waitSpec("origin", 2), t) {}
-        assertNull(old)
-        db.finish(task.id, Outcome(ResultKind.Success, "done", "origin"))
-        reopen()
-        assertEquals(next, db.plans().single { it.active })
-        assertTrue(db.snapshot().history.isEmpty())
-        assertNull(claim(p))
-        assertNotNull(claim(next))
-    }
-
-    @Test fun ordinaryProposalsCannotForgeWaitHopsOrResumeASecondWait() {
-        val wait = waitSpec("origin")
-        assertTrue(runCatching { db.propose("origin", "add", null, wait, t) }.isFailure)
-        assertTrue(runCatching { db.replaceWait("other", wait, t) {} }.isFailure)
-        val first = db.replaceWait("origin", wait, t) {}.second
-        val paused = db.change(Proposal("", "pause", first), t)!!
-        val next = db.replaceWait("origin", wait, t) {}.second
-        assertTrue(runCatching { db.change(Proposal("", "resume", paused), t) }.isFailure)
-        assertEquals(next, db.plans().single { it.active })
-    }
 
     @Test fun persistsProposalsButOnlyTheApprovedRevisionRuns() {
         val first = pending()
@@ -290,17 +168,12 @@ class JobStoreTest {
             assertNull(db.get("broken"))
             assertNull(db.get("first"))
             assertEquals(JobState.Paused, db.get("review")!!.state)
-            val p = db.get("second")!!
-            assertEquals("second", p.spec.chain)
-            assertEquals(t.now + 420000, p.deadline)
-            assertEquals(900L, p.elapsed)
-            assertEquals(3, p.spec.waitHop)
-            assertEquals(4, p.revision)
+            assertNull(db.get("second"))
             assertEquals(8L, db.get("routine")!!.consumed)
             reopen()
         }
         android.database.sqlite.SQLiteDatabase.openOrCreateDatabase(file, null).use {
-            assertEquals(7, it.version)
+            assertEquals(8, it.version)
             assertEquals(1L, it.count("select count(*) from quarantine"))
         }
     }
@@ -309,98 +182,12 @@ class JobStoreTest {
     fun pauseAllFencesStaleCompletionWithoutTouchingTimers() {
         val p = arm(interval)
         val task = claim(p)!!
-        val timer = db.replaceWait("origin", waitSpec("origin"), t) {}.second
+        val timer = db.watches.install("origin", WatchSpec("Soon", WatchTrigger.Timer(t.now + 60000, 60000)), t)
+        db.watches.activate(timer.id)
         assertEquals(listOf(p.id), db.pauseAll().map { it.id })
         assertNull(db.finish(task.id, Outcome(ResultKind.Failed, "stale")))
         assertEquals(0, db.get(p.id)!!.failures)
-        assertEquals(timer, db.get(timer.id))
-    }
-
-    @Test
-    fun hundredFalsyQuickJsTicksCommitNoRunsAndErrorsRollBack() = runBlocking {
-        val args =
-            JSONObject()
-                .put("prompt", "ready")
-                .put("until", t.now + 86400000)
-                .put("everySeconds", 60)
-                .put("check", "scratch.put('count',(scratch.get('count') || 0)+1); return false")
-        val spec = JobSpec.wait("origin", args, ModelChoice(), emptySet(), 1, t.now, null, "watch")
-        val proposal = db.proposeWait("origin", "watch", spec, t)
-        var p = db.replaceWait("origin", spec, t, proposal) {}.second
-        repeat(100) {
-            val response =
-                WatchProbe.evaluate(
-                    JSONObject()
-                        .put("scratch", db.scratchInput(p))
-                        .put("check", spec.check)
-                        .put("now", p.next)
-                        .put("sample", JSONObject.NULL))
-            val at = p.next
-            db.tick(p, response, at)
-            assertNull(claim(p))
-            p = db.get(p.id)!!
-            assertEquals(at + 60000, p.next)
-            assertTrue(db.abandoned().isEmpty())
-        }
-        assertEquals("100", db.scratchInput(p).getString("count"))
-        val bad = JSONObject("""{"triggered":true,"value":"NaN","changes":[{"key":"count","json":"101"}]}""")
-        assertTrue(runCatching { db.tick(p, bad, p.next) }.isFailure)
-        assertEquals("100", db.scratchInput(p).getString("count"))
-        for (factor in listOf(2, 4)) {
-            val at = p.next
-            db.tick(p, null, at)
-            p = db.get(p.id)!!
-            assertEquals(at + factor * 60000, p.next)
-        }
-        db.tick(p, null, p.next)
-        assertNull(db.get(p.id))
-    }
-
-    @Test
-    fun staleApprovalAndFailureCannotReplaceALiveTimer() {
-        val first = db.replaceWait("origin", waitSpec("origin"), t) {}.second
-        val spec =
-            JobSpec.wait(
-                "origin",
-                JSONObject().put("prompt", "go").put("until", t.now + 100000).put("check", "return true").put("everySeconds", 60),
-                ModelChoice(),
-                emptySet(),
-                1,
-                t.now,
-                null,
-                "watch")
-        val request = db.proposeWait("origin", "watch", spec, t)
-        assertTrue(runCatching { db.replaceWait("origin", spec, t, request) { error("denied") } }.isFailure)
-        reopen()
-        assertEquals(first, db.get(first.id))
-        assertEquals(request.token, db.snapshot().pending.single().token)
-        val replacement = db.replaceWait("origin", waitSpec("origin"), t) {}.second
-        assertTrue(runCatching { db.replaceWait("origin", spec, t, request) {} }.isFailure)
-        assertEquals(replacement, db.plans().single())
-    }
-
-    @Test
-    fun expiryIsExclusiveAndSuccessorsWaitForParentCompletion() {
-        var now = t.now
-        db.close()
-        db = JobStore(file) { now }
-        val p = db.replaceWait("origin", waitSpec("origin"), t) {}.second
-        val task = claim(p)!!
-        val run = Execution(p.spec, task.id, p.id, p.revision, fence = task.fence, deadline = p.deadline)
-        now = p.deadline
-        assertTrue(runCatching { db.admit(run, p.source) }.isFailure)
-        assertTrue(db.expire(db.get(p.id)!!, now))
-        for (result in listOf(ResultKind.Failed, ResultKind.Stopped, ResultKind.Success)) {
-            val parent = db.replaceWait("origin", waitSpec("origin"), t) {}.second
-            val active = claim(parent)!!
-            val resumed = Execution(parent.spec, active.id, parent.id, parent.revision, fence = active.fence)
-            db.admit(resumed, parent.source)
-            val successor = db.replaceWait("origin", waitSpec("origin", 2), t, parent = resumed) {}.second
-            assertNull(claim(successor))
-            assertTrue(runCatching { db.replaceWait("origin", waitSpec("origin", 2), t, parent = resumed) {} }.isFailure)
-            db.finish(active.id, Outcome(result, "ended"))
-            assertEquals(result == ResultKind.Success, claim(successor) != null)
-        }
+        assertTrue(db.watches.get(timer.id)!!.active)
     }
 
     @Test
@@ -417,12 +204,12 @@ class JobStoreTest {
                 assertEquals(p.id, store.snapshot().issues.single().id)
             }
         }
-        android.database.sqlite.SQLiteDatabase.openOrCreateDatabase(file, null).use { it.version = 8 }
+        android.database.sqlite.SQLiteDatabase.openOrCreateDatabase(file, null).use { it.version = 9 }
         assertTrue(runCatching { JobStore(file) }.isFailure)
         android.database.sqlite.SQLiteDatabase.openOrCreateDatabase(file, null).use {
-            assertEquals(8, it.version)
+            assertEquals(9, it.version)
             assertEquals(1L, it.count("select count(*) from jobs"))
-            it.version = 7
+            it.version = 8
         }
         db = JobStore(file)
     }
@@ -482,7 +269,7 @@ class JobStoreTest {
                 .put("when", JSONObject().put("everySeconds", 3600))
                 .put("ask", JSONObject().put("prompt", "Summarize")),
         )
-        val created = JSONObject(jobs.bridge("chat-a", "add", addArgs, emptySet(), ModelChoice(), null, false))
+        val created = JSONObject(jobs.bridge("chat-a", "add", addArgs, emptySet(), ModelChoice(), TurnAuthority.Interactive))
         val id = created.getString("id")
         assertEquals("Active", created.getString("state"))
         assertTrue(created.getBoolean("recurring"))
@@ -490,26 +277,26 @@ class JobStoreTest {
 
         val edit = JSONObject(addArgs.toString())
         edit.getJSONObject("spec").put("id", id).remove("threadMode")
-        val changed = JSONObject(jobs.bridge("chat-a", "add", edit, emptySet(), ModelChoice(), null, false))
+        val changed = JSONObject(jobs.bridge("chat-a", "add", edit, emptySet(), ModelChoice(), TurnAuthority.Interactive))
         assertEquals("NEW_CHAT", changed.getString("threadMode"))
 
         // Another chat with Memory ON can list, inspect, and pause/resume chat-a's routine directly.
-        val listedWithMemory = org.json.JSONArray(jobs.bridge("chat-b", "list", JSONObject(), emptySet(), ModelChoice(), null, false))
+        val listedWithMemory = org.json.JSONArray(jobs.bridge("chat-b", "list", JSONObject(), emptySet(), ModelChoice(), TurnAuthority.Interactive))
         assertEquals(1, listedWithMemory.length())
         assertEquals(id, listedWithMemory.getJSONObject(0).getString("id"))
-        val fetched = JSONObject(jobs.bridge("chat-b", "get", JSONObject().put("id", id), emptySet(), ModelChoice(), null, false))
+        val fetched = JSONObject(jobs.bridge("chat-b", "get", JSONObject().put("id", id), emptySet(), ModelChoice(), TurnAuthority.Interactive))
         assertEquals("Morning brief", fetched.getString("name"))
-        val paused = JSONObject(jobs.bridge("chat-b", "pause", JSONObject().put("id", id), emptySet(), ModelChoice(), null, false))
+        val paused = JSONObject(jobs.bridge("chat-b", "pause", JSONObject().put("id", id), emptySet(), ModelChoice(), TurnAuthority.Interactive))
         assertEquals("Paused", paused.getString("state"))
-        val resumed = JSONObject(jobs.bridge("chat-b", "resume", JSONObject().put("id", id), emptySet(), ModelChoice(), null, false))
+        val resumed = JSONObject(jobs.bridge("chat-b", "resume", JSONObject().put("id", id), emptySet(), ModelChoice(), TurnAuthority.Interactive))
         assertEquals("Active", resumed.getString("state"))
 
         // Another chat with Memory OFF cannot see or modify chat-a's routine.
         val noMem = setOf(Tools.Group.MEMORY)
-        val listedWithoutMemory = org.json.JSONArray(jobs.bridge("chat-b", "list", JSONObject(), noMem, ModelChoice(), null, false))
+        val listedWithoutMemory = org.json.JSONArray(jobs.bridge("chat-b", "list", JSONObject(), noMem, ModelChoice(), TurnAuthority.Interactive))
         assertEquals(0, listedWithoutMemory.length())
-        assertTrue(runCatching { jobs.bridge("chat-b", "get", JSONObject().put("id", id), noMem, ModelChoice(), null, false) }.isFailure)
-        assertTrue(runCatching { jobs.bridge("chat-b", "pause", JSONObject().put("id", id), noMem, ModelChoice(), null, false) }.isFailure)
+        assertTrue(runCatching { jobs.bridge("chat-b", "get", JSONObject().put("id", id), noMem, ModelChoice(), TurnAuthority.Interactive) }.isFailure)
+        assertTrue(runCatching { jobs.bridge("chat-b", "pause", JSONObject().put("id", id), noMem, ModelChoice(), TurnAuthority.Interactive) }.isFailure)
     }
 
     @Test fun versionSixPreservesOriginsWorkspacesAndHistoricalLinks() {
@@ -596,12 +383,12 @@ class JobStoreTest {
     fun newScriptsCannotRequestLegacyPromptAuthority() {
         val jobs = JobAlarms(RuntimeEnvironment.getApplication())
         val raw = JSONObject("""{"name":"Watch","when":{"everySeconds":900},"js":{"code":"return Resolved(null)"}}""")
-        fun add() = JSONObject(jobs.bridge("chat", "add", JSONObject().put("spec", raw), emptySet(), ModelChoice(), null, false))
+        fun add() = JSONObject(jobs.bridge("chat", "add", JSONObject().put("spec", raw), emptySet(), ModelChoice(), TurnAuthority.Interactive))
         val firstId = add().getString("id")
         val newScript = jobs.list.value.plans.single { it.id == firstId }
         assertTrue(newScript.spec.triage)
         assertEquals(newScript.spec, JobSpec.parse(JSONObject(newScript.spec.json)))
-        jobs.bridge("chat", "remove", JSONObject().put("id", firstId), emptySet(), ModelChoice(), null, false)
+        jobs.bridge("chat", "remove", JSONObject().put("id", firstId), emptySet(), ModelChoice(), TurnAuthority.Interactive)
         raw.put("triage", false)
         assertTrue(runCatching { add() }.isFailure)
         raw.remove("triage")
@@ -743,47 +530,47 @@ class JobStoreTest {
         val p = phased()
         db.close()
         android.database.sqlite.SQLiteDatabase.openOrCreateDatabase(file, null).use {
-            assertEquals(7, it.version)
+            assertEquals(8, it.version)
             it.execSQL("ALTER TABLE jobs DROP COLUMN previousShortWake")
             it.execSQL("ALTER TABLE jobs DROP COLUMN lastShortWake")
             it.version = 5
         }
         db = JobStore(file)
         assertEquals(p, db.get(p.id))
-        checkVersionSeven()
+        checkVersionEight()
     }
 
-    private fun checkVersionSeven() {
-        android.database.sqlite.SQLiteDatabase.openOrCreateDatabase(file, null).use { assertEquals(7, it.version) }
-    }
-
-    @Test fun conditionalTimeoutResumesOnceOrLeavesAttentionOnAdmissionFailure() = runBlocking {
-        for (key in listOf("http", "notification")) for (gone in listOf(false, true)) {
-            val condition = if (key == "http") JSONObject("""{"url":"https://example.org","everySeconds":60,"check":"return false"}""")
-                else JSONObject().put("app", "org.example.app")
-            val args = JSONObject().put(key, condition).put("until", t.now + 90000).put("prompt", "Check progress")
-            val spec = JobSpec.wait("origin", args, ModelChoice(), emptySet(), 1, t.now)
-            val proposal = db.proposeWait("origin", spec.waitAction, spec, t)
-            val p = db.replaceWait("origin", spec, t, proposal, epoch = 1L) {}.second
-            if (key == "http") db.tick(p, null, p.deadline)
-            val issues = db.snapshot().issues.size
-            val task = claim(p, p.deadline)!!
-            assertNull(claim(p, p.deadline))
-            assertFalse(db.get(p.id)!!.pendingWake)
-            assertEquals("timeout", JSONObject(task.input!!).getString("kind"))
-            val run = Execution(spec, task.id, p.id, p.revision, slot = task.slot, input = task.input, fence = task.fence)
-            val runner = ScheduledRunner({ _, _ -> error("script") }, { execution, message ->
-                assertEquals("origin", execution.targetChatId)
-                assertTrue("timed out" in message && "Check progress" in message)
-                if (gone) Outcome(ResultKind.Stopped, "Chat gone") else {
-                    db.admit(execution, "origin")
-                    Outcome(ResultKind.Success, "")
-                }
-            })
-            db.finish(task.id, runner.run(run, 3000))
-            assertEquals(issues + (if (gone) 1 else 0), db.snapshot().issues.size)
-            assertNull(claim(p, p.deadline))
+    @Test fun versionSevenDropsOldWaitingRowsBeforeValidation() {
+        val ordinary = arm(interval)
+        val phased = phased()
+        val proposal = pending()
+        db.close()
+        android.database.sqlite.SQLiteDatabase.openOrCreateDatabase(file, null).use { sql ->
+            sql.version = 7
+            sql.execSQL("CREATE TABLE watch_values(chain TEXT,k TEXT,value TEXT)")
+            for ((index, state) in listOf("Active", "Ready", "Admitting", "Finished").withIndex()) {
+                val id = "old$index"
+                val kind = listOf("TIMER", "WATCH", "NOTIFICATION_WAIT", "WATCH")[index]
+                sql.execSQL("INSERT INTO jobs(id,source,spec,revision,state,kind) VALUES(?,'chat','{',1,?,?)", arrayOf(id, state, kind))
+                sql.execSQL("INSERT INTO runs(id,job,kind,routine) VALUES(?,?,'Running',0)", arrayOf(id,id))
+                sql.execSQL("INSERT INTO inbox(job,rev) VALUES(?,1)", arrayOf(id))
+                sql.execSQL("INSERT INTO alarm_registrations VALUES(?,?,1,0,1,1)", arrayOf(id,id))
+            }
+            sql.execSQL("INSERT INTO proposals(token,action,id,source,spec,revision) VALUES('old','watch','old','chat','{',0)")
         }
+        db = JobStore(file)
+        repeat(2) {
+            assertEquals(setOf(ordinary, phased), db.plans().toSet())
+            assertEquals(proposal.token, db.pendingProposals().single().token)
+            assertTrue(db.abandoned().isEmpty())
+            assertNull(db.claim("old0", 1, 1, t))
+            assertTrue(db.snapshot().issues.isEmpty())
+            reopen()
+        }
+    }
+
+    private fun checkVersionEight() {
+        android.database.sqlite.SQLiteDatabase.openOrCreateDatabase(file, null).use { assertEquals(8, it.version) }
     }
 
     @Test fun phasedInstallReservesOnceAndRejectsStaleApprovals() {
@@ -868,7 +655,7 @@ class JobStoreTest {
             sql.version = 4
         }
         db = JobStore(file)
-        checkVersionSeven()
+        checkVersionEight()
         assertEquals(proposal.token, db.pendingProposals().single().token)
         assertEquals(0L, db.get(p.id)!!.armGeneration)
         assertTrue(db.timeline(task.id).last().finishRoutine)
@@ -878,6 +665,27 @@ class JobStoreTest {
     }
 
 
+    @Test fun watchTimerUsesItsOwnAlarmAndRejectsStaleBroadcasts() {
+        val app = RuntimeEnvironment.getApplication()
+        val jobs = JobAlarms(app)
+        val alarms = shadowOf(app.getSystemService(AlarmManager::class.java))
+        ShadowAlarmManager.setCanScheduleExactAlarms(false)
+        assertTrue(runCatching { jobs.requireExact() }.isFailure)
+        ShadowAlarmManager.setCanScheduleExactAlarms(true)
+        val clock = jobs.clock()
+        val due = clock.now + 60000L
+        val row = jobs.watchStore.install("chat", WatchSpec("Timer", WatchTrigger.Timer(due, null)), clock)
+        assertTrue(jobs.watchStore.activate(row.id))
+        jobs.refreshWatches(true)
+        val uri = shadowOf(alarms.scheduledAlarms.single().operation).savedIntent.data
+        assertEquals("helm-watch://${row.id}/1/$due", uri.toString())
+        jobs.watchStore.stop(row.id)
+        jobs.refreshWatches()
+        jobs.watchAlarm(row.id, row.revision, due)
+        assertTrue(alarms.scheduledAlarms.isEmpty())
+        assertNull(jobs.watchStore.claimDelivery("chat"))
+    }
+
     @Test fun timerPhaseBridgeArmsAndFencesRealPendingIntentAcrossResume() {
         val app = RuntimeEnvironment.getApplication()
         val jobs = JobAlarms(app)
@@ -885,7 +693,7 @@ class JobStoreTest {
         ShadowAlarmManager.setCanScheduleExactAlarms(true)
         val raw = JSONObject("""{"name":"Test","initialPhase":"start","phases":{"start":{"afterSeconds":60}},
             "ask":{"prompt":"Go"}}""")
-        val added = JSONObject(jobs.bridge("origin", "add", JSONObject().put("spec", raw), emptySet(), ModelChoice(), null, false))
+        val added = JSONObject(jobs.bridge("origin", "add", JSONObject().put("spec", raw), emptySet(), ModelChoice(), TurnAuthority.Interactive))
         assertEquals("start", added.getString("phase"))
         assertEquals(60, added.getJSONObject("nextWakeup").getInt("afterSeconds"))
         val p = jobs.list.value.plans.single()
@@ -901,7 +709,7 @@ class JobStoreTest {
         assertFalse(jobs.fire(p.id, p.revision, resumed.next, "early", resumed.armGeneration))
         jobs.reconcile()
         assertEquals(1, alarms.scheduledAlarms.size)
-        val detail = JSONObject(jobs.bridge("origin", "get", JSONObject().put("id", p.id), emptySet(), ModelChoice(), null, false))
+        val detail = JSONObject(jobs.bridge("origin", "get", JSONObject().put("id", p.id), emptySet(), ModelChoice(), TurnAuthority.Interactive))
         assertEquals(3, detail.getJSONArray("transitions").length())
         jobs.approve(Proposal("", "remove", jobs.list.value.plans.single()))
         assertTrue(alarms.scheduledAlarms.isEmpty())

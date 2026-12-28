@@ -24,8 +24,8 @@ class History(private val chats: Chats, private val sees: (ModelChoice) -> Boole
         nudge: String?,
         run: Execution?,
         limit: Int?,
-        policy: ContextPolicy = ContextPolicy.resolve(limit, c.model.onPhone, run?.routineTurn == true),
-        wake: LiveWake? = null,
+        policy: ContextPolicy = ContextPolicy.resolve(limit, c.model.onPhone, run != null),
+        wake: WatchWake? = null,
     ): Request {
         val path = c.path
         val finalReply = run?.effects?.disposition

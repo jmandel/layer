@@ -1,0 +1,292 @@
+package dev.mandel.layer.helm
+
+import android.database.sqlite.SQLiteDatabase
+import org.json.JSONObject
+import org.json.JSONTokener
+
+internal data class WatchClaim(val row: WatchRecord, val token: String, val event: JSONObject, val input: String?)
+
+internal class WatchStore(private val db: SQLiteDatabase, private val now: () -> Long) {
+    fun create() {
+        db.execSQL("""CREATE TABLE IF NOT EXISTS watches(
+            id TEXT PRIMARY KEY, chat TEXT NOT NULL, spec TEXT NOT NULL, status TEXT NOT NULL,
+            revision INTEGER DEFAULT 1, seq INTEGER DEFAULT 0, state TEXT NOT NULL,
+            web INTEGER NOT NULL, privateData INTEGER NOT NULL, disabled TEXT NOT NULL, used TEXT NOT NULL,
+            epoch INTEGER, expires INTEGER NOT NULL, due INTEGER, checked INTEGER, matched INTEGER,
+            failures INTEGER DEFAULT 0, claim TEXT, dropped INTEGER DEFAULT 0, elapsed INTEGER, boot INTEGER,
+            created INTEGER, deferred INTEGER DEFAULT 0)""")
+        db.execSQL("""CREATE TABLE IF NOT EXISTS watch_inputs(
+            watch TEXT,event TEXT,observed INTEGER,data TEXT,PRIMARY KEY(watch,event))""")
+        db.execSQL("""CREATE TABLE IF NOT EXISTS watch_events(
+            watch TEXT,seq INTEGER,reason TEXT,data TEXT,observed INTEGER,delivery TEXT,admitted INTEGER DEFAULT 0,
+            PRIMARY KEY(watch,seq))""")
+        db.execSQL("CREATE TABLE IF NOT EXISTS watch_starts(watch TEXT,delivery TEXT PRIMARY KEY,at INTEGER)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS watch_due ON watches(status,due)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS watch_chat ON watches(chat)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS watch_pending ON watch_events(watch,delivery,observed)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS watch_rate ON watch_starts(watch,at)")
+    }
+
+    private fun <T> tx(block: () -> T): T {
+        db.beginTransactionNonExclusive()
+        try {
+            return block().also { db.setTransactionSuccessful() }
+        } finally { db.endTransaction() }
+    }
+
+    private fun sql(statement: String, vararg args: Any?) = db.execSQL(statement, args)
+    private fun groups(raw: String) = raw.split(',').filter(String::isNotEmpty).map { Tools.Group.valueOf(it) }.toSet()
+
+    private fun rows(where: String, vararg args: String) = db.all("""SELECT id,chat,spec,status,revision,seq,state,
+        web,privateData,disabled,used,epoch,expires,due,checked,matched,failures,claim,dropped,
+        (SELECT count(*) FROM watch_events WHERE watch=id AND admitted=0),
+        (SELECT count(*) FROM watch_starts WHERE watch=id AND at>?)
+        FROM watches WHERE $where ORDER BY created,rowid""", (now() - HOUR).toString(), *args) {
+        fun long(i: Int) = if (isNull(i)) null else getLong(i)
+        fun flag(i: Int) = when (getString(i)) {
+            "1" -> true
+            "0" -> false
+            else -> error("Invalid watch privacy metadata")
+        }
+        WatchRecord(getString(0), getString(1), WatchSpec.decode(getString(2)), WatchStatus.valueOf(getString(3)),
+            getLong(4), getLong(5), getString(6), flag(7), flag(8), groups(getString(9)), groups(getString(10)),
+            long(11), getLong(12), long(13), long(14), long(15), getInt(16), getInt(19), getInt(20), !isNull(17), getInt(18)).also { r ->
+            require(!(r.web && r.privateData))
+            require(Tools.Group.WEB !in r.used || r.web)
+            require(r.privateData || (r.spec.on !is WatchTrigger.Notification &&
+                Tools.Group.PHONE !in r.used && Tools.Group.LINUX !in r.used))
+        }
+    }
+
+    fun get(id: String) = rows("id=?", id).singleOrNull()
+    fun list() = rows("status!='Stopped'")
+    fun install(chat: String, spec: WatchSpec, clock: ClockReading, off: Set<Tools.Group> = emptySet(), epoch: Long? = null) = tx {
+        require(spec.on != WatchTrigger.Screen)
+        val timer = spec.on as? WatchTrigger.Timer
+        val phone = spec.on is WatchTrigger.Notification
+        val id = "w-" + newId()
+        sql("""INSERT INTO watches(id,chat,spec,status,state,web,privateData,disabled,used,epoch,expires,due,elapsed,boot,created)
+            VALUES(?,?,?,'Installing',?,0,?,?,?,?,?,?,?,?,?)""", id, chat, spec.encode(), spec.initialState,
+            if (phone) 1 else 0, off.joinToString(","), if (phone) "PHONE" else "", epoch,
+            timer?.due?.plus(300000) ?: (clock.now + 24 * HOUR), timer?.due ?: clock.now.takeIf { spec.on is WatchTrigger.Poll },
+            timer?.delayMs?.let { clock.elapsed + it }, clock.boot, clock.now)
+        get(id)!!
+    }
+
+    fun activate(id: String) = tx {
+        val row = get(id) ?: return@tx false
+        if (row.status != WatchStatus.Installing || row.checking) return@tx false
+        sql("UPDATE watches SET status=? WHERE id=?", if (!row.spec.repeat && row.pending > 0) "Completed" else "Watching", id)
+        true
+    }
+
+    fun adjust(clock: ClockReading) = tx {
+        db.all("SELECT id,due,elapsed,boot FROM watches WHERE status='Watching' AND elapsed IS NOT NULL") {
+            val next = if (getInt(3) == clock.boot) clock.now + getLong(2) - clock.elapsed else getLong(1)
+            getString(0) to next
+        }.forEach { (id, next) ->
+            sql("UPDATE watches SET due=?,expires=?,elapsed=?,boot=? WHERE id=?", next, next + 300000,
+                clock.elapsed + next - clock.now, clock.boot, id)
+        }
+    }
+
+    fun claimCheck(id: String, kind: String = "timer", fast: Boolean = false): WatchClaim? = tx {
+        val r = get(id) ?: return@tx null
+        val at = now()
+        if (r.checking || at >= r.expiresAt || !(r.active || kind == "start" && r.status == WatchStatus.Installing)) return@tx null
+        if (fast && r.failures == 0 && r.spec.on is WatchTrigger.Poll && r.lastChecked != null &&
+            at < r.lastChecked + r.spec.on.seconds * 1000L) return@tx null
+        if (r.spec.on is WatchTrigger.Timer && r.nextDue == null) return@tx null
+        if (r.nextDue != null && at < r.nextDue && (r.failures > 0 || r.spec.on is WatchTrigger.Timer ||
+                !fast && kind != "manual")) return@tx null
+        val input = db.all("SELECT event,data FROM watch_inputs WHERE watch=? ORDER BY observed,rowid LIMIT 1", id) {
+            getString(0) to JSONObject(getString(1))
+        }.firstOrNull()
+        if (r.spec.on is WatchTrigger.Notification && input == null) return@tx null
+        val token = newId()
+        sql("UPDATE watches SET claim=? WHERE id=?", token, id)
+        WatchClaim(r, token, JSONObject().put("kind", if (input != null) "notification" else kind)
+            .put("now", at).put("notification", input?.second), input?.first)
+    }
+
+    private fun valid(c: WatchClaim) = db.count("""SELECT count(*) FROM watches WHERE id=? AND claim=?
+        AND revision=? AND seq=? AND status IN ('Watching','Installing')""", c.row.id, c.token,
+        c.row.revision.toString(), c.row.sequence.toString()) == 1L
+
+    // Reserve the source before crossing the native boundary. Even a thrown
+    // predicate or a killed process cannot switch sources on the next check.
+    fun authorize(c: WatchClaim, group: Tools.Group) = tx {
+        check(valid(c))
+        val r = requireNotNull(get(c.row.id))
+        check(now() < r.expiresAt && group !in r.off)
+        val web = group == Tools.Group.WEB
+        check(if (web) !r.privateData else !r.web)
+        sql("UPDATE watches SET web=?,privateData=?,used=? WHERE id=?",
+            if (web) 1 else 0, if (web) 0 else 1, (r.used + group).joinToString(","), r.id)
+    }
+
+    fun release(c: WatchClaim) = sql("UPDATE watches SET claim=NULL WHERE id=? AND claim=?", c.row.id, c.token)
+
+    private fun queue(r: WatchRecord, reason: String, value: String?, observed: Long) {
+        if (db.count("SELECT count(*) FROM watch_events WHERE watch=? AND admitted=0", r.id) >= 64) {
+            sql("DELETE FROM watch_events WHERE rowid=(SELECT rowid FROM watch_events WHERE watch=? AND delivery IS NULL ORDER BY seq LIMIT 1)", r.id)
+            val full = db.count("SELECT changes()") == 0L
+            sql("UPDATE watches SET dropped=dropped+1 WHERE id=?", r.id)
+            if (full) return
+        }
+        sql("INSERT INTO watch_events(watch,seq,reason,data,observed) VALUES(?,?,?,?,?)", r.id, r.sequence, reason, value, observed)
+    }
+
+    fun commitCheck(c: WatchClaim, result: WatchEvaluation, disabled: Set<Tools.Group> = emptySet()) = tx {
+        if (!valid(c)) return@tx false
+        val r = requireNotNull(get(c.row.id))
+        val at = now()
+        if (at >= r.expiresAt) { release(c); return@tx false }
+        val used = r.used + result.used
+        if (used.any { it in disabled || it in r.off }) { stop(r.id); return@tx false }
+        require(result.state.toByteArray().size <= 65536 && (result.observation?.toByteArray()?.size ?: 0) <= 4096)
+        val web = result.web || r.web
+        val privateData = result.privateData || r.privateData
+        require(!web || !privateData)
+        val match = result.observation != null
+        val done = match && !r.spec.repeat
+        val status = if (done && r.active) WatchStatus.Completed else r.status
+        val next = (at + 900000).takeIf { !done && r.spec.on is WatchTrigger.Poll }
+        sql("""UPDATE watches SET state=?,web=?,privateData=?,used=?,checked=?,matched=?,due=?,status=?,
+            failures=0,seq=seq+1,claim=NULL,elapsed=NULL WHERE id=?""", result.state, if (web) 1 else 0,
+            if (privateData) 1 else 0, used.joinToString(","), at, if (match) at else r.lastMatched, next, status.name, r.id)
+        if (done) sql("DELETE FROM watch_inputs WHERE watch=?", r.id)
+        else c.input?.let { sql("DELETE FROM watch_inputs WHERE watch=? AND event=?", r.id, it) }
+        if (match) queue(r, "match", result.observation, c.event.optJSONObject("notification")?.optLong("observedAt", at) ?: at)
+        true
+    }
+
+    fun recordFailure(c: WatchClaim, error: Exception) = tx {
+        if (!valid(c)) return@tx
+        val r = c.row
+        val retry = error is TransientWatchFailure && r.failures < 2
+        if (!retry) {
+            queue(r, "error", watchError(error), now())
+            sql("DELETE FROM watch_inputs WHERE watch=?", r.id)
+        }
+        sql("""UPDATE watches SET failures=failures+1,claim=NULL,elapsed=NULL,seq=seq+1,due=?,status=? WHERE id=?""",
+            if (retry) now() + (if (r.failures == 0) 30000 else 120000) else null,
+            if (retry) r.status.name else "Failed", r.id)
+    }
+
+    fun enqueueInput(event: JSONObject) = tx {
+        val sub = event.getString("id")
+        val r = get(sub.substringAfter('/').substringBefore('/')) ?: return@tx
+        val at = event.getLong("observedAt")
+        if (sub != r.subscription || r.epoch != event.getLong("epoch") || at <= now() - HOUR ||
+            r.spec.on.notification?.packageName != event.getString("packageName") || now() >= r.expiresAt ||
+            !(r.active || r.status == WatchStatus.Installing)) return@tx
+        val key = event.getString("notificationKey")
+        val hash = event.getString("contentHash")
+        if (db.count("SELECT count(*) FROM seen WHERE job=? AND rev=? AND key=? AND hash=?", r.id,
+                r.revision.toString(), key, hash) > 0) return@tx
+        sql("INSERT INTO seen(job,rev,key,hash,at) VALUES(?,?,?,?,?)", r.id, r.revision, key, hash, now())
+        sql("DELETE FROM seen WHERE rowid IN (SELECT rowid FROM seen WHERE job=? ORDER BY at DESC,rowid DESC LIMIT -1 OFFSET 512)", r.id)
+        sql("INSERT OR IGNORE INTO watch_inputs VALUES(?,?,?,?)", r.id, event.getString("eventId"), at, event.toString())
+    }
+
+    fun claimDelivery(chat: String): WatchWake? = tx {
+        val id = db.all("""SELECT w.id FROM watches w JOIN watch_events e ON e.watch=w.id
+            WHERE chat=? AND status NOT IN ('Installing','Stopped') AND e.delivery IS NULL
+            AND NOT EXISTS(SELECT 1 FROM watch_events WHERE watch=w.id AND delivery IS NOT NULL)
+            AND (SELECT count(*) FROM watch_starts WHERE watch=w.id AND at>?)<6
+            ORDER BY e.observed,e.rowid LIMIT 1""", chat, (now() - HOUR).toString()) { getString(0) }.firstOrNull() ?: return@tx null
+        val r = get(id)!!
+        val events = db.all("SELECT seq,reason,data,observed FROM watch_events WHERE watch=? AND delivery IS NULL ORDER BY seq", id) {
+            JSONObject().put("id", "$id/${getLong(0)}").put("reason", getString(1))
+                .put("value", if (isNull(2)) JSONObject.NULL else JSONTokener(getString(2)).nextValue()).put("observedAt", getLong(3))
+        }
+        val wake = WatchWake(chat, id, r.spec.purpose, events.first().getString("reason"),
+            deliveryId = "delivery/" + events.first().getString("id"), prompt = r.spec.prompt,
+            repeat = r.spec.repeat, droppedCount = r.dropped, off = r.off, privateData = r.privateData, used = r.used)
+        for (event in events) {
+            wake.observations.put(event)
+            if (wake.json().toString().toByteArray().size > 16384) {
+                wake.observations.remove(wake.observations.length() - 1)
+                break
+            }
+            sql("UPDATE watch_events SET delivery=? WHERE watch=? AND seq=?", wake.deliveryId, id, event.getString("id").substringAfter('/'))
+        }
+        check(wake.observations.length() > 0)
+        wake
+    }
+
+    fun admitDelivery(w: WatchWake) = tx {
+        val r = get(w.id) ?: return@tx false
+        if (r.wakes >= 6 || r.status == WatchStatus.Stopped || r.privateData != w.privateData ||
+            db.count("SELECT count(*) FROM watch_events WHERE watch=? AND delivery=? AND admitted=0", w.id, w.deliveryId) == 0L) return@tx false
+        sql("INSERT INTO watch_starts VALUES(?,?,?)", w.id, w.deliveryId, now())
+        sql("UPDATE watch_events SET admitted=1 WHERE delivery=?", w.deliveryId)
+        sql("UPDATE watches SET dropped=max(0,dropped-?),deferred=0 WHERE id=?", w.droppedCount, w.id)
+        true
+    }
+
+    fun defer(w: WatchWake) = tx {
+        sql("UPDATE watch_events SET delivery=NULL WHERE delivery=? AND admitted=0", w.deliveryId)
+        sql("UPDATE watches SET deferred=? WHERE id=?", now() + 60000, w.id)
+    }
+
+    fun postpone(chat: String) = sql("""UPDATE watches SET deferred=?,
+        due=CASE WHEN claim IS NOT NULL THEN ? ELSE due END WHERE chat=?""", now() + 60000, now() + 60000, chat)
+
+    fun finishDelivery(w: WatchWake) = sql("DELETE FROM watch_events WHERE delivery=? AND admitted=1", w.deliveryId)
+
+    fun stop(id: String) = tx {
+        if (get(id)?.status == WatchStatus.Installing) return@tx delete(id)
+        sql("UPDATE watches SET status='Stopped',revision=revision+1,claim=NULL,state='{}' WHERE id=?", id)
+        sql("DELETE FROM watch_inputs WHERE watch=?", id)
+        sql("DELETE FROM watch_events WHERE watch=? AND admitted=0", id)
+    }
+
+    fun expire() = tx {
+        rows("status='Watching' AND expires<=?", now().toString()).forEach { r ->
+            if (!r.spec.repeat) queue(r, "timeout", null, now())
+            sql("UPDATE watches SET status='Expired',seq=seq+1,claim=NULL WHERE id=?", r.id)
+            sql("DELETE FROM watch_inputs WHERE watch=?", r.id)
+        }
+        sql("DELETE FROM watch_starts WHERE at<=?", now() - HOUR)
+        // Keep renewable baselines and any in-flight admission until it finishes.
+        rows("""status IN ('Stopped','Completed','Failed','Expired') AND
+            NOT EXISTS(SELECT 1 FROM watch_events WHERE watch=id)""").filterNot {
+            it.status == WatchStatus.Expired && it.spec.repeat
+        }.forEach { delete(it.id) }
+    }
+
+    fun renew(id: String) = tx {
+        val r = get(id) ?: return@tx
+        if (r.status == WatchStatus.Expired && r.spec.repeat)
+            sql("UPDATE watches SET status='Watching',revision=revision+1,expires=?,due=? WHERE id=?",
+                now() + 24 * HOUR, now().takeIf { r.spec.on is WatchTrigger.Poll }, id)
+    }
+
+    private fun delete(id: String) {
+        for (table in listOf("watch_inputs", "watch_events", "watch_starts")) sql("DELETE FROM $table WHERE watch=?", id)
+        sql("DELETE FROM seen WHERE job=?", id)
+        sql("DELETE FROM watches WHERE id=?", id)
+    }
+
+    fun deleteChat(chat: String) = tx { rows("chat=?", chat).forEach { delete(it.id) } }
+
+    fun recover() = tx {
+        rows("status='Installing'").forEach { delete(it.id) }
+        val interrupted = db.all("SELECT DISTINCT chat FROM watches JOIN watch_events ON watch=id WHERE admitted=1") { getString(0) }
+        db.execSQL("DELETE FROM watch_events WHERE admitted=1")
+        db.execSQL("UPDATE watch_events SET delivery=NULL")
+        db.execSQL("UPDATE watches SET claim=NULL,deferred=0")
+        interrupted
+    }
+
+    fun nextDue(): Long? = db.all("""SELECT min(deadline) FROM (
+        SELECT expires deadline FROM watches WHERE status='Watching'
+        UNION ALL SELECT coalesce(due,0) FROM watches w WHERE status='Watching' AND claim IS NULL
+            AND (due IS NOT NULL OR EXISTS(SELECT 1 FROM watch_inputs WHERE watch=w.id))
+        UNION ALL SELECT max(deferred,coalesce((SELECT CASE WHEN count(*)>=6 THEN min(at)+$HOUR END FROM watch_starts WHERE watch=w.id AND at>?),0))
+            FROM watches w WHERE status!='Installing' AND EXISTS(SELECT 1 FROM watch_events WHERE watch=w.id AND delivery IS NULL)
+            AND NOT EXISTS(SELECT 1 FROM watch_events WHERE watch=w.id AND delivery IS NOT NULL)
+        )""", (now() - HOUR).toString()) { if (isNull(0)) null else getLong(0) }.single()
+}

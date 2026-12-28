@@ -12,11 +12,11 @@ class DashboardTest {
 
     private val plan = Plan("routine", "source", spec("""{"inSeconds":90}"""), 1, JobState.Active, 3000)
     private val historical = Head("old", "Shipping", "", 5, plan.id)
-    private val waiting = plan.copy(id = "wait", spec = waitSpec("source"))
+    private val watch = WatchView("source", "w-id", "Shipping", WatchTrigger.Poll(30), "", 5000)
     private val rows =
         JobList(
-            listOf(plan, waiting, plan.copy(id = "paused", state = JobState.Paused)),
-            listOf(Proposal("token", "watch", waiting)),
+            listOf(plan, plan.copy(id = "paused", state = JobState.Paused)),
+            listOf(Proposal("token", "add", plan)),
             List(2) { Record("r$it", plan.id, 1, Outcome(ResultKind.Success, ""), quiet = true) })
 
     @Test
@@ -31,13 +31,26 @@ class DashboardTest {
                     "c" to ScreenOwnership.RecoveryRequired("t", 3, "app", ScreenOwnership.Reason.Closed)),
                 true,
                 "",
-                0)
+                0, watches = listOf(watch))
         assertEquals(listOf("b", "c"), result.handoffs)
-        assertEquals(listOf(waiting), result.waits)
+        assertEquals(listOf(watch), result.watching)
         assertEquals(listOf(plan), result.active)
         assertEquals("paused", result.paused.single().id)
         assertEquals(2, result.runs.single().size)
         assertEquals("token", result.proposals.single().token)
+    }
+
+    @Test fun expiredWatchIsSearchableByPurposeAndOwningChat() {
+        val expired = watch.copy(status = WatchStatus.Expired, repeat = true)
+        val owner = historical.copy(id = expired.chatId, title = "Orders")
+        for (term in listOf("shipping", "orders", "unrelated")) {
+            val result = dashboard(JobList(), listOf(owner), emptyMap(), true, term, 0, watches = listOf(expired))
+            assertEquals(term == "unrelated", result.empty)
+            if (!result.empty) {
+                assertTrue(result.watching.single().renewable)
+                assertEquals(owner.id, result.watching.single().chatId)
+            }
+        }
     }
 
     @Test

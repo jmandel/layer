@@ -248,6 +248,7 @@ fun HelmUi(
         val home = rememberSaveableStateHolder()
         val chat = chatId?.let { open[it] }
         LaunchedEffect(chatId, list == null) { agent.load(chatId) }
+        LaunchedEffect(chatId) { chatId?.let(agent.watches::ownerOpened) }
 
         LaunchedEffect(opened, runs) {
             val run = runs.values.firstOrNull { it.screen != null && it.screen == opened } ?: return@LaunchedEffect
@@ -620,31 +621,28 @@ private fun Home(
     }
     val is24Hour = DateFormat.is24HourFormat(ctx)
     val zone = ZoneId.systemDefault()
-    val cues = remember(results, jobList, now, zone, is24Hour) {
-        results.orEmpty().associate { it.id to chatStatusCue(it, jobList, now, zone, is24Hour) }
+    val watching by agent.watchViews.collectAsState()
+    val cues = remember(results, jobList, now, zone, is24Hour, watching) {
+        results.orEmpty().associate { it.id to chatStatusCue(it, jobList, now, zone, is24Hour, watching[it.id].orEmpty()) }
     }
-    val activeJobs = remember(jobList.plans) { jobList.plans.count { it.active && it.spec.waitHop==0 } }
+    val activeJobs = remember(jobList.plans) { jobList.plans.count { it.active } }
     val skillConflicts = library?.conflicts?.size ?: 0
     val undo by jobs.undo.collectAsState()
     var limit by rememberSaveable(term){ mutableIntStateOf(60) }
     var runsOpen by rememberSaveable(term){mutableStateOf(term.isNotEmpty())}
     val page = remember(term, jobList) { mutableStateOf(emptyList<Record>()) }
     val ownership = runs.mapValues { it.value.ownership }
-    val projection by produceState<Dashboard?>(null,tab,jobList,inventory,ownership,alarmAccess,term,limit){
+    val projection by produceState<Dashboard?>(null,tab,jobList,inventory,ownership,alarmAccess,term,limit,watching){
         if(tab==HomeTab.ROUTINES && jobList.loaded && inventory!=null){
             val prior = page.value
             val feed = if (prior.size >= limit) prior else withContext(Dispatchers.IO) {
                 prior + jobs.feed(term, limit - prior.size, prior.lastOrNull())
             }
             page.value = feed
-            do {
                 val now = System.currentTimeMillis()
-                val result = withContext(Dispatchers.Default) { dashboard(jobList, inventory, ownership, alarmAccess, term, now, feed) }
+                val result = withContext(Dispatchers.Default) { dashboard(jobList, inventory, ownership, alarmAccess, term, now, feed, watching.values.flatten()) }
                 if(scheduledState.isScrollInProgress)androidx.compose.runtime.snapshotFlow{scheduledState.isScrollInProgress}.first{!it}
                 value=result
-                val deadline=jobList.plans.filter{it.spec.waitHop>0 && it.deadline>now}.minOfOrNull{it.deadline}?:break
-                kotlinx.coroutines.delay((deadline-System.currentTimeMillis()).coerceAtLeast(1))
-            }while(true)
         }
     }
 
@@ -1148,7 +1146,7 @@ private fun ChatPane(
     val compactions = remember(path) { CompactionSummary.Branch(path) }
     val contextUsage by remember(agent, chat.id) { agent.observeContext(chat.id) }.collectAsState()
     val trialPreviews by agent.trialPreviews.collectAsState()
-    val watches by agent.liveWatches.collectAsState()
+    val watches by agent.watchViews.collectAsState()
     val notices by agent.watches.notices.collectAsState()
     val trialPreview = trialPreviews[chat.id]
     var expandedCompactions by rememberSaveable(chat.id) { mutableStateOf(emptyList<String>()) }
@@ -1426,17 +1424,9 @@ private fun ChatPane(
         }
         if (link == null) key(chat.id) {
             var detail by remember(chat.id) { mutableStateOf<ActivityDetail?>(null) }
-            val watch = watches[chat.id]
-            val waits by produceState(emptyList<Plan>(), jobs.plans, chat.id) {
-                while (true) {
-                    val now = System.currentTimeMillis()
-                    value = jobs.plans.filter { it.visibleWait(chat.id, now) }
-                    val deadline = value.minOfOrNull { it.deadline } ?: break
-                    kotlinx.coroutines.delay(deadline - now)
-                }
-            }
-            ChatActivityStripe(watch, summary, waits, is24Hour, gutter, { detail = it }, onOpenBoard)
-            ActivitySheets(detail, agent, watch, waits, { detail = null }, onOpenJob)
+            val watch = watches[chat.id].orEmpty()
+            ChatActivityStripe(watch, summary, gutter, { detail = it }, onOpenBoard)
+            ActivitySheets(detail, agent, watch) { detail = null }
         }
         if (link != null) {
             ChildControls(agent, chat, memberState, gutter, ring)

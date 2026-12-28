@@ -45,29 +45,33 @@ class WatchFixture : Activity() {
 class WatchComposerTest {
     @get:Rule val compose = createComposeRule()
 
-    @Test fun openSheetTracksWatchAndDismissesOnReplacement() {
+    @Test fun sheetTracksLiveCoastAndIndependentStops() {
         val app = InstrumentationRegistry.getInstrumentation().targetContext
-        val initial = LiveWatchView(newId(), newId(), "Find news", "Reader", 7, Shape.PHONE,
-            android.os.SystemClock.elapsedRealtime() + 300000, WatchState.Armed,
-            on = LiveTriggers(screen = true), code = "return false")
-        val watch = mutableStateOf(initial)
+        val poll = WatchView(newId(), newId(), "News", WatchTrigger.Poll(30), "return false",
+            System.currentTimeMillis() + HOUR, liveUntil = System.currentTimeMillis() + 900000)
+        val screen = poll.copy(id = newId(), purpose = "Reader", on = WatchTrigger.Screen,
+            app = "Reader", display = 7, liveUntil = null)
+        val watches = mutableStateOf(listOf(poll, screen))
         val detail = mutableStateOf<ActivityDetail?>(null)
         compose.setContent {
-            ChatActivityStripe(watch.value, GroupSummary(), emptyList(), false, 16.dp, { detail.value = it }, {})
-            ActivitySheets(detail.value, app.agent, watch.value, emptyList(), { detail.value = null }, {})
+            ChatActivityStripe(watches.value, GroupSummary(), 16.dp, { detail.value = it }, {})
+            if (detail.value != null && watches.value.isNotEmpty()) {
+                WatchSheet(app.agent, watches.value, { detail.value = null }) { w ->
+                    watches.value = watches.value.filterNot { it.id == w.id }
+                }
+            } else ActivitySheets(detail.value, app.agent, watches.value) { detail.value = null }
         }
-        compose.onNodeWithContentDescription("Live watch", substring = true).performClick()
-        compose.onNodeWithText("Check now").assertIsEnabled()
-        compose.runOnIdle { watch.value = initial.copy(checking = true) }
-        compose.onNodeWithText("Check now").assertIsNotEnabled()
-        compose.runOnIdle { watch.value = initial.copy(state = WatchState.Ready) }
-        compose.onNodeWithText("Check now").assertDoesNotExist()
-        compose.onNodeWithText("Cancel pending update").assertExists()
+        compose.onNodeWithContentDescription("2 watches", substring = true).performClick()
+        compose.onNodeWithText("Live for", substring = true).assertExists()
+        compose.runOnIdle { watches.value = listOf(poll.copy(liveUntil = null, checking = true), screen) }
+        compose.onNodeWithText("Go live").assertExists()
+        compose.onAllNodesWithText("Check now")[0].assertIsNotEnabled()
+        compose.onAllNodesWithText("Stop watching")[0].performScrollTo().performClick()
         compose.onNodeWithText("View screen").assertExists()
-        compose.runOnIdle { watch.value = watch.value.copy(expired = true) }
+        compose.runOnIdle { watches.value = listOf(screen.copy(status = WatchStatus.Completed, pending = 1, expired = true)) }
         compose.onNodeWithText("View screen").assertDoesNotExist()
         compose.onNodeWithText("Screen closed. Update saved for this chat.").assertExists()
-        compose.runOnIdle { watch.value = initial.copy(token = newId()) }
+        compose.onNodeWithText("Cancel pending update").performScrollTo().performClick()
         compose.onNodeWithText("Technical details").assertDoesNotExist()
         compose.runOnIdle { assertNull(detail.value) }
     }
@@ -79,14 +83,14 @@ class WatchComposerTest {
         val answering = mutableStateOf(false)
         val watching = mutableStateOf(true)
         val detail = mutableStateOf<ActivityDetail?>(null)
-        val view = LiveWatchView(chat, newId(), "Waiting for completion", "Example", 7, Shape.PHONE,
-            android.os.SystemClock.elapsedRealtime() + 300000, WatchState.Armed, on = LiveTriggers(screen = true), code = "return false")
+        val view = WatchView(chat, newId(), "Waiting for completion", WatchTrigger.Screen,
+            "return false", System.currentTimeMillis() + 300000, app = "Example", display = 7)
         compose.setContent {
             Column {
                 val watch = view.takeIf { watching.value }
-                ChatActivityStripe(watch, GroupSummary(), emptyList(), false, 16.dp, { detail.value = it }, {})
-                if (watch != null && detail.value == ActivityDetail.Watch(watch.token)) {
-                    WatchSheet(app.agent, watch, { detail.value = null }) { watching.value = false }
+                ChatActivityStripe(listOfNotNull(watch), GroupSummary(), 16.dp, { detail.value = it }, {})
+                if (watch != null && detail.value == ActivityDetail.Watches) {
+                    WatchSheet(app.agent, listOf(watch), { detail.value = null }) { watching.value = false }
                 }
                 Composer(host, chat, "Message", onStop = if (answering.value) ({ answering.value = false }) else null) { _, _ ->
                     answering.value = true
@@ -99,7 +103,7 @@ class WatchComposerTest {
         compose.onNode(hasSetTextAction()).performTextInput("Any news?")
         compose.onNodeWithContentDescription("Send").performClick()
         compose.onNodeWithContentDescription("Stop this answer").performClick()
-        compose.onNodeWithContentDescription("Live watch", substring = true).performClick()
+        compose.onNodeWithContentDescription("Watch, Screen", substring = true).performClick()
         compose.onNodeWithText("Check now").assertIsEnabled()
         compose.onNodeWithText("Technical details").performScrollTo().performClick()
         compose.onNodeWithText("return false").assertExists()
@@ -112,7 +116,7 @@ class WatchComposerTest {
 }
 
 /** Run on a test installation with Layer phone access enabled and no active watch. */
-class LiveWatchDeviceTest {
+class WatchDeviceTest {
     @Test fun accessibilityEventsAndHandoff() = runBlocking {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val pkg = instrumentation.context.packageName

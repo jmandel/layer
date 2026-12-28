@@ -61,13 +61,6 @@ class NotificationReadyReceiver : BroadcastReceiver() {
     }
 }
 
-internal interface LiveNotifications {
-    fun resolve(name: String): String
-    fun subscribeLive(token: String, filter: NotificationFilter, expires: Long, deliver: (JSONObject?) -> Unit)
-    fun unsubscribeLive(token: String)
-    suspend fun recent(args: JSONObject): String
-}
-
 /** Called under JobAlarms' IO lock, outside SQLite transactions. */
 internal class NotificationConsumer(
     private val db: JobStore,
@@ -81,56 +74,27 @@ internal class NotificationConsumer(
         stop: (String) -> Unit
     ) : this(db, stop, { client.notificationStatus(it, LayerNotifications.Scope.MATCH) }, client::replace)
 
-    private class Live(val id: String, val filter: NotificationFilter, val epoch: Long,
-        val expires: Long, val deliver: (JSONObject?) -> Unit) {
-        val seen = mutableSetOf<String>()
-    }
-
-    private var live: Live? = null
     private var installed: List<String>? = null
 
-    fun subscribe(token: String, filter: NotificationFilter, expires: Long, deliver: (JSONObject?) -> Unit) {
-        check(live == null)
-        check(desired(null).size < 64) { "No free Layer notification subscriptions" }
-        val epoch = try { checkAccess(filter.packageName) } catch (_: AccessLost) {
-            error("Enable notification access and grant Helm MATCH access for ${filter.packageName} in Layer")
-        }
-        live = Live("$token/1", filter, epoch, expires, deliver)
-        try {
-            sync()
-            check(live != null) { "Grant Helm MATCH access in Layer and retry" }
-        } catch (e: Exception) {
-            live = null
-            installed = null
-            throw e
+    fun watchEpoch(pkg: String): Long {
+        check(desired(null).size + subscriptions().size < 64) { "No free Layer notification subscriptions" }
+        return try { checkAccess(pkg) } catch (_: AccessLost) {
+            error("Enable notification access and grant Helm MATCH access for $pkg in Layer")
         }
     }
 
-    fun unsubscribe(token: String) {
-        if (live?.id != "$token/1") return
-        live = null
-        sync()
+    private fun subscriptions() = db.watches.list().filter {
+        it.spec.on is WatchTrigger.Notification && (it.active || it.status == WatchStatus.Installing)
     }
 
-    private fun revokeLive() {
-        val old = live ?: return
-        live = null
-        old.deliver(null)
-    }
-
-    fun deliver(events: JSONArray) {
-        val sub = live ?: return
-        for (i in 0 until events.length()) {
-            val e = events.getJSONObject(i)
-            val pkg = e.optString("packageName")
-            if (e.optString("kind") == "REVOKED" && (pkg.isEmpty() || pkg == sub.filter.packageName) &&
-                e.optLong("epoch") >= sub.epoch) return revokeLive()
-            if (e.optString("kind") == "MATCH" && e.optString("id") == sub.id &&
-                pkg == sub.filter.packageName && e.optLong("epoch") == sub.epoch &&
-                e.getLong("observedAt") <= sub.expires && sub.seen.add(e.getString("eventId"))) {
-                if (sub.seen.size > 512) sub.seen.remove(sub.seen.first())
-                sub.deliver(e)
-            }
+    fun verifyWatch(r: WatchRecord): Boolean {
+        val filter = r.spec.on.notification ?: return true
+        return try {
+            checkAccess(filter.packageName, requireNotNull(r.epoch))
+            true
+        } catch (_: AccessLost) {
+            db.watches.stop(r.id)
+            false
         }
     }
 
@@ -163,6 +127,7 @@ internal class NotificationConsumer(
 
     fun repair() {
         installed = null
+        subscriptions().forEach { verifyWatch(it) }
         db.plans()
             .filter { it.wakeable && it.notification != null && it.epoch != null }
             .forEach { p -> runCatching { verify(p) }.onFailure { if (it !is AccessLost) throw it } }
@@ -173,10 +138,9 @@ internal class NotificationConsumer(
         var floor = 0L
         repeat(3) {
             val plans = desired(candidate)
-            // Durable changes always have priority over the ephemeral slot.
-            if (plans.size == 64) revokeLive()
-            val sub = live
-            val ids = (plans.map { it.subscription } + listOfNotNull(sub?.id)).sorted()
+            val watches = subscriptions()
+            require(plans.size + watches.size <= 64) { "Too many notification subscriptions" }
+            val ids = (plans.map { it.subscription } + watches.map { it.subscription }).sorted()
             if (installed == ids || ids.isEmpty() && db.generationValue() == 0L) return
             installed = null
             val subscriptions =
@@ -186,10 +150,9 @@ internal class NotificationConsumer(
                             .json()
                             .put("id", p.subscription)
                             .put("epoch", requireNotNull(p.epoch))
-                            .put("expiresAt", p.spec.until)
                     })
-            if (sub != null) subscriptions.put(sub.filter.json().put("id", sub.id)
-                .put("epoch", sub.epoch).put("expiresAt", sub.expires))
+            for (watch in watches) subscriptions.put(requireNotNull(watch.spec.on.notification).json()
+                .put("id", watch.subscription).put("epoch", requireNotNull(watch.epoch)).put("expiresAt", watch.expiresAt))
             val generation = db.generation(floor)
             val result = runBlocking { replace(generation, subscriptions) }
             if (result.optString("error") == "STALE") {
@@ -200,8 +163,10 @@ internal class NotificationConsumer(
             val blocked = result.getJSONArray("blocked")
             for (i in 0 until blocked.length()) {
                 val row = blocked.getJSONObject(i)
-                if (row.getString("id") == sub?.id) {
-                    revokeLive()
+                val watch = watches.find { it.subscription == row.getString("id") }
+                if (watch != null) {
+                    db.watches.stop(watch.id)
+                    check(watch.status != WatchStatus.Installing) { "Grant Helm MATCH access in Layer and retry" }
                     continue
                 }
                 val p = plans.single { it.subscription == row.getString("id") }

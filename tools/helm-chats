@@ -190,6 +190,10 @@ elif a[0] == "jobs":
     if "--json" in a[1:]:
         print(json.dumps(data, indent=2))
     else:
+        watches = data.get("watches", [])
+        print(f"Watching ({len(watches)}):")
+        for w in watches:
+            print(f"  {w['id']}  {w['status']}  {w['mode']}  chat={w['chat']}  pending={w['pending']}  {w['purpose']}")
         print(f"Plans ({len(data['plans'])}):")
         for p in data["plans"]:
             print(f"  {p['id']}  {p['state']:7}  {p.get('threadMode', ''):11}  failures={p['failures']}  {p['name']}  next={p.get('next')}  reason={p.get('reason')}")

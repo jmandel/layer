@@ -50,7 +50,7 @@ object Phone {
     @Volatile private var appContext: Context? = null
     @Volatile private var staleEvicted: CompletableDeferred<Unit>? = null
 
-    @Volatile internal var watches: LiveWatchManager? = null
+    @Volatile internal var watches: WatchManager? = null
     internal val screenDirty = kotlinx.coroutines.flow.MutableSharedFlow<Pair<Int, String>>(
         extraBufferCapacity = 1, onBufferOverflow = kotlinx.coroutines.channels.BufferOverflow.DROP_OLDEST,
     )

@@ -81,6 +81,7 @@ class ChatDb(val file: File, private val old: File) {
         val cut = cutShort(log)
         if (cut) log.copyTo(File("${file.path}.damaged-${System.currentTimeMillis()}-wal"), overwrite = true)
         val d = try { at(file) } catch (e: SQLiteDatabaseCorruptException) { mend(); swap(); at(file) }
+        d.execSQL("CREATE TABLE IF NOT EXISTS agent_limits(root_id TEXT PRIMARY KEY,disabled TEXT NOT NULL,privateData INTEGER NOT NULL)")
         made.createNewFile()
         if (cut) runCatching { d.all("pragma wal_checkpoint(truncate)") {} } // or it would be found again
         aside = file.absoluteFile.parentFile!!.list { _, n -> n.startsWith("${file.name}.damaged") }.orEmpty().toList()
@@ -337,7 +338,7 @@ class ChatDb(val file: File, private val old: File) {
                     for (t in listOf("turn_traces", "entries", "uses")) delete(t, "chat_id = ?", arrayOf(chat))
                     delete("chats", "id = ?", arrayOf(chat))
                 }
-                for (t in listOf("agent_deliveries", "agent_messages", "agent_members", "agent_groups"))
+                for (t in listOf("agent_limits", "agent_deliveries", "agent_messages", "agent_members", "agent_groups"))
                     delete(t, "root_id = ?", arrayOf(id))
                 if (f.exists()) record(f, f.length(), f.lastModified()) else execSQL("delete from imports where file = ?", arrayOf(f.name))
             }

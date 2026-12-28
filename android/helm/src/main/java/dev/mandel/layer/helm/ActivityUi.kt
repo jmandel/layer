@@ -1,6 +1,7 @@
 package dev.mandel.layer.helm
 
-import android.os.SystemClock
+import android.text.format.DateFormat
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
@@ -23,20 +24,18 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import dev.mandel.layer.design.LayerIcons
 import dev.mandel.layer.design.TouchMin
-import kotlinx.coroutines.delay
 
 @Composable
 internal fun ChatActivityStripe(
-    watch: LiveWatchView?,
+    watches: List<WatchView>,
     group: GroupSummary,
-    waits: List<Plan>,
-    is24Hour: Boolean,
     gutter: Dp,
     onDetail: (ActivityDetail) -> Unit,
     onOpenBoard: () -> Unit,
 ) {
-    val segments = remember(watch, group, waits, is24Hour) {
-        activitySegments(watch, group, waits, System.currentTimeMillis(), is24Hour)
+    val is24Hour = DateFormat.is24HourFormat(LocalContext.current)
+    val segments = remember(watches, group, is24Hour) {
+        activitySegments(watches, group, System.currentTimeMillis(), is24Hour)
     }
     AnimatedVisibility(
         visible = segments.isNotEmpty(),
@@ -55,11 +54,10 @@ internal fun ChatActivityStripe(
             }) {
                 items.forEach { item ->
                     key(item.kind) {
-                        ActivityButton(item, items.size, Modifier.weight(1f), segments.isNotEmpty()) {
+                        ActivityButton(item, Modifier.weight(1f), segments.isNotEmpty()) {
                             when (item.kind) {
-                                ActivityKind.Watch -> watch?.let { onDetail(ActivityDetail.Watch(it.token)) }
+                                ActivityKind.Watch -> onDetail(ActivityDetail.Watches)
                                 ActivityKind.Board -> onOpenBoard()
-                                ActivityKind.Waits -> onDetail(ActivityDetail.Waits)
                             }
                         }
                     }
@@ -71,7 +69,7 @@ internal fun ChatActivityStripe(
 
 @Composable
 private fun ActivityButton(
-    item: ActivitySegment, count: Int, modifier: Modifier, enabled: Boolean, onClick: () -> Unit,
+    item: ActivitySegment, modifier: Modifier, enabled: Boolean, onClick: () -> Unit,
 ) {
     val scheme = MaterialTheme.colorScheme
     val tint = if (item.historical) scheme.onSurfaceVariant else scheme.primary
@@ -80,7 +78,6 @@ private fun ActivityButton(
     val icon = when (item.kind) {
         ActivityKind.Watch -> LayerIcons.Visibility
         ActivityKind.Board -> LayerIcons.Board
-        ActivityKind.Waits -> LayerIcons.Clock
     }
     BoxWithConstraints(
         modifier.height(TouchMin).clickable(enabled = enabled, role = Role.Button, onClick = onClick)
@@ -90,17 +87,14 @@ private fun ActivityButton(
             },
         contentAlignment = Alignment.Center,
     ) {
-        // Reserve the widest possible watch duration so ticks never change the layout.
         val label = with(LocalDensity.current) {
             val gap = 8.dp.roundToPx()
             val dot = if (item.ready) 4.dp.roundToPx() + 6.dp.roundToPx() else 0
-            val timer = item.deadline?.let { measurer.measure("10:00", style, softWrap = false).size }
-            val available = constraints.maxWidth - 20.dp.roundToPx() - dot -
-                (if (timer == null) 0 else gap + timer.width)
-            item.label(count) { text ->
+            val available = constraints.maxWidth - 20.dp.roundToPx() - dot
+            item.label { text ->
                 val size = measurer.measure(text, style, softWrap = false).size
                 val width = if (text.isEmpty()) 0 else gap + size.width
-                width <= available && maxOf(size.height, timer?.height ?: 0) <= constraints.maxHeight &&
+                width <= available && size.height <= constraints.maxHeight &&
                     !text.contains('\n')
             }
         }
@@ -109,11 +103,6 @@ private fun ActivityButton(
             if (!label.isNullOrEmpty()) {
                 Spacer(Modifier.width(8.dp))
                 Text(label, style = style, color = tint, maxLines = 1, softWrap = false)
-            }
-            if (label != null && item.deadline != null) {
-                Spacer(Modifier.width(8.dp))
-                if (count == 1 && label.isNotEmpty()) Spacer(Modifier.weight(1f))
-                WatchCountdown(item.deadline)
             }
             if (item.ready) {
                 Spacer(Modifier.width(4.dp))
@@ -124,29 +113,11 @@ private fun ActivityButton(
 }
 
 @Composable
-internal fun WatchCountdown(deadline: Long) {
-    val seconds by produceState(remainingSeconds(deadline, SystemClock.elapsedRealtime()), deadline) {
-        while (true) {
-            val now = SystemClock.elapsedRealtime()
-            value = remainingSeconds(deadline, now)
-            if (value == 0L) break
-            delay((deadline - now - 1) % 1000 + 1)
-        }
-    }
-    Text(countdownText(seconds), style = MaterialTheme.typography.labelMedium.tabular,
-        color = MaterialTheme.colorScheme.primary, maxLines = 1, softWrap = false)
-}
-
-@Composable
 internal fun ActivitySheets(
-    detail: ActivityDetail?, agent: Agent, watch: LiveWatchView?, waits: List<Plan>,
-    dismiss: () -> Unit, onOpenJob: (String) -> Unit,
+    detail: ActivityDetail?, agent: Agent, watches: List<WatchView>, dismiss: () -> Unit,
 ) {
-    when {
-        detail == null -> Unit
-        detail is ActivityDetail.Watch && watch != null && watch.token == detail.token ->
-            key(detail.token) { WatchSheet(agent, watch, dismiss) }
-        detail == ActivityDetail.Waits && waits.isNotEmpty() -> WaitsSheet(waits, dismiss, onOpenJob)
-        else -> LaunchedEffect(detail) { dismiss() }
+    if (detail == ActivityDetail.Watches) {
+        if (watches.isEmpty()) LaunchedEffect(detail) { dismiss() }
+        else WatchSheet(agent, watches, dismiss)
     }
 }

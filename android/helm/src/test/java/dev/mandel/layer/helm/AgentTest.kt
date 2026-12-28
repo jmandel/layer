@@ -27,11 +27,11 @@ class AgentTest {
 
     @Test fun localPromptStaysCompactAndEnforcesSingleJsTool() {
         val sys = Tools.localSystem(
-            guideNames = "alarms-and-timers, battery, calendar-and-people, chat-history, files-and-photos, notifications, scheduled-jobs, settings, using-apps, web",
+            guideNames = "alarms-and-timers, battery, calendar-and-people, chat-history, files-and-photos, notifications, scheduled-jobs, settings, using-apps, watches, web",
             notes = emptyList(),
             device = "Pixel 11 Pro Fold, Android 16",
         )
-        val tools = Tools.localOffered(emptySet(), scheduling = true)
+        val tools = Tools.localOffered(emptySet())
         assertEquals(1, tools.size)
         assertEquals("js", tools.single().name)
         assert(sys.contains("ONLY tool is js"))
@@ -44,7 +44,7 @@ class AgentTest {
         assert(totalChars < 3400) { "Local static prompt too large: $totalChars chars" }
 
         val noPhoneSys = Tools.localSystem("web", emptyList(), "Pixel", off = setOf(Tools.Group.PHONE))
-        val noPhoneTool = Tools.localOffered(setOf(Tools.Group.PHONE), scheduling = false).single()
+        val noPhoneTool = Tools.localOffered(setOf(Tools.Group.PHONE), authority = TurnAuthority.Guest).single()
         assert(!noPhoneSys.contains("sh, ui"))
         assert(!noPhoneTool.description.contains("ui.open"))
     }

@@ -12,9 +12,6 @@ internal fun reading(iso: String, zone: String = "America/Chicago") =
 internal fun spec(whenJson: String, body: String = """ "js":{"code":"print(42)"} """, source: String = "origin") =
     JobSpec.parse(JSONObject("""{"name":"Test","when":$whenJson,$body}"""), source = source)
 
-internal fun waitSpec(source: String, hop: Int = 1) =
-    JobSpec.wait(source, JSONObject().put("seconds", 120).put("prompt", "check"), ModelChoice(), emptySet(), hop, reading("2027-03-12T20:00:00Z").now)
-
 internal fun phasedSpec(source: String = "origin") = JobSpec.parse(JSONObject("""{
     "name":"Track","initialPhase":"waiting",
     "phases":{"waiting":{"notification":{"packageName":"org.example.shop"},"afterSeconds":30},
@@ -23,42 +20,6 @@ internal fun phasedSpec(source: String = "origin") = JobSpec.parse(JSONObject(""
 }"""), source = source)
 
 class ScheduleTest {
-    @Test fun unifiedWaitFormsAndLegacyCallsShareValidation() = kotlinx.coroutines.runBlocking {
-        val now = 1700000000000L
-        val specs = mutableListOf<JobSpec>()
-        val js = JsSession({ java.io.File("src/main/assets/prelude.js").readText() }) { _, args ->
-            specs += JobSpec.wait("chat", args, ModelChoice(), emptySet(), 1, now, action = args.getString("action"))
-            "{}"
-        }
-        try {
-            val output = js.run("""
-                const httpSpec = {url:"https://example.org", everySeconds:60, check:"return false"};
-                const notification = {app:"org.example.app"};
-                const common = {until:${now + 120000}, prompt:"go"};
-                schedule.wait({afterSeconds:30, lateSeconds:5, prompt:"go"});
-                schedule.wait(30,"go",{lateSeconds:5});
-                schedule.wait({...common,http:httpSpec});
-                schedule.watch({...common,...httpSpec});
-                schedule.wait({...common,notification});
-                schedule.waitForNotification({...common,...notification});
-            """, 3000) {}
-            assertTrue(output, !js.failed)
-            assertEquals(listOf(JobKind.TIMER, JobKind.WATCH, JobKind.NOTIFICATION_WAIT).flatMap { listOf(it, it) }, specs.map { it.kind })
-            assertEquals(5000L, specs.first().lateMs)
-            for ((a, b) in specs.chunked(2)) {
-                assertEquals(a.trigger, b.trigger)
-                assertEquals(a.url, b.url)
-                assertEquals(a.check, b.check)
-            }
-        } finally { js.close() }
-        for (fields in listOf("afterSeconds:30,seconds:30", "afterSeconds:30,notification:{}",
-            "http:{everySeconds:60,check:'return true'}", "http:{},notification:{}")) {
-            val args = JSONObject("{$fields}").put("prompt", "go")
-            if (!args.has("seconds")) args.put("until", now + 120000)
-            assertTrue(runCatching { JobSpec.wait("chat", args, ModelChoice(), emptySet(), 1, now) }.isFailure)
-        }
-    }
-
     @Test fun phasedDefinitionIsStrictAndRoundTrips() {
         val spec = phasedSpec()
         assertEquals(spec, JobSpec.parse(JSONObject(spec.json), source = "origin"))
@@ -78,37 +39,6 @@ class ScheduleTest {
         for (v in listOf(29, 2592001, 30.5, "30", JSONObject.NULL))
             reject { it.getJSONObject("phases").getJSONObject("check").put("afterSeconds", v) }
         reject { it.getJSONObject("phases").getJSONObject("check").put("when", 30) }
-    }
-
-    @Test fun waitsHaveBoundedDelaysPromptsAndHops() {
-        fun wait(seconds: Any?, prompt: Any? = "check", late: Any? = null) = JobSpec.wait("here",
-            JSONObject().put("seconds", seconds).put("prompt", prompt).put("lateSeconds", late), ModelChoice(), emptySet(), 1)
-        assertEquals(Schedule.Once(0, 5000), wait(5).schedule)
-        assertEquals(Schedule.Once(0, 1800000), wait(1800).schedule)
-        assertEquals(300000L, wait(5).lateMs)
-        assertEquals(1000L, wait(5, late = 1).lateMs)
-        for (s in listOf(null, 4, 1801, 5.1, "5")) assertTrue(runCatching { wait(s) }.isFailure)
-        for (p in listOf(null, true, 42, "  ", "x".repeat(200000))) assertTrue(runCatching { wait(5, p) }.isFailure)
-        for (l in listOf(0, -1, 1.5, "1")) assertTrue(runCatching { wait(5, late = l) }.isFailure)
-        for (hop in 1..5) assertEquals(hop, JobSpec.parse(JSONObject(waitSpec("here", hop).json)).waitHop)
-        for (hop in listOf(0, 6)) assertTrue(runCatching { waitSpec("here", hop) }.isFailure)
-        val legacy = spec("""{"inSeconds":5}""")
-        assertFalse(JSONObject(legacy.json).has("waitHop"))
-        assertEquals(0, JobSpec.parse(JSONObject(legacy.json)).waitHop)
-    }
-
-    @Test fun waitsKeepTheActualChatModelAndDisabledToolsIncludingMemory() {
-        val args = JSONObject("""{"seconds":10,"prompt":"check","chatId":"other","model":{},"off":[],"memory":true,"waitHop":1}""")
-        val model = ModelChoice("Chosen", "account", "model")
-        for (off in listOf(emptySet(), setOf(Tools.Group.LINUX), Tools.Group.entries.toSet())) {
-            assertTrue(runCatching { JobSpec.wait("here",args,model,off,3) }.isFailure)
-            val wait = JobSpec.wait("here", JSONObject().put("seconds",10).put("prompt","check"), model, off, 3)
-            assertEquals("here", wait.chatId)
-            assertEquals(model, wait.model)
-            assertEquals(off, wait.off)
-            assertEquals(3, wait.waitHop)
-            assertEquals(wait, JobSpec.parse(JSONObject(wait.json),source = "here"))
-        }
     }
 
     private fun next(whenJson: String, now: String) = Instant.ofEpochMilli(spec(whenJson).schedule.next(reading(now))).toString()
@@ -196,35 +126,6 @@ class ScheduleTest {
         assertTrue(runCatching { JobSpec.parse(withExplicitChatId, source = "personal-1") }.isFailure)
         val triageWithAgent = JSONObject("""{"name":"Ride","when":{"everySeconds":3600},"js":{"code":"return Agent(null)"},"agent":{"prompt":"Check"}}""")
         assertEquals("personal-1", JobSpec.parse(triageWithAgent, source = "personal-1").chatId)
-    }
-
-    @Test
-    fun watchAndNotificationCannotExpandAtResumption() {
-        val now = 4000L
-        val args = JSONObject("""{"prompt":"go","until":900000,"everySeconds":60,"check":"return false"}""")
-        fun watch(a: JSONObject, parent: JobSpec? = null) =
-            JobSpec.wait("chat", a, ModelChoice(), emptySet(), if (parent == null) 1 else 2, now, parent, "watch")
-        val w = watch(args)
-        assertFalse(w.requiresExactAlarm)
-        assertEquals(w.chain, watch(args, w).chain)
-        for ((key, value) in
-            listOf("until" to 900001, "check" to "return true", "everySeconds" to 61, "prompt" to "other", "model" to "cloud")) assertTrue(
-            runCatching { watch(JSONObject(args.toString()).put(key, value), w) }.isFailure)
-        assertTrue(runCatching { watch(args.put("until", now + 86400001)) }.isFailure)
-        val n =
-            JobSpec.wait(
-                "chat",
-                JSONObject("""{"app":"Store","prompt":"go","until":50000,"match":{"textContains":"box"}}"""),
-                ModelChoice(),
-                emptySet(),
-                1,
-                now,
-                null,
-                "waitForNotification") {
-                    "com.store"
-                }
-        assertEquals(n, JobSpec.parse(JSONObject(n.json), source = "chat"))
-        assertEquals(JobKind.NOTIFICATION_WAIT, n.kind)
     }
 
     @Test

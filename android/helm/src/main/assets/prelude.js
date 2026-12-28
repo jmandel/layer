@@ -30,7 +30,8 @@ const _fixtures = opts => {
   return out;
 };
 const _role = typeof _agentRole === 'undefined' ? 'coordinator' : _agentRole;
-const _coordinator = _role === 'coordinator';
+const _interactive = _role === 'coordinator';
+const _coordinator = _interactive || _role === 'resumption';
 const agents = !_coordinator && _role !== 'direct' ? undefined : Object.freeze({
   ...(_coordinator ? {spawn: spec => JSON.parse(_op('agentSpawn', spec))} : {}),
   send(name, text) {
@@ -84,18 +85,12 @@ const board = !_coordinator && _role !== 'worker' ? undefined : Object.freeze({
     return JSON.parse(_op('boardPost', {text}));
   },
   read() { return JSON.parse(_op('boardRead', _boardOptions('read', arguments))); },
-  wait() { return JSON.parse(_op('boardWait', _boardOptions('wait', arguments))); },
+  ...(_role === 'worker' ? {wait() { return JSON.parse(_op('boardWait', _boardOptions('wait', arguments))); }} : {}),
 });
-const schedule = {
-  wait: (seconds, prompt, more = {}) => {
-    if (typeof seconds !== "object" && Object.keys(more).some(k => k !== "lateSeconds")) throw new Error("Unknown wait option");
-    const args = typeof seconds === 'object' ? JSON.parse(_encode(seconds)) : {seconds, prompt, lateSeconds: more.lateSeconds};
-    if (!args || Array.isArray(args) || Object.keys(args).some(k => !['seconds','afterSeconds','lateSeconds','http','notification','until','prompt'].includes(k))) throw Error('Unknown wait field');
-    return JSON.parse(_op('schedule', {...args, action: 'wait'}));
-  },
-  watch: args => JSON.parse(_op("schedule", {...args, action:"watch"})),
-  waitForNotification: args => JSON.parse(_op("schedule", {...args, action:"waitForNotification"})),
-  cancelWait: () => JSON.parse(_op('schedule', {action: 'cancelWait'})),
+const schedule = !_coordinator ? undefined : !_interactive ? Object.freeze({
+  list: () => JSON.parse(_op('schedule', {action:'list'})),
+  get: id => JSON.parse(_op('schedule', {action:'get', id})),
+}) : {
   add: spec => JSON.parse(_op('schedule', {action: 'add', spec})),
   list: () => JSON.parse(_op('schedule', {action: 'list'})),
   testTriage: (id, triggerData = null, opts = {}) => JSON.parse(_op('testTriage', {
@@ -218,7 +213,7 @@ const scratch = (() => {
 })();
 // Every row, as an object. What was left out is printed.
 const db = (sql, ...params) => { const r = JSON.parse(_op('db', { sql: String(sql), params: params.flat() })); if (r.note) print(r.note); return r.rows; };
-const learn = (name, text, opts = {}) => {
+const learn = _role === 'resumption' ? undefined : (name, text, opts = {}) => {
   const args = { name, text };
   if (opts && typeof opts === 'object' && opts.expectedRevision != null) args.expectedRevision = String(opts.expectedRevision);
   _op('learn', args);
@@ -257,7 +252,7 @@ const llm = (() => {
   });
 })();
 
-const models = {
+const models = !_interactive ? undefined : {
   search: (query = '', opts = {}) => JSON.parse(_op('modelSearch', {
     query: String(query ?? ''),
     accountId: opts?.accountId == null ? null : String(opts.accountId),
@@ -296,7 +291,7 @@ const models = {
     modelId: String(offerId),
   })),
 };
-const note = text => { _op('note', { text }); };
+const note = _role === 'resumption' ? undefined : text => { _op('note', { text }); };
 const linux = (command, seconds = 60) => _op('linux', { command, seconds });
 const copy = (from, to) => { _op('copy', { from, to }); };
 const look = (path, page = 1) => { _op('lookAt', { path, page }); };
@@ -386,14 +381,13 @@ const routine = (() => {
   };
 })();
 
-const live = Object.freeze({
-  watch: spec => {
-    if (!spec || typeof spec !== 'object' || Array.isArray(spec)) throw Error('Use live.watch({purpose,on,state?,code,timeoutSeconds?})');
-    return JSON.parse(_op('liveWatch', JSON.parse(_encode(spec))));
-  },
-  status: () => JSON.parse(_op('liveStatus')),
-  stop: () => JSON.parse(_op('liveStop')),
-});
+const watch = !_coordinator ? undefined : Object.freeze(Object.assign(
+  _interactive ? spec => JSON.parse(_op('watch', JSON.parse(_encode(spec)))) : {},
+  {
+    list: () => JSON.parse(_op('watchList')),
+    stop: id => JSON.parse(_op('watchStop', {id})),
+  }
+));
 const ui = (() => {
   const clean = s => String(s ?? '').replace(/\s+/g, ' ').trim();
   const low = s => clean(s).toLowerCase();

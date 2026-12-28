@@ -50,23 +50,23 @@ class ChatListMetaTest {
             source = chatId,
         )
         val ridePlan = Plan("p1", chatId, rideSpec, 1, JobState.Active, now + 3_600_000L)
-        val waitPlan = Plan("w1", chatId, waitSpec(chatId).copy(until = now + 7_200_000L), 1, JobState.Active, now + 1_800_000L)
+        val timer = WatchView(chatId, "w1", "Check", WatchTrigger.Timer(now + 1800000, null), "", now + 2100000)
         val head = Head(chatId, "Ride", "Updated.", now, createdAt = now - 3 * 3_600_000L, tokensIn = 280_000, tokensOut = 4_000, modelLabel = "GPT-6.3-Astra", turns = 10, tools = 59)
 
         // Routine attached
         val routineCue = chatStatusCue(head, JobList(plans = listOf(ridePlan)), now, zone, is24Hour = true)
         assertEquals(ChatStatusCue("Hourly", urgent = false), routineCue)
 
-        // Wait beats routine
-        val waitCue = chatStatusCue(head, JobList(plans = listOf(ridePlan, waitPlan)), now, zone, is24Hour = true)
-        assertEquals(ChatStatusCue("Waiting · 22:30", urgent = false), waitCue)
+        // Watch beats routine
+        val watchCue = chatStatusCue(head, JobList(plans = listOf(ridePlan)), now, zone, is24Hour = true, watches = listOf(timer))
+        assertEquals(ChatStatusCue("Check back at 22:30", urgent = false), watchCue)
 
-        // Pending question beats wait and routine (unless summary already carries "Question · ")
-        val qCue = chatStatusCue(head.copy(hasPendingQuestion = true), JobList(plans = listOf(ridePlan, waitPlan)), now, zone, is24Hour = true)
+        // Pending question beats watch and routine (unless summary already carries "Question · ")
+        val qCue = chatStatusCue(head.copy(hasPendingQuestion = true), JobList(plans = listOf(ridePlan)), now, zone, is24Hour = true)
         assertEquals(ChatStatusCue("Needs you", urgent = true), qCue)
         val qSuppressed = chatStatusCue(
             head.copy(summary = "Question · Pick one", hasPendingQuestion = true),
-            JobList(plans = listOf(ridePlan, waitPlan)),
+            JobList(plans = listOf(ridePlan)),
             now,
             zone,
             is24Hour = true,

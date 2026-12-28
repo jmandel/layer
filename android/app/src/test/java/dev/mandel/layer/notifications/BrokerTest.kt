@@ -29,6 +29,11 @@ class BrokerTest {
 
     private fun replace(n: Long = 1) = store.replace(n, "[$sub]", "ON")
 
+    @Test fun acceptsNamespacedWatchSubscriptions() {
+        Subscription(sub.put("id", "watch/w-12345678-abcd/2"))
+        assertTrue(runCatching { Subscription(sub.put("id", "watch/w-invalid/2")) }.isFailure)
+    }
+
     @After
     fun close() {
         store.close()

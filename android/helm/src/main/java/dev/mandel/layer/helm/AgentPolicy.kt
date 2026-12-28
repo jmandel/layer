@@ -3,9 +3,10 @@ package dev.mandel.layer.helm
 internal data class ChildTools(val web: Boolean = true, val linux: Boolean = false)
 
 internal object AgentPolicy {
-    fun prelude(scheduled: Boolean, guest: Boolean, child: AgentKind?): String {
+    fun prelude(authority: TurnAuthority, child: AgentKind?): String {
         val role = when {
-            scheduled || guest -> "restricted"
+            authority == TurnAuthority.Resumption -> "resumption"
+            !authority.coordinator && authority != TurnAuthority.Child -> "restricted"
             child == AgentKind.DIRECT -> "direct"
             child == AgentKind.SWARM -> "worker"
             else -> "coordinator"
@@ -13,9 +14,9 @@ internal object AgentPolicy {
         return "const _agentRole = '$role';\n"
     }
 
-    fun requireInteractive(scheduled: Boolean, guest: Boolean) {
-        check(!scheduled && !guest) {
-            "agents.*, swarm.* and board.* require an interactive chat. Use llm.ask or llm.askAll for independent model work."
+    fun requireAgentAccess(authority: TurnAuthority) {
+        check(authority.coordinator || authority == TurnAuthority.Child) {
+            "agents.*, swarm.* and board.* require a coordinator or authorized child. Use llm.ask or llm.askAll for independent model work."
         }
     }
 

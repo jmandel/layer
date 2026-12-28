@@ -24,7 +24,6 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -32,7 +31,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /** Serialize changes to the private schedule and its OS wakeups. Never hold this lock while running work. */
-internal class JobAlarms(private val app: Context) : LiveNotifications {
+internal class JobAlarms(private val app: Context) {
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     val list = MutableStateFlow(JobList())
 
@@ -47,11 +46,7 @@ internal class JobAlarms(private val app: Context) : LiveNotifications {
 
     @Synchronized
     fun closeTrigger(t: Occurrence, state: TriggerState) {
-        val waits = db.closeTrigger(t, state, clock())
-        waits.forEach {
-            stop(it.id)
-            runCatching { disarm(it) }.onFailure(::failed)
-        }
+        db.closeTrigger(t, state, clock())
         claims.values.filter { it.lease?.id == t.id }.forEach { stops[it.id]?.cancel() }
         refresh()
     }
@@ -78,6 +73,8 @@ internal class JobAlarms(private val app: Context) : LiveNotifications {
     fun inspectJson(): String {
         val snap = db.snapshot()
         return JSONObject()
+            .put("watches", JSONArray((if (app is HelmApp) app.agent.watchViews.value.values.flatten()
+                else watchStore.list().filter { it.visible }.map { it.view() }).map { it.json().put("chat", it.chatId) }))
             .put("plans", JSONArray(snap.plans.map { p ->
                 JSONObject()
                     .put("id", p.id)
@@ -179,12 +176,10 @@ internal class JobAlarms(private val app: Context) : LiveNotifications {
     private val stops = ConcurrentHashMap<String, Job>()
     val bindings = Bindings(File(app.noBackupFilesDir, "bindings"))
     private val claims = ConcurrentHashMap<String, Claim>()
-    private val probes = ConcurrentHashMap<String, Job>()
     private val alarms = app.getSystemService(AlarmManager::class.java)
     private val intervals = app.getSystemService(JobScheduler::class.java)
     private val db by lazy {
         JobStore(File(app.noBackupFilesDir, "scheduled.db")).also { store ->
-            store.sweepWatches()
             val snapshot = store.snapshot()
             bindings.sweep((snapshot.plans + snapshot.pending.map { it.plan }).flatMap { it.spec.bindings })
             if (app is HelmApp)
@@ -214,22 +209,38 @@ internal class JobAlarms(private val app: Context) : LiveNotifications {
     private val consumer by lazy { NotificationConsumer(notifications, db, ::stop) }
     val checked = MutableStateFlow(0L)
 
+    val watchStore get() = db.watches
+    @Synchronized fun watchEpoch(pkg: String) = consumer.watchEpoch(pkg)
+    @Synchronized fun verifyWatch(row: WatchRecord) = consumer.verifyWatch(row)
+    @Synchronized fun refreshWatches(strict: Boolean = false) = refresh(strict)
+    @Synchronized fun requestDispatch() = wake(clock().now)
+
+    fun requireExact() = check(alarms.canScheduleExactAlarms()) { "Allow Alarms & reminders for Helm" }
+
     @Synchronized
-    override fun subscribeLive(token: String, filter: NotificationFilter, expires: Long, deliver: (JSONObject?) -> Unit) {
-        try {
-            consumer.subscribe(token, filter, expires, deliver)
-        } catch (e: Exception) {
-            runCatching { consumer.sync() }.onFailure(::retryRegistration)
-            throw e
+    fun watchAlarm(id: String, revision: Long, due: Long) {
+        val r = watchStore.get(id) ?: return
+        if (r.active && r.spec.on is WatchTrigger.Timer && r.revision == revision && r.nextDue == due) wake(due)
+    }
+
+    private val timers = mutableSetOf<String>()
+    private fun reconcileTimers() {
+        val desired = watchStore.list().filter { it.active && it.spec.on is WatchTrigger.Timer && it.nextDue != null }
+            .associateBy { "helm-watch://${it.id}/${it.revision}/${it.nextDue}" }
+        for (uri in timers - desired.keys) {
+            intent(Uri.parse(uri), false)?.let { alarms.cancel(it); it.cancel() }
+            timers.remove(uri)
+        }
+        for ((uri, r) in desired) {
+            if (uri in timers || requireNotNull(r.nextDue) <= clock().now) continue
+            requireExact()
+            alarms.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, requireNotNull(r.nextDue),
+                requireNotNull(intent(Uri.parse(uri), true)))
+            timers += uri
         }
     }
 
-    @Synchronized
-    override fun unsubscribeLive(token: String) {
-        runCatching { consumer.unsubscribe(token) }.onFailure(::retryRegistration)
-    }
-
-    override suspend fun recent(args: JSONObject): String {
+    suspend fun recent(args: JSONObject): String {
         val pkg = resolve(args.getString("app"))
         val rawLimit = args.opt("limit")
         val limit = (rawLimit as? Number)?.toDouble()?.takeIf { it.isFinite() && it == it.toInt().toDouble() }?.toInt()
@@ -245,14 +256,6 @@ internal class JobAlarms(private val app: Context) : LiveNotifications {
         arm(p, true)
         if (p.notification != null || db.get(p.id)?.notification != null) consumer.sync(p)
     }
-
-    private fun replaceWait(source: String, spec: JobSpec, now: ClockReading, request: Proposal?, parent: Execution?, epoch: Long?) =
-        try {
-            db.replaceWait(source, spec, now, request, parent, epoch, ::install)
-        } catch (e: Exception) {
-            refresh()
-            throw e
-        }
 
     private suspend fun drain() {
         DrainHints.consume()
@@ -270,7 +273,6 @@ internal class JobAlarms(private val app: Context) : LiveNotifications {
                 synchronized(this) {
                     val stopped = mutableListOf<String>()
                     val page = db.receive(result.getJSONArray("events"), stopped)
-                    consumer.deliver(result.getJSONArray("events"))
                     stopped.forEach(::stop)
                     refresh(strict = true)
                     page
@@ -279,7 +281,7 @@ internal class JobAlarms(private val app: Context) : LiveNotifications {
         } while (result.optBoolean("more") || DrainHints.consume())
     }
 
-    private fun clock() =
+    fun clock() =
         ClockReading(
             System.currentTimeMillis(),
             ZoneId.systemDefault(),
@@ -310,7 +312,6 @@ internal class JobAlarms(private val app: Context) : LiveNotifications {
     private fun arm(p: Plan, requireAccess: Boolean = false) {
         if (!p.wakeable) return
         if (p.spec.time == null && p.timeoutAt == null) {
-            if (p.spec.everySeconds != null) wake(p.next)
             return
         }
         val interval = p.spec.time as? Schedule.Interval
@@ -357,14 +358,12 @@ internal class JobAlarms(private val app: Context) : LiveNotifications {
         access.value = alarms.canScheduleExactAlarms()
         val now = clock()
         installedPhases.clear()
+        timers.clear()
+        watchStore.adjust(now)
+        watchStore.expire()
         for (old in db.plans().filter { it.wakeable }) {
             runCatching {
                     val p = db.adjust(old.id, now) ?: return@runCatching
-                    if (p.parentRun != null) return@runCatching
-                    if (now.now >= p.deadline && db.expire(p, now.now)) {
-                        disarm(p)
-                        return@runCatching
-                    }
                     if (p != old && !p.spec.phased) disarm(old)
                     if (p.alarmDue != null && now.now - p.next >= p.spec.lateMs &&
                         (!p.spec.phased || !db.hasBatch(p))) {
@@ -383,32 +382,22 @@ internal class JobAlarms(private val app: Context) : LiveNotifications {
         }
     }
 
-    /** A check-in may already have fired and be waiting for the owner's turn to end. */
     @Synchronized
     fun chatDeleted(source: String) {
-        val (linked, wait, routines) = db.forget(source)
-        wait?.let {
-            db.sweepWatches()
-            runCatching { disarm(it) }.onFailure(::failed)
-        }
+        val (linked, routines) = db.forget(source)
         routines.forEach { r ->
             stop(r.id)
             runCatching { disarm(r) }.onFailure(::failed)
         }
         for ((_, task) in claims) {
             if (task.lease?.id in linked) stops[task.id]?.cancel()
-            if (task.plan.source == source && task.plan.spec.waitHop > 0) stop(task.plan.id)
         }
         refresh()
     }
 
     @Synchronized
     fun purgeChat(source: String) {
-        val (linked, wait, routines) = db.purgeChat(source)
-        wait?.let {
-            db.sweepWatches()
-            runCatching { disarm(it) }.onFailure(::failed)
-        }
+        val (linked, routines) = db.purgeChat(source)
         routines.forEach { r ->
             stop(r.id)
             runCatching { disarm(r) }.onFailure(::failed)
@@ -427,27 +416,11 @@ internal class JobAlarms(private val app: Context) : LiveNotifications {
         }
         for ((_, task) in claims) {
             if (task.lease?.id in linked) stops[task.id]?.cancel()
-            if (task.plan.source == source && task.plan.spec.waitHop > 0) stop(task.plan.id)
         }
         refresh()
     }
 
-    @Synchronized
-    fun cancelWait(source: String, expected: String? = null): Boolean {
-        val old =
-            db.cancelWait(source, expected)
-                ?: run {
-                    refresh()
-                    return false
-                }
-        stop(old.id)
-        db.sweepWatches()
-        runCatching { disarm(old) }.onFailure(::failed)
-        refresh()
-        return true
-    }
-
-    override fun resolve(name: String): String {
+    fun resolve(name: String): String {
         if (name.matches(Regex("""[a-zA-Z]\w*(\.[a-zA-Z]\w*)+"""))) return name
         return Apps.find(app, "")
             .filter { it.substringBeforeLast(" = ").equals(name, true) }
@@ -463,62 +436,17 @@ internal class JobAlarms(private val app: Context) : LiveNotifications {
         args: JSONObject,
         off: Set<Tools.Group>,
         model: ModelChoice,
-        scheduled: JobSpec?,
-        guest: Boolean,
-        execution: Execution? = null,
+        authority: TurnAuthority,
     ): String {
-        checkScheduling(action, scheduled, guest)
+        checkScheduling(action, authority)
         if (args.has("action")) {
             check(args.text("action") == action)
             when (action) {
                 "add" -> args.only("action", "spec")
-                "list",
-                "cancelWait" -> args.only("action")
-                "wait",
-                "watch",
-                "waitForNotification",
+                "list" -> args.only("action")
                 "workspace" -> Unit
                 else -> args.only("action", "id")
             }
-        }
-        if (execution != null && action !in setOf("list", "get")) check(db.fence(source) == execution.fence)
-        if (action == "cancelWait") return JSONObject().put("cancelled", cancelWait(source)).toString()
-        if (action in setOf("wait", "watch", "waitForNotification")) {
-            val now = clock()
-            val spec = JobSpec.wait(source, args, model, off, (scheduled?.waitHop ?: 0) + 1, now.now, scheduled, action, ::resolve)
-            if (scheduled == null && spec.kind != JobKind.TIMER) {
-                val proposed = db.proposeWait(source, spec.waitAction, spec, now)
-                val needsNotificationAccess = spec.trigger is Trigger.Notification &&
-                    runCatching { consumer.checkAccess(proposed.plan.copy(epoch = null)) }.isFailure
-                if (needsNotificationAccess) return pending(proposed)
-                approve(proposed)
-                val armed = db.get(proposed.plan.id) ?: proposed.plan
-                RunService.scheduled(app, armed, spec.waitAction)
-                return JSONObject()
-                    .put("id", armed.id)
-                    .put("state", "Waiting")
-                    .put("recurring", false)
-                    .put("next", armed.next.takeIf { it > 0 }?.let(::localTime))
-                    .put("until", spec.until)
-                    .put("hop", spec.waitHop)
-                    .put("maxHops", MAX_WAIT_HOPS)
-                    .toString()
-            }
-            val epoch = if (spec.trigger is Trigger.Notification) requireNotNull(db.get(requireNotNull(execution).jobId)?.epoch) else null
-            val (old, next) = replaceWait(source, spec, now, null, execution, epoch)
-            old?.let {
-                stop(it.id)
-                disarm(it)
-            }
-            refresh()
-            return JSONObject()
-                .put("id", next.id)
-                .put("state", "Waiting")
-                .put("next", next.next.takeIf { it > 0 }?.let(::localTime))
-                .put("until", spec.until)
-                .put("hop", spec.waitHop)
-                .put("maxHops", MAX_WAIT_HOPS)
-                .toString()
         }
         val raw = args.optJSONObject("spec")?.let { JSONObject(it.toString()) }
         val id = (raw ?: args).optString("id").ifBlank { null }
@@ -529,10 +457,10 @@ internal class JobAlarms(private val app: Context) : LiveNotifications {
                 obj.put("model", JSONObject().put("label", m.label).put("accountId", m.accountId).put("modelId", m.modelId))
             }
         }
-        val allRoutines = scheduled == null && Tools.Group.MEMORY !in off
-        val existing = id?.let { db.get(it)?.takeIf { p -> p.spec.waitHop == 0 && (allRoutines || p.source == source) } }
+        val allRoutines = authority.manageAutomation && Tools.Group.MEMORY !in off
+        val existing = id?.let { db.get(it)?.takeIf { p -> (allRoutines || p.source == source) } }
         val pendingExisting = if (existing == null && id != null) {
-            db.pendingProposal(id)?.takeIf { prop -> prop.action == "add" && prop.plan.spec.waitHop == 0 && (allRoutines || prop.plan.source == source) }
+            db.pendingProposal(id)?.takeIf { prop -> prop.action == "add" && (allRoutines || prop.plan.source == source) }
         } else null
         raw?.let {
             require(it.toString().length <= 200000) { "Oversized job" }
@@ -580,10 +508,10 @@ internal class JobAlarms(private val app: Context) : LiveNotifications {
                 .put("threadMode", prop.plan.spec.threadMode?.name)
                 .put("next", null)
         if (action == "list") {
-            val plans = db.plans().filter { it.spec.waitHop == 0 && (allRoutines || it.source == source) }
+            val plans = db.plans().filter { (allRoutines || it.source == source) }
             val planIds = plans.mapTo(mutableSetOf()) { it.id }
             val pendingAdds = db.pendingProposals().filter {
-                it.action == "add" && it.plan.spec.waitHop == 0 && it.plan.id !in planIds && (allRoutines || it.plan.source == source)
+                it.action == "add" && it.plan.id !in planIds && (allRoutines || it.plan.source == source)
             }
             return JSONArray(plans.map(::summary) + pendingAdds.map(::summaryPending)).toString()
         }
@@ -605,9 +533,9 @@ internal class JobAlarms(private val app: Context) : LiveNotifications {
                 .toString()
         }
         if (action == "workspace") {
-            check(scheduled == null) { "Only an interactive chat may access another routine's workspace via schedule.workspace()" }
+            check(authority.manageAutomation) { "Only an interactive chat may access another routine's workspace via schedule.workspace()" }
             val p =
-                db.get(requireNotNull(id))?.takeIf { it.spec.waitHop == 0 && (allRoutines || it.source == source) } ?: error("No such job")
+                db.get(requireNotNull(id))?.takeIf { (allRoutines || it.source == source) } ?: error("No such job")
             require(p.spec.recurring) { "Routine workspaces are only available for recurring routines" }
             val op = args.text("op")
             if (op.startsWith("scratch") && app is HelmApp) {
@@ -713,23 +641,14 @@ internal class JobAlarms(private val app: Context) : LiveNotifications {
             if (original.plan.spec.phased && original.action in setOf("add", "resume")) {
                 val epochs = original.plan.packages.associateWith { consumer.checkAccess(it) }
                 original.copy(plan = original.plan.copy(phaseEpochs = epochs))
-            } else if (original.plan.notification != null && original.action in setOf("add", "resume", "waitForNotification")) {
+            } else if (original.plan.notification != null && original.action in setOf("add", "resume")) {
                 val epoch = consumer.checkAccess(original.plan.copy(epoch = null))
                 original.copy(plan = original.plan.copy(epoch = epoch))
             } else original
         val spec = request.plan.spec
-        if (request.action in setOf("watch", "waitForNotification", "add", "resume")) {
+        if (request.action in setOf("add", "resume")) {
 
             spec.bindings.forEach(bindings::file)
-        }
-        if (request.action in setOf("watch", "waitForNotification")) {
-            val (prior, _) = replaceWait(request.plan.source, spec, clock(), request, null, request.plan.epoch)
-            prior?.let {
-                stop(it.id)
-                disarm(it)
-            }
-            refresh()
-            return
         }
         val old = db.get(request.plan.id)
         if (request.action == "runNow" && old?.spec?.phased == true) check(old.wakeable)
@@ -737,7 +656,6 @@ internal class JobAlarms(private val app: Context) : LiveNotifications {
             check(old.epoch != null) { "Review access" }
             consumer.verify(old)
         }
-        if (request.action == "runNow" && spec.waitHop > 0) check(spec.kind == JobKind.TIMER)
         if (request.action in setOf("add", "resume", "runNow") && spec.threadMode == ConversationMode.THIS_CHAT && app is HelmApp) {
             check(app.agent.chat(request.plan.source) != null) { "Linked chat is no longer available" }
         }
@@ -858,15 +776,13 @@ internal class JobAlarms(private val app: Context) : LiveNotifications {
     }
 
     fun stop(job: String) {
-        synchronized(this) { deferred.remove(job)?.cancel() }
-        probes[job]?.cancel()
         claims.values.filter { it.plan.id == job }.forEach { stops[it.id]?.cancel() }
     }
 
     @Synchronized
     fun pauseAll(): List<Plan> {
         val paused = db.pauseAll()
-        claims.values.filter { it.plan.spec.waitHop == 0 }.forEach { stop(it.plan.id) }
+        claims.values.forEach { stop(it.plan.id) }
         if (paused.isNotEmpty()) offer(Undo("Routines paused", paused, false))
         paused.forEach(::disarm)
         refresh()
@@ -884,17 +800,15 @@ internal class JobAlarms(private val app: Context) : LiveNotifications {
 
     @Synchronized
     fun admit(run: Execution, chat: String) {
-        if (run.spec.kind == JobKind.TIMER) check(alarms.canScheduleExactAlarms()) { "Alarm access revoked" }
         db.admit(run, chat)
         refresh()
     }
 
-    fun watchScratch(chain: String, args: JSONObject) = db.watchScratch(chain, args)
 
     @Synchronized
     fun routineForInteractive(source: String, id: String, off: Set<Tools.Group>): Plan {
         val allRoutines = Tools.Group.MEMORY !in off
-        return db.get(id)?.takeIf { it.spec.waitHop == 0 && (allRoutines || it.source == source) }
+        return db.get(id)?.takeIf { (allRoutines || it.source == source) }
             ?: error("No such job")
     }
 
@@ -1010,8 +924,6 @@ internal class JobAlarms(private val app: Context) : LiveNotifications {
                     task.slot,
                     task.input,
                     target,
-                    task.fence,
-                    if (task.slot == WAIT_TIMEOUT) Long.MAX_VALUE else p.deadline,
                     background = task.id !in foreground.value,
                     lease = task.lease,
                     reply = task.reply, activePhase = p.activePhase, armGeneration = p.armGeneration, triggerInput = task.triggerInput)
@@ -1056,7 +968,6 @@ internal class JobAlarms(private val app: Context) : LiveNotifications {
         try {
             claims.remove(task.id)
             stops.remove(task.id)
-            val successor = db.plans().firstOrNull { it.parentRun == task.id }
             val (p, recorded) =
                 db.complete(task.id, result, clock())
                     ?: run {
@@ -1065,9 +976,6 @@ internal class JobAlarms(private val app: Context) : LiveNotifications {
                         refresh()
                         return
                     }
-            if (successor != null)
-                runCatching { if (recorded.kind == ResultKind.Success) arm(successor.copy(parentRun = null)) else disarm(successor) }
-                    .onFailure(::failed)
             if (!p.active) runCatching { disarm(task.plan) }.onFailure(::failed)
             refresh()
             RunService.report(app, p, recorded)
@@ -1076,26 +984,13 @@ internal class JobAlarms(private val app: Context) : LiveNotifications {
         }
     }
 
-    private val deferred = mutableMapOf<String, Job>()
-
-    @Synchronized
-    private fun deferUntilIdle(p: Plan) {
-        if (p.id in deferred) return
-        deferred[p.id] =
-            scope.launch {
-                app.agent.runs.first { p.source !in it }
-                synchronized(this@JobAlarms) {
-                    deferred.remove(p.id)
-                    refresh()
-                }
-            }
-    }
-
     private var waking = Long.MAX_VALUE
     private var nextId = -102
-    private var dispatching = false
+    private val dispatching = mutableSetOf<Int>()
 
     private fun wake(at: Long) {
+        // Do not replace either running JobService. Completion refreshes all deadlines.
+        if (nextId in dispatching) return
         if (at >= waking && intervals.getPendingJob(nextId) != null) return
         val info =
             JobInfo.Builder(nextId, ComponentName(app, DispatchService::class.java))
@@ -1140,18 +1035,11 @@ internal class JobAlarms(private val app: Context) : LiveNotifications {
         val registration = runCatching { consumer.sync() }.onFailure(::retryRegistration)
         runCatching { reconcilePhases() }.onFailure(::retryRegistration)
         list.value = db.snapshot()
-        val at =
-            list.value.plans
-                .filter { it.pendingWake }
-                .minOfOrNull {
-                    if ((it.spec.everySeconds != null || it.state == JobState.Ready) &&
-                        it.parentRun == null &&
-                        !probes.containsKey(it.id) &&
-                        it.id !in deferred &&
-                        it.state != JobState.Admitting)
-                        minOf(it.next, it.deadline)
-                    else it.deadline
-                }
+        runCatching { reconcileTimers() }.onFailure {
+            if (strict) throw it
+            retryRegistration(it)
+        }
+        val at = watchStore.nextDue()
         val earliest = listOfNotNull(at, db.nextBatch()?.second, retryAt).minOrNull()
         if (earliest != null)
             try {
@@ -1164,14 +1052,14 @@ internal class JobAlarms(private val app: Context) : LiveNotifications {
     }
 
     suspend fun dispatch(id: Int) {
-        if (id == DRAIN) return drain()
+        if (id == DRAIN) {
+            drain()
+            requestDispatch()
+            return
+        }
         synchronized(this) {
-            if (dispatching) {
-                waking = Long.MAX_VALUE
-                return
-            }
-            dispatching = true
             waking = Long.MAX_VALUE
+            dispatching.add(id)
             nextId = if (id == -102) -103 else -102
         }
         try {
@@ -1182,79 +1070,28 @@ internal class JobAlarms(private val app: Context) : LiveNotifications {
                     if (retryAt == null) retryDelay = 15000L else wake(retryAt!!)
                 }
             }
-            while (true) {
-                currentCoroutineContext().ensureActive()
-                val now = clock()
-                val p =
-                    synchronized(this) {
+            kotlinx.coroutines.coroutineScope {
+                if (app is HelmApp) {
+                    app.agent.awaitRecovered()
+                    launch { app.agent.watches.resumeChildren() }
+                    launch { app.agent.watches.dispatch() }
+                }
+                while (true) {
+                    currentCoroutineContext().ensureActive()
+                    val now = clock()
+                    val task = synchronized(this) {
                         val batch = db.nextBatch()?.takeIf { it.second <= now.now }
-                        batch?.let { db.get(it.first) }
-                            ?: db.plans().firstOrNull {
-                                it.pendingWake &&
-                                    (now.now >= it.deadline ||
-                                        it.parentRun == null &&
-                                            (it.spec.everySeconds != null || it.state == JobState.Ready) &&
-                                            it.id !in deferred &&
-                                            it.state in setOf(JobState.Active, JobState.Ready) &&
-                                            it.next <= now.now)
-                            }
+                        val p = batch?.let { db.get(it.first) } ?: return@synchronized null
+                        consumer.verify(p)
+                        claim(p, now)?.also(::register)
                     } ?: break
-                if (p.timeoutDue(now.now)) {
-                    synchronized(this) { claim(p, now)?.also(::register) }?.let { execute(it) }
-                    continue
-                }
-                if (now.now >= p.deadline) {
-                    synchronized(this) {
-                        if (db.expire(p, now.now)) {
-                            stop(p.id)
-                            disarm(p)
-                        }
-                    }
-                    continue
-                }
-                if (p.notification != null) {
-                    synchronized(this) { consumer.verify(p) }
-                    if (p.spec.waitHop == 0) {
-                        synchronized(this) { claim(p, now)?.also(::register) }?.let { execute(it) }
-                        continue
-                    }
-                }
-                if (p.state == JobState.Ready) {
-                    if (app.agent.runs.value.containsKey(p.source)) {
-                        deferUntilIdle(p)
-                        continue
-                    }
-                    val task = synchronized(this) { claim(p, now)?.also(::register) } ?: break
                     execute(task)
-                    continue
-                }
-                kotlinx.coroutines.supervisorScope {
-                    val job =
-                        launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
-                            try {
-                                if (p.spec.url != null) {
-                                    val chat = requireNotNull(app.agent.chat(p.source))
-                                    check(Tools.Group.WEB !in chat.off)
-                                }
-                                val result = WatchProbe.check(app, p.spec, now.now, db.scratchInput(p))
-                                db.tick(p, result, clock().now)
-                            } catch (e: CancellationException) {
-                                throw e
-                            } catch (_: Exception) {
-                                db.tick(p, null, clock().now)
-                            }
-                        }
-                    synchronized(this@JobAlarms) { if (db.get(p.id) == p) probes[p.id] = job else job.cancel() }
-                    try {
-                        job.join()
-                    } finally {
-                        probes.remove(p.id)
-                    }
                 }
             }
         } finally {
             synchronized(this) {
-                dispatching = false
+                dispatching.remove(id)
+                if (nextId in dispatching) nextId = id
                 refresh()
             }
         }

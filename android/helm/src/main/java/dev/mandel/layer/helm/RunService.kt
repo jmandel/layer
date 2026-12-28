@@ -97,7 +97,7 @@ class RunService : Service() {
                 while (true) {
                     manager(this@RunService).notify(ID, working())
                     val boards = combine(agent.activeGroups, usage, agent.list) { _, _, _ -> Unit }
-                    combine(agent.runs, jobs.foreground, resuming, agent.liveWatches, boards) { _, _, _, _, _ ->
+                    combine(agent.runs, jobs.foreground, resuming, agent.watches.foreground, boards) { _, _, _, _, _ ->
                         idle() || shown != text()
                     }.first { it }
                     delay(if (idle()) 400 else 700)
@@ -114,7 +114,7 @@ class RunService : Service() {
         return START_NOT_STICKY
     }
 
-    private fun idle() = !resuming.value && jobs.foreground.value.isEmpty() && agent.runs.value.isEmpty() && agent.liveWatches.value.isEmpty()
+    private fun idle() = !resuming.value && jobs.foreground.value.isEmpty() && agent.runs.value.isEmpty() && (agent.watches.foreground.value == null)
 
     override fun onDestroy() {
         if (running) agent.watches.serviceEnded()
@@ -140,7 +140,7 @@ class RunService : Service() {
         for ((root, group) in agent.activeGroups.value) {
             append(root).append(groupTitle(root)).append(groupStatus(root, group))
         }
-        append(agent.liveWatches.value.values.map { it.token to it.state })
+        append(agent.watches.foreground.value?.id)
     }
 
     private fun ordinaryRuns() = agent.runs.value.values.filter {
@@ -193,10 +193,10 @@ class RunService : Service() {
         shown = text()
         val groups = agent.activeGroups.value
         val runs = ordinaryRuns()
-        val primaryBoard = if (runs.isEmpty() && jobs.foreground.value.isEmpty() && agent.liveWatches.value.isEmpty())
+        val primaryBoard = if (runs.isEmpty() && jobs.foreground.value.isEmpty() && (agent.watches.foreground.value == null))
             groups.keys.firstOrNull() else null
         val transfers = agent.runs.value.values.filter { it.transfer != null && agent.open.value[it.chatId]?.agent == null }
-        val primary = runs.singleOrNull()?.takeIf { agent.liveWatches.value.isEmpty() && jobs.foreground.value.isEmpty() && it.transfer != null }
+        val primary = runs.singleOrNull()?.takeIf { (agent.watches.foreground.value == null) && jobs.foreground.value.isEmpty() && it.transfer != null }
         val extra = transfers.filter { it != primary }.associateBy { it.chatId }
         val boards = groups.filterKeys { it != primaryBoard }.mapKeys { "board/${it.key}" }
         val tags = extra.keys + boards.keys
@@ -237,21 +237,22 @@ class RunService : Service() {
             )
             b.addAction(Notification.Action.Builder(null, "Stop answer", stop).build())
         }
-        agent.liveWatches.value.values.firstOrNull()?.let { w ->
-            val ready = w.state == WatchState.Ready
+        agent.watches.foreground.value?.let { w ->
+            val ready = w.pending > 0
+            val summary = w.on.everySeconds?.let { "${w.purpose} · every ${it}s" } ?: w.app
             if (tasks.isEmpty()) {
                 b.setContentTitle(when {
                     ready -> "Watch update ready"
-                    runs.isEmpty() -> "Watching ${w.summary}"
+                    runs.isEmpty() -> "Watching $summary"
                     else -> "Answering your question"
                 }).setContentText(when {
                     ready -> "Will continue after this answer"
                     runs.isEmpty() -> w.purpose
-                    else -> "Also watching ${w.summary}"
+                    else -> "Also watching $summary"
                 }).setContentIntent(open(this, w.chatId))
             }
             val stop = PendingIntent.getService(this, 0, Intent(this, RunService::class.java)
-                .setAction(STOP_WATCH).setIdentifier(w.token).putExtra(CHAT, w.chatId).putExtra(WATCH_TOKEN, w.token),
+                .setAction(STOP_WATCH).setIdentifier(w.id).putExtra(CHAT, w.chatId).putExtra(WATCH_TOKEN, w.id),
                 PendingIntent.FLAG_IMMUTABLE)
             b.addAction(Notification.Action.Builder(null, "Stop watching", stop).build())
         }
@@ -297,13 +298,12 @@ class RunService : Service() {
             val cadence = formatCadence(p.spec, is24Hour = is24Hour)
             val title = when (action) {
                 "add", "resume" -> "Routine scheduled"
-                "watch", "waitForNotification" -> "Wait started"
                 "pause" -> "Routine paused"
                 "remove" -> "Routine deleted"
                 "runNow" -> "Routine running"
                 else -> return
             }
-            val nextPart = if (p.active && p.next > 0 && action in setOf("add", "resume", "watch")) {
+            val nextPart = if (p.active && p.next > 0 && action in setOf("add", "resume")) {
                 val prefix = if (p.spec.time is Schedule.Interval) "Next ~" else "Next "
                 " · $prefix${formatHumanTime(p.next, is24Hour = is24Hour)}"
             } else ""

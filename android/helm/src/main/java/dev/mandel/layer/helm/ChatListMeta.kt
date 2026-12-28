@@ -118,6 +118,7 @@ internal fun chatStatusCue(
     now: Long,
     zone: ZoneId = ZoneId.systemDefault(),
     is24Hour: Boolean = false,
+    watches: List<WatchView> = emptyList(),
 ): ChatStatusCue? {
     val plansById = jobList.plans.associateBy { it.id }
     val hasAttentionTrigger =
@@ -131,22 +132,14 @@ internal fun chatStatusCue(
         // When summary already starts with "Question · ", Ui accents that prefix so we avoid double emphasis.
         return if (head.summary.startsWith("Question · ")) null else ChatStatusCue("Needs you", urgent = true)
     }
-    val wait =
-        jobList.plans
-            .filter { it.source == head.id && it.spec.waitHop > 0 && it.active && it.deadline > now && it.state != JobState.Finished }
-            .minByOrNull { if (it.next > 0) it.next else it.deadline }
-    if (wait != null) {
-        val label =
-            if (wait.next > now && wait.spec.time != null) {
-                "Waiting · ${formatHumanTime(wait.next, now, zone, is24Hour)}"
-            } else {
-                "Waiting"
-            }
-        return ChatStatusCue(label, urgent = false)
+    val watching = watches.filter { it.chatId == head.id }
+    if (watching.isNotEmpty()) {
+        val segment = activitySegments(watching, GroupSummary(), now, is24Hour, zone).single()
+        return ChatStatusCue(segment.full, urgent = segment.ready)
     }
     val attached =
         jobList.plans.filter {
-            it.active && it.spec.kind == JobKind.ROUTINE && it.spec.chatId == head.id
+            it.active && it.spec.chatId == head.id
         }
     if (attached.isNotEmpty()) {
         return ChatStatusCue(shortRoutineCadence(attached, is24Hour), urgent = false)

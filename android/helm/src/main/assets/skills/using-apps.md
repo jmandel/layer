@@ -9,7 +9,7 @@ Working through an app's screens when it isn't going smoothly: links that don't 
 ## Waiting for a screen to change
 
 Use `ui.wait(x, seconds)` for a control needed later in this program.
-For minutes of monitoring, `live.watch` keeps the hidden screen open while the owner chats. Read `guide("live-watches")`.
+For minutes of monitoring, `watch` keeps the hidden screen open while the owner chats. Read `guide("watches")`.
 
 ```js
 print(ui.snapshot().lines);
@@ -18,11 +18,11 @@ print(ui.snapshot().lines);
 Choose a line specific to completion, then end the program after arming.
 
 ```js
-print(live.watch({purpose:"Wait for completion", on:{screen:true},
-  code:'return ui.snapshot().lines.includes("Complete") ? {status:"Complete"} : false'}));
+print(watch({purpose:"Wait for completion", on:{screen:true},
+  check:'return ui.snapshot().lines.includes("Complete") ? {status:"Complete"} : false'}));
 ```
 
-On wake, check liveWake and verify the screen. A timeout leaves success unconfirmed.
+On wake, check watchWake and verify the screen. A timeout leaves success unconfirmed.
 For restart-safe work read `guide("scheduled-jobs")`.
 
 ## Working with controls

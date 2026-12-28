@@ -109,7 +109,7 @@ internal class ScratchStore(file: File) : AutoCloseable {
 
     companion object {
         fun allowed(id: String, job: JobSpec?, guest: Boolean, script: Boolean) =
-            !guest && (job?.kind == JobKind.ROUTINE || !script && (job == null || job.waitHop > 0 && job.chatId == id))
+            !guest && (job != null || !script)
 
         // JSONObject is lenient and coerces numbers. Keep the original encoding, including JSON null.
         fun valid(json: String) = runCatching {

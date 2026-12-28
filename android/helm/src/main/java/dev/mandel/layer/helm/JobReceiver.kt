@@ -45,6 +45,10 @@ class JobReceiver : BroadcastReceiver() {
                     val uri = requireNotNull(intent.data)
                     val id = requireNotNull(uri.authority)
                     val parts = uri.pathSegments
+                    if (uri.scheme == "helm-watch" && parts.size == 2) {
+                        alarms.watchAlarm(id, parts.first().toLong(), parts.last().toLong())
+                        return@launch
+                    }
                     require(uri.scheme == "helm-job" && parts.size in 2..3 && parts.all { it.matches(Regex("[0-9]+")) })
                     val rev = parts.first()
                     val due = parts.last()

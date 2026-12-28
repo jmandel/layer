@@ -19,8 +19,8 @@ class Store(private val db: ChatDb) {
     val problem = MutableStateFlow<String?>(null)
     /** The chat on screen. It stays open, as do those being worked in. Of the rest, only the last few do. */
     @Volatile var shown: String? = null
-    /** Keep a watched chat resident so wake admission never has to load it under Worker.lock. */
-    @Volatile internal var watched: String? = null
+    @Volatile internal var screenOwner: String? = null
+    internal val admitting = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     /** Told of a chat as it now is on disk. */
     var wrote: (Chat) -> Unit = {}
 
@@ -176,7 +176,7 @@ class Store(private val db: ChatDb) {
     private fun keep(id: String, c: Chat) {
         saved.remove(id)
         saved[id] = c
-        for ((k, old) in saved.entries.take(maxOf(0, saved.size - OPEN)).map { it.toPair() }) if (k != shown && k != watched && run(k) == null) {
+        for ((k, old) in saved.entries.take(maxOf(0, saved.size - OPEN)).map { it.toPair() }) if (k != shown && k != screenOwner && k !in admitting && run(k) == null) {
             open.update { m -> if (m[k] === old) m - k else m }
             if (k !in open.value) saved.remove(k)
         }

@@ -31,11 +31,7 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -88,12 +84,6 @@ private fun Detail(text: String) {
     Text(text, style = MaterialTheme.typography.bodyMedium.tabular, color = MaterialTheme.colorScheme.onSurfaceVariant)
 }
 
-private val JobState.label: String
-    get() = when (this) {
-        JobState.Admitting -> "Starting"
-        else -> name
-    }
-
 @Composable
 private fun Definition(
     spec: JobSpec,
@@ -116,7 +106,7 @@ private fun Definition(
         else -> ""
     }
     val headerParts = buildList {
-        if (state != null && state != JobState.Active) add(state.label)
+        if (state != null && state != JobState.Active) add(state.name)
         add(cadence)
         if (timing.isNotBlank()) add(timing)
     }
@@ -143,7 +133,6 @@ private fun Definition(
         val prefix = if (spec.time is Schedule.Interval) "Next · ~" else "Next · "
         Text(prefix + formatHumanTime(it, now, is24Hour = is24Hour), style = MaterialTheme.typography.titleMedium.tabular)
     }
-    if (spec.waitHop > 0) Detail("Check-in ${spec.waitHop} of $MAX_WAIT_HOPS")
     val modelLabel = spec.model.label.ifBlank { spec.model.modelId ?: "Auto" }
     val modelLine = when {
         spec.triage -> "Script + $modelLabel"
@@ -172,8 +161,6 @@ private fun Definition(
             Detail(threadText)
         }
     }
-    spec.url?.let { Detail(it) }
-    spec.until?.let { Detail("Expires " + formatHumanTime(it, now, is24Hour = is24Hour)) }
     val pins = ctx.jobs.bindings
     spec.bindings.forEach { binding ->
         Detail("Pinned ${binding.type} · ${binding.name} · ${requestSize(binding.size.toInt())}")
@@ -189,7 +176,7 @@ private fun Definition(
         }
     }
     (spec.trigger as? Trigger.Notification)?.filter?.let { filter ->
-        Detail(if (spec.waitHop > 0) "First matching notification" else "Matching notifications · grouped for 15 seconds")
+        Detail("Matching notifications · grouped for 15 seconds")
         Detail(
             buildList {
                     add("App ${filter.packageName}")
@@ -210,60 +197,8 @@ private fun Definition(
         onToggle = { expanded = !expanded },
     )
     if (expanded) {
-        spec.check?.let { CodeBox(it) }
         spec.code?.let { SelectionContainer { CodeBox(it) } }
         spec.prompt?.let { SelectionContainer { Text(it) } }
-    }
-}
-
-@Composable
-private fun WaitControls(plan: Plan, access: Boolean) {
-    val jobs = LocalContext.current.jobs
-    if (plan.requiresExactAlarm && !access) AlarmAccess()
-    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        if (plan.requiresExactAlarm && plan.active)
-            FilledTonalButton({ jobs.change { jobs.approve(Proposal("", "runNow", plan)) } }) { Text("Run now") }
-        OutlinedButton({ jobs.change { jobs.cancelWait(plan.source, plan.id) } }) { Text("Cancel wait") }
-    }
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-internal fun WaitsSheet(waits: List<Plan>, dismiss: () -> Unit, onOpenJob: (String) -> Unit) {
-    val ctx = LocalContext.current
-    val access by ctx.jobs.access.collectAsState()
-    val is24Hour = DateFormat.is24HourFormat(ctx)
-    ModalBottomSheet(dismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-        containerColor = MaterialTheme.colorScheme.surfaceContainerLow) {
-        LazyColumn(Modifier.fillMaxWidth().navigationBarsPadding(),
-            contentPadding = PaddingValues(horizontal = 24.dp, vertical = 12.dp)) {
-            item {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("Scheduled waits", Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
-                    Text(waits.size.toString(), style = MaterialTheme.typography.titleMedium.tabular)
-                }
-            }
-            items(waits, key = { it.id }) { plan ->
-                if (plan.id != waits.first().id) HorizontalDivider()
-                WaitRow(plan, access, is24Hour) {
-                    dismiss()
-                    onOpenJob(plan.id)
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun WaitRow(plan: Plan, access: Boolean, is24Hour: Boolean, openJob: () -> Unit) {
-    Column(Modifier.padding(vertical = 12.dp)) {
-        Column(Modifier.fillMaxWidth().clickable(onClickLabel = "Open job", onClick = openJob).padding(vertical = 8.dp)) {
-            Text(waitLabel(plan, is24Hour = is24Hour), style = MaterialTheme.typography.titleMedium.tabular)
-            Detail("Check-in ${plan.spec.waitHop} of $MAX_WAIT_HOPS")
-            if (plan.conditionalWait && plan.deadline != Long.MAX_VALUE)
-                Detail("Expires at ${formatHumanTime(plan.deadline, is24Hour = is24Hour)}")
-        }
-        WaitControls(plan, access)
     }
 }
 
@@ -280,8 +215,6 @@ internal fun JobCard(request: Proposal, openChat: ((String) -> Unit)? = null) {
     val label =
         when (request.action) {
             "add" -> if (p.revision == 0) "Create routine" else "Update routine"
-            "watch",
-            "waitForNotification" -> "Start wait"
             "remove" -> "Delete routine"
             "runNow" -> "Run now"
             "resume" -> "Resume"
@@ -299,7 +232,6 @@ internal fun JobCard(request: Proposal, openChat: ((String) -> Unit)? = null) {
     HelmCard(Modifier.padding(vertical = 8.dp)) {
         Text(p.spec.name, style = MaterialTheme.typography.titleMedium)
         if (p.spec.phased) Detail("Phase · ${p.activePhase ?: p.spec.initialPhase}")
-        if (!request.expectedWait.isNullOrEmpty()) Detail("Replaces the current wait")
         Definition(
             p.spec,
             next,
@@ -311,7 +243,6 @@ internal fun JobCard(request: Proposal, openChat: ((String) -> Unit)? = null) {
         error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             if (busy) Detail("Applying…")
-            else if (p.spec.until?.let { it <= now } == true) Detail("Expired. Ask for a new wait.")
             else if (schedule && p.requiresExactAlarm && !access) AlarmAccess()
             else
                 AccessButton(p.takeUnless { request.action in setOf("remove", "pause") }) {
@@ -376,7 +307,7 @@ internal fun planStatus(
     if (p.state == JobState.Paused && p.failures >= 3) return "Paused after ${p.failures} failures"
     if (blocked && p.active && p.requiresExactAlarm) return "Grant alarm access"
     val cadence = formatCadence(p.spec, is24Hour = is24Hour)
-    if (!p.active) return "${p.state.label} · $cadence"
+    if (!p.active) return "${p.state.name} · $cadence"
     val failureLabel = if (last == null || last.result.kind == ResultKind.Failed) "Last run failed" else "Previous run failed"
     if (p.notification != null) {
         val base = "$cadence · ${pluralize(p.matches, "match", "matches")}"
@@ -464,23 +395,11 @@ internal fun androidx.compose.foundation.lazy.LazyListScope.routineItems(
         section("Open", data.open.size.toString())
         items(data.open, key = { "trigger:${it.id}" }) { TriggerRow(it, showName = true, onOpen) }
     }
-    if (data.waits.isNotEmpty()) {
-        section("Waiting chats", data.waits.size.toString())
-        items(data.waits, key = { "wait:${it.id}" }) { p ->
-            val ctx = LocalContext.current
-            val jobs = ctx.jobs
-            val is24Hour = DateFormat.is24HourFormat(ctx)
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                WorkRow(titles[p.source] ?: "Chat", scheduledWaitLabel(p, is24Hour = is24Hour), Modifier.weight(1f)) { chat(p.source) }
-                Column(horizontalAlignment = Alignment.End) {
-                    if (p.spec.kind == JobKind.TIMER && p.active)
-                        TextButton({ jobs.change { jobs.approve(Proposal("", "runNow", p)) } }) { Text("Run now") }
-                    TextButton(
-                        { jobs.change { jobs.cancelWait(p.source, p.id) } },
-                        Modifier.semantics { contentDescription = "Cancel wait for ${titles[p.source] ?: p.spec.name}" },
-                    ) { Text("Cancel wait") }
-                }
-            }
+    if (data.watching.isNotEmpty()) {
+        section("Watching", data.watching.size.toString())
+        items(data.watching, key = { "watch:${it.id}" }) { watch ->
+            val label = watch.watchSegment(is24Hour = DateFormat.is24HourFormat(LocalContext.current)).full
+            WorkRow(watch.purpose, (titles[watch.chatId] ?: "Chat") + " · " + label) { chat(watch.chatId) }
         }
     }
     if (data.active.isNotEmpty()) {
@@ -553,13 +472,6 @@ internal fun androidx.compose.foundation.lazy.LazyListScope.routineItems(
     }
 }
 
-private fun scheduledWaitLabel(p: Plan, now: Long = System.currentTimeMillis(), is24Hour: Boolean = false) =
-    if (!p.active) "Waiting for chat"
-    else formatCadence(p.spec, is24Hour = is24Hour) + " · " + (
-        if (p.next > 0) formatHumanTime(p.next, now, is24Hour = is24Hour)
-        else "Expires " + formatHumanTime(p.deadline, now, is24Hour = is24Hour)
-    )
-
 @Composable
 private fun AccessButton(p: Plan?, approve: @Composable () -> Unit) {
     val ctx = LocalContext.current
@@ -594,7 +506,7 @@ private fun AccessButton(p: Plan?, approve: @Composable () -> Unit) {
                     settingUp = true
                     scope.launch {
                         for (pkg in missing.orEmpty()) jobs.notifications.requestNotificationAccess(
-                            pkg, Scope.MATCH, "Send matching text to Helm for this approved routine or wait and its selected model")
+                            pkg, Scope.MATCH, "Send matching text to Helm for this approved routine and its selected model")
                         runCatching { ctx.startActivity(LayerClient.accessIntent()) }
                             .onFailure { jobs.problem.value = "Install or update Layer, then retry" }
                         settingUp = false
@@ -745,7 +657,7 @@ internal fun Scheduled(
                 leadingDescription = "Back",
                 onLeadingClick = back,
                 trailing = {
-                    if (p != null && p.spec.waitHop == 0) {
+                    if (p != null) {
                         RoutineMenu(p, back)
                     }
                 })
@@ -898,12 +810,6 @@ private fun RoutineMenu(plan: Plan, back: () -> Unit) {
 @Composable
 private fun Actions(plan: Plan, running: Boolean, access: Boolean, missingChat: Boolean) {
     val jobs = LocalContext.current.jobs
-    if (plan.spec.waitHop > 0) {
-        Column(Modifier.padding(top = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            WaitControls(plan, access)
-        }
-        return
-    }
     fun change(action: String) = jobs.change { jobs.approve(Proposal("", action, plan)) }
     Column(Modifier.padding(top = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         if (plan.requiresExactAlarm && !access && plan.state != JobState.Finished) AlarmAccess()

@@ -23,14 +23,14 @@ class SkillsTest {
 
     @After fun done() { dir.deleteRecursively() }
 
-    @Test fun liveWatchGuideLoadsAlongsideSchedulingAndApps() {
+    @Test fun watchGuideLoadsAlongsideSchedulingAndApps() {
         val guides = Skills(dir, {
             File("src/main/assets/skills").listFiles()!!.filter { it.extension == "md" }
                 .associate { it.nameWithoutExtension to it.readText() }
         }) { time }
-        for (name in listOf("live-watches", "scheduled-jobs", "using-apps")) {
+        for (name in listOf("watches", "scheduled-jobs", "using-apps")) {
             assertTrue(name in guides.index() && name in guides.names())
-            assertTrue("live.watch" in guides.guide(name, false, false))
+            assertTrue("watch(" in guides.guide(name, false, false))
         }
     }
 
@@ -39,7 +39,7 @@ class SkillsTest {
             val doc = File("src/main/assets/skills/$name.md").readText()
             assertTrue("Scheduled runs" in doc && "llm.askAll" in doc)
         }
-        for (job in listOf(waitSpec("chat"), phasedSpec(), spec("""{"everySeconds":900}"""))) {
+        for (job in listOf(phasedSpec(), spec("""{"everySeconds":900}"""))) {
             val tools = Tools.capabilities(emptySet(), false, Linux.State.NONE, job = job).getJSONArray("tools").toString()
             assertTrue("llm.askAll" in tools)
             for (prefix in listOf("agents.", "swarm.", "board.")) assertFalse(prefix in tools)

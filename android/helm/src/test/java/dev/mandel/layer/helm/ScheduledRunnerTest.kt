@@ -28,8 +28,8 @@ class ScheduledRunnerTest {
 
     @Test fun restrictedAgentOperationsExplainTheScheduledAlternative() = runBlocking {
         val prelude = File("src/main/assets/prelude.js").readText()
-        val js = JsSession({ AgentPolicy.prelude(true, false, null) + prelude }) { _, _ ->
-            AgentPolicy.requireInteractive(scheduled = true, guest = false)
+        val js = JsSession({ AgentPolicy.prelude(TurnAuthority.Routine, null) + prelude }) { _, _ ->
+            AgentPolicy.requireAgentAccess(TurnAuthority.Routine)
             error("Model lookup must not be reached")
         }
         try {
@@ -45,7 +45,7 @@ class ScheduledRunnerTest {
         for (later in listOf("sleep(1)", "notify('extra','notice')", "trigger.update({})", "llm.ask('auto','more')")) {
             val calls = mutableListOf<String>()
             var closed = false
-            val js = JsSession({ AgentPolicy.prelude(true, false, null) + prelude + TRIGGER_BRIDGE },
+            val js = JsSession({ AgentPolicy.prelude(TurnAuthority.Routine, null) + prelude + TRIGGER_BRIDGE },
                 nap = { calls += "sleep" }) { op, args ->
                 calls += op
                 if (op == "trigger") closed = args.getString("action") != "update"
@@ -112,52 +112,19 @@ class ScheduledRunnerTest {
         assertEquals(ResultKind.Failed, runner.run(job, 20).kind)
     }
 
-    @Test fun onlyBoundedCheckInsMayWaitAgain() {
-        for (action in listOf("wait", "cancelWait")) {
-            checkScheduling(action, null, false)
-            for (hop in 1..4) checkScheduling(action, waitSpec("chat", hop), false)
-            assertEquals(action == "wait", runCatching { checkScheduling(action, waitSpec("chat", 5), false) }.isFailure)
-        }
-        for (action in listOf("add", "pause", "resume", "remove", "runNow")) {
-            assertTrue(runCatching { checkScheduling(action, waitSpec("chat"), false) }.isFailure)
-        }
-    }
-
-    @Test fun waitCallsAcceptBothFormsAndOnlyForwardTimingAndPrompt() = runBlocking {
-        val requests = mutableListOf<JSONObject>()
-        val engine = JsSession({ File("src/main/assets/prelude.js").readText() }) { _, args ->
-            requests.add(args)
-            args.toString()
-        }
-        try {
-            val js = """
-                print(schedule.wait(5, "go").seconds)
-                print(schedule.wait(10, "more", {lateSeconds:30}).lateSeconds)
-                print(schedule.wait({seconds:15,prompt:"later",lateSeconds:60}).prompt)
-                print(schedule.cancelWait().action)
-            """
-            assertEquals("5\n30\nlater\ncancelWait", engine.run(js, 3000) {})
-            assertTrue(engine.run("""schedule.wait({seconds:5,prompt:"go",hop:1})""",3000) {}.contains("Unknown wait field"))
-            assertEquals(listOf("wait", "wait", "wait", "cancelWait"), requests.map { it.getString("action") })
-            assertFalse(requests[0].has("lateSeconds"))
-            assertEquals(60, requests[2].getInt("lateSeconds"))
-            assertFalse(requests[2].has("chatId") || requests[2].has("waitHop"))
-        } finally { engine.close() }
-    }
-
     @Test fun nativeChecksApplyEvenToRawCallsAndGuests() = runBlocking {
         for (guest in listOf(false, true)) {
             val engine = JsSession({ File("src/main/assets/prelude.js").readText() }) { _, args ->
-                checkScheduling(args.getString("action"), if (guest) null else job, guest)
+                checkScheduling(args.getString("action"), if (guest) TurnAuthority.Guest else TurnAuthority.Routine)
                 "[]"
             }
             try {
-                for (action in listOf("add", "pause", "resume", "remove", "runNow", "wait", "cancelWait")) {
+                for (action in listOf("add", "pause", "resume", "remove", "runNow")) {
                     val direct = """print(_call("schedule", JSON.stringify({action:"$action"})))"""
-                    assertTrue(engine.run(direct, 3000) {}.contains("interactive chat"))
-                    assertTrue(engine.run("schedule.$action('id')", 3000) {}.contains("interactive chat"))
+                    assertTrue(engine.run(direct, 3000) {}.contains("coordinators"))
+                    assertTrue(engine.run("schedule.$action('id')", 3000) {}.contains("coordinators"))
                 }
-                assertTrue(engine.run("print(schedule.list())", 3000) {}.contains("interactive chat"))
+                assertTrue(engine.run("print(schedule.list())", 3000) {}.contains("coordinators"))
             } finally { engine.close() }
         }
     }
@@ -229,7 +196,6 @@ class ScheduledRunnerTest {
         assertNull(run.triggerAgent(true, false))
         assertNull(run.triggerAgent(false, true))
         assertNull(run.copy(lease = null).triggerAgent(false, false))
-        assertNull(run.copy(spec = waitSpec("chat")).triggerAgent(false, false))
         val calls = mutableListOf<String>()
         val prelude = File("src/main/assets/prelude.js").readText()
         val js =
@@ -355,7 +321,6 @@ class ScheduledRunnerTest {
         )
         assertEquals(INTERVAL_TIMEOUT_MS, Execution(interval, background = true).timeoutMs())
         assertEquals(BACKGROUND_TIMEOUT_MS, Execution(notif, background = true).timeoutMs())
-        assertEquals(BACKGROUND_TIMEOUT_MS, Execution(waitSpec("chat"), background = true).timeoutMs())
         assertEquals(FOREGROUND_TIMEOUT_MS, Execution(interval, background = false).timeoutMs())
         assertEquals(FOREGROUND_TIMEOUT_MS, Execution(exact, background = false).timeoutMs())
     }

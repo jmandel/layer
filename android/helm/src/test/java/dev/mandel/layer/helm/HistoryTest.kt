@@ -12,13 +12,23 @@ import java.nio.file.Files
 
 @RunWith(RobolectricTestRunner::class)
 class HistoryTest {
+    @Test fun deeplyFrozenObservationBinding() = kotlinx.coroutines.runBlocking {
+        val wake = WatchWake("chat", "id", "Update", "match", org.json.JSONArray("""[{"nested":{"n":1}}]"""))
+        val js = JsSession({ File("src/main/assets/prelude.js").readText() + wake.binding() }) { _, _ -> error("no tools") }
+        try {
+            assertEquals("true", js.run("""
+                print([watchWake, watchWake.observations, watchWake.observations[0].nested].every(Object.isFrozen))
+            """, 3000) {})
+        } finally { js.close() }
+    }
+
     @Test fun automaticContextIsBudgetedWithoutChangingHistory() {
         val root = Files.createTempDirectory("live-history").toFile()
         val chats = Chats(object : ContextWrapper(null) { override fun getFilesDir(): File = root })
         try {
             val history = History(chats, { true }, { false })
             val chat = Chat("c", "").with(Entry(parent = null, kind = Entry.Kind.OWNER, text = "Wait"))
-            val event = LiveWake("c", "token", "Wait", "match", """{"status":"Complete"}""", WatchBudget(0))
+            val event = WatchWake("c", "token", "Wait", "match", org.json.JSONArray("""[{"status":"Complete"},{"status":"Next"}]"""))
             val ordinary = history.request(chat, "system", emptyList(), null, null, 10000)
             val resumed = history.request(chat, "system", emptyList(), null, null, 10000, wake = event)
             assertTrue(resumed.estimate > ordinary.estimate)
@@ -26,7 +36,8 @@ class HistoryTest {
             assertTrue("Complete" in resumed.encoded.decodeToString())
             assertFalse("Complete" in ordinary.encoded.decodeToString())
             assertEquals(1, chat.path.size)
-            assertTrue(event.copy(reason = "timeout", observation = null).json().isNull("observation"))
+            assertEquals(2, event.json().getJSONArray("observations").length())
+            assertTrue("watchWake" in resumed.encoded.decodeToString())
         } finally { chats.db.close(); root.deleteRecursively() }
     }
 

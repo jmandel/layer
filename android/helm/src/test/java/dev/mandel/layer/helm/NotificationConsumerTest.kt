@@ -165,28 +165,6 @@ class NotificationConsumerTest {
     }
 
     @Test
-    fun firstWaitMatchSurvivesLostAckAndRevocationEndsIt() {
-        val args = JSONObject().put("prompt", "ready").put("until", t.now + 2 * HOUR).put("app", "org.example.shop")
-        val spec = JobSpec.wait("chat", args, ModelChoice(), emptySet(), 1, t.now, null, "waitForNotification")
-        val pending = db.proposeWait("chat", "waitForNotification", spec, t)
-        val wait = db.replaceWait("chat", spec, t, pending, epoch = 1) {}.second
-        val first = event(wait, "first")
-        send(first, event(wait, "second"))
-        db.close()
-        db = JobStore(file) { t.now }
-        send(first)
-        val ready = db.get(wait.id)!!
-        assertEquals(JobState.Ready, ready.state)
-        assertEquals(t.now + HOUR, ready.deadline)
-        val run = db.claim(wait.id, wait.revision, ready.next, t)!!
-        assertEquals("first", JSONObject(run.input!!).getString("notificationKey"))
-        send(event(wait).put("kind", "REVOKED").put("epoch", 2))
-        assertNull(db.get(wait.id))
-        assertEquals("Review access", db.snapshot().issues.single().reason)
-        assertNull(db.finish(run.id, Outcome(ResultKind.Success, "")))
-    }
-
-    @Test
     fun staleBatchAndEpochFence() {
         val p = arm()
         send(event(p))
@@ -207,7 +185,7 @@ class NotificationConsumerTest {
         val jobs = JobAlarms(app)
         fun add(): Plan {
             val raw = JSONObject("""{"name":"test","when":{"everySeconds":900},"js":{"code":"print(42)"}}""")
-            val response = JSONObject(jobs.bridge("owner", "add", JSONObject().put("spec", raw), emptySet(), ModelChoice(), null, false))
+            val response = JSONObject(jobs.bridge("owner", "add", JSONObject().put("spec", raw), emptySet(), ModelChoice(), TurnAuthority.Interactive))
             assertEquals("Active", response.getString("state"))
             return jobs.list.value.plans.single { it.id == response.getString("id") }
         }
@@ -308,9 +286,16 @@ class NotificationConsumerTest {
     }
 
 
-    @Test fun liveRegistrationCoexistsWithDurableRepairDeliveryAndRestart() {
+    @Test fun watchesShareRoutineRegistrationAndRecoverAfterLostAck() {
         val p = arm()
-        val token = java.util.UUID.randomUUID().toString()
+        fun install(): WatchRecord {
+            val spec = WatchSpec("Shop", WatchTrigger.Notification(p.notification!!), repeat = true)
+            val row = db.watches.install("chat", spec, t, epoch = 1)
+            db.watches.activate(row.id)
+            return row
+        }
+        val first = install()
+        val second = install()
         val snapshots = mutableListOf<List<String>>()
         var granted = true
         fun consumer() = NotificationConsumer(db, {}, {
@@ -320,31 +305,28 @@ class NotificationConsumerTest {
             JSONObject().put("ok", true).put("blocked", JSONArray())
         }
         val c = consumer()
-        val received = mutableListOf<JSONObject?>()
-        fun subscribe() = c.subscribe(token, p.notification!!, t.now + 30000) { received.add(it) }
         c.sync()
-        subscribe()
-        c.repair()
-        assertEquals(listOf(p.subscription, "$token/1"), snapshots.last())
-        val live = event(p).put("id", "$token/1")
-        val durable = event(p)
-        val events = JSONArray(listOf(live, durable, live))
-        send(live, durable)
-        c.deliver(events)
-        assertEquals(listOf(live), received)
-        assertEquals(1, db.get(p.id)!!.matches)
-        c.unsubscribe("stale")
-        assertEquals(2, snapshots.last().size)
-        c.unsubscribe(token)
-        assertEquals(listOf(p.subscription), snapshots.last())
-        subscribe()
+        assertEquals(setOf(p.subscription, first.subscription, second.subscription), snapshots.last().toSet())
+        val one = event(p).put("id", first.subscription)
+        val two = event(p).put("id", second.subscription)
+        send(one, two, event(p))
+        db.close()
+        db = JobStore(file) { t.now }
         consumer().repair()
-        assertEquals(listOf(p.subscription), snapshots.last())
-        c.deliver(JSONArray(listOf(event(p).put("kind", "REVOKED").put("epoch", 2))))
-        assertNull(received.last())
+        send(one, two)
+        for (row in listOf(first, second)) {
+            val claim = db.watches.claimCheck(row.id)!!
+            assertTrue(db.watches.commitCheck(claim, WatchEvaluation("{}", "true", false, true)))
+            assertNull(db.watches.claimCheck(row.id))
+        }
+        assertEquals(1, db.get(p.id)!!.matches)
+        repeat(61) { install() }
+        assertTrue(runCatching { consumer().watchEpoch("org.example.shop") }.isFailure)
+        send(event(p).put("kind", "REVOKED").put("epoch", 2))
+        assertNull(db.watches.claimDelivery("chat"))
+        assertTrue(db.watches.list().isEmpty())
         granted = false
-        assertTrue(runCatching { subscribe() }.exceptionOrNull()?.message.orEmpty().contains("MATCH"))
-        assertTrue(snapshots.all { p.subscription in it })
+        assertTrue(runCatching { consumer().watchEpoch("org.example.shop") }.exceptionOrNull()?.message.orEmpty().contains("MATCH"))
     }
 
     @Test fun generationAndGrantBothFenceRevocation() {

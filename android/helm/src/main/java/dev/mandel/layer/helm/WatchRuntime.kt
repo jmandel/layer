@@ -5,24 +5,34 @@ import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import org.json.JSONObject
 
-/** Owned by one watch, with one caller at a time. Source separation lasts as long as state. */
-internal class LiveWatchRuntime(
-    private val spec: LiveWatchSpec,
+internal class WatchRuntime(
+    private val spec: WatchSpec,
     private val authorize: (Tools.Group, String) -> Unit,
     private val file: suspend (String, Boolean, Int?) -> Any,
     private val recent: suspend (JSONObject) -> JSONObject,
     private val fetch: suspend (String) -> JSONObject = WatchProbe::get,
     private val evaluate: suspend (JSONObject, suspend (JSONObject) -> Any) -> JSONObject,
 ) {
-    private var state = spec.initialState
-    private var privateData = spec.on.screen || spec.on.notification != null
-    private var web = false
-
-    suspend fun check(event: JSONObject, sample: JSONObject?): String? {
+    suspend fun check(event: JSONObject, sample: JSONObject? = null, stored: WatchEvaluation =
+        WatchEvaluation(spec.initialState, null, false, false)): WatchEvaluation {
+        var privateData = stored.privateData || spec.on is WatchTrigger.Notification || spec.on == WatchTrigger.Screen
+        var web = stored.web
+        val used = stored.used.toMutableSet()
+        require(!web || !privateData)
+        require(sample == null || spec.on == WatchTrigger.Screen)
+        fun permit(group: Tools.Group, resource: String) {
+            authorize(group, resource)
+            used += group
+        }
+        if (spec.check == null) {
+            val value = event.optJSONObject("notification")?.toString() ?: "true"
+            require(value.toByteArray().size <= 4096) { "Observation exceeds 4 KiB" }
+            return WatchEvaluation(stored.state, value, web, privateData, used)
+        }
         var requests = 0
         var reads = 0
-        val request = JSONObject().put("mode", "live").put("code", spec.code)
-            .put("event", event).put("state", state).put("sample", sample)
+        val request = JSONObject().put("code", spec.check)
+            .put("event", event).put("state", stored.state).put("sample", sample)
         val result = evaluate(request) { args ->
             val op = args.text("op")
             if (op == "http") {
@@ -30,7 +40,7 @@ internal class LiveWatchRuntime(
                 require(++requests <= 4) { "At most four HTTP requests per check" }
                 val url = args.text("url")
                 val host = publicHost(url)
-                authorize(Tools.Group.WEB, host)
+                permit(Tools.Group.WEB, host)
                 web = true
                 try {
                     fetch(url)
@@ -46,7 +56,7 @@ internal class LiveWatchRuntime(
                         args.only("op", "app", "limit")
                         val app = args.text("app")
                         require(app.length <= 256)
-                        authorize(Tools.Group.PHONE, "notifications: $app")
+                        permit(Tools.Group.PHONE, "notifications: $app")
                         recent(args)
                     }
                     "stat", "read" -> {
@@ -60,18 +70,14 @@ internal class LiveWatchRuntime(
                             }
                             n.toInt()
                         } else null
-                        authorize(Tools.Group.LINUX, "linux.$op: $path")
+                        permit(Tools.Group.LINUX, "linux.$op: $path")
                         file(path, op == "stat", tail)
                     }
                     else -> error("Unknown observation")
                 }
             }
         }
-        return if (result.getBoolean("triggered")) result.getString("value")
-        else {
-            state = result.getString("state")
-            null
-        }
+        return WatchEvaluation(result.getString("state"), result.opt("value") as? String, web, privateData, used)
     }
 
     companion object {

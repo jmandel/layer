@@ -164,4 +164,4 @@ const trigger = Object.freeze({
 """
 
 internal fun Execution?.triggerAgent(guest: Boolean, script: Boolean): Execution? =
-    this?.takeIf { !guest && !script && it.lease != null && it.spec.kind == JobKind.ROUTINE }
+    this?.takeIf { !guest && !script && it.lease != null }

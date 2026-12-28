@@ -16,7 +16,7 @@ import kotlinx.coroutines.sync.withLock
 import org.json.JSONObject
 import org.json.JSONTokener
 
-internal class LiveWatchManager(
+internal class ScreenWatchSession(
     private val app: Context, private val scope: CoroutineScope, private val worker: Worker,
     private val store: Store, private val eligible: (String) -> Boolean,
     private val connected: (IHelmServer) -> Boolean = { Phone.server.value === it },
@@ -24,58 +24,62 @@ internal class LiveWatchManager(
     private val now: () -> Long = SystemClock::elapsedRealtime,
     private val fallbackMs: Long = 12_000,
     private val disabled: (String) -> Set<Tools.Group> = { emptySet() },
+    private val installationOff: (String) -> Set<Tools.Group> = disabled,
     private val linux: Linux? = null,
-    private val notifications: () -> LiveNotifications = { app.jobs },
-    private val fetch: suspend (String) -> JSONObject = WatchProbe::get,
+    private val changed: () -> Unit = {},
+    private val retryMs: (Int) -> Long = { if (it == 1) 30000L else 120000L },
     private val probe: suspend (JSONObject, suspend (JSONObject) -> Any) -> JSONObject =
         { request, observe -> WatchProbe.submit(app, request, observe) },
 ) {
     private val lock = worker.lock
     private val sessions = ScreenSessions(scope)
-    private val views = MutableStateFlow<Map<String, LiveWatchView>>(emptyMap())
+    private val views = MutableStateFlow<Map<String, WatchView>>(emptyMap())
     val watches = views.asStateFlow()
     private val marker = AtomicFile(File(app.noBackupFilesDir, "screen-watch"))
     private var active: Watch? = null
     private var cleanup: Job? = null
 
-    private class Watch(
-        val session: ScreenSession?, val spec: LiveWatchSpec, val pkg: String, val budget: WatchBudget,
-        var view: LiveWatchView, val runToken: String, val preview: PreviewAvailability,
+    private inner class Watch(
+        val session: ScreenSession, val spec: WatchSpec, val pkg: String, val off: Set<Tools.Group>,
+        var view: WatchView, val runToken: String, val preview: PreviewAvailability,
     ) {
+        val deadline = now() + 300000
         val id = view.chatId
-        val token = view.token
+        val token = view.id
         val installed = CompletableDeferred<Unit>()
         val signals = Channel<JSONObject>(64)
         val pending = mutableSetOf<String>()
         val groups = mutableSetOf<Tools.Group>()
-        var runtime: LiveWatchRuntime? = null
+        var saved = WatchEvaluation(spec.initialState, null, false, true)
+        var runtime: WatchRuntime? = null
         @Volatile var revoked: String? = null
         var installing: Job? = null
         var last = ""
         var sampled = 0L
         var loop: Job? = null
         var timer: Job? = null
-        var wake: LiveWake? = null
+        var wake: WatchWake? = null
         var provisional = true
     }
 
     init {
         worker.ready = { event ->
             val w = active
-            w != null && w.wake === event && (w.revoked == null || event.reason != "match")
+            w != null && w.wake === event && (event.reason != "match" || w.revoked == null && w.groups.none { it in disabled(w.id) })
         }
-        worker.delivered = { event -> stop(event.chatId, event.token) }
+        worker.delivered = { event -> stop(event.chatId, event.id) }
         worker.retireWatch = { stop(it) }
         worker.attachScreen = { run ->
             val w = active
-            if (w?.session == null || w.id != run.chatId || w.view.expired || w.revoked != null || !eligible(run.chatId)) run
+            if (w == null || w.id != run.chatId || w.view.expired || w.revoked != null) run
             else w.session.attach(run, w.pkg, w.view.app, w.preview)
         }
     }
 
-    private fun publish(w: Watch, view: LiveWatchView) {
+    private fun publish(w: Watch, view: WatchView) {
         w.view = view
         views.value = mapOf(w.id to view)
+        changed()
     }
 
     // Keep notices outside the branch. Appending a problem would displace an
@@ -83,7 +87,7 @@ internal class LiveWatchManager(
     private val messages = MutableStateFlow<Map<String, String>>(emptyMap())
     val notices = messages.asStateFlow()
 
-    private fun notice(id: String, message: String) {
+    fun notice(id: String, message: String) {
         if (store.chat(id) != null) messages.update { it + (id to message) }
     }
 
@@ -93,7 +97,7 @@ internal class LiveWatchManager(
     fun recover(): String? {
         val id = runCatching { JSONObject(marker.readFully().decodeToString()).getString("chatId") }.getOrNull()
         if (id != null) {
-            notice(id, "Live watching ended when Helm restarted. Nothing is being watched now.")
+            notice(id, "Screen watching ended when Helm restarted.")
         }
         marker.delete()
         return id
@@ -119,19 +123,19 @@ internal class LiveWatchManager(
     }
 
     private fun authorize(w: Watch, group: Tools.Group, resource: String) = synchronized(lock) {
-        check(active === w && w.revoked == null && eligible(w.id) && w.wake == null && running()) { "Watch ended" }
-        check(group !in disabled(w.id)) { "${group.label} is disabled or unavailable" }
+        check(active === w && w.revoked == null && w.wake == null && running()) { "Watch ended" }
+        check(group !in w.off && group !in disabled(w.id)) { "${group.label} is disabled or unavailable" }
         w.groups += group
         if (w.view.resources.size < 64) publish(w, w.view.copy(resources = w.view.resources + resource))
     }
 
     fun stopScreen(id: String) = synchronized(lock) {
-        if (active?.session != null) stop(id)
+        stop(id)
     }
 
     fun disabled(id: String, group: Tools.Group) = synchronized(lock) {
         active?.takeIf { it.id == id && group in it.groups }?.let {
-            revoke(it, "${group.label} access was revoked", "live")
+            revoke(it, "${group.label} access was revoked", "screen")
         }
     }
 
@@ -142,66 +146,48 @@ internal class LiveWatchManager(
         }
     }
 
-    // Called under the JobAlarms lock. Admission can take that lock while holding
-    // Worker.lock, so only enqueue here and dispatch cancellation asynchronously.
-    private fun notification(w: Watch, event: JSONObject?) {
-        if (event != null && w.signals.trySend(JSONObject().put("kind", "notification").put("notification", event)).isSuccess) return
-        val message = if (event == null) "Notification access lost. Review MATCH access in Layer."
-            else "Too many watch events arrived"
-        w.revoked = message
-        scope.launch { revoke(w, message, "notification") }
-    }
-
     private fun revoke(w: Watch, message: String, source: String) = synchronized(lock) {
         if (active !== w) return@synchronized
         w.revoked = message
-        when (w.view.state) {
-            WatchState.Installing -> stop(w.id, w.token)
-            WatchState.Armed -> complete(w, "error", watchError(message), source)
-            WatchState.Ready -> {
+        when (w.view.status) {
+            WatchStatus.Installing -> stop(w.id, w.token)
+            WatchStatus.Watching -> complete(w, "error", watchError(message), source)
+            else -> {
                 // A deferred match may contain evidence from the revoked capability.
                 val event = requireNotNull(w.wake)
                 if (event.reason == "match") replaceWake(w, event.copy(reason = "error",
-                    observation = watchError(message), source = source))
+                    observations = org.json.JSONArray().put(JSONObject(watchError(message)))))
             }
         }
         Unit
     }
 
     // Registration precedes the start evaluation. No run operation lock spans JS or host IO.
-    suspend fun start(id: String, server: IHelmServer?, args: JSONObject): String {
-        val spec = LiveWatchSpec.parse(args) { notifications().resolve(it) }
+    suspend fun start(id: String, server: IHelmServer?, spec: WatchSpec): String {
         val run = requireNotNull(store.run(id))
         check(running()) { "Foreground service unavailable" }
-        val display = run.screen.takeIf { spec.on.screen }
-        val pkg = if (spec.on.screen) {
-            check(Tools.Group.PHONE !in disabled(id) && display != null && display > 0 && server != null && connected(server)) {
-                "Enable Phone and open an app on a connected hidden screen first"
-            }
-            server.topApp(display)?.takeIf { it.isNotBlank() } ?: error("Unknown foreground app")
-        } else ""
-        val label = if (display == null) "" else runCatching { Apps.label(app, pkg) }.getOrNull()?.takeIf { it.isNotBlank() } ?: pkg
-        val budget = worker.liveWake(id)?.budget ?: WatchBudget(now())
-        val backoff = budget.delayMs(now())
-        require(spec.seconds * 1000L >= backoff) { "Rapid wakeups require a timeout of at least ${backoff / 1000} seconds" }
+        require(spec.on == WatchTrigger.Screen)
+        val display = run.screen
+        check(Tools.Group.PHONE !in disabled(id) && display != null && display > 0 && server != null && connected(server)) {
+            "Enable Phone and open an app on a connected hidden screen first"
+        }
+        val pkg = server.topApp(display)?.takeIf { it.isNotBlank() } ?: error("Unknown foreground app")
+        val label = runCatching { Apps.label(app, pkg) }.getOrNull()?.takeIf { it.isNotBlank() } ?: pkg
         val token = UUID.randomUUID().toString()
         val (watch, previous) = synchronized(lock) {
-            check(active == null) { "A Live Watch is already active. Stop watching first." }
+            check(active == null) { "A screen watch is already active. Stop watching first." }
             check(eligible(id) && worker.working(id) && store.run(id)?.ownership == ScreenOwnership.Helm)
             check(store.run(id)?.runToken == run.runToken)
-            val session = if (display != null) {
-                check(Tools.Group.PHONE !in disabled(id) && store.run(id)?.screen == display)
-                sessions.promote(run, requireNotNull(server)).also { session ->
-                    session.retain(token)
-                    store.change(id) { it.copy(sessionId = session.id) }
-                }
-            } else null
-            Watch(session, spec, pkg, budget, LiveWatchView(id, token, spec.purpose,
-                label, display, run.shape,
-                minOf(now() + spec.seconds * 1000L, budget.cap), on = spec.on, code = spec.code), run.runToken, run.preview).also {
+            check(Tools.Group.PHONE !in disabled(id) && store.run(id)?.screen == display)
+            val session = sessions.promote(run, server)
+            session.retain(token)
+            store.change(id) { it.copy(sessionId = session.id) }
+            Watch(session, spec, pkg, installationOff(id), WatchView(id, token, spec.purpose, spec.on,
+                spec.check.orEmpty(), System.currentTimeMillis() + 300000, WatchStatus.Installing,
+                app = label, display = display, shape = run.shape), run.runToken, run.preview).also {
                 dismissNotice(id)
-                store.watched = id
-                if (session != null) it.groups += Tools.Group.PHONE
+                store.screenOwner = id
+                it.groups += Tools.Group.PHONE
                 active = it
                 publish(it, it.view)
             } to cleanup
@@ -210,16 +196,11 @@ internal class LiveWatchManager(
             previous?.join()
             synchronized(lock) { check(active === watch) }
             // Initial state stays in the isolated checker, outside the owner-visible view and wake metadata.
-            watch.runtime = LiveWatchRuntime(spec, { group, resource -> authorize(watch, group, resource) },
+            watch.runtime = WatchRuntime(spec, { group, resource -> authorize(watch, group, resource) },
                 { path, stat, tail -> requireNotNull(linux).observe(id, path, stat, tail) },
-                { JSONObject(notifications().recent(it)) }, fetch, probe)
-            watch.session?.let { it.server.startScreenWatch(it.display, token) }
-            spec.on.notification?.let { filter ->
-                notifications().subscribeLive(token, filter, System.currentTimeMillis() + watch.view.deadline - now()) { event ->
-                    notification(watch, event)
-                }
-            }
-            val match = withTimeoutOrNull(watch.view.deadline - now()) {
+                { JSONObject(app.jobs.recent(it)) }, evaluate = probe)
+            watch.session.let { it.server.startScreenWatch(it.display, token) }
+            val match = withTimeoutOrNull(watch.deadline - now()) {
                 val initial = async(start = CoroutineStart.LAZY) {
                     evaluate(watch, JSONObject().put("kind", "start"))
                 }
@@ -233,36 +214,21 @@ internal class LiveWatchManager(
                 }
             }
             check(watch.revoked == null) { watch.revoked ?: "Watch stopped" }
-            if (match?.value != null && now() < watch.view.deadline) {
-                check(stop(id, token))
-                return JSONObject().put("state", "Matched").put("observation", JSONTokener(match.value).nextValue()).toString()
-            }
             mark(watch)
             synchronized(lock) {
                 val current = store.run(id)
                 check(active === watch && watch.revoked == null && current?.runToken == run.runToken && current.ownership == ScreenOwnership.Helm &&
-                    eligible(id) && (watch.session == null || connected(watch.session.server)) && running())
-                publish(watch, watch.view.copy(state = WatchState.Armed))
-                watch.loop = scope.launch {
-                    spec.on.everySeconds?.let { seconds ->
-                        launch {
-                            while (isActive) {
-                                delay(seconds * 1000L)
-                                signal(watch, "timer")
-                            }
-                        }
-                    }
-                    delay(backoff)
-                    sampleLoop(watch)
-                }
+                    eligible(id) && connected(watch.session.server) && running())
+                publish(watch, watch.view.copy(status = WatchStatus.Watching))
                 watch.timer = scope.launch {
-                    delay(watch.view.deadline - now())
+                    delay(watch.deadline - now())
                     complete(watch, "timeout", null)
-                    delay(budget.cap - now())
                     expire(watch)
                 }
+                if (match?.value != null) complete(watch, "match", match.value, "start")
+                else watch.loop = scope.launch { sampleLoop(watch) }
             }
-            return JSONObject().put("state", "Armed").put("timeoutSeconds", spec.seconds).toString()
+            return watch.view.json().toString()
         } catch (e: Throwable) {
             stop(id, token)
             throw e
@@ -278,6 +244,7 @@ internal class LiveWatchManager(
         val w = active?.takeIf { it.id == id && it.provisional } ?: return@synchronized false
         if (success && store.run(id)?.runToken == w.runToken) {
             w.provisional = false
+            w.wake?.let { deliver(w, it) }
             false
         } else {
             stop(id, w.token)
@@ -292,7 +259,7 @@ internal class LiveWatchManager(
 
     private suspend fun evaluate(w: Watch, event: JSONObject): Evaluation? {
         w.sampled = now()
-        val sample = w.session?.let { session ->
+        val sample = w.session.let { session ->
             authorize(w, Tools.Group.PHONE, "screen: ${w.pkg}")
             try {
                 session.operations.withLock {
@@ -303,15 +270,16 @@ internal class LiveWatchManager(
                 throw ScreenUnavailable(e)
             }
         }
-        val raw = sample?.toString()
+        val raw = sample.toString()
         if (event.getString("kind") == "screen" && raw == w.last) return null
         synchronized(lock) {
-            check(active === w && w.revoked == null && w.wake == null && eligible(w.id) && running())
+            check(active === w && w.revoked == null && w.wake == null && running())
             check(w.groups.none { it in disabled(w.id) }) { "Watch capability unavailable" }
             publish(w, w.view.copy(checks = w.view.checks + 1))
         }
-        val value = requireNotNull(w.runtime).check(event, sample)
-        if (raw != null) w.last = raw
+        w.saved = requireNotNull(w.runtime).check(event.put("now", System.currentTimeMillis()), sample, w.saved)
+        val value = w.saved.observation
+        w.last = raw
         return Evaluation(value)
     }
 
@@ -319,12 +287,11 @@ internal class LiveWatchManager(
         var failures = 0
         var retry: JSONObject? = null
         while (currentCoroutineContext().isActive) {
-            val event = retry ?: if (w.session == null) w.signals.receive()
-                else withTimeoutOrNull(fallbackMs) { w.signals.receive() } ?: JSONObject().put("kind", "screen")
+            val event = retry ?: withTimeoutOrNull(fallbackMs) { w.signals.receive() } ?: JSONObject().put("kind", "screen")
             val kind = event.getString("kind")
-            val retryDelay = if (retry == null) 0L else failures * 1000L
+            val retryDelay = if (retry == null) 0L else retryMs(failures)
             delay(maxOf(w.sampled + 500 - now(), retryDelay))
-            if (now() >= w.view.deadline) {
+            if (now() >= w.deadline) {
                 complete(w, "timeout", null)
                 return
             }
@@ -343,9 +310,8 @@ internal class LiveWatchManager(
                 }
             } catch (e: Exception) {
                 currentCoroutineContext().ensureActive()
-                if ((e is ScreenUnavailable || e is TransientWatchFailure) && ++failures < 3 && now() < w.view.deadline) {
-                    // Keep the original payload ahead of later notifications, even
-                    // when this watch has no periodic sampling opportunity.
+                if ((e is ScreenUnavailable || e is TransientWatchFailure) && ++failures < 3 && now() < w.deadline) {
+                    // Retry the same sample before consuming another dirty signal.
                     retry = event
                     continue
                 }
@@ -360,9 +326,8 @@ internal class LiveWatchManager(
         }
     }
 
-    private fun complete(w: Watch, reason: String, value: String?, source: String = "live") = synchronized(lock) {
+    private fun complete(w: Watch, reason: String, value: String?, source: String = "screen") = synchronized(lock) {
         if (active !== w || w.wake != null) return@synchronized
-        // The notification callback can revoke access outside this lock.
         // Never let a racing sample deliver evidence after revocation.
         if (w.revoked != null && reason != "error") return@synchronized
         if (!running()) {
@@ -370,50 +335,48 @@ internal class LiveWatchManager(
             return@synchronized
         }
         val time = now()
-        val result = if (time >= w.view.deadline) "timeout" else reason
+        val result = if (time >= w.deadline) "timeout" else reason
         val observation = when (result) {
             "match" -> value
             "error" -> w.revoked?.let { watchError(it) } ?: value
             else -> null
         }
-        val event = LiveWake(w.id, w.token, w.spec.purpose, result, observation,
-            w.budget.next(time), expired = w.view.expired, source = if (result == "timeout") "live" else source)
+        val events = org.json.JSONArray().put(JSONObject().put("kind", source).put("observedAt", System.currentTimeMillis())
+            .put("value", observation?.let { JSONTokener(it).nextValue() } ?: JSONObject.NULL))
+        val event = WatchWake(w.id, w.token, w.spec.purpose, result, events,
+            prompt = w.spec.prompt, expired = w.view.expired, off = w.off, privateData = true)
         w.wake = event
         w.runtime = null
         w.last = ""
-        if (w.spec.on.notification != null) scope.launch { notifications().unsubscribeLive(w.token) }
         w.loop?.cancel()
         // Keep the server token until delivery so takeover still wins while Ready.
-        publish(w, w.view.copy(state = WatchState.Ready, checking = false))
-        if (event.budget.wakes.size >= 6 || time >= w.budget.cap) {
-            scope.launch { notice(w.id, "Automatic monitoring reached its limit. Ask again to start a new watch.") }
-        }
-        deliver(w, event)
+        publish(w, w.view.copy(status = WatchStatus.Completed, pending = 1, checking = false))
+        if (!w.provisional) deliver(w, event)
     }
 
-    private fun deliver(w: Watch, event: LiveWake) {
+    private fun deliver(w: Watch, event: WatchWake) {
         if (worker.wake(event)) return
         if (event.reason == "match" && w.revoked != null) return // pending asynchronous revocation
-        if (stop(w.id, w.token)) scope.launch { notice(w.id, "Live Watch ended (${event.reason}). Unable to resume this chat.") }
+        if (stop(w.id, w.token)) scope.launch { notice(w.id, "Screen watch ended (${event.reason}). Unable to resume this chat.") }
     }
 
-    private fun replaceWake(w: Watch, event: LiveWake) {
+    private fun replaceWake(w: Watch, event: WatchWake) {
         worker.cancelWake(w.id, w.token)
         w.wake = event
-        deliver(w, event)
+        if (!w.provisional) deliver(w, event)
     }
 
     private fun expire(w: Watch) = synchronized(lock) {
         if (active !== w || w.view.expired) return@synchronized
         val event = w.wake ?: return@synchronized
-        val session = w.session ?: return@synchronized
+        val session = w.session
         publish(w, w.view.copy(expired = true))
         sessions.release(session.id, w.token)
         replaceWake(w, event.copy(expired = true))
     }
 
     fun dirty(screen: Int, token: String) = synchronized(lock) {
-        active?.takeIf { it.token == token && it.session?.display == screen && it.wake == null }?.let { signal(it, "screen") }
+        active?.takeIf { it.token == token && it.session.display == screen && it.wake == null }?.let { signal(it, "screen") }
         Unit
     }
 
@@ -424,17 +387,10 @@ internal class LiveWatchManager(
         Unit
     }
 
-    fun status(id: String): String {
-        val view = views.value[id]
-        return JSONObject().put("state", view?.state?.name ?: "Inactive").put("purpose", view?.purpose)
-            .put("on", view?.on?.json()).put("checks", view?.checks).put("app", view?.app?.ifEmpty { null })
-            .put("remainingSeconds", view?.let { (it.deadline - now()).coerceAtLeast(0) / 1000 }).toString()
-    }
-
     fun stop(id: String, token: String? = null): Boolean = synchronized(lock) {
         val w = active?.takeIf { it.id == id && (token == null || it.token == token) } ?: return false
         active = null
-        store.watched = null
+        store.screenOwner = null
         worker.cancelWake(id, w.token)
         w.loop?.cancel()
         w.timer?.cancel()
@@ -443,19 +399,19 @@ internal class LiveWatchManager(
         cleanup = scope.launch {
             previous?.join()
             w.installed.await()
-            if (w.spec.on.notification != null) notifications().unsubscribeLive(w.token)
-            w.session?.let { runCatching { it.server.stopScreenWatch(it.display, w.token) } }
+            w.session.let { runCatching { it.server.stopScreenWatch(it.display, w.token) } }
             marker.delete()
-            w.session?.let { synchronized(lock) { sessions.release(it.id, w.token) } }
+            w.session.let { synchronized(lock) { sessions.release(it.id, w.token) } }
         }
         views.value = emptyMap()
+        changed()
         true
     }
 
     /** Drain the token on the server before navigating or mutating this display. */
     suspend fun beforeMutation(id: String) {
         val retiring = synchronized(lock) {
-            if (active?.session != null && stop(id)) cleanup else null
+            if (stop(id)) cleanup else null
         }
         retiring?.join()
     }
@@ -470,13 +426,13 @@ internal class LiveWatchManager(
     fun preview(token: String): (() -> Unit)? = synchronized(lock) {
         val w = active?.takeIf { it.token == token && !it.view.expired && it.revoked == null } ?: return null
         val holder = newId()
-        val session = w.session ?: return null
+        val session = w.session
         session.retain(holder)
         return { synchronized(lock) { sessions.release(session.id, holder) } }
     }
 
     fun taken(screen: Int, token: String) = synchronized(lock) {
-        active?.takeIf { it.session?.display == screen && it.token == token }?.let {
+        active?.takeIf { it.session.display == screen && it.token == token }?.let {
             stop(it.id, token)
             detach(it)
         }
@@ -484,7 +440,7 @@ internal class LiveWatchManager(
     }
 
     private fun detach(w: Watch) {
-        val session = requireNotNull(w.session)
+        val session = w.session
         val holder = store.run(w.id)?.takeIf { it.sessionId == session.id } ?: return
         store.change(w.id) { run ->
             if (run.sessionId != session.id) run else run.copy(screen = null, sessionId = null,
@@ -495,21 +451,21 @@ internal class LiveWatchManager(
 
     fun serviceEnded() {
         val view = views.value.values.singleOrNull() ?: return
-        if (stop(view.chatId, view.token)) scope.launch {
-            notice(view.chatId, "Live watching stopped because the foreground service ended.")
+        if (stop(view.chatId, view.id)) scope.launch {
+            notice(view.chatId, "Screen watching stopped because the foreground service ended.")
         }
     }
 
     fun lost(binder: IBinder) = synchronized(lock) {
-        active?.takeIf { it.session?.server?.asBinder() === binder }?.let { w ->
+        active?.takeIf { it.session.server.asBinder() === binder }?.let { w ->
             detach(w)
-            when (w.view.state) {
-                WatchState.Installing -> stop(w.id, w.token)
-                WatchState.Ready -> expire(w)
-                WatchState.Armed -> {
+            when (w.view.status) {
+                WatchStatus.Installing -> stop(w.id, w.token)
+                WatchStatus.Watching -> {
                     publish(w, w.view.copy(expired = true))
                     complete(w, "unavailable", null, "screen")
                 }
+                else -> expire(w)
             }
         }
         Unit

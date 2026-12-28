@@ -95,13 +95,12 @@ class ProbeService : Service() {
 }
 
 internal object WatchProbe {
-    // The body is compiled separately. Only live evaluations have an observation bridge.
+    // The body is compiled separately.
     suspend fun evaluate(request: JSONObject, observe: suspend (JSONObject) -> Any = { error("No observations") }): JSONObject {
         val js = QuickJs.create(Dispatchers.Default)
         try {
             js.memoryLimit = 16L shl 20
-            val live = request.optString("mode") == "live"
-            if (live) js.function("_observe") { args ->
+            js.function("_observe") { args ->
                 val raw = args.single() as String
                 require(raw.length <= 8192)
                 JSONObject().put("value", runBlocking { observe(JSONObject(raw)) }).toString()
@@ -109,7 +108,6 @@ internal object WatchProbe {
             val prelude =
                 """
                 (r => {
-                  const changes = new Map(), values = new Map(Object.entries(r.scratch || {}))
                   function json(v) {
                     function validate(x, depth) {
                       if (depth > 64) throw Error()
@@ -135,7 +133,7 @@ internal object WatchProbe {
                     validate(v,0)
                     return JSON.stringify(v)
                   }
-                  if (r.mode === 'live') {
+                  {
                     const freeze = x => {
                       if (x && typeof x === 'object') {
                         Object.values(x).forEach(freeze)
@@ -163,32 +161,21 @@ internal object WatchProbe {
                     }
                     try {
                       if (v !== true && (!v || typeof v !== 'object' || Array.isArray(v))) throw Error()
-                      return JSON.stringify({triggered:true,value:json(v)})
+                      return JSON.stringify({triggered:true,state:json(state),value:json(v)})
                     } catch (_) {
                       throw Error('Explicitly return false, true or a plain JSON object (up to 4 KiB)')
                     }
                   }
-                  const scratch = Object.freeze({
-                    keys:()=>Array.from(values.keys()).sort(),
-                    get:k=>values.has(k)?JSON.parse(values.get(k)):undefined,
-                    put:(k,v)=>{const s=json(v); values.set(k,s); changes.set(k,{key:k,json:s})},
-                    remove:k=>{values.delete(k);changes.set(k,{key:k})}
-                  })
-                  const value = new Function('now','sample','scratch','"use strict";\n'+r.check)(r.now,Object.freeze(r.sample),scratch)
-                  return JSON.stringify({triggered:!!value,value:value?json(value):undefined,changes:Array.from(changes.values())})
                 })(JSON.parse(${JSONObject.quote(request.toString())}))
             """
             return JSONObject(js.evaluate<String>(prelude)).also {
-                if (live) {
-                    if (it.getBoolean("triggered")) {
-                        val value = it.getString("value")
-                        require(value.toByteArray().size <= 4096) { "Observation exceeds 4 KiB" }
-                        if (value != "true") JSONObject(value)
-                    } else {
-                        val state = it.getString("state")
-                        require(state.toByteArray().size <= 65536) { "Watch state exceeds 64 KiB" }
-                        JSONObject(state)
-                    }
+                val state = it.getString("state")
+                require(state.toByteArray().size <= 65536) { "Watch state exceeds 64 KiB" }
+                JSONObject(state)
+                if (it.getBoolean("triggered")) {
+                    val value = it.getString("value")
+                    require(value.toByteArray().size <= 4096) { "Observation exceeds 4 KiB" }
+                    if (value != "true") JSONObject(value)
                 }
             }
         } finally {
@@ -260,18 +247,6 @@ internal object WatchProbe {
                 }
             })
         }
-    }
-
-    suspend fun check(app: Context, spec: JobSpec, now: Long, scratch: JSONObject): JSONObject {
-        currentCoroutineContext().ensureActive()
-        val request =
-            JSONObject()
-                .put("check", spec.check)
-                .put("now", now)
-                .put("scratch", scratch)
-                .put("sample", spec.url?.let { get(it) } ?: JSONObject.NULL)
-        currentCoroutineContext().ensureActive()
-        return submit(app, request)
     }
 
     private val slot = kotlinx.coroutines.sync.Mutex()

@@ -34,6 +34,7 @@ class AgentRuntimeTest : World {
     private val release = CompletableDeferred<Unit>()
     private val coordinator = CompletableDeferred<Unit>()
     private val asks = CopyOnWriteArrayList<String>()
+    private var onCoordinator: () -> Unit = {}
     private var childFailure: String? = null
 
     init {
@@ -46,7 +47,7 @@ class AgentRuntimeTest : World {
     override fun prepare(id: String) {}
     override fun ask(id: String, nudge: String?) = flow<InferenceEvent> {
         asks.add(id)
-        if (id == root) coordinator.complete(Unit) else {
+        if (id == root) { onCoordinator(); coordinator.complete(Unit) } else {
             requested.complete(Unit)
             release.await()
             childFailure?.let { error(it) }
@@ -66,6 +67,44 @@ class AgentRuntimeTest : World {
         runBlocking { scope.coroutineContext.job.cancelAndJoin() }
         chats.db.close()
         dir.deleteRecursively()
+    }
+
+    @Test fun privateWatchLimitsSurviveReopeningTheBoard() {
+        store.swarm.restrict(root, Restrictions(setOf(Tools.Group.PHONE), true))
+        store.swarm.restrict(root, Restrictions(emptySet(), false))
+        val reopened = Chats(object : ContextWrapper(null) { override fun getFilesDir() = dir }).db
+        try {
+            val limits = SwarmStore(reopened).limits(root)
+            assertTrue(limits.privateData)
+            assertEquals(Tools.Group.entries.toSet(), limits.effective)
+        } finally { reopened.close() }
+    }
+
+    @Test fun watchCoordinatorOwnsWorkersAndRestrictedReplies() = runBlocking {
+        withTimeout(10000) {
+            val roles = CopyOnWriteArrayList<TurnAuthority>()
+            onCoordinator = {
+                roles.add(worker.authority(root))
+                if (roles.size == 1) {
+                    agents.swarmSpawn(root, SwarmSpec("poet", "Write couplets"))
+                    agents.postBoard(root, "Use a short title")
+                }
+            }
+            val task = async {
+                worker.admitWatch(WatchWake(root, "w-news", "New stories", "match"), true) { true }
+            }
+            requested.await()
+            worker.join(root)
+            assertFalse(task.isCompleted)
+            val child = store.chat(agents.list(root).single().chatId)!!
+            assertTrue(agents.access(child, child.agent!!).web)
+            assertTrue(agents.readBoard(root).getJSONArray("messages").length() > 0)
+            release.complete(Unit)
+            assertTrue(task.await())
+            assertTrue(roles.size >= 2)
+            assertTrue(roles.all { it == TurnAuthority.Resumption })
+            assertFalse(ActiveRuns.hasPending(active))
+        }
     }
 
     @Test fun taskCompletionWakesIdleParentAndFollowupRevivesChild() = runBlocking {
@@ -206,7 +245,7 @@ class AgentRuntimeTest : World {
         val off = AgentPolicy.disabled(parent, ChildTools())
         val access = AgentPolicy.ChildAccess(AgentKind.DIRECT, off, emptySet(), Linux.State.READY)
         assertTrue(access.permits("guide") && access.permits("guideInfo"))
-        for (op in listOf("sh", "shs", "read", "write", "copy", "lookAt", "recent", "liveWatch", "schedule",
+        for (op in listOf("sh", "shs", "read", "write", "copy", "lookAt", "recent", "watch", "watchStop", "watchList", "schedule",
             "notify", "ask", "trial", "testTriage", "modelSearch", "modelAdd", "modelRemove", "learn",
             "note", "ask_user", "agentSpawn", "agentStopAll", "swarmSpawn", "sleep", "unknown", "linux") + Tools.SCREEN_CALLS)
             assertFalse(op, access.permits(op))

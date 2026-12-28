@@ -95,11 +95,12 @@ class ProgramBudgetTest {
             assertTrue("copy" in tools(Tools.capabilities(emptySet(), true, Linux.State.READY)))
             assertFalse("linux" in tools(Tools.capabilities(emptySet(), true, Linux.State.SETTING_UP)))
             assertFalse("schedule.add" in tools(Tools.capabilities(emptySet(), true, Linux.State.READY, guest = true)))
-            val last = Tools.capabilities(emptySet(), true, Linux.State.READY, waitSpec("origin", 5))
-            assertFalse("schedule.wait" in tools(last))
+            val last = Tools.capabilities(emptySet(), true, Linux.State.READY, authority = TurnAuthority.Resumption)
+            assertTrue("watch.list" in tools(last) && "swarm.spawn" in tools(last))
+            assertFalse("watch" in tools(last) || "schedule.add" in tools(last))
             val script = Tools.capabilities(setOf(Tools.Group.MEMORY), true, Linux.State.READY,
                 job = spec("""{"inSeconds":60}"""), script = true)
-            assertTrue("notify" in tools(script) && "db" !in tools(script) && "schedule.wait" !in tools(script))
+            assertTrue("notify" in tools(script) && "db" !in tools(script) && "watch" !in tools(script))
         } finally { js.close() }
     }
 }

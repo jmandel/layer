@@ -102,7 +102,7 @@ internal class Subscription(val json: JSONObject) {
             }
 
     init {
-        require(id.matches(Regex("""[a-fA-F0-9]{8}-[a-fA-F0-9]{4}(?:-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{12})?/[1-9]\d*""")))
+        require(id.matches(Regex("""(?:watch/w-)?[a-fA-F0-9]{8}-[a-fA-F0-9]{4}(?:-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{12})?/[1-9]\d*""")))
         require(sourceAllowed(pkg) && epoch > 0 && expires > 0)
         val keys =
             setOf(

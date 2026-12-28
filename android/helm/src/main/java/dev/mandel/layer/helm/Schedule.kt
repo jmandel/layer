@@ -110,20 +110,12 @@ internal sealed interface Schedule {
     }
 }
 
-internal const val MAX_WAIT_HOPS = 5
 
 internal fun JSONObject.only(vararg fields: String) {
     keys().forEach { require(it in fields) { "Unknown field $it" } }
 }
 
 internal fun JSONObject.text(key: String) = (get(key) as? String)?.takeIf { it.isNotBlank() } ?: error("Expected nonempty $key")
-
-internal enum class JobKind {
-    ROUTINE,
-    TIMER,
-    WATCH,
-    NOTIFICATION_WAIT
-}
 
 internal enum class ConversationMode {
     THIS_CHAT,
@@ -274,13 +266,6 @@ internal data class JobSpec(
     val chatId: String?,
     val maxSteps: Int?,
     val json: String,
-    val waitHop: Int = 0,
-    val kind: JobKind = JobKind.ROUTINE,
-    val chain: String? = null,
-    val until: Long? = null,
-    val everySeconds: Long? = null,
-    val url: String? = null,
-    val check: String? = null,
     val threadMode: ConversationMode? = null,
     val bindings: List<Binding> = emptyList(),
     val triage: Boolean = false,
@@ -300,17 +285,14 @@ internal data class JobSpec(
     fun resetScratch(next: JobSpec) = prompt != next.prompt || code != next.code || bindings != next.bindings || off != next.off
 
     val label
-        get() = if (phased) "${phases.size} phases" else time?.label ?: (trigger as? Trigger.Notification)?.filter?.packageName ?: "Watch every $everySeconds s"
+        get() = if (phased) "${phases.size} phases" else time?.label ?: (trigger as? Trigger.Notification)?.filter?.packageName ?: error("Missing routine trigger")
 
     val recurring: Boolean
-        get() = waitHop == 0 && (phased || time?.recurring == true || trigger is Trigger.Notification)
+        get() = (phased || time?.recurring == true || trigger is Trigger.Notification)
 
     val cadenceTag: String
         get() = when {
             phased -> "Multi-phase"
-            kind == JobKind.WATCH -> "One-time watch"
-            kind == JobKind.NOTIFICATION_WAIT -> "One-time wait"
-            kind == JobKind.TIMER -> "One-time check-in"
             trigger is Trigger.Notification -> "Recurring · on notification"
             time?.recurring == true -> "Recurring"
             else -> "One-time"
@@ -319,8 +301,6 @@ internal data class JobSpec(
     val cadenceSummary: String
         get() = when {
             phased -> "Multi-phase · $label"
-            kind == JobKind.WATCH -> "One-time watch · checks every ${everySeconds ?: 0} s"
-            kind == JobKind.NOTIFICATION_WAIT -> "One-time wait · $label"
             trigger is Trigger.Notification -> "Recurring · on $label notification"
             time is Schedule.Once -> "One-time"
             time != null -> "Recurring · ${time!!.label}"
@@ -332,176 +312,22 @@ internal data class JobSpec(
 
     init {
         require(notificationPackages.size <= 8)
-        if (phased) require(kind == JobKind.ROUTINE && initialPhase in phases && trigger == null)
+        if (phased) require(initialPhase in phases && trigger == null)
         require(json.length <= 200_000) { "Oversized job" }
     }
 
     companion object {
-        fun wait(
-            source: String,
-            args: JSONObject,
-            model: ModelChoice,
-            off: Set<Tools.Group>,
-            hop: Int,
-            now: Long = System.currentTimeMillis(),
-            parent: JobSpec? = null,
-            action: String = "wait",
-            resolve: (String) -> String = { it }
-        ): JobSpec {
-            val kind =
-                when (action) {
-                    "watch" -> JobKind.WATCH
-                    "waitForNotification" -> JobKind.NOTIFICATION_WAIT
-                    "wait" -> when {
-                        args.has("http") -> JobKind.WATCH
-                        args.has("notification") -> JobKind.NOTIFICATION_WAIT
-                        else -> JobKind.TIMER
-                    }
-                    else -> error("Unknown wait")
-                }
-            val a = JSONObject(args.toString()).apply { remove("action") }
-            require(a.toString().length <= 200000)
-            val prompt = a.text("prompt")
-            a.remove("prompt")
-            val until =
-                if (kind == JobKind.TIMER) parent?.until ?: (now + 10800000)
-                else {
-                    val at =
-                        if (a.get("until") is String) Instant.parse(a.getString("until")).toEpochMilli()
-                        else a.number("until", 1, 253402300799999L)
-                    a.remove("until")
-                    require(at <= now + 86400000)
-                    at
-                }
-            require(now < until)
-            val o =
-                JSONObject()
-                    .put("v", 1)
-                    .put("kind", kind.name)
-                    .put("prompt", prompt)
-                    .put("model", (parent?.model ?: model).json())
-                    .put("off", JSONArray((off + parent?.off.orEmpty()).map { it.name }))
-                    .put("chain", parent?.chain ?: newId())
-                    .put("hop", hop)
-                    .put("until", until)
-            when (kind) {
-                JobKind.TIMER -> {
-                    if (a.has("afterSeconds")) {
-                        a.only("afterSeconds", "lateSeconds")
-                        a.put("seconds", a.remove("afterSeconds"))
-                    }
-                    a.only("seconds", "lateSeconds")
-                    o.put("seconds", a.number("seconds", 5, 1800))
-                        .put("lateSeconds", if (a.has("lateSeconds")) a.number("lateSeconds", 1, 1800) else 300L)
-                }
-                JobKind.WATCH -> {
-                    val http = if (action == "wait") {
-                        a.only("http")
-                        a.getJSONObject("http").also { it.text("url") }
-                    } else a
-                    http.only("everySeconds", "check", "url")
-                    o.put("everySeconds", http.number("everySeconds", 60, 3600)).put("check", http.text("check"))
-                    if (http.has("url")) o.put("url", http.text("url"))
-                }
-                else -> {
-                    val filter = if (action == "wait") {
-                        a.only("notification")
-                        a.getJSONObject("notification")
-                    } else a
-                    o.put("filter", NotificationFilter.parse(filter, resolve).json())
-                }
-            }
-            val next = parse(o, source = source)
-            if (parent != null) {
-                require(kind == parent.kind && until <= parent.until!! && hop == parent.waitHop + 1)
-                if (kind != JobKind.TIMER)
-                    require(
-                        next.trigger == parent.trigger &&
-                            next.prompt == parent.prompt &&
-                            next.url == parent.url &&
-                            next.check == parent.check &&
-                            next.everySeconds == parent.everySeconds)
-            }
-            return next
-        }
-
         fun parse(
             raw: JSONObject,
             inherited: Set<Tools.Group> = emptySet(),
             default: ModelChoice = ModelChoice(),
             source: String? = null,
             legacyId: String? = null,
-            due: Long = 0
         ): JobSpec {
             val o = JSONObject(raw.toString())
             require(o.toString().length <= 200000)
             if (o.has("v")) o.number("v", 1, 1)
             require(o.has("initialPhase") == o.has("phases"))
-            if (o.optInt("waitHop") > 0) {
-                require(!o.has("phases"))
-                require(!o.has("v") && !o.has("js"))
-                val body = o.getJSONObject("ask")
-                val delay = (Schedule.parse(o.getJSONObject("when")) as Schedule.Once).delay / 1000
-                val late = if (o.has("lateSeconds")) o.number("lateSeconds", 1, Int.MAX_VALUE.toLong()) else 300L
-                return parse(
-                    JSONObject()
-                        .put("v", 1)
-                        .put("kind", "TIMER")
-                        .put("seconds", delay)
-                        .put("lateSeconds", late)
-                        .put("chain", legacyId ?: newId())
-                        .put("until", due + late * 1000)
-                        .put("hop", o.get("waitHop"))
-                        .put("prompt", body.text("prompt"))
-                        .put("model", body.choice(default).json())
-                        .put("off", JSONArray(body.disabled().map { it.name })),
-                    source = source ?: body.text("chatId"))
-            }
-            val kind = JobKind.valueOf(o.optString("kind", "ROUTINE"))
-            if (kind != JobKind.ROUTINE) {
-                require(o.has("v") && o.has("model") && o.has("off"))
-                val keys = arrayOf("v", "kind", "chain", "hop", "until", "prompt", "model", "off")
-                val trigger =
-                    when (kind) {
-                        JobKind.TIMER -> {
-                            o.only(*keys, "seconds", "lateSeconds")
-                            Trigger.Time(Schedule.Once(0, o.number("seconds", 5, 1800) * 1000))
-                        }
-                        JobKind.WATCH -> {
-                            o.only(*keys, "check", "everySeconds", "url")
-                            o.number("everySeconds", 60, 3600)
-                            o.text("check")
-                            if (o.has("url")) {
-                                require(Tools.Group.WEB !in o.disabled())
-                                val uri = java.net.URI(o.text("url"))
-                                require(uri.scheme == "https" && uri.host != null && uri.userInfo == null && uri.fragment == null)
-                            }
-                            null
-                        }
-                        else -> {
-                            o.only(*keys, "filter")
-                            Trigger.Notification(NotificationFilter.parse(o.getJSONObject("filter")))
-                        }
-                    }
-                return JobSpec(
-                    "Check back",
-                    trigger,
-                    if (kind == JobKind.TIMER) o.number("lateSeconds", 1, Int.MAX_VALUE.toLong()) * 1000 else 0,
-                    null,
-                    o.text("prompt"),
-                    o.choice(default),
-                    o.disabled(),
-                    source,
-                    null,
-                    o.toString(),
-                    o.number("hop", 1, 5).toInt(),
-                    kind,
-                    o.text("chain"),
-                    o.number("until", 1, 253402300799999L),
-                    (o.opt("everySeconds") as? Number)?.toLong(),
-                    o.opt("url") as? String,
-                    o.opt("check") as? String)
-            }
             o.only(
                 "name",
                 "v",
@@ -517,9 +343,8 @@ internal data class JobSpec(
                 "triage",
                 "model",
                 "off",
-                "memory",
-                "waitHop")
-            require(!o.has("waitHop") || o.number("waitHop", 0, 0) == 0L)
+                "memory")
+            require(o.optString("kind", "ROUTINE") == "ROUTINE")
             val name = o.text("name").trim().also { require(it.length <= 160) }
             require(listOf("when", "trigger", "phases").count(o::has) == 1 && o.has("js") != o.has("ask"))
             val phases = sortedMapOf<String, PhaseSpec>()

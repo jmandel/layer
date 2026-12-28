@@ -8,71 +8,85 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
-import dev.mandel.layer.design.LayerIcons
 
 @Composable
 internal fun WatchSheet(
-    agent: Agent, watch: LiveWatchView, dismiss: () -> Unit,
-    onStop: () -> Unit = { agent.stopWatching(watch.chatId, watch.token) },
+    agent: Agent, watches: List<WatchView>, dismiss: () -> Unit,
+    onStop: (WatchView) -> Unit = { agent.stopWatching(it.chatId, it.id) },
 ) {
-    val status = watch.watchSegment()
-    var expanded by remember(watch.token) { mutableStateOf(false) }
-    val heading = if (status.deadline != null && !watch.on.screen && watch.on.notification == null &&
-        watch.on.everySeconds != null) "Watching every ${watch.on.everySeconds} seconds" else status.full
-    val trigger = buildList {
-        if (watch.on.screen) add("Screen changes in ${watch.app}")
-        watch.on.notification?.let { add("Notifications from ${it.packageName}") }
-        watch.on.everySeconds?.let { add("Every $it seconds") }
-    }.joinToString(" · ")
+    val now by produceState(System.currentTimeMillis()) {
+        while (true) {
+            kotlinx.coroutines.delay(1000)
+            value = System.currentTimeMillis()
+        }
+    }
+    val clock = android.text.format.DateFormat.is24HourFormat(androidx.compose.ui.platform.LocalContext.current)
     ModalBottomSheet(dismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
         containerColor = MaterialTheme.colorScheme.surfaceContainerLow) {
         Column(Modifier.fillMaxWidth().navigationBarsPadding().verticalScroll(rememberScrollState())
             .padding(horizontal = 24.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("Live watch", Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
-                if (!status.ready) WatchCountdown(watch.deadline)
-            }
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Icon(painterResource(LayerIcons.Visibility), null, Modifier.size(20.dp), tint = MaterialTheme.colorScheme.primary)
-                Text(heading, Modifier.semantics { liveRegion = LiveRegionMode.Polite },
-                    color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.titleMedium)
-            }
-            Text(watch.purpose)
-            if (status.ready) {
-                Text(if (watch.expired) "Screen closed. Update saved for this chat."
-                    else "The update will be delivered to this chat after the current answer.")
-            }
-            WatchField("Checks completed", watch.checks.toString())
-            WatchField("Trigger", trigger)
-            if (!status.ready || watch.canPreview) FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (!status.ready) FilledTonalButton(
-                    { agent.watches.checkNow(watch.token) }, enabled = watch.canCheck,
-                ) { Text("Check now") }
-                if (watch.canPreview) {
-                    var viewing by remember(watch.token) { mutableStateOf(false) }
-                    OutlinedButton({ viewing = true }) { Text("View screen") }
-                    if (viewing) WatchPreviewDialog(agent, watch) { viewing = false }
+            Text("Watching · ${watches.size}", style = MaterialTheme.typography.titleLarge)
+            for (watch in watches) key(watch.id) {
+                HorizontalDivider()
+                val trigger = when (val on = watch.on) {
+                    is WatchTrigger.Poll -> watch.liveUntil?.let {
+                        "● Every ${on.seconds}s · Live for ${((it - now + 59999) / 60000).coerceAtLeast(0)} more min"
+                    } ?: "○ Coasting · About every 15 minutes"
+                    is WatchTrigger.Notification -> "Notifications from ${on.filter.packageName}"
+                    is WatchTrigger.Timer -> "Check back at ${formatHumanTime(watch.due ?: on.due, now, is24Hour = clock)}"
+                    WatchTrigger.Screen -> "Screen changes in ${watch.app}"
                 }
-            }
-            HorizontalDivider()
-            DisclosureRow("Technical details", expanded, { expanded = !expanded })
-            if (expanded) SelectionContainer {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(watch.on.json().toString(2).orEmpty(), fontFamily = FontFamily.Monospace)
-                    if (watch.resources.isNotEmpty()) Text(watch.resources.joinToString("\n"))
-                    Text(watch.code, fontFamily = FontFamily.Monospace)
+                Text(watch.purpose, style = MaterialTheme.typography.titleMedium)
+                Text(if (watch.renewable) "Watch expired" else trigger,
+                    Modifier.semantics { liveRegion = LiveRegionMode.Polite }, color = MaterialTheme.colorScheme.primary)
+                if (watch.pending > 0) Text(if (watch.expired) "Screen closed. Update saved for this chat."
+                    else "Update ready · ${watch.pending} pending")
+                if (watch.on !is WatchTrigger.Timer) {
+                    fun age(at: Long): String {
+                        val seconds = ((now - at) / 1000).coerceAtLeast(0)
+                        return if (seconds < 60) "${seconds}s ago" else "${seconds / 60}m ago"
+                    }
+                    if (watch.on == WatchTrigger.Screen) WatchField("Checks completed", watch.checks.toString())
+                    else {
+                        Text((watch.lastChecked?.let { "Checked ${age(it)}" } ?: "No checks yet") +
+                            " · " + (watch.lastMatched?.let { "Last match ${age(it)}" } ?: "No matches yet"))
+                        Text("${watch.wakes} of 6 wakes this hour")
+                        if (watch.liveUntil != null) Text("Then about every 15 minutes")
+                        if (watch.powerLimited) Text("Live polling paused while the phone is unplugged and asleep.")
+                        if (watch.failures > 0) Text("Consecutive failures · ${watch.failures}")
+                    }
                 }
-            }
-            HorizontalDivider()
-            TextButton(onStop) {
-                Text(if (status.ready) "Cancel pending update" else "Stop watching", color = MaterialTheme.colorScheme.error)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (watch.renewable) FilledTonalButton({ agent.watches.renew(watch.id) }) { Text("Renew") }
+                    if (watch.status == WatchStatus.Watching && watch.on !is WatchTrigger.Timer)
+                        FilledTonalButton({ agent.watches.checkNow(watch.id) }, enabled = watch.canCheck) { Text("Check now") }
+                    if (watch.canAccelerate) OutlinedButton({ agent.watches.goLive(watch.id) }) { Text("Go live") }
+                    if (watch.canPreview) {
+                        var viewing by remember { mutableStateOf(false) }
+                        OutlinedButton({ viewing = true }) { Text("View screen") }
+                        if (viewing) WatchPreviewDialog(agent, watch) { viewing = false }
+                    }
+                    TextButton({ onStop(watch) }) {
+                        Text(if (watch.pending > 0 && !watch.repeat) "Cancel pending update" else "Stop watching",
+                            color = MaterialTheme.colorScheme.error)
+                    }
+                }
+                var expanded by remember { mutableStateOf(false) }
+                DisclosureRow("Technical details", expanded, { expanded = !expanded })
+                if (expanded) SelectionContainer {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(trigger)
+                        Text("Expires ${formatHumanTime(watch.expiresAt, now, is24Hour = clock)}")
+                        watch.on.notification?.let { Text(it.json().toString(2).orEmpty()) }
+                        if (watch.resources.isNotEmpty()) Text(watch.resources.joinToString("\n"))
+                        Text(watch.code, fontFamily = FontFamily.Monospace)
+                    }
+                }
             }
         }
     }
@@ -88,11 +102,11 @@ private fun WatchField(name: String, value: String) {
 }
 
 @Composable
-private fun WatchPreviewDialog(agent: Agent, watch: LiveWatchView, dismiss: () -> Unit) {
+private fun WatchPreviewDialog(agent: Agent, watch: WatchView, dismiss: () -> Unit) {
     val display = watch.display ?: return
-    var retained by remember(watch.token) { mutableStateOf(false) }
-    DisposableEffect(agent, watch.token) {
-        val release = agent.watches.preview(watch.token)
+    var retained by remember(watch.id) { mutableStateOf(false) }
+    DisposableEffect(agent, watch.id) {
+        val release = agent.watches.preview(watch.id)
         if (release == null) dismiss() else retained = true
         onDispose { release?.invoke() }
     }

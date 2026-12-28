@@ -50,7 +50,7 @@ internal class AgentRuntime(
         val base = boundary?.let(parent::branch) ?: Chat(newId(), spec.name)
         val link = AgentLink(parentId, parentId, spec.name, kind, spec.task, boundary)
         val child = base.copy(title = spec.name, agent = link, model = spec.model ?: parent.model,
-            off = AgentPolicy.disabled(parent, spec.tools), updatedAt = System.currentTimeMillis(),
+            off = AgentPolicy.disabled(parent, spec.tools) + swarm.limits(parentId).effective, updatedAt = System.currentTimeMillis(),
             originRoutineId = null, originRunId = null,
             spent = 0, tokensIn = 0, tokensOut = 0)
         dispatch(parentId, swarm.register(child, parent.title, spec.task))
@@ -264,7 +264,7 @@ internal class AgentRuntime(
     fun access(child: Chat?, link: AgentLink): AgentPolicy.ChildAccess {
         val parent = store.chat(link.parentId)
         return AgentPolicy.ChildAccess(link.kind, child?.off ?: Tools.Group.entries.toSet(),
-            parent?.off ?: Tools.Group.entries.toSet(), linuxState())
+            (parent?.off ?: Tools.Group.entries.toSet()) + swarm.limits(link.parentId).effective, linuxState())
     }
 
     fun describe(member: AgentMember): JSONObject {

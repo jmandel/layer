@@ -66,14 +66,10 @@ class ScratchStoreTest {
         put("last", "0", c = c.step("last"))
     }
 
-    @Test fun onlyInteractiveAndSameChatCheckInsInherit() {
-        val wait = waitSpec(chat.id)
+    @Test fun conversationAndRoutineScratchExcludeGuests() {
         assertTrue(ScratchStore.allowed(chat.id, null, false, false))
-        assertTrue(ScratchStore.allowed(chat.id, wait, false, false))
-        assertFalse(ScratchStore.allowed("other", wait, false, false))
-        assertFalse(ScratchStore.allowed(chat.id, wait.copy(waitHop = 0), false, false))
         assertFalse(ScratchStore.allowed(chat.id, null, true, false))
-        assertFalse(ScratchStore.allowed(chat.id, wait, false, true))
+        assertFalse(ScratchStore.allowed(chat.id, null, false, true))
     }
 
     @Test

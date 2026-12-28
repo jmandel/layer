@@ -10,8 +10,6 @@ import org.json.JSONObject
 internal sealed interface ScratchScope {
     data class Routine(val id: String) : ScratchScope
 
-    data class Watch(val chain: String) : ScratchScope
-
     data object Conversation : ScratchScope
 }
 
@@ -31,8 +29,6 @@ internal class RunEffects {
     }
 }
 
-internal const val WAIT_TIMEOUT = "wait-timeout"
-
 internal data class Execution(
     val spec: JobSpec,
     val claimId: String = newId(),
@@ -42,19 +38,12 @@ internal data class Execution(
     val slot: String = "",
     val input: String? = null,
     val targetChatId: String? = spec.chatId,
-    val fence: Long = 0,
-    val deadline: Long = Long.MAX_VALUE,
     val background: Boolean = false,
     val lease: TriggerLease? = null,
     val reply: Ask? = null,
     val effectiveScript: EffectiveScript? = null,
     val dryRun: Boolean = false,
-    val scratchScope: ScratchScope =
-        when (spec.kind) {
-            JobKind.ROUTINE -> ScratchScope.Routine(jobId)
-            JobKind.WATCH -> ScratchScope.Watch(spec.chain!!)
-            else -> ScratchScope.Conversation
-        },
+    val scratchScope: ScratchScope = ScratchScope.Routine(jobId),
     val effects: RunEffects = RunEffects(),
     val activePhase: String? = spec.initialPhase,
     val armGeneration: Long = 0,
@@ -62,9 +51,6 @@ internal data class Execution(
 ) {
     val off
         get() = spec.off
-
-    val routineTurn
-        get() = spec.kind == JobKind.ROUTINE
 
     val targetsOrigin
         get() = spec.threadMode == ConversationMode.THIS_CHAT
@@ -83,56 +69,6 @@ internal const val FOREGROUND_TIMEOUT_MS = 60 * 60_000L
 
 internal class SchedulerPreemptedException(val stopReason: Int) :
     CancellationException("Interrupted by Android (reason $stopReason)")
-
-internal enum class Authority {
-    Interactive,
-    Resumption,
-    Routine,
-    Guest,
-    Probe
-}
-
-internal fun checkScheduling(action: String, scheduled: JobSpec?, guest: Boolean, probe: Boolean = false) {
-    val authority =
-        when {
-            probe -> Authority.Probe
-            guest -> Authority.Guest
-            scheduled == null -> Authority.Interactive
-            scheduled.waitHop > 0 -> Authority.Resumption
-            else -> Authority.Routine
-        }
-    check(authority == Authority.Interactive || authority == Authority.Resumption) {
-        "Only an interactive chat or its check-in may schedule"
-    }
-    when (action) {
-        "list",
-        "get",
-        "cancelWait" -> return
-        "wait",
-        "watch",
-        "waitForNotification" ->
-            if (scheduled != null) {
-                check(scheduled.waitHop < MAX_WAIT_HOPS)
-                check(action == "wait" || action == scheduled.waitAction)
-            }
-        "add",
-        "pause",
-        "resume",
-        "remove",
-        "runNow",
-        "workspace" -> check(authority == Authority.Interactive)
-        else -> error("Unknown schedule action")
-    }
-}
-
-internal val JobSpec.waitAction
-    get() =
-        when (kind) {
-            JobKind.TIMER -> "wait"
-            JobKind.WATCH -> "watch"
-            JobKind.NOTIFICATION_WAIT -> "waitForNotification"
-            else -> error("Not a wait")
-        }
 
 internal class ScriptEffects(
     private val legacy: Boolean = true,
@@ -262,12 +198,6 @@ internal class ScheduledRunner(
 
     private suspend fun execute(run: Execution): Outcome {
         val spec = run.spec
-        if (spec.waitHop > 0) {
-            val prompt = checkNotNull(spec.prompt)
-            return chat(run, if (run.slot == WAIT_TIMEOUT)
-                "Wait timed out. The condition was not confirmed by the deadline. Original request\n$prompt"
-            else prompt)
-        }
         run.reply?.let {
             val reply = chat(run, it.text)
             return reply.copy(notice = run.effects.notice ?: reply.notice)

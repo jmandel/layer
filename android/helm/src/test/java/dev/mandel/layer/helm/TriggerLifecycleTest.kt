@@ -104,13 +104,14 @@ class TriggerLifecycleTest {
     }
 
     @Test
-    fun deletionClearsAllLinksAndWaitButPreservesHistory() {
+    fun deletionClearsAllLinksAndWatchesButPreservesHistory() {
         val resolved = working()
         db.transition(resolved, TriggerAction.Resolve, "{}")
         db.finish(resolved.claimId, Outcome(ResultKind.Success, "private", "source"))
         val active = working()
-        db.replaceWait("source", waitSpec("source"), time) {}
+        val watch = db.watches.install("source", WatchSpec("Timer", WatchTrigger.Timer(time.now + 3000, null)), time)
         db.forget("source")
+        assertNull(db.watches.get(watch.id))
         reject { db.transition(active, TriggerAction.Resolve, "{}") }
         db.finish(active.claimId, Outcome(ResultKind.Success, "private", "source"))
         assertEquals(TriggerState.Resolved, state(resolved).state)

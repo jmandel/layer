@@ -144,12 +144,12 @@ class JsSessionTest {
             WatchProbe.evaluate(
                 org.json
                     .JSONObject()
-                    .put("check", body)
-                    .put("scratch", org.json.JSONObject())
+                    .put("code", body)
+                    .put("state", "{}").put("event", org.json.JSONObject())
                     .put("sample", org.json.JSONObject())
                     .put("now", 42))
         assertTrue(
-            evaluate("return typeof _call==='undefined' && typeof schedule==='undefined' && Object.isFrozen(sample)")
+            evaluate("return typeof _call==='undefined' && typeof schedule==='undefined' && Object.isFrozen(event)")
                 .getBoolean("triggered"))
         for (v in
             listOf("Promise.resolve(1)", "{a:NaN}", "[undefined]", "new Date()", "1n", "(()=>{let a={}; a.x=a;return a})()")) assertTrue(
@@ -185,10 +185,10 @@ object LoopingProbe {
     @JvmStatic
     fun main(args: Array<String>) {
         runBlocking {
-            val input = org.json.JSONObject().put("scratch", org.json.JSONObject()).put("sample", org.json.JSONObject.NULL).put("now", 0)
-            WatchProbe.evaluate(input.put("check", "return false"))
+            val input = org.json.JSONObject().put("state", "{}").put("event", org.json.JSONObject()).put("sample", org.json.JSONObject.NULL).put("now", 0)
+            WatchProbe.evaluate(input.put("code", "return false"))
             println("ready")
-            WatchProbe.evaluate(input.put("check", "while(true){}"))
+            WatchProbe.evaluate(input.put("code", "while(true){}"))
         }
     }
 }
