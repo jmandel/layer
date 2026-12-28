@@ -31,6 +31,7 @@ internal fun externalHost(url: String, gesture: Boolean): String? {
 @Suppress("DEPRECATION", "SetJavaScriptEnabled")
 internal fun sandboxWebView(
     context: Context, origin: String, html: File? = null,
+    zoomable: Boolean = true,
     external: (String, String) -> Unit = { _, _ -> },
     loaded: (WebView) -> Unit = {}, gone: () -> Unit,
 ): WebView {
@@ -51,6 +52,13 @@ internal fun sandboxWebView(
             setSupportMultipleWindows(false)
             setGeolocationEnabled(false)
             cacheMode = WebSettings.LOAD_NO_CACHE
+            if (zoomable) {
+                setSupportZoom(true)
+                builtInZoomControls = true
+                displayZoomControls = false
+                useWideViewPort = true
+                loadWithOverviewMode = true
+            }
         }
         setDownloadListener { _, _, _, _, _ -> }
         webChromeClient = object : WebChromeClient() {

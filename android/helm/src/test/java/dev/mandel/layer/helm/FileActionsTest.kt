@@ -92,4 +92,42 @@ class FileActionsTest {
             assertArrayEquals(byteArrayOf(1, 2, 3), dir.resolve(file.key).readBytes())
         } finally { dir.deleteRecursively() }
     }
+
+    @Test fun deliveryInfersMimeAndExtensionFromSourcePathAndMagicBytes() {
+        val dir = Files.createTempDirectory("delivery-infer").toFile()
+        try {
+            val pngHeader = byteArrayOf(0x89.toByte(), 'P'.code.toByte(), 'N'.code.toByte(), 'G'.code.toByte(), 13, 10, 26, 10, 0, 0)
+            // Extensionless name with source path -> infers image/png and appends .png
+            val fromSource = Attached.deliverTo(
+                { dir.resolve("att-$it") }, "Daily spend", "", "Daily spend chart",
+                FilePurpose.DELIVERABLE, "", 1024, sourceName = "01_daily_spend.png",
+            ) { it.write(pngHeader) }
+            assertEquals("image/png", fromSource.mime)
+            assertEquals("Daily spend.png", fromSource.name)
+            assertEquals("Daily spend chart", fromSource.displayTitle)
+            assertEquals("PNG", fileBadge(fromSource))
+
+            // Extensionless name with NO source path -> sniffs PNG magic bytes and preserves clean title
+            val fromMagic = Attached.deliverTo(
+                { dir.resolve("att-$it") }, "Daily spend", "", "",
+                FilePurpose.DELIVERABLE, "", 1024,
+            ) { it.write(pngHeader) }
+            assertEquals("image/png", fromMagic.mime)
+            assertEquals("Daily spend.png", fromMagic.name)
+            assertEquals("Daily spend", fromMagic.displayTitle)
+
+            // Legacy stored octet-stream attachment heals on read via magic bytes / CSV content
+            val legacyPng = dir.resolve("att-legacy-png").apply { writeBytes(pngHeader) }
+            val legacyMeta = Attached("legacy-png", "Amazon month dashboard", "application/octet-stream", pngHeader.size.toLong(), purpose = FilePurpose.DELIVERABLE)
+            assertEquals("image/png", resolvedMime(legacyMeta, legacyPng))
+            assertEquals("PNG", fileBadge(legacyMeta, resolvedMime(legacyMeta, legacyPng)))
+            assertEquals("Amazon month dashboard.png", ensureExtension(legacyMeta.name, "image/png"))
+
+            val legacyCsv = dir.resolve("att-legacy-csv").apply { writeText("date,amount\n2026-12-01,12.50\n") }
+            val legacyCsvMeta = Attached("legacy-csv", "Orders", "application/octet-stream", legacyCsv.length(), purpose = FilePurpose.DELIVERABLE)
+            assertEquals("text/csv", resolvedMime(legacyCsvMeta, legacyCsv))
+            assertEquals("CSV", fileBadge(legacyCsvMeta, resolvedMime(legacyCsvMeta, legacyCsv)))
+            assertEquals("Orders.csv", ensureExtension(legacyCsvMeta.name, "text/csv"))
+        } finally { dir.deleteRecursively() }
+    }
 }

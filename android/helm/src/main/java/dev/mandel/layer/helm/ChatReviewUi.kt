@@ -317,7 +317,12 @@ internal fun ChatWorkspaceOverlay(
                 }
                 items(files, key = { it.id }) { file ->
                     val kind = if (file.purpose == FilePurpose.DELIVERABLE) "Result" else "Attachment"
-                    ReviewRow(file.displayTitle, "$kind · ${fileBadge(file)} · ${bytes(file.size)}") {
+                    val mime by produceState(file.mime, file.id, file.mime) {
+                        if (value.isBlank() || value == "application/octet-stream") {
+                            value = withContext(Dispatchers.IO) { resolvedMime(file, agent.chats.attachment(file.id)) }
+                        }
+                    }
+                    ReviewRow(file.displayTitle, "$kind · ${fileBadge(file, mime)} · ${bytes(file.size)}") {
                         openChatFile(context, agent, chat.id, file, onView, onOpenHtml = { id, html ->
                             onOpenArtifact(ArtifactTarget.Html(id, html.id))
                         }, onTextPreview = { preview = agent.preview(it) })

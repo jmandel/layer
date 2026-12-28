@@ -1523,7 +1523,7 @@ private fun ChatPane(
                                             else Text(e.text, Modifier.padding(vertical = 8.dp), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.error)
                                         }
                                     }
-                                    deliveries[e.id]?.let { DeliverableCards(it) { file -> openFile(file) } }
+                                    deliveries[e.id]?.let { DeliverableCards(it) { file, gallery -> openFile(file, gallery) } }
                                     // Alternatives sit where the branches part: on the owner's message, or at the end of the answer they belong to.
                                     if (link == null && versions.size > 1 && e.kind == Entry.Kind.OWNER) Versions(versions, e, idle, Modifier.align(Alignment.End)) { agent.show(chat.id, it) }
                                     val ends = next == null || next.kind == Entry.Kind.OWNER
@@ -2514,29 +2514,104 @@ private fun FileRow(files: List<Attached>, onRemove: ((Attached) -> Unit)?, open
     }
 }
 
+private fun decodeInlinePreview(file: java.io.File, maxSide: Int = 1280): ImageBitmap? = runCatching {
+    if (!file.isFile) return null
+    android.graphics.ImageDecoder.decodeBitmap(android.graphics.ImageDecoder.createSource(file)) { decoder, info, _ ->
+        val w = info.size.width
+        val h = info.size.height
+        val longest = maxOf(w, h)
+        if (longest > maxSide && longest > 0) {
+            val scale = maxSide.toFloat() / longest
+            decoder.setTargetSize((w * scale).toInt().coerceAtLeast(1), (h * scale).toInt().coerceAtLeast(1))
+        }
+    }.asImageBitmap()
+}.getOrNull()
+
 @Composable
-private fun DeliverableCards(files: List<Attached>, open: (Attached) -> Unit) {
+private fun DeliverableCards(files: List<Attached>, open: (Attached, Viewing?) -> Unit) {
     val context = LocalContext.current
     val chats = context.agent.chats
+    val mimes = remember(files) { mutableStateMapOf<String, String>() }
+    val previews = remember(files) { mutableStateMapOf<String, ImageBitmap>() }
+    val spots = remember(files) { mutableMapOf<String, Rect>() }
+
+    fun mimeOf(file: Attached): String = mimes[file.id] ?: file.mime
+
+    fun imageGallery(selected: Attached): Viewing? {
+        val images = files.filter { isRasterImageMime(mimeOf(it)) && chats.attachment(it.id).isFile }
+        val index = images.indexOfFirst { it.id == selected.id }
+        if (index < 0) return null
+        val shots = images.map { f ->
+            Shot(f.displayTitle, chats.attachment(f.id), preview = previews[f.id], at = { spots[f.id] ?: Rect.Zero })
+        }
+        return Viewing(shots, index)
+    }
+
     Column(Modifier.padding(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         for (file in files) key(file.id) {
+            LaunchedEffect(file.id, file.mime) {
+                val disk = chats.attachment(file.id)
+                val resolved = withContext(Dispatchers.IO) { resolvedMime(file, disk) }
+                mimes[file.id] = resolved
+                if (isRasterImageMime(resolved) && file.id !in previews) {
+                    withContext(Dispatchers.IO) { decodeInlinePreview(disk) }?.let { previews[file.id] = it }
+                }
+            }
+            val mime = mimeOf(file)
+            val isImage = isRasterImageMime(mime)
+            val badge = fileBadge(file, mime)
+            val preview = previews[file.id]
+            val resolvedName = ensureExtension(file.name, mime)
+            val meta = buildString {
+                append(badge)
+                append(" · ")
+                append(Attached.sizeText(file.size))
+                if (!isImage && file.title.isNotBlank() && !resolvedName.equals(file.displayTitle, ignoreCase = true)) {
+                    append(" · ")
+                    append(resolvedName)
+                }
+            }
             var menu by remember { mutableStateOf(false) }
-            Surface(onClick = { open(file) }, shape = TileShape, color = MaterialTheme.colorScheme.surfaceContainer) {
-                Row(Modifier.widthIn(max = 520.dp).fillMaxWidth().padding(start = 12.dp, end = 4.dp, top = 10.dp, bottom = 10.dp),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Surface(shape = MaterialTheme.shapes.small, color = MaterialTheme.colorScheme.primaryContainer) {
-                        Text(fileBadge(file), Modifier.padding(horizontal = 10.dp, vertical = 12.dp), style = MaterialTheme.typography.labelMedium)
+            Surface(
+                onClick = { open(file, if (isImage) imageGallery(file) else null) },
+                modifier = Modifier.widthIn(max = 520.dp).fillMaxWidth(),
+                shape = TileShape,
+                color = MaterialTheme.colorScheme.surfaceContainer,
+            ) {
+                Column(Modifier.fillMaxWidth()) {
+                    if (isImage && preview != null) {
+                        Image(
+                            bitmap = preview,
+                            contentDescription = file.displayTitle,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = 260.dp)
+                                .background(MaterialTheme.colorScheme.surfaceContainerLowest)
+                                .onGloballyPositioned { spots[file.id] = it.spot() },
+                            contentScale = ContentScale.Fit,
+                        )
                     }
-                    Column(Modifier.weight(1f)) {
-                        Text(file.displayTitle, style = MaterialTheme.typography.titleSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                        Text(Attached.sizeText(file.size), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                    Box {
-                        LayerIconButton(LayerIcons.More, "Actions for ${file.displayTitle}", onClick = { menu = true })
-                        DropdownMenu(menu, { menu = false }) {
-                            DropdownMenuItem({ Text("Open with…") }, { menu = false; openExternalFile(context, chats, file) })
-                            DropdownMenuItem({ Text("Share") }, { menu = false; shareFile(context, chats, file) })
-                            DropdownMenuItem({ Text("Save to Downloads") }, { menu = false; saveToDownloads(context, chats, file) })
+                    Row(
+                        Modifier.fillMaxWidth().padding(start = 12.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        if (!isImage || preview == null) {
+                            Surface(shape = MaterialTheme.shapes.small, color = MaterialTheme.colorScheme.primaryContainer) {
+                                Text(badge, Modifier.padding(horizontal = 10.dp, vertical = 12.dp), style = MaterialTheme.typography.labelMedium)
+                            }
+                        }
+                        Column(Modifier.weight(1f)) {
+                            Text(file.displayTitle, style = MaterialTheme.typography.titleSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            Text(meta, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        Box {
+                            LayerIconButton(LayerIcons.More, "Actions for ${file.displayTitle}", onClick = { menu = true })
+                            DropdownMenu(menu, { menu = false }) {
+                                DropdownMenuItem({ Text("Open with…") }, { menu = false; openExternalFile(context, chats, file) })
+                                DropdownMenuItem({ Text("Share") }, { menu = false; shareFile(context, chats, file) })
+                                DropdownMenuItem({ Text("Save to Downloads") }, { menu = false; saveToDownloads(context, chats, file) })
+                            }
                         }
                     }
                 }

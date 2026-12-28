@@ -22,11 +22,11 @@ internal data class ChartStyle(val theme: String, val width: Int, val scale: Flo
 }
 
 /** Only the bundled host gets a port. Never expose the channel to an HTML attachment. */
-internal class ChartPage(context: Context, private val failed: (String) -> Unit) {
+internal class ChartPage(context: Context, zoomable: Boolean = true, private val failed: (String) -> Unit) {
     private var port: WebMessagePort? = null
     private val ready = CompletableDeferred<WebMessagePort>()
     private var pending: Pair<String, CompletableDeferred<String>>? = null
-    val view = sandboxWebView(context, CHART_ORIGIN, loaded = ::connect, gone = {
+    val view = sandboxWebView(context, CHART_ORIGIN, zoomable = zoomable, loaded = ::connect, gone = {
         val message = "Chart viewer stopped."
         ready.completeExceptionally(IllegalStateException(message))
         pending?.second?.completeExceptionally(IllegalStateException(message))
@@ -103,7 +103,7 @@ internal class ChartRenderer(private val app: Context) {
             val data = withContext(Dispatchers.Main.immediate) {
                 idle?.cancel()
                 try {
-                    val host = page ?: ChartPage(app) { release() }.also { page = it }
+                    val host = page ?: ChartPage(app, zoomable = false) { release() }.also { page = it }
                     host.snapshot(payload)
                 } catch (e: Exception) {
                     release()

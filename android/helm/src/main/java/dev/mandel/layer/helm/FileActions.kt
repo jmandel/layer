@@ -57,13 +57,106 @@ internal fun inferMime(name: String, explicit: String? = null): String {
     }
 }
 
-internal fun fileBadge(file: Attached): String = if (file.isHtml) "HTML" else
-    file.name.substringAfterLast('.', "").takeIf { it.matches(Regex("[a-zA-Z0-9]{1,6}")) }?.uppercase()
-        ?: when (file.mime) {
-            "application/pdf" -> "PDF"
-            "text/plain" -> "TXT"
-            else -> "FILE"
+internal fun extensionForMime(mime: String): String? = when (mime.substringBefore(';').trim().lowercase()) {
+    "text/html" -> "html"
+    "text/plain" -> "txt"
+    "text/markdown" -> "md"
+    "text/csv" -> "csv"
+    "text/tab-separated-values" -> "tsv"
+    "application/json" -> "json"
+    "application/xml", "text/xml" -> "xml"
+    "application/pdf" -> "pdf"
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" -> "xlsx"
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document" -> "docx"
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation" -> "pptx"
+    "application/vnd.ms-excel" -> "xls"
+    "application/msword" -> "doc"
+    "application/vnd.ms-powerpoint" -> "ppt"
+    "application/zip" -> "zip"
+    "image/svg+xml" -> "svg"
+    "image/jpeg" -> "jpg"
+    "image/png" -> "png"
+    "image/webp" -> "webp"
+    "image/gif" -> "gif"
+    "video/mp4" -> "mp4"
+    "audio/mpeg" -> "mp3"
+    "audio/wav", "audio/x-wav" -> "wav"
+    else -> null
+}
+
+private val fileExtPattern = Regex("[a-zA-Z0-9]{1,6}")
+
+internal fun ensureExtension(name: String, mime: String, sourcePath: String? = null): String {
+    val clean = safeFileName(name)
+    val existing = clean.substringAfterLast('.', "").takeIf { '.' in clean && fileExtPattern.matches(it) }
+    if (existing != null) return clean
+    val fromSource = sourcePath?.substringAfterLast('/')?.substringAfterLast('\\')
+        ?.let { s -> s.substringAfterLast('.', "").takeIf { '.' in s && fileExtPattern.matches(it) } }
+    val ext = fromSource?.lowercase() ?: extensionForMime(mime) ?: return clean
+    val maxBase = (80 - ext.length - 1).coerceAtLeast(1)
+    return clean.take(maxBase).trimEnd('.') + "." + ext
+}
+
+internal fun isRasterImageMime(mime: String): Boolean {
+    val type = mime.substringBefore(';').trim().lowercase()
+    return type.startsWith("image/") && type != "image/svg+xml"
+}
+
+private val extraTextMimes = setOf(
+    "application/json", "application/xml", "application/javascript", "application/x-sh", "application/yaml",
+)
+
+internal fun isTextMime(mime: String): Boolean {
+    val type = mime.substringBefore(';').trim().lowercase()
+    return type.startsWith("text/") || type in extraTextMimes
+}
+
+internal fun fileBadge(file: Attached, mime: String = file.mime): String {
+    if (mime.equals("text/html", true) || file.isHtml) return "HTML"
+    extensionForMime(mime)?.let { return it.uppercase() }
+    val ext = file.name.substringAfterLast('.', "").takeIf { '.' in file.name && fileExtPattern.matches(it) }
+    return ext?.uppercase() ?: "FILE"
+}
+
+internal fun sniffContentMime(file: File, nameHint: String = ""): String? {
+    if (!file.isFile) return null
+    val head = runCatching {
+        file.inputStream().use { input ->
+            val buf = ByteArray(4096)
+            val n = input.read(buf)
+            if (n <= 0) ByteArray(0) else buf.copyOf(n)
         }
+    }.getOrNull() ?: return null
+    if (head.isEmpty()) return null
+    sniffMagicMime(head)?.let { return it }
+    if (head.size >= 4 && head[0] == 'P'.code.toByte() && head[1] == 'K'.code.toByte() &&
+        head[2] == 3.toByte() && head[3] == 4.toByte()) {
+        val hintMime = inferMime(nameHint)
+        return if (hintMime != "application/octet-stream") hintMime else "application/zip"
+    }
+    if (isLikelyBinary(head)) return null
+    val text = head.decodeToString().trimStart('\uFEFF').trimStart()
+    val lower = text.take(256).lowercase()
+    if (lower.startsWith("<!doctype html") || lower.startsWith("<html")) return "text/html"
+    if (lower.startsWith("<svg") || (lower.startsWith("<?xml") && "<svg" in lower)) return "image/svg+xml"
+    val hintMime = inferMime(nameHint)
+    if (hintMime != "application/octet-stream") return hintMime
+    if (lower.startsWith("{") || lower.startsWith("[")) return "application/json"
+    val lines = text.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.take(3).toList()
+    if (lines.size >= 2 && lines.all { ',' in it && '\t' !in it }) {
+        val firstCommas = lines[0].count { it == ',' }
+        if (firstCommas >= 1 && lines[1].count { it == ',' } == firstCommas) return "text/csv"
+    }
+    return "text/plain"
+}
+
+internal fun resolvedMime(file: Attached, diskFile: File): String {
+    val current = file.mime.substringBefore(';').trim().lowercase()
+    if (current.isNotEmpty() && current != "application/octet-stream") return current
+    val byName = inferMime(file.name)
+    if (byName != "application/octet-stream") return byName
+    return sniffContentMime(diskFile, file.name) ?: "application/octet-stream"
+}
 
 private val externalResources = listOf("script" to "src", "link" to "href", "img" to "src").associate { (tag, attr) ->
     tag to Regex("""<$tag\b[^<>]*?\s$attr\s*=\s*["']?\s*https?://""", RegexOption.IGNORE_CASE)
@@ -86,13 +179,13 @@ internal fun scanHtmlWarnings(reader: Reader): List<String> {
     return found.map { "External <$it> resource may fail offline. Embed it in the HTML." }
 }
 
-private fun stage(ctx: Context, chats: Chats, file: Attached): File {
+private fun stage(ctx: Context, chats: Chats, file: Attached, mime: String): File {
     require(fileId.matches(file.id))
     val root = File(ctx.cacheDir, "handoff")
     val now = System.currentTimeMillis()
     root.listFiles()?.filter { it.lastModified() < now - 86_400_000L }?.forEach { it.deleteRecursively() }
     val dir = File(root, file.id).apply { mkdirs() }
-    val target = File(dir, safeFileName(file.name))
+    val target = File(dir, ensureExtension(file.name, mime))
     if (!target.exists()) {
         val tmp = File.createTempFile("copy", ".tmp", dir)
         try {
@@ -109,13 +202,14 @@ private fun stage(ctx: Context, chats: Chats, file: Attached): File {
 private fun handoff(ctx: Context, chats: Chats, file: Attached, action: String) {
     CoroutineScope(Dispatchers.Main).launch {
         try {
-            val uri = withContext(Dispatchers.IO) {
-                FileProvider.getUriForFile(ctx, "dev.mandel.layer.helm.files", stage(ctx, chats, file))
+            val (uri, mime) = withContext(Dispatchers.IO) {
+                val resolved = resolvedMime(file, chats.attachment(file.id))
+                FileProvider.getUriForFile(ctx, "dev.mandel.layer.helm.files", stage(ctx, chats, file, resolved)) to resolved
             }
             val intent = Intent(action).apply {
-                if (action == Intent.ACTION_VIEW) setDataAndType(uri, file.mime)
+                if (action == Intent.ACTION_VIEW) setDataAndType(uri, mime)
                 else {
-                    type = file.mime
+                    type = mime
                     putExtra(Intent.EXTRA_STREAM, uri)
                 }
                 clipData = ClipData.newRawUri(file.displayTitle, uri)
@@ -176,10 +270,14 @@ internal fun pdfPageCount(file: File): Int = runCatching {
     }
 }.getOrDefault(0)
 
-internal fun saveToDownloads(ctx: Context, chats: Chats, attached: Attached) =
-    saveToDownloads(ctx, attached.name, attached.mime) { out ->
-        chats.attachment(attached.id).inputStream().use { it.copyTo(out) }
+internal fun saveToDownloads(ctx: Context, chats: Chats, attached: Attached) {
+    val source = chats.attachment(attached.id)
+    val mime = resolvedMime(attached, source)
+    val name = ensureExtension(attached.name, mime)
+    saveToDownloads(ctx, name, mime) { out ->
+        source.inputStream().use { it.copyTo(out) }
     }
+}
 
 internal fun saveToDownloads(ctx: Context, name: String, mime: String, write: suspend (java.io.OutputStream) -> Unit) {
     val app = ctx.applicationContext
@@ -219,17 +317,23 @@ internal fun openChatFile(
     gallery: Viewing? = null,
 ) {
     val original = agent.chats.attachment(file.id)
+    if (file.purpose == FilePurpose.CHART_DATA) return
+    if (!original.isFile) {
+        Toast.makeText(ctx, "File unavailable", Toast.LENGTH_SHORT).show()
+        return
+    }
+    val mime = resolvedMime(file, original)
+    val html = mime == "text/html" || file.isHtml
+    val pages = if (file.pages > 0) file.pages else if (mime == "application/pdf") pdfPageCount(original) else 0
     when {
-        file.purpose == FilePurpose.CHART_DATA -> return
-        !original.isFile -> Toast.makeText(ctx, "File unavailable", Toast.LENGTH_SHORT).show()
-        file.isHtml && onOpenHtml != null -> onOpenHtml(chatId, file)
+        html && onOpenHtml != null -> onOpenHtml(chatId, file)
         gallery != null -> onView(gallery)
-        file.pages > 0 -> onView(Viewing(List(file.pages) { i ->
+        pages > 0 -> onView(Viewing(List(pages) { i ->
             Shot("${file.displayTitle}, page ${i + 1}", original, i) { Rect.Zero }
         }, 0))
-        file.mime.startsWith("image/") && file.mime != "image/svg+xml" ->
+        isRasterImageMime(mime) ->
             onView(Viewing(listOf(Shot(file.displayTitle, original) { Rect.Zero }), 0))
-        file.isText && !file.isHtml && onTextPreview != null -> onTextPreview(file)
+        (isTextMime(mime) || file.isText) && !html && onTextPreview != null -> onTextPreview(file)
         else -> openExternalFile(ctx, agent.chats, file)
     }
 }

@@ -2803,15 +2803,16 @@ class Agent(private val app: Context) {
         check(step?.kind == Entry.Kind.TOOL && step.tool?.name == "js") { "No active program" }
         require(step.files.count { it.purpose == FilePurpose.DELIVERABLE } < 8) { "At most 8 files per program" }
         val path = a.opt("path") as? String
-        val name = a.optString("name").ifBlank { path?.removePrefix("linux:")?.substringAfterLast('/').orEmpty() }
+        val sourceName = path?.removePrefix("linux:")?.substringAfterLast('/').orEmpty()
+        val name = a.optString("name").ifBlank { sourceName }
         require(name.isNotBlank()) { "Give the file a name" }
         val title = a.optString("title").trim()
         val mime = a.optString("mime").ifBlank { if (a.has("html")) "text/html" else "" }
         val limit = if (path == null) 10L shl 20 else 64L shl 20
         fun destination(key: String) = if (trial == null) chats.attachment(key) else File(app.cacheDir, "trial-att-$key")
         fun save(write: (java.io.OutputStream) -> Unit) = if (trial == null)
-            Attached.deliver(chats, name, mime, title, maxBytes = limit, write = write)
-        else Attached.deliverTo(::destination, name, mime, title, FilePurpose.DELIVERABLE, "", limit, write)
+            Attached.deliver(chats, name, mime, title, maxBytes = limit, sourceName = sourceName, write = write)
+        else Attached.deliverTo(::destination, name, mime, title, FilePurpose.DELIVERABLE, "", limit, sourceName, write)
 
         val file = if (path == null) {
             require(a.has("html") xor a.has("text")) { "Supply text or html" }

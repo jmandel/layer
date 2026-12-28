@@ -65,12 +65,12 @@ data class Attached(
         fun deliver(
             chats: Chats, name: String, mime: String? = null, title: String = "",
             purpose: FilePurpose = FilePurpose.DELIVERABLE, ref: String = "",
-            maxBytes: Long = 64L * 1024 * 1024, write: (OutputStream) -> Unit,
-        ) = deliverTo(chats::attachment, name, mime, title, purpose, ref, maxBytes, write)
+            maxBytes: Long = 64L * 1024 * 1024, sourceName: String = "", write: (OutputStream) -> Unit,
+        ) = deliverTo(chats::attachment, name, mime, title, purpose, ref, maxBytes, sourceName, write)
 
         internal fun deliverTo(
             destination: (String) -> File, name: String, mime: String?, title: String,
-            purpose: FilePurpose, ref: String, maxBytes: Long, write: (OutputStream) -> Unit,
+            purpose: FilePurpose, ref: String, maxBytes: Long, sourceName: String = "", write: (OutputStream) -> Unit,
         ): Attached {
             val id = newId()
             val target = destination(id)
@@ -89,13 +89,17 @@ data class Attached(
                 }
                 val safe = safeFileName(name)
                 val type = inferMime(safe, mime)
+                    .let { if (it == "application/octet-stream" && sourceName.isNotBlank()) inferMime(sourceName) else it }
+                    .let { if (it == "application/octet-stream") sniffContentMime(tmp, safe.ifBlank { sourceName }) ?: it else it }
+                val finalName = ensureExtension(safe, type, sourceName.ifBlank { null })
+                val finalTitle = title.ifBlank { if (finalName != safe) safe else "" }
                 val pages = if (type == "application/pdf") runCatching {
                     ParcelFileDescriptor.open(tmp, ParcelFileDescriptor.MODE_READ_ONLY).use { fd ->
                         PdfRenderer(fd).use { it.pageCount }
                     }
                 }.getOrDefault(0) else 0
-                check(tmp.renameTo(target)) { "Could not store $safe" }
-                return Attached(id, safe, type, target.length(), pages = pages, purpose = purpose, title = title, ref = ref)
+                check(tmp.renameTo(target)) { "Could not store $finalName" }
+                return Attached(id, finalName, type, target.length(), pages = pages, purpose = purpose, title = finalTitle, ref = ref)
             } finally {
                 tmp.delete()
             }

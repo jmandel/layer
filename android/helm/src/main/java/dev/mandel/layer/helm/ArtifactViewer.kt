@@ -126,8 +126,9 @@ internal fun ArtifactDestination(
             if (loading) LinearProgressIndicator(Modifier.fillMaxWidth()) else when (target) {
                 is ArtifactTarget.Html -> {
                     val file = chat?.path?.flatMap { it.files }?.find {
-                        it.id == target.fileId && it.isHtml && it.purpose != FilePurpose.CHART_DATA &&
-                            runCatching { artifactOrigin(it.id) }.isSuccess
+                        it.id == target.fileId && it.purpose != FilePurpose.CHART_DATA &&
+                            runCatching { artifactOrigin(it.id) }.isSuccess &&
+                            (it.isHtml || resolvedMime(it, agent.chats.attachment(it.id)) == "text/html")
                     }
                     if (file != null) key(file.id) { HtmlArtifactWebView(agent, host, file, gutter, companion, onClose) }
                     else ArtifactBar("HTML", "File unavailable", gutter, companion, onClose)
