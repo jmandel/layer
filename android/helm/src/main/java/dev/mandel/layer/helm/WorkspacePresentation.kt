@@ -123,6 +123,11 @@ internal data class PaneLayout(
     /** Let the lower editor temporarily use the upper display if the IME covers its half. */
     fun raiseEditor(imeHeight: Float, primaryFocused: Boolean) =
         tabletop && primaryFocused && primary.height - imeHeight < 160f
+
+    /** Which horizontal edges of the primary pane sit on the outer edges of the window. */
+    fun primaryScreenEdges(screenWidth: Float): Pair<Boolean, Boolean> =
+        if (screenWidth <= 0f) false to false
+        else (primary.x <= 1f) to (primary.x + primary.width >= screenWidth - 1f)
 }
 
 /**

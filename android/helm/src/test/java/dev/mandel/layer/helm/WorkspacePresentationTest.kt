@@ -192,4 +192,19 @@ class WorkspacePresentationTest {
         assertEquals(CompanionPane.Screen("root"), side.openStage().resolveCompanion(false, true))
         assertEquals(0.48f, settleFraction(.48f, minOpen = 0.22f, maxOpen = 0.68f), .001f)
     }
+
+    @Test fun primaryScreenEdgesTrackOnlyOuterWindowEdges() {
+        assertEquals(true to true, layout(360f).primaryScreenEdges(360f))
+        assertEquals(false to true, layout(673f, threads = true, fraction = SIDEBAR).primaryScreenEdges(673f))
+        assertEquals(true to false, layout(673f, threads = false, fraction = BALANCED).primaryScreenEdges(673f))
+        assertEquals(true to true, layout(673f, threads = true, fraction = 0f).primaryScreenEdges(673f))
+        assertEquals(true to true, layout(673f, threads = false, fraction = 0f).primaryScreenEdges(673f))
+        val tabletop = Posture(0, 600, 1200, 624, horizontal = true, halfOpen = true, separating = true, occluding = true)
+        assertEquals(true to true, layout(600f, 660f, fold = tabletop, density = 2f, inset = 24f).primaryScreenEdges(600f))
+        val rightHinge = crease.copy(left = 250, right = 270, separating = true, occluding = true)
+        assertEquals(false to true, layout(673f, fold = rightHinge).primaryScreenEdges(673f))
+        val leftHinge = crease.copy(left = 403, right = 423, separating = true, occluding = true)
+        assertEquals(true to false, layout(673f, fold = leftHinge).primaryScreenEdges(673f))
+        assertEquals(false to false, layout(0f).primaryScreenEdges(0f))
+    }
 }

@@ -141,9 +141,16 @@ internal fun Modifier.spineAccent(spine: SpineState, index: ChatSpine, entry: In
 
 @Composable
 internal fun SpineOverlay(
-    index: ChatSpine, list: LazyListState, spine: SpineState, top: Dp, onArm: () -> Unit,
+    index: ChatSpine, list: LazyListState, spine: SpineState, top: Dp,
+    allowLeft: Boolean = true, allowRight: Boolean = true, onArm: () -> Unit,
 ) {
-    if (index.turns.size < 4 || !(list.canScrollBackward || list.canScrollForward)) return
+    if ((!allowLeft && !allowRight) || index.turns.size < 4 || !(list.canScrollBackward || list.canScrollForward)) return
+    val railLeft = when {
+        !allowRight -> true
+        !allowLeft -> false
+        spine.visible -> spine.leftEdge
+        else -> false
+    }
     val current by remember(index, list, spine) {
         derivedStateOf { if (spine.visible) spine.turn else index.turnAt(list.firstVisibleItemIndex) }
     }
@@ -155,7 +162,7 @@ internal fun SpineOverlay(
         if (spine.armed && spine.guides) {
             Canvas(Modifier.matchParentSize()) {
                 for (lane in listOf(48.dp, 112.dp)) {
-                    val x = spineX(size.width, (6.dp + lane).toPx(), spine.leftEdge)
+                    val x = spineX(size.width, (6.dp + lane).toPx(), railLeft)
                     drawLine(colors.primary.copy(alpha = .18f), Offset(x, 0f), Offset(x, size.height), 1.dp.toPx())
                 }
             }
@@ -163,7 +170,7 @@ internal fun SpineOverlay(
         if (spine.armed && spine.gear != SpineGear.FULL) {
             SpineDock(index, spine.turn, spine.gear, Modifier.align(Alignment.BottomCenter))
         }
-        SpineRail(index, spine, current)
+        SpineRail(index, spine, current, railLeft)
 
         fun Modifier.spineGestures(leftEdge: Boolean) = pointerInput(spine, view, leftEdge) {
             val slop = viewConfiguration.touchSlop
@@ -264,18 +271,17 @@ internal fun SpineOverlay(
         }
 
         val zone = Modifier.width(32.dp).fillMaxHeight()
-        Box(zone.align(AbsoluteAlignment.CenterLeft).spineGestures(leftEdge = true))
-        Box(zone.align(AbsoluteAlignment.CenterRight).spineGestures(leftEdge = false))
+        if (allowLeft) Box(zone.align(AbsoluteAlignment.CenterLeft).spineGestures(leftEdge = true))
+        if (allowRight) Box(zone.align(AbsoluteAlignment.CenterRight).spineGestures(leftEdge = false))
     }
 }
 
 @Composable
-private fun SpineRail(index: ChatSpine, spine: SpineState, turn: Int) {
+private fun SpineRail(index: ChatSpine, spine: SpineState, turn: Int, leftEdge: Boolean) {
     val colors = MaterialTheme.colorScheme
     val muted = colors.onSurfaceVariant
     val accent = colors.primary
     val active = spine.visible
-    val leftEdge = spine.leftEdge
     val measurer = rememberTextMeasurer()
     val style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp, lineHeight = 14.sp)
     val fraction by animateFloatAsState(

@@ -301,6 +301,7 @@ internal fun HelmUi(
         if ((stageVisible || sideOpen && screenUse.longValue != 0L) && screen != null && runs[chatId]?.transfer == null)
             PreviewLifetime(screen, screenUse)
         val gutter = if (split) 16.dp else screenGutter(layout.primary.width.dp)
+        val (spineLeft, spineRight) = layout.primaryScreenEdges(maxWidth.value)
         val back = { navigate(current?.navigateBack(split, live)) }
         BackHandler(current != null, onBack = back)
         fun closeCompanion(collapse: Boolean = false) {
@@ -379,6 +380,7 @@ internal fun HelmUi(
                 transient != null -> OwnershipRow(transient, m.padding(horizontal = gutter))
                 chat != null -> slots.SaveableStateProvider("chat/${chat.id}") {
                     ChatPane(host, drafts, reveal, { reveal = null }, chat, runs[chat.id], group, boardVisible, gutter, m, !stageVisible,
+                        spineLeft, spineRight,
                         scheduled?.takeIf { it.startsWith("trigger/") }?.substringAfter('/')?.substringBefore('/'),
                         back, { toggleBoard() }, { onChat(it) }, { onChat(null); onScheduled(it) }, { viewing = it }) {
                         if (!split) grown = Grown(chat.id, it)
@@ -1290,7 +1292,7 @@ private fun Unread(lost: Boolean, gutter: Dp, modifier: Modifier, onBack: () -> 
 @Composable
 private fun ChatPane(
     host: Host, drafts: BoardDrafts, reveal: String?, revealed: () -> Unit, chat: Chat, run: Run?, summary: GroupSummary, boardSelected: Boolean,
-    gutter: Dp, modifier: Modifier, showLive: Boolean, triggerId: String?,
+    gutter: Dp, modifier: Modifier, showLive: Boolean, spineLeft: Boolean, spineRight: Boolean, triggerId: String?,
     onBack: () -> Unit, onOpenBoard: () -> Unit, onOpenChat: (String) -> Unit, onOpenJob: (String) -> Unit, onView: (Viewing) -> Unit, onGrow: (Rect) -> Unit,
 ) {
     val agent = LocalContext.current.agent
@@ -1520,7 +1522,7 @@ private fun ChatPane(
                                 } else if (showLive && active == null) LeftBehind(host, chat)
                             }
                         }
-                        SpineOverlay(spineIndex, state, spine, top) { follow = false }
+                        SpineOverlay(spineIndex, state, spine, top, allowLeft = spineLeft, allowRight = spineRight) { follow = false }
                     }
                     if (active == null && !spine.visible && !follow && state.canScrollForward) {
                         val scope = androidx.compose.runtime.rememberCoroutineScope()
