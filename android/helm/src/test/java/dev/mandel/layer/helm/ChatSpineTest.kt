@@ -92,6 +92,24 @@ class ChatSpineTest {
         assertFalse(labels.last().era)
     }
 
+    @Test fun railAndGearLanesMirrorAcrossTheViewport() {
+        for (inset in listOf(6f, 54f, 118f)) {
+            assertEquals(inset, spineX(360f, inset, leftEdge = true), 0f)
+            assertEquals(360f - inset, spineX(360f, inset, leftEdge = false), 0f)
+        }
+    }
+
+    @Test fun inwardPullShiftsIdenticallyFromEitherEdge() {
+        for (leftEdge in listOf(true, false)) {
+            val down = if (leftEdge) 24f else 40f
+            fun pull(dx: Float) = spinePull(down, down + if (leftEdge) dx else -dx, 2f, leftEdge)
+            assertEquals(-10f, pull(-20f), 0f)
+            assertEquals(SpineGear.FULL, SpineGear.FULL.shift(pull(108f)))
+            assertEquals(SpineGear.X4, SpineGear.FULL.shift(pull(110f)))
+            assertEquals(SpineGear.FINE, SpineGear.X4.shift(pull(238f)))
+        }
+    }
+
     @Test fun hysteresisAndDirectShifts() {
         val full = SpineGear.FULL
         val mid = SpineGear.X4

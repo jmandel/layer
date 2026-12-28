@@ -107,6 +107,13 @@ internal class SpineBucket(val y: Float) {
 
 internal data class SpineLabel(val y: Float, val text: String, val era: Boolean)
 
+internal fun spineX(width: Float, inset: Float, leftEdge: Boolean): Float =
+    if (leftEdge) inset else width - inset
+
+/** Positive pull is always toward the center, in dp. */
+internal fun spinePull(downX: Float, x: Float, density: Float, leftEdge: Boolean): Float =
+    (if (leftEdge) x - downX else downX - x) / density
+
 internal enum class SpineGear(val badge: String) {
     FULL(""), X4("×4"), FINE("FINE 1:1");
 
