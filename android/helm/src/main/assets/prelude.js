@@ -39,12 +39,32 @@ const _agentTarget = target => {
 };
 const agents = !_coordinator && _role !== 'direct' ? undefined : Object.freeze({
   ...(_coordinator ? {spawn: spec => JSON.parse(_op('agentSpawn', spec))} : {}),
-  send(name, text) {
-    if (arguments.length !== 2 || typeof text !== 'string')
+  send(name, text, opts = {}) {
+    if (arguments.length > 3 || typeof text !== 'string' || !opts || typeof opts !== 'object' || Array.isArray(opts))
       throw new TypeError('agents.send(name, text) requires a target and text');
-    return JSON.parse(_op('agentSend', {name: _agentTarget(name), text}));
+    const caller = opts.reply === 'caller';
+    const result = _op('agentSend', {name: _agentTarget(name), text, reply: caller ? 'caller' : undefined});
+    if (caller) return JSON.parse(result);
   },
   ...(_coordinator ? {
+    await(input, {timeoutMs} = {}) {
+      const list = Array.isArray(input);
+      const requestIds = (list ? input : [input]).map(r => {
+        const id = typeof r === 'string' ? r : r?.requestId;
+        if (typeof id !== 'string') throw new TypeError('Expected a requestId or {requestId}');
+        return id;
+      });
+      const results = JSON.parse(_op('agentAwait', {requestIds, timeoutMs}));
+      return list ? results : results[0];
+    },
+    ask(target, message, opts) {
+      return agents.await(agents.send(target, message, {reply:'caller'}), opts);
+    },
+    askAll(calls, opts) {
+      const requests = calls.map(c => agents.send(c.target ?? c.chatId ?? c.name ?? c.agent,
+        c.message ?? c.text, {reply:'caller'}));
+      return agents.await(requests, opts);
+    },
     capacity: () => JSON.parse(_op('agentCapacity')),
     list: () => JSON.parse(_op('agentList')),
     inspect: (name, {limit} = {}) => JSON.parse(_op('agentInspect', {name: _agentTarget(name), limit})),

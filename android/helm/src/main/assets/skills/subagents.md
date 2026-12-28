@@ -61,6 +61,33 @@ print(agents.list())
 
 Finish normally. A final reply wakes you. Send follow-ups with agents.send("review", "Check costs too"). Inspect recent work with agents.inspect("review", {limit:3}).
 
+### Waiting for private replies in JS
+
+With existing private children, reuse each conversation across rounds in one program. These calls wait for final replies without waking the coordinator model. Progress sent to parent still arrives separately. The owner can inspect the private messages.
+
+```js
+const first = agents.ask("fox", "List the costs in your draft")
+if (!first.ok) throw Error(first.error)
+const reviews = agents.askAll([
+  {name:"fox", message:"Double-check your total"},
+  {name:"ivy", message:"Check the dates in your draft"}
+], {timeoutMs:60000})
+print(reviews.map(r => r.ok ? r.text : r.error))
+```
+
+Dispatch first to overlap work. Up to four children run at once and the rest queue. Await handles in the same program. A single handle or requestId returns one result. An array returns results in input order.
+
+```js
+const reqs = [
+  agents.send("fox", "Summarize costs", {reply:"caller"}),
+  agents.send("ivy", "Summarize dates", {reply:"caller"})
+]
+const replies = agents.await(reqs, {timeoutMs:60000})
+for (const r of replies) print(r.agent, r.elapsedMs, r.ok ? r.text : r.error)
+```
+
+Each result includes requestId, agent and chatId. Handles are single-use. Only one caller request can be in flight per child. Timeout defaults to 120 seconds (1–600 seconds within the program budget). A timeout returns `{ok:false, timedOut:true, error, ...}` for unfinished calls. The child continues working and its late reply stays in the owner log. Allow time for the child to finish before asking it again.
+
 ### Standing workers
 
 Register one role with `swarm.spawn({name:"reviewer", brief:"Check totals and report to the coordinator", idle: true})`. Omit tasks and n. Helm saves the brief in the worker's chat without a board post or model call. Start it later with `board.post("Check April", {to: "reviewer"})`.

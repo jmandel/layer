@@ -201,14 +201,15 @@ class Worker(
         return true
     }
 
-    private fun readMessages(id: String): Boolean = synchronized(lock) {
+    private fun readMessages(id: String, starting: Boolean = false): Boolean = synchronized(lock) {
         val run = busy.getValue(id)
         if (run.stopped || run.armed || (id in screens && run.scheduled == null) || id !in messages) return false
         // An unattended reply must enter its own restricted turn.
         if (run.authority == TurnAuthority.Interactive && store.swarm.restricted(id)) return false
+        if (!starting && agents.hasRequest(id)) return false
         val pending = messages.getValue(id)
         val appended = agents.drain(id, pending.quiescent)
-        messages.remove(id)
+        if (!agents.hasRequest(id) || store.swarm.pendingDeliveries(id).isEmpty()) messages.remove(id)
         if (appended && run.scheduled != null && agents.idle(id)) run.delegated = false
         appended
     }
@@ -544,6 +545,7 @@ class Worker(
     suspend fun join(id: String) = synchronized(lock) { busy[id]?.job }?.join()
 
     fun stop(id: String): Unit = synchronized(lock) {
+        agents.cancelRequest(id)
         val b = busy[id] ?: return
         store.transition(id) { ScreenOwnership.Stopped }
         b.stopped = true
@@ -829,6 +831,11 @@ class Worker(
                 if (rest.isNotEmpty()) read(id, rest)
             }
             if (b.resumable) active?.clear(id)
+            val caller = b.child != null && agents.requestDelivered(id)
+            if (caller) {
+                if (b.outcome?.kind == ResultKind.Failed) runCatching { agents.fail(id, b.outcome?.text.orEmpty()) }
+                else agents.childStopped(id)
+            }
             if (deliver(id, b.notified)) return
             b.child?.let { link ->
                 if (b.reason != YieldReason.AgentWait)
@@ -838,7 +845,7 @@ class Worker(
             idleWatch(id)
             unread.hold(id, emptyList())
             b.child?.let { agents.resumeQueued(it.rootId) }
-            if (b.child != null && !b.stopped && b.outcome?.kind == ResultKind.Failed) {
+            if (!caller && b.child != null && !b.stopped && b.outcome?.kind == ResultKind.Failed) {
                 runCatching { agents.fail(id, b.outcome?.text.orEmpty()) }
             }
             b.child?.let { agents.maybeWakeQuiescent(it.rootId) }
@@ -870,6 +877,8 @@ class Worker(
     private suspend fun work(id: String) {
         val child = store.chat(id)?.agent
         var turns = 0
+        // Bind a private request before startup can fail. Later requests wait for a fresh run.
+        if (child?.kind == AgentKind.DIRECT) readMessages(id, starting = true)
         world.arrive(id)
         var lastDid = ""
         var repeats = 0

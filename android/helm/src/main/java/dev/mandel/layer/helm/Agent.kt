@@ -1951,6 +1951,8 @@ class Agent(private val app: Context) {
         } catch (e: Throwable) {
             watches.finishProgram(id, false)
             throw e
+        } finally {
+            worker.agents.endProgram(id)
         }
         awaitRunHelm(id)
         if (!isTrial) desk.session.whole()?.let { store.printed(id, e.id, it) }
@@ -2031,11 +2033,20 @@ class Agent(private val app: Context) {
                 if (_models.value.isEmpty()) refreshModelsNow(onlyIfEmpty = true)
                 resolveModel(it)
             }
-            return synchronized(worker.lock) {
+            fun checkAgentCall() {
                 worker.check(id)
                 AgentPolicy.requireAgentAccess(authority(id))
                 check(store.run(id)?.ownership == ScreenOwnership.Helm) { "Helm no longer controls this run" }
-                val agents = worker.agents
+            }
+            val agents = worker.agents
+            if (what == "agentAwait") {
+                synchronized(worker.lock) { checkAgentCall() }
+                val replies = agents.awaitReplies(id, a)
+                awaitRunHelm(id)
+                return replies.toString()
+            }
+            return synchronized(worker.lock) {
+                checkAgentCall()
                 when (what) {
                     "agentSpawn" -> agents.describe(agents.spawnDirect(id, a.directSpec(resolved)))
                     "swarmTitle" -> {
@@ -2051,7 +2062,7 @@ class Agent(private val app: Context) {
                     "boardRead" -> agents.readBoard(id, a.optInt("since"), a.optInt("limit", 20),
                         a.optJSONArray("seqs")?.let { values -> List(values.length()) { values.getInt(it) } })
                     "boardWait" -> agents.waitBoard(id, a.optInt("since"), a.optBoolean("mentionsOnly", true))
-                    "agentSend" -> JSONObject().put("seq", agents.sendDirect(id, a.getString("name"), a.getString("text")))
+                    "agentSend" -> agents.send(id, a)
                     "agentCapacity" -> agents.capacity(id)
                     "agentList" -> JSONArray(agents.list(id).map(agents::describe))
                     "agentInspect", "swarmInspect" -> agents.inspect(id, a.getString("name"), a.optInt("limit", 10))

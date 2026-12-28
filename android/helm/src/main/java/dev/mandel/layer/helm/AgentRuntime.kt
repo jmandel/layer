@@ -1,5 +1,7 @@
 package dev.mandel.layer.helm
 
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import org.json.JSONArray
@@ -67,8 +69,8 @@ internal class AgentRuntime(
         return member(parentId, child.id)
     }
 
-    private fun dispatch(rootId: String, posted: Posted): Posted {
-        if (posted.recipients.any { it != rootId }) worker.swarmChanged(rootId, delegated = true)
+    private fun dispatch(rootId: String, posted: Posted, caller: Boolean = false): Posted {
+        if (!caller && posted.recipients.any { it != rootId }) worker.swarmChanged(rootId, delegated = true)
         val members = swarm.groupSummary(rootId).value.allocated
         for (id in posted.recipients) {
             if (id == rootId || members.any { it.chatId == id && it.state == MemberState.Working }) {
@@ -81,7 +83,7 @@ internal class AgentRuntime(
     }
 
     fun forgetQueued(rootId: String) {
-        queued.remove(rootId)
+        queued.remove(rootId)?.forEach { childStopped(it) }
         publishQueue()
     }
 
@@ -93,7 +95,7 @@ internal class AgentRuntime(
     fun resumeQueued(rootId: String) {
         val pending = queued[rootId] ?: return
         val group = swarm.groupSummary(rootId).value
-        pending.retainAll(group.liveSwarm.filter {
+        pending.retainAll(group.allocated.filter {
             it.state == MemberState.Waiting || it.state == MemberState.Stopped
         }.map { it.chatId }.toSet())
         for (id in swarm.admitQueued(rootId, pending)) {
@@ -240,6 +242,102 @@ internal class AgentRuntime(
     private fun member(rootId: String, target: String, history: Boolean = false) =
         swarm.groupSummary(rootId).value.resolve(target, history) ?: error("Unknown agent @$target")
 
+    // Only the routing marker survives a timeout or the end of a JS program.
+    // The child still owns its slot and its late answer stays private.
+    private class Request(val member: AgentMember, val seq: Int) {
+        val id = java.util.UUID.randomUUID().toString()
+        val start = System.nanoTime()
+        var delivered = false
+        fun handle() = JSONObject().put("requestId", id).put("agent", member.name).put("chatId", member.chatId)
+        fun result(text: String? = null, error: String? = null) = handle()
+            .put("ok", error == null).put("text", text).put("error", error)
+            .put("elapsedMs", (System.nanoTime() - start) / 1_000_000)
+    }
+
+    private class Waiter(val request: Request) {
+        val done = CompletableDeferred<Unit>()
+        var result: JSONObject? = null
+    }
+
+    private val routes = mutableMapOf<String, Request>() // child chatId -> current request
+    private val waiters = mutableMapOf<String, Waiter>() // requestId -> program result
+
+    fun request(rootId: String, target: String, text: String): JSONObject = synchronized(worker.lock) {
+        val child = member(root(rootId).id, target)
+        require(child.kind == AgentKind.DIRECT) { "Caller replies require a private child" }
+        check(child.chatId !in routes) { "Agent @${child.name} already has a pending caller request" }
+        worker.checkAssignment(rootId)
+        val posted = swarm.postMessage(rootId, rootId, "direct", child.chatId, text,
+            generation = child.generation, queueIfBusy = true)
+        val request = Request(child, posted.seq)
+        routes[child.chatId] = request
+        waiters[request.id] = Waiter(request)
+        dispatch(rootId, posted, caller = true)
+        request.handle()
+    }
+
+    fun endProgram(rootId: String) = synchronized(worker.lock) {
+        waiters.values.removeAll { it.request.member.rootId == rootId }
+    }
+
+    suspend fun awaitReplies(rootId: String, args: JSONObject): JSONArray {
+        val ids = args.getJSONArray("requestIds")
+        val pending = synchronized(worker.lock) {
+            root(rootId)
+            List(ids.length()) { i ->
+                val id = ids.getString(i)
+                requireNotNull(waiters[id]?.takeIf { it.request.member.rootId == rootId }) {
+                    "Unknown or already consumed requestId: $id"
+                }
+            }
+        }
+        val timeout = args.optLong("timeoutMs", 120_000L).coerceIn(1_000L, 600_000L)
+        try {
+            withTimeoutOrNull(timeout) { pending.forEach { it.done.await() } }
+            return synchronized(worker.lock) {
+                JSONArray(pending.map { it.result ?: it.request.result(error = "Timed out").put("timedOut", true) })
+            }
+        } finally {
+            synchronized(worker.lock) { pending.forEach { waiters.remove(it.request.id) } }
+        }
+    }
+
+    // Stop can also arrive before the child has a job or has read its inbox.
+    fun cancelRequest(id: String) {
+        val request = routes[id] ?: return
+        childStopped(id)
+        if (request.delivered) return
+        val root = request.member.rootId
+        swarm.cancelDelivery(root, id, request.seq)
+        if (swarm.pendingDeliveries(id).isEmpty()) {
+            queued[root]?.remove(id)
+            publishQueue()
+            worker.cancelWakes(id)
+        }
+    }
+
+    fun childStopped(id: String, reason: String = "Agent stopped") {
+        settle(id, error = reason)
+    }
+
+    private fun settle(id: String, text: String? = null, error: String? = null) {
+        val request = routes.remove(id) ?: return
+        val waiter = waiters[request.id] ?: return
+        waiter.result = request.result(text, error)
+        waiter.done.complete(Unit)
+    }
+
+    // Give caller messages their own run, even if sent during another turn's tools.
+    fun hasRequest(id: String) = id in routes
+    fun requestDelivered(id: String) = routes[id]?.delivered == true
+
+    fun send(id: String, args: JSONObject): JSONObject {
+        val target = args.getString("name")
+        val text = args.getString("text")
+        return if (args.optString("reply") == "caller") request(id, target, text)
+        else JSONObject().put("seq", sendDirect(id, target, text))
+    }
+
     fun sendDirect(senderChatId: String, target: String, text: String, expectedRecipient: String? = null): Int = synchronized(worker.lock) {
         val sender = checkNotNull(store.chat(senderChatId)) { "Chat deleted" }
         val link = sender.agent
@@ -261,7 +359,13 @@ internal class AgentRuntime(
     }
 
     fun drain(id: String, quiescent: Boolean = false): Boolean {
-        val messages = swarm.pendingDeliveries(id)
+        val inbox = swarm.pendingDeliveries(id)
+        val request = routes[id]
+        val messages = when {
+            request == null -> inbox
+            inbox.firstOrNull()?.seq == request.seq -> inbox.take(1)
+            else -> inbox.takeWhile { it.seq != request.seq }
+        }
         val notice = if (quiescent && idle(id)) swarm.idleNotice(id) else null
         if (messages.isEmpty() && notice == null) return false
         val entries = messages.map {
@@ -277,6 +381,7 @@ internal class AgentRuntime(
                 channel = "board", text = notice.text)
             store.appendMessages(id, entries + summary, acknowledgements + notice.acknowledge)
         }
+        if (request != null && messages.firstOrNull()?.seq == request.seq) request.delivered = true
         return true
     }
 
@@ -290,7 +395,17 @@ internal class AgentRuntime(
 
     fun complete(id: String, text: String): Unit = synchronized(worker.lock) {
         val link = store.chat(id)?.agent ?: return@synchronized
-        if (text.isBlank() || swarm.groupSummary(link.rootId).value.allocated.none { it.chatId == id }) return@synchronized
+        if (swarm.groupSummary(link.rootId).value.allocated.none { it.chatId == id }) return@synchronized
+        val request = routes[id]?.takeIf { it.delivered }
+        if (request != null) {
+            if (text.isBlank()) childStopped(id, "Agent returned no reply")
+            else {
+                swarm.recordCallerReply(request.member, capBody(text))
+                settle(id, text)
+            }
+            return@synchronized
+        }
+        if (text.isBlank()) return@synchronized
         val reply = capBody(text)
         if (link.kind == AgentKind.SWARM) postBoard(id, reply)
         else sendDirect(id, "parent", reply)
@@ -303,7 +418,12 @@ internal class AgentRuntime(
         if (link.kind == AgentKind.SWARM) {
             postBoard(id, capBody("[Worker @${link.name} failed] $reason — inspect with swarm.inspect(\"${link.name}\"), switch model with swarm.model(...), or retry with board.post(text, {to: '${link.name}'})."), to = listOf("parent"))
         } else {
-            sendDirect(id, "parent", capBody("[Agent @${link.name} failed] $reason — inspect with agents.inspect(\"${link.name}\"), retry with agents.send(...), or stop it."))
+            val request = routes[id]
+            if (request == null) sendDirect(id, "parent", capBody("[Agent @${link.name} failed] $reason — inspect with agents.inspect(\"${link.name}\"), retry with agents.send(...), or stop it."))
+            else {
+                childStopped(id, reason)
+                swarm.recordCallerReply(request.member, capBody("[Agent @${link.name} failed] $reason"))
+            }
         }
     }
 
@@ -348,6 +468,7 @@ internal class AgentRuntime(
         swarm.setMemberState(rootId, id, MemberState.Killed)
         queued[rootId]?.remove(id)
         publishQueue()
+        childStopped(id, "Agent killed")
         worker.cancelWakes(id)
         worker.stop(id)
         resumeQueued(rootId)
@@ -361,6 +482,7 @@ internal class AgentRuntime(
         queued.remove(rootId)
         publishQueue()
         for (id in targets) {
+            childStopped(id, "Agent killed")
             worker.cancelWakes(id)
             worker.stop(id)
         }

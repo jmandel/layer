@@ -381,9 +381,9 @@ class AgentRuntimeTest : World {
         }
         try {
             val out = js.run("""print(agents.spawn({name:"a",task:"go",fork:true,tools:{web:false}}).op,
-                agents.send("a","hi").op,agents.list().op,agents.inspect("a",{limit:2}).op,
+                typeof agents.send("a","hi"),agents.list().op,agents.inspect("a",{limit:2}).op,
                 agents.stop("a").op,agents.stopAll().op)""", 20000) {}
-            assertEquals("agentSpawn agentSend agentList agentInspect agentStop agentStopAll", out)
+            assertEquals("agentSpawn undefined agentList agentInspect agentStop agentStopAll", out)
             assertTrue(ops.first().second.getBoolean("fork"))
             assertFalse(ops.first().second.directSpec(null).tools.web)
             assertEquals("4", js.run("""

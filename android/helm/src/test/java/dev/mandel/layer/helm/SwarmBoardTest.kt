@@ -34,7 +34,8 @@ class SwarmBoardTest : World {
         store.save(root)
     }
 
-    override suspend fun arrive(id: String) {}
+    private var onArrive: (String) -> Unit = {}
+    override suspend fun arrive(id: String) = onArrive(id)
     override fun prepare(id: String) {}
     override fun ask(id: String, nudge: String?) = flow<InferenceEvent> {
         onAsk(id)
@@ -57,6 +58,231 @@ class SwarmBoardTest : World {
     private fun register(name: String, kind: AgentKind = AgentKind.SWARM) {
         swarm.register(Chat(name, name, agent = AgentLink(root, root, name, kind, "go")), "group", "go")
         agents.drain(name)
+    }
+
+    // Seed an existing private conversation without launching a spawn turn.
+    private fun privateChild(name: String, id: String = name) {
+        swarm.register(Chat(id, name, agent = AgentLink(root, root, name, AgentKind.DIRECT, "go")), "group", "go")
+        agents.drain(id)
+        swarm.setMemberState(root, id, MemberState.Stopped)
+    }
+
+    private suspend fun program(code: String, awaiting: () -> Unit = {}): String {
+        val js = JsSession({ File("src/main/assets/prelude.js").readText() }) { op, args ->
+            when (op) {
+                "agentSend" -> agents.send(root, args).toString()
+                "agentAwait" -> {
+                    awaiting()
+                    agents.awaitReplies(root, args).toString()
+                }
+                else -> error("Unexpected operation $op")
+            }
+        }
+        return try {
+            js.run(code, 20000) {}
+        } finally {
+            agents.endProgram(root)
+            withContext(NonCancellable) { js.close() }
+        }
+    }
+
+    @Test fun sequentialAsksKeepHistoryAndOnlyLogFinalReplies() = runBlocking {
+        privateChild("fox")
+        val calls = java.util.concurrent.CopyOnWriteArrayList<String>()
+        onAsk = { calls.add(it) }
+        assertEquals("answer\nanswer", program("""
+            let round = 0
+            while (round < 2) print(agents.ask({chatId:"fox"}, "round " + (++round)).text)
+        """))
+        worker.join("fox")
+        worker.join(root)
+        assertEquals(listOf("fox", "fox"), calls.toList())
+        assertEquals(listOf("go", "round 1", "answer", "round 2", "answer"),
+            store.chat("fox")!!.path.map { it.text })
+        assertEquals(listOf("answer", "answer"), swarm.observeBoard(root).value
+            .filter { it.senderId == "fox" && it.recipientId == root }.map { it.body })
+        assertTrue(swarm.pendingDeliveries(root).isEmpty())
+        assertTrue(store.chat(root)!!.path.none { it.kind == Entry.Kind.MESSAGE })
+    }
+
+    @Test fun askAllOverlapsFourQueuesOverflowAndKeepsSecretsPrivate() = runBlocking {
+        val names = listOf("fox", "rose", "ivy", "ash", "oak", "elm")
+        names.forEach { privateChild(it) }
+        val entered = kotlinx.coroutines.channels.Channel<String>(names.size)
+        val gates = names.associateWith { CompletableDeferred<Unit>() }
+        onAsk = { id ->
+            entered.send(id)
+            gates.getValue(id).await()
+        }
+        withTimeout(15000) {
+            val output = async(Dispatchers.Default) {
+                program("""
+                    const calls = [{name:'fox'}, {agent:'rose'}, {target:'ivy'}, {chatId:'ash'},
+                      {target:{chatId:'oak'}}, {name:'elm'}]
+                    print(agents.askAll(calls.map((c,i) => ({...c, text:'secret-' + i})))
+                      .map(r => r.ok && r.agent).join(','))
+                """)
+            }
+            assertEquals(names.take(4).toSet(), List(4) { entered.receive() }.toSet())
+            agents.queuedIds.first { it.size == 2 }
+            assertEquals(setOf("oak", "elm"), agents.queuedIds.value)
+            gates.getValue("ash").complete(Unit)
+            assertEquals("oak", entered.receive())
+            gates.getValue("oak").complete(Unit)
+            assertEquals("elm", entered.receive())
+            gates.values.forEach { it.complete(Unit) }
+            assertEquals(names.joinToString(","), output.await())
+            names.forEachIndexed { i, name ->
+                worker.join(name)
+                assertEquals(listOf("secret-$i"), store.chat(name)!!.path.map { it.text }.filter { "secret-" in it })
+            }
+            assertTrue(swarm.readBoard(root).isEmpty())
+            assertTrue(agents.queuedIds.value.isEmpty())
+        }
+    }
+
+    @Test fun progressIsOrdinaryDeliveryAndHandlesAreSingleUse() = runBlocking {
+        privateChild("rose")
+        val release = CompletableDeferred<Unit>()
+        val progress = CompletableDeferred<Unit>()
+        onAsk = { id ->
+            if (id == root) progress.complete(Unit)
+            else {
+                agents.sendDirect(id, "parent", "progress")
+                release.await()
+            }
+        }
+        withTimeout(10000) {
+            val result = async(Dispatchers.Default) {
+                program("""
+                    const req = agents.send("rose", "check", {reply:"caller"})
+                    try { agents.send("rose","again",{reply:"caller"}) } catch(e) { print(e.message) }
+                    print(agents.await(req.requestId).text)
+                    try { agents.await(req) } catch(e) { print(e.message.includes("consumed")) }
+                """)
+            }
+            progress.await()
+            assertFalse(result.isCompleted)
+            release.complete(Unit)
+            assertEquals("Agent @rose already has a pending caller request\nanswer\ntrue", result.await())
+            worker.join("rose")
+            worker.join(root)
+            assertEquals(listOf("progress"), store.chat(root)!!.path.filter { it.kind == Entry.Kind.MESSAGE }.map { it.text })
+        }
+    }
+
+    @Test fun killSettlesAwaitAndReplacementCannotReceiveOldAnswer() = runBlocking {
+        privateChild("rose", "old")
+        val waiting = CompletableDeferred<Unit>()
+        onAsk = { if (it == "old") awaitCancellation() }
+        withTimeout(10000) {
+            val result = async(Dispatchers.Default) {
+                program("""const r = agents.ask("rose","go"); print(r.ok, r.chatId, r.error)""") { waiting.complete(Unit) }
+            }
+            waiting.await()
+            agents.stop(root, "rose")
+            assertEquals("false old Agent killed", result.await())
+            val replacement = agents.spawnDirect(root, DirectSpec("rose", "fresh"))
+            worker.join(replacement.chatId)
+            worker.join(root)
+            assertNotEquals("old", replacement.chatId)
+            val gate = CompletableDeferred<Unit>()
+            onAsk = { gate.await() }
+            val next = agents.request(root, "rose", "next")
+            agents.complete("old", "stale")
+            gate.complete(Unit)
+            val reply = agents.awaitReplies(root, JSONObject().put("requestIds",
+                org.json.JSONArray().put(next.getString("requestId")))).getJSONObject(0)
+            assertEquals(replacement.chatId, reply.getString("chatId"))
+            assertEquals("answer", reply.getString("text"))
+        }
+    }
+
+    @Test fun batchTimeoutPreservesFinishedResultsAndLateRepliesStayPrivate() = runBlocking {
+        privateChild("fox")
+        privateChild("ivy")
+        val gate = CompletableDeferred<Unit>()
+        onAsk = { if (it == "fox") gate.await() }
+        assertEquals("false true true answer", program("""
+            const [a,b] = agents.askAll([{name:"fox",message:"slow"},{name:"ivy",message:"fast"}],{timeoutMs:1})
+            print(a.ok,a.timedOut,b.ok,b.text)
+        """))
+        gate.complete(Unit)
+        worker.join("fox")
+        worker.join("ivy")
+        assertEquals("answer", program("""print(agents.ask("fox","retry").text)"""))
+        worker.join("fox")
+        worker.join(root)
+        assertTrue(store.chat(root)!!.path.none { it.kind == Entry.Kind.MESSAGE })
+    }
+
+    @Test fun ownerStopCancelsBridgeAndAbandonedHandlesExpire() = runBlocking {
+        privateChild("fox")
+        val gate = CompletableDeferred<Unit>()
+        val waiting = CompletableDeferred<Unit>()
+        onAsk = { if (it == "fox") gate.await() }
+        worker.start(root) {
+            program("""agents.ask("fox","wait")""") { waiting.complete(Unit) }
+        }
+        withTimeout(10000) { waiting.await() }
+        worker.stop(root)
+        withTimeout(3000) { worker.join(root) }
+        gate.complete(Unit)
+        worker.join("fox")
+        val id = program("""print(agents.send("fox","go",{reply:"caller"}).requestId)""")
+        worker.join("fox")
+        assertTrue(program("""agents.await("$id")""").contains("Unknown or already consumed"))
+        assertTrue(store.chat(root)!!.path.none { it.kind == Entry.Kind.MESSAGE })
+    }
+
+    @Test fun stoppingQueuedChildDropsOnlyItsPendingDelivery() = runBlocking {
+        privateChild("fox")
+        repeat(4) { register("busy$it", AgentKind.DIRECT) }
+        val result = program("""const r = agents.ask("fox","skip"); print(r.ok,r.error)""") {
+            worker.stop("fox")
+        }
+        assertEquals("false Agent stopped", result)
+        assertTrue(agents.queuedIds.value.isEmpty())
+        assertTrue(swarm.pendingDeliveries("fox").isEmpty())
+        assertEquals(MemberState.Stopped, member("fox").state)
+    }
+
+    @Test fun earlierTurnCannotAnswerFollowUpRequest() = runBlocking {
+        privateChild("fox")
+        val started = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        onAsk = { id ->
+            if (id == "fox" && store.chat(id)!!.path.last().text == "ordinary") {
+                started.complete(Unit)
+                release.await()
+            }
+        }
+        withTimeout(10000) {
+            agents.sendDirect(root, "fox", "ordinary")
+            started.await()
+            assertEquals("answer", program("""print(agents.ask("fox","follow up").text)""") { release.complete(Unit) })
+            worker.join("fox")
+            worker.join(root)
+            assertEquals(listOf("go", "ordinary", "answer", "follow up", "answer"),
+                store.chat("fox")!!.path.map { it.text })
+            assertEquals(listOf("answer"), store.chat(root)!!.path.filter { it.kind == Entry.Kind.MESSAGE }.map { it.text })
+        }
+    }
+
+    @Test fun callerFailureAndAccessChecks() = runBlocking {
+        privateChild("fox")
+        agents.swarmSpawn(root, SwarmSpec("team", "brief", idle = true))
+        assertTrue(runCatching { agents.request(root, "team", "go") }.isFailure)
+        assertTrue(runCatching { agents.request("fox", "parent", "go") }.isFailure)
+        assertTrue(runCatching { agents.awaitReplies("fox", JSONObject("""{"requestIds":[]}""")) }.isFailure)
+        onArrive = { error("startup failed") }
+        assertEquals("startup failed", program("""print(agents.ask("fox","go").error)"""))
+        worker.join("fox")
+        onArrive = {}
+        onAsk = { error("model failed") }
+        assertEquals("false model failed", program("""const r = agents.ask("fox","go"); print(r.ok,r.error)"""))
+        worker.join("fox")
+        assertTrue(store.chat(root)!!.path.none { it.kind == Entry.Kind.MESSAGE })
     }
 
     private fun member(id: String) = group.value.members.single { it.chatId == id }

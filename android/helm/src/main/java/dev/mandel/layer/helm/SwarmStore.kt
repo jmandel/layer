@@ -162,14 +162,17 @@ internal class SwarmStore(private val db: ChatDb, private val store: Store? = nu
         posted
     }
 
+    private fun hasCapacity(group: GroupSummary) =
+        group.allocated.count { it.state == MemberState.Working } < AgentPolicy.MAX_RUNNING
+
     private fun checkCapacity(group: GroupSummary) {
-        check(group.allocated.count { it.state == MemberState.Working } < AgentPolicy.MAX_RUNNING) {
+        check(hasCapacity(group)) {
             "4/4 agents running. Wait for a running agent to finish or stop one."
         }
     }
 
     fun postMessage(rootId: String, senderId: String, channel: String, recipientId: String?, body: String,
-                    recipients: Set<String> = setOfNotNull(recipientId), generation: Int? = null): Posted = change(rootId) {
+                    recipients: Set<String> = setOfNotNull(recipientId), generation: Int? = null, queueIfBusy: Boolean = false): Posted = change(rootId) {
         AgentPolicy.validateBody(body)
         val group = summary(rootId)
         check(generation == null || generation == group.generation) { "Stale agent generation" }
@@ -180,11 +183,19 @@ internal class SwarmStore(private val db: ChatDb, private val store: Store? = nu
         for (id in recipients) if (id != rootId) {
             val target = member(id)
             if (target.state != MemberState.Working) {
-                checkCapacity(group)
+                if (queueIfBusy) {
+                    if (!hasCapacity(group)) continue
+                } else checkCapacity(group)
                 state(id, MemberState.Working)
             }
         }
         post(rootId, senderId, channel, recipientId, body, recipients)
+    }
+
+    // Keep the private owner feed, without creating a coordinator inbox delivery.
+    fun recordCallerReply(member: AgentMember, body: String) = change(member.rootId) {
+        check(summary(member.rootId).allocated.any { it.chatId == member.chatId && it.generation == member.generation })
+        post(member.rootId, member.chatId, "direct", member.rootId, body, emptySet())
     }
 
     private fun SQLiteDatabase.post(root: String, sender: String, channel: String, target: String?,
@@ -205,6 +216,11 @@ internal class SwarmStore(private val db: ChatDb, private val store: Store? = nu
     private val senderJoin = "left join agent_members a on a.chat_id=m.sender_id and a.root_id=m.root_id"
     private fun Cursor.message() = AgentMessage(getString(0), getInt(1), getString(2), getString(3),
         getString(4), getString(5), getLong(6), getString(7))
+
+    fun cancelDelivery(root: String, chatId: String, seq: Int) = db.db {
+        delete("agent_deliveries", "root_id=? and recipient_id=? and seq=? and delivered_entry_id is null",
+            arrayOf(root, chatId, seq.toString()))
+    }
 
     fun pendingDeliveries(chatId: String) = db.db {
         all("""select $fields from agent_deliveries d join agent_messages m using(root_id,seq)
@@ -346,7 +362,7 @@ internal class SwarmStore(private val db: ChatDb, private val store: Store? = nu
     fun admitQueued(root: String, queued: Set<String>): List<String> = change(root) {
         val group = summary(root)
         val slots = AgentPolicy.MAX_RUNNING - group.allocated.count { it.state == MemberState.Working }
-        val eligible = group.liveSwarm.filter { it.state != MemberState.Working }.map { it.chatId }
+        val eligible = group.allocated.filter { it.state != MemberState.Working }.map { it.chatId }
         queued.filter { it in eligible }.take(slots.coerceAtLeast(0)).onEach { state(it, MemberState.Working) }
     }
 
