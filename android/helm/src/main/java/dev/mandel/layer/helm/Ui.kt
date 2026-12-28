@@ -1142,7 +1142,6 @@ private fun ChatPane(
     val memberState = summary.members.find { it.chatId == chat.id }?.state
     val state = key(chat.id) { rememberLazyListState() }
     var picking by remember { mutableStateOf<Picking?>(null) }
-    var selecting by remember(chat.id) { mutableStateOf<TurnSlice?>(null) }
     /** Counts up each time a waiting message is taken into the box. */
     var changing by remember { mutableIntStateOf(0) }
     var rewriting by rememberSaveable(chat.id) { mutableStateOf<String?>(null) }
@@ -1254,7 +1253,7 @@ private fun ChatPane(
                                         }
                                         Entry.Kind.OWNER -> if (rewriting == e.id) {
                                             Rewrite(e.text, onCancel = { rewriting = null }) { rewriting = null; follow = true; agent.rewrite(chat.id, e.id, it) }
-                                        } else Asked(e, idle && link == null, onView, onCopy = host.copy, onSelect = { selecting = TurnSlice.singlePrompt(e.text) }) { rewriting = e.id }
+                                        } else Asked(e, idle && link == null, onView, onCopy = host.copy) { rewriting = e.id }
                                         Entry.Kind.THINKING -> Thought(
                                             id = e.id,
                                             text = e.text,
@@ -1291,7 +1290,6 @@ private fun ChatPane(
                                         AnswerActions(
                                             e, chat.versions(first), first, idle, slice, readOnly = link != null,
                                             onCopy = host.copy,
-                                            onSelect = { selecting = slice },
                                             onRerun = { follow = true; agent.rerun(chat.id, e.id) },
                                             onRerunWith = { picking = Picking(e.id) },
                                             onBranch = { agent.branch(chat.id, e.id)?.let(onOpenChat) },
@@ -1468,17 +1466,6 @@ private fun ChatPane(
             } else agent.send(chat.id, d.text.trim(), files = d.files, how = how, at = d.editing?.at)
         }
     }
-    selecting?.let { slice ->
-        TextSelectionDialog(
-            slice = slice,
-            gutter = gutter,
-            onDismiss = { selecting = null },
-            onCopy = { text ->
-                selecting = null
-                host.copy(text)
-            },
-        )
-    }
     picking?.let { p ->
         ModelSheet(chat.model, if (p.rerun == null) "Model" else "Answer again with", { picking = null }) { m ->
             picking = null
@@ -1504,7 +1491,7 @@ private fun ChatHeader(
 private data class Picking(val rerun: String?)
 
 @Composable
-private fun Asked(e: Entry, canEdit: Boolean, onView: (Viewing) -> Unit, onCopy: (String) -> Unit, onSelect: () -> Unit, onEdit: () -> Unit) {
+private fun Asked(e: Entry, canEdit: Boolean, onView: (Viewing) -> Unit, onCopy: (String) -> Unit, onEdit: () -> Unit) {
     var menu by remember { mutableStateOf(false) }
     Column(Modifier.fillMaxWidth().padding(start = 48.dp, top = 12.dp, bottom = 4.dp), Arrangement.spacedBy(8.dp), Alignment.End) {
         if (e.files.isNotEmpty()) FileRow(e.files, null, onView, Alignment.End)
@@ -1518,7 +1505,6 @@ private fun Asked(e: Entry, canEdit: Boolean, onView: (Viewing) -> Unit, onCopy:
         DropdownMenu(menu, { menu = false }) {
             if (canEdit) DropdownMenuItem(text = { Text("Edit and ask again") }, onClick = { menu = false; onEdit() })
             DropdownMenuItem(text = { Text("Copy") }, onClick = { menu = false; onCopy(e.text) })
-            DropdownMenuItem(text = { Text("Select text…") }, onClick = { menu = false; onSelect() })
         }
     }
 }
@@ -1562,18 +1548,18 @@ private fun SmallAction(icon: Int, description: String, enabled: Boolean = true,
 @Composable
 private fun AnswerActions(
     e: Entry, versions: List<Entry>, first: Entry, idle: Boolean, slice: TurnSlice, readOnly: Boolean,
-    onCopy: (String) -> Unit, onSelect: () -> Unit, onRerun: () -> Unit, onRerunWith: () -> Unit, onBranch: () -> Unit, onShow: (String) -> Unit,
+    onCopy: (String) -> Unit, onRerun: () -> Unit, onRerunWith: () -> Unit, onBranch: () -> Unit, onShow: (String) -> Unit,
 ) = androidx.compose.foundation.layout.FlowRow(Modifier.fillMaxWidth().offset(x = (-12).dp)) {
     if (!readOnly && versions.size > 1) Versions(versions, first, idle, onShow = onShow)
     var copyMenu by remember(e.id) { mutableStateOf(false) }
+    val hasBoth = slice.answer.isNotBlank() && slice.available.size > 1
     Box {
-        SmallAction(LayerIcons.Copy, "Copy or select text", enabled = !slice.isEmpty) { copyMenu = true }
-        DropdownMenu(copyMenu, { copyMenu = false }) {
-            if (slice.answer.isNotBlank()) {
-                DropdownMenuItem(text = { Text("Copy answer") }, onClick = { copyMenu = false; onCopy(slice.answer) })
-            }
+        SmallAction(LayerIcons.Copy, "Copy", enabled = !slice.isEmpty) {
+            if (hasBoth) copyMenu = true else onCopy(slice.wholeTurn())
+        }
+        if (hasBoth) DropdownMenu(copyMenu, { copyMenu = false }) {
+            DropdownMenuItem(text = { Text("Copy answer") }, onClick = { copyMenu = false; onCopy(slice.answer) })
             DropdownMenuItem(text = { Text("Copy whole turn") }, onClick = { copyMenu = false; onCopy(slice.wholeTurn()) })
-            DropdownMenuItem(text = { Text("Select text…") }, onClick = { copyMenu = false; onSelect() })
         }
     }
     if (readOnly) return@FlowRow
@@ -1583,81 +1569,6 @@ private fun AnswerActions(
     TextButton(onRerunWith, Modifier.heightIn(min = TouchMin), enabled = idle) {
         Text(name.ifEmpty { "Another model" }, style = MaterialTheme.typography.labelMedium, maxLines = 1)
         Icon(painterResource(R.drawable.ic_helm_down), "Answer again with another model", Modifier.padding(start = 2.dp).size(16.dp))
-    }
-}
-
-@OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
-@Composable
-private fun TextSelectionDialog(
-    slice: TurnSlice,
-    gutter: Dp,
-    onDismiss: () -> Unit,
-    onCopy: (String) -> Unit,
-) {
-    var selected by remember(slice) { mutableStateOf(slice.defaultSelection()) }
-    val text = remember(slice, selected) { slice.format(selected) }
-    val allAvailable = remember(slice) { slice.available.toSet() }
-    androidx.compose.ui.window.Dialog(
-        onDismissRequest = onDismiss,
-        properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false),
-    ) {
-        Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
-            Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
-                LayerTopBar(
-                    title = "Select text",
-                    gutter = gutter,
-                    height = 56.dp,
-                    leadingIcon = LayerIcons.Close,
-                    leadingDescription = "Close",
-                    onLeadingClick = onDismiss,
-                    trailing = {
-                        FilledTonalButton(
-                            onClick = { if (text.isNotBlank()) onCopy(text) },
-                            enabled = text.isNotBlank(),
-                        ) { Text("Copy") }
-                    },
-                )
-                if (slice.available.size > 1) {
-                    androidx.compose.foundation.layout.FlowRow(
-                        Modifier.fillMaxWidth().padding(horizontal = gutter, vertical = 4.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        androidx.compose.material3.FilterChip(
-                            selected = selected == allAvailable,
-                            onClick = { selected = allAvailable },
-                            label = { Text("Whole turn") },
-                        )
-                        slice.available.forEach { part ->
-                            val isOn = part in selected
-                            androidx.compose.material3.FilterChip(
-                                selected = isOn,
-                                onClick = {
-                                    val next = if (isOn) selected - part else selected + part
-                                    if (next.isNotEmpty()) selected = next
-                                },
-                                label = { Text(part.label) },
-                            )
-                        }
-                    }
-                    HorizontalDivider(Modifier.padding(top = 4.dp))
-                }
-                Box(
-                    Modifier
-                        .weight(1f)
-                        .fillMaxWidth()
-                        .verticalScroll(rememberScrollState())
-                        .padding(horizontal = gutter, vertical = 16.dp),
-                ) {
-                    SelectionContainer {
-                        Text(
-                            text = text,
-                            style = MaterialTheme.typography.bodyLarge,
-                            color = MaterialTheme.colorScheme.onBackground,
-                        )
-                    }
-                }
-            }
-        }
     }
 }
 
