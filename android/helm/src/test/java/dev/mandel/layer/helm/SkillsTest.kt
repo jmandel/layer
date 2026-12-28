@@ -40,9 +40,14 @@ class SkillsTest {
             assertTrue("Scheduled runs" in doc && "llm.askAll" in doc)
         }
         for (job in listOf(phasedSpec(), spec("""{"everySeconds":900}"""))) {
-            val tools = Tools.capabilities(emptySet(), false, Linux.State.NONE, job = job).getJSONArray("tools").toString()
-            assertTrue("llm.askAll" in tools)
-            for (prefix in listOf("agents.", "swarm.", "board.")) assertFalse(prefix in tools)
+            val live = Tools.capabilities(emptySet(), false, Linux.State.NONE, job = job)
+            val script = Tools.capabilities(emptySet(), false, Linux.State.NONE, job = job, script = true)
+            val trial = Tools.capabilities(emptySet(), false, Linux.State.NONE, job = job, authority = TurnAuthority.Restricted)
+            for (caps in listOf(live, script, trial)) {
+                val tools = caps.getJSONArray("tools").toString()
+                assertTrue("llm.askAll" in tools)
+                for (prefix in listOf("agents.", "swarm.", "board.")) assertEquals(caps === live, prefix in tools)
+            }
         }
     }
 

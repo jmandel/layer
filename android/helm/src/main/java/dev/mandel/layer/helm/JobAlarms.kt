@@ -791,7 +791,7 @@ internal class JobAlarms(private val app: Context) {
 
     @Synchronized
     fun checkAdmission(run: Execution) {
-        if (run.spec.trigger is Trigger.Notification || run.activePhase?.let { run.spec.phase(it).notification } != null) {
+        if (run.hasPrivateTriggerData) {
             val current = requireNotNull(db.get(run.jobId))
             check(current.revision == run.revision && current.armGeneration == run.armGeneration)
             consumer.verify(current)

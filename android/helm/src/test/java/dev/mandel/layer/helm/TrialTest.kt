@@ -32,6 +32,24 @@ class TrialTest {
         return store.install(prop, clock()) {}
     }
 
+    @Test fun trialProgramsCannotReachLiveWorkersEvenThroughRawCalls() = runBlocking {
+        val role = TurnAuthority.Restricted
+        var mutations = 0
+        val js = JsSession({ AgentPolicy.prelude(role, null) + File("src/main/assets/prelude.js").readText() }) { _, _ ->
+            AgentPolicy.requireAgentAccess(role)
+            mutations++
+            "{}"
+        }
+        try {
+            for (code in listOf("agents.spawn({})", "swarm.spawn({})", "board.post('hello')",
+                "_op('agentSpawn')", "_op('swarmSpawn')", "_op('boardPost')")) {
+                js.run(code, 3000) {}
+                assertTrue(code, js.failed)
+            }
+            assertEquals(0, mutations)
+        } finally { js.close() }
+    }
+
     @Test
     fun trialStateIsolatesScratchWorkspaceAndLinuxDirFromProduction() {
         val store = JobStore(File(temp.root, "prod.db")) { 10_000L }

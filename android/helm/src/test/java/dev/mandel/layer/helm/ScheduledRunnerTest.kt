@@ -28,8 +28,8 @@ class ScheduledRunnerTest {
 
     @Test fun restrictedAgentOperationsExplainTheScheduledAlternative() = runBlocking {
         val prelude = File("src/main/assets/prelude.js").readText()
-        val js = JsSession({ AgentPolicy.prelude(TurnAuthority.Routine, null) + prelude }) { _, _ ->
-            AgentPolicy.requireAgentAccess(TurnAuthority.Routine)
+        val js = JsSession({ AgentPolicy.prelude(TurnAuthority.Restricted, null) + prelude }) { _, _ ->
+            AgentPolicy.requireAgentAccess(TurnAuthority.Restricted)
             error("Model lookup must not be reached")
         }
         try {
@@ -40,7 +40,7 @@ class ScheduledRunnerTest {
         } finally { js.close() }
     }
 
-    @Test fun scheduledPreludeOmitsCoordinatorToolsAndFencesCallsAfterDisposition() = runBlocking {
+    @Test fun scheduledPreludeExposesCoordinatorToolsAndFencesCallsAfterDisposition() = runBlocking {
         val prelude = File("src/main/assets/prelude.js").readText()
         for (later in listOf("sleep(1)", "notify('extra','notice')", "trigger.update({})", "llm.ask('auto','more')")) {
             val calls = mutableListOf<String>()
@@ -53,8 +53,8 @@ class ScheduledRunnerTest {
             }
             js.beforeOperation = { if (closed) throw Halt() }
             try {
-                assertEquals("undefined undefined undefined function",
-                    js.run("print(typeof agents, typeof swarm, typeof board, typeof llm.askAll)", 3000) {})
+                assertEquals("function function function function undefined undefined undefined",
+                    js.run("print(typeof agents.send, typeof swarm.spawn, typeof board.post, typeof llm.askAll, typeof board.wait, typeof schedule.add, typeof watch.stop)", 3000) {})
                 js.run("trigger.update({}); trigger.resolve({outcome:'done'}); $later", 3000) {}
                 assertTrue(js.halted)
                 assertEquals(listOf("trigger", "trigger"), calls)
@@ -113,20 +113,38 @@ class ScheduledRunnerTest {
     }
 
     @Test fun nativeChecksApplyEvenToRawCallsAndGuests() = runBlocking {
-        for (guest in listOf(false, true)) {
-            val engine = JsSession({ File("src/main/assets/prelude.js").readText() }) { _, args ->
-                checkScheduling(args.getString("action"), if (guest) TurnAuthority.Guest else TurnAuthority.Routine)
+        for (role in listOf(TurnAuthority.Guest, TurnAuthority.Restricted, TurnAuthority.Routine)) {
+            val engine = JsSession({ AgentPolicy.prelude(role, null) + File("src/main/assets/prelude.js").readText() }) { _, args ->
+                checkScheduling(args.getString("action"), role)
                 "[]"
             }
             try {
-                for (action in listOf("add", "pause", "resume", "remove", "runNow")) {
+                for (action in listOf("add", "pause", "resume", "remove", "runNow", "workspace")) {
                     val direct = """print(_call("schedule", JSON.stringify({action:"$action"})))"""
-                    assertTrue(engine.run(direct, 3000) {}.contains("coordinators"))
-                    assertTrue(engine.run("schedule.$action('id')", 3000) {}.contains("coordinators"))
+                    val reason = if (role.coordinator) "interactive" else "coordinators"
+                    assertTrue(reason in engine.run(direct, 3000) {})
                 }
-                assertTrue(engine.run("print(schedule.list())", 3000) {}.contains("coordinators"))
+                assertEquals(if (role.coordinator) "object" else "undefined", engine.run("print(typeof schedule)", 3000) {})
+                if (role.coordinator) assertEquals("[]", engine.run("print(schedule.list())", 3000) {})
             } finally { engine.close() }
         }
+    }
+
+    @Test fun escalationKeepsOneDeadlineAndEffectsThroughSynthesis() = runBlocking {
+        val run = Execution(job)
+        lateinit var deadline: ProgramBudget
+        val runner = ScheduledRunner({ _, effects ->
+            deadline = requireNotNull(kotlinx.coroutines.currentCoroutineContext()[ProgramBudget])
+            effects.call("ask", JSONObject().put("prompt", "Review"))
+            Outcome(ResultKind.Success, "")
+        }, { agent, _ ->
+            assertSame(run.effects, agent.effects)
+            agent.effects.notify("Review", "ready")
+            kotlinx.coroutines.yield()
+            assertSame(deadline, kotlinx.coroutines.currentCoroutineContext()[ProgramBudget])
+            Outcome(ResultKind.Success, "done")
+        })
+        assertEquals("Review\nready", runner.run(run, 30_000).notice)
     }
 
     @Test

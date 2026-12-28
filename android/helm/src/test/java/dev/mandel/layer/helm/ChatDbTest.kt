@@ -57,6 +57,27 @@ internal object Made {
 
 @RunWith(RobolectricTestRunner::class)
 class ChatDbTest {
+    @Test fun v9AddsNullableClaimWithoutReplacingExistingGroup() {
+        val root = folder()
+        val original = db(root)
+        original.db {
+            execSQL("drop table agent_groups")
+            execSQL("""create table agent_groups(root_id text primary key, title text,
+                generation integer not null default 1, updated_at integer not null)""")
+            execSQL("insert into agent_groups values('root','Team',7,0)")
+            version = 9
+        }
+        original.close()
+        val upgraded = db(root)
+        val swarm = SwarmStore(upgraded)
+        assertEquals(10, upgraded.db { version })
+        assertTrue(swarm.assignments().isEmpty())
+        swarm.beginAssignment("root", "claim")
+        assertEquals(listOf("root" to "claim"), swarm.assignments())
+        assertEquals(7, swarm.groupSummary("root").value.generation)
+        assertEquals("Team", swarm.groupSummary("root").value.title)
+    }
+
     @Test fun partialV2UpgradeAndPeerOmissionsRetainProvenance() {
         val root = folder()
         val original = Chat("a","routine",originRoutineId="r",originRunId="one")
@@ -150,7 +171,7 @@ class ChatDbTest {
         val copy = File(root, "only.db")
         opened.only("test", copy)
         SQLiteDatabase.openDatabase(copy.path, null, SQLiteDatabase.OPEN_READONLY).use {
-            assertEquals(9, it.version)
+            assertEquals(10, it.version)
             assertEquals(0L, it.count("select count(*) from sqlite_master where name like 'agent_%'"))
             assertEquals(back, it.chat("test", true))
         }

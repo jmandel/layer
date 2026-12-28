@@ -137,8 +137,8 @@ class ChatDb(val file: File, private val old: File) {
         val d = SQLiteDatabase.openDatabase(f, how.build())
         try {
             if (d.version == 0 && f == file && made.exists()) throw SQLiteDatabaseCorruptException("the chats are gone from it")
-            check(d.version in 0..9) { "Unsupported chat database" }
-            if (d.version == 0) d.transact { tables.forEach(::execSQL); version = 9 }
+            check(d.version in 0..10) { "Unsupported chat database" }
+            if (d.version == 0) d.transact { tables.forEach(::execSQL); version = 10 }
             if (d.version < 3) d.transact {
                 if ("shown" !in all("pragma table_info(entries)") { getString(1) }) execSQL("alter table entries add column shown text")
                 for (column in listOf("origin_routine_id text", "origin_run_id text")) {
@@ -189,6 +189,13 @@ class ChatDb(val file: File, private val old: File) {
             if (d.version < 9) d.transact {
                 if (tables !== TABLES) SIDE_SCHEMA.forEach(::execSQL)
                 version = 9
+            }
+            if (d.version < 10) d.transact {
+                // Transcript-only lookup copies have no coordination tables.
+                val columns = all("pragma table_info(agent_groups)") { getString(1) }
+                if (columns.isNotEmpty() && "scheduled_claim" !in columns)
+                    execSQL("alter table agent_groups add column scheduled_claim text")
+                version = 10
             }
             d.count("select count(*) from chats")
         } catch (e: Exception) { d.close(); throw e }
@@ -511,7 +518,7 @@ class ChatDb(val file: File, private val old: File) {
             columns.map { "alter table $table add column $it" }
         }
         private val COORDINATION = listOf(
-            """create table if not exists agent_groups(root_id text primary key, title text,
+            """create table if not exists agent_groups(root_id text primary key, title text, scheduled_claim text,
                 generation integer not null default 1, updated_at integer not null)""",
             """create table if not exists agent_members(root_id text not null, chat_id text not null unique,
                 parent_id text not null, name text not null, kind text not null, role text not null,

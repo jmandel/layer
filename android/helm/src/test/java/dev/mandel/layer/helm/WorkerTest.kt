@@ -695,6 +695,7 @@ class WorkerTest {
         val asked: MutableList<List<ChatMessage>> = Collections.synchronizedList(ArrayList())
         val nudges: MutableList<String?> = Collections.synchronizedList(ArrayList())
         /** The answer to the nth request. */
+        var childModel: ((String) -> Flow<InferenceEvent>)? = null
         @Volatile var model: (n: Int) -> Flow<InferenceEvent> = { says("done") }
         @Volatile var tool: suspend (args: String) -> String = { "ok" }
         val kills = AtomicInteger()
@@ -705,7 +706,12 @@ class WorkerTest {
         init { chats.db.import {}; store.found { chats.db.heads() }; worker.recover() }
 
         override suspend fun arrive(id: String) {}
-        override fun ask(id: String, nudge: String?): Flow<InferenceEvent> { asked += history.of(store.chat(id)!!).first; nudges += nudge; return model(asked.size) }
+        override fun ask(id: String, nudge: String?): Flow<InferenceEvent> {
+            if (id != C) childModel?.let { return it(id) }
+            asked += history.of(store.chat(id)!!).first
+            nudges += nudge
+            return model(asked.size)
+        }
         /** The chat at each step, as a kill might leave it. */
         val had: MutableList<Chat> = Collections.synchronizedList(ArrayList())
         override fun prepare(id: String) { had += chat; compactor.prepare(id); had += chat }
@@ -1535,6 +1541,89 @@ class WorkerTest {
         assertEquals("Skipped: the owner sent a message.", h.chat.entry(made[1].id)!!.tool!!.output)
     }
 
+    @Test fun oneScheduledJobAwaitsDirectReplyAndKeepsItsBudgetThroughFinalSay() = test {
+        for (limit in listOf(2, 3)) {
+            val h = Helm()
+            h.store.add(Chat(C, "Setup"))
+            val request = spec("""{"everySeconds":900}""", """"ask":{"prompt":"Review","memory":true,"maxSteps":$limit}""", source = C)
+            val run = Execution(request, lease = TriggerLease("trigger", 1), background = true)
+            val budget = ProgramBudget(60_000)
+            val release = CompletableDeferred<Unit>()
+            val childBudget = CompletableDeferred<ProgramBudget?>()
+            val admissions = mutableListOf<Execution>()
+            val turns = mutableListOf<Execution?>()
+            val tools = mutableListOf<ProgramBudget?>()
+            h.worker.admitting = { task, _ -> admissions += task }
+            h.childModel = { flow {
+                childBudget.complete(kotlinx.coroutines.currentCoroutineContext()[ProgramBudget])
+                release.await()
+                emit(InferenceEvent.Delta("Checked costs"))
+                emit(InferenceEvent.Completed(Usage()))
+            } }
+            h.model = { n ->
+                turns += h.worker.execution(C)
+                when (n) {
+                    1 -> calls("delegate")
+                    2 -> says("Review underway")
+                    3 -> calls("resolve")
+                    else -> says("Costs verified")
+                }
+            }
+            h.tool = { args ->
+                tools += kotlinx.coroutines.currentCoroutineContext()[ProgramBudget]
+                if (JSONObject(args).getString("code") == "delegate")
+                    h.worker.agents.spawnDirect(C, DirectSpec("reviewer", "Check costs"))
+                else {
+                    // The direct reply can wake the coordinator before the child finishes leaving.
+                    h.worker.join(h.worker.agents.list(C).single().chatId)
+                    h.worker.disposed(C, Disposition(TriggerAction.Resolve, """{"outcome":"Costs verified"}"""))
+                }
+                "ok"
+            }
+            val job = async(budget) { h.worker.scheduled(C, run, "Review") }
+            if (limit == 3) withTimeout(10_000) {
+                h.store.runs.first { it[C]?.status == "Waiting for workers" }
+                assertTrue(childBudget.await() === budget)
+                assertTrue(h.worker.execution(C) === run)
+                assertFalse(Tools.Group.MEMORY in requireNotNull(h.worker.restrictions(C)).routineOff)
+                assertEquals(listOf(C to run.claimId), h.store.swarm.assignments())
+                assertFalse(job.isCompleted)
+            }
+            if (limit == 3) release.complete(Unit)
+            val result = withTimeout(10_000) { job.await() }
+            assertTrue(admissions.single() === run)
+            assertTrue(turns.all { it === run })
+            assertTrue(tools.all { it === budget })
+            assertTrue(h.store.runs.value.isEmpty())
+            assertTrue(h.store.swarm.assignments().isEmpty())
+            assertEquals(MemberState.Stopped, h.worker.agents.list(C).single().state)
+            if (limit == 3) {
+                assertEquals(4, turns.size)
+                assertEquals(2, tools.size)
+                assertTrue(h.chat.path.any { it.kind == Entry.Kind.MESSAGE && it.text == "Checked costs" })
+                assertEquals(ResultKind.Success, result.kind)
+                assertEquals("Costs verified", h.chat.path.last().text)
+                assertEquals(Entry.Kind.SAY, h.chat.path.last().kind)
+            } else {
+                assertEquals(2, turns.size)
+                assertEquals(ResultKind.Failed, result.kind)
+                assertTrue(result.text.contains("step limit"))
+            }
+        }
+    }
+
+    @Test fun routineWithoutAnExplicitLimitStopsAfterTwentyModelSteps() = test {
+        val h = Helm()
+        h.store.add(Chat(C, "Setup"))
+        val request = spec("""{"everySeconds":900}""", """"ask":{"prompt":"Review"}""", source = C)
+        h.model = { calls("step$it") }
+        val result = h.worker.scheduled(C, Execution(request, lease = TriggerLease("trigger", 1)), "Review")
+        assertEquals(ResultKind.Failed, result.kind)
+        assertEquals("Reached the scheduled step limit", result.text)
+        assertEquals(20, h.asked.size)
+        assertTrue(h.store.swarm.assignments().isEmpty())
+    }
+
     @Test fun scheduledTurnLimitsAreExplicitAndScopedToTheRun() = test {
         val h = Helm()
         h.model = { calls("one") }
@@ -1777,7 +1866,9 @@ class WorkerTest {
         assertTrue(run.targetsOrigin)
         val job = async { h.worker.scheduled(C, run, "Check fares") }
         go.complete(Unit)
-        assertEquals(ResultKind.Success, job.await().kind)
+        val result = job.await()
+        assertEquals(ResultKind.Failed, result.kind)
+        assertEquals("Finished without a disposition", result.text)
         h.over()
         assertEquals(listOf("start", "Check fares"), h.told)
         assertNull(h.chat.originRoutineId)
@@ -1799,7 +1890,7 @@ class WorkerTest {
         val replyJob = async { h.worker.scheduled(C, replyRun, reply.text) }
         delay(80L)
         go.complete(Unit)
-        assertEquals(ResultKind.Success, replyJob.await().kind)
+        assertEquals("Finished without a disposition", replyJob.await().text)
         h.over()
         assertEquals(listOf("start", "Keep checking"), h.told)
 

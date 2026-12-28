@@ -84,15 +84,25 @@ class ChatTest {
     }
 
     @Test fun coordinatorSurfacesAgree() {
-        for (role in listOf(TurnAuthority.Interactive, TurnAuthority.Resumption, TurnAuthority.Routine)) {
+        for (role in listOf(TurnAuthority.Interactive, TurnAuthority.Resumption, TurnAuthority.Routine, TurnAuthority.Restricted)) {
             val caps = Tools.capabilities(emptySet(), true, Linux.State.READY, authority = role).getJSONArray("tools")
             val names = List(caps.length()) { caps.getString(it) }
             assertEquals(role.manageAutomation, "watch" in names)
             assertEquals(role.coordinator, "board.post" in names)
+            assertEquals(role.coordinator, runCatching { AgentPolicy.requireAgentAccess(role) }.isSuccess)
+            assertEquals(role.coordinator, runCatching { checkScheduling("get", role) }.isSuccess)
+            assertEquals(role.manageAutomation, runCatching { checkScheduling("add", role) }.isSuccess)
+            assertEquals(role.manageAutomation, "learn" in names)
+            assertFalse("board.wait" in names)
             for (tools in listOf(Tools.offered(emptySet(), role), Tools.localOffered(emptySet(), role))) {
                 val about = tools.single().description
                 assertEquals(role.manageAutomation, "schedule.add(" in about)
-                assertEquals(role.coordinator, "watch.stop(" in about)
+                assertEquals("watch.stop" in names, "watch.stop(" in about)
+                assertEquals(role.coordinator, "swarm." in about)
+                assertEquals(role.coordinator, "agents." in about)
+                assertEquals(role.coordinator, Regex("""\bboard\.""").containsMatchIn(about))
+                assertEquals(role.manageAutomation, "learn(" in about)
+                if (role == TurnAuthority.Routine) assertFalse("watchWake" in about)
             }
         }
     }

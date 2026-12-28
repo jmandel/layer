@@ -41,6 +41,24 @@ class TriggerLifecycleTest {
 
     private fun reject(block: () -> Unit) = assertTrue(runCatching(block).isFailure)
 
+    @Test fun missingDispositionFailsButInterruptedCommittedDispositionWins() {
+        val run = working()
+        val lease = requireNotNull(run.lease)
+        val before = lease.version
+        db.transition(run, TriggerAction.Update, """{"finding":"in progress"}""")
+        assertSame(lease, run.lease)
+        assertEquals(before + 1, lease.version)
+        db.finish(run.claimId, Outcome(ResultKind.Failed, "Finished without a disposition"))
+        assertEquals(TriggerState.Failed, state(run).state)
+        assertEquals(1, db.get(plan.id)!!.failures)
+        val next = working()
+        db.transition(next, TriggerAction.Resolve, """{"outcome":"delivered"}""")
+        db.finish(next.claimId, Outcome(ResultKind.Failed, "Interrupted"))
+        assertEquals(TriggerState.Resolved, state(next).state)
+        assertEquals("delivered", state(next).summary)
+        assertEquals(0, db.get(plan.id)!!.failures)
+    }
+
     @Test fun fallbackKeepsStructuredDeliverablesAndOwnerQuestionsReadable() {
         val result = Disposition(TriggerAction.Resolve, """{"couplets":["First verse","Second verse"],"outcome":"Two stories"}""")
         assertEquals("Two stories\n\nCouplets\nFirst verse\n\nSecond verse", result.fallback())

@@ -37,7 +37,7 @@ class SwarmStoreTest {
         }
         val before = db.read("root")!!
         assertNull(before.agent)
-        assertEquals(9, db.db { version })
+        assertEquals(10, db.db { version })
         val after = before.copy(pinnedAt = 3, archivedAt = 6)
         db.write(before, after)
         assertEquals(after.head, db.heads().single())
@@ -62,7 +62,7 @@ class SwarmStoreTest {
             old.version = 6
         }
         db.db {
-            assertEquals(9, version)
+            assertEquals(10, version)
             assertEquals(0L, count("select root_unreported from agent_messages"))
             assertEquals(1L, count("select count(*) from sqlite_master where name='unreported_board'"))
         }
@@ -72,6 +72,33 @@ class SwarmStoreTest {
     private fun board() {
         db.write(null, root)
         swarm.register(child.copy(agent = child.agent!!.copy(kind = AgentKind.SWARM)), root.title, "go")
+    }
+
+    @Test fun claimCleanupIsScopedAndKeepsHistoryRolesAndRestrictionUnion() {
+        board()
+        swarm.restrict(root.id, Restrictions(setOf(Tools.Group.PHONE), false))
+        swarm.restrict(root.id, Restrictions(emptySet(), true))
+        swarm.beginAssignment(root.id, "active")
+        swarm.beginAssignment("other", "unrelated")
+        swarm.postBoard(root.id, child.id, "finding")
+        swarm.postBoard(root.id, child.id, "@parent pending")
+        val before = swarm.readBoard(root.id)
+        swarm.endAssignment(root.id, "stale")
+        assertTrue(swarm.hasUnreported(root.id))
+        assertTrue(swarm.pendingDeliveries(root.id).isNotEmpty())
+        swarm.endAssignment(root.id, "active")
+        swarm.restrict(root.id, Restrictions(emptySet(), false))
+        val restored = SwarmStore(db)
+        assertEquals(listOf("other" to "unrelated"), restored.assignments())
+        assertTrue(restored.pendingDeliveries(root.id).isEmpty())
+        assertTrue(restored.pendingDeliveries(child.id).isEmpty())
+        assertFalse(restored.hasUnreported(root.id))
+        assertEquals(before, restored.readBoard(root.id))
+        assertEquals(Tools.Group.entries.toSet(), restored.limits(root.id).effective)
+        val member = restored.groupSummary(root.id).value.members.single()
+        assertEquals(MemberState.Stopped, member.state)
+        assertEquals("reader", member.name)
+        assertEquals(setOf(child.id), restored.postBoard(root.id, root.id, "@reader again").recipients)
     }
 
     @Test fun routingAndExactPageAcknowledgement() {

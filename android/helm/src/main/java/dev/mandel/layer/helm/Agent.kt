@@ -400,7 +400,7 @@ class Agent(private val app: Context) {
 
     private fun authority(id: String) = when {
         guests.containsKey(id) -> TurnAuthority.Guest
-        trials.containsKey(id) || scripts.containsKey(id) -> TurnAuthority.Routine
+        trials.containsKey(id) || scripts.containsKey(id) -> TurnAuthority.Restricted
         else -> worker.authority(id)
     }
 
@@ -770,8 +770,15 @@ class Agent(private val app: Context) {
     }
     private fun childAccess(id: String) = worker.child(id)?.let { worker.agents.access(chat(id), it) }
 
-    private fun disabled(id: String) = trials[id]?.execution?.off ?: scripts[id]?.first?.off
-        ?: childAccess(id)?.off ?: (chat(id)?.off.orEmpty() + worker.scheduledSpec(id)?.off.orEmpty() + worker.restrictions(id)?.effective.orEmpty())
+    private fun disabled(id: String): Set<Tools.Group> {
+        trials[id]?.let { return it.execution.off }
+        scripts[id]?.let { return it.first.off }
+        childAccess(id)?.let { return it.off }
+        val limits = worker.restrictions(id)
+        val scheduled = worker.scheduledSpec(id)
+        val inherited = if (scheduled != null) limits?.routineOff else limits?.effective
+        return chat(id)?.off.orEmpty() + scheduled?.off.orEmpty() + inherited.orEmpty()
+    }
     private fun without(id: String) = disabled(id) + missing()
 
     private val _off = MutableStateFlow(Tools.Group.parse(prefs.getStringSet("off", emptySet()).orEmpty()))
@@ -1969,7 +1976,7 @@ class Agent(private val app: Context) {
                     "agentList" -> JSONArray(agents.list(id).map(agents::describe))
                     "agentInspect", "swarmInspect" -> agents.inspect(id, a.getString("name"), a.optInt("limit", 10))
                     "agentStop" -> { agents.stop(id, a.getString("name")); JSONObject().put("stopped", true) }
-                    "agentStopAll", "swarmStopAll" -> { agents.stopAll(id); JSONObject().put("stopped", true) }
+                    "agentStopAll", "swarmStopAll" -> { agents.stopAll(id, includeCoordinator = false); JSONObject().put("stopped", true) }
                     else -> error("Unknown agent operation")
                 }.toString()
             }
@@ -2025,11 +2032,9 @@ class Agent(private val app: Context) {
             return skills.childGuide(access, a.text("name"), what == "guideInfo", a.opt("section") as? String)
         }
         val authority = authority(id)
-        if (authority == TurnAuthority.Resumption) {
-            check(what !in setOf("learn", "note", "modelAdd", "modelRemove", "trial", "testTriage"))
-            if (worker.restrictions(id)?.privateData == true)
-                check(what !in setOf("sh", "shs", "read", "write", "http", "linux", "copy"))
-        }
+        if (what == "learn" || what == "note") check(authority.memoryWrites) { "Memory writes are unavailable in this run" }
+        if (authority.unattendedCoordinator && worker.restrictions(id)?.privateData == true)
+            check(what !in setOf("sh", "shs", "read", "write", "http", "linux", "copy"))
         if (what in setOf("snapshot", "watch", "watchList", "watchStop")) {
             check(worker.working(id) && authority.coordinator)
             return when (what) {
@@ -2078,8 +2083,11 @@ class Agent(private val app: Context) {
                 trial.state.trigger.transition(action, "Agent", a.text("json"), enforcePayload = true, done = done, requestedPhase = requestedPhase)
                 run.effects.disposition = trial.state.trigger.disposition
             } else {
-                app.jobs.transition(run, action, a.text("json"), done = done, requestedPhase = requestedPhase)
-                if (action != TriggerAction.Update) worker.disposed(id, Disposition(action, a.text("json")))
+                val json = a.text("json")
+                if (action == TriggerAction.Update) app.jobs.transition(run, action, json)
+                else worker.disposed(id, Disposition(action, json)) {
+                    app.jobs.transition(run, action, json, done = done, requestedPhase = requestedPhase)
+                }
             }
             return ""
         }

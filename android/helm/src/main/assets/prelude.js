@@ -213,7 +213,8 @@ const scratch = (() => {
 })();
 // Every row, as an object. What was left out is printed.
 const db = (sql, ...params) => { const r = JSON.parse(_op('db', { sql: String(sql), params: params.flat() })); if (r.note) print(r.note); return r.rows; };
-const learn = _role === 'resumption' ? undefined : (name, text, opts = {}) => {
+const _canWriteMemory = typeof _memoryWrites === 'undefined' ? _role !== 'resumption' && _role !== 'restricted' : _memoryWrites;
+const learn = !_canWriteMemory ? undefined : (name, text, opts = {}) => {
   const args = { name, text };
   if (opts && typeof opts === 'object' && opts.expectedRevision != null) args.expectedRevision = String(opts.expectedRevision);
   _op('learn', args);
@@ -291,7 +292,7 @@ const models = !_interactive ? undefined : {
     modelId: String(offerId),
   })),
 };
-const note = _role === 'resumption' ? undefined : text => { _op('note', { text }); };
+const note = !_canWriteMemory ? undefined : text => { _op('note', { text }); };
 const linux = (command, seconds = 60) => _op('linux', { command, seconds });
 const copy = (from, to) => { _op('copy', { from, to }); };
 const look = (path, page = 1) => { _op('lookAt', { path, page }); };
@@ -385,7 +386,7 @@ const watch = !_coordinator ? undefined : Object.freeze(Object.assign(
   _interactive ? spec => JSON.parse(_op('watch', JSON.parse(_encode(spec)))) : {},
   {
     list: () => JSON.parse(_op('watchList')),
-    stop: id => JSON.parse(_op('watchStop', {id})),
+    ...(typeof _routineCoordinator !== 'undefined' && _routineCoordinator ? {} : {stop: id => JSON.parse(_op('watchStop', {id}))}),
   }
 ));
 const ui = (() => {

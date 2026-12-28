@@ -5,18 +5,20 @@ internal data class ChildTools(val web: Boolean = true, val linux: Boolean = fal
 internal object AgentPolicy {
     fun prelude(authority: TurnAuthority, child: AgentKind?): String {
         val role = when {
-            authority == TurnAuthority.Resumption -> "resumption"
+            authority.unattendedCoordinator -> "resumption"
             !authority.coordinator && authority != TurnAuthority.Child -> "restricted"
             child == AgentKind.DIRECT -> "direct"
             child == AgentKind.SWARM -> "worker"
             else -> "coordinator"
         }
-        return "const _agentRole = '$role';\n"
+        return "const _agentRole = '$role', _routineCoordinator = ${authority == TurnAuthority.Routine}, " +
+            "_memoryWrites = ${authority.memoryWrites};\n"
     }
 
     fun requireAgentAccess(authority: TurnAuthority) {
         check(authority.coordinator || authority == TurnAuthority.Child) {
-            "agents.*, swarm.* and board.* require a coordinator or authorized child. Use llm.ask or llm.askAll for independent model work."
+            "agents.*, swarm.* and board.* require a coordinator or authorized child. " +
+                "Scheduled coordination needs a live agent. Scripts and trials can use llm.ask or llm.askAll."
         }
     }
 

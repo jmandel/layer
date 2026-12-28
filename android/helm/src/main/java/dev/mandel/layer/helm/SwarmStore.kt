@@ -358,6 +358,31 @@ internal class SwarmStore(private val db: ChatDb, private val store: Store? = nu
         }
     }
 
+    fun assignments() = db.db {
+        all("select root_id,scheduled_claim from agent_groups where scheduled_claim is not null") {
+            getString(0) to getString(1)
+        }
+    }
+
+    fun beginAssignment(root: String, claim: String) = change(root) {
+        execSQL("insert or ignore into agent_groups(root_id,updated_at) values(?,?)",
+            arrayOf<Any>(root, System.currentTimeMillis()))
+        check(count("select count(*) from agent_groups where root_id=? and scheduled_claim is null", root) == 1L)
+        execSQL("update agent_groups set scheduled_claim=? where root_id=?", arrayOf<Any>(claim, root))
+    }
+
+    // Exclusive admission makes all outstanding deliveries here part of this claim.
+    // Retain history, parked subscriptions, generation and the monotonic restrictions.
+    fun endAssignment(root: String, claim: String) = change(root) {
+        if (count("select count(*) from agent_groups where root_id=? and scheduled_claim=?", root, claim) == 0L)
+            return@change
+        execSQL("update agent_members set state='stopped',updated_at=? where root_id=? and state='working'",
+            arrayOf<Any>(System.currentTimeMillis(), root))
+        delete("agent_deliveries", "root_id=? and delivered_entry_id is null", arrayOf(root))
+        execSQL("update agent_messages set root_unreported=0 where root_id=? and root_unreported=1", arrayOf(root))
+        execSQL("update agent_groups set scheduled_claim=null where root_id=?", arrayOf(root))
+    }
+
     fun bumpGeneration(rootId: String): Int = change(rootId) {
         val now = System.currentTimeMillis()
         execSQL("update agent_groups set generation=generation+1,updated_at=? where root_id=?", arrayOf<Any?>(now, rootId))

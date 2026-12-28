@@ -5,6 +5,7 @@ import dev.mandel.layer.client.inference.InferenceEvent
 import dev.mandel.layer.client.inference.Usage
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.first
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.*
@@ -45,6 +46,7 @@ class SwarmBoardTest : World {
     override suspend fun cut(id: String) = ""
     override suspend fun leave(id: String, leaf: String?) {}
     override fun online() = true
+    override fun linuxState() = Linux.State.READY
 
     @After fun close() {
         runBlocking { scope.coroutineContext.job.cancelAndJoin() }
@@ -58,6 +60,325 @@ class SwarmBoardTest : World {
     }
 
     private fun member(id: String) = group.value.members.single { it.chatId == id }
+
+    private fun occurrence(id: String, source: String = root) = Execution(
+        spec("""{"everySeconds":900}""", """"ask":{"prompt":"Review"}""", source = source),
+        claimId = id, lease = TriggerLease(id, 1))
+
+    @Test fun twoOccurrencesReuseThreeStandingRolesAndHistories() = runBlocking {
+        val time = reading("2027-01-01T00:00:00Z")
+        JobStore(File(dir, "scheduled.db")) { time.now }.use { jobs ->
+            val plan = jobs.change(jobs.propose(root, "add", null, occurrence("template").spec, time), time)!!
+            worker.admitting = { task, chat -> jobs.admit(task, chat) }
+            var ids = emptyMap<String, String>()
+            val triggers = mutableSetOf<String>()
+            for (index in 1..2) {
+                val claim = jobs.claim(plan.id, plan.revision, plan.next, time, true)!!
+                val lease = requireNotNull(claim.lease)
+                assertTrue(triggers.add(lease.id))
+                val run = Execution(plan.spec, claim.id, plan.id, plan.revision, lease = lease,
+                    armGeneration = claim.armGeneration)
+                jobs.transition(run, TriggerAction.Triage)
+                jobs.transition(run, TriggerAction.Escalate)
+                var turns = 0
+                val seen = mutableListOf<Execution?>()
+                onAsk = { id ->
+                    if (id != root) {
+                        agents.postBoard(id, "finding ${run.claimId} ${member(id).name}")
+                        if (member(id).name == "team-1") agents.waitBoard(id, group.value.lastSeq)
+                    } else {
+                        seen += worker.execution(root)
+                        when (++turns) {
+                            1 -> {
+                                if (index == 1) agents.swarmSpawn(root, SwarmSpec("team", "review", n = 3))
+                                else agents.postBoard(root, "@team-1 @team-2 @team-3 review again")
+                            }
+                            2 -> {
+                                val result = """{"outcome":"reviewed"}"""
+                                worker.disposed(root, Disposition(TriggerAction.Resolve, result)) {
+                                    jobs.transition(run, TriggerAction.Resolve, result)
+                                }
+                            }
+                            else -> Unit
+                        }
+                    }
+                }
+                val result = withTimeout(15_000) { worker.scheduled(root, run, "Review") }
+                assertEquals(ResultKind.Success, result.kind)
+                assertEquals(ResultKind.Success, jobs.complete(run.claimId, result, time)!!.second.kind)
+                assertEquals(TriggerState.Resolved, jobs.trigger(lease.id)!!.state)
+                assertEquals(1, jobs.timeline(lease.id).count { it.kind == "Chat linked" })
+                assertEquals(index, jobs.history(plan.id).size)
+                assertEquals(3, turns)
+                assertTrue(seen.all { it === run })
+                assertEquals(Entry.Kind.SAY, store.chat(root)!!.path.last().kind)
+                assertEquals(3, swarm.readBoard(root).count { it.body.startsWith("finding ${run.claimId} ") })
+                assertEquals(index, notices().size)
+                assertTrue(store.runs.value.isEmpty())
+                assertTrue(swarm.assignments().isEmpty())
+                assertTrue(swarm.pendingDeliveries(root).isEmpty())
+                assertFalse(swarm.hasUnreported(root))
+                val roles = agents.list(root)
+                assertEquals(3, roles.size)
+                assertTrue(roles.all { it.state == MemberState.Waiting || it.state == MemberState.Stopped })
+                val current = roles.associate { it.name to it.chatId }
+                if (index == 1) ids = current else assertEquals(ids, current)
+                for (child in ids.values) {
+                    assertTrue(swarm.pendingDeliveries(child).isEmpty())
+                    assertEquals(index,
+                        store.chat(child)!!.path.count { it.kind == Entry.Kind.MESSAGE })
+                }
+                worker.recover()
+                assertFalse(worker.working(root))
+            }
+        }
+    }
+
+    @Test fun privateRoutineRestrictsStandingWebWorkerBeforeDeliveryAndAfterReopen() = runBlocking {
+        val child = Chat("reader", "reader", agent = AgentLink(root, root, "reader", AgentKind.DIRECT, "read"))
+        swarm.register(child, "team", "first")
+        agents.drain(child.id)
+        swarm.setMemberState(root, child.id, MemberState.Stopped)
+        fun access() = agents.access(store.chat(child.id), requireNotNull(child.agent))
+        assertTrue(access().web && access().linux)
+        val phased = phasedSpec(root)
+        val run = occurrence("private").copy(spec = phased, activePhase = phased.initialPhase)
+        var turns = 0
+        val permissions = CompletableDeferred<AgentPolicy.ChildAccess>()
+        onAsk = { id ->
+            if (id == root) {
+                when (++turns) {
+                    1 -> {
+                        agents.sendDirect(root, "reader", "private assignment")
+                        worker.join(child.id)
+                    }
+                    2 -> worker.disposed(root, Disposition(TriggerAction.NeedsOwner, """{"question":"Proceed?"}"""))
+                    else -> Unit
+                }
+            } else permissions.complete(access())
+        }
+        assertEquals(ResultKind.Success, withTimeout(10_000) { worker.scheduled(root, run, "Review") }.kind)
+        assertEquals(3, turns)
+        val reopened = Chats(object : ContextWrapper(null) { override fun getFilesDir() = dir }).db
+        try {
+            val restored = AgentRuntime(Store(reopened), worker) { Linux.State.READY }
+            for (policy in listOf(permissions.await(), restored.access(reopened.read(child.id), requireNotNull(child.agent)))) {
+                assertFalse(policy.web || policy.linux)
+                for (op in listOf("http", "linux")) assertTrue(runCatching { policy.checkChild(op) }.isFailure)
+            }
+            assertTrue(SwarmStore(reopened).limits(root).privateData)
+        } finally { reopened.close() }
+    }
+
+    @Test fun scheduledSparseReadLeavesOneIdleNoticeForTheUnreadFinding() = runBlocking {
+        val run = occurrence("sparse")
+        var turns = 0
+        onAsk = { id ->
+            if (id != root) {
+                agents.postBoard(id, "first finding")
+                agents.postBoard(id, "second finding")
+            } else when (++turns) {
+                1 -> {
+                    val reader = agents.swarmSpawn(root, SwarmSpec("reader", "review")).single()
+                    worker.join(reader.chatId)
+                    agents.readBoard(root, seqs = listOf(3))
+                }
+                2 -> worker.disposed(root, Disposition(TriggerAction.Resolve, """{"outcome":"checked"}"""))
+                else -> Unit
+            }
+        }
+        val result = withTimeout(10_000) { worker.scheduled(root, run, "Review") }
+        assertEquals(ResultKind.Success, result.kind)
+        assertEquals(3, turns)
+        assertTrue("seqs:[2]" in notices().single().text)
+        assertFalse(swarm.hasUnreported(root))
+    }
+
+    @Test fun silentParkGetsExactlyOneSynthesisAndNoAutomaticRetry() = runBlocking {
+        var turns = 0
+        onAsk = { id ->
+            if (id != root) agents.waitBoard(id, group.value.lastSeq)
+            else if (++turns == 1) {
+                val child = agents.swarmSpawn(root, SwarmSpec("reader", "review")).single()
+                worker.join(child.chatId)
+            }
+        }
+        val result = withTimeout(10_000) { worker.scheduled(root, occurrence("silent"), "Review") }
+        assertEquals(ResultKind.Failed, result.kind)
+        assertEquals("Finished without a disposition", result.text)
+        assertEquals(2, turns)
+        assertEquals(1, store.chat(root)!!.path.count { "without further findings" in it.text })
+        assertEquals(MemberState.Waiting, group.value.members.single().state)
+        assertTrue(store.runs.value.isEmpty())
+    }
+
+    @Test fun overflowFailuresAreDrainedByOneFreshCoordinator() = runBlocking {
+        val run = Execution(spec("""{"everySeconds":900}""", """"threadMode":"NEW_CHAT","ask":{"prompt":"Review"}"""),
+            lease = TriggerLease("fresh", 1))
+        val fresh = "fresh"
+        var turns = 0
+        val release = CompletableDeferred<Unit>()
+        onAsk = { id ->
+            if (id != fresh) {
+                release.await()
+                error("worker unavailable")
+            } else if (++turns == 1) {
+                agents.swarmSpawn(fresh, SwarmSpec("team", "review", n = 6))
+                release.complete(Unit)
+            } else if (store.chat(fresh)!!.path.count { "worker unavailable" in it.text } == 6) {
+                if (run.effects.disposition == null)
+                    worker.disposed(fresh, Disposition(TriggerAction.NeedsOwner, """{"question":"Retry?"}"""))
+            }
+        }
+        val outcome = withTimeout(15_000) { worker.scheduled(fresh, run, "Review") }
+        assertEquals(ResultKind.Success, outcome.kind)
+        assertEquals(6, store.chat(fresh)!!.path.count { "worker unavailable" in it.text })
+        assertTrue(agents.list(root).isEmpty())
+        assertEquals(6, agents.list(fresh).count { it.state == MemberState.Stopped })
+        assertTrue(swarm.queuedDeliveries().isEmpty())
+    }
+
+    @Test fun swarmStopAllLeavesCoordinatorAbleToRetryResolve() = retryResolve("swarm")
+    @Test fun agentsStopAllLeavesCoordinatorAbleToRetryResolve() = retryResolve("agents")
+
+    private fun retryResolve(api: String) = runBlocking {
+        val run = occurrence("quiet")
+        val prelude = AgentPolicy.prelude(TurnAuthority.Routine, null) +
+            File("src/main/assets/prelude.js").readText() + TRIGGER_BRIDGE
+        var writes = 0
+        var turns = 0
+        val js = JsSession({ prelude }) { op, args ->
+            when (op) {
+                "trigger" -> worker.disposed(root, Disposition(TriggerAction.agent(args.getString("action")),
+                    args.getString("json"))) { writes++ }
+                "agentStopAll", "swarmStopAll" -> agents.stopAll(root, includeCoordinator = false)
+                else -> error("Unexpected operation $op")
+            }
+            "{}"
+        }
+        js.beforeOperation = { if (run.effects.disposition != null) throw Halt() }
+        onAsk = { id ->
+            if (id != root) awaitCancellation()
+            if (++turns == 1) {
+                agents.spawnDirect(root, DirectSpec("astra", "review"))
+                agents.swarmSpawn(root, SwarmSpec("neon", "review", n = 4))
+                assertEquals(1, swarm.queuedDeliveries().size)
+                val message = js.run("""
+                    try { trigger.resolve({outcome:"early"}) } catch (e) { print(e.message) }
+                    $api.stopAll()
+                    trigger.resolve({outcome:"reviewed"})
+                """, 10_000) {}
+                assertFalse(message, js.failed)
+                for (name in listOf("astra", "neon-1", "neon-2", "neon-3", "neon-4"))
+                    assertTrue(message, name in message)
+            }
+        }
+        try {
+            val outcome = withTimeout(15_000) { worker.scheduled(root, run, "Review") }
+            assertEquals(ResultKind.Success, outcome.kind)
+            assertEquals(1, writes)
+            assertEquals(2, turns)
+            assertEquals("""{"outcome":"reviewed"}""", run.effects.disposition?.json)
+            assertTrue(group.value.members.all { it.state == MemberState.Killed })
+            assertTrue(swarm.queuedDeliveries().isEmpty())
+            assertTrue(store.runs.value.isEmpty())
+        } finally { js.close() }
+    }
+
+    @Test fun needsOwnerCancelsActiveAndQueuedWorkButKeepsRoles() = runBlocking {
+        val run = occurrence("question")
+        onAsk = { id ->
+            if (id != root) awaitCancellation()
+            if (run.effects.disposition == null) {
+                agents.swarmSpawn(root, SwarmSpec("team", "review", n = 5))
+                worker.disposed(root, Disposition(TriggerAction.NeedsOwner, """{"question":"Proceed?"}"""))
+            }
+        }
+        val outcome = withTimeout(15_000) { worker.scheduled(root, run, "Review") }
+        assertEquals(ResultKind.Success, outcome.kind)
+        assertEquals(5, group.value.members.count { it.state == MemberState.Stopped })
+        assertTrue(swarm.queuedDeliveries().isEmpty())
+        assertTrue(store.runs.value.isEmpty())
+    }
+
+    @Test fun cancellationRetiresOverflowAndFencesLatePostsWithoutKillingRoles() = runBlocking {
+        val entered = CompletableDeferred<Unit>()
+        val late = CompletableDeferred<Boolean>()
+        onAsk = { id ->
+            if (id == root) agents.swarmSpawn(root, SwarmSpec("team", "review", n = 6))
+            else try { entered.complete(Unit); awaitCancellation() } finally {
+                late.complete(runCatching { agents.postBoard(id, "@parent late") }.isFailure)
+            }
+        }
+        withTimeout(15_000) {
+            val task = async { worker.scheduled(root, occurrence("cancel"), "Review") }
+            store.runs.first { it[root]?.status == "Waiting for workers" }
+            entered.await()
+            val member = group.value.members.first()
+            assertTrue(runCatching { agents.postBoardAsOwner(root, "@all unrelated") }.isFailure)
+            assertTrue(runCatching { agents.sendDirect(root, member.name, "owner", member.chatId) }.isFailure)
+            worker.stop(root)
+            assertEquals(ResultKind.Stopped, task.await().kind)
+            assertTrue(late.await())
+        }
+        assertEquals(6, group.value.members.count { it.state == MemberState.Stopped })
+        assertTrue(store.runs.value.isEmpty())
+        assertTrue(swarm.assignments().isEmpty())
+        assertTrue(swarm.queuedDeliveries().isEmpty())
+        assertFalse(swarm.readBoard(root).any { "late" in it.body })
+        worker.recover()
+        assertTrue(store.runs.value.isEmpty())
+    }
+
+    @Test fun preemptionWhileSuspendedCancelsTheTeamAndLeavesNoResumption() = runBlocking {
+        onAsk = { id ->
+            if (id == root) agents.spawnDirect(root, DirectSpec("reader", "review"))
+            else awaitCancellation()
+        }
+        withTimeout(10_000) {
+            val job = async { worker.scheduled(root, occurrence("preempt").copy(background = true), "Review") }
+            store.runs.first { it[root]?.status == "Waiting for workers" }
+            job.cancelAndJoin()
+        }
+        assertTrue(store.runs.value.isEmpty())
+        assertEquals(MemberState.Stopped, agents.list(root).single().state)
+        assertTrue(swarm.assignments().isEmpty())
+        worker.recover()
+        assertTrue(store.runs.value.isEmpty())
+    }
+
+    @Test fun unrelatedLiveWorkBlocksRoutineAdmissionWithoutBeingCancelled() = runBlocking {
+        val release = CompletableDeferred<Unit>()
+        onAsk = { id -> if (id != root) release.await() }
+        val child = agents.spawnDirect(root, DirectSpec("reader", "owner request"))
+        worker.originAdmissionWaitMs = 0
+        val outcome = worker.scheduled(root, occurrence("busy"), "Review")
+        assertTrue(outcome.neutral)
+        assertTrue(worker.working(child.chatId))
+        assertTrue(swarm.assignments().isEmpty())
+        assertFalse(store.chat(root)!!.path.any { it.routineRunId == "busy" })
+        release.complete(Unit)
+        worker.join(child.chatId)
+        worker.join(root)
+        assertTrue(store.chat(root)!!.path.any { it.kind == Entry.Kind.MESSAGE && it.text == "answer" })
+    }
+
+    @Test fun interruptedAssignmentIsRetiredBeforeOverflowAndIdleRecovery() {
+        swarm.beginAssignment(root, "interrupted")
+        repeat(6) { register("reader$it") }
+        swarm.postBoard(root, root, "@all again")
+        swarm.postBoard(root, "reader0", "unreported")
+        swarm.postBoard(root, "reader1", "@parent pending")
+        assertTrue(swarm.queuedDeliveries().isNotEmpty())
+        worker.foreground = false
+        worker.recover()
+        assertFalse(worker.needsBackgroundDispatch())
+        assertTrue(store.runs.value.isEmpty())
+        assertTrue(swarm.assignments().isEmpty())
+        assertEquals(6, group.value.members.count { it.state == MemberState.Stopped })
+        assertTrue(swarm.pendingDeliveries(root).isEmpty())
+        assertFalse(swarm.hasUnreported(root))
+    }
 
     @Test fun routingAndBoardOnlyPagination() {
         register("a")

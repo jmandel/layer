@@ -1,9 +1,11 @@
 package dev.mandel.layer.helm
 
 internal enum class TurnAuthority {
-    Interactive, Resumption, Routine, Guest, Child, Probe;
+    Interactive, Resumption, Routine, Restricted, Guest, Child, Probe;
 
-    val coordinator get() = this == Interactive || this == Resumption
+    val coordinator get() = this == Interactive || unattendedCoordinator
+    val unattendedCoordinator get() = this == Resumption || this == Routine
+    val memoryWrites get() = !unattendedCoordinator && this != Restricted
     val manageAutomation get() = this == Interactive
 }
 
@@ -18,6 +20,7 @@ internal fun checkScheduling(action: String, authority: TurnAuthority) {
 }
 
 internal data class Restrictions(val off: Set<Tools.Group>, val privateData: Boolean) {
-    val effective get() = off + Tools.Group.MEMORY +
+    val effective get() = routineOff + Tools.Group.MEMORY
+    val routineOff get() = off +
         if (privateData) setOf(Tools.Group.WEB, Tools.Group.LINUX) else emptySet()
 }
