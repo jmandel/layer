@@ -2,8 +2,19 @@ package dev.mandel.layer.helm
 
 import java.util.Locale
 
+internal data class MessageHeader(val label: String, val private: Boolean = false)
+
+internal fun messageHeader(agent: AgentLink?, sender: String, channel: String): MessageHeader = when {
+    sender == "Helm" -> MessageHeader("Helm")
+    channel == "direct" -> MessageHeader("@$sender → " + (agent?.let { "@${it.name}" } ?: "coordinator"), private = true)
+    channel == "board" -> MessageHeader("@$sender · Board")
+    else -> MessageHeader("@$sender")
+}
+
+internal val AgentMessage.badge get() = (if (channel == "direct") "Private" else "Board") + " #$seq"
+
 internal val MemberState.active get() = this == MemberState.Working || this == MemberState.Waiting
-internal val GroupSummary.active get() = members.any { it.state.active }
+internal val GroupSummary.active get() = allocated.any { it.state.active }
 
 internal fun GroupSummary.counts(activeOnly: Boolean = false): String {
     val counts = members.groupingBy { it.state }.eachCount()
@@ -14,7 +25,7 @@ internal fun GroupSummary.counts(activeOnly: Boolean = false): String {
 
 internal data class BoardUsage(val tokens: Long = 0, val spent: Long = 0) {
     val cost get() = String.format(Locale.US, "$%.2f", spent / 1_000_000.0)
-    val label get() = String.format(Locale.US, "%,d tokens · %s", tokens, cost)
+    val label get() = String.format(Locale.US, "%,d tokens", tokens) + if (spent >= 5_000) " · $cost" else ""
     operator fun plus(other: BoardUsage) = BoardUsage(tokens + other.tokens, spent + other.spent)
 }
 
@@ -37,8 +48,8 @@ internal val GroupSummary.hasSwarm get() = members.any { it.kind == AgentKind.SW
 internal val GroupSummary.defaultTab get() =
     if (hasSwarm && lastSeq > 0) BoardTab.Messages else BoardTab.Agents
 
-internal fun GroupSummary.roster(activeOnly: Boolean) =
-    if (activeOnly) members.filter { it.state.active } else members
+internal fun GroupSummary.roster(activeOnly: Boolean, queued: Set<String> = emptySet()) =
+    allocated.filter { !activeOnly || it.state.active || it.chatId in queued }
 
 internal fun GroupSummary.boardTitle(rootTitle: String?): String {
     if (!hasSwarm) return "Agents"

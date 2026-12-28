@@ -100,7 +100,7 @@ private fun Definition(
         else -> ""
     }
     val headerParts = buildList {
-        if (state != null && state != JobState.Active) add(state.name)
+        if (state != null && state != JobState.Active) add(state.label)
         add(cadence)
         if (timing.isNotBlank()) add(timing)
     }
@@ -295,13 +295,15 @@ internal fun planStatus(
         val reason = p.reason ?: issue?.reason ?: "Grant alarm access".takeIf { blocked && p.active && p.requiresExactAlarm }
         return if (reason != null) "[${p.activePhase}] ${friendlyRoutineReason(reason)}" else p.phaseStatus(now, is24Hour)
     }
-    if (last?.result?.kind == ResultKind.Running) return "Running"
+    if (p.state == JobState.Claimed || last?.result?.kind == ResultKind.Running) return "Running"
+    if (p.state == JobState.Failed) return listOfNotNull("Failed", p.reason).joinToString(" · ")
+    if (p.outcome == "Cancelled") return "Stopped by owner"
     p.reason?.let { return friendlyRoutineReason(it) }
     issue?.let { return friendlyRoutineReason(it.reason) }
     if (p.state == JobState.Paused && p.failures >= 3) return "Paused after ${p.failures} failures"
     if (blocked && p.active && p.requiresExactAlarm) return "Grant alarm access"
     val cadence = formatCadence(p.spec, is24Hour = is24Hour)
-    if (!p.active) return "${p.state.name} · $cadence"
+    if (!p.active) return "${p.state.label} · $cadence"
     val failureLabel = if (last == null || last.result.kind == ResultKind.Failed) "Last run failed" else "Previous run failed"
     if (p.notification != null) {
         val base = "$cadence · ${pluralize(p.matches, "match", "matches")}"
@@ -790,11 +792,11 @@ private fun Actions(plan: Plan, running: Boolean, access: Boolean, missingChat: 
     val jobs = LocalContext.current.jobs
     fun change(action: String) = jobs.change { jobs.approve(Proposal("", action, plan)) }
     Column(Modifier.padding(top = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        if (plan.requiresExactAlarm && !access && plan.state != JobState.Finished) AlarmAccess()
+        if (plan.requiresExactAlarm && !access && plan.state.canRun) AlarmAccess()
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             if (running) {
                 FilledTonalButton({ jobs.change { jobs.stopRoutine(plan.id) } }, Modifier.weight(1f)) { Text("Stop") }
-            } else if ((!plan.spec.phased || plan.wakeable) && plan.state != JobState.Finished && plan.reason != "Review access" && !missingChat && plan.reason != "Linked chat deleted") {
+            } else if ((!plan.spec.phased || plan.wakeable) && plan.state.canRun && plan.reason != "Review access" && !missingChat && plan.reason != "Linked chat deleted") {
                 FilledTonalButton({ change("runNow") }, Modifier.weight(1f)) { Text("Run now") }
             }
             if (plan.active) {

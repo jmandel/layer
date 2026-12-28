@@ -622,6 +622,47 @@ class SwarmBoardTest : World {
         assertEquals("answer", swarm.readBoard(root).last().body)
     }
 
+    @Test fun stopAllReleasesAllNamesAndSlotsButKeepsPrivacyLimits() {
+        val limits = Restrictions(setOf(Tools.Group.WEB), true)
+        swarm.restrict(root, limits)
+        fun fill() = (1..8).map { agents.swarmSpawn(root, SwarmSpec("role-$it", "read", idle = true)).single() }
+        val first = fill()
+        assertEquals(8, agents.capacity(root).getInt("idle"))
+        assertEquals(0, agents.capacity(root).getInt("available"))
+        assertTrue(runCatching { agents.swarmSpawn(root, SwarmSpec("extra", "read", idle = true)) }.isFailure)
+        agents.stopAll(root)
+        assertEquals(8, agents.capacity(root).getInt("available"))
+        val second = fill()
+        assertEquals(first.map { it.name }, second.map { it.name })
+        assertTrue(second.all { it.generation == first.first().generation + 1 })
+        assertEquals(8, agents.list(root).size)
+        assertEquals(8, agents.swarmStatus(root).getJSONArray("members").length())
+        assertEquals(8, group.value.retired.size)
+        assertEquals(limits, swarm.limits(root))
+        assertTrue(second.all { Tools.Group.WEB in store.chat(it.chatId)!!.off })
+    }
+
+    @Test fun staleIncarnationCannotUseBoardOrMutateReplacement() {
+        val spec = SwarmSpec("rose", "review", idle = true)
+        val old = agents.swarmSpawn(root, spec).single()
+        agents.swarmKill(root, old.chatId)
+        assertEquals(old.chatId, agents.inspect(root, "rose").getString("chatId"))
+        val current = agents.swarmSpawn(root, spec).single()
+        assertNotEquals(old.chatId, current.chatId)
+        assertEquals(old.generation, current.generation)
+        assertEquals(current.chatId, agents.inspect(root, "rose").getString("chatId"))
+        assertEquals("killed", agents.inspect(root, old.chatId).getString("state"))
+        assertTrue(runCatching { agents.readBoard(old.chatId) }.isFailure)
+        assertTrue(runCatching { agents.postBoard(old.chatId, "stale") }.isFailure)
+        assertTrue(runCatching { agents.stop(root, old.chatId) }.isFailure)
+        assertTrue(runCatching { agents.swarmModel(root, old.chatId, ModelChoice()) }.isFailure)
+        assertTrue(runCatching { agents.sendDirect(root, old.chatId, "stale") }.isFailure)
+        agents.complete(old.chatId, "stale")
+        agents.fail(old.chatId, "stale")
+        assertEquals(current, agents.list(root).single())
+        assertTrue(swarm.readBoard(root).isEmpty())
+    }
+
     @Test fun shardsForkSwitchAndCapacity() = runBlocking {
         val gate = CompletableDeferred<Unit>()
         onAsk = { gate.await() }
@@ -636,6 +677,19 @@ class SwarmBoardTest : World {
         assertEquals("@write-3 draft\nShard 3 of 3", swarm.readBoard(root).last().body)
         assertEquals("Review", agents.swarmStatus(root).getString("title"))
         assertEquals(4, group.value.members.count { it.state == MemberState.Working })
+        val capacity = agents.swarmStatus(root).getJSONObject("capacity")
+        assertEquals(4, capacity.getInt("running"))
+        assertEquals(1, capacity.getInt("queued"))
+        assertEquals(0, capacity.getInt("idle"))
+        assertEquals(3, capacity.getInt("available"))
+        assertEquals(5, capacity.getInt("allocated"))
+        assertEquals("queued", agents.inspect(root, trio.last().chatId).getString("state"))
+        val running = pair.first().chatId
+        withTimeout(5000) { store.runs.first { it[running]?.attempt == 1 } }
+        val live = agents.inspect(root, running)
+        assertEquals("Waiting for the model", live.getString("phase"))
+        assertEquals(1, live.getInt("attempt"))
+        assertTrue(live.getLong("elapsedMs") >= 0)
         assertEquals(5, swarm.pendingDeliveries(trio.last().chatId).single().seq)
         val model = ModelChoice("New", "acc", "id")
         assertTrue(runCatching { agents.swarmModel(root, "read-1", model) }.isFailure)

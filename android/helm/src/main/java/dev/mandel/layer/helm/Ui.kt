@@ -1540,18 +1540,7 @@ private fun ChatPane(
                                     val openLink: (String) -> Unit = { id -> path.visibleFile(i, id)?.let { openFile(it) } }
                                     CompositionLocalProvider(LocalChatFileOpener provides openLink) {
                                         when (e.kind) {
-                                            Entry.Kind.MESSAGE -> Surface(
-                                                modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
-                                                shape = TileShape,
-                                                color = MaterialTheme.colorScheme.surfaceContainerLow,
-                                            ) {
-                                                Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                                    Text("@${e.sender}", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
-                                                    SelectableChatContent(e) {
-                                                        Markdown(e.text, host.copy)
-                                                    }
-                                                }
-                                            }
+                                            Entry.Kind.MESSAGE -> AgentMessageCard(chat.agent, e, host)
                                             Entry.Kind.OWNER -> if (rewriting == e.id) {
                                                 Rewrite(e.text, onCancel = { rewriting = null }) { rewriting = null; follow = true; agent.rewrite(chat.id, e.id, it) }
                                             } else Asked(e, idle && link == null, ::openFile, onCopy = host.copy) { rewriting = e.id }
@@ -1886,6 +1875,26 @@ internal fun liveThoughtPreview(text: String, maxChars: Int = 120): String {
 
 /** The model's thinking: a fixed-height calm 2-line preview while streaming, folded cleanly when done. */
 @Composable
+private fun AgentMessageCard(agent: AgentLink?, entry: Entry, host: Host) {
+    val header = messageHeader(agent, entry.sender, entry.channel)
+    val colors = MaterialTheme.colorScheme
+    Surface(
+        modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+        shape = TileShape,
+        color = if (header.private) colors.secondaryContainer.copy(alpha = 0.35f) else colors.surfaceContainerLow,
+    ) {
+        Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                if (header.private) Icon(painterResource(LayerIcons.Lock), null, Modifier.size(14.dp), tint = colors.onSurfaceVariant)
+                Text(header.label, style = MaterialTheme.typography.labelMedium, color = colors.primary)
+                if (header.private) Text("Private", style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant)
+            }
+            SelectableChatContent(entry) { Markdown(entry.text, host.copy) }
+        }
+    }
+}
+
+@Composable
 private fun Thought(e: Entry, live: Boolean, phaseAt: Long? = null) {
     val id = e.id
     val text = e.text
@@ -2008,7 +2017,7 @@ private fun Hairline(modifier: Modifier) = androidx.compose.material3.LinearProg
 private enum class Tone { NOW, PAST, FAILED }
 
 @Composable
-private fun rememberElapsedLabel(key: Any, sinceMs: Long): String? {
+internal fun rememberElapsedLabel(key: Any, sinceMs: Long): String? {
     var secs by remember(key, sinceMs) { mutableStateOf(((android.os.SystemClock.elapsedRealtime() - sinceMs) / 1000L).coerceAtLeast(0L)) }
     LaunchedEffect(key, sinceMs) {
         while (true) {

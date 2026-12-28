@@ -179,6 +179,12 @@ class Worker(
     private fun deliver(id: String, notified: Boolean = false): Boolean {
         if (id in busy || id in deferred || (id !in screens && id !in messages)) return false
         val chat = store.chat(id) ?: return false
+        chat.agent?.let { link ->
+            if (store.swarm.groupSummary(link.rootId).value.allocated.none { it.chatId == id }) {
+                messages.remove(id)
+                return false
+            }
+        }
         if (chat.pendingQuestions() != null) return false
         // Commit an idle notice under the same lock as admission. A stale hint
         // alone must never launch a run. Ordinary messages can still ride a watch.
@@ -429,7 +435,7 @@ class Worker(
             for ((root, claim) in store.swarm.assignments()) {
                 if (root in busy) continue
                 store.chat(root)?.let { reconcileInterruptedTools(root, it) }
-                for (member in store.swarm.groupSummary(root).value.members) {
+                for (member in store.swarm.groupSummary(root).value.allocated) {
                     if (member.state == MemberState.Working)
                         store.chat(member.chatId)?.let { reconcileInterruptedTools(member.chatId, it) }
                 }
@@ -569,6 +575,8 @@ class Worker(
             if (job != null) world.kill(id)
         }
     }
+
+    internal fun elapsedSince(at: Long) = (clock() - at).coerceAtLeast(0L)
 
     internal fun child(id: String) = synchronized(lock) { busy[id]?.child ?: store.open.value[id]?.agent }
 
@@ -797,7 +805,10 @@ class Worker(
             }
             b.notified = postNotice(id, b)
             busy.remove(id)
-            val retiring = b.child?.let { busy[it.rootId]?.closing } == true
+            val retiring = b.child?.let { link ->
+                busy[link.rootId]?.closing == true ||
+                    store.swarm.groupSummary(link.rootId).value.allocated.none { it.chatId == id }
+            } == true
             if (retiring) {
                 messages.remove(id)
                 store.end(id)
@@ -1066,7 +1077,7 @@ class Worker(
                         tokensOut = it.tokensOut + outputTokens,
                     )
                 }
-            override fun phase(status: String, at: Long) = store.phase(id, status, at)
+            override fun phase(status: String, at: Long, attempt: Int) = store.phase(id, status, at, attempt)
             override suspend fun awaitReady() { store.awaitHelm(id) }
             override fun recordTrace(
                 attempt: Int,
@@ -1126,7 +1137,7 @@ class Worker(
             clock = clock,
             online = world::online,
             ask = { world.ask(id, nudge) },
-            offlineLimitMs = if (scheduled == null) OFFLINE_MS else 30_000L,
+            offlineLimitMs = if (scheduled == null && currentCoroutineContext()[ProgramBudget] == null) OFFLINE_MS else 5 * 60_000L,
             failingLimitMs = FAILING_MS,
             disposition = disposition,
         )

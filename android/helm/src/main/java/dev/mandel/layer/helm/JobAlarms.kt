@@ -80,6 +80,7 @@ internal class JobAlarms(private val app: Context) {
                     .put("id", p.id)
                     .put("name", p.spec.name)
                     .put("state", p.state.name)
+                    .put("outcome", p.outcome)
                     .put("threadMode", p.spec.threadMode?.name)
                     .phaseInfo(p)
                     .put("source", p.source)
@@ -496,6 +497,8 @@ internal class JobAlarms(private val app: Context) {
                 .put("name", p.spec.name)
                 .phaseInfo(p)
                 .put("state", p.state.name)
+                .put("outcome", p.outcome)
+                .put("reason", p.reason)
                 .put("threadMode", p.spec.threadMode?.name)
                 .put("next", if (p.active && p.next > 0) localTime(p.next) else null)
         fun summaryPending(prop: Proposal) =

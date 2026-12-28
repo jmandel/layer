@@ -45,9 +45,21 @@ class BoardPresentationTest {
         val waiting = worker.copy(state = MemberState.Waiting)
         val finished = listOf(direct.copy(chatId = "old"), worker.copy(chatId = "gone", state = MemberState.Killed))
         val group = GroupSummary(members = listOf(waiting) + finished + working)
-        assertEquals(group.members, group.roster(false))
+        assertEquals(group.allocated, group.roster(false))
         assertEquals(listOf(waiting, working), group.roster(true))
         assertTrue(group.copy(members = finished).roster(true).isEmpty())
+    }
+
+    @Test fun privateHeadersDependOnDeliveryChannelNotMentions() {
+        val child = AgentLink("root", "root", "rose", AgentKind.DIRECT, "task")
+        assertEquals(MessageHeader("@rose → coordinator", true), messageHeader(null, "rose", "direct"))
+        assertEquals(MessageHeader("@parent → @rose", true), messageHeader(child, "parent", "direct"))
+        assertEquals(MessageHeader("@rose · Board"), messageHeader(null, "rose", "board"))
+        assertEquals(MessageHeader("Helm"), messageHeader(null, "Helm", "board"))
+        val post = AgentMessage("root", 42, "id", "rose", "board", "@parent", 0)
+        assertEquals("Board #42", post.badge)
+        assertEquals("Private #42", post.copy(channel = "direct").badge)
+        assertEquals("84,000 tokens", BoardUsage(84000).label)
     }
 
     @Test fun usageAddsMicrosBeforeRounding() {

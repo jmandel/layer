@@ -1,5 +1,7 @@
 package dev.mandel.layer.helm
 
+internal val JobState.label get() = if (this == JobState.Claimed) "Running" else name
+
 internal enum class ChatLinkKind { Bound, Source }
 
 internal data class ChatDestination(
@@ -61,7 +63,7 @@ internal fun Plan.phaseStatus(now: Long, is24Hour: Boolean): String {
     val status = when (armState) {
         ArmState.Claimed -> "Running"
         ArmState.AwaitingOwner -> "Needs your input"
-        ArmState.Inactive -> state.name
+        ArmState.Inactive -> state.label
         else -> buildList {
             notification?.let { add("Notification from ${it.packageName}") }
             timeoutAt?.let {

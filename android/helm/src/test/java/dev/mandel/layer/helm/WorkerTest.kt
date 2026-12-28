@@ -1220,11 +1220,47 @@ class WorkerTest {
         assertEquals(listOf("start", "c", "next", "later"), h.told)
     }
 
+    @Test fun offlinePatienceResetsOnConnectionButNeverExtendsBudgetOrOnlineDeadline() {
+        val retries = RetryWindow(300_000L, 120_000L)
+        assertEquals(300_000L, retries.remaining(0, true, null))
+        assertEquals(290_000L, retries.remaining(10_000, true, null))
+        assertEquals(100_000L, retries.remaining(20_000, false, null))
+        assertEquals(300_000L, retries.remaining(30_000, true, null))
+        retries.connected()
+        assertEquals(300_000L, retries.remaining(40_000, true, null))
+        assertEquals(55_000L, retries.remaining(50_000, true, ProgramBudget(60_000L) { 0L }))
+        assertEquals(0L, retries.remaining(120_000, false, null))
+        assertEquals(0L, retries.remaining(420_000, true, null))
+    }
+
+    @Test fun retryRemainsVisibleWhileQueuedUntilStreaming() = test {
+        val h = Helm()
+        val release = CompletableDeferred<Unit>()
+        h.model = {
+            if (it == 1) flow { emit(InferenceEvent.Failed(InferenceError(InferenceErrorCode.NETWORK, "secret"))) }
+            else flow {
+                emit(InferenceEvent.Queued(2))
+                release.await()
+                emit(InferenceEvent.Delta("done"))
+                emit(InferenceEvent.Completed(Usage()))
+            }
+        }
+        h.say("start")
+        val retry = h.store.runs.first { it[C]?.status?.contains("Retrying in") == true }.getValue(C)
+        assertFalse(retry.status.contains("secret"))
+        val queued = withTimeout(5_000) { h.store.runs.first { it[C]?.status?.contains("2 ahead") == true } }.getValue(C)
+        assertEquals(2, queued.attempt)
+        assertTrue(queued.status.startsWith("Retrying "))
+        assertTrue(queued.status.contains("Attempt 2"))
+        release.complete(Unit)
+        h.over()
+    }
+
     @Test fun nowEndsAWaitToTryAgain() = test {
         val h = Helm()
         h.model = { if (it == 1) flow { emit(InferenceEvent.Failed(InferenceError(InferenceErrorCode.RATE_LIMITED, "busy"))) } else says("done") }
         h.say("start")
-        h.store.runs.first { it[C]?.status == "Trying again" }
+        h.store.runs.first { it[C]?.status?.contains("Retrying in") == true }
         h.say("now", How.NOW)
         withTimeout(1_500) { h.over() }
         assertEquals(listOf("start", "now"), h.told)

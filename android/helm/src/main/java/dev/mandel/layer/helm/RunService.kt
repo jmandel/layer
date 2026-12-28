@@ -324,7 +324,11 @@ class RunService : Service() {
             if (outcome.kind == ResultKind.Success && outcome.notice == null && outcome.chat == null) return
             val paused = p.failures >= 3 && p.state == JobState.Paused
             val notice = if (p.notification != null) null else outcome.notice.takeIf { outcome.kind == ResultKind.Success }
-            val title = if (paused) "Paused · " + p.spec.name else notice?.substringBefore('\n') ?: p.spec.name
+            val title = when {
+                outcome.kind == ResultKind.Failed || p.state == JobState.Failed -> "Failed · ${p.spec.name}"
+                paused -> "Paused · ${p.spec.name}"
+                else -> notice?.substringBefore('\n') ?: p.spec.name
+            }
             val text = if (p.notification != null) outcome.kind.name else notice?.substringAfter('\n') ?: outcome.text.ifBlank { outcome.kind.name }
             runCatching {
                 manager(ctx).notify(p.id, 3, Notification.Builder(ctx, DONE)

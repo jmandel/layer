@@ -84,7 +84,7 @@ internal fun dashboard(
         attention,
         watches.filter { matches(it.purpose) || matchesChat(it.chatId) || matches(it.chatId) },
         routines
-            .filter { it.active }
+            .filter { it.active || it.state == JobState.Claimed }
             .sortedWith(
                 compareBy<Plan> { if (it.notification == null) it.next else Long.MAX_VALUE }
                     .thenBy { it.notification?.packageName }

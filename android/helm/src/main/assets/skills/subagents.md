@@ -22,6 +22,22 @@ For each subsequent page, set `since` to the printed `nextSeq`. Use `print(board
 
 Only the coordinator can spawn, inspect, change or stop agents. Keep owner decisions here. For a self-contained prompt without tools or history, try `print(llm.ask("auto", prompt).text)` or llm.askAll first. See guide("models"). Cloud calls can incur charges.
 
+### Code for orchestration, models for judgment
+
+1. Split, deduplicate and validate in code. Ask models to judge ambiguous cases.
+2. Use `keep` for run-local values.
+3. Store durable JSON in `scratch` and durable code in Linux files.
+4. Everyone on the board sees `board.post(text, { to })`. Use `to` to wake specific workers.
+5. Give secrets only to a private child via `agents.spawn`.
+
+### Slots and handles
+
+`agents.capacity()` and `swarm.status().capacity` report `allocated`, `available`, `maxAllocated` (8) and `maxRunning` (4). The counts for `running`, `queued`, `waiting` and `idle` add up to `allocated`. `agents.list()` and `swarm.status().members` show current agents only. Inspect a retired handle to read its transcript and see its `killed` state.
+
+Each spawn result includes a `{ chatId, generation }` handle per member. Use the handle or its chatId instead of a name in `agents.send`, `agents.stop`, `agents.inspect`, `swarm.kill`, `swarm.inspect` or `swarm.model` to target that exact incarnation. Inspect by name selects the current member or the latest retired one.
+
+`agents.stop` and `swarm.kill` permanently retire that incarnation and immediately release its slot and name. Both `stopAll()` calls do this for every worker. History and access restrictions persist.
+
 ### What children get & how to brief them
 
 - Each child gets up to 20 turns per run, QuickJS with print and run-local keep, private scratch, its own chat via db, llm.ask/askAll, read-only stock guides for enabled tools, and its role's communication channel.
@@ -43,13 +59,13 @@ print(agents.spawn({name:"review", task:"List two gaps in this draft: " + draft,
 print(agents.list())
 ```
 
-Finish normally. A final reply wakes you. Send follow-ups with agents.send("review", "Check costs too"). Inspect recent work with agents.inspect("review", {limit:3}). agents.stop("review") permanently kills that child.
+Finish normally. A final reply wakes you. Send follow-ups with agents.send("review", "Check costs too"). Inspect recent work with agents.inspect("review", {limit:3}).
 
 ### Standing workers
 
 Register one role with `swarm.spawn({name:"reviewer", brief:"Check totals and report to the coordinator", idle: true})`. Omit tasks and n. Helm saves the brief in the worker's chat without a board post or model call. Start it later with `board.post("Check April", {to: "reviewer"})`.
 
-Each member in `swarm.status().members` reports state, model, spent (millionths of a dollar), tokensIn and tokensOut. An idle worker is ready for reuse, queued awaits a running slot, working has a slot, waiting is parked on board.wait(), and killed is permanent.
+Each member in `swarm.status().members` reports state, model, spent (millionths of a dollar), tokensIn and tokensOut. An idle worker is ready for reuse, queued awaits a running slot, working has a slot, waiting is parked on board.wait(). During model calls, inspect and status include phase, attempt and elapsedMs when available.
 
 ### Shared board
 
@@ -64,4 +80,4 @@ print(swarm.status())
 
 Use board.read and board.post to coordinate. Never call board.wait or poll as coordinator. End your turn while workers run. Posts addressed to "parent" or "all" wake you automatically. When all workers become idle with unreported findings, Helm sends one summary.
 
-Use swarm.inspect("check-1") for details. swarm.model("check","auto") changes idle shards while retaining history. Target one name or "all" as needed. swarm.kill("check-1") is permanent. swarm.stopAll() and agents.stopAll() permanently kill all workers, including idle roles, and clear queued work. You can continue your turn.
+Use swarm.inspect("check-1") for details. swarm.model("check","auto") changes idle shards while retaining history. Target one name or "all" as needed.

@@ -271,8 +271,8 @@ class Store(private val db: ChatDb) {
     }
 
     /** Updates [Run.status] and resets [Run.statusAt] only when the phase text actually changed. */
-    fun phase(id: String, status: String, at: Long = android.os.SystemClock.elapsedRealtime()) = change(id) { r ->
-        if (r.status == status) r else r.copy(status = status, statusAt = at)
+    fun phase(id: String, status: String, at: Long = android.os.SystemClock.elapsedRealtime(), attempt: Int? = null) = change(id) { r ->
+        if (r.status == status && r.attempt == attempt) r else r.copy(status = status, statusAt = at, attempt = attempt)
     }
 
     fun tool(id: String, entry: String, save: Boolean = false, f: (ToolRun) -> ToolRun) =

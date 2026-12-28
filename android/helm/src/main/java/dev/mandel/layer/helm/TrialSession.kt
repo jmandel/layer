@@ -144,7 +144,7 @@ internal class TrialSession(
                     tokensOut = chat.tokensOut + outputTokens,
                 )
             }
-            override fun phase(status: String, at: Long) {}
+            override fun phase(status: String, at: Long, attempt: Int) {}
             override suspend fun awaitReady() {}
             override fun recordTrace(
                 attempt: Int, startedAt: Long, durationMs: Long, outcome: String,

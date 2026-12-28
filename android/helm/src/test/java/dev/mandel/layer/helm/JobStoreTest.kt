@@ -58,9 +58,50 @@ class JobStoreTest {
             assertEquals(task.id, db.abandoned().single().id)
             assertNull(claim(p))
             db.finish(task.id, Outcome(ResultKind.Failed, "interrupted"))
-            assertEquals(JobState.Finished, db.get(p.id)!!.state)
+            assertEquals(JobState.Failed, db.get(p.id)!!.state)
+            assertEquals("interrupted", db.get(p.id)!!.reason)
             assertNull(claim(p, manual = true))
         } finally { pool.shutdownNow() }
+    }
+
+    @Test fun oneShotReflectsEffectiveOutcomeWithoutChangingRevision() {
+        for ((result, expected) in listOf(
+            Outcome(ResultKind.Success, "done") to "Success",
+            Outcome(ResultKind.Stopped, "Stopped") to "Cancelled",
+            Outcome(ResultKind.Stopped, "Skipped", neutral = true) to "Failed",
+            Outcome(ResultKind.Failed, "x".repeat(800)) to "Failed",
+        )) {
+            val p = arm()
+            val run = claim(p)!!
+            assertEquals(JobState.Claimed, db.get(p.id)!!.state)
+            assertNull(claim(p, manual = true))
+            val done = db.finish(run.id, result)!!
+            assertEquals(p.revision, done.revision)
+            assertEquals(expected, done.outcome)
+            assertEquals(if (expected == "Failed") JobState.Failed else JobState.Finished, done.state)
+            when (expected) {
+                "Success" -> assertNull(done.reason)
+                "Cancelled" -> assertEquals("Stopped by owner", done.reason)
+                else -> assertEquals(result.text.take(500), done.reason)
+            }
+            assertNull(claim(p, manual = true))
+        }
+    }
+
+    @Test fun missingRunCannotStrandClaimedOneShot() {
+        val p = arm()
+        val run = claim(p)!!
+        db.close()
+        android.database.sqlite.SQLiteDatabase.openOrCreateDatabase(file, null).use {
+            it.delete("runs", "id=?", arrayOf(run.id))
+        }
+        db = JobStore(file)
+        val recovered = db.get(p.id)!!
+        assertEquals(JobState.Failed, recovered.state)
+        assertTrue(recovered.reason!!.contains("Interrupted"))
+        assertEquals(TriggerState.Failed, db.trigger(run.id)!!.state)
+        assertTrue(recovered.canContinue(db.trigger(run.id)!!))
+        assertNull(claim(p, manual = true))
     }
 
     @Test fun earlyAndExpiredDeliveries() {
@@ -68,6 +109,8 @@ class JobStoreTest {
         assertNull(claim(p, p.next - 1))
         assertTrue(db.snapshot().history.isEmpty())
         assertNull(claim(p, p.next + 60_000))
+        assertEquals(JobState.Failed, db.get(p.id)!!.state)
+        assertEquals("Missed by 60 s", db.get(p.id)!!.reason)
         assertEquals(ResultKind.Missed, db.snapshot().history.single().result.kind)
         val q = arm()
         assertNotNull(claim(q, q.next + 59_999))

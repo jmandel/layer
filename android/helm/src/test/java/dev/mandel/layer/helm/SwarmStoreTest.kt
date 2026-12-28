@@ -37,7 +37,7 @@ class SwarmStoreTest {
         }
         val before = db.read("root")!!
         assertNull(before.agent)
-        assertEquals(11, db.db { version })
+        assertEquals(12, db.db { version })
         val after = before.copy(pinnedAt = 3, archivedAt = 6)
         db.write(before, after)
         assertEquals(after.head, db.heads().single())
@@ -62,11 +62,42 @@ class SwarmStoreTest {
             old.version = 6
         }
         db.db {
-            assertEquals(11, version)
+            assertEquals(12, version)
             assertEquals(0L, count("select root_unreported from agent_messages"))
             assertEquals(1L, count("select count(*) from sqlite_master where name='unreported_board'"))
         }
         assertEquals("historical", swarm.readBoard("root").single().body)
+    }
+
+    @Test fun migrateElevenKeepsIncarnationsAndEnforcesLiveNamesOnly() {
+        SQLiteDatabase.openOrCreateDatabase(file, null).use { old ->
+            ChatDb.TABLES.forEach(old::execSQL)
+            old.execSQL("create table agent_groups(root_id text primary key, generation integer, title text)")
+            old.execSQL("insert into agent_groups values('root',2,'group')")
+            old.execSQL("create table agent_messages(root_id text,seq integer)")
+            old.execSQL("""create table agent_members(root_id text, chat_id text unique, parent_id text,
+                name text, kind text, role text, state text, generation integer, wait_since integer,
+                mentions_only integer, created_at integer, updated_at integer, primary key(root_id,name))""")
+            old.execSQL("""insert into agent_members values
+                ('root','old','root','rose','SWARM','read','working',1,null,1,10,20),
+                ('root','other','root','blue','SWARM','check','waiting',2,7,0,30,40)""")
+            old.version = 11
+        }
+        val summary = swarm.groupSummary("root").value
+        assertEquals("old", summary.retired.single().chatId)
+        assertEquals(MemberState.Killed, summary.retired.single().state)
+        assertEquals(AgentMember("root", "other", "root", "blue", AgentKind.SWARM, "check",
+            MemberState.Waiting, 2, 7, false), summary.allocated.single())
+        db.db {
+            assertEquals(12, version)
+            assertEquals(listOf("chat_id"), all("pragma table_info(agent_members)") { getString(1) to getInt(5) }
+                .filter { it.second == 1 }.map { it.first })
+            fun insert(id: String) = execSQL("""insert into agent_members values
+                ('root','$id','root','rose','SWARM','new','stopped',2,null,1,50,60)""")
+            insert("new")
+            assertTrue(runCatching { insert("duplicate") }.isFailure)
+            assertEquals(3L, count("select count(*) from agent_members"))
+        }
     }
 
     @Test fun migrateTenPreservesDeliveredAddresses() {
@@ -78,7 +109,7 @@ class SwarmStoreTest {
             old.version = 10
         }
         db.db {
-            assertEquals(11, version)
+            assertEquals(12, version)
             assertEquals(1L, count("select addressed from agent_deliveries where delivered_entry_id='entry'"))
         }
     }

@@ -32,17 +32,23 @@ const _fixtures = opts => {
 const _role = typeof _agentRole === 'undefined' ? 'coordinator' : _agentRole;
 const _interactive = _role === 'coordinator';
 const _coordinator = _interactive || _role === 'resumption';
+const _agentTarget = target => {
+  if (typeof target === 'string') return target;
+  if (target && typeof target.chatId === 'string') return target.chatId;
+  throw new TypeError('Expected an agent name, chatId or {chatId}');
+};
 const agents = !_coordinator && _role !== 'direct' ? undefined : Object.freeze({
   ...(_coordinator ? {spawn: spec => JSON.parse(_op('agentSpawn', spec))} : {}),
   send(name, text) {
-    if (arguments.length !== 2 || typeof name !== 'string' || typeof text !== 'string')
-      throw new TypeError('agents.send(name, text) takes two strings');
-    return JSON.parse(_op('agentSend', {name, text}));
+    if (arguments.length !== 2 || typeof text !== 'string')
+      throw new TypeError('agents.send(name, text) requires a target and text');
+    return JSON.parse(_op('agentSend', {name: _agentTarget(name), text}));
   },
   ...(_coordinator ? {
+    capacity: () => JSON.parse(_op('agentCapacity')),
     list: () => JSON.parse(_op('agentList')),
-    inspect: (name, {limit} = {}) => JSON.parse(_op('agentInspect', {name, limit})),
-    stop: name => JSON.parse(_op('agentStop', {name})),
+    inspect: (name, {limit} = {}) => JSON.parse(_op('agentInspect', {name: _agentTarget(name), limit})),
+    stop: name => JSON.parse(_op('agentStop', {name: _agentTarget(name)})),
     stopAll: () => JSON.parse(_op('agentStopAll')),
   } : {}),
 });
@@ -50,9 +56,9 @@ const swarm = !_coordinator ? undefined : Object.freeze({
   title: title => JSON.parse(_op('swarmTitle', {title})),
   spawn: spec => JSON.parse(_op('swarmSpawn', spec)),
   status: () => JSON.parse(_op('swarmStatus')),
-  inspect: (name, {limit} = {}) => JSON.parse(_op('swarmInspect', {name, limit})),
-  model: (name, model) => JSON.parse(_op('swarmModel', {name, model})),
-  kill: name => JSON.parse(_op('swarmKill', {name})),
+  inspect: (name, {limit} = {}) => JSON.parse(_op('swarmInspect', {name: _agentTarget(name), limit})),
+  model: (name, model) => JSON.parse(_op('swarmModel', {name: _agentTarget(name), model})),
+  kill: name => JSON.parse(_op('swarmKill', {name: _agentTarget(name)})),
   stopAll: () => JSON.parse(_op('swarmStopAll')),
 });
 const _boardObject = (signature, args) => {

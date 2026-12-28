@@ -143,6 +143,7 @@ data class Run(
     val screenErrors: Int = 0,
     val sessionId: String? = null,
     val runToken: String = newId(),
+    val attempt: Int? = null,
     val routineModel: ModelChoice? = null,
 )
 
@@ -547,15 +548,16 @@ class Agent(private val app: Context) {
         prefs.edit().putStringSet("told", notRead()).apply()
     }
 
+    internal val queuedAgents get() = worker.agents.queuedIds
     internal val activeGroups get() = store.swarm.activeGroups
     internal fun observeSwarm(rootId: String) = store.swarm.groupSummary(rootId)
     internal fun observeBoard(rootId: String) = store.swarm.observeBoard(rootId)
     internal fun postBoardMessage(rootId: String, text: String) = worker.agents.postBoardAsOwner(rootId, text)
     internal fun sendDirectInstruction(rootId: String, memberId: String, memberName: String, text: String) =
         worker.agents.sendDirect(rootId, memberName, text, expectedRecipient = memberId)
-    internal fun switchAgentModel(rootId: String, memberName: String, model: ModelChoice) =
-        worker.agents.swarmModel(rootId, memberName, model)
-    internal fun stopAgent(rootId: String, memberName: String) = worker.agents.stop(rootId, memberName)
+    internal fun switchAgentModel(rootId: String, memberId: String, model: ModelChoice) =
+        worker.agents.swarmModel(rootId, memberId, model)
+    internal fun stopAgent(rootId: String, memberId: String) = worker.agents.stop(rootId, memberId)
     internal fun stopAllAgents(rootId: String) = worker.agents.stopAll(rootId)
     internal fun childUsageSummary(rootId: String) = store.childUsageSummary(rootId)
 
@@ -563,8 +565,10 @@ class Agent(private val app: Context) {
         chats.values.filter { it.id == rootId || it.agent?.rootId == rootId }.associate { it.id to it.boardUsage }
     }.distinctUntilChanged().map { childUsageSummary(rootId) }.flowOn(Dispatchers.IO)
 
-    internal fun memberModels(rootId: String) = chats.db.db {
-        all("select id,model from chats where agent_root_id=?", rootId) { getString(0) to getString(1) }.toMap()
+    internal fun memberDetails(rootId: String) = chats.db.db {
+        all("select id,model,tokens_in,tokens_out,spent from chats where agent_root_id=?", rootId) {
+            getString(0) to (getString(1) to BoardUsage(getLong(2) + getLong(3), getLong(4)))
+        }.toMap()
     }
 
     /** Has the chat on screen read from disk, for [open]. */
@@ -2048,6 +2052,7 @@ class Agent(private val app: Context) {
                         a.optJSONArray("seqs")?.let { values -> List(values.length()) { values.getInt(it) } })
                     "boardWait" -> agents.waitBoard(id, a.optInt("since"), a.optBoolean("mentionsOnly", true))
                     "agentSend" -> JSONObject().put("seq", agents.sendDirect(id, a.getString("name"), a.getString("text")))
+                    "agentCapacity" -> agents.capacity(id)
                     "agentList" -> JSONArray(agents.list(id).map(agents::describe))
                     "agentInspect", "swarmInspect" -> agents.inspect(id, a.getString("name"), a.optInt("limit", 10))
                     "agentStop" -> { agents.stop(id, a.getString("name")); JSONObject().put("stopped", true) }

@@ -137,8 +137,8 @@ class ChatDb(val file: File, private val old: File) {
         val d = SQLiteDatabase.openDatabase(f, how.build())
         try {
             if (d.version == 0 && f == file && made.exists()) throw SQLiteDatabaseCorruptException("the chats are gone from it")
-            check(d.version in 0..11) { "Unsupported chat database" }
-            if (d.version == 0) d.transact { tables.forEach(::execSQL); version = 11 }
+            check(d.version in 0..12) { "Unsupported chat database" }
+            if (d.version == 0) d.transact { tables.forEach(::execSQL); version = 12 }
             if (d.version < 3) d.transact {
                 if ("shown" !in all("pragma table_info(entries)") { getString(1) }) execSQL("alter table entries add column shown text")
                 for (column in listOf("origin_routine_id text", "origin_run_id text")) {
@@ -204,6 +204,19 @@ class ChatDb(val file: File, private val old: File) {
                 if (columns.isNotEmpty() && "addressed" !in columns)
                     execSQL("alter table agent_deliveries add column addressed integer not null default 1")
                 version = 11
+            }
+            if (d.version < 12) d.transact {
+                if (count("select count(*) from sqlite_master where type='table' and name='agent_members'") != 0L) {
+                    execSQL("alter table agent_members rename to old_members")
+                    execSQL(MEMBERS)
+                    val columns = "root_id,chat_id,parent_id,name,kind,role,state,generation,wait_since,mentions_only,created_at,updated_at"
+                    execSQL("insert into agent_members($columns) select $columns from old_members")
+                    execSQL("drop table old_members")
+                    execSQL("""update agent_members set state='killed' where generation <
+                        (select generation from agent_groups where root_id=agent_members.root_id)""")
+                    execSQL(LIVE_NAME)
+                }
+                version = 12
             }
             d.count("select count(*) from chats")
         } catch (e: Exception) { d.close(); throw e }
@@ -525,14 +538,16 @@ class ChatDb(val file: File, private val old: File) {
         val TABLES = V5_TABLES + ADDITIONS.flatMap { (table, columns) ->
             columns.map { "alter table $table add column $it" }
         }
+        private const val MEMBERS = """create table if not exists agent_members(root_id text not null, chat_id text primary key not null,
+                parent_id text not null, name text not null, kind text not null, role text not null,
+                state text not null, generation integer not null, wait_since integer,
+                mentions_only integer not null default 1, created_at integer not null, updated_at integer not null)"""
+        private const val LIVE_NAME = """create unique index if not exists live_agent_name
+            on agent_members(root_id,name) where state != 'killed'"""
         private val COORDINATION = listOf(
             """create table if not exists agent_groups(root_id text primary key, title text, scheduled_claim text,
                 generation integer not null default 1, updated_at integer not null)""",
-            """create table if not exists agent_members(root_id text not null, chat_id text not null unique,
-                parent_id text not null, name text not null, kind text not null, role text not null,
-                state text not null, generation integer not null, wait_since integer,
-                mentions_only integer not null default 1, created_at integer not null, updated_at integer not null,
-                primary key(root_id, name))""",
+            MEMBERS, LIVE_NAME,
             """create table if not exists agent_messages(root_id text not null, seq integer not null,
                 sender_id text not null, channel text not null, recipient_id text, body text not null,
                 created_at integer not null, root_unreported integer not null default 0, primary key(root_id, seq))""",

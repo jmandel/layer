@@ -82,8 +82,8 @@ internal fun BoardPane(
     val heads by agent.list.collectAsState()
     val usage by remember(rootId, summary.members.size) { agent.boardUsageFlow(rootId) }.collectAsState(BoardUsage())
     val modelKeys = summary.members.map { it.chatId }.filterNot { it in open }
-    val models by produceState(emptyMap<String, String>(), rootId, modelKeys) {
-        value = withContext(Dispatchers.IO) { agent.memberModels(rootId) }
+    val details by produceState(emptyMap<String, Pair<String, BoardUsage>>(), rootId, modelKeys) {
+        value = withContext(Dispatchers.IO) { agent.memberDetails(rootId) }
     }
     val members = summary.members
     val companion = mode as? BoardMode.Companion
@@ -95,16 +95,16 @@ internal fun BoardPane(
     // Ignore the empty loading projection, then keep the tab stable as agents join or post.
     if (selection == null && members.isNotEmpty()) SideEffect { selection = tab }
     val tabs = rememberSaveableStateHolder()
-    val label: (BoardTab) -> String = { if (it == BoardTab.Agents) "Agents · ${members.size}" else "Messages" }
+    val label: (BoardTab) -> String = { if (it == BoardTab.Agents) "Agents · ${summary.allocated.size}" else "Messages" }
 
     Column(Modifier.fillMaxSize().navigationBarsPadding().imePadding()) {
-        CutoutTopBar(title, gutter, subtitle = "${summary.agentCount} · ${usage.cost}",
+        CutoutTopBar(title, gutter, subtitle = usage.label.takeIf { tab == BoardTab.Messages },
             leadingIcon = standalone?.let { LayerIcons.Back }, leadingDescription = "Back", onLeadingClick = standalone?.back,
             trailing = {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     if (screen != null) LayerIconButton(LayerIcons.Devices,
                         if (coordinatorScreen) "Coordinator screen" else "Screen", screen)
-                    if (summary.active) Box {
+                    if (summary.allocated.isNotEmpty()) Box {
                         var menu by remember { mutableStateOf(false) }
                         LayerIconButton(LayerIcons.More, "Board actions", { menu = true })
                         DropdownMenu(menu, { menu = false }) {
@@ -126,8 +126,12 @@ internal fun BoardPane(
         }
         tabs.SaveableStateProvider(tab.name) {
             when (tab) {
-                BoardTab.Agents -> AgentRoster(rootId, summary, companion, gutter, onSelect) { id ->
-                    open[id]?.model?.label ?: models[id].orEmpty()
+                BoardTab.Agents -> {
+                    val runs by agent.runs.collectAsState()
+                    val queued by agent.queuedAgents.collectAsState()
+                    AgentRoster(rootId, summary, companion, gutter, usage, runs, queued, onSelect) { id ->
+                        open[id]?.let { it.model.label to it.boardUsage } ?: details[id] ?: ("" to BoardUsage())
+                    }
                 }
                 BoardTab.Messages -> {
                     val feed = messages
@@ -149,14 +153,23 @@ internal fun BoardPane(
 @Composable
 private fun AgentRoster(
     root: String, summary: GroupSummary, companion: BoardMode.Companion?, gutter: Dp,
-    onSelect: (String) -> Unit, model: (String) -> String,
+    usage: BoardUsage, runs: Map<String, Run>, queued: Set<String>,
+    onSelect: (String) -> Unit, details: (String) -> Pair<String, BoardUsage>,
 ) {
     var activeOnly by rememberSaveable { mutableStateOf(false) }
-    val members = summary.members
-    val visible = summary.roster(activeOnly)
+    var history by rememberSaveable { mutableStateOf(false) }
+    val members = summary.allocated
+    val retired = summary.retired
+    val visible = summary.roster(activeOnly, queued)
+    val capacity = summary.capacity(queued)
     Column(Modifier.fillMaxSize()) {
+        Column(Modifier.padding(horizontal = gutter, vertical = 6.dp)) {
+            Text("${capacity.running}/${AgentPolicy.MAX_RUNNING} running · ${capacity.allocated}/${AgentPolicy.MAX_ALLOCATED} allocated" +
+                if (capacity.queued > 0) " · ${capacity.queued} queued" else "", style = MaterialTheme.typography.labelLarge)
+            Text(usage.label, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
         if (members.isNotEmpty()) {
-            val active = members.count { it.state.active }
+            val active = summary.roster(true, queued).size
             Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = gutter),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 FilterChip(!activeOnly, { activeOnly = false }, { Text("All (${members.size})") })
@@ -164,7 +177,7 @@ private fun AgentRoster(
             }
         }
         LazyColumn(Modifier.fillMaxSize()) {
-            if (companion != null && members.isNotEmpty()) {
+            if (companion != null && summary.members.isNotEmpty()) {
                 item(root) {
                     RosterRow(null, "", gutter, companion.selected == root) { onSelect(root) }
                 }
@@ -176,8 +189,17 @@ private fun AgentRoster(
                 }
             }
             items(visible, key = { it.chatId }) { member ->
-                RosterRow(member, model(member.chatId), gutter, companion?.selected?.let { it == member.chatId }) {
-                    onSelect(member.chatId)
+                val id = member.chatId
+                val (model, charges) = details(id)
+                RosterRow(member, model, gutter, companion?.selected?.let { it == id },
+                    charges, runs[id], id in queued) { onSelect(id) }
+            }
+            if (retired.isNotEmpty()) {
+                item { DisclosureRow("History (${retired.size})", history, { history = !history }) }
+                if (history) items(retired.asReversed(), key = { it.chatId }) { member ->
+                    val id = member.chatId
+                    RosterRow(member, details(id).first, gutter, companion?.selected?.let { it == id },
+                        retired = true) { onSelect(id) }
                 }
             }
         }
@@ -185,7 +207,9 @@ private fun AgentRoster(
 }
 
 @Composable
-private fun RosterRow(member: AgentMember?, model: String, gutter: Dp, selected: Boolean?, onClick: () -> Unit) {
+private fun RosterRow(member: AgentMember?, model: String, gutter: Dp, selected: Boolean?,
+    usage: BoardUsage? = null, run: Run? = null, queued: Boolean = false, retired: Boolean = false, onClick: () -> Unit,
+) {
     val colors = MaterialTheme.colorScheme
     val action = if (selected == null) Modifier.clickable(onClick = onClick) else Modifier.selectable(selected, onClick = onClick)
     val highlight = if (selected == true) Modifier.background(colors.secondaryContainer) else Modifier
@@ -208,8 +232,13 @@ private fun RosterRow(member: AgentMember?, model: String, gutter: Dp, selected:
                 val kind = if (member.kind == AgentKind.DIRECT) "Direct" else "Swarm"
                 Text(if (model.isBlank()) kind else "$kind · $model", maxLines = 1, overflow = TextOverflow.Ellipsis,
                     style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                if (run != null && !queued && member.state == MemberState.Working) {
+                    val elapsed = rememberElapsedLabel(member.chatId, run.statusAt)
+                    Text(listOfNotNull(run.status, elapsed).joinToString(" · "), style = MaterialTheme.typography.bodySmall, color = tint)
+                }
+                if (usage != null) Text(usage.label, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
             }
-            Text(member.state.label, maxLines = 1, style = MaterialTheme.typography.labelMedium, color = tint)
+            Text(if (retired) "retired" else if (queued) "queued" else member.state.label, maxLines = 1, style = MaterialTheme.typography.labelMedium, color = tint)
         }
     }
 }
@@ -265,7 +294,7 @@ private fun BoardMessageRow(host: Host, message: AgentMessage, members: List<Age
     val time = formatHumanTime(message.createdAt, is24Hour = android.text.format.DateFormat.is24HourFormat(LocalContext.current))
     Column(Modifier.fillMaxWidth().padding(vertical = 10.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text("#${message.seq}", color = muted, style = MaterialTheme.typography.labelSmall.tabular)
+            Text(message.badge, color = muted, style = MaterialTheme.typography.labelSmall.tabular)
             Box(Modifier.weight(1f).clickable { onOpen(message.conversationId) }.heightIn(min = TouchMin),
                 contentAlignment = Alignment.CenterStart) {
                 Text(message.byline, color = primary, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -351,10 +380,10 @@ internal fun ChildControls(agent: Agent, drafts: BoardDrafts, chat: Chat, state:
             TextButton({ picking = true }) { Text("Change model", maxLines = 1) }
             if (picking) ModelSheet(chat.model, "Change model", { picking = false }) { model ->
                 picking = false
-                act { agent.switchAgentModel(link.rootId, link.name, model) }
+                act { agent.switchAgentModel(link.rootId, chat.id, model) }
             }
         }
-        if (state?.active == true) TextButton({ act { agent.stopAgent(link.rootId, link.name) } }) {
+        if (state != null && state != MemberState.Killed) TextButton({ act { agent.stopAgent(link.rootId, chat.id) } }) {
             Text("Stop", color = MaterialTheme.colorScheme.error)
         }
     }

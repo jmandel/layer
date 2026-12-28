@@ -22,7 +22,7 @@ internal object AgentPolicy {
         }
     }
 
-    const val MAX_CHILDREN = 8
+    const val MAX_ALLOCATED = 8
     const val MAX_RUNNING = 4
     const val MAX_BYTES = 8192
     const val MAX_TURNS = 20

@@ -9,8 +9,14 @@ import org.json.JSONObject
 internal enum class JobState {
     Active,
     Paused,
-    Finished
+    Claimed,
+    Finished,
+    Failed
 }
+
+internal val JobState.terminal get() = this == JobState.Finished || this == JobState.Failed
+internal val JobState.canRun get() = !terminal && this != JobState.Claimed
+private const val OWNER_STOPPED = "Stopped by owner"
 
 internal enum class ResultKind {
     Running,
@@ -51,6 +57,11 @@ internal data class Plan(
     val previousShortWake: Long? = null,
     val lastShortWake: Long? = null,
 ) {
+    val outcome get() = when (state) {
+        JobState.Finished -> if (reason == OWNER_STOPPED) "Cancelled" else "Success"
+        JobState.Failed -> "Failed"
+        else -> null
+    }
     val phaseSpec get() = activePhase?.let(spec::phase)
     val wakeable get() = active && (!spec.phased || armState == ArmState.Armed)
     val alarmDue get() = if (spec.phased) timeoutAt else next.takeIf { requiresExactAlarm }
@@ -300,6 +311,21 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
             db.execSQL("CREATE INDEX IF NOT EXISTS run_arm ON runs(job,revision,armGeneration,kind)")
         }
         validateRows()
+        // A surviving Running record goes through complete() in JobAlarms, honoring any
+        // committed trigger disposition. A lost record cannot be resumed or replayed.
+        val orphaned = rows("""SELECT id,revision FROM jobs WHERE state='Claimed'
+            AND NOT EXISTS (SELECT 1 FROM runs WHERE job=jobs.id AND revision=jobs.revision AND kind='Running')""") {
+            getString(0) to getInt(1)
+        }
+        for ((id, revision) in orphaned) {
+            val reason = "Interrupted before completion"
+            db.execSQL("UPDATE jobs SET state='Failed',reason=? WHERE id=?", arrayOf(reason, id))
+            rows("SELECT $triggerColumns FROM triggers t WHERE job=? AND revision=?", id, revision.toString()) {
+                occurrence()
+            }.filterNot { it.state.closed || it.state.attention }.forEach {
+                append(it, TriggerState.Failed, "System", null, JSONObject().put("reason", reason).toString())
+            }
+        }
         if (db.version < 7) {
             // A previous destination may still contain findings. Keep its link for review,
             // but never continue that exchange against the newly bound origin.
@@ -830,6 +856,9 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
             val next = if (plan.active) plan.armPhase(plan.activePhase!!, newGeneration(), clock)
                 else plan.copy(armGeneration = newGeneration())
             move(null, next, "resumed")
+        } else if (plan.state == JobState.Claimed) {
+            // Undo restores the plan after deletion cancelled the original run.
+            save(plan.copy(state = JobState.Finished, reason = OWNER_STOPPED))
         } else save(plan)
     }
 
@@ -881,7 +910,7 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
         when (action) {
             "pause" -> check(old?.active == true) { "Job isn't active" }
             "resume" -> check(old?.state == JobState.Paused) { "Job isn't paused" }
-            "runNow" -> check(old != null && old.state != JobState.Finished) { "Job has finished" }
+            "runNow" -> check(old != null && old.state.canRun) { "Job is running or finished" }
         }
         val plan =
             if (action == "add") {
@@ -946,7 +975,8 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
         val p = request.plan
         val old = get(p.id)
         check((old?.revision ?: 0) == p.revision && (old?.armGeneration ?: 0) == request.expectedGeneration) { "Job changed" }
-        if (old?.state == JobState.Finished) check(request.action in setOf("remove", "add")) { "Job has finished" }
+        if (old?.state == JobState.Claimed) check(request.action == "remove") { "Job is running" }
+        if (old?.state?.terminal == true) check(request.action in setOf("remove", "add")) { "Job has finished" }
         val rev = p.revision + 1
         return when (request.action) {
             "add" -> {
@@ -1039,7 +1069,7 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
     fun claim(id: String, revision: Int, due: Long, clock: ClockReading, manual: Boolean = false,
         armGeneration: Long = 0, wake: WakeKind? = null): Claim? = transaction {
         val p = get(id) ?: return@transaction null
-        if (p.revision != revision || p.state == JobState.Finished) return@transaction null
+        if (p.revision != revision || !p.state.canRun) return@transaction null
         if (p.armGeneration != armGeneration) return@transaction null
         if (p.spec.phased) return@transaction claimPhase(p, due, clock,
             if (manual) WakeKind.Manual else wake ?: if (p.timeoutAt == due && clock.now >= due) WakeKind.Timeout else WakeKind.Notification)
@@ -1057,7 +1087,7 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
         if (rows("SELECT 1 FROM runs WHERE job=? AND slot=?", id, slot) { true }.isNotEmpty()) return@transaction null
         val next =
             when {
-                schedule is Schedule.Once -> p.copy(state = JobState.Finished)
+                schedule is Schedule.Once -> p.copy(state = JobState.Claimed, reason = null)
                 manual -> p
                 schedule is Schedule.Wall -> {
                     val consumed = clock.date(p.next).toEpochDay()
@@ -1069,7 +1099,6 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
                     p.copy(next = p.next + (1 + (clock.now - p.next) / period) * period)
                 }
             }
-        save(next)
         val late = !manual && p.requiresExactAlarm && clock.now - due >= p.spec.lateMs
         val input =
             if (manual && p.notification != null) batchInput(emptyList(), 0, true)
@@ -1081,6 +1110,7 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
                 late -> "Missed by ${(clock.now - due) / 1000} s"
                 else -> ""
             }
+        save(if (schedule is Schedule.Once && reason.isNotEmpty()) next.copy(state = JobState.Failed, reason = reason) else next)
         db.execSQL(
             "INSERT INTO runs(id,job,slot,at,kind,output,revision,name,routine) VALUES(?,?,?,?,?,?,?,?,?)",
             arrayOf<Any>(
@@ -1233,6 +1263,7 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
             "Routine or trigger changed, or another run is active"
         }
         if (p.spec.phased) save(p.copy(armState = ArmState.Claimed))
+        else if (p.spec.time is Schedule.Once) save(p.copy(state = JobState.Claimed, reason = null))
         val events = timeline(t.id)
         check(events.count { it.kind == "Continued" } < 32) { "Continuation limit reached" }
         val run = newId()
@@ -1264,7 +1295,7 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
                     WHERE triggerId=? AND (runId=? OR actor='Owner') ORDER BY seq DESC LIMIT 1""", id, run
             ) { Triple(getString(0), getInt(1) != 0, getString(2)) }.single()
             return if (actor == "Owner" || t.state == TriggerState.Unresolved) {
-                TriggerFinish(Outcome(ResultKind.Stopped, "Stopped by owner"), t.state, finishRoutine = false, summary = t.summary)
+                TriggerFinish(Outcome(ResultKind.Stopped, OWNER_STOPPED), t.state, finishRoutine = false, summary = t.summary)
             } else {
                 TriggerFinish(
                     outcome = result.copy(kind = ResultKind.Success),
@@ -1327,6 +1358,17 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
         if (p == null) return@transaction null
         if (revision != p.revision && (revision != 0 || p.spec.phased)) return@transaction null
         trim(job)
+        if (p.spec.time is Schedule.Once && !p.spec.phased) {
+            val next = when {
+                outcome.kind == ResultKind.Success -> p.copy(state = JobState.Finished, reason = null, failures = 0)
+                outcome.kind == ResultKind.Stopped && !outcome.neutral ->
+                    p.copy(state = JobState.Finished, reason = OWNER_STOPPED)
+                else -> p.copy(state = JobState.Failed, failures = p.failures + 1,
+                    reason = recordedOutput.trim().take(500).ifEmpty { "Run failed" })
+            }
+            save(next)
+            return@transaction next to outcome
+        }
         if (result.originMissing && p.spec.chatId == p.source && generation == p.armGeneration) {
             return@transaction pauseMissingOrigin(p) to outcome
         }

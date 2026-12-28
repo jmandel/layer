@@ -22,8 +22,22 @@ internal data class GroupSummary(
     val title: String? = null,
 )
 
-internal val GroupSummary.liveSwarm get() = members.filter {
-    it.generation == generation && it.kind == AgentKind.SWARM && it.state != MemberState.Killed
+internal val GroupSummary.allocated get() = members.filter { it.generation == generation && it.state != MemberState.Killed }
+internal val GroupSummary.retired get() = members.filter { it.generation != generation || it.state == MemberState.Killed }
+internal val GroupSummary.liveSwarm get() = allocated.filter { it.kind == AgentKind.SWARM }
+
+internal data class AgentCapacity(val running: Int, val queued: Int, val waiting: Int, val idle: Int) {
+    val allocated get() = running + queued + waiting + idle
+    val available get() = AgentPolicy.MAX_ALLOCATED - allocated
+    fun json() = JSONObject().put("allocated", allocated).put("available", available)
+        .put("running", running).put("queued", queued).put("waiting", waiting).put("idle", idle)
+        .put("maxAllocated", AgentPolicy.MAX_ALLOCATED).put("maxRunning", AgentPolicy.MAX_RUNNING)
+}
+
+internal fun GroupSummary.capacity(pending: Set<String>): AgentCapacity {
+    val (queued, others) = allocated.partition { it.chatId in pending }
+    return AgentCapacity(others.count { it.state == MemberState.Working }, queued.size,
+        others.count { it.state == MemberState.Waiting }, others.count { it.state == MemberState.Stopped })
 }
 
 internal data class AgentMessage(
@@ -75,7 +89,7 @@ internal class SwarmStore(private val db: ChatDb, private val store: Store? = nu
             getInt(0) to getString(1)
         }.singleOrNull() ?: return GroupSummary()
         val members = all("""select chat_id,parent_id,name,kind,role,state,generation,wait_since,mentions_only
-            from agent_members where root_id=? order by created_at,name""", root) {
+            from agent_members where root_id=? order by created_at,name,chat_id""", root) {
             AgentMember(root, getString(0), getString(1), getString(2), AgentKind.valueOf(getString(3)),
                 getString(4), MemberState.valueOf(getString(5).replaceFirstChar { it.uppercase() }),
                 getInt(6), if (isNull(7)) null else getLong(7), getInt(8) != 0)
@@ -127,8 +141,11 @@ internal class SwarmStore(private val db: ChatDb, private val store: Store? = nu
             val now = System.currentTimeMillis()
             execSQL("insert or ignore into agent_groups(root_id,title,updated_at) values(?,?,?)", arrayOf<Any?>(root, title, now))
             val group = summary(root)
-            check(group.members.size < AgentPolicy.MAX_CHILDREN) { "Agent limit reached" }
-            check(group.members.none { it.name == link.name }) { "Agent name is already taken" }
+            val allocated = group.allocated
+            check(allocated.size < AgentPolicy.MAX_ALLOCATED) {
+                "${allocated.size}/${AgentPolicy.MAX_ALLOCATED} agent slots allocated. Stop an idle agent or reuse it."
+            }
+            check(allocated.none { it.name == link.name }) { "Agent name is already taken" }
             if (link.kind == AgentKind.DIRECT) checkCapacity(group)
             val initial = if (link.kind == AgentKind.SWARM) "stopped" else "working"
             execSQL("""insert into agent_members(root_id,chat_id,parent_id,name,kind,role,state,generation,created_at,updated_at)
@@ -146,8 +163,8 @@ internal class SwarmStore(private val db: ChatDb, private val store: Store? = nu
     }
 
     private fun checkCapacity(group: GroupSummary) {
-        check(group.members.count { it.state == MemberState.Working } < AgentPolicy.MAX_RUNNING) {
-            "Four agents are already running"
+        check(group.allocated.count { it.state == MemberState.Working } < AgentPolicy.MAX_RUNNING) {
+            "4/4 agents running. Wait for a running agent to finish or stop one."
         }
     }
 
@@ -156,9 +173,7 @@ internal class SwarmStore(private val db: ChatDb, private val store: Store? = nu
         AgentPolicy.validateBody(body)
         val group = summary(rootId)
         check(generation == null || generation == group.generation) { "Stale agent generation" }
-        fun member(id: String) = checkNotNull(group.members.singleOrNull {
-            it.chatId == id && it.generation == group.generation && it.state != MemberState.Killed
-        }) { "Unknown or killed agent" }
+        fun member(id: String) = checkNotNull(group.allocated.singleOrNull { it.chatId == id }) { "Unknown or killed agent" }
         if (senderId != rootId) member(senderId)
         require(channel == "direct")
         require(recipientId != null && recipients == setOf(recipientId))
@@ -298,7 +313,7 @@ internal class SwarmStore(private val db: ChatDb, private val store: Store? = nu
         // Any-post subscribers receive a delivery but are not addressed by this post.
         val recipients = linkedSetOf<String>()
         val names = mutableListOf<String>()
-        var slots = AgentPolicy.MAX_RUNNING - group.members.count { it.state == MemberState.Working }
+        var slots = AgentPolicy.MAX_RUNNING - group.allocated.count { it.state == MemberState.Working }
         for (m in group.liveSwarm) {
             if (m.chatId == sender) continue
             if (m.chatId in addressed) names += m.name
@@ -330,7 +345,7 @@ internal class SwarmStore(private val db: ChatDb, private val store: Store? = nu
 
     fun admitQueued(root: String, queued: Set<String>): List<String> = change(root) {
         val group = summary(root)
-        val slots = AgentPolicy.MAX_RUNNING - group.members.count { it.state == MemberState.Working }
+        val slots = AgentPolicy.MAX_RUNNING - group.allocated.count { it.state == MemberState.Working }
         val eligible = group.liveSwarm.filter { it.state != MemberState.Working }.map { it.chatId }
         queued.filter { it in eligible }.take(slots.coerceAtLeast(0)).onEach { state(it, MemberState.Working) }
     }
@@ -358,7 +373,7 @@ internal class SwarmStore(private val db: ChatDb, private val store: Store? = nu
 
     fun switchModel(rootId: String, chatId: String, model: ModelChoice) = db.on {
         val group = db.db { summary(rootId) }
-        val m = group.members.single { it.chatId == chatId && it.generation == group.generation }
+        val m = group.allocated.single { it.chatId == chatId }
         check(m.state == MemberState.Waiting || m.state == MemberState.Stopped) { "Worker must be waiting or idle" }
         checkNotNull(store).edit(chatId) { it.copy(model = model) }
     }
@@ -387,11 +402,9 @@ internal class SwarmStore(private val db: ChatDb, private val store: Store? = nu
 
     fun setMemberState(rootId: String, chatId: String, state: MemberState) = change(rootId) {
         val group = summary(rootId)
-        val member = group.members.single { it.chatId == chatId }
-        if (member.state != MemberState.Killed && member.generation == group.generation) {
-            if (state == MemberState.Working && member.state != state) checkCapacity(group)
-            state(chatId, state)
-        }
+        val member = group.allocated.singleOrNull { it.chatId == chatId } ?: return@change
+        if (state == MemberState.Working && member.state != state) checkCapacity(group)
+        state(chatId, state)
     }
 
     fun assignments() = db.db {
@@ -422,7 +435,7 @@ internal class SwarmStore(private val db: ChatDb, private val store: Store? = nu
     fun bumpGeneration(rootId: String): Int = change(rootId) {
         val now = System.currentTimeMillis()
         execSQL("update agent_groups set generation=generation+1,updated_at=? where root_id=?", arrayOf<Any?>(now, rootId))
-        execSQL("update agent_members set state='killed',wait_since=null,updated_at=? where root_id=?", arrayOf<Any?>(now, rootId))
+        execSQL("update agent_members set state='killed',wait_since=null,updated_at=? where root_id=? and state!='killed'", arrayOf<Any?>(now, rootId))
         execSQL("update agent_messages set root_unreported=0 where root_id=? and root_unreported=1", arrayOf(rootId))
         delete("agent_deliveries", "root_id=? and delivered_entry_id is null", arrayOf(rootId))
         summary(rootId).generation

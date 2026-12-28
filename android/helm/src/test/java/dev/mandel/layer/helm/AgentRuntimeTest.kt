@@ -192,7 +192,7 @@ class AgentRuntimeTest : World {
         worker.join(id)
         assertTrue(runCatching { agents.sendDirect(root, "reader", "again") }.isFailure)
         assertTrue(runCatching { agents.sendDirect(id, "parent", "late") }.isFailure)
-        assertEquals(MemberState.Killed, agents.list(root).single().state)
+        assertTrue(agents.list(root).isEmpty())
         assertEquals(listOf("progress"), store.chat(root)!!.path.filter { it.kind == Entry.Kind.MESSAGE }.map { it.text })
     }
 
@@ -222,7 +222,7 @@ class AgentRuntimeTest : World {
         store.swarm.setMemberState(root, "other", MemberState.Killed)
         worker.recover(resumeActive = true)
         assertEquals(MemberState.Stopped, agents.list(root).single { it.chatId == "child" }.state)
-        assertEquals(MemberState.Killed, agents.list(root).single { it.chatId == "other" }.state)
+        assertEquals(MemberState.Killed, store.swarm.groupSummary(root).value.retired.single().state)
         assertEquals(ToolRun.State.STOPPED, store.chat("child")!!.path.single().tool!!.state)
         assertTrue(asks.isEmpty())
     }
@@ -399,6 +399,13 @@ class AgentRuntimeTest : World {
             assertEquals("Public HTTP", ops[6].second.getString("section"))
             assertEquals("hi", ops[1].second.getString("text"))
             assertEquals(2, ops[3].second.getInt("limit"))
+            assertEquals("agentCapacity", js.run("""
+                const handle = {chatId:"original",generation:1,name:"rose"};
+                agents.send(handle,"hi"); agents.inspect(handle); agents.stop(handle);
+                swarm.inspect(handle); swarm.model(handle,"auto"); swarm.kill(handle);
+                print(agents.capacity().op)
+            """, 5000) {})
+            assertTrue(ops.takeLast(7).dropLast(1).all { it.second.getString("name") == "original" })
         } finally { js.close() }
     }
 }

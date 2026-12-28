@@ -24,7 +24,7 @@ internal interface TurnSink {
     fun updateTool(entryId: String, transform: (ToolRun) -> ToolRun)
     fun rollbackTurn(turnId: String, beforeLeaf: String?)
     fun recordUsage(costMicrosUsd: Long, inputTokens: Long, outputTokens: Long)
-    fun phase(status: String, at: Long)
+    fun phase(status: String, at: Long, attempt: Int)
     suspend fun awaitReady()
     fun recordTrace(
         attempt: Int,
@@ -40,6 +40,28 @@ internal interface TurnSink {
         servedTier: String? = null,
     )
     fun commitTurn(turnId: String, carry: String?): List<Entry>
+}
+
+/** A new outage gets its own connection window. Reconnecting never restarts the retry clock. */
+internal class RetryWindow(private val offlineLimitMs: Long, private val failingLimitMs: Long) {
+    private var firstFailure: Long? = null
+    private var offlineSince: Long? = null
+
+    fun connected() {
+        offlineSince = null
+    }
+
+    fun remaining(at: Long, offline: Boolean, budget: ProgramBudget?): Long {
+        val elapsed = at - (firstFailure ?: at.also { firstFailure = it })
+        val window = if (offline) {
+            val since = offlineSince ?: at.also { offlineSince = it }
+            minOf(offlineLimitMs - (at - since), offlineLimitMs + failingLimitMs - elapsed)
+        } else {
+            connected()
+            failingLimitMs - elapsed
+        }
+        return minOf(window, budget?.let { it.left() - 5_000L } ?: Long.MAX_VALUE).coerceAtLeast(0)
+    }
 }
 
 internal data class ModelTurnResult(
@@ -93,8 +115,11 @@ internal object ModelTurn {
     ): ModelTurnResult {
         var tries = 0
         var attempt = 0
-        var failingSince = 0L
-        var offlineSince = 0L
+        val started = clock()
+        val retries = RetryWindow(offlineLimitMs, failingLimitMs)
+        var provider = "the model"
+        val budget = currentCoroutineContext()[ProgramBudget]
+        fun phase(text: String) = sink.phase(text, clock(), attempt)
         while (true) {
             attempt++
             val before = sink.currentChat() ?: throw CancellationException("deleted")
@@ -147,7 +172,7 @@ internal object ModelTurn {
                     sink.addEntry(e)
                     talking = e.id
                     talkingAs = kind
-                    sink.phase(if (kind == Entry.Kind.SAY) "Answering" else "Thinking", clock())
+                    phase(if (kind == Entry.Kind.SAY) "Answering" else "Thinking")
                 }
             }
 
@@ -166,7 +191,7 @@ internal object ModelTurn {
                     )
                     open[u.id] = e.id
                     sink.addEntry(e)
-                    if (more) sink.phase("Preparing a step", clock())
+                    if (more) phase("Preparing a step")
                 } else {
                     sink.updateTool(at) {
                         it.copy(
@@ -177,20 +202,28 @@ internal object ModelTurn {
                 }
             }
 
-            sink.phase("Waiting for the model", clock())
+            fun waiting(ahead: Int = 0) {
+                if (talking != null || open.isNotEmpty()) return
+                val label = if (attempt == 1) "Waiting for the model" else "Retrying $provider · Attempt $attempt"
+                phase(if (ahead > 0) "$label · $ahead ahead" else label)
+            }
+            waiting()
             sink.awaitReady()
             try {
                 ask().collect { ev ->
                     sink.awaitReady()
                     currentCoroutineContext().ensureActive()
+                    if (ev !is InferenceEvent.Failed && ev !is InferenceEvent.Queued) retries.connected()
                     when (ev) {
                         is InferenceEvent.Started -> {
                             name = ev.route.displayName.substringBefore(" · ").substringAfter(": ")
+                            provider = ev.route.provider.label
+                            waiting()
                             routeProvider = ev.route.provider.wire
                             routeModelId = ev.route.modelId
                             ev.route.upstream?.takeIf { it.isNotBlank() }?.let { routeUpstream = it }
                         }
-                        is InferenceEvent.Queued -> if (ev.ahead > 0) sink.phase("Waiting for the model (${ev.ahead} ahead)", clock())
+                        is InferenceEvent.Queued -> waiting(ev.ahead)
                         is InferenceEvent.Delta -> say(Entry.Kind.SAY, ev.text)
                         is InferenceEvent.Thinking -> if (!textOnly) say(Entry.Kind.THINKING, ev.text)
                         is InferenceEvent.ToolDelta -> call(ToolUse(ev.id, ev.name, ev.arguments), more = true)
@@ -254,18 +287,37 @@ internal object ModelTurn {
             }
             recordModelTrace(if (remoteCancelled) "cancelled" else f.error.code.wire)
             val at = clock()
-            if (tries++ == 0) failingSince = at
+            if (!allowRetry || !Worker.isRetryable(f.error)) throw IllegalStateException(f.error.message)
             val offline = f.error.code == InferenceErrorCode.NETWORK && !online()
-            if (offline && offlineSince == 0L) offlineSince = at
-            val expired = if (offline) at - offlineSince >= offlineLimitMs else at - failingSince > failingLimitMs
-            if (!allowRetry || !Worker.isRetryable(f.error) || expired) throw IllegalStateException(f.error.message)
+            val short = when (f.error.code) {
+                InferenceErrorCode.RATE_LIMITED -> "Rate limited by $provider"
+                InferenceErrorCode.BUSY -> "Model busy"
+                InferenceErrorCode.INTERRUPTED -> "Response interrupted"
+                else -> "Couldn't reach $provider"
+            }
+            fun exhausted(): Nothing {
+                val seconds = (clock() - started).coerceAtLeast(0) / 1000
+                val duration = if (seconds >= 60) "${seconds / 60}m ${seconds % 60}s" else "${seconds}s"
+                val attempts = if (attempt == 1) "once" else "$attempt times"
+                error("$short. Tried $attempts over $duration.")
+            }
+            val left = retries.remaining(at, offline, budget)
+            if (left <= 0) exhausted()
             sink.rollbackTurn(turnId, before.leaf)
-            sink.phase(if (offline) "Waiting for a connection" else if (tries <= 1) "Trying again" else "Trying again (attempt $tries)", clock())
             if (offline) {
-                withTimeoutOrNull(30_000) { while (!online()) delay(1_000) }
+                phase("Waiting for a connection · Attempt $attempt")
+                val connected = withTimeoutOrNull(minOf(30_000L, left)) {
+                    while (!online()) delay(1_000)
+                    true
+                }
+                if (connected == null && left <= 30_000L) exhausted()
+                if (connected == true) retries.connected()
                 tries = 0
             } else {
-                delay(minOf(30_000L, 1_000L shl minOf(tries, 5)))
+                val delayMs = minOf(30_000L, 1_000L shl minOf(++tries, 5))
+                if (delayMs >= left) exhausted()
+                phase("$short · Retrying in ${delayMs / 1000}s")
+                delay(delayMs)
             }
         }
     }
