@@ -27,7 +27,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import dev.mandel.layer.design.LayerIconButton
 import dev.mandel.layer.design.LayerIcons
-import dev.mandel.layer.design.LayerTopBar
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.delay
@@ -79,7 +78,7 @@ private fun ArtifactBar(
     actions: List<Pair<String, () -> Unit>> = emptyList(),
 ) {
     var menu by remember { mutableStateOf(false) }
-    LayerTopBar(
+    CutoutTopBar(
         title = title,
         gutter = gutter,
         subtitle = subtitle,
@@ -116,6 +115,7 @@ internal fun ArtifactDestination(
         value = withContext(Dispatchers.IO) {
             agent.chat(when (target) {
                 is ArtifactTarget.Html -> target.chatId
+                is ArtifactTarget.LinuxHtml -> target.chatId
                 is ArtifactTarget.Chart -> target.chatId
             })
         }
@@ -131,6 +131,23 @@ internal fun ArtifactDestination(
                     }
                     if (file != null) key(file.id) { HtmlArtifactWebView(agent, host, file, gutter, companion, onClose) }
                     else ArtifactBar("HTML", "File unavailable", gutter, companion, onClose)
+                }
+                is ArtifactTarget.LinuxHtml -> {
+                    val staged by produceState<Result<java.io.File>?>(null, target) {
+                        value = runCatching { agent.materializeLinuxFile(target.chatId, target.relativePath) }
+                    }
+                    val disk = staged?.getOrNull()
+                    val name = target.relativePath.substringAfterLast('/')
+                    when {
+                        staged == null -> {
+                            ArtifactBar(name, "Loading from Linux…", gutter, companion, onClose)
+                            LinearProgressIndicator(Modifier.fillMaxWidth())
+                        }
+                        disk != null -> key(disk.path) {
+                            LinuxHtmlWebView(host, name, disk, gutter, companion, onClose)
+                        }
+                        else -> ArtifactBar(name, staged?.exceptionOrNull()?.message ?: "File unavailable", gutter, companion, onClose)
+                    }
                 }
                 is ArtifactTarget.Chart -> {
                     val entry = chat?.path?.find { it.id == target.entryId && it.kind == Entry.Kind.SAY }
@@ -173,12 +190,44 @@ private fun HtmlArtifactWebView(agent: Agent, host: Host, file: Attached, gutter
         }
         TextPreview("HTML source · first 64 KiB", body, host.copy) { source = false }
     }
+    SandboxedHtmlBody(artifactOrigin(file.id), agent.chats.attachment(file.id), reload) { reload++ }
+}
+
+@Composable
+private fun LinuxHtmlWebView(host: Host, name: String, disk: java.io.File, gutter: Dp, companion: Boolean, close: () -> Unit) {
+    val context = LocalContext.current
+    var reload by remember { mutableIntStateOf(0) }
+    var source by remember { mutableStateOf(false) }
+    val originId = remember(disk.path) {
+        "lx" + java.security.MessageDigest.getInstance("SHA-256").digest(disk.path.toByteArray()).take(8).joinToString("") { "%02x".format(it) }
+    }
+    ArtifactBar(name, "Interactive HTML · Offline", gutter, companion, close, listOf(
+        "Reload" to { reload++ },
+        "View source" to { source = true },
+        "Save to Downloads" to { saveToDownloads(context, name, "text/html") { out -> disk.inputStream().use { it.copyTo(out) } } },
+        "Share" to { openStagedFile(context, disk, name, "text/html", Intent.ACTION_SEND) },
+        "Open in another app" to { openStagedFile(context, disk, name, "text/html", Intent.ACTION_VIEW) },
+    ))
+    if (source) {
+        val body by produceState("Loading…") {
+            value = withContext(Dispatchers.IO) {
+                runCatching { disk.inputStream().use { it.readNBytes(65536).decodeToString() } }.getOrDefault("File unavailable")
+            }
+        }
+        TextPreview("HTML source · first 64 KiB", body, host.copy) { source = false }
+    }
+    SandboxedHtmlBody(artifactOrigin(originId), disk, reload) { reload++ }
+}
+
+@Composable
+private fun SandboxedHtmlBody(origin: String, disk: java.io.File, reload: Int, onReload: () -> Unit) {
+    val context = LocalContext.current
     key(reload) {
         var link by remember { mutableStateOf<Pair<String, String>?>(null) }
         var failed by remember { mutableStateOf(false) }
-        if (failed) ReloadNotice("The page stopped responding.") { reload++ }
+        if (failed) ReloadNotice("The page stopped responding.", onReload)
         else AndroidView(factory = {
-            sandboxWebView(it, artifactOrigin(file.id), agent.chats.attachment(file.id),
+            sandboxWebView(it, origin, disk,
                 external = { domain, url -> if (link == null) link = domain to url },
                 gone = { failed = true; link = null })
         }, modifier = Modifier.fillMaxSize(), onRelease = { it.destroy() })

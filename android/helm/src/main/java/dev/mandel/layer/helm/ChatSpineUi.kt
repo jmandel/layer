@@ -97,7 +97,8 @@ internal fun SpineHeader(
 ) {
     // The original header alone determines the measured height, including worker subtitles.
     val opacity by animateFloatAsState(if (spine.visible) 1f else 0f, tween(if (spine.visible) 90 else 180), label = "Masthead")
-    Box {
+    val (measure, cutout) = rememberBarCutout()
+    Box(measure) {
         header()
         if (opacity > 0f && index.turns.isNotEmpty()) {
             val i = spine.turn.coerceAtMost(index.turns.lastIndex)
@@ -107,21 +108,50 @@ internal fun SpineHeader(
             val dim = colors.onSurfaceVariant.copy(alpha = .55f)
             val style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum", fontSize = 11.sp)
             Surface(Modifier.matchParentSize().graphicsLayer { alpha = opacity }) {
-                Column(Modifier.padding(horizontal = gutter), verticalArrangement = Arrangement.Center) {
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        Text(readout.position, style = style, maxLines = 1, fontSize = 15.sp, fontWeight = FontWeight.Bold, color = colors.primary)
-                        if (spine.gear != SpineGear.FULL) {
-                            Text(spine.gear.badge, Modifier.padding(start = 8.dp), style = style, color = colors.primary)
+                when (cutout) {
+                    is CutoutLayout.Center -> Row(
+                        Modifier.fillMaxSize().padding(horizontal = gutter),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(Modifier.width((cutout.leftWidthDp - gutter.value - 6f).coerceAtLeast(48f).dp)) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(readout.position, style = style, maxLines = 1, fontSize = 15.sp, fontWeight = FontWeight.Bold, color = colors.primary)
+                                if (spine.gear != SpineGear.FULL) {
+                                    Text(spine.gear.badge, Modifier.padding(start = 6.dp), style = style, color = colors.primary)
+                                }
+                            }
+                            Text(readout.era, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                color = if (index.eras > 1) colors.onSurfaceVariant else dim, style = style)
                         }
-                        Spacer(Modifier.weight(1f))
-                        Text(readout.time, style = style, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Spacer(Modifier.width((cutout.gapDp + 12f).dp))
+                        Column(Modifier.weight(1f), horizontalAlignment = Alignment.End) {
+                            Text(readout.time, style = style, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text(readout.tools, maxLines = 1, color = if (t.tools > 0) colors.onSurface else dim, style = style)
+                                Text(readout.errors, maxLines = 1, color = if (t.errors > 0) colors.error else dim, style = style)
+                            }
+                        }
                     }
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Text(readout.era, maxLines = 1, color = if (index.eras > 1) colors.onSurfaceVariant else dim, style = style)
-                        Text(readout.tools, maxLines = 1, color = if (t.tools > 0) colors.onSurface else dim, style = style)
-                        Text(readout.errors, maxLines = 1, color = if (t.errors > 0) colors.error else dim, style = style)
-                        readout.routine?.let {
-                            Text(it, color = colors.tertiary, style = style, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    else -> {
+                        val startPad = if (cutout is CutoutLayout.Leading) gutter + (cutout.insetDp + 4f).dp else gutter
+                        val endPad = if (cutout is CutoutLayout.Trailing) gutter + (cutout.insetDp + 4f).dp else gutter
+                        Column(Modifier.padding(start = startPad, end = endPad), verticalArrangement = Arrangement.Center) {
+                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                Text(readout.position, style = style, maxLines = 1, fontSize = 15.sp, fontWeight = FontWeight.Bold, color = colors.primary)
+                                if (spine.gear != SpineGear.FULL) {
+                                    Text(spine.gear.badge, Modifier.padding(start = 8.dp), style = style, color = colors.primary)
+                                }
+                                Spacer(Modifier.weight(1f))
+                                Text(readout.time, style = style, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Text(readout.era, maxLines = 1, color = if (index.eras > 1) colors.onSurfaceVariant else dim, style = style)
+                                Text(readout.tools, maxLines = 1, color = if (t.tools > 0) colors.onSurface else dim, style = style)
+                                Text(readout.errors, maxLines = 1, color = if (t.errors > 0) colors.error else dim, style = style)
+                                readout.routine?.let {
+                                    Text(it, color = colors.tertiary, style = style, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                            }
                         }
                     }
                 }

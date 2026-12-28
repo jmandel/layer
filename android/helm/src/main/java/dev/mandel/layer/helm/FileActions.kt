@@ -131,6 +131,51 @@ private fun handoff(ctx: Context, chats: Chats, file: Attached, action: String) 
 internal fun openExternalFile(ctx: Context, chats: Chats, attached: Attached) = handoff(ctx, chats, attached, Intent.ACTION_VIEW)
 internal fun shareFile(ctx: Context, chats: Chats, attached: Attached) = handoff(ctx, chats, attached, Intent.ACTION_SEND)
 
+internal fun sniffMagicMime(head: ByteArray): String? = when {
+    head.size >= 8 && head[0] == 0x89.toByte() && head[1] == 'P'.code.toByte() &&
+        head[2] == 'N'.code.toByte() && head[3] == 'G'.code.toByte() -> "image/png"
+    head.size >= 3 && head[0] == 0xFF.toByte() && head[1] == 0xD8.toByte() && head[2] == 0xFF.toByte() -> "image/jpeg"
+    head.size >= 6 && String(head, 0, 6, Charsets.US_ASCII).let { it == "GIF87a" || it == "GIF89a" } -> "image/gif"
+    head.size >= 12 && String(head, 0, 4, Charsets.US_ASCII) == "RIFF" &&
+        String(head, 8, 4, Charsets.US_ASCII) == "WEBP" -> "image/webp"
+    head.size >= 5 && String(head, 0, 5, Charsets.US_ASCII) == "%PDF-" -> "application/pdf"
+    else -> null
+}
+
+/** True when [sample] contains NUL bytes or a high ratio of non-whitespace control bytes. */
+internal fun isLikelyBinary(sample: ByteArray): Boolean {
+    if (sample.isEmpty()) return false
+    var control = 0
+    val limit = minOf(sample.size, 8192)
+    for (i in 0 until limit) {
+        val b = sample[i].toInt() and 0xFF
+        if (b == 0) return true
+        if (b < 0x20 && b != '\t'.code && b != '\n'.code && b != '\r'.code && b != 0x0C) control++
+    }
+    return control * 100 / limit >= 15
+}
+
+internal fun openStagedFile(ctx: Context, staged: File, title: String, mime: String, action: String = Intent.ACTION_VIEW): Boolean = runCatching {
+    val uri = FileProvider.getUriForFile(ctx, "dev.mandel.layer.helm.files", staged)
+    val intent = Intent(action).apply {
+        if (action == Intent.ACTION_VIEW) setDataAndType(uri, mime)
+        else {
+            type = mime
+            putExtra(Intent.EXTRA_STREAM, uri)
+        }
+        clipData = ClipData.newRawUri(title, uri)
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    }
+    ctx.startActivity(Intent.createChooser(intent, title))
+    true
+}.getOrDefault(false)
+
+internal fun pdfPageCount(file: File): Int = runCatching {
+    android.os.ParcelFileDescriptor.open(file, android.os.ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+        android.graphics.pdf.PdfRenderer(pfd).use { it.pageCount }
+    }
+}.getOrDefault(0)
+
 internal fun saveToDownloads(ctx: Context, chats: Chats, attached: Attached) =
     saveToDownloads(ctx, attached.name, attached.mime) { out ->
         chats.attachment(attached.id).inputStream().use { it.copyTo(out) }

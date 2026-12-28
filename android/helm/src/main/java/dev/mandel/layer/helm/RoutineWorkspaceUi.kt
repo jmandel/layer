@@ -42,7 +42,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import dev.mandel.layer.design.LayerIcons
-import dev.mandel.layer.design.LayerTopBar
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -302,7 +301,7 @@ internal fun RoutinePlaybookEditor(
         )
     }
     Column(modifier.navigationBarsPadding().imePadding()) {
-        LayerTopBar(
+        CutoutTopBar(
             "Playbook",
             gutter,
             height = 56.dp,
@@ -426,7 +425,7 @@ internal fun RoutineFileEditor(
         )
     }
     Column(modifier.navigationBarsPadding().imePadding()) {
-        LayerTopBar(
+        CutoutTopBar(
             if (creating) "New file" else existing!!.path,
             gutter,
             height = 56.dp,

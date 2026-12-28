@@ -2,6 +2,7 @@ package dev.mandel.layer.helm
 
 internal sealed interface ArtifactTarget : java.io.Serializable {
     data class Html(val chatId: String, val fileId: String) : ArtifactTarget
+    data class LinuxHtml(val chatId: String, val relativePath: String) : ArtifactTarget
     data class Chart(val chatId: String, val entryId: String, val blockIndex: Int) : ArtifactTarget
 }
 

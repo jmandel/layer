@@ -57,7 +57,6 @@ import dev.mandel.layer.client.LayerClient
 import dev.mandel.layer.client.notifications.LayerNotifications.Scope
 import dev.mandel.layer.design.LayerIconButton
 import dev.mandel.layer.design.LayerIcons
-import dev.mandel.layer.design.LayerTopBar
 import dev.mandel.layer.design.ScrollAwayScaffold
 import java.time.ZoneId
 import kotlinx.coroutines.delay
@@ -649,7 +648,7 @@ internal fun Scheduled(
         state,
         modifier.navigationBarsPadding(),
         header = {
-            LayerTopBar(
+            CutoutTopBar(
                 p?.spec?.name ?: "Routines",
                 gutter,
                 height = 56.dp,
@@ -981,7 +980,7 @@ private fun TriggerDetail(
         state,
         modifier.navigationBarsPadding(),
         header = {
-            LayerTopBar(
+            CutoutTopBar(
                 t?.name ?: "Result",
                 gutter,
                 height = 56.dp,

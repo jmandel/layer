@@ -259,6 +259,12 @@ class Agent(private val app: Context) {
     private val inference = LayerInference(app)
     val linux = Linux(app)
     private val prefs = app.getSharedPreferences("helm", Context.MODE_PRIVATE)
+    private val _fullScreen = MutableStateFlow(prefs.getBoolean("fullScreen", true))
+    val fullScreen: StateFlow<Boolean> = _fullScreen.asStateFlow()
+    fun setFullScreen(enabled: Boolean) {
+        _fullScreen.value = enabled
+        prefs.edit().putBoolean("fullScreen", enabled).apply()
+    }
 
     private val store = Store(chats.db)
     internal val chartRenderer by lazy { ChartRenderer(app) }
@@ -307,6 +313,51 @@ class Agent(private val app: Context) {
         check(linux.ready && linux.used(chatId))
         return linux.observe(chatId, path, stat = false, tail = null, preview = true) as String
     }
+
+    /** Copies a Linux workspace file into cacheDir/handoff so Viewer, ArtifactViewer, or FileProvider can open it safely. */
+    suspend fun materializeLinuxFile(chatId: String, relativePath: String, expectedSize: Long = -1L, expectedMtimeMs: Long = -1L): File =
+        withContext(Dispatchers.IO) {
+            check(linux.ready && linux.used(chatId)) { "Linux isn't ready" }
+            val clean = relativePath.trim().removePrefix("/")
+            require(clean.isNotEmpty() && !clean.split('/').any { it == ".." }) { "Invalid Linux path" }
+            val key = java.security.MessageDigest.getInstance("SHA-256")
+                .digest("$chatId\u0000$clean".toByteArray()).take(10).joinToString("") { "%02x".format(it) }
+            val root = File(app.cacheDir, "handoff")
+            val now = System.currentTimeMillis()
+            root.listFiles()?.filter { it.lastModified() < now - 86_400_000L }?.forEach { it.deleteRecursively() }
+            val dir = File(root, "lx-$key").apply { mkdirs() }
+            val target = File(dir, safeFileName(clean))
+            val stamp = File(dir, ".meta")
+            val wantMeta = "$expectedSize:$expectedMtimeMs"
+            if (expectedSize >= 0 && expectedMtimeMs >= 0 && target.isFile && target.length() == expectedSize &&
+                stamp.isFile && runCatching { stamp.readText() == wantMeta }.getOrDefault(false)) {
+                dir.setLastModified(now)
+                return@withContext target
+            }
+            val tmp = File.createTempFile("lxf", ".tmp", dir)
+            try {
+                ParcelFileDescriptor.AutoCloseInputStream(linux.get(chatId, clean)).use { input ->
+                    tmp.outputStream().use { out ->
+                        val buf = ByteArray(64 * 1024)
+                        var total = 0L
+                        val max = 64L * 1024 * 1024
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n < 0) break
+                            total += n
+                            require(total <= max) { "File exceeds 64 MB" }
+                            out.write(buf, 0, n)
+                        }
+                    }
+                }
+                check(tmp.renameTo(target)) { "Could not stage file" }
+                if (expectedSize >= 0 && expectedMtimeMs >= 0) runCatching { stamp.writeText(wantMeta) }
+                dir.setLastModified(now)
+                target
+            } finally {
+                tmp.delete()
+            }
+        }
 
     fun clearWorkingData(id: String) = workingData { clear(id) }
 

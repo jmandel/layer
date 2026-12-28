@@ -75,6 +75,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextField
 import androidx.compose.material3.TextFieldDefaults
@@ -153,7 +154,6 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.layout.PaddingValues
 import dev.mandel.layer.design.LayerIconButton
 import dev.mandel.layer.design.LayerIcons
-import dev.mandel.layer.design.LayerTopBar
 import dev.mandel.layer.design.PillSearch
 import dev.mandel.layer.design.ScrollAwayScaffold
 import dev.mandel.layer.design.SearchShape
@@ -229,6 +229,7 @@ internal fun HelmUi(
     var skillPrefillName by rememberSaveable { mutableStateOf("") }
     var skillPrefillBody by rememberSaveable { mutableStateOf("") }
     var returnToChat by rememberSaveable { mutableStateOf<Workspace?>(null) }
+    var review by rememberSaveable(chatId) { mutableStateOf<ChatReview?>(null) }
     var settingsOpen by rememberSaveable { mutableStateOf(false) }
     var viewing by remember(chatId) { mutableStateOf<Viewing?>(null) }
     val opened by Phone.openedByOwner.collectAsState()
@@ -272,8 +273,9 @@ internal fun HelmUi(
             Lanes.Home -> wall
         }
         val sideOpen = pane is CompanionPane.SideChat
+        val sideMounted = current?.sideOpen == true
         val layout = workspaceLayout(posture, lanes, position, overlay)
-        val sideManager = if (sideOpen && chat != null) agent.sideChats(chat.id) else null
+        val sideManager = if (sideMounted && chat != null) agent.sideChats(chat.id) else null
         val sideScope = key(chatId) { rememberCoroutineScope() }
         var focusSide by rememberSaveable(chatId) { mutableIntStateOf(0) }
         var reveal by remember(chatId) { mutableStateOf<String?>(null) }
@@ -288,6 +290,7 @@ internal fun HelmUi(
                     manager.quote(it)
                 }
                 focus.clearFocus()
+                review = null
                 navigate(latest?.openSide(id))
             }
         }
@@ -325,12 +328,14 @@ internal fun HelmUi(
         }
         fun openBoard() {
             agent.handBack()
+            review = null
             navigate(current?.openBoard(replacingScreen = stageVisible))
         }
         fun toggleBoard() {
             if (split && boardVisible) closeCompanion() else openBoard()
         }
         fun openScreen(id: String) {
+            review = null
             navigate(if (current != null && (current.chatId == id || current.rootId == id))
                 current.openStage(fromBoard = boardVisible, id = id) else Workspace(id).openStage())
         }
@@ -384,11 +389,9 @@ internal fun HelmUi(
                     ChatPane(host, drafts, reveal, { reveal = null }, chat, runs[chat.id], group, boardVisible, gutter, m, !stageVisible,
                         spineLeft, spineRight,
                         scheduled?.takeIf { it.startsWith("trigger/") }?.substringAfter('/')?.substringBefore('/'),
-                        back, { navigate(null) }, { toggleBoard() }, { onChat(it) },
-                        { jobId -> returnToChat = current; navigate(null); onScheduled(jobId) },
-                        { viewing = it },
-                        suspendReview = viewing != null || pane is CompanionPane.Artifact,
-                        companionKey = pane) {
+                        back, { review = null; navigate(null) }, { toggleBoard() }, { onChat(it) },
+                        { review = it },
+                        { viewing = it }) {
                         if (!split) grown = Grown(chat.id, it)
                         openScreen(chat.id)
                     }
@@ -499,7 +502,7 @@ internal fun HelmUi(
                             if (current.foreground != Foreground.Screen) navigate(current.copy(foreground = Foreground.Screen))
                         }
                         Column(secondary.then(touch).navigationBarsPadding().imePadding()) {
-                            LayerTopBar("Live screen", gutter, height = 56.dp, trailing = {
+                            CutoutTopBar("Live screen", gutter, height = 56.dp, trailing = {
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     if (group.members.isNotEmpty()) TextButton({ openBoard() }) { Text("Board") }
                                     LayerIconButton(LayerIcons.Close, "Close screen", { closeCompanion() })
@@ -512,8 +515,29 @@ internal fun HelmUi(
                     }
                 }
             }
-            if (sideOpen && viewing == null && current != null && sideManager != null && chat != null) {
+            val artifactCovered = viewing != null || pane is CompanionPane.Artifact
+            if (review == ChatReview.Workspace && chat != null) {
+                val jobList by jobs.list.collectAsState()
+                ChatWorkspaceOverlay(
+                    host = host,
+                    agent = agent,
+                    chat = chat,
+                    plans = jobList.plans,
+                    gutter = gutter,
+                    covered = artifactCovered,
+                    modifier = if (split && pane is CompanionPane.Artifact) layout.primary.modifier() else Modifier.fillMaxSize(),
+                    onView = { viewing = it },
+                    onOpenArtifact = { target -> focus.clearFocus(); navigate(latest?.openArtifact(target)) },
+                    onOpenJob = { jobId -> returnToChat = current; navigate(null); onScheduled(jobId) },
+                    dismiss = { review = null },
+                )
+            }
+            if (review == ChatReview.Details && chat != null) {
+                ChatDetailsSheet(host, agent, chat) { review = null }
+            }
+            if (sideMounted && current != null && sideManager != null && chat != null) {
                 SideChatDestination(host, drafts, slots, chat, runs[chat.id]?.routineModel, sideManager, current.sideId, secondary, focusSide,
+                    covered = artifactCovered,
                     onSelect = { id, focusEditor ->
                         if (focusEditor) focusSide++ else focusSide = 0
                         navigate(current.openSide(id))
@@ -826,6 +850,7 @@ private fun Home(
     Column(modifier.navigationBarsPadding().imePadding()) {
         ScrollAwayScaffold(state, Modifier.weight(1f), pinned = focused || query.isNotEmpty(), header = {
             Column(Modifier.fillMaxWidth()) {
+                TopCutoutSpacer()
                 Row(
                     Modifier.fillMaxWidth().padding(start = gutter, end = gutter - 12.dp, top = 8.dp, bottom = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -1066,8 +1091,9 @@ private fun SettingsScreen(host: Host, gutter: Dp, modifier: Modifier, onBack: (
     }
     val phoneUnavailable = connected == null && shell != LayerShell.State.UNKNOWN && shell != LayerShell.State.READY
     val state = rememberLazyListState()
+    val fullScreen by agent.fullScreen.collectAsState()
     ScrollAwayScaffold(state, modifier.navigationBarsPadding(), header = {
-        LayerTopBar("Settings", gutter, leadingIcon = LayerIcons.Back, leadingDescription = "Back", onLeadingClick = onBack)
+        CutoutTopBar("Settings", gutter, leadingIcon = LayerIcons.Back, leadingDescription = "Back", onLeadingClick = onBack)
     }) { top ->
         LazyColumn(
             Modifier.fillMaxSize(), state,
@@ -1135,6 +1161,24 @@ private fun SettingsScreen(host: Host, gutter: Dp, modifier: Modifier, onBack: (
                         Text("Power button", style = MaterialTheme.typography.bodyLarge)
                         Text("Hold to open Helm", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
+                }
+            }
+            item("full-screen") {
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .toggleable(fullScreen, role = Role.Switch) { agent.setFullScreen(it) }
+                        .heightIn(min = 60.dp)
+                        .padding(horizontal = gutter, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Full screen", style = MaterialTheme.typography.bodyLarge)
+                        Text("Hide the Android status bar; swipe down from the top to peek",
+                            style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    Switch(checked = fullScreen, onCheckedChange = null)
                 }
             }
             item("div-layer") {
@@ -1301,7 +1345,7 @@ private fun DoneRow(c: Head, timestamp: String, segments: List<MetaSegment>, onC
 @Composable
 private fun Unread(lost: Boolean, gutter: Dp, modifier: Modifier, onBack: () -> Unit) = Column(modifier) {
     if (!lost) return@Column
-    LayerTopBar("", gutter, height = 56.dp, leadingIcon = LayerIcons.Back, leadingDescription = "Back", onLeadingClick = onBack)
+    CutoutTopBar("", gutter, height = 56.dp, leadingIcon = LayerIcons.Back, leadingDescription = "Back", onLeadingClick = onBack)
     Text("This chat can't be read. Its part of Helm's file may be damaged. Your other chats still work.", Modifier.padding(horizontal = gutter), style = MaterialTheme.typography.bodyLarge)
 }
 
@@ -1309,8 +1353,8 @@ private fun Unread(lost: Boolean, gutter: Dp, modifier: Modifier, onBack: () -> 
 private fun ChatPane(
     host: Host, drafts: BoardDrafts, reveal: String?, revealed: () -> Unit, chat: Chat, run: Run?, summary: GroupSummary, boardSelected: Boolean,
     gutter: Dp, modifier: Modifier, showLive: Boolean, spineLeft: Boolean, spineRight: Boolean, triggerId: String?,
-    onBack: () -> Unit, onLeaveChat: () -> Unit, onOpenBoard: () -> Unit, onOpenChat: (String) -> Unit, onOpenJob: (String) -> Unit, onView: (Viewing) -> Unit,
-    suspendReview: Boolean = false, companionKey: Any? = null, onGrow: (Rect) -> Unit,
+    onBack: () -> Unit, onLeaveChat: () -> Unit, onOpenBoard: () -> Unit, onOpenChat: (String) -> Unit,
+    onOpenReview: (ChatReview) -> Unit, onView: (Viewing) -> Unit, onGrow: (Rect) -> Unit,
 ) {
     val agent = LocalContext.current.agent
     val link = chat.agent
@@ -1410,23 +1454,17 @@ private fun ChatPane(
         BoxWithConstraints(Modifier.weight(1f)) {
             val room = waitingRoom(maxHeight)
             Column(Modifier.fillMaxSize()) {
+                SpineHeader(spine, spineIndex, is24Hour, gutter) {
+                    if (link == null) ChatHeader(chat, gutter, onBack, onLeaveChat, summary, onOpenBoard, jobs.plans, onOpenReview)
+                    else CutoutTopBar("@${link.name}", gutter, subtitle = "${memberState?.name ?: "Loading…"} · ${chat.model.label}",
+                        leadingIcon = LayerIcons.Back, leadingDescription = "Back", onLeadingClick = onBack,
+                        trailing = { WorkerSideMenu(chat.id) })
+                }
                 Box(Modifier.weight(1f)) {
-                    ScrollAwayScaffold(
-                        // New tokens and the IME can both move the last item while following a run.
-                        state, Modifier.fillMaxSize(), pinned = spine.visible || (follow && run != null),
-                        header = {
-                            SpineHeader(spine, spineIndex, is24Hour, gutter) {
-                                if (link == null) ChatHeader(host, chat, gutter, onBack, onLeaveChat, summary, onOpenBoard, jobs.plans, onView, onOpenJob, suspendReview, companionKey)
-                                else LayerTopBar("@${link.name}", gutter, subtitle = "${memberState?.name ?: "Loading…"} · ${chat.model.label}",
-                                    leadingIcon = LayerIcons.Back, leadingDescription = "Back", onLeadingClick = onBack,
-                                    trailing = { WorkerSideMenu(chat.id) })
-                            }
-                        },
-                    ) { top ->
-                        LazyColumn(
-                            Modifier.fillMaxSize(), state,
-                            contentPadding = PaddingValues(gutter, top + 8.dp, gutter, 8.dp),
-                        ) {
+                    LazyColumn(
+                        Modifier.fillMaxSize(), state,
+                        contentPadding = PaddingValues(gutter, 8.dp, gutter, 8.dp),
+                    ) {
                             itemsIndexed(path, key = { _, e -> e.id }) { i, e ->
                                 val next = path.getOrNull(i + 1)
                                 val versions = chat.versions(e)
@@ -1555,8 +1593,7 @@ private fun ChatPane(
                                 } else if (showLive && active == null) LeftBehind(host, chat)
                             }
                         }
-                        SpineOverlay(spineIndex, state, spine, top, allowLeft = spineLeft, allowRight = spineRight) { follow = false }
-                    }
+                    SpineOverlay(spineIndex, state, spine, 0.dp, allowLeft = spineLeft, allowRight = spineRight) { follow = false }
                     if (active == null && !spine.visible && !follow && state.canScrollForward) {
                         val scope = androidx.compose.runtime.rememberCoroutineScope()
                         Surface(
@@ -1677,13 +1714,13 @@ private fun ChatPane(
 
 @Composable
 private fun ChatHeader(
-    host: Host, chat: Chat, gutter: Dp, onBack: () -> Unit, onLeaveChat: () -> Unit, summary: GroupSummary, onOpenBoard: () -> Unit,
-    plans: List<Plan>, onView: (Viewing) -> Unit, onOpenJob: (String) -> Unit, suspendReview: Boolean, companionKey: Any?,
+    chat: Chat, gutter: Dp, onBack: () -> Unit, onLeaveChat: () -> Unit, summary: GroupSummary, onOpenBoard: () -> Unit,
+    plans: List<Plan>, onOpenReview: (ChatReview) -> Unit,
 ) {
-    LayerTopBar(
+    CutoutTopBar(
         chat.title, gutter, height = 56.dp, leadingIcon = LayerIcons.Back, leadingDescription = "Back", onLeadingClick = onBack,
         trailing = {
-            ChatReviewActions(host, chat, plans, onView, onOpenJob, onLeaveChat, onOpenBoard.takeIf { summary.members.isNotEmpty() }, suspendReview, companionKey)
+            ChatReviewActions(chat, plans, onOpenReview, onLeaveChat, onOpenBoard.takeIf { summary.members.isNotEmpty() })
         },
     )
 }

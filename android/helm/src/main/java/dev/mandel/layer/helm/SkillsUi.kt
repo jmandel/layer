@@ -47,7 +47,6 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import dev.mandel.layer.design.LayerIconButton
 import dev.mandel.layer.design.LayerIcons
-import dev.mandel.layer.design.LayerTopBar
 import dev.mandel.layer.design.PillSearch
 import dev.mandel.layer.design.ScrollAwayScaffold
 import dev.mandel.layer.design.SectionTitle
@@ -221,7 +220,7 @@ private fun SkillReader(
     var original by rememberSaveable { mutableStateOf(false) }
     var confirm by rememberSaveable { mutableStateOf<String?>(null) }
     ScrollAwayScaffold(state, modifier, header = {
-        LayerTopBar(skill?.name?.let(::skillTitle) ?: "Skill", gutter, height = 56.dp, leadingIcon = LayerIcons.Back,
+        CutoutTopBar(skill?.name?.let(::skillTitle) ?: "Skill", gutter, height = 56.dp, leadingIcon = LayerIcons.Back,
             leadingDescription = "Back", onLeadingClick = back, trailing = {
                 if (skill != null && !original) TextButton(edit) { Text("Edit") }
             })
@@ -292,7 +291,7 @@ private fun SkillEditor(
         confirmButton = { TextButton(back) { Text("Discard", color = MaterialTheme.colorScheme.error) } },
         dismissButton = { TextButton({ discard = false }) { Text("Keep editing") } })
     Column(modifier) {
-        LayerTopBar(if (from == null) "New skill" else "Edit skill", gutter, height = 56.dp,
+        CutoutTopBar(if (from == null) "New skill" else "Edit skill", gutter, height = 56.dp,
             leadingIcon = LayerIcons.Back, leadingDescription = "Back", onLeadingClick = ::leave, trailing = {
                 FilledTonalButton({ save(from, name, body.text, revision.takeUnless { fork }, canAgentUpdate && allowAgent) },
                     enabled = dirty && problem == null && !busy && !stale) { Text("Save") }

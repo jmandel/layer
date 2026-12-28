@@ -36,45 +36,56 @@ import java.util.Locale
 @Composable
 internal fun SideChatDestination(
     host: Host, drafts: BoardDrafts, slots: SaveableStateHolder, chat: Chat, routineModel: ModelChoice?, manager: SideChatManager,
-    selected: String?, pane: Modifier?, focus: Int, onSelect: (String?, Boolean) -> Unit,
+    selected: String?, pane: Modifier?, focus: Int, covered: Boolean = false, onSelect: (String?, Boolean) -> Unit,
     onClose: () -> Unit, onReveal: (String) -> Unit, onScreen: (() -> Unit)?,
 ) {
     val threads by manager.threads.collectAsState()
     val active = threads?.find { it.sideId == selected }
     var openedFromList by rememberSaveable(chat.id) { mutableStateOf(false) }
     LaunchedEffect(active == null) { if (active == null) openedFromList = false }
+    val companion = pane != null
     val body: @Composable () -> Unit = {
-        BackHandler(active != null && openedFromList) { onSelect(null, false) }
-        Column(Modifier.fillMaxSize().navigationBarsPadding().imePadding().padding(horizontal = 12.dp)) {
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                LayerIconButton(LayerIcons.Close, "Close side chats", onClose)
-                if (active != null) LayerIconButton(LayerIcons.Back, "All side chats", { onSelect(null, false) })
-                Text(if (active == null) "Side chats" else "Side chat", Modifier.weight(1f),
-                    style = MaterialTheme.typography.titleMedium, textAlign = TextAlign.Center, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                if (active != null) {
-                    TextButton({ onSelect(manager.freshFrom(active.sideId), true) }) { Text("New") }
-                    SideMenu(active, manager, { onSelect(null, false) }, (routineModel?.takeUnless { chat.model.onPhone } ?: chat.model).label, onScreen)
-                } else if (onScreen != null) TextButton(onScreen) { Text("Screen") }
-            }
-            HorizontalDivider()
-            when {
-                threads == null -> LinearProgressIndicator(Modifier.fillMaxWidth())
-                active == null -> slots.SaveableStateProvider("sides/${chat.id}") {
-                    SideList(threads.orEmpty(), manager) { id, focusEditor ->
-                        openedFromList = true
-                        onSelect(id, focusEditor)
+        BackHandler(enabled = !covered) {
+            if (active != null && openedFromList) onSelect(null, false) else onClose()
+        }
+        Column(Modifier.fillMaxSize().navigationBarsPadding().imePadding()) {
+            CutoutTopBar(
+                title = if (active == null) "Side chats" else "Side chat",
+                gutter = 16.dp,
+                leadingIcon = if (companion) null else if (active != null && openedFromList) LayerIcons.Back else LayerIcons.Back,
+                leadingDescription = if (active != null && openedFromList) "All side chats" else "Back",
+                onLeadingClick = if (companion) null else ({
+                    if (active != null && openedFromList) onSelect(null, false) else onClose()
+                }),
+                trailing = {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (active != null) {
+                            if (companion) LayerIconButton(LayerIcons.Back, "All side chats", { onSelect(null, false) })
+                            TextButton({ onSelect(manager.freshFrom(active.sideId), true) }) { Text("New") }
+                            SideMenu(active, manager, { onSelect(null, false) }, (routineModel?.takeUnless { chat.model.onPhone } ?: chat.model).label, onScreen)
+                        } else if (onScreen != null) TextButton(onScreen) { Text("Screen") }
+                        if (companion) LayerIconButton(LayerIcons.Close, "Close side chats", onClose)
                     }
-                }
-                else -> slots.SaveableStateProvider("side/${chat.id}/${active.sideId}") {
-                    SideDialogue(host, drafts, chat, manager, active, focus, onClose, onReveal)
+                },
+            )
+            HorizontalDivider()
+            Box(Modifier.weight(1f).padding(horizontal = 12.dp)) {
+                when {
+                    threads == null -> LinearProgressIndicator(Modifier.fillMaxWidth())
+                    active == null -> slots.SaveableStateProvider("sides/${chat.id}") {
+                        SideList(threads.orEmpty(), manager) { id, focusEditor ->
+                            openedFromList = true
+                            onSelect(id, focusEditor)
+                        }
+                    }
+                    else -> slots.SaveableStateProvider("side/${chat.id}/${active.sideId}") {
+                        SideDialogue(host, drafts, chat, manager, active, focus, onClose, onReveal)
+                    }
                 }
             }
         }
     }
-    if (pane != null) Surface(pane, content = body)
-    else ModalBottomSheet(onDismissRequest = onClose, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
-        Box(Modifier.fillMaxHeight(.94f)) { body() }
-    }
+    Surface(pane ?: Modifier.fillMaxSize(), content = body)
 }
 
 @Composable

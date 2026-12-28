@@ -31,7 +31,6 @@ import androidx.compose.ui.unit.dp
 import dev.mandel.layer.design.LayerIconButton
 import dev.mandel.layer.design.TouchMin
 import dev.mandel.layer.design.LayerIcons
-import dev.mandel.layer.design.LayerTopBar
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.StateFlow
@@ -97,7 +96,7 @@ internal fun BoardPane(
         val expanded = disclosure ?: (maxHeight >= 420.dp)
         val narrow = maxWidth < 300.dp
         Column(Modifier.fillMaxSize()) {
-            LayerTopBar(title, gutter, subtitle = "${members.size} ${if (members.size == 1) "agent" else "agents"} · ${usage.cost}",
+            CutoutTopBar(title, gutter, subtitle = "${members.size} ${if (members.size == 1) "agent" else "agents"} · ${usage.cost}",
                 leadingIcon = standalone?.let { LayerIcons.Back }, leadingDescription = "Back", onLeadingClick = standalone?.back,
                 trailing = {
                     Row(verticalAlignment = Alignment.CenterVertically) {

@@ -40,6 +40,9 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.core.content.IntentCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.lifecycleScope
 import androidx.window.layout.FoldingFeature
 import androidx.window.layout.WindowInfoTracker
@@ -186,18 +189,38 @@ class MainActivity : HelmActivity() {
             }
         }
         setContent {
+            val fullScreen by agent.fullScreen.collectAsState()
+            androidx.compose.runtime.LaunchedEffect(fullScreen) { applySystemBars(fullScreen) }
             LayerTheme {
-                Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.surface) {
-                    HelmUi(host, boardDrafts, posture, workspace, ::navigate, scheduled) { scheduled = it }
+                androidx.compose.runtime.CompositionLocalProvider(LocalFullScreen provides fullScreen) {
+                    Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.surface) {
+                        HelmUi(host, boardDrafts, posture, workspace, ::navigate, scheduled) { scheduled = it }
+                    }
                 }
             }
         }
+    }
+
+    private fun applySystemBars(fullScreen: Boolean) {
+        val controller = WindowCompat.getInsetsController(window, window.decorView)
+        if (fullScreen) {
+            controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            controller.hide(WindowInsetsCompat.Type.statusBars())
+        } else {
+            controller.show(WindowInsetsCompat.Type.statusBars())
+        }
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) applySystemBars(agent.fullScreen.value)
     }
 
     // This activity handles uiMode itself, so the system icons need their contrast updated too.
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         enableEdgeToEdge()
+        applySystemBars(agent.fullScreen.value)
     }
 
     private lateinit var session: LayerSession

@@ -153,14 +153,24 @@ private fun Shot.read(window: Size?): Read? = runCatching {
 fun Viewer(viewing: Viewing, onClosed: () -> Unit) {
     val clock = rememberClock()
     val keyboard = LocalSoftwareKeyboardController.current
-    val open = remember { Animatable(0f) }
+    val initialAt = remember(viewing) { viewing.shots.getOrNull(viewing.first)?.at?.invoke() ?: Rect.Zero }
+    val animated = initialAt != Rect.Zero
+    val open = remember { Animatable(if (animated) 0f else 1f) }
     val scope = rememberCoroutineScope()
     val pages = rememberPagerState(viewing.first) { viewing.shots.size }
     fun close() {
         clock(true)
-        scope.launch { open.animateTo(0f, tween(220, easing = FastOutSlowInEasing)); onClosed() }
+        val targetAt = viewing.shots.getOrNull(pages.currentPage)?.at?.invoke() ?: Rect.Zero
+        if (targetAt == Rect.Zero) {
+            onClosed()
+        } else {
+            scope.launch { open.animateTo(0f, tween(220, easing = FastOutSlowInEasing)); onClosed() }
+        }
     }
-    LaunchedEffect(Unit) { keyboard?.hide(); open.animateTo(1f, tween(260, easing = FastOutSlowInEasing)) }
+    LaunchedEffect(Unit) {
+        keyboard?.hide()
+        if (animated) open.animateTo(1f, tween(260, easing = FastOutSlowInEasing))
+    }
     BackHandler { close() }
 
     BoxWithConstraints(Modifier.fillMaxSize().drawBehind { drawRect(Color.Black, alpha = open.value) }) {
