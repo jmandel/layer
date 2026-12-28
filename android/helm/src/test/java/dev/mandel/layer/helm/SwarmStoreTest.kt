@@ -37,7 +37,7 @@ class SwarmStoreTest {
         }
         val before = db.read("root")!!
         assertNull(before.agent)
-        assertEquals(6, db.db { version })
+        assertEquals(7, db.db { version })
         val after = before.copy(pinnedAt = 3, archivedAt = 6)
         db.write(before, after)
         assertEquals(after.head, db.heads().single())
@@ -49,6 +49,83 @@ class SwarmStoreTest {
             assertEquals(1L, it.count("select count(*) from chats"))
             assertEquals(child, it.chat("child", true))
         }
+    }
+
+    @Test fun migrateSixLeavesHistoricalPostsReported() {
+        SQLiteDatabase.openOrCreateDatabase(file, null).use { old ->
+            ChatDb.TABLES.forEach(old::execSQL)
+            old.execSQL("""create table agent_messages(root_id text not null, seq integer not null,
+                sender_id text not null, channel text not null, recipient_id text, body text not null,
+                created_at integer not null, primary key(root_id,seq))""")
+            old.execSQL("""insert into agent_messages(root_id,seq,sender_id,channel,body,created_at)
+                values('root',1,'child','board','historical',0)""")
+            old.version = 6
+        }
+        db.db {
+            assertEquals(7, version)
+            assertEquals(0L, count("select root_unreported from agent_messages"))
+            assertEquals(1L, count("select count(*) from sqlite_master where name='unreported_board'"))
+        }
+        assertEquals("historical", swarm.readBoard("root").single().body)
+    }
+
+    private fun board() {
+        db.write(null, root)
+        swarm.register(child.copy(agent = child.agent!!.copy(kind = AgentKind.SWARM)), root.title, "go")
+    }
+
+    @Test fun routingAndExactPageAcknowledgement() {
+        board()
+        swarm.postBoard("root", "root", "assignment")
+        swarm.postBoard("root", "owner", "@reader follow up")
+        swarm.postMessage("root", "child", "direct", "root", "private")
+        for (mention in listOf("@all", "@parent", "@coordinator")) swarm.postBoard("root", "child", mention)
+        val seqs = List(3) { swarm.postBoard("root", "child", "finding $it").seq }
+        swarm.observeBoard("root")
+        swarm.readBoard("root")
+        swarm.boardMessages("root")
+        fun pending() = db.db { all("select seq from agent_messages where root_unreported=1 order by seq") { getInt(0) } }
+        assertEquals(seqs, pending())
+        assertTrue(swarm.boardMessages("root", seqs.first() - 1, 1, coordinator = true).getBoolean("hasMore"))
+        assertEquals(seqs.drop(1), pending())
+        swarm.boardMessages("root", seqs = listOf(seqs.last()), coordinator = true)
+        assertEquals(listOf(seqs[1]), pending())
+        swarm.boardMessages("root", coordinator = true)
+        assertNull(swarm.idleNotice("root"))
+    }
+
+    @Test fun idleNoticeIsBoundedTransactionalAndGenerationScoped() {
+        board()
+        repeat(15) { swarm.postBoard("root", "child", "private body $it") }
+        val notice = swarm.idleNotice("root")!!
+        assertTrue("nextSeq" in notice.text && "private body" !in notice.text)
+        val next = root.with(Entry(parent = root.leaf, kind = Entry.Kind.MESSAGE, text = notice.text))
+        assertTrue(runCatching { db.write(root, next, listOf(notice.acknowledge, { error("rollback") })) }.isFailure)
+        assertEquals(notice.text, swarm.idleNotice("root")!!.text)
+        val later = swarm.postBoard("root", "child", "later").seq
+        db.write(root, next, listOf(notice.acknowledge))
+        assertTrue("seqs:[$later]" in swarm.idleNotice("root")!!.text)
+        swarm.bumpGeneration("root")
+        assertTrue(swarm.unreportedRoots().isEmpty())
+        assertEquals(0L, db.db { count("select count(*) from agent_messages where root_unreported=1") })
+    }
+
+    @Test fun onlyUnacknowledgedFindingsSurviveReopenAndDeletionClearsThem() {
+        val original = ChatDb(file, dir)
+        try {
+            original.write(null, root)
+            val before = SwarmStore(original)
+            before.register(child.copy(agent = child.agent!!.copy(kind = AgentKind.SWARM)), root.title, "go")
+            before.postBoard("root", "child", "reported")
+            val notice = before.idleNotice("root")!!
+            original.write(root, root.with(Entry(parent = root.leaf, kind = Entry.Kind.MESSAGE, text = notice.text)),
+                listOf(notice.acknowledge))
+            before.postBoard("root", "child", "outstanding")
+        } finally { original.close() }
+        assertTrue("seqs:[3]" in swarm.idleNotice("root")!!.text)
+        db.delete("root")
+        assertTrue(swarm.unreportedRoots().isEmpty())
+        assertEquals(0L, db.db { count("select count(*) from agent_messages") })
     }
 
     @Test fun hiddenAndCascaded() {

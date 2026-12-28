@@ -154,6 +154,53 @@ class AgentRuntimeTest : World {
         assertTrue(asks.isEmpty())
     }
 
+    private fun parkedFinding() {
+        val link = AgentLink(root, root, "reader", AgentKind.SWARM, "review")
+        store.swarm.register(Chat("child", "reader", agent = link), "Coordinator", "review")
+        agents.drain("child")
+        val seq = agents.postBoard("child", "finding").seq
+        agents.waitBoard("child", seq)
+    }
+
+    @Test fun recoveryWakesForParkedFindingsOnce() = runBlocking {
+        parkedFinding()
+        repeat(2) {
+            worker.recover()
+            worker.join(root)
+        }
+        assertEquals(listOf(root), asks.toList())
+        assertTrue(store.swarm.unreportedRoots().isEmpty())
+    }
+
+    @Test fun killingLastDirectChildRechecksIdleAndExcludesKilledSenders() = runBlocking {
+        parkedFinding()
+        val id = agents.spawnDirect(root, DirectSpec("other", "go")).chatId
+        withTimeout(5000) { requested.await() }
+        synchronized(worker.lock) { agents.maybeWakeQuiescent(root) }
+        assertFalse(worker.working(root))
+        agents.stop(root, "other")
+        worker.join(id)
+        worker.join(root)
+        assertEquals(1, asks.count { it == root })
+        agents.postBoard("child", "obsolete")
+        agents.stop(root, "reader")
+        worker.recover()
+        assertNull(store.swarm.idleNotice(root))
+        assertEquals(1, asks.count { it == root })
+    }
+
+    @Test fun stopAllCancelsDeferredIdleNoticeAndRecovery() = runBlocking {
+        worker.start(root) { awaitCancellation() }
+        parkedFinding()
+        synchronized(worker.lock) { agents.maybeWakeQuiescent(root) }
+        agents.stopAll(root)
+        worker.join(root)
+        worker.recover()
+        assertFalse(worker.working(root))
+        assertTrue(store.swarm.unreportedRoots().isEmpty())
+        assertTrue(asks.isEmpty())
+    }
+
     @Test fun childPolicyIsAllowlisted() {
         val parent = Chat(root, "Coordinator")
         val off = AgentPolicy.disabled(parent, ChildTools())
@@ -266,6 +313,14 @@ class AgentRuntimeTest : World {
             assertEquals("agentSpawn agentSend agentList agentInspect agentStop agentStopAll", out)
             assertTrue(ops.first().second.getBoolean("fork"))
             assertFalse(ops.first().second.directSpec(null).tools.web)
+            assertEquals("4", js.run("""
+                let rejected = 0;
+                for (const args of [["a"], ["a","hi",1], [1,"hi"], ["a",null]]) {
+                  try { agents.send(...args) } catch (e) { if (e instanceof TypeError) rejected++ }
+                }
+                print(rejected)
+            """, 5000) {})
+            assertEquals(6, ops.size)
             val guides = js.run("""print(guide("web",{section:"Public HTTP"}),guideInfo("web").op)""", 20000) {}
             assertEquals("""{"op":"guide"} guideInfo""", guides)
             assertEquals("Public HTTP", ops[6].second.getString("section"))

@@ -48,6 +48,49 @@ class ModelCallsTest {
         assertEquals(Target.TierTarget(Tier.SMART_CLOUD), sent.last().target)
     }
 
+    @Test fun defaultsDependOnResolvedRoute() = runBlocking {
+        val sent = mutableListOf<InferenceRequest>()
+        val calls = calls { sent += it; flowOf(done) }
+        for (system in listOf(null, "brief")) {
+            for ((selector, tokens) in listOf("auto" to 4096, "one" to 4096, "local" to 2048)) {
+                assertTrue(calls.ask(ctx, ModelRequest(selector, "hello", system)).ok)
+                assertEquals(tokens, sent.last().maxOutputTokens)
+            }
+        }
+    }
+
+    @Test fun batchDefaultsAndPerItemOverridesRespectRouteCaps() = runBlocking {
+        val sent = mutableMapOf<String, Int>()
+        val calls = calls { sent[it.body()] = it.maxOutputTokens; flowOf(done) }
+        calls.call(ctx, "llmAskAll", JSONObject("""{"maxTokens":20000,"requests":[
+            {"model":"one","prompt":"cloud"},{"model":"local","prompt":"phone"},
+            {"model":"auto","prompt":"short","maxTokens":50}]}"""))
+        assertEquals(mapOf("cloud" to 16000, "phone" to 4096, "short" to 50), sent)
+    }
+
+    @Test fun blankLengthFailsAndChargesUsageWhilePartialAndEmptyStopSucceed() = runBlocking {
+        val length = done.copy(finishReason = FinishReason.LENGTH)
+        val records = mutableListOf<DirectModelCall>()
+        val context = ModelCalls.Context { records.add(it) }
+        val req = ModelRequest("one", "test")
+        for (stream in listOf(flowOf(length), flowOf(InferenceEvent.Delta(" \n"), length),
+            flowOf(InferenceEvent.Thinking("private"), length))) {
+            val result = calls { stream }.ask(context, req)
+            assertFalse(result.ok)
+            assertEquals(usage, result.usage)
+            assertEquals("length", result.finishReason)
+            assertTrue("maxTokens" in result.error!!)
+            assertEquals(setOf("ok", "model", "error"), result.json().keys().asSequence().toSet())
+            val call = records.last()
+            assertEquals(5L, call.charge(Chat("id", "title")).spent)
+            assertEquals("length", call.trace("id", "turn").finishReason)
+            assertEquals("error", call.trace("id", "turn").outcome)
+        }
+        val partial = calls { flowOf(InferenceEvent.Delta("part"), length) }.ask(ctx, req)
+        assertEquals(ModelResult(true, "api/one", "Cloud", "part", "length", usage), partial)
+        assertEquals(ModelResult(true, "api/one", "Cloud", "", "stop", usage), calls { flowOf(done) }.ask(ctx, req))
+    }
+
     @Test fun parallelResultsStayOrderedAndFailuresStayIsolated() = runBlocking {
         val gate = CompletableDeferred<Unit>()
         val calls = calls { request ->
@@ -149,7 +192,10 @@ class ModelCallsTest {
     }
 
     @Test fun preludeRoundTrip() = runBlocking {
-        val calls = calls { flowOf(InferenceEvent.Delta(it.body() + it.maxOutputTokens), done) }
+        val calls = calls {
+            if (it.body() == "blank") flowOf(done.copy(finishReason = FinishReason.LENGTH))
+            else flowOf(InferenceEvent.Delta(it.body() + it.maxOutputTokens), done)
+        }
         val js = JsSession({ File("src/main/assets/prelude.js").readText() }) { op, args ->
             calls.call(ctx, op, args)
         }
@@ -166,8 +212,11 @@ class ModelCallsTest {
                     try { f() } catch (_) { n++ }
                 }
                 print(n);
+                try { llm.ask("one","blank") } catch (e) { print(String(e).includes("maxTokens")) }
+                const pair = llm.askAll([{model:"one",prompt:"blank"},{model:"one",prompt:"ok"}]);
+                print(pair[0].ok, pair[1].text);
             """.trimIndent(), 5000) {}
-            assertEquals("true api/one Cloud hi3 stop 5\na2 false bad true c4\n5", result)
+            assertEquals("true api/one Cloud hi3 stop 5\na2 false bad true c4\n5\ntrue\nfalse ok4096", result)
         } finally { js.close() }
     }
 }

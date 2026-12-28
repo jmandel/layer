@@ -32,7 +32,11 @@ internal class LiveWatchRuntime(
                 val host = publicHost(url)
                 authorize(Tools.Group.WEB, host)
                 web = true
-                fetch(url)
+                try {
+                    fetch(url)
+                } catch (e: java.io.IOException) {
+                    throw httpFailure(e)
+                }
             } else {
                 require(!web) { "Private observations cannot be combined with http in this watch" }
                 privateData = true

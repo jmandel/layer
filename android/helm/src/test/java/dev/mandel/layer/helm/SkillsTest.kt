@@ -98,6 +98,15 @@ class SkillsTest {
                 val tools = if (local) Tools.localOffered(off, child = access) else Tools.offered(off, child = access)
                 assertEquals("js", tools.single().name)
                 val doc = tools.single().description
+                val idiom = "print(board.read({since:0}))"
+                assertEquals(case, !direct, idiom in doc)
+                if (!direct) {
+                    val guide = skills.childGuide(access, "subagents", false)
+                    for (text in listOf(idiom, "Never invent peer replies", "board.post(text)")) {
+                        assertTrue(case, text in guide && text in doc)
+                    }
+                    assertTrue(case, "one summary" in guide)
+                }
                 for (js in expected.values) assertTrue("$case $js", (if (js == "scratch") "scratch." else "$js(") in doc)
                 for (js in listOf("http", "linux", "agents.send", "board.post", "board.read", "board.wait",
                     "ui.open", "agents.spawn", "learn", "sleep")) assertEquals("$case $js", js in expected.values, "$js(" in doc)

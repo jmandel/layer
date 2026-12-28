@@ -107,6 +107,79 @@ class WorkerTest {
         }
     }
 
+    @Test fun identicalScreenRetriesAndSuccessfulFalseResetsFailures() = test {
+        val h = Helm()
+        val d = Device(h)
+        d.arm()
+        val result = CompletableDeferred<LiveWake>()
+        h.model = { result.complete(requireNotNull(h.worker.liveWake(C))); says("done") }
+        val attempts = AtomicInteger()
+        d.predicate = {
+            when (attempts.incrementAndGet()) {
+                3 -> { d.text = "next"; d.manager.dirty(7, d.view.token); null }
+                6 -> "true"
+                else -> throw TransientWatchFailure("Probe busy")
+            }
+        }
+        d.text = "changed"
+        d.manager.dirty(7, d.view.token)
+        assertEquals("match", withTimeout(12000) { result.await() }.reason)
+        h.over()
+        assertEquals(6, attempts.get())
+        assertEquals(3, h.asked.size)
+    }
+
+    @Test fun terminalErrorsWakeOnceAndDeadlineDiscardsDetails() = test {
+        for (mode in listOf("transport", "predicate", "late")) {
+            val h = Helm()
+            val d = Device(h)
+            d.arm()
+            val result = CompletableDeferred<LiveWake>()
+            h.model = { result.complete(requireNotNull(h.worker.liveWake(C))); says("done") }
+            d.predicate = {
+                if (mode == "transport") throw TransientWatchFailure("Probe busy")
+                if (mode == "late") d.clock = d.view.deadline
+                error("Probe busy")
+            }
+            d.manager.checkNow(d.view.token)
+            val event = withTimeout(8000) { result.await() }
+            h.over()
+            if (mode == "late") {
+                assertEquals("timeout", event.reason)
+                assertNull(event.observation)
+            } else {
+                assertEquals("error", event.reason)
+                assertEquals("manual", event.source)
+                val message = event.json().getJSONObject("observation").getString("error")
+                assertEquals(mode == "transport", "3 consecutive failures" in message)
+            }
+            assertEquals(if (mode == "transport") 4 else 2, d.probes.get())
+            assertEquals(3, h.asked.size)
+            assertTrue(d.manager.notices.value.isEmpty())
+        }
+    }
+
+    @Test fun takeoverAndStopCancelRetries() = test {
+        for (takeover in listOf(true, false)) {
+            val h = Helm()
+            val d = Device(h)
+            d.arm()
+            val failed = CompletableDeferred<Unit>()
+            d.predicate = { failed.complete(Unit); throw TransientWatchFailure("Probe busy") }
+            val token = d.view.token
+            d.manager.checkNow(token)
+            withTimeout(5000) {
+                failed.await()
+                d.manager.watches.first { it[C]?.checking == false }
+            }
+            if (takeover) d.manager.taken(7, token) else d.manager.stop(C)
+            withTimeout(5000) { d.released.await() }
+            delay(1100)
+            assertEquals(2, d.probes.get())
+            assertEquals(2, h.asked.size)
+        }
+    }
+
     @Test fun watchTimeoutWinsLateCheckAndDirtyDuringCheckOnlySchedulesOneFollowup() = test {
         val h = Helm()
         val d = Device(h)
@@ -256,8 +329,70 @@ class WorkerTest {
         withTimeout(5000) { checked.await() }
         assertEquals(2, manager.watches.value.getValue(C).checks)
         assertEquals(setOf("example.org"), manager.watches.value.getValue(C).resources)
+        val result = CompletableDeferred<LiveWake>()
+        h.model = { result.complete(requireNotNull(h.worker.liveWake(C))); says("done") }
         manager.disabled(C, Tools.Group.WEB)
+        val event = withTimeout(5000) { result.await() }
+        assertEquals("error", event.reason)
+        assertTrue("revoked" in event.json().getJSONObject("observation").getString("error"))
         assertTrue(manager.watches.value.isEmpty())
+        h.over()
+    }
+
+    @Test fun notificationRetriesKeepOrderAndAccessLossOrOverflowWakeWithoutEvidence() = test {
+        for (mode in listOf("retry", "revoke", "overflow")) {
+            val h = Helm()
+            val d = Device(h)
+            lateinit var send: (JSONObject?) -> Unit
+            val source = object : LiveNotifications {
+                override fun resolve(name: String) = name
+                override fun subscribeLive(token: String, filter: NotificationFilter, expires: Long, deliver: (JSONObject?) -> Unit) {
+                    send = deliver
+                }
+                override fun unsubscribeLive(token: String) {}
+                override suspend fun recent(args: JSONObject) = error("Unexpected RECENT")
+            }
+            val events = mutableListOf<String>()
+            val entered = CompletableDeferred<Unit>()
+            val manager = LiveWatchManager(d.context, h.scope, h.worker, h.store, { true }, { false }, { true },
+                notifications = { source }) { request, _ ->
+                val note = request.getJSONObject("event").optJSONObject("notification")
+                if (note != null) {
+                    events += note.getString("text")
+                    entered.complete(Unit)
+                    if (mode != "retry") awaitCancellation()
+                    if (events.size == 1) throw TransientWatchFailure("Probe busy")
+                }
+                JSONObject().put("triggered", events.size == 3).put("value", "true").put("state", "{}")
+            }
+            h.leaving = { manager.leave(h.store.run(C)!!) }
+            h.tool = {
+                val on = JSONObject("""{"notification":{"app":"org.example.shop"}}""")
+                manager.start(C, null, d.options.put("on", on)).also { manager.finishProgram(C, true) }
+            }
+            h.say("wait")
+            h.over()
+            val result = CompletableDeferred<LiveWake>()
+            h.model = { result.complete(requireNotNull(h.worker.liveWake(C))); says("done") }
+            send(JSONObject().put("text", "private"))
+            withTimeout(5000) { entered.await() }
+            when (mode) {
+                "revoke" -> send(null)
+                "overflow" -> repeat(65) { send(JSONObject().put("text", "extra")) }
+                else -> send(JSONObject().put("text", "later"))
+            }
+            val event = withTimeout(6000) { result.await() }
+            assertEquals("notification", event.source)
+            if (mode == "retry") {
+                assertEquals("match", event.reason)
+                assertEquals(listOf("private", "private", "later"), events)
+            } else {
+                assertEquals("error", event.reason)
+                assertFalse("private" in event.context())
+            }
+            h.over()
+            assertEquals(3, h.asked.size)
+        }
     }
 
     @Test fun liveNotificationInstalledBeforeBaselineWithAndWithoutScreen() = test {
@@ -396,11 +531,46 @@ class WorkerTest {
             d.manager.lost(android.os.Binder())
             d.manager.taken(7, "stale")
             assertEquals(token, d.view.token)
+            val result = CompletableDeferred<Pair<LiveWake?, Int?>>()
+            h.model = { result.complete(h.worker.liveWake(C) to h.store.run(C)?.screen); says("done") }
             if (taken) d.manager.taken(7, token) else d.manager.lost(d.binder)
             withTimeout(5000) { d.released.await() }
+            if (!taken) {
+                val (event, screen) = withTimeout(5000) { result.await() }
+                assertEquals("unavailable", event?.reason)
+                assertTrue(event?.expired == true)
+                assertNull(screen)
+            }
+            h.over()
             assertTrue(d.manager.watches.value.isEmpty())
-            assertEquals(2, h.asked.size)
+            assertEquals(if (taken) 2 else 3, h.asked.size)
         }
+    }
+
+    @Test fun lossWhileReadyDetachesTheCurrentRunAndKeepsTheOriginalMatch() = test {
+        val h = Helm()
+        val d = Device(h)
+        d.arm()
+        val token = d.view.token
+        val release = CompletableDeferred<Unit>()
+        val delivered = CompletableDeferred<Pair<LiveWake?, Int?>>()
+        h.model = { delivered.complete(h.worker.liveWake(C) to h.store.run(C)?.screen); says("done") }
+        h.worker.start(C) { release.await() }
+        assertEquals(7, h.store.run(C)?.screen)
+        d.text = "Complete"
+        d.manager.checkNow(token)
+        withTimeout(5000) { d.manager.watches.first { it[C]?.state == WatchState.Ready } }
+        d.manager.lost(d.binder)
+        assertNull(h.store.run(C)?.sessionId)
+        assertNull(h.store.run(C)?.screen)
+        assertNull(d.manager.preview(token))
+        release.complete(Unit)
+        val (event, screen) = withTimeout(5000) { delivered.await() }
+        assertEquals("match", event?.reason)
+        assertTrue(event?.expired == true)
+        assertNull(screen)
+        h.over()
+        assertEquals(3, h.asked.size)
     }
 
     @Test fun watchRecoveryNotifiesOnlyOnce() = test {
@@ -529,6 +699,33 @@ class WorkerTest {
         h.over()
         assertEquals(3, h.asked.size)
         assertEquals(2, h.told.size)
+    }
+
+    @Test fun unansweredQuestionDefersIdleSummaryAlongsideLiveWake() = test {
+        val h = Helm()
+        val contexts = mutableListOf<LiveWake?>()
+        h.model = {
+            contexts += h.worker.liveWake(C)
+            if (it == 1) questions(Questions.NAME) else says("ok")
+        }
+        h.say("ask")
+        h.over()
+        val q = h.chat.pendingQuestions()!!
+        val link = AgentLink(C, C, "reader", AgentKind.SWARM, "go")
+        h.store.swarm.register(Chat("reader", "reader", agent = link), "group", "go")
+        h.worker.agents.drain("reader")
+        h.worker.agents.postBoard("reader", "finding")
+        h.worker.agents.waitBoard("reader", 2)
+        synchronized(h.worker.lock) { h.worker.agents.maybeWakeQuiescent(C) }
+        val wake = h.event()
+        assertTrue(h.worker.wake(wake))
+        assertFalse(h.worker.working(C))
+        assertEquals(q, h.chat.pendingQuestions())
+        assertTrue(h.worker.answerQuestions(C, h.chat.leaf!!, q.id, listOf(Selection(setOf(1)))))
+        h.over()
+        assertEquals(listOf(null, null, wake), contexts)
+        assertTrue("seqs:[2]" in h.chat.path.single { it.kind == Entry.Kind.MESSAGE }.text)
+        assertTrue(h.store.swarm.unreportedRoots().isEmpty())
     }
 
     @Test fun armWatchAllowsFinalReplyAndKeepsWatchIntact() = test {

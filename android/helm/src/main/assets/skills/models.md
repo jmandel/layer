@@ -21,6 +21,8 @@ for (const r of llm.askAll(requests)) print(r.ok ? r.text : r.error);
 
 Options are `system`, `maxTokens` and `timeoutMs` (90s default, up to 300s within the program budget). Each item can override batch options. Success returns `{ok, model, label, text, finishReason, usage}`.
 
+`maxTokens` defaults to 4,096 cloud or 2,048 on-device, capped at 16,000 and 4,096 respectively. Reasoning can consume this budget before answer text appears. If the limit is reached with no answer, increase `maxTokens` or reduce reasoning. A nonempty result with `finishReason:"length"` may be incomplete.
+
 ## Choosing a model
 
 - **Auto** follows the owner's configured default cloud model in Layer.

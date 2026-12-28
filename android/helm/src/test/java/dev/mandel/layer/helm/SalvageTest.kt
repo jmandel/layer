@@ -419,7 +419,7 @@ class SalvageTest {
                 val files = chats.flatMap { it.uses }.toSet().map { u -> File(root, if (u.startsWith("att-")) "chats2/$u" else "chats2/$u.full.webp").apply { parentFile!!.mkdirs(); writeText("x"); setLastModified(1) } }
                 fun look(h: Helm) = h.listed.sorted().associateWith { id -> h.store.chat(id) }
                 var helm = Helm(root)
-                look(helm)
+                look(helm); helm.db.on {}
                 val now = look(helm); helm.db.on {}
                 // With an odd row its chat isn't read, so damage in the rest of it isn't met yet.
                 fun rows() = if (odd && kept(root) == 0) readable(File(copy(root, folder()), "helm.db"), ns, ids) else rows(File(root, "helm.db"))

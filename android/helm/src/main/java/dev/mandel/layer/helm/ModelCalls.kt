@@ -139,9 +139,15 @@ internal class ModelCalls(
                             it is InferenceEvent.Cancelled || it is InferenceEvent.ToolCall
                     }
                     when (terminal) {
-                        is InferenceEvent.Completed -> when (terminal.finishReason) {
-                            FinishReason.TOOL_CALLS -> failure("Unexpected tool call", terminal.usage)
-                            FinishReason.ERROR, FinishReason.CANCELLED -> failure(terminal.finishReason.wire, terminal.usage, terminal.finishReason)
+                        is InferenceEvent.Completed -> when {
+                            terminal.finishReason == FinishReason.LENGTH && text.isBlank() -> failure(
+                                "Output token limit reached before any answer text was produced. " +
+                                    "Reasoning may have used the budget. Increase maxTokens or reduce reasoning.",
+                                terminal.usage, terminal.finishReason,
+                            )
+                            terminal.finishReason == FinishReason.TOOL_CALLS -> failure("Unexpected tool call", terminal.usage)
+                            terminal.finishReason == FinishReason.ERROR || terminal.finishReason == FinishReason.CANCELLED ->
+                                failure(terminal.finishReason.wire, terminal.usage, terminal.finishReason)
                             else -> ModelResult(true, model.selector(), model.label, text.toString(),
                                 terminal.finishReason.wire, terminal.usage)
                         }
@@ -167,11 +173,13 @@ internal class ModelCalls(
         val body = req.system?.let {
             Conversation(it, listOf(ChatMessage.User(req.prompt)), emptyList()).encode()
         } ?: req.prompt
+        val defaultTokens = if (model.onPhone) 2_048 else 4_096
+        val maxTokens = if (model.onPhone) 4_096 else 16_000
         return InferenceRequest(
             target = targetFor(model),
             parts = listOf(textPart(body.toByteArray())),
             privacy = privacyFor(model),
-            maxOutputTokens = (req.maxTokens ?: 512).coerceIn(1, if (model.onPhone) 4096 else 16_000),
+            maxOutputTokens = (req.maxTokens ?: defaultTokens).coerceIn(1, maxTokens),
             conversation = req.system != null,
         )
     }

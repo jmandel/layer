@@ -146,10 +146,11 @@ internal class SwarmStore(private val db: ChatDb, private val store: Store? = nu
     }
 
     private fun SQLiteDatabase.post(root: String, sender: String, channel: String, target: String?,
-                                    body: String, recipients: Set<String>): Posted {
+                                    body: String, recipients: Set<String>, unreported: Boolean = false): Posted {
         val seq = lastSeq(root) + 1
         val now = System.currentTimeMillis()
-        execSQL("insert into agent_messages values(?,?,?,?,?,?,?)", arrayOf<Any?>(root, seq, sender, channel, target, body.sound(), now))
+        execSQL("""insert into agent_messages(root_id,seq,sender_id,channel,recipient_id,body,created_at,root_unreported)
+            values(?,?,?,?,?,?,?,?)""", arrayOf<Any?>(root, seq, sender, channel, target, body.sound(), now, if (unreported) 1 else 0))
         for (id in recipients) execSQL("insert into agent_deliveries values(?,?,?,null)", arrayOf<Any?>(root, seq, id))
         execSQL("update agent_groups set updated_at=? where root_id=?", arrayOf<Any?>(now, root))
         return Posted(seq, recipients)
@@ -182,15 +183,52 @@ internal class SwarmStore(private val db: ChatDb, private val store: Store? = nu
             where m.root_id=? and m.channel='board' and $filter""", rootId) { message() }
     }
 
-    fun boardMessages(rootId: String, since: Int = 0, limit: Int = 20, seqs: List<Int>? = null): JSONObject {
+    fun boardMessages(rootId: String, since: Int = 0, limit: Int = 20, seqs: List<Int>? = null,
+                      coordinator: Boolean = false): JSONObject = db.on {
         val paged = seqs.isNullOrEmpty()
         if (paged) require(limit > 0) { "Expected a positive limit" }
         val rows = readBoard(rootId, since, limit.coerceAtMost(Int.MAX_VALUE - 1) + 1, seqs)
         val page = if (paged) rows.take(limit) else rows
-        return JSONObject().put("messages", JSONArray(page.map {
+        val result = JSONObject().put("messages", JSONArray(page.map {
             JSONObject().put("seq", it.seq).put("from", it.sender).put("channel", it.channel)
                 .put("text", it.body).put("at", it.createdAt)
         })).put("nextSeq", page.lastOrNull()?.seq ?: since).put("hasMore", rows.size > page.size)
+        if (coordinator && page.isNotEmpty()) db.db {
+            execSQL("""update agent_messages set root_unreported=0 where root_id=? and root_unreported=1
+                and seq in (${page.joinToString { it.seq.toString() }})""", arrayOf(rootId))
+        }
+        result
+    }
+
+    private val outstanding = """from agent_messages m
+        join agent_members a on a.root_id=m.root_id and a.chat_id=m.sender_id
+        join agent_groups g on g.root_id=m.root_id and g.generation=a.generation
+        where m.root_unreported=1 and a.state!='killed'"""
+
+    fun hasUnreported(root: String) = db.db {
+        count("select exists(select 1 $outstanding and m.root_id=?)", root) != 0L
+    }
+
+    fun unreportedRoots() = db.db { all("select distinct m.root_id $outstanding") { getString(0) } }
+
+    data class IdleNotice(val text: String, val acknowledge: SQLiteDatabase.() -> Unit)
+
+    fun idleNotice(root: String): IdleNotice? = db.db {
+        val filter = "$outstanding and m.root_id=?"
+        val (total, first, last) = all("select count(*),min(m.seq),max(m.seq) $filter", root) {
+            Triple(getLong(0), getInt(1), getInt(2))
+        }.single()
+        if (total == 0L) return@db null
+        val instruction = if (total <= 12) {
+            val seqs = all("select m.seq $filter order by m.seq limit 12", root) { getInt(0) }
+            "Inspect with print(board.read({seqs:[${seqs.joinToString(",")}]}))"
+        } else {
+            "Posts span #$first through #$last. Start with print(board.read({since:${first - 1}})) and page using nextSeq."
+        }
+        IdleNotice("Swarm idle. Unreported worker posts: $total. $instruction") {
+            execSQL("update agent_messages set root_unreported=0 where root_id=? and root_unreported=1 and seq<=?",
+                arrayOf<Any?>(root, last))
+        }
     }
 
     private fun GroupSummary.live() = members.filter {
@@ -225,7 +263,8 @@ internal class SwarmStore(private val db: ChatDb, private val store: Store? = nu
         }
         if (sender != root && ("parent" in names || "coordinator" in names || "all" in names ||
                 (owner && live.none { it.name in names }))) recipients += root
-        return post(root, sender, "board", null, body, recipients)
+        return post(root, sender, "board", null, body, recipients,
+            unreported = sender != root && sender != "owner" && root !in recipients)
     }
 
     /** Snapshot overflow before interrupted Working members are reconciled to Stopped. */
@@ -286,8 +325,10 @@ internal class SwarmStore(private val db: ChatDb, private val store: Store? = nu
         execSQL("""update agent_members set state=?,wait_since=?,updated_at=?
             where chat_id=? and state!='killed'""",
             arrayOf<Any?>(state.name.lowercase(), 0L.takeIf { state == MemberState.Waiting }, now, chatId))
-        if (state == MemberState.Killed)
+        if (state == MemberState.Killed) {
             delete("agent_deliveries", "recipient_id=? and delivered_entry_id is null", arrayOf(chatId))
+            execSQL("update agent_messages set root_unreported=0 where sender_id=? and root_unreported=1", arrayOf(chatId))
+        }
     }
 
     fun setMemberState(rootId: String, chatId: String, state: MemberState) = change(rootId) {
@@ -303,6 +344,7 @@ internal class SwarmStore(private val db: ChatDb, private val store: Store? = nu
         val now = System.currentTimeMillis()
         execSQL("update agent_groups set generation=generation+1,updated_at=? where root_id=?", arrayOf<Any?>(now, rootId))
         execSQL("update agent_members set state='killed',wait_since=null,updated_at=? where root_id=?", arrayOf<Any?>(now, rootId))
+        execSQL("update agent_messages set root_unreported=0 where root_id=? and root_unreported=1", arrayOf(rootId))
         delete("agent_deliveries", "root_id=? and delivered_entry_id is null", arrayOf(rootId))
         summary(rootId).generation
     }

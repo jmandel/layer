@@ -79,11 +79,28 @@ internal class AgentRuntime(
 
     fun resumeQueued(rootId: String) {
         val pending = queued[rootId] ?: return
+        val group = swarm.groupSummary(rootId).value
+        pending.retainAll(group.members.filter {
+            it.generation == group.generation && it.kind == AgentKind.SWARM &&
+                (it.state == MemberState.Waiting || it.state == MemberState.Stopped)
+        }.map { it.chatId }.toSet())
         for (id in swarm.admitQueued(rootId, pending)) {
             pending.remove(id)
             worker.wake(Wake.Messages(id))
         }
         if (pending.isEmpty()) queued.remove(rootId)
+    }
+
+    private fun idle(rootId: String): Boolean {
+        if (store.chat(rootId) == null || !queued[rootId].isNullOrEmpty()) return false
+        val group = swarm.groupSummary(rootId).value
+        return group.members.none { it.generation == group.generation && it.state == MemberState.Working }
+    }
+
+    // Called under Worker.lock after admissions. A busy coordinator can read or restart
+    // workers before delivery, so only queue intent and recompute the notice in drain.
+    fun maybeWakeQuiescent(rootId: String) {
+        if (idle(rootId) && swarm.hasUnreported(rootId)) worker.wake(Wake.Messages(rootId, quiescent = true))
     }
 
     fun swarmTitle(rootId: String, title: String) = synchronized(worker.lock) {
@@ -154,7 +171,10 @@ internal class AgentRuntime(
     }
 
     fun readBoard(callerChatId: String, since: Int = 0, limit: Int = 20, seqs: List<Int>? = null) =
-        swarm.boardMessages(boardRoot(callerChatId), since, limit, seqs)
+        synchronized(worker.lock) {
+            val rootId = boardRoot(callerChatId)
+            swarm.boardMessages(rootId, since, limit, seqs, coordinator = callerChatId == rootId)
+        }
 
     fun waitBoard(callerChatId: String, since: Int = 0, mentionsOnly: Boolean = true): JSONObject = synchronized(worker.lock) {
         val caller = checkNotNull(store.chat(callerChatId)) { "Chat deleted" }
@@ -192,16 +212,24 @@ internal class AgentRuntime(
         result.seq
     }
 
-    fun drain(id: String) {
+    fun drain(id: String, quiescent: Boolean = false): Boolean {
         val messages = swarm.pendingDeliveries(id)
-        if (messages.isEmpty()) return
+        val notice = if (quiescent && idle(id)) swarm.idleNotice(id) else null
+        if (messages.isEmpty() && notice == null) return false
         val entries = messages.map {
             Entry(parent = null, kind = Entry.Kind.MESSAGE, sender = it.sender,
                 messageSeq = it.seq, channel = it.channel, text = it.body)
         }
-        store.appendMessages(id, entries, messages.zip(entries) { m, e ->
+        val acknowledgements = messages.zip(entries) { m, e ->
             swarm.markDelivered(m.rootId, listOf(m.seq), id, e.id)
-        })
+        }
+        if (notice == null) store.appendMessages(id, entries, acknowledgements)
+        else {
+            val summary = Entry(parent = null, kind = Entry.Kind.MESSAGE, sender = "Helm",
+                channel = "board", text = notice.text)
+            store.appendMessages(id, entries + summary, acknowledgements + notice.acknowledge)
+        }
+        return true
     }
 
     private fun capBody(text: String): String {
@@ -268,6 +296,7 @@ internal class AgentRuntime(
         worker.cancelWakes(id)
         worker.stop(id)
         resumeQueued(rootId)
+        maybeWakeQuiescent(rootId)
     }
 
     fun stopAll(rootId: String) = synchronized(worker.lock) {

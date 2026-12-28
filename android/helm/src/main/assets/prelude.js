@@ -31,7 +31,11 @@ const _fixtures = opts => {
 };
 const agents = Object.freeze({
   spawn: spec => JSON.parse(_op('agentSpawn', spec)),
-  send: (name, text) => JSON.parse(_op('agentSend', {name, text})),
+  send(name, text) {
+    if (arguments.length !== 2 || typeof name !== 'string' || typeof text !== 'string')
+      throw new TypeError('agents.send(name, text) takes two strings');
+    return JSON.parse(_op('agentSend', {name, text}));
+  },
   list: () => JSON.parse(_op('agentList')),
   inspect: (name, {limit} = {}) => JSON.parse(_op('agentInspect', {name, limit})),
   stop: name => JSON.parse(_op('agentStop', {name})),
@@ -46,10 +50,37 @@ const swarm = Object.freeze({
   kill: name => JSON.parse(_op('swarmKill', {name})),
   stopAll: () => JSON.parse(_op('swarmStopAll')),
 });
+const _boardOptions = (method, args) => {
+  if (!args.length) return {};
+  const options = args[0];
+  if (args.length !== 1 || !options || typeof options !== 'object' || Array.isArray(options) ||
+      ![Object.prototype, null].includes(Object.getPrototypeOf(options)))
+    throw new TypeError('board.' + method + '(options?) takes at most one plain object');
+  const integer = (n, min) => Number.isInteger(n) && n >= min && n <= 2147483647;
+  const out = {};
+  for (const key of Reflect.ownKeys(options)) {
+    const v = options[key];
+    if (key === 'since' && integer(v, 0)) out.since = v;
+    else if (method === 'read' && key === 'limit' && integer(v, 1)) out.limit = v;
+    else if (method === 'read' && key === 'seqs' && Array.isArray(v)) {
+      out.seqs = Array.from(v);
+      if (!out.seqs.every(n => integer(n, 1)))
+        throw new TypeError('board.read seqs must contain positive 32-bit integers');
+    } else if (method === 'wait' && key === 'mentionsOnly' && typeof v === 'boolean') out.mentionsOnly = v;
+    else throw new TypeError('board.' + method + ': invalid option ' + String(key) +
+      (method === 'read' ? ' (expected nonnegative integer since, positive integer limit or integer array seqs)' :
+        ' (expected nonnegative integer since or boolean mentionsOnly)'));
+  }
+  return out;
+};
 const board = Object.freeze({
-  post: text => JSON.parse(_op('boardPost', {text})),
-  read: ({since, limit, seqs} = {}) => JSON.parse(_op('boardRead', {since, limit, seqs})),
-  wait: ({since, mentionsOnly} = {}) => JSON.parse(_op('boardWait', {since, mentionsOnly})),
+  post(text) {
+    if (arguments.length !== 1 || typeof text !== 'string')
+      throw new TypeError('board.post(text) takes one string; include @parent or @name inside text');
+    return JSON.parse(_op('boardPost', {text}));
+  },
+  read() { return JSON.parse(_op('boardRead', _boardOptions('read', arguments))); },
+  wait() { return JSON.parse(_op('boardWait', _boardOptions('wait', arguments))); },
 });
 const schedule = {
   wait: (seconds, prompt, more = {}) => {

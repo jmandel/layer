@@ -12,10 +12,16 @@ import com.dokar.quickjs.QuickJs
 import com.dokar.quickjs.binding.function
 import java.io.DataInputStream
 import java.io.DataOutputStream
+import java.io.IOException
+import java.io.InterruptedIOException
 import java.net.InetAddress
+import java.net.ProtocolException
 import java.net.Proxy
+import java.net.UnknownHostException
+import java.nio.charset.CharacterCodingException
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import javax.net.ssl.SSLException
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.*
@@ -23,6 +29,21 @@ import okhttp3.Dns
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
+
+internal class TransientWatchFailure(message: String, cause: Throwable? = null) : Exception(message, cause)
+
+// Dns.lookup runs on OkHttp's dispatcher. Use its checked failure channel, then
+// translate this policy rejection before classifying ordinary network failures.
+private class PrivateAddress : UnknownHostException("HTTP requires a public address")
+
+internal fun httpFailure(e: IOException): Exception = when (e) {
+    is PrivateAddress -> IllegalArgumentException("HTTP requires a public address", e)
+    is CharacterCodingException -> IllegalArgumentException("HTTP response is not valid UTF-8", e)
+    is SSLException -> IllegalArgumentException("HTTP TLS verification failed", e)
+    is ProtocolException, is java.util.zip.ZipException -> IllegalArgumentException("Invalid HTTP response", e)
+    is InterruptedIOException -> TransientWatchFailure("HTTP request timed out", e)
+    else -> TransientWatchFailure("HTTP connection failed", e)
+}
 
 private const val WIRE = 4 * 1024 * 1024
 
@@ -188,7 +209,22 @@ internal object WatchProbe {
             !(b[0] == 203 && b[1] == 0 && b[2] == 113)
     }
 
-    internal suspend fun get(url: String): JSONObject {
+    internal suspend fun get(url: String): JSONObject = get(url, Dns.SYSTEM)
+
+    internal suspend fun get(url: String, dns: Dns): JSONObject = try {
+        request(url, dns)
+    } catch (e: IOException) {
+        throw httpFailure(e)
+    }
+
+    internal fun response(code: Int, stream: java.io.InputStream): JSONObject {
+        require(code !in 300..399) { "HTTP redirects are not allowed" }
+        val body = stream.readNBytes(65537)
+        require(body.size <= 65536) { "HTTP response exceeds 64 KiB" }
+        return JSONObject().put("status", code).put("body", body.decodeToString(throwOnInvalidSequence = true))
+    }
+
+    private suspend fun request(url: String, dns: Dns): JSONObject {
         val client =
             OkHttpClient.Builder()
                 .proxy(Proxy.NO_PROXY)
@@ -198,13 +234,17 @@ internal object WatchProbe {
                 .callTimeout(8, TimeUnit.SECONDS)
                 .dns(
                     object : Dns {
-                        override fun lookup(hostname: String) = Dns.SYSTEM.lookup(hostname).also { require(it.all(::publicAddress)) }
+                        override fun lookup(hostname: String) = dns.lookup(hostname).also {
+                            if (!it.all(::publicAddress)) throw PrivateAddress()
+                        }
                     })
                 .build()
         val request = Request.Builder().url(url).get().build()
         // OkHttp may bypass DNS for literal addresses.
         val host = request.url.host
-        if (':' in host || host.all { it.isDigit() || it == '.' }) require(publicAddress(InetAddress.getByName(host)))
+        if (':' in host || host.all { it.isDigit() || it == '.' }) require(publicAddress(InetAddress.getByName(host))) {
+            "HTTP requires a public address"
+        }
         return suspendCancellableCoroutine { continuation ->
             val call = client.newCall(request)
             continuation.invokeOnCancellation { call.cancel() }
@@ -215,12 +255,7 @@ internal object WatchProbe {
 
                 override fun onResponse(call: okhttp3.Call, response: okhttp3.Response) {
                     continuation.resumeWith(runCatching {
-                        response.use {
-                            require(it.code !in 300..399)
-                            val body = it.body!!.byteStream().readNBytes(65537)
-                            require(body.size <= 65536)
-                            JSONObject().put("status", it.code).put("body", body.decodeToString(throwOnInvalidSequence = true))
-                        }
+                        response.use { WatchProbe.response(it.code, it.body!!.byteStream()) }
                     })
                 }
             })
@@ -244,7 +279,7 @@ internal object WatchProbe {
     suspend fun submit(app: Context, request: JSONObject, observe: (suspend (JSONObject) -> Any)? = null): JSONObject {
         val owner = Any()
         try {
-            withTimeoutOrNull(8000) { slot.lock(owner) } ?: error("Probe busy")
+            withTimeoutOrNull(8000) { slot.lock(owner) } ?: throw TransientWatchFailure("Probe busy")
             return transport(app, request, observe)
         } finally {
             if (slot.holdsLock(owner)) slot.unlock(owner)
@@ -255,22 +290,39 @@ internal object WatchProbe {
         val connected = CompletableDeferred<IWatchProbe>()
         val connection =
             object : ServiceConnection {
+                @Volatile private var disconnected = false
+
+                fun ensureConnected() {
+                    if (disconnected) throw TransientWatchFailure("Probe disconnected")
+                }
+
                 override fun onServiceConnected(name: ComponentName, service: IBinder) {
                     connected.complete(IWatchProbe.Stub.asInterface(service))
                 }
 
+                // After connection, binder death closes the remote pipe ends.
                 override fun onServiceDisconnected(name: ComponentName) {
-                    connected.cancel()
+                    disconnected = true
+                    connected.completeExceptionally(TransientWatchFailure("Probe disconnected"))
                 }
+
+                override fun onBindingDied(name: ComponentName) = onServiceDisconnected(name)
+                override fun onNullBinding(name: ComponentName) = onServiceDisconnected(name)
             }
-        check(app.bindService(Intent(app, ProbeService::class.java), connection, Context.BIND_AUTO_CREATE))
+        val bound = try {
+            app.bindService(Intent(app, ProbeService::class.java), connection, Context.BIND_AUTO_CREATE)
+        } catch (e: RuntimeException) {
+            throw TransientWatchFailure("Probe binding failed", e)
+        }
+        if (!bound) throw TransientWatchFailure("Probe unavailable")
         try {
-            val service = withTimeoutOrNull(5000) { connected.await() } ?: error("Probe unavailable")
+            val service = withTimeoutOrNull(5000) { connected.await() } ?: throw TransientWatchFailure("Probe unavailable")
             val pid = service.pid()
             check(pid > 0 && pid != Process.myPid())
             val input = Pipe.createPipe()
-            val output = Pipe.createPipe()
+            var output = emptyArray<Pipe>()
             try {
+                output = Pipe.createPipe()
                 service.evaluate(input[0], output[1])
                 input[0].close()
                 output[1].close()
@@ -281,9 +333,14 @@ internal object WatchProbe {
                 fun kill() {
                     if (service.asBinder().isBinderAlive) Process.killProcess(pid)
                 }
-                suspend fun exchange(message: JSONObject) = watchdog(::kill) {
-                    writer.send(message)
-                    reader.readJson()
+                suspend fun exchange(message: JSONObject): JSONObject {
+                    connection.ensureConnected()
+                    val reply = watchdog(::kill) {
+                        writer.send(message)
+                        reader.readJson()
+                    }
+                    connection.ensureConnected()
+                    return reply
                 }
                 val answer = withTimeoutOrNull(40_000) {
                     var reply = exchange(request)
@@ -302,8 +359,14 @@ internal object WatchProbe {
                 check(!answer.has("error")) { answer.optString("error") }
                 return answer
             } finally {
-                (input + output).forEach { it.close() }
+                (input + output).forEach { runCatching { it.close() } }
             }
+        } catch (e: android.os.RemoteException) {
+            throw TransientWatchFailure("Probe disconnected", e)
+        } catch (e: CharacterCodingException) {
+            throw IllegalArgumentException("Invalid probe encoding", e)
+        } catch (e: IOException) {
+            throw TransientWatchFailure("Probe communication failed", e)
         } finally {
             app.unbindService(connection)
         }

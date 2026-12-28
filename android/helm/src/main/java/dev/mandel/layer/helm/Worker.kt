@@ -24,7 +24,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 
 internal sealed class Wake(val chatId: String) {
     class Watch(val event: LiveWake) : Wake(event.chatId)
-    class Messages(chatId: String) : Wake(chatId)
+    class Messages(chatId: String, val quiescent: Boolean = false) : Wake(chatId)
 }
 
 /** What a chat works with: a model, and the tools it calls. */
@@ -104,7 +104,7 @@ class Worker(
                 if (!ready(wake.event) || id in watches || store.open.value[id] == null) return false
                 watches[id] = wake
             }
-            is Wake.Messages -> messages[id] = wake
+            is Wake.Messages -> if (messages[id]?.quiescent != true) messages[id] = wake
         }
         deliver(id)
         true
@@ -114,8 +114,16 @@ class Worker(
         if (id in busy || id in deferred || (id !in watches && id !in messages)) return false
         val chat = store.chat(id) ?: return false
         if (chat.pendingQuestions() != null) return false
+        // Commit an idle notice under the same lock as admission. A stale hint
+        // alone must never launch a run. Ordinary messages can still ride a watch.
+        val pending = messages[id]
+        val hasMessages = if (pending?.quiescent == true) {
+            val appended = agents.drain(id, quiescent = true)
+            messages.remove(id)
+            appended
+        } else pending != null
         val event = watches.remove(id)?.event?.takeIf(ready)
-        if (event == null && id !in messages) return false
+        if (event == null && !hasMessages) return false
         launchRun(id, emptyList(), null, resumable = false, wake = event) { work(id) }
         return true
     }
@@ -123,9 +131,10 @@ class Worker(
     private fun readMessages(id: String): Boolean = synchronized(lock) {
         val run = busy.getValue(id)
         if (run.stopped || run.armed || run.scheduled != null || id in watches || id !in messages) return false
+        val pending = messages.getValue(id)
+        val appended = agents.drain(id, pending.quiescent)
         messages.remove(id)
-        agents.drain(id)
-        true
+        appended
     }
 
     private val busy = HashMap<String, Busy>()
@@ -378,6 +387,9 @@ class Worker(
         drafts.save()
         unread.recovered()
         active?.consumed()
+        synchronized(lock) {
+            store.swarm.unreportedRoots().forEach(agents::maybeWakeQuiescent)
+        }
     }
 
     /**
@@ -643,6 +655,7 @@ class Worker(
             if (b.child != null && !b.stopped && b.outcome?.kind == ResultKind.Failed) {
                 runCatching { agents.fail(id, b.outcome?.text.orEmpty()) }
             }
+            b.child?.let { agents.maybeWakeQuiescent(it.rootId) }
         }
         if (b.scheduled == null && b.child == null) ended(id)
     }

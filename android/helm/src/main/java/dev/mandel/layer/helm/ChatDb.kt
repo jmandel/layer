@@ -136,8 +136,8 @@ class ChatDb(val file: File, private val old: File) {
         val d = SQLiteDatabase.openDatabase(f, how.build())
         try {
             if (d.version == 0 && f == file && made.exists()) throw SQLiteDatabaseCorruptException("the chats are gone from it")
-            check(d.version in 0..6) { "Unsupported chat database" }
-            if (d.version == 0) d.transact { tables.forEach(::execSQL); version = 6 }
+            check(d.version in 0..7) { "Unsupported chat database" }
+            if (d.version == 0) d.transact { tables.forEach(::execSQL); version = 7 }
             if (d.version < 3) d.transact {
                 if ("shown" !in all("pragma table_info(entries)") { getString(1) }) execSQL("alter table entries add column shown text")
                 for (column in listOf("origin_routine_id text", "origin_run_id text", "promoted_at integer")) {
@@ -164,9 +164,18 @@ class ChatDb(val file: File, private val old: File) {
                     for (column in columns) if (column.substringBefore(' ') !in existing)
                         execSQL("alter table $table add column $column")
                 }
-                // Lookup.One copies the transcript schema alone.
-                if (tables !== TABLES) COORDINATION.forEach(::execSQL)
                 version = 6
+            }
+            if (d.version < 7) d.transact {
+                // Lookup.One copies the transcript schema alone. Older full databases
+                // may predate coordination entirely, in which case create it below.
+                if (tables !== TABLES) {
+                    val columns = all("pragma table_info(agent_messages)") { getString(1) }
+                    if (columns.isNotEmpty() && "root_unreported" !in columns)
+                        execSQL("alter table agent_messages add column root_unreported integer not null default 0")
+                    COORDINATION.forEach(::execSQL)
+                }
+                version = 7
             }
             d.count("select count(*) from chats")
         } catch (e: Exception) { d.close(); throw e }
@@ -500,7 +509,8 @@ class ChatDb(val file: File, private val old: File) {
                 primary key(root_id, name))""",
             """create table if not exists agent_messages(root_id text not null, seq integer not null,
                 sender_id text not null, channel text not null, recipient_id text, body text not null,
-                created_at integer not null, primary key(root_id, seq))""",
+                created_at integer not null, root_unreported integer not null default 0, primary key(root_id, seq))""",
+            "create index if not exists unreported_board on agent_messages(root_id, seq) where root_unreported = 1",
             """create table if not exists agent_deliveries(root_id text not null, seq integer not null,
                 recipient_id text not null, delivered_entry_id text, primary key(root_id, seq, recipient_id))""",
             "create index if not exists pending_messages on agent_deliveries(recipient_id, seq) where delivered_entry_id is null",

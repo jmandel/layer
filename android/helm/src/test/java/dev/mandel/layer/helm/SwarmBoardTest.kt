@@ -157,7 +157,7 @@ class SwarmBoardTest : World {
         val model = ModelChoice("New", "acc", "id")
         agents.swarmModel(root, "reader", model)
         assertEquals(model, store.chat(id)!!.model)
-        onAsk = { sender -> agents.postBoard(sender, "result") }
+        onAsk = { sender -> if (sender != root) agents.postBoard(sender, "result") }
         val feed = swarm.observeBoard(root)
         assertEquals(setOf(id), agents.postBoardAsOwner(root, "@reader continue").recipients)
         worker.join(id)
@@ -193,7 +193,9 @@ class SwarmBoardTest : World {
         assertTrue(runCatching { agents.swarmModel(root, "read-1", model) }.isFailure)
         gate.complete(Unit)
         (pair + trio).forEach { worker.join(it.chatId) }
+        worker.join(root)
         assertEquals(5, swarm.readBoard(root).count { it.body == "answer" })
+        assertTrue("seqs:[6,7,8,9,10]" in notices().single().text)
         agents.swarmModel(root, "read", model)
         pair.forEach {
             assertEquals(model, store.chat(it.chatId)!!.model)
@@ -202,6 +204,125 @@ class SwarmBoardTest : World {
         agents.swarmKill(root, "read-1")
         assertTrue(runCatching { agents.swarmModel(root, "read-1", model) }.isFailure)
         assertEquals(4, agents.swarmModel(root, "all", ModelChoice()).size)
+    }
+
+    private fun notices() = store.chat(root)!!.path.filter {
+        it.kind == Entry.Kind.MESSAGE && it.text.startsWith("Swarm idle.")
+    }
+
+    @Test fun lastWorkerWaitCoalescesBothFindingsAndRecoveryDoesNotRepeat() = runBlocking {
+        val first = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val turns = java.util.concurrent.atomic.AtomicInteger()
+        onAsk = { id ->
+            when {
+                id == root -> { turns.incrementAndGet(); Unit }
+                member(id).name == "team-1" -> {
+                    agents.postBoard(id, "first finding")
+                    first.complete(Unit)
+                }
+                else -> {
+                    first.await()
+                    agents.readBoard(id)
+                    agents.postBoard(id, "second finding")
+                    release.await()
+                    agents.waitBoard(id, group.value.lastSeq)
+                }
+            }
+        }
+        val pair = agents.swarmSpawn(root, SwarmSpec("team", "review", n = 2))
+        worker.join(pair.first().chatId)
+        assertEquals(0, turns.get())
+        assertTrue(notices().isEmpty())
+        release.complete(Unit)
+        worker.join(pair.last().chatId)
+        worker.join(root)
+        assertEquals(MemberState.Waiting, member(pair.last().chatId).state)
+        assertEquals(4, group.value.lastSeq)
+        assertTrue("seqs:[3,4]" in notices().single().text)
+        worker.recover()
+        worker.join(root)
+        assertEquals(1, turns.get())
+    }
+
+    @Test fun busyCoordinatorReadInvalidatesPendingWakeWithoutEmptyTurn() = runBlocking {
+        val release = CompletableDeferred<Unit>()
+        worker.start(root) { release.await() }
+        val id = agents.swarmSpawn(root, SwarmSpec("reader", "review")).single().chatId
+        worker.join(id)
+        assertNotNull(swarm.idleNotice(root))
+        agents.readBoard(root)
+        release.complete(Unit)
+        worker.join(root)
+        worker.join(root)
+        assertEquals(listOf(Entry.Kind.OWNER), store.chat(root)!!.path.map { it.kind })
+    }
+
+    @Test fun readingDuringAnActiveTurnDoesNotExtendItForAnEmptySummary() = runBlocking {
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        onAsk = { id ->
+            if (id == root) {
+                entered.complete(Unit)
+                release.await()
+                agents.readBoard(root)
+            }
+        }
+        worker.start(root)
+        withTimeout(5000) { entered.await() }
+        val id = agents.swarmSpawn(root, SwarmSpec("reader", "review")).single().chatId
+        worker.join(id)
+        release.complete(Unit)
+        worker.join(root)
+        assertEquals(1, store.chat(root)!!.path.count { it.kind == Entry.Kind.SAY })
+        assertTrue(notices().isEmpty())
+        assertNull(swarm.idleNotice(root))
+    }
+
+    @Test fun restartDefersPendingSummaryUntilNextIdleTransition() = runBlocking {
+        val release = CompletableDeferred<Unit>()
+        worker.start(root) { release.await() }
+        val id = agents.swarmSpawn(root, SwarmSpec("reader", "review")).single().chatId
+        worker.join(id)
+        val finish = CompletableDeferred<Unit>()
+        onAsk = { if (it != root) finish.await() }
+        agents.postBoard(root, "@reader again")
+        release.complete(Unit)
+        worker.join(root)
+        assertTrue(notices().isEmpty())
+        assertFalse(worker.working(root))
+        finish.complete(Unit)
+        worker.join(id)
+        worker.join(root)
+        assertTrue("seqs:[2,4]" in notices().single().text)
+        agents.postBoard(root, "@reader next")
+        worker.join(id)
+        worker.join(root)
+        assertEquals(2, notices().size)
+        assertTrue("seqs:[6]" in notices().last().text)
+    }
+
+    @Test fun addressedDeliveryAndSparseReadLeaveOnlyEarlierGap() = runBlocking {
+        val release = CompletableDeferred<Unit>()
+        worker.start(root) { release.await() }
+        onAsk = { id ->
+            if (id != root) {
+                agents.postBoard(id, "earlier")
+                agents.postBoard(id, "@parent progress")
+                agents.postBoard(id, "later")
+            }
+        }
+        val id = agents.swarmSpawn(root, SwarmSpec("reader", "review")).single().chatId
+        worker.join(id)
+        agents.readBoard(root, seqs = listOf(3, 4))
+        release.complete(Unit)
+        worker.join(root)
+        worker.join(root)
+        val path = store.chat(root)!!.path
+        assertTrue("seqs:[2]" in notices().single().text)
+        assertEquals(listOf("@parent progress", notices().single().text), path.filter { it.kind == Entry.Kind.MESSAGE }.map { it.text })
+        assertEquals(1, path.count { it.kind == Entry.Kind.SAY })
+        assertTrue(swarm.pendingDeliveries(root).isEmpty())
     }
 
     @Test fun failedSwarmWorkerPostsActionableErrorAndWakesCoordinator() = runBlocking {
@@ -239,6 +360,21 @@ class SwarmBoardTest : World {
             assertTrue(ops[1].second.swarmSpec(null).tools.linux)
             assertEquals(3, ops[6].second.getJSONArray("seqs").getInt(0))
             assertFalse(ops[7].second.getBoolean("mentionsOnly"))
+            val errors = js.run("""
+                try { board.post("finding", "@parent") } catch (e) { print(e.message) }
+                for (const f of [()=>board.post(), ()=>board.post(1), ()=>board.read(7),
+                  ()=>board.read(null), ()=>board.read([]), ()=>board.read(undefined),
+                  ()=>board.read({since:-1}), ()=>board.read({limit:0}), ()=>board.read({seqs:[0]}),
+                  ()=>board.read({seqs:[2147483648]}), ()=>board.read({seqs:1}), ()=>board.read({limt:1}),
+                  ()=>board.read({},{}), ()=>board.wait({},{}), ()=>board.wait({since:1.2}),
+                  ()=>board.wait({since:2147483648}), ()=>board.wait({mentionsOnly:1}),
+                  ()=>board.wait({limit:1}), ()=>board.wait(new Date())]) {
+                  try { f(); print("accepted") } catch (e) { if (!(e instanceof TypeError)) print(e) }
+                }
+                print(board.read().op, board.wait().op, board.read({since:0,limit:1}).op)
+            """, 5000) {}
+            assertEquals("board.post(text) takes one string; include @parent or @name inside text\nboardRead boardWait boardRead", errors)
+            assertEquals(13, ops.size)
         } finally { js.close() }
     }
 }

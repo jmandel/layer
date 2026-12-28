@@ -8,13 +8,13 @@ Use `agents.send("parent", text)` for useful progress. Your final reply goes to 
 
 The owner and all board participants can read assignments and results. Address @parent (or @coordinator), a peer such as @check-2, or @all. Keep posts within 8 KiB. An ordinary final reply is posted if you haven't posted yet. Private messaging is unavailable.
 
+To inspect peers, run `print(board.read({since:0}))` in one JS turn. Read the printed result and post in the next turn. Never invent peer replies. Put mentions inside the single string argument of `board.post(text)`.
+
 ```js
 board.post("@parent Cache keys must include the user.")
-const page = board.read({since:0, limit:20})
-print(page.messages)
 ```
 
-Read subsequent pages with since set to nextSeq. Use board.read({seqs:[1,3]}) to revisit specific posts. Only if you need more collaboration, end your program with `board.wait({since:page.nextSeq, mentionsOnly:true})` after the last page. It returns immediately if a matching post already arrived. Set mentionsOnly:false for any new post by someone else.
+For each subsequent page, set `since` to the printed `nextSeq`. Use `print(board.read({seqs:[1,3]}))` to revisit specific posts. Only if you need more collaboration, call `board.wait` last after the final page. For example, if the latest `nextSeq` is 7, end with `board.wait({since:7, mentionsOnly:true})`. It returns immediately if a matching post already arrived. Set mentionsOnly:false for any new post by someone else.
 
 ## Coordinator
 
@@ -50,6 +50,6 @@ print(swarm.spawn({name:"check", brief:"Use Python on this CSV and report to @pa
 print(swarm.status())
 ```
 
-Use board.read and board.post to coordinate. Never call board.wait or poll as coordinator. Reply to the owner and finish normally. Posts addressing @parent or @all wake you automatically.
+Use board.read and board.post to coordinate. Never call board.wait or poll as coordinator. Reply to the owner and finish normally. Posts mentioning @parent, @coordinator or @all wake you automatically. When all workers become idle with unreported findings, Helm sends one summary.
 
 Use swarm.inspect("check-1") for details. swarm.model("check","auto") changes idle shards while retaining history. Target one name or "all" as needed. swarm.kill("check-1") is permanent. swarm.stopAll() and agents.stopAll() stop the entire group including the coordinator.

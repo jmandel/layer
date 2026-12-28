@@ -139,6 +139,37 @@ class LiveWatchTest {
             assertTrue(runCatching { LiveWatchRuntime.publicHost(url) }.isFailure)
     }
 
+    @Test fun errorsAreBoundedUntrustedAndDoNotExposePredicateData() {
+        val error = watchError("a".repeat(300) + "\ntrace")
+        val wake = LiveWake("id", "token", "Wait", "error", error, WatchBudget(0), source = "timer")
+        assertEquals(240, wake.json().getJSONObject("observation").getString("error").length)
+        assertTrue("untrusted" in wake.context() && "check error" in wake.context())
+        assertTrue("timer" in wake.context())
+        assertFalse("secret" in watchError(IllegalStateException("https://host/?secret\ntrace")))
+        assertTrue(JSONObject(watchError(Exception())).getString("error").isNotBlank())
+    }
+
+    @Test fun failedChecksRollBackStateAndRetainSourceRestrictions() = runBlocking {
+        val watch = runtime("""
+            state.n = (state.n || 0) + 1
+            if (event.kind === "start") return false
+            if (event.kind === "timer") throw Error("busy")
+            return {n:state.n}
+        """)
+        assertNull(watch.check(event("start"), null))
+        assertTrue(runCatching { watch.check(event("timer"), null) }.isFailure)
+        assertEquals(2, JSONObject(watch.check(event("manual"), null)!!).getInt("n"))
+        var reads = 0
+        val web = runtime("""
+            if(event.kind==="start") http("https://example.org/")
+            else linux.stat("private")
+            return false
+        """, file = { _, _, _ -> reads++; JSONObject() }, fetch = { throw java.net.SocketTimeoutException() })
+        assertTrue(runCatching { web.check(event("start"), null) }.isFailure)
+        assertTrue(runCatching { web.check(event("manual"), null) }.isFailure)
+        assertEquals(0, reads)
+    }
+
     @Test fun linuxReadsAreBoundedAndConfined() = runBlocking {
         val watch = runtime("return {s:linux.stat('dir/log'),text:linux.read('dir/log',{tailBytes:4})}", file = { path, stat, tail ->
             assertEquals("dir/log", path)
