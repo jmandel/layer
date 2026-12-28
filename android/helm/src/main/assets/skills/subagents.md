@@ -25,7 +25,7 @@ Only the coordinator can spawn, inspect, change or stop agents. Keep owner decis
 - Each child gets up to 20 turns per run, QuickJS with print and run-local keep, private scratch, its own chat via db, llm.ask/askAll, read-only stock guides for enabled tools, and its role's communication channel.
 - Children cannot use phone apps, UI, Android shell/files, live watches, schedules or scheduled waits, sleep, ask_user, owner notes, learned or customized guides, other chats or nested spawning.
 - By default children inherit your model and start with an empty chat. Override model with a selector. fork:true copies completed history through the turn before spawn, including any private content already there. Include needed chat facts, phone observations, preferences, URLs, constraints and expected output in task or brief. Keep phone actions and owner questions here.
-- Both spawn calls accept `tools: {web?, linux?}` with boolean values, defaulting to `{web:true, linux:false}`. Legacy [] uses defaults and ["linux"] requests Linux. Parent restrictions always win. Check tools in spawn results or status for effective access. Linux requires readiness and shares Debian with other chats.
+- Both spawn calls accept `tools: {web?, linux?}` with boolean values, defaulting to `{web:true, linux:false}`. Parent restrictions always win. Check tools in spawn results or status for effective access. Linux requires readiness and shares Debian with other chats.
 - web:false disables direct HTTP only. Linux can still network and model calls may send prompts to cloud providers.
 
 ### Private agents

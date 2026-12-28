@@ -179,8 +179,8 @@ class AgentRuntimeTest : World {
         val defaults = ChildTools()
         val withLinux = ChildTools(linux = true)
         for ((value, expected) in listOf(
-            "" to defaults, "null" to defaults, "{}" to defaults, "[]" to defaults,
-            """["linux"]""" to withLinux, """{"linux":true}""" to withLinux,
+            "" to defaults, "null" to defaults, "{}" to defaults,
+            """{"linux":true}""" to withLinux,
             """{"web":false}""" to ChildTools(web = false),
             """{"web":true,"linux":false}""" to defaults,
             """{"web":false,"linux":true}""" to ChildTools(web = false, linux = true),
@@ -189,7 +189,7 @@ class AgentRuntimeTest : World {
             assertEquals(expected, spec.directSpec(null).tools)
             assertEquals(expected, spec.swarmSpec(null).tools)
         }
-        for (value in listOf("true", "1", "\"linux\"", """{"phone":false}""", """{"llm":true}""",
+        for (value in listOf("true", "1", "\"linux\"", "[]", """["linux"]""", """{"phone":false}""", """{"llm":true}""",
             """{"web":"false"}""", """{"linux":1}""", """{"web":null}""", """["linux","memory"]""",
             """["web"]""", """["spawn"]""", """["schedule"]""", """["unknown"]""", "[null]", "[1]")) {
             val spec = args(""","tools":$value""")

@@ -73,22 +73,12 @@ import java.util.Locale
 
 private fun JSONObject.childTools(): ChildTools {
     if (isNull("tools")) return ChildTools()
-    return when (val tools = get("tools")) {
-        is JSONObject -> {
-            for (key in tools.keys()) {
-                require(key == "web" || key == "linux") { "Unknown tools option '$key'. Expected web or linux" }
-                require(tools.get(key) is Boolean) { "tools.$key must be a boolean" }
-            }
-            ChildTools(web = tools.optBoolean("web", true), linux = tools.optBoolean("linux", false))
-        }
-        is JSONArray -> {
-            for (i in 0 until tools.length()) {
-                require(tools.get(i) == "linux") { "Invalid tools[$i]. Only \"linux\" is allowed in legacy arrays" }
-            }
-            ChildTools(linux = tools.length() > 0)
-        }
-        else -> error("Expected tools to be an object with boolean web/linux options or a legacy array")
+    val tools = optJSONObject("tools") ?: error("Expected tools to be an object with boolean web/linux options")
+    for (key in tools.keys()) {
+        require(key == "web" || key == "linux") { "Unknown tools option '$key'. Expected web or linux" }
+        require(tools.get(key) is Boolean) { "tools.$key must be a boolean" }
     }
+    return ChildTools(web = tools.optBoolean("web", true), linux = tools.optBoolean("linux", false))
 }
 
 internal fun JSONObject.directSpec(model: ModelChoice?) =
