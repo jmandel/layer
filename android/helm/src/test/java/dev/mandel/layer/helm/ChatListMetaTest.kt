@@ -46,7 +46,7 @@ class ChatListMetaTest {
         val zone = ZoneId.of("UTC")
         val chatId = "c1"
         val rideSpec = JobSpec.parse(
-            JSONObject("""{"name":"Hourly ride","threadMode":"THIS_CHAT","when":{"everySeconds":3600},"ask":{"prompt":"Check"}}"""),
+            JSONObject("""{"name":"Hourly ride","when":{"everySeconds":3600},"ask":{"prompt":"Check"}}"""),
             source = chatId,
         )
         val ridePlan = Plan("p1", chatId, rideSpec, 1, JobState.Active, now + 3_600_000L)

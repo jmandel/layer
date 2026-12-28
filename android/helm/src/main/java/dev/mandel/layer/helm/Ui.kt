@@ -555,7 +555,7 @@ private fun Home(
     val needsModel by agent.needsModelAccess.collectAsState()
     val needsUpdate by agent.needsLayerUpdate.collectAsState()
     val trouble by agent.trouble.collectAsState(null)
-    val list=remember(inventory){inventory?.filter{it.personal}}
+    val list = inventory
     val jobList by jobs.list.collectAsState()
     val alarmAccess by jobs.access.collectAsState()
     val skillRev by agent.skills.revision.collectAsState()
@@ -627,7 +627,6 @@ private fun Home(
     val skillConflicts = library?.conflicts?.size ?: 0
     val undo by jobs.undo.collectAsState()
     var limit by rememberSaveable(term){ mutableIntStateOf(60) }
-    var archiveOpen by rememberSaveable(term){mutableStateOf(term.isNotEmpty())}
     var runsOpen by rememberSaveable(term){mutableStateOf(term.isNotEmpty())}
     val page = remember(term, jobList) { mutableStateOf(emptyList<Record>()) }
     val ownership = runs.mapValues { it.value.ownership }
@@ -777,7 +776,7 @@ private fun Home(
                         }
                     }
                     HomeTab.ROUTINES -> {
-                        routineItems(projection,jobList,term,archiveOpen,{archiveOpen=!archiveOpen},runsOpen,{runsOpen=!runsOpen},onOpenJob,onChat,{onTab(HomeTab.CHATS)},
+                        routineItems(projection,jobList,term,runsOpen,{runsOpen=!runsOpen},onOpenJob,onChat,{onTab(HomeTab.CHATS)},
                             if((projection?.runs?.sumOf{it.size}?:0)>=limit)({limit+=60})else null)
                     }
                     HomeTab.SKILLS -> {
@@ -1178,9 +1177,7 @@ private fun ChatPane(
         }.associateBy { it.id }
     }
     var attached by rememberSaveable(chat.id, triggerId) { mutableStateOf(triggerId) }
-    val target = if (attached != null) linked[attached] else linked.values.singleOrNull()?.takeIf {
-        chat.originRunId == it.id && chat.promotedAt == null && chat.path.count { e -> e.routineRunId != null } == 1
-    }
+    val target = linked[attached]
     LaunchedEffect(attached, linked.keys) {
         val anchor = target?.let { chat.triggerAnchor(it.id) } ?: return@LaunchedEffect
         val index = path.indexOfFirst { it.id == anchor.id }
@@ -1835,7 +1832,7 @@ private fun LeftBehind(host: Host, chat: Chat) {
 
 // ---- the box ----
 
-private val ContextUsage.title get() = if (sharedRoutine) "Routine context" else "Context"
+private val ContextUsage.title get() = if (routineContext) "Routine context" else "Context"
 private val ContextUsage.percent get() = "${(maxOf(tokenRatio ?: 0f, wireRatio) * 100).roundToInt()}%"
 
 @Composable
@@ -1924,12 +1921,12 @@ private fun ContextSheet(
                     }
                 }
             }
-            if (usage.sharedRoutine || usage.wireRatio >= 0.5f || usage.limiting == ContextConstraint.WIRE) {
+            if (usage.routineContext || usage.wireRatio >= 0.5f || usage.limiting == ContextConstraint.WIRE) {
                 val label = if (usage.limiting == ContextConstraint.WIRE) "Request size (limiting)" else "Request size"
                 ContextLine(label, "${requestSize(usage.wireBytes)} / ${requestSize(usage.wireLimit)}")
             }
             Text(when {
-                usage.sharedRoutine -> "Helm can omit older runs to fit the routine budget."
+                usage.routineContext -> "Helm can omit older runs to fit the routine budget."
                 usage.smallContext -> "Long tool results are shortened to fit this model."
                 else -> "Helm can shorten older context while keeping your chat intact."
             }, style = MaterialTheme.typography.bodyMedium, color = scheme.onSurfaceVariant)

@@ -9,14 +9,13 @@ class RoutinePresentationTest {
     private fun makePlan(
         modeJson: String,
         source: String = "src-chat",
-        sharedChat: String? = null,
         reason: String? = null,
     ): Plan {
         val spec = JobSpec.parse(
             JSONObject("""{"name":"Hourly ride",$modeJson,"when":{"everySeconds":3600},"ask":{"prompt":"Check"}}"""),
             source = source,
         )
-        return Plan("job-1", source, spec, 1, JobState.Active, 3_600_000L, sharedChat = sharedChat, reason = reason)
+        return Plan("job-1", source, spec, 1, JobState.Active, 3_600_000L, reason = reason)
     }
 
     @Test
@@ -26,26 +25,14 @@ class RoutinePresentationTest {
         assertEquals(ChatDestination("src-chat", ChatLinkKind.Bound), destThis)
         assertEquals("Open chat", destThis?.actionLabel)
 
-        val sharedWithThread = makePlan(""""threadMode":"SHARED"""", sharedChat = "shared-1")
-        val destShared = sharedWithThread.chatDestination()
-        assertEquals(ChatDestination("shared-1", ChatLinkKind.Bound), destShared)
-        assertEquals("Open chat", destShared?.actionLabel)
-
-        // Reset SHARED before next run falls back to source chat
-        val sharedReset = makePlan(""""threadMode":"SHARED"""", sharedChat = null)
-        val destReset = sharedReset.chatDestination(knownChats = setOf("src-chat"))
-        assertEquals(ChatDestination("src-chat", ChatLinkKind.Source), destReset)
-        assertEquals("Open source chat", destReset?.actionLabel)
-
-        // Unknown/deleted source chat hides the button when knownChats is provided
-        assertNull(sharedReset.chatDestination(knownChats = setOf("other-chat")))
+        assertNull(thisChat.chatDestination(knownChats = setOf("other-chat")))
 
         // Deleted linked chat suppresses the link entirely
         val deletedLinked = thisChat.copy(reason = "Linked chat deleted")
         assertNull(deletedLinked.chatDestination())
 
-        // NEW_PER_RUN falls back to source chat
-        val perRun = makePlan(""""threadMode":"NEW_PER_RUN"""")
+        // NEW_CHAT falls back to source chat
+        val perRun = makePlan(""""threadMode":"NEW_CHAT"""")
         assertEquals(ChatDestination("src-chat", ChatLinkKind.Source), perRun.chatDestination())
     }
 
@@ -79,11 +66,9 @@ class RoutinePresentationTest {
         assertEquals("Linked chat deleted", friendlyRoutineReason("Linked chat deleted"))
 
         val thisChat = makePlan(""""threadMode":"THIS_CHAT"""").spec
-        val shared = makePlan(""""threadMode":"SHARED"""").spec
-        val perRun = makePlan(""""threadMode":"NEW_PER_RUN"""").spec
+        val perRun = makePlan(""""threadMode":"NEW_CHAT"""").spec
         assertEquals("This chat", routineThreadLabel(thisChat, inOriginChat = true))
         assertEquals("Linked chat", routineThreadLabel(thisChat, inOriginChat = false))
-        assertEquals("Shared chat", routineThreadLabel(shared))
         assertEquals("New chat per run", routineThreadLabel(perRun))
     }
 

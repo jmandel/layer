@@ -22,7 +22,7 @@ class NotificationConsumerTest {
     private fun arm(): Plan {
         val spec =
             JobSpec.parse(
-                JSONObject("""{"name":"Ship","trigger":{"notification":{"packageName":"org.example.shop"}},"ask":{"prompt":"status"}}"""))
+                JSONObject("""{"name":"Ship","trigger":{"notification":{"packageName":"org.example.shop"}},"ask":{"prompt":"status"}}"""), source = "chat")
         val r = db.propose("chat", "add", null, spec, t)
         return db.change(r.copy(plan = r.plan.copy(epoch = 1)), t)!!
     }
@@ -244,7 +244,7 @@ class NotificationConsumerTest {
     }
 
     private fun competing(): Plan {
-        val proposal = db.propose("chat", "add", null, phasedSpec(), t)
+        val proposal = db.propose("chat", "add", null, phasedSpec("chat"), t)
         return db.change(proposal.copy(plan = proposal.plan.copy(phaseEpochs = mapOf("org.example.shop" to 1L))), t)!!
     }
 

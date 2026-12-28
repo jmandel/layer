@@ -112,7 +112,7 @@ class PurgeTest {
             val time = reading("2027-01-01T00:00:00Z")
             val jobs = JobStore(jobFile) { time.now }
             try {
-                val spec = spec("""{"everySeconds":900}""", """"ask":{"prompt":"Check alerts"}""")
+                val spec = spec("""{"everySeconds":900}""", """"threadMode":"NEW_CHAT","ask":{"prompt":"Check alerts"}""")
                 val plan = jobs.change(jobs.propose("origin-chat", "add", null, spec, time), time)!!
                 val claim = jobs.claim(plan.id, plan.revision, plan.next, time, true)!!
                 val run = Execution(plan.spec, claim.id, plan.id, plan.revision, input = claim.input, lease = claim.lease)

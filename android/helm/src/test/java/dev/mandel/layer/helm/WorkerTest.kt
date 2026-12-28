@@ -1657,7 +1657,8 @@ class WorkerTest {
     @Test fun scheduledTurnLimitsAreExplicitAndScopedToTheRun() = test {
         val h = Helm()
         h.model = { calls("one") }
-        val request = spec("""{"inSeconds":10}""", """"ask":{"prompt":"work","maxSteps":1}""")
+        h.store.add(Chat(C, "Setup"))
+        val request = spec("""{"inSeconds":10}""", """"ask":{"prompt":"work","maxSteps":1}""", source = C)
         val result = h.worker.scheduled(C, request, "work")
         assertEquals(ResultKind.Failed, result.kind)
         assertEquals(1, h.asked.size)
@@ -1720,14 +1721,15 @@ class WorkerTest {
         val runner = ScheduledRunner({ _, _ -> error("unexpected") }) { spec, prompt ->
             h.worker.scheduled(C, spec, prompt)
         }
-        val outcome = runner.run(spec("""{"inSeconds":5}""", """"ask":{"prompt":"check"}"""), timeoutMs = 5000)
+        h.store.add(Chat(C, "Setup"))
+        val outcome = runner.run(spec("""{"inSeconds":5}""", """"ask":{"prompt":"check"}""", source = C), timeoutMs = 5000)
         assertEquals(ResultKind.Success, outcome.kind)
         assertTrue(remaining.await() in 1..5000)
     }
 
     @Test fun scheduledAdmissionNeverAppendsToABusyChat() = test {
         val (h, go) = busy()
-        val request = spec("""{"inSeconds":10}""", """"ask":{"prompt":"later"}""")
+        val request = spec("""{"inSeconds":10}""", """"threadMode":"NEW_CHAT","ask":{"prompt":"later"}""")
         assertTrue(runCatching { h.worker.scheduled(C, request, "later") }.isFailure)
         go.complete(Unit)
         h.over()
@@ -1737,37 +1739,62 @@ class WorkerTest {
     private companion object { const val C = "chat" }
 
     @Test
-    fun attachedReplyPromotesSharedChatAndEndsAfterDisposition() = test {
+    fun originatingRunsAndAttachedReplyAllowOneFinalSayAfterDisposition() = test {
         val h = Helm()
-        val spec = spec("""{"everySeconds":900}""", """"ask":{"prompt":"Check"}""").copy(threadMode = ConversationMode.SHARED)
+        h.store.add(Chat(C, "Setup"))
+        val spec = spec("""{"everySeconds":900}""", """"ask":{"prompt":"Check","maxSteps":1}""", source = C)
         val first = Execution(spec, claimId = "first", lease = TriggerLease("first", 1))
         val second = first.copy(claimId = "second", targetChatId = C, lease = TriggerLease("second", 1))
         h.worker.scheduled(C, first, "Check")
         h.worker.scheduled(C, second, "Check")
         val reply = Ask(newId(), "Use Tuesday", emptyList(), How.NEXT)
         val next = first.copy(claimId = "reply", targetChatId = C, reply = reply, lease = TriggerLease("first", 8))
-        val promoted = mutableListOf<String>()
-        h.worker.promoted = { promoted.add(it) }
-        h.model = { calls("resolve", "should not run") }
+        h.model = { if (it == 3) calls("resolve", "should not run") else says("Tuesday booked") }
         val actions = mutableListOf<String>()
         h.tool = {
             actions.add(org.json.JSONObject(it).getString("code"))
-            h.worker.armed(C)
+            h.worker.disposed(C, Disposition(TriggerAction.Resolve, """{"outcome":"Tuesday booked"}"""))
             "done"
         }
         assertEquals(ResultKind.Success, h.worker.scheduled(C, next, reply.text).kind)
         assertEquals(listOf("resolve"), actions)
-        assertEquals(listOf(C), promoted)
-        assertTrue(h.chat.head.personal)
+        assertEquals(4, h.asked.size)
+        assertEquals(listOf("done", "done", "Tuesday booked"), h.chat.path.filter { it.kind == Entry.Kind.SAY }.map { it.text })
         assertEquals("Check", h.chat.triggerAnchor("first")!!.text)
         assertEquals("Use Tuesday", h.chat.triggerAnchor("reply")!!.text)
         assertNull(h.worker.execution(C))
     }
 
     @Test
-    fun sharedRunPromotesOnlyWhenOwnerQueuesAReply() = test {
+    fun emptyOrToolBearingFinalReplyFallsBackToRecordedQuestion() = test {
+        for (badTool in listOf(false, true)) {
+            val h = Helm()
+            h.store.add(Chat(C, "Setup"))
+            val run = Execution(spec("""{"everySeconds":900}""", """"ask":{"prompt":"Check"}""", source = C))
+            h.model = { n ->
+                if (n == 1) calls("ask") else if (badTool) calls("forbidden") else says("")
+            }
+            var count = 0
+            h.tool = {
+                count++
+                h.worker.disposed(C, Disposition(TriggerAction.NeedsOwner, """{"question":"Which day?"}"""))
+                "ok"
+            }
+            assertEquals(ResultKind.Success, h.worker.scheduled(C, run, "Check").kind)
+            assertEquals(1, count)
+            assertEquals(2, h.asked.size)
+            assertEquals("Which day?", h.chat.path.single { it.kind == Entry.Kind.SAY }.text)
+            val request = h.history.request(Chat(C, "Setup"), "resolve again", listOf(Compactor.TOOL), null, run, 100000).conversation
+            assertTrue(request.tools.isEmpty())
+            assertTrue(request.encode().contains("Which day?"))
+            assertFalse(request.encode().contains("resolve again"))
+        }
+    }
+
+    @Test
+    fun freshRunIsVisibleBeforeOwnerQueuesAReply() = test {
         val h = Helm()
-        val spec = spec("""{"everySeconds":900}""", """"ask":{"prompt":"go"}""").copy(threadMode = ConversationMode.SHARED)
+        val spec = spec("""{"everySeconds":900}""", """"threadMode":"NEW_CHAT","ask":{"prompt":"go"}""")
         val run = Execution(spec)
         val go = CompletableDeferred<Unit>()
         val asked = CompletableDeferred<Unit>()
@@ -1781,26 +1808,25 @@ class WorkerTest {
         }
         val job = async { h.worker.scheduled(C, run, "go") }
         asked.await()
-        assertFalse(h.chat.head.personal)
+        assertTrue(h.store.list.value.orEmpty().any { it.id == C })
         assertEquals(run.claimId, h.chat.path.first().routineRunId)
         h.say("reply")
-        assertTrue(h.chat.head.personal)
         go.complete(Unit)
         job.await()
         h.over()
         assertEquals(run.claimId, h.chat.originRunId)
         assertEquals(listOf("go", "reply"), h.told)
-        assertEquals(ResultKind.Failed, h.worker.scheduled(C, run.copy(targetChatId = C), "stale").kind)
     }
 
     @Test
-    fun sharedHistoryIsBoundedOnBothModelPaths() {
+    fun routineHistoryIsBoundedOnBothModelPaths() {
         val h = Helm()
-        var c = Chat(C, "shared", originRoutineId = "job", originRunId = "0")
+        var c = Chat(C, "Setup").with(Entry(parent = null, kind = Entry.Kind.OWNER, text = "Setup details"))
         repeat(15) {
+            if (it == 4) c = c.with(Entry(parent = c.leaf, kind = Entry.Kind.OWNER, text = "Owner correction"))
             c = c.with(Entry(parent = c.leaf, kind = Entry.Kind.OWNER, text = "prompt $it " + "x".repeat(1500), routineRunId = "$it"))
         }
-        val run = Execution(spec("""{"everySeconds":900}""").copy(threadMode = ConversationMode.SHARED), input = "UNTRUSTED")
+        val run = Execution(spec("""{"everySeconds":900}""", """"ask":{"prompt":"Check"}""", source = C), input = "UNTRUSTED")
         for (model in listOf(ModelChoice(), ModelChoice("phone", "local", "id"))) {
             val view = c.copy(model = model)
             val asked = h.history.request(view, "system", emptyList(), null, run, 100000).conversation
@@ -1810,7 +1836,9 @@ class WorkerTest {
             assertTrue(limited.encode().toByteArray().size <= 131072)
             assertTrue(limited.encode().contains("UNTRUSTED"))
             assertFalse(Chats.encode(view).toString().contains("UNTRUSTED"))
-            assertEquals(15, view.path.size)
+            assertTrue(asked.encode().contains("Setup details"))
+            assertTrue(asked.encode().contains("Owner correction"))
+            assertEquals(17, view.path.size)
         }
     }
 
@@ -1863,7 +1891,7 @@ class WorkerTest {
     }
 
     @Test
-    fun failedSharedRunReturnsQueuedReplyToDraftsButKeepsPromotion() = test {
+    fun failedFreshRunReturnsQueuedReplyToDrafts() = test {
         val h = Helm()
         val go = CompletableDeferred<Unit>()
         val began = CompletableDeferred<Unit>()
@@ -1874,14 +1902,13 @@ class WorkerTest {
                 emit(InferenceEvent.Completed(Usage()))
             }
         }
-        val run = Execution(spec("""{"everySeconds":900}""").copy(threadMode = ConversationMode.SHARED))
+        val run = Execution(spec("""{"everySeconds":900}""", """"threadMode":"NEW_CHAT","ask":{"prompt":"go"}"""))
         val job = async { h.worker.scheduled(C, run, "go") }
         began.await()
         val reply = h.say("owner")
         go.complete(Unit)
         assertEquals(ResultKind.Failed, job.await().kind)
         assertTrue(h.drafts.has(reply))
-        assertTrue(h.chat.head.personal)
     }
 
     @Test
@@ -1903,32 +1930,25 @@ class WorkerTest {
     }
 
     @Test
-    fun thisChatRoutineWaitsForBusyOwnerKeepsPersonalHistoryAndNeverPromotes() = test {
+    fun thisChatRoutineWaitsForBusyOwnerAndKeepsHistory() = test {
         val (h, go) = busy()
         val raw = org.json.JSONObject("""{"name":"Ride","threadMode":"THIS_CHAT","when":{"everySeconds":3600},"ask":{"prompt":"Check fares"}}""")
         val spec = JobSpec.parse(raw, source = C)
         val run = Execution(spec, claimId = "r1", jobId = "j1", source = C, targetChatId = C, lease = TriggerLease("r1", 1))
-        assertFalse(run.shared)
-        assertTrue(run.personalTarget)
-        val promoted = mutableListOf<String>()
-        val linked = mutableListOf<String>()
-        h.worker.promoted = { promoted.add(it) }
-        h.worker.linked = { _, id -> linked.add(id) }
+        assertTrue(run.routineTurn)
+        assertTrue(run.targetsOrigin)
         val job = async { h.worker.scheduled(C, run, "Check fares") }
         go.complete(Unit)
         assertEquals(ResultKind.Success, job.await().kind)
         h.over()
         assertEquals(listOf("start", "Check fares"), h.told)
-        assertTrue(promoted.isEmpty())
-        assertTrue(linked.isEmpty())
-        assertTrue(h.chat.head.personal)
         assertNull(h.chat.originRoutineId)
     }
 
     @Test
     fun thisChatRoutineSkipsNeutrallyWhenPersonalChatStaysBusyOrIsGone() = test {
         val (h, go) = busy()
-        h.worker.personalAdmissionWaitMs = 40L
+        h.worker.originAdmissionWaitMs = 40L
         val raw = org.json.JSONObject("""{"name":"Ride","threadMode":"THIS_CHAT","when":{"everySeconds":3600},"ask":{"prompt":"Check fares"}}""")
         val spec = JobSpec.parse(raw, source = C)
         val run = Execution(spec, claimId = "r1", jobId = "j1", source = C, targetChatId = C, lease = TriggerLease("r1", 1))
@@ -1964,7 +1984,9 @@ class WorkerTest {
         // Missing personal chat fails closed and never creates a new chat.
         val missing = JobSpec.parse(raw, source = "deleted-chat")
         val missingRun = Execution(missing, claimId = "r2", jobId = "j2", source = "deleted-chat", targetChatId = "deleted-chat")
-        assertEquals(ResultKind.Failed, h.worker.scheduled("deleted-chat", missingRun, "Check fares").kind)
+        val gone = h.worker.scheduled("deleted-chat", missingRun, "Check fares")
+        assertEquals(ResultKind.Failed, gone.kind)
+        assertTrue(gone.originMissing)
         assertNull(h.store.chat("deleted-chat"))
     }
 

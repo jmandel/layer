@@ -114,7 +114,7 @@ internal class TrialSession(
             )
             agentPromptAppended = true
         }
-        remainingSteps?.let { rem ->
+        if (execution.effects.disposition == null) remainingSteps?.let { rem ->
             if (rem <= 0) {
                 val out = Outcome(ResultKind.Failed, "Reached the scheduled step limit")
                 state.trigger.finishAgentWithoutDisposition(out.text)
@@ -166,7 +166,7 @@ internal class TrialSession(
             ask = { driver.ask(this) },
             offlineLimitMs = 30_000L,
             failingLimitMs = 90_000L,
-            allowRetry = true,
+            disposition = execution.effects.disposition,
         )
 
         val turnSay = chat.path.filter { it.turn == turnId && it.kind == Entry.Kind.SAY }.joinToString("\n") { it.text }.trim()
@@ -378,16 +378,19 @@ internal class TrialSession(
     }
 
     private fun finishCallResult(output: String, shown: String?, isError: Boolean, source: String): JSONObject {
-        val triggerClosed = state.trigger.state.closed || state.trigger.state == TriggerState.NeedsOwner
-        if (triggerClosed) {
+        state.trigger.disposition?.let { disposition ->
+            execution.effects.disposition = disposition
+            for (call in pendingCalls) chat = chat.update(call.id) { entry ->
+                entry.copy(tool = entry.tool?.copy(state = ToolRun.State.STOPPED, output = "Trigger already recorded"))
+            }
             pendingCalls.clear()
-            terminalOutcome = Outcome(ResultKind.Success, "")
         }
         val res = JSONObject()
             .put("source", source)
             .put("output", (shown ?: output).take(6_000))
             .put("trigger", state.trigger.toJson())
             .put("done", terminalOutcome != null)
+        if (execution.effects.disposition != null) res.put("next", "model")
         if (isError) res.put("error", output.removePrefix("error:").trim())
         if (shown != null && shown != output) res.put("printed", output.take(4_000))
         return res
@@ -457,41 +460,29 @@ internal class TrialSession(
             plan: Plan,
             parentChat: Chat?,
             parentActiveTurnId: String?,
-            sharedRoutineChat: Chat?,
             historyMode: String,
         ): Chat {
-            val base = when {
-                historyMode == "fresh" -> null
-                plan.spec.threadMode == ConversationMode.THIS_CHAT -> parentChat
-                plan.spec.threadMode == ConversationMode.SHARED ->
-                    sharedRoutineChat?.takeIf { it.originRoutineId == plan.id && it.promotedAt == null }
-                else -> null
-            }
+            val base = parentChat?.takeIf { historyMode != "fresh" && it.id == plan.spec.chatId }
             if (base == null) {
                 return Chat(
                     id = trialId,
                     title = plan.spec.name,
                     model = plan.spec.model,
                     off = plan.spec.off,
-                    originRoutineId = if (plan.spec.threadMode == ConversationMode.THIS_CHAT) null else plan.id,
+                    originRoutineId = plan.id.takeIf { plan.spec.threadMode == ConversationMode.NEW_CHAT },
                 )
             }
             val path = base.path
-            val cutIndex = if (plan.spec.threadMode == ConversationMode.THIS_CHAT) {
-                val activeIdx = when {
-                    !parentActiveTurnId.isNullOrBlank() -> path.indexOfFirst { it.turn == parentActiveTurnId }
-                    else -> path.indexOfLast { it.kind == Entry.Kind.TOOL && it.tool?.state in setOf(ToolRun.State.FORMING, ToolRun.State.RUNNING) }
-                        .takeIf { it >= 0 }
-                        ?.let { idx ->
-                            val turn = path[idx].turn
-                            if (turn.isNotEmpty()) path.indexOfFirst { it.turn == turn } else idx
-                        } ?: -1
-                }
-                if (activeIdx >= 0) activeIdx else path.size
-            } else {
-                path.size
+            val activeIdx = when {
+                !parentActiveTurnId.isNullOrBlank() -> path.indexOfFirst { it.turn == parentActiveTurnId }
+                else -> path.indexOfLast { it.kind == Entry.Kind.TOOL && it.tool?.state in setOf(ToolRun.State.FORMING, ToolRun.State.RUNNING) }
+                    .takeIf { it >= 0 }
+                    ?.let { idx ->
+                        val turn = path[idx].turn
+                        if (turn.isNotEmpty()) path.indexOfFirst { it.turn == turn } else idx
+                    } ?: -1
             }
-            val kept = path.take(cutIndex)
+            val kept = if (activeIdx >= 0) path.take(activeIdx) else path
             return Chat(
                 id = trialId,
                 title = base.title,
@@ -499,7 +490,6 @@ internal class TrialSession(
                 leaf = kept.lastOrNull()?.id,
                 model = plan.spec.model,
                 off = plan.spec.off,
-                originRoutineId = if (plan.spec.threadMode == ConversationMode.THIS_CHAT) null else plan.id,
             )
         }
     }

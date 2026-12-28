@@ -136,15 +136,15 @@ class ChatDb(val file: File, private val old: File) {
         val d = SQLiteDatabase.openDatabase(f, how.build())
         try {
             if (d.version == 0 && f == file && made.exists()) throw SQLiteDatabaseCorruptException("the chats are gone from it")
-            check(d.version in 0..7) { "Unsupported chat database" }
-            if (d.version == 0) d.transact { tables.forEach(::execSQL); version = 7 }
+            check(d.version in 0..8) { "Unsupported chat database" }
+            if (d.version == 0) d.transact { tables.forEach(::execSQL); version = 8 }
             if (d.version < 3) d.transact {
                 if ("shown" !in all("pragma table_info(entries)") { getString(1) }) execSQL("alter table entries add column shown text")
-                for (column in listOf("origin_routine_id text", "origin_run_id text", "promoted_at integer")) {
+                for (column in listOf("origin_routine_id text", "origin_run_id text")) {
                     if (column.substringBefore(' ') !in all("pragma table_info(chats)") { getString(1) }) execSQL("alter table chats add column $column")
                 }
                 if ("routine_run_id" !in all("pragma table_info(entries)") { getString(1) }) execSQL("alter table entries add column routine_run_id text")
-                execSQL("create index if not exists routine_chats on chats(origin_routine_id,promoted_at,updated_at desc)")
+                execSQL("create index if not exists routine_chats on chats(origin_routine_id,updated_at desc)")
                 version = 3
             }
             if (d.version < 4) d.transact {
@@ -177,6 +177,14 @@ class ChatDb(val file: File, private val old: File) {
                 }
                 version = 7
             }
+            if (d.version < 8) d.transact {
+                if ("promoted_at" in all("pragma table_info(chats)") { getString(1) }) {
+                    execSQL("drop index if exists routine_chats")
+                    execSQL("alter table chats drop column promoted_at")
+                    execSQL("create index routine_chats on chats(origin_routine_id,updated_at desc)")
+                }
+                version = 8
+            }
             d.count("select count(*) from chats")
         } catch (e: Exception) { d.close(); throw e }
         return d
@@ -205,7 +213,7 @@ class ChatDb(val file: File, private val old: File) {
         }.getOrDefault(emptyMap())
         all(
             """select id, cast(title as text), cast(summary as text), cast(updated_at as integer),
-               cast(origin_routine_id as text), cast(origin_run_id as text), cast(promoted_at as integer),
+               cast(origin_routine_id as text), cast(origin_run_id as text),
                coalesce(cast(tokens_in as integer), 0), coalesce(cast(tokens_out as integer), 0),
                coalesce(cast(model as text), ''), cast(account as text), cast(model_id as text), pinned_at, archived_at
                from chats where agent_root_id is null and typeof(id) = 'text' order by updated_at desc""",
@@ -214,7 +222,7 @@ class ChatDb(val file: File, private val old: File) {
             val summary = getString(2)
             val updatedAt = getLong(3)
             val st = stats[id]
-            val account = getString(10)
+            val account = getString(9)
             Head(
                 id = id,
                 title = getString(1),
@@ -222,14 +230,13 @@ class ChatDb(val file: File, private val old: File) {
                 updatedAt = updatedAt,
                 originRoutineId = getString(4),
                 originRunId = getString(5),
-                promotedAt = if (isNull(6)) null else getLong(6),
                 createdAt = st?.createdAt?.takeIf { it > 0 } ?: updatedAt,
-                tokensIn = getLong(7),
-                tokensOut = getLong(8),
-                modelLabel = getString(9),
-                modelId = getString(11),
-                pinnedAt = if (isNull(12)) null else getLong(12),
-                archivedAt = if (isNull(13)) null else getLong(13),
+                tokensIn = getLong(6),
+                tokensOut = getLong(7),
+                modelLabel = getString(8),
+                modelId = getString(10),
+                pinnedAt = if (isNull(11)) null else getLong(11),
+                archivedAt = if (isNull(12)) null else getLong(12),
                 onPhone = account == ModelChoice.ON_PHONE,
                 turns = st?.turns ?: 0,
                 tools = st?.tools ?: 0,
@@ -377,7 +384,7 @@ class ChatDb(val file: File, private val old: File) {
         o.execSQL("attach ? as h", arrayOf(file.path))
         o.transact {
             execSQL("delete from main.chats")
-            execSQL("insert into main.chats(id,title,summary,updated_at,leaf,model,account,model_id,last_app,picture_at,spent,tokens_in,tokens_out,tools_off,seqs,origin_routine_id,origin_run_id,promoted_at,agent_root_id, agent_parent_id, agent_name, agent_kind, agent_role, agent_fork_entry_id, pinned_at, archived_at) select id,title,summary,updated_at,leaf,model,account,model_id,last_app,picture_at,spent,tokens_in,tokens_out,tools_off,seqs,origin_routine_id,origin_run_id,promoted_at,agent_root_id, agent_parent_id, agent_name, agent_kind, agent_role, agent_fork_entry_id, pinned_at, archived_at from h.chats where id = ?", arrayOf(id))
+            execSQL("insert into main.chats(id,title,summary,updated_at,leaf,model,account,model_id,last_app,picture_at,spent,tokens_in,tokens_out,tools_off,seqs,origin_routine_id,origin_run_id,agent_root_id, agent_parent_id, agent_name, agent_kind, agent_role, agent_fork_entry_id, pinned_at, archived_at) select id,title,summary,updated_at,leaf,model,account,model_id,last_app,picture_at,spent,tokens_in,tokens_out,tools_off,seqs,origin_routine_id,origin_run_id,agent_root_id, agent_parent_id, agent_name, agent_kind, agent_role, agent_fork_entry_id, pinned_at, archived_at from h.chats where id = ?", arrayOf(id))
             execSQL("create temp table changed as select seq from (select seq, $REST from h.entries where chat_id = ? except select n, $REST from main.entries)", arrayOf(id))
             execSQL("delete from main.entries where n in changed or n not in (select seq from h.entries where chat_id = ?)", arrayOf(id))
             execSQL("insert into main.entries(n, $REST) select seq, $REST from h.entries where chat_id = ? and seq in changed", arrayOf(id)) // numbered by itself, not by its place among all
@@ -450,7 +457,6 @@ class ChatDb(val file: File, private val old: File) {
         val mine = here.entries.map { e -> theirs.remove(e.id)?.takeIf { e.standsIn || it.size() > e.size() }?.copy(seq = e.seq) ?: e }
         return (if (there.updatedAt > here.updatedAt) there else here).copy(
             originRoutineId = here.originRoutineId ?: there.originRoutineId, originRunId = here.originRunId ?: there.originRunId,
-            promotedAt = listOfNotNull(here.promotedAt, there.promotedAt).minOrNull(),
             entries = if (theirs.isEmpty()) mine else (mine + theirs.values.map { it.copy(seq = 0) }).sortedBy { it.at }, seqs = here.seqs, off = here.off + there.off,
             spent = maxOf(here.spent, there.spent), tokensIn = maxOf(here.tokensIn, there.tokensIn), tokensOut = maxOf(here.tokensOut, there.tokensOut),
         ).numbered()
@@ -476,11 +482,11 @@ class ChatDb(val file: File, private val old: File) {
         internal val V5_TABLES = listOf(
             """create table chats(id text primary key not null, title text not null, summary text not null, updated_at integer not null, leaf text,
                 model text not null, account text, model_id text, last_app text, picture_at text, spent integer not null, tokens_in integer not null,
-                tokens_out integer not null, tools_off text not null, seqs integer not null, origin_routine_id text, origin_run_id text, promoted_at integer)""",
+                tokens_out integer not null, tools_off text not null, seqs integer not null, origin_routine_id text, origin_run_id text)""",
             """create table entries(n integer primary key, chat_id text not null, seq integer not null, place integer not null, id text not null, parent text,
                 kind text not null, turn text not null, model text not null, at integer not null, tool text, call_id text, state text, files text, pictures text,
                 text text not null, thought text, args text, seen text not null, carry text, output text, printed text, shown text, routine_run_id text, unique(chat_id, seq))""",
-            "create index routine_chats on chats(origin_routine_id,promoted_at,updated_at desc)",
+            "create index routine_chats on chats(origin_routine_id,updated_at desc)",
             "create index entries_id on entries(chat_id, id)",
             // It keeps only where the words are, and reads the text out of entries. So a row has to leave it before it changes there.
             "create virtual table entries_fts using fts4(content=\"entries\", text, output, printed, tokenize=unicode61)",
@@ -569,18 +575,18 @@ private fun <T> SQLiteDatabase.large(sql: String, id: String, f: Cursor.() -> T)
 
 /** The chat [id] as [write] put it, or if not [whole], without what's large. */
 internal fun SQLiteDatabase.chat(id: String, whole: Boolean): Chat? {
-    val c = rawQuery("select title, updated_at, leaf, model, account, model_id, last_app, picture_at, spent, tokens_in, tokens_out, tools_off, seqs, origin_routine_id, origin_run_id, promoted_at, agent_root_id, agent_parent_id, agent_name, agent_kind, agent_role, agent_fork_entry_id, pinned_at, archived_at from chats where id = ?", arrayOf(id)).use {
+    val c = rawQuery("select title, updated_at, leaf, model, account, model_id, last_app, picture_at, spent, tokens_in, tokens_out, tools_off, seqs, origin_routine_id, origin_run_id, agent_root_id, agent_parent_id, agent_name, agent_kind, agent_role, agent_fork_entry_id, pinned_at, archived_at from chats where id = ?", arrayOf(id)).use {
         if (!it.moveToFirst()) return null
         val off = it.getString(11).split(',')
         Chat(
             id, it.getString(0), updatedAt = it.getLong(1), leaf = it.getString(2), model = ModelChoice(it.getString(3), it.getString(4), it.getString(5)),
             lastApp = it.getString(6), pictureAt = it.getString(7), spent = it.getLong(8), tokensIn = it.getLong(9), tokensOut = it.getLong(10),
-            agent = if (it.isNull(16)) null else AgentLink(it.getString(16), it.getString(17), it.getString(18),
-                AgentKind.valueOf(it.getString(19)), it.getString(20), it.getString(21)),
-            pinnedAt = if (it.isNull(22)) null else it.getLong(22),
-            archivedAt = if (it.isNull(23)) null else it.getLong(23),
+            agent = if (it.isNull(15)) null else AgentLink(it.getString(15), it.getString(16), it.getString(17),
+                AgentKind.valueOf(it.getString(18)), it.getString(19), it.getString(20)),
+            pinnedAt = if (it.isNull(21)) null else it.getLong(21),
+            archivedAt = if (it.isNull(22)) null else it.getLong(22),
             off = Tools.Group.parse(off), seqs = it.getInt(12),
-            originRoutineId = it.getString(13), originRunId = it.getString(14), promotedAt = if (it.isNull(15)) null else it.getLong(15),
+            originRoutineId = it.getString(13), originRunId = it.getString(14),
         )
     }
     // Sorted here, for there it would drag every output along.
@@ -627,7 +633,7 @@ internal fun SQLiteDatabase.write(was: Chat?, new: Chat) {
         put("agent_name", new.agent?.name); put("agent_kind", new.agent?.kind?.name)
         put("agent_role", new.agent?.role); put("agent_fork_entry_id", new.agent?.forkEntryId)
         put("pinned_at", new.pinnedAt); put("archived_at", new.archivedAt)
-        put("origin_routine_id", new.originRoutineId); put("origin_run_id", new.originRunId); put("promoted_at", new.promotedAt)
+        put("origin_routine_id", new.originRoutineId); put("origin_run_id", new.originRunId)
         put("id", new.id); put("title", new.title.sound()); put("summary", new.summary.sound()); put("updated_at", new.updatedAt); put("leaf", new.leaf)
         put("model", new.model.label); put("account", new.model.accountId); put("model_id", new.model.modelId); put("last_app", new.lastApp); put("picture_at", new.pictureAt)
         put("spent", new.spent); put("tokens_in", new.tokensIn); put("tokens_out", new.tokensOut); put("tools_off", new.off.joinToString(",") { it.name }); put("seqs", new.seqs)

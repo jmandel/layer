@@ -75,12 +75,12 @@ class HelmFormatTest {
         val prev = Locale.getDefault()
         Locale.setDefault(Locale.US)
         try {
-            val hourly = JobSpec.parse(JSONObject("""{"name":"Ride","when":{"everySeconds":3600},"ask":{"prompt":"Check"}}"""))
-            val every3h = JobSpec.parse(JSONObject("""{"name":"Check","when":{"everySeconds":10800},"ask":{"prompt":"Check"}}"""))
-            val daily = JobSpec.parse(JSONObject("""{"name":"Brief","when":{"daily":"08:00"},"ask":{"prompt":"Brief"}}"""))
-            val weekdays = JobSpec.parse(JSONObject("""{"name":"Standup","when":{"weekdays":"09:30"},"ask":{"prompt":"Prep"}}"""))
-            val once = JobSpec.parse(JSONObject("""{"name":"Remind","when":{"inSeconds":300},"ask":{"prompt":"Ping"}}"""))
-            val notif = JobSpec.parse(JSONObject("""{"name":"Ship","trigger":{"notification":{"packageName":"com.example.shop"}},"ask":{"prompt":"Check"}}"""))
+            val hourly = JobSpec.parse(JSONObject("""{"name":"Ride","when":{"everySeconds":3600},"ask":{"prompt":"Check"}}"""), source = "chat")
+            val every3h = JobSpec.parse(JSONObject("""{"name":"Check","when":{"everySeconds":10800},"ask":{"prompt":"Check"}}"""), source = "chat")
+            val daily = JobSpec.parse(JSONObject("""{"name":"Brief","when":{"daily":"08:00"},"ask":{"prompt":"Brief"}}"""), source = "chat")
+            val weekdays = JobSpec.parse(JSONObject("""{"name":"Standup","when":{"weekdays":"09:30"},"ask":{"prompt":"Prep"}}"""), source = "chat")
+            val once = JobSpec.parse(JSONObject("""{"name":"Remind","when":{"inSeconds":300},"ask":{"prompt":"Ping"}}"""), source = "chat")
+            val notif = JobSpec.parse(JSONObject("""{"name":"Ship","trigger":{"notification":{"packageName":"com.example.shop"}},"ask":{"prompt":"Check"}}"""), source = "chat")
 
             assertEquals("Hourly", formatCadence(hourly))
             assertEquals("Hourly", formatCadence(hourly, compact = true))

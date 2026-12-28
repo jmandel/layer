@@ -50,6 +50,10 @@ class Store(private val db: ChatDb) {
         open.value[id] ?: if (id in gone) null else db.read(id)?.also { c -> open.update { it + (id to c) }; keep(id, c) }
     }
 
+    /** A failed read must not be interpreted as deletion by a scheduled run. */
+    internal fun missing(id: String) = id !in db.lost.value && "$id.json" !in db.unread &&
+        id !in open.value && !db.has(id)
+
     // Forked workers start at zero. Count each chat's own charges once, even after eviction.
     internal fun childUsageSummary(rootId: String): BoardUsage = db.db {
         val charges = all("select id,tokens_in,tokens_out,spent from chats where id=? or agent_root_id=?", rootId, rootId) {

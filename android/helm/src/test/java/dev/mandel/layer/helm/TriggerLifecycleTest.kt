@@ -14,7 +14,7 @@ class TriggerLifecycleTest {
     private val root = Files.createTempDirectory("trigger").toFile()
     private val time = reading("2027-01-01T00:00:00Z")
     private val db = JobStore(File(root, "scheduled.db")) { time.now }
-    private val spec = spec("""{"everySeconds":900}""", """"ask":{"prompt":"Check shipping"}""")
+    private val spec = spec("""{"everySeconds":900}""", """"ask":{"prompt":"Check shipping"}""", source = "source")
     private val plan = db.change(db.propose("source", "add", null, spec, time), time)!!
     private val reply = Ask(newId(), "Try Tuesday", emptyList(), How.NEXT)
 
@@ -29,7 +29,7 @@ class TriggerLifecycleTest {
 
     private fun claim() = db.claim(plan.id, plan.revision, plan.next, time, true)!!.execution()
 
-    private fun working(chat: String = "linked"): Execution {
+    private fun working(chat: String = "source"): Execution {
         val run = claim()
         db.transition(run, TriggerAction.Triage)
         db.transition(run, TriggerAction.Escalate)
@@ -40,6 +40,13 @@ class TriggerLifecycleTest {
     private fun state(run: Execution) = db.trigger(run.lease!!.id)!!
 
     private fun reject(block: () -> Unit) = assertTrue(runCatching(block).isFailure)
+
+    @Test fun fallbackKeepsStructuredDeliverablesAndOwnerQuestionsReadable() {
+        val result = Disposition(TriggerAction.Resolve, """{"couplets":["First verse","Second verse"],"outcome":"Two stories"}""")
+        assertEquals("Two stories\n\nCouplets\nFirst verse\n\nSecond verse", result.fallback())
+        val question = Disposition(TriggerAction.NeedsOwner, """{"question":"Which day?"}""")
+        assertEquals("Which day?", question.fallback())
+    }
 
     @Test
     fun executionAndVersionFenceProgressAndDisposition() {
@@ -77,10 +84,10 @@ class TriggerLifecycleTest {
         val next = db.continueTrigger(selected, reply)
         assertEquals(first.claimId, next.lease!!.id)
         assertNotEquals(first.claimId, next.id)
-        assertEquals("linked", next.target)
+        assertEquals("source", next.target)
         assertTrue(next.input!!.contains("Which day?"))
         val resumed = next.execution()
-        db.admit(resumed, "linked")
+        db.admit(resumed, "source")
         reject { db.closeTrigger(selected, TriggerState.Resolved) }
         val current = state(first)
         db.closeTrigger(current, TriggerState.Dismissed)
@@ -100,12 +107,12 @@ class TriggerLifecycleTest {
     fun deletionClearsAllLinksAndWaitButPreservesHistory() {
         val resolved = working()
         db.transition(resolved, TriggerAction.Resolve, "{}")
-        db.finish(resolved.claimId, Outcome(ResultKind.Success, "private", "linked"))
+        db.finish(resolved.claimId, Outcome(ResultKind.Success, "private", "source"))
         val active = working()
-        db.replaceWait("linked", waitSpec("linked"), time) {}
-        db.forget("linked")
+        db.replaceWait("source", waitSpec("source"), time) {}
+        db.forget("source")
         reject { db.transition(active, TriggerAction.Resolve, "{}") }
-        db.finish(active.claimId, Outcome(ResultKind.Success, "private", "linked"))
+        db.finish(active.claimId, Outcome(ResultKind.Success, "private", "source"))
         assertEquals(TriggerState.Resolved, state(resolved).state)
         assertEquals(TriggerState.Unresolved, state(active).state)
         assertEquals("Chat deleted", state(active).summary)
@@ -170,7 +177,7 @@ class TriggerLifecycleTest {
         // 1. Resolved without notify() stays quiet EVEN with a linked chat, and routine remains Active.
         val quietRun = working()
         db.transition(quietRun, TriggerAction.Resolve, """{"outcome":"still waiting"}""")
-        val (afterQuiet, quietOut) = db.complete(quietRun.claimId, Outcome(ResultKind.Success, "Checked", chat = "chat-1"))!!
+        val (afterQuiet, quietOut) = db.complete(quietRun.claimId, Outcome(ResultKind.Success, "Checked", chat = "source"))!!
         assertTrue(quietOut.quiet)
         assertEquals(JobState.Active, afterQuiet.state)
         assertTrue(db.history(plan.id).first().quiet)
@@ -180,7 +187,7 @@ class TriggerLifecycleTest {
         db.transition(alertRun, TriggerAction.Resolve, """{"outcome":"changed"}""")
         val (afterAlert, alertOut) = db.complete(
             alertRun.claimId,
-            Outcome(ResultKind.Success, "Changed", chat = "chat-1", notice = "Alert\nChanged"),
+            Outcome(ResultKind.Success, "Changed", chat = "source", notice = "Alert\nChanged"),
         )!!
         assertFalse(alertOut.quiet)
         assertEquals(JobState.Active, afterAlert.state)
@@ -188,7 +195,7 @@ class TriggerLifecycleTest {
         // 3. NeedsOwner is NEVER quiet (owner attention required).
         val helpRun = working()
         db.transition(helpRun, TriggerAction.NeedsOwner, """{"question":"Which account?"}""")
-        val (_, helpOut) = db.complete(helpRun.claimId, Outcome(ResultKind.Success, "Need input", chat = "chat-1"))!!
+        val (_, helpOut) = db.complete(helpRun.claimId, Outcome(ResultKind.Success, "Need input", chat = "source"))!!
         assertFalse(helpOut.quiet)
 
         // 4. Conflicting done flag on duplicate resolve is rejected; done=true finishes the routine cleanly.
@@ -199,7 +206,7 @@ class TriggerLifecycleTest {
         reject { db.transition(doneRun, TriggerAction.Resolve, """{"outcome":"complete"}""", done = false) }
         val (afterDone, doneOut) = db.complete(
             doneRun.claimId,
-            Outcome(ResultKind.Success, "Complete", chat = "chat-1", notice = "Complete\nAll set"),
+            Outcome(ResultKind.Success, "Complete", chat = "source", notice = "Complete\nAll set"),
         )!!
         assertFalse(doneOut.quiet)
         assertEquals(JobState.Finished, afterDone.state)
@@ -211,7 +218,7 @@ class TriggerLifecycleTest {
         val run = db.claim(p.id, p.revision, 0, time, true, p.armGeneration)!!.execution()
         db.transition(run, TriggerAction.Triage)
         db.transition(run, TriggerAction.Escalate)
-        db.admit(run, "agent")
+        db.admit(run, "origin")
         return run
     }
 
@@ -269,7 +276,7 @@ class TriggerLifecycleTest {
         assertEquals("waiting", p.activePhase)
         assertTrue(p.armGeneration > run.armGeneration)
         assertEquals(run.revision, p.revision)
-        val edited = JobSpec.parse(JSONObject(p.spec.json).put("initialPhase", "check"))
+        val edited = JobSpec.parse(JSONObject(p.spec.json).put("initialPhase", "check"), source = "origin")
         assertFalse(p.spec.resetScratch(edited))
         val next = db.change(db.propose("origin", "add", p.id, edited, time), time)!!
         assertEquals("check", next.activePhase)

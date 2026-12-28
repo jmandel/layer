@@ -40,7 +40,6 @@ internal data class Plan(
     val consumed: Long = Long.MIN_VALUE,
     val failures: Int = 0,
     val zone: String = "",
-    val sharedChat: String? = null,
     val reason: String? = null,
     val parentRun: String? = null,
     val epoch: Long? = null,
@@ -177,6 +176,7 @@ internal data class Outcome(
     val notice: String? = null,
     val neutral: Boolean = false,
     val quiet: Boolean = false,
+    val originMissing: Boolean = false,
 )
 
 internal data class Record(
@@ -204,12 +204,12 @@ internal data class JobList(
 internal class JobStore(file: File, private val now: () -> Long = System::currentTimeMillis) : AutoCloseable {
     private val db = SQLiteDatabase.openOrCreateDatabase(file, null)
     private val columns =
-        "id,source,spec,revision,state,due,elapsed,boot,consumed,failures,zone,sharedChat,reason,parentRun,epoch,matches,suppressed,kind,untilMs,activePhase,armGeneration,timeoutAt,armState,phaseEpochs,phaseTriggerId,previousShortWake,lastShortWake"
+        "id,source,spec,revision,state,due,elapsed,boot,consumed,failures,zone,reason,parentRun,epoch,matches,suppressed,kind,untilMs,activePhase,armGeneration,timeoutAt,armState,phaseEpochs,phaseTriggerId,previousShortWake,lastShortWake"
 
     init {
         db.enableWriteAheadLogging()
         try {
-            check(db.version in 0..6) { "Unsupported schedule database" }
+            check(db.version in 0..7) { "Unsupported schedule database" }
             transaction { upgrade() }
         } catch (e: Throwable) {
             db.close()
@@ -238,7 +238,6 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
             add("jobs", "kind TEXT NOT NULL DEFAULT 'ROUTINE'")
             add("jobs", "untilMs INTEGER")
             add("jobs", "epoch INTEGER")
-            add("jobs", "sharedChat TEXT")
             add("jobs", "reason TEXT")
             add("jobs", "matches INTEGER NOT NULL DEFAULT 0")
             add("jobs", "suppressed INTEGER NOT NULL DEFAULT 0")
@@ -281,6 +280,7 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
         }
         db.execSQL("""CREATE TABLE IF NOT EXISTS alarm_registrations(uri TEXT PRIMARY KEY, job TEXT NOT NULL,
             revision INTEGER NOT NULL, generation INTEGER NOT NULL, due INTEGER NOT NULL, desired INTEGER NOT NULL)""")
+        if (db.version < 7) migrateConversationModes()
         if (db.version == 0) {
             backfill()
             db.execSQL(
@@ -332,10 +332,41 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
             db.execSQL("CREATE INDEX IF NOT EXISTS run_arm ON runs(job,revision,armGeneration,kind)")
         }
         validateRows()
+        if (db.version < 7) {
+            // A previous destination may still contain findings. Keep its link for review,
+            // but never continue that exchange against the newly bound origin.
+            rows("""SELECT t.id,t.dataJson FROM triggers t JOIN jobs j ON j.id=t.job
+                WHERE j.revision=t.revision AND t.chat<>j.source AND t.state NOT IN ('Resolved','Dismissed')
+                AND json_extract(j.spec,'$.threadMode')='THIS_CHAT'""") {
+                getString(0) to getString(1)
+            }.forEach { (id, data) ->
+                val old = requireNotNull(trigger(id))
+                append(old, TriggerState.Unresolved, "System", null, data, "Review previous chat")
+            }
+        }
         // Rebuild desired identities and retain any interrupted installation for cancellation.
         db.execSQL("UPDATE alarm_registrations SET desired=0")
         rows("SELECT $columns FROM jobs WHERE timeoutAt IS NOT NULL") { plan() }.forEach { journal(it, true) }
-        db.version = 6
+        db.version = 7
+    }
+
+    private fun migrateConversationModes() {
+        // Keep past run/trigger destinations. Only future admissions use the new binding.
+        for (table in listOf("jobs", "proposals")) {
+            rows("SELECT id,spec FROM $table") { getString(0) to getString(1) }.forEach { (id, raw) ->
+                val spec = runCatching { JSONObject(raw) }.getOrNull() ?: return@forEach
+                when (spec.optString("threadMode")) {
+                    "SHARED" -> spec.put("threadMode", "THIS_CHAT")
+                    "NEW_PER_RUN" -> spec.put("threadMode", "NEW_CHAT")
+                    else -> return@forEach
+                }
+                if (!spec.has("ask") && !spec.has("agent")) spec.remove("threadMode")
+                db.execSQL("UPDATE $table SET spec=? WHERE id=?", arrayOf(spec.toString(), id))
+            }
+        }
+        if ("sharedChat" in rows("PRAGMA table_info(jobs)") { getString(1) }) {
+            db.execSQL("ALTER TABLE jobs DROP COLUMN sharedChat")
+        }
     }
 
     /** Do not let one unreadable envelope disable repair of every other alarm. */
@@ -465,19 +496,18 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
             getString(10).orEmpty(),
             getString(11),
             getString(12),
-            getString(13),
-            if (isNull(14)) null else getLong(14),
-            getInt(15),
-            getInt(16), getString(19), getLong(20), if (isNull(21)) null else getLong(21),
-            ArmState.valueOf(getString(22)), getString(23)?.let { raw ->
+            if (isNull(13)) null else getLong(13),
+            getInt(14),
+            getInt(15), getString(18), getLong(19), if (isNull(20)) null else getLong(20),
+            ArmState.valueOf(getString(21)), getString(22)?.let { raw ->
                 val epochs = JSONObject(raw)
                 epochs.keys().asSequence().associateWith { epochs.getLong(it) }
-            }.orEmpty(), getString(24),
-            if (isNull(25)) null else getLong(25), if (isNull(26)) null else getLong(26))
+            }.orEmpty(), getString(23),
+            if (isNull(24)) null else getLong(24), if (isNull(25)) null else getLong(25))
 
     private fun save(p: Plan) {
         db.execSQL(
-            "INSERT OR REPLACE INTO jobs($columns) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "INSERT OR REPLACE INTO jobs($columns) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             arrayOf<Any?>(
                 p.id,
                 p.source,
@@ -490,7 +520,6 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
                 p.consumed,
                 p.failures,
                 p.zone,
-                p.sharedChat,
                 p.reason,
                 p.parentRun,
                 p.epoch,
@@ -952,10 +981,10 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
         } else null
         if (id != null && old == null && pendingAdd == null) error("No such job")
         val target = old ?: pendingAdd?.plan
-        val linksPersonal = spec?.threadMode == ConversationMode.THIS_CHAT || target?.spec?.threadMode == ConversationMode.THIS_CHAT
+        val bindsOrigin = spec?.threadMode == ConversationMode.THIS_CHAT || target?.spec?.threadMode == ConversationMode.THIS_CHAT
         if (action in setOf("add", "resume", "runNow")) {
-            require(!linksPersonal || target == null || target.source == source) {
-                "Manage this personal-chat routine from its originating chat"
+            require(!bindsOrigin || target == null || target.source == source) {
+                "Manage this routine from its originating chat"
             }
         }
         if (action == "add" && spec?.threadMode == ConversationMode.THIS_CHAT) {
@@ -1034,7 +1063,7 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
         return when (request.action) {
             "add" -> {
                 check(!running(p.id)) { "Stop the running job first" }
-                val edited = p.copy(revision = rev, sharedChat = null, consumed = old?.consumed ?: Long.MIN_VALUE,
+                val edited = p.copy(revision = rev, consumed = old?.consumed ?: Long.MIN_VALUE,
                     previousShortWake = old?.previousShortWake, lastShortWake = old?.lastShortWake)
                 if (p.spec.phased) edited.armPhase(p.spec.initialPhase!!, newGeneration(), clock) else edited.armed(clock)
             }
@@ -1447,6 +1476,9 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
             return@transaction p.copy(state = JobState.Finished) to outcome
         }
         trim(job)
+        if (result.originMissing && p.spec.chatId == p.source && generation == p.armGeneration) {
+            return@transaction pauseMissingOrigin(p) to outcome
+        }
         if (p.spec.phased) {
             if (generation != p.armGeneration || activePhase != p.activePhase || p.armState != ArmState.Claimed ||
                 db.count("SELECT count(*) FROM trigger_events WHERE triggerId=? AND runId=?", p.phaseTriggerId ?: "", id) == 0L)
@@ -1529,10 +1561,14 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
 
     data class ChatRemoval(val triggers: Set<String>, val wait: Plan?, val routines: List<Plan> = emptyList())
 
-    fun detach(chat: String) = db.execSQL("UPDATE jobs SET sharedChat=NULL WHERE sharedChat=?", arrayOf(chat))
+    private fun pauseMissingOrigin(p: Plan): Plan {
+        db.delete("inbox", "job=?", arrayOf(p.id))
+        db.delete("proposals", "id=?", arrayOf(p.id))
+        attention(p.id, p.source, "Linked chat deleted")
+        return move(p, p.inactive("Linked chat deleted").copy(epoch = null), "paused")
+    }
 
     fun forget(source: String): ChatRemoval = transaction {
-        detach(source)
         val linked = rows("SELECT $triggerColumns FROM triggers t WHERE chat=?", source) { occurrence() }
         linked.forEach { t ->
             append(
@@ -1549,19 +1585,13 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
         db.delete("proposals", "source=?", arrayOf(source))
         db.delete("attention", "source=?", arrayOf(source))
         val bound = plans().filter { it.spec.waitHop == 0 && it.source == source && it.spec.threadMode == ConversationMode.THIS_CHAT }
-        bound.forEach { p ->
-            move(p, p.inactive("Linked chat deleted").copy(epoch = null), "paused")
-            db.delete("inbox", "job=?", arrayOf(p.id))
-            db.delete("proposals", "id=?", arrayOf(p.id))
-            attention(p.id, p.source, "Linked chat deleted")
-        }
+        bound.forEach { pauseMissingOrigin(it) }
         ChatRemoval(linked.map { it.id }.toSet(), wait, bound)
     }
 
     fun purgeChat(source: String): ChatRemoval {
         val result = transaction {
             db.pragma("PRAGMA secure_delete = ON")
-            detach(source)
             val bound = plans().filter { it.spec.waitHop == 0 && it.source == source && it.spec.threadMode == ConversationMode.THIS_CHAT }
             val linked = rows("SELECT id FROM triggers WHERE chat=?", source) { getString(0) }.toMutableSet()
             plans().filter { it.phaseTriggerId in linked && it !in bound }.forEach {
@@ -1628,14 +1658,14 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
             it.revision == run.revision && it.armGeneration == run.armGeneration &&
                 (!it.spec.phased || it.armState == ArmState.Claimed && it.phaseTriggerId == run.lease?.id && it.activePhase == run.activePhase) &&
                 it.spec == run.spec &&
-                (!run.personalTarget || it.source == run.source && run.spec.chatId == it.source) &&
+                (!run.targetsOrigin || it.source == run.source && run.spec.chatId == it.source) &&
                 db.count("SELECT count(*) FROM runs WHERE id=? AND job=? AND kind='Running'", run.claimId, it.id) == 1L &&
                 (it.spec.waitHop == 0 || it.state == JobState.Admitting && now() < run.deadline && run.fence == fence(run.source))
         } == true
 
     fun admit(run: Execution, chat: String) = transaction {
         check(valid(run)) { "Expired or cancelled" }
-        if (run.personalTarget) check(chat == run.source && chat == run.spec.chatId) { "Invalid personal chat target" }
+        if (run.targetsOrigin) check(chat == run.source && chat == run.spec.chatId) { "Invalid originating chat target" }
         if (run.spec.waitHop > 0) db.execSQL("UPDATE jobs SET state='Finished' WHERE id=?", arrayOf(run.jobId))
         if (run.spec.waitHop == 0) {
             val t = checkNotNull(current(run))
@@ -1643,12 +1673,6 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
             run.lease!!.version = append(t, t.state, "System", run.claimId, kind = "Chat linked", chat = chat)
         }
         db.execSQL("UPDATE runs SET chat=? WHERE id=?", arrayOf(chat, run.claimId))
-    }
-
-    fun link(run: Execution, chat: String) = transaction {
-        if (run.shared && run.reply == null && run.lease?.id?.let(::trigger)?.chat == chat)
-            db.execSQL("UPDATE jobs SET sharedChat=? WHERE id=? AND revision=? AND armGeneration=?",
-                arrayOf<Any>(chat, run.jobId, run.revision, run.armGeneration))
     }
 
     fun watchScratch(chain: String, args: JSONObject) = transaction { db.scoped("watch_values", "chain", chain, args) }

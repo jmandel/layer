@@ -116,7 +116,7 @@ data class Chat(
     val off: Set<Tools.Group> = emptySet(),
     /** The last [Entry.seq] given. */
     val seqs: Int = 0,
-    val originRoutineId: String? = null, val originRunId: String? = null, val promotedAt: Long? = null,
+    val originRoutineId: String? = null, val originRunId: String? = null,
     val agent: AgentLink? = null,
     val pinnedAt: Long? = null,
     val archivedAt: Long? = null,
@@ -168,12 +168,12 @@ data class Chat(
 
     /** A new chat holding this branch up to [id]. */
     fun branch(id: String): Chat = Chat(newId(), title, pathTo(id), id, model, System.currentTimeMillis(), off = off, seqs = seqs,
-        originRoutineId = originRoutineId, originRunId = originRunId, promotedAt = promotedAt ?: originRoutineId?.let { System.currentTimeMillis() })
+        originRoutineId = originRoutineId, originRunId = originRunId)
 
     internal fun triggerAnchor(id: String): Entry? = path.firstOrNull { it.routineRunId == id }
 
     val head get() = Head(
-        id, title, summary, updatedAt, originRoutineId, originRunId, promotedAt,
+        id, title, summary, updatedAt, originRoutineId, originRunId,
         pinnedAt = pinnedAt, archivedAt = archivedAt,
         createdAt = entries.minOfOrNull { it.at } ?: updatedAt,
         tokensIn = tokensIn,
@@ -195,7 +195,6 @@ data class Head(
     val updatedAt: Long,
     val originRoutineId: String? = null,
     val originRunId: String? = null,
-    val promotedAt: Long? = null,
     val createdAt: Long = updatedAt,
     val tokensIn: Long = 0,
     val tokensOut: Long = 0,
@@ -208,7 +207,6 @@ data class Head(
     val pinnedAt: Long? = null,
     val archivedAt: Long? = null,
 ) {
-    val personal get() = originRoutineId == null || promotedAt != null
     val totalTokens get() = tokensIn + tokensOut
 }
 
@@ -285,7 +283,7 @@ class Chats(ctx: Context) {
                 JSONObject().put("rootId", it.rootId).put("parentId", it.parentId).put("name", it.name)
                     .put("kind", it.kind.name).put("role", it.role).put("forkEntryId", it.forkEntryId)
             })
-            .put("originRoutineId", c.originRoutineId).put("originRunId", c.originRunId).put("promotedAt", c.promotedAt)
+            .put("originRoutineId", c.originRoutineId).put("originRunId", c.originRunId)
             .put("id", c.id).put("title", c.title).put("updatedAt", c.updatedAt).put("leaf", c.leaf ?: "")
             .put("model", JSONObject().put("label", c.model.label).put("account", c.model.accountId ?: "").put("id", c.model.modelId ?: ""))
             .put("lastApp", c.lastApp ?: "").put("pictureAt", c.pictureAt ?: "").put("spent", c.spent).put("tokensIn", c.tokensIn).put("tokensOut", c.tokensOut).put("off", JSONArray(c.off.map { it.name }))
@@ -322,7 +320,6 @@ class Chats(ctx: Context) {
                     AgentLink(it.getString("rootId"), it.getString("parentId"), it.getString("name"),
                         AgentKind.valueOf(it.getString("kind")), it.getString("role"), it.opt("forkEntryId") as? String)
                 },
-                promotedAt = (o.opt("promotedAt") as? Number)?.toLong(),
                 id = o.getString("id"), title = o.optString("title"), updatedAt = o.optLong("updatedAt"),
                 leaf = o.optString("leaf").ifEmpty { null },
                 model = ModelChoice(m.optString("label").ifEmpty { "Auto" }, m.optString("account").ifEmpty { null }, m.optString("id").ifEmpty { null }),

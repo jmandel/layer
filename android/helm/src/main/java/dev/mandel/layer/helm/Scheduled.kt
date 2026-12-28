@@ -168,7 +168,7 @@ private fun Definition(
                     color = scheme.primary,
                 )
             }
-        } else {
+        } else if (spec.chatId != null || spec.threadMode != null) {
             Detail(threadText)
         }
     }
@@ -391,8 +391,6 @@ internal fun androidx.compose.foundation.lazy.LazyListScope.routineItems(
     data: Dashboard?,
     list: JobList,
     query: String,
-    archiveOpen: Boolean,
-    toggleArchive: () -> Unit,
     runsOpen: Boolean,
     toggleRuns: () -> Unit,
     onOpen: (String) -> Unit,
@@ -511,59 +509,46 @@ internal fun androidx.compose.foundation.lazy.LazyListScope.routineItems(
             if (group.size == 1 || expanded) group.forEach { TriggerRow(it, showName = group.size == 1, onOpen) }
         }
     }
-    if (data.runs.isNotEmpty() || data.archive.isNotEmpty()) {
+    if (data.runs.isNotEmpty()) {
         section("History")
-        if (data.archive.isNotEmpty()) {
-            item("archive") {
-                DisclosureRow(
-                    title = "Routine chats",
-                    expanded = archiveOpen,
-                    onToggle = toggleArchive,
-                    summary = pluralize(data.archive.size, "chat"),
-                )
-            }
-            if (archiveOpen) items(data.archive, key = { "archive:${it.id}" }) { h -> WorkRow(h.title, h.summary) { chat(h.id) } }
+        val allRuns = data.runs.flatten()
+        item("runsToggle") {
+            DisclosureRow(
+                title = "Run log",
+                expanded = runsOpen,
+                onToggle = toggleRuns,
+                summary = runLogSummary(allRuns),
+            )
         }
-        if (data.runs.isNotEmpty()) {
-            val allRuns = data.runs.flatten()
-            item("runsToggle") {
-                DisclosureRow(
-                    title = "Run log",
-                    expanded = runsOpen,
-                    onToggle = toggleRuns,
-                    summary = runLogSummary(allRuns),
-                )
-            }
-            if (runsOpen) {
-                item("retained") { Detail("Up to 30 completed runs per routine") }
-                items(data.runs, key = { "record:${it.first().id}" }) { group ->
-                    var expanded by rememberSaveable(group.first().id) { mutableStateOf(false) }
-                    if (group.size > 1) {
-                        DisclosureRow(
-                            title = pluralize(group.size, "quiet run"),
-                            expanded = expanded,
-                            onToggle = { expanded = !expanded },
-                        )
-                    }
-                    if (group.size == 1 || expanded)
-                        group.forEach { r ->
-                            key(r.id) {
-                                val ctx = LocalContext.current
-                                val is24Hour = DateFormat.is24HourFormat(ctx)
-                                var show by rememberSaveable(r.id) { mutableStateOf(false) }
-                                WorkRow(r.name, r.result.kind.name + " · " + formatHumanTime(r.at, is24Hour = is24Hour)) { show = !show }
-                                if (show) {
-                                    Detail(r.result.text.ifBlank { "No output" })
-                                    FlowRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                                        r.result.chat?.let { id -> InlineAction("Open chat") { chat(id) } }
-                                        if (list.plans.any { it.id == r.job }) InlineAction("Open routine") { onOpen(r.job) }
-                                    }
+        if (runsOpen) {
+            item("retained") { Detail("Up to 30 completed runs per routine") }
+            items(data.runs, key = { "record:${it.first().id}" }) { group ->
+                var expanded by rememberSaveable(group.first().id) { mutableStateOf(false) }
+                if (group.size > 1) {
+                    DisclosureRow(
+                        title = pluralize(group.size, "quiet run"),
+                        expanded = expanded,
+                        onToggle = { expanded = !expanded },
+                    )
+                }
+                if (group.size == 1 || expanded)
+                    group.forEach { r ->
+                        key(r.id) {
+                            val ctx = LocalContext.current
+                            val is24Hour = DateFormat.is24HourFormat(ctx)
+                            var show by rememberSaveable(r.id) { mutableStateOf(false) }
+                            WorkRow(r.name, r.result.kind.name + " · " + formatHumanTime(r.at, is24Hour = is24Hour)) { show = !show }
+                            if (show) {
+                                Detail(r.result.text.ifBlank { "No output" })
+                                FlowRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                    r.result.chat?.takeIf { it in knownChats }?.let { id -> InlineAction("Open chat") { chat(id) } }
+                                    if (list.plans.any { it.id == r.job }) InlineAction("Open routine") { onOpen(r.job) }
                                 }
                             }
                         }
-                }
-                if (more != null) item("more") { InlineAction("Load older runs", onClick = more) }
+                    }
             }
+            if (more != null) item("more") { InlineAction("Load older runs", onClick = more) }
         }
     }
 }
@@ -655,6 +640,8 @@ internal fun Scheduled(
         return
     }
     val access by jobs.access.collectAsState()
+    val heads by ctx.agent.list.collectAsState()
+    val knownChats = remember(heads) { heads?.mapTo(mutableSetOf()) { it.id } }
     val records by
         produceState(emptyList<Record>(), selected, list) {
             value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { jobs.history(selected) }
@@ -759,7 +746,7 @@ internal fun Scheduled(
                 onLeadingClick = back,
                 trailing = {
                     if (p != null && p.spec.waitHop == 0) {
-                        RoutineMenu(p, records.any { it.result.kind == ResultKind.Running }, back)
+                        RoutineMenu(p, back)
                     }
                 })
         }) { top ->
@@ -767,7 +754,7 @@ internal fun Scheduled(
                 if (p == null) {
                     if (list.loaded) item { Detail("Routine no longer available") }
                 } else {
-                    val destination = p.chatDestination()
+                    val destination = p.chatDestination(knownChats)
                     val is24Hour = DateFormat.is24HourFormat(ctx)
                     item("definition:${p.id}") {
                         HelmCard {
@@ -796,7 +783,7 @@ internal fun Scheduled(
                             if (p.notification != null) Detail("${pluralize(p.matches, "match", "matches")} · ${p.suppressed} suppressed")
                             if (p.failures >= 3 && p.reason == null) Detail("Paused after ${p.failures} failed runs.")
                         }
-                        Actions(p, records.any { it.result.kind == ResultKind.Running }, access)
+                        Actions(p, records.any { it.result.kind == ResultKind.Running }, access, p.spec.chatId != null && destination == null)
                     }
                     routineWorkspaceItems(
                         plan = p,
@@ -864,7 +851,7 @@ internal fun Scheduled(
                                         )
                                     }
                                     if (r.result.text.isNotBlank()) SelectionContainer { Text(r.result.text, style = MaterialTheme.typography.bodyMedium) }
-                                    distinctRecordChat(r.result.chat, destination)?.let { id ->
+                                    distinctRecordChat(r.result.chat, destination)?.takeIf { knownChats == null || it in knownChats }?.let { id ->
                                         InlineAction("Open chat") { openChat(id) }
                                     }
                                 }
@@ -877,19 +864,13 @@ internal fun Scheduled(
 }
 
 @Composable
-private fun RoutineMenu(plan: Plan, running: Boolean, back: () -> Unit) {
+private fun RoutineMenu(plan: Plan, back: () -> Unit) {
     val jobs = LocalContext.current.jobs
     var menu by remember(plan.id) { mutableStateOf(false) }
     var deleting by remember(plan.id) { mutableStateOf(false) }
     Box {
         LayerIconButton(LayerIcons.More, "More routine options", onClick = { menu = true })
         DropdownMenu(menu, { menu = false }) {
-            if (plan.spec.threadMode == ConversationMode.SHARED && plan.sharedChat != null && !running) {
-                DropdownMenuItem(
-                    text = { Text("Use a new chat for future runs") },
-                    onClick = { menu = false; jobs.change { jobs.startFresh(plan.id) } },
-                )
-            }
             DropdownMenuItem(
                 text = { Text("Delete routine", color = MaterialTheme.colorScheme.error) },
                 onClick = { menu = false; deleting = true },
@@ -915,13 +896,7 @@ private fun RoutineMenu(plan: Plan, running: Boolean, back: () -> Unit) {
 }
 
 @Composable
-private fun ChatLink(plan: Plan, openChat: (String) -> Unit) {
-    val dest = plan.chatDestination() ?: return
-    TextButton({ openChat(dest.id) }) { Text(dest.actionLabel) }
-}
-
-@Composable
-private fun Actions(plan: Plan, running: Boolean, access: Boolean) {
+private fun Actions(plan: Plan, running: Boolean, access: Boolean, missingChat: Boolean) {
     val jobs = LocalContext.current.jobs
     if (plan.spec.waitHop > 0) {
         Column(Modifier.padding(top = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -935,13 +910,13 @@ private fun Actions(plan: Plan, running: Boolean, access: Boolean) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             if (running) {
                 FilledTonalButton({ jobs.change { jobs.stopRoutine(plan.id) } }, Modifier.weight(1f)) { Text("Stop") }
-            } else if ((!plan.spec.phased || plan.wakeable) && plan.state != JobState.Finished && plan.reason != "Review access" && plan.reason != "Linked chat deleted") {
+            } else if ((!plan.spec.phased || plan.wakeable) && plan.state != JobState.Finished && plan.reason != "Review access" && !missingChat && plan.reason != "Linked chat deleted") {
                 FilledTonalButton({ change("runNow") }, Modifier.weight(1f)) { Text("Run now") }
             }
             if (plan.active) {
                 OutlinedButton({ change("pause") }, Modifier.weight(1f)) { Text("Pause") }
             }
-            if (plan.state == JobState.Paused && plan.reason != "Linked chat deleted" && (access || !plan.requiresExactAlarm)) {
+            if (plan.state == JobState.Paused && !missingChat && plan.reason != "Linked chat deleted" && (access || !plan.requiresExactAlarm)) {
                 Box(Modifier.weight(1f)) {
                     AccessButton(plan) {
                         FilledTonalButton({ change("resume") }, Modifier.fillMaxWidth()) {

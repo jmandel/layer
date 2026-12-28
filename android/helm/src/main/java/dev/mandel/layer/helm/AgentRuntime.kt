@@ -51,7 +51,7 @@ internal class AgentRuntime(
         val link = AgentLink(parentId, parentId, spec.name, kind, spec.task, boundary)
         val child = base.copy(title = spec.name, agent = link, model = spec.model ?: parent.model,
             off = AgentPolicy.disabled(parent, spec.tools), updatedAt = System.currentTimeMillis(),
-            originRoutineId = null, originRunId = null, promotedAt = null,
+            originRoutineId = null, originRunId = null,
             spent = 0, tokensIn = 0, tokensOut = 0)
         dispatch(parentId, swarm.register(child, parent.title, spec.task))
         return member(parentId, spec.name)

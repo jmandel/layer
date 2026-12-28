@@ -21,9 +21,45 @@ class ScheduledRunnerTest {
         assertTrue(all.off.isEmpty())
         val narrow = JobSpec.parse(JSONObject(all.json).apply {
             getJSONObject("ask").put("off", org.json.JSONArray(listOf("SCREENS")))
-        }, setOf(Tools.Group.LINUX))
+        }, setOf(Tools.Group.LINUX), source = "origin")
         assertEquals(setOf(Tools.Group.PHONE, Tools.Group.LINUX), narrow.off)
-        assertEquals(narrow, JobSpec.parse(JSONObject(narrow.json)))
+        assertEquals(narrow, JobSpec.parse(JSONObject(narrow.json), source = "origin"))
+    }
+
+    @Test fun restrictedAgentOperationsExplainTheScheduledAlternative() = runBlocking {
+        val prelude = File("src/main/assets/prelude.js").readText()
+        val js = JsSession({ AgentPolicy.prelude(true, false, null) + prelude }) { _, _ ->
+            AgentPolicy.requireInteractive(scheduled = true, guest = false)
+            error("Model lookup must not be reached")
+        }
+        try {
+            for (op in listOf("agentSpawn", "swarmSpawn", "boardRead")) {
+                val error = js.run("""print(_call("$op", '{}'))""", 3000) {}
+                assertTrue(error, "llm.ask" in error && "llm.askAll" in error)
+            }
+        } finally { js.close() }
+    }
+
+    @Test fun scheduledPreludeOmitsCoordinatorToolsAndFencesCallsAfterDisposition() = runBlocking {
+        val prelude = File("src/main/assets/prelude.js").readText()
+        for (later in listOf("sleep(1)", "notify('extra','notice')", "trigger.update({})", "llm.ask('auto','more')")) {
+            val calls = mutableListOf<String>()
+            var closed = false
+            val js = JsSession({ AgentPolicy.prelude(true, false, null) + prelude + TRIGGER_BRIDGE },
+                nap = { calls += "sleep" }) { op, args ->
+                calls += op
+                if (op == "trigger") closed = args.getString("action") != "update"
+                ""
+            }
+            js.beforeOperation = { if (closed) throw Halt() }
+            try {
+                assertEquals("undefined undefined undefined function",
+                    js.run("print(typeof agents, typeof swarm, typeof board, typeof llm.askAll)", 3000) {})
+                js.run("trigger.update({}); trigger.resolve({outcome:'done'}); $later", 3000) {}
+                assertTrue(js.halted)
+                assertEquals(listOf("trigger", "trigger"), calls)
+            } finally { js.close() }
+        }
     }
 
     @Test fun preludeRunsKnownStepsWithoutInference() = runBlocking {
@@ -315,7 +351,7 @@ class ScheduledRunnerTest {
         val interval = spec("""{"everySeconds":3600}""")
         val exact = spec("""{"daily":"07:00"}""")
         val notif = JobSpec.parse(
-            JSONObject("""{"name":"Ship","trigger":{"notification":{"packageName":"com.example.shop"}},"ask":{"prompt":"Check"}}"""),
+            JSONObject("""{"name":"Ship","trigger":{"notification":{"packageName":"com.example.shop"}},"ask":{"prompt":"Check"}}"""), source = "origin",
         )
         assertEquals(INTERVAL_TIMEOUT_MS, Execution(interval, background = true).timeoutMs())
         assertEquals(BACKGROUND_TIMEOUT_MS, Execution(notif, background = true).timeoutMs())

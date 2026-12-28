@@ -352,7 +352,7 @@ class Agent(private val app: Context) {
             val policy = contextPolicy(chatId, model, run)
             val reading = snapshot?.request?.let {
                 // Limits can arrive mid-stream. Preserve the exact messages and strategy sent.
-                it.copy(tokenLimit = ContextBudget(policy.limit, it.sharedRoutine).tokens)
+                it.copy(tokenLimit = ContextBudget(policy.limit, it.routineContext).tokens)
             } ?: try {
                 // Coalesce closely spaced saves and allow a prepared request to supersede this preview.
                 delay(75)
@@ -362,7 +362,7 @@ class Agent(private val app: Context) {
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
-                // A shared run may already exceed its budget. Keep the last valid reading.
+                // A routine run may already exceed its budget. Keep the last valid reading.
                 return@transformLatest
             }
             if (key.capabilities == capabilityRevision.value && key.linuxReady == linux.ready &&
@@ -741,12 +741,6 @@ class Agent(private val app: Context) {
         worker.foreground = false
         worker.checkingAdmission = { app.jobs.checkAdmission(it) }
         worker.admitting = { run,id -> app.jobs.admit(run,id) }
-        worker.promoted = { id -> app.jobs.scope.launch { app.jobs.detach(id) } }
-        worker.linked = { run,id ->
-            val durable = chats.db.skeleton(id)
-            if (durable?.originRoutineId == run.jobId && durable.promotedAt == null &&
-                durable.entries.any { it.routineRunId == run.claimId }) app.jobs.link(run,id)
-        }
     }
     private fun childAccess(id: String) = worker.child(id)?.let { worker.agents.access(chat(id), it) }
 
@@ -1041,19 +1035,8 @@ class Agent(private val app: Context) {
         script = ::script,
         chat = { run, prompt ->
             ready.await()
-            val target =
-                if (run.personalTarget) {
-                    val id = requireNotNull(run.targetChatId)
-                    require(id == run.source && id == run.spec.chatId)
-                    id
-                } else {
-                    run.targetChatId?.takeIf { id ->
-                        run.reply != null ||
-                            !run.shared ||
-                            chat(id)?.let { it.originRoutineId == run.jobId && it.promotedAt == null } == true
-                    }
-                }
-            try { worker.scheduled(target ?: newId(), run.copy(targetChatId = target), prompt) } finally { syncNow() }
+            val target = run.targetChatId
+            try { worker.scheduled(target ?: newId(), run, prompt) } finally { syncNow() }
         },
         onWorkspaceTriageError = { run, file, err ->
             app.jobs.disableWorkspaceTriage(run.jobId, "Disabled after error in $file: ${err.take(220)}", "System")
@@ -1203,14 +1186,12 @@ class Agent(private val app: Context) {
                 val historyMode = a.optString("history", "auto").ifBlank { "auto" }
                 require(historyMode in setOf("auto", "fresh")) { "history must be 'auto' or 'fresh'" }
                 val (state, input) = trialFixture(plan, tid, a)
-                val parentChat = store.chat(parentChatId)
-                val sharedChat = plan.sharedChat?.let { store.chat(it) }
+                val parentChat = plan.spec.chatId?.let(store::chat)
                 val initialChat = TrialSession.snapshotChat(
                     trialId = tid,
                     plan = plan,
                     parentChat = parentChat,
-                    parentActiveTurnId = store.run(parentChatId)?.turnId,
-                    sharedRoutineChat = sharedChat,
+                    parentActiveTurnId = parentChat?.let { store.run(it.id)?.turnId },
                     historyMode = historyMode,
                 )
                 val exec = Execution(
@@ -1239,7 +1220,7 @@ class Agent(private val app: Context) {
                     .put("id", tid)
                     .put("jobId", plan.id)
                     .put("name", plan.spec.name)
-                    .put("threadMode", plan.spec.threadMode.name)
+                    .put("threadMode", plan.spec.threadMode?.name)
                     .put("history", historyMode)
                     .toString()
             }
@@ -1518,7 +1499,7 @@ class Agent(private val app: Context) {
         return ContextPolicy.resolve(
             limit = limit,
             onPhone = effective.onPhone,
-            shared = run?.shared == true,
+            routine = run?.routineTurn == true,
             guest = guests.containsKey(id) || trials.containsKey(id) || worker.child(id) != null,
         )
     }
@@ -1537,6 +1518,7 @@ class Agent(private val app: Context) {
     private fun told(id: String): Pair<String, List<ToolDef>> {
         val phone = servers.containsKey(id)
         val run = execution(id)
+        run?.effects?.disposition?.let { return it.instruction to emptyList() }
         val job = run?.spec
         val hop = job?.waitHop ?: 0
         val local = (job?.model ?: chat(id)?.model)?.onPhone == true
@@ -1804,7 +1786,8 @@ class Agent(private val app: Context) {
         val context = scripts[id]?.first ?: trials[id]?.takeIf { it.inTriageScript }?.execution
             ?: triggerAgent(id)?.takeIf { it.spec.phased }
         val js = JsSession({
-            app.assets.open("prelude.js").bufferedReader().use { it.readText() } + "\ndb.chat = ${JSONObject.quote(id)};" +
+            AgentPolicy.prelude(execution(id) != null, guests.containsKey(id), worker.child(id)?.kind) +
+                app.assets.open("prelude.js").bufferedReader().use { it.readText() } + "\ndb.chat = ${JSONObject.quote(id)};" +
                 (worker.liveWake(id)?.let {
                     "\nconst liveWake = (function freeze(x){if(x && typeof x==='object'){Object.values(x).forEach(freeze);Object.freeze(x)}return x})(JSON.parse(${JSONObject.quote(it.json().toString())}));"
                 } ?: "") +
@@ -1821,6 +1804,7 @@ class Agent(private val app: Context) {
             worker.nap(id, it)
             awaitRunHelm(id)
         }) { what, args -> call(id, server, what, args) }
+        js.beforeOperation = { if (execution(id)?.effects?.disposition != null) throw Halt() }
         js.triggerInput = context?.triggerInput
         Desk(js, Lookup.One(chats.db, id, File(lookups, "$id.db")))
     }
@@ -1858,7 +1842,11 @@ class Agent(private val app: Context) {
         }
         awaitRunHelm(id)
         if (!isTrial) desk.session.whole()?.let { store.printed(id, e.id, it) }
-        val base = if (desk.session.halted) (Told.halted(desk.session.did) + "\n" + ran).trim() else ran
+        val base = when {
+            !desk.session.halted -> ran
+            execution(id)?.effects?.disposition != null -> "Routine result recorded. Further calls skipped."
+            else -> (Told.halted(desk.session.did) + "\n" + ran).trim()
+        }
         val said = if (watchRolledBack) {
             ("error: Live Watch NOT armed — rolled back because this program failed. Re-arm live.watch(...) as the final call in a new program.\n" + base).trim()
         } else base
@@ -1922,6 +1910,7 @@ class Agent(private val app: Context) {
         check(!watches.provisional(id)) { "End the program after arming a Live Watch (making another call aborts the program and rolls back the watch; call live.watch(...) last)" }
         childAccess(id)?.checkChild(what)
         if (what.startsWith("agent") || what.startsWith("swarm") || what.startsWith("board")) {
+            AgentPolicy.requireInteractive(execution(id) != null, guests.containsKey(id))
             awaitRunHelm(id)
             val modelArg = if (what in setOf("agentSpawn", "swarmSpawn", "swarmModel")) {
                 a.opt("model")?.takeUnless { it === JSONObject.NULL }?.toString()?.trim()?.takeIf { it.isNotEmpty() }
@@ -1932,10 +1921,8 @@ class Agent(private val app: Context) {
             }
             return synchronized(worker.lock) {
                 worker.check(id)
-                check(store.run(id)?.ownership == ScreenOwnership.Helm && scheduled(id) == null &&
-                    !guests.containsKey(id) && !trials.containsKey(id) && !scripts.containsKey(id)) {
-                    "Agent tools require an interactive run"
-                }
+                AgentPolicy.requireInteractive(execution(id) != null, guests.containsKey(id))
+                check(store.run(id)?.ownership == ScreenOwnership.Helm) { "Helm no longer controls this run" }
                 val agents = worker.agents
                 when (what) {
                     "agentSpawn" -> agents.describe(agents.spawnDirect(id, a.directSpec(resolved)))
@@ -2051,9 +2038,10 @@ class Agent(private val app: Context) {
             val trial = trials[id]
             if (trial != null) {
                 trial.state.trigger.transition(action, "Agent", a.text("json"), enforcePayload = true, done = done, requestedPhase = requestedPhase)
+                run.effects.disposition = trial.state.trigger.disposition
             } else {
                 app.jobs.transition(run, action, a.text("json"), done = done, requestedPhase = requestedPhase)
-                if (action != TriggerAction.Update) worker.armed(id, Worker.YieldReason.TriggerDisposition)
+                if (action != TriggerAction.Update) worker.disposed(id, Disposition(action, a.text("json")))
             }
             return ""
         }

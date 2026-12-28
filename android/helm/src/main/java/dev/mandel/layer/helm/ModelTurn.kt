@@ -63,6 +63,33 @@ internal object ModelTurn {
         offlineLimitMs: Long,
         failingLimitMs: Long,
         allowRetry: Boolean = true,
+        disposition: Disposition? = null,
+    ): ModelTurnResult {
+        if (disposition == null) return collectTurn(turnId, chosen, sink, clock, online, ask,
+            offlineLimitMs, failingLimitMs, allowRetry, false)
+
+        val before = sink.currentChat() ?: throw CancellationException("deleted")
+        val remaining = currentCoroutineContext()[ProgramBudget]?.left() ?: 31_000L
+        val result = try {
+            withTimeoutOrNull(minOf(30_000L, remaining - 500L)) {
+                collectTurn(turnId, chosen, sink, clock, online, ask, offlineLimitMs, failingLimitMs, false, true)
+            }
+        } catch (e: Exception) {
+            currentCoroutineContext().ensureActive()
+            null
+        }
+        if (result != null) return result
+        currentCoroutineContext().ensureActive()
+        sink.rollbackTurn(turnId, before.leaf)
+        sink.addEntry(Entry(parent = before.leaf, kind = Entry.Kind.SAY, text = disposition.fallback(),
+            turn = turnId, model = chosen.label))
+        return ModelTurnResult(sink.commitTurn(turnId, null), null, chosen.label)
+    }
+
+    private suspend fun collectTurn(
+        turnId: String, chosen: ModelChoice, sink: TurnSink, clock: () -> Long,
+        online: () -> Boolean, ask: () -> Flow<InferenceEvent>, offlineLimitMs: Long,
+        failingLimitMs: Long, allowRetry: Boolean, textOnly: Boolean,
     ): ModelTurnResult {
         var tries = 0
         var attempt = 0
@@ -125,6 +152,7 @@ internal object ModelTurn {
             }
 
             fun call(u: ToolUse, more: Boolean) {
+                check(!textOnly) { "Unexpected tool in final reply" }
                 talking = null
                 talkingAs = null
                 val at = open[u.id]
@@ -164,7 +192,7 @@ internal object ModelTurn {
                         }
                         is InferenceEvent.Queued -> if (ev.ahead > 0) sink.phase("Waiting for the model (${ev.ahead} ahead)", clock())
                         is InferenceEvent.Delta -> say(Entry.Kind.SAY, ev.text)
-                        is InferenceEvent.Thinking -> say(Entry.Kind.THINKING, ev.text)
+                        is InferenceEvent.Thinking -> if (!textOnly) say(Entry.Kind.THINKING, ev.text)
                         is InferenceEvent.ToolDelta -> call(ToolUse(ev.id, ev.name, ev.arguments), more = true)
                         is InferenceEvent.ToolCall -> {
                             finalized += ev.call.id

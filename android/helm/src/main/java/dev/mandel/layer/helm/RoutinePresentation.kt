@@ -13,11 +13,10 @@ internal data class ChatDestination(
 /** Single authoritative chat destination resolver for routine overview, detail, and cards. */
 internal fun Plan.chatDestination(knownChats: Set<String>? = null): ChatDestination? {
     if (reason == "Linked chat deleted") return null
-    val bound = (sharedChat ?: spec.chatId)?.takeIf { it.isNotBlank() }
-    if (bound != null) return ChatDestination(bound, ChatLinkKind.Bound)
+    if (spec.prompt == null) return null
     return source
         .takeIf { it.isNotBlank() && (knownChats == null || it in knownChats) }
-        ?.let { ChatDestination(it, ChatLinkKind.Source) }
+        ?.let { ChatDestination(it, if (spec.chatId == it) ChatLinkKind.Bound else ChatLinkKind.Source) }
 }
 
 /** Suppresses duplicate record-level "Open chat" links when they point to the header's destination. */
@@ -47,10 +46,9 @@ internal fun triggerEventLabel(kind: String): String =
 
 internal fun routineThreadLabel(spec: JobSpec, inOriginChat: Boolean = false): String =
     when {
-        spec.threadMode == ConversationMode.THIS_CHAT -> if (inOriginChat) "This chat" else "Linked chat"
-        spec.chatId != null -> "Linked chat"
-        spec.threadMode == ConversationMode.SHARED -> "Shared chat"
-        else -> "New chat per run"
+        spec.threadMode == ConversationMode.NEW_CHAT -> "New chat per run"
+        spec.chatId != null -> if (inOriginChat) "This chat" else "Linked chat"
+        else -> ""
     }
 
 internal fun friendlyRoutineReason(reason: String): String =
@@ -98,7 +96,7 @@ internal fun humanizeFieldKey(key: String): String {
     return spaced.replaceFirstChar { if (it.isLowerCase()) it.titlecase() else it.toString() }
 }
 
-private fun formatFieldValue(v: Any?): String = when (v) {
+internal fun formatFieldValue(v: Any?): String = when (v) {
     null, org.json.JSONObject.NULL -> ""
     is org.json.JSONArray -> List(v.length()) { formatFieldValue(v.opt(it)) }.filter { it.isNotBlank() }.joinToString(", ")
     is org.json.JSONObject -> {

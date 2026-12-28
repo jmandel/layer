@@ -242,7 +242,7 @@ class CompactionTest {
         val pictures = listOf("one", "two")
         pictures.forEach { chats.pictureFile(it).writeText("picture") }
         store.tool(id, call.id, save = true) { it.copy(pictures = pictures) }
-        val shown = history.shown(chat(id), ContextPolicy.resolve(limit, onPhone = true, shared = false))
+        val shown = history.shown(chat(id), ContextPolicy.resolve(limit, onPhone = true, routine = false))
         assertEquals(listOf("two"), shown.pictures)
         val reading = usage(chat(id))
         assertTrue(reading.smallContext)
@@ -251,23 +251,25 @@ class CompactionTest {
         assertTrue(reading.wireBytes < 7000)
     }
 
-    @Test fun sharedReadingMeasuresTheBudgetedRequestOnlyWhileRunning() {
+    @Test fun routineReadingMeasuresTheBudgetedRequestOnlyWhileRunning() {
         val id = open()
-        val run = Execution(spec("""{"everySeconds":900}""").copy(threadMode = ConversationMode.SHARED))
+        val run = Execution(spec("""{"everySeconds":900}""", """"ask":{"prompt":"Check"}""", source = id))
         repeat(12) { add(id, Entry(parent = null, kind = Entry.Kind.OWNER, text = much(500), routineRunId = "$it")) }
         turn(id, much(40_000))
         limit = null
-        val shared = usage(chat(id), run)
-        assertTrue(shared.sharedRoutine)
-        assertEquals(2867, shared.tokenLimit)
-        assertEquals(128 * 1024, shared.wireLimit)
-        assertTrue(shared.activeTokens <= shared.tokenLimit!!)
+        val bounded = usage(chat(id), run)
+        assertTrue(bounded.routineContext)
+        assertEquals(2867, bounded.tokenLimit)
+        assertEquals(128 * 1024, bounded.wireLimit)
+        assertTrue(bounded.activeTokens <= bounded.tokenLimit!!)
         limit = 100_000
         val known = usage(chat(id), run)
         assertEquals(70_000, known.tokenLimit)
         assertTrue(known.wireBytes < known.wireLimit)
+        val fresh = Execution(spec("""{"everySeconds":900}""", """"threadMode":"NEW_CHAT","ask":{"prompt":"Check"}"""))
+        assertEquals(known, usage(chat(id), fresh))
         val interactive = usage(chat(id))
-        assertFalse(interactive.sharedRoutine)
+        assertFalse(interactive.routineContext)
         assertEquals(100_000, interactive.tokenLimit)
         assertTrue(interactive.wireBytes > known.wireLimit)
     }
@@ -468,7 +470,7 @@ class CompactionTest {
         val id = open(ModelChoice("Small", ModelChoice.ON_PHONE, "small"))
         owner(id, "do it"); repeat(80) { turn(id, much(20_000)) }
         limit = 16_384
-        val smallPolicy = ContextPolicy.resolve(limit, onPhone = true, shared = false)
+        val smallPolicy = ContextPolicy.resolve(limit, onPhone = true, routine = false)
         val was = history.of(chat(id), smallPolicy).first
         compactor.prepare(id)
         assertEquals(was, history.of(chat(id), smallPolicy).first)

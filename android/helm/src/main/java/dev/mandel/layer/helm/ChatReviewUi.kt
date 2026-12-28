@@ -118,7 +118,7 @@ internal fun ChatReviewActions(
     val agent = LocalContext.current.agent
     var review by remember(chat.id) { mutableStateOf<Review?>(null) }
     var revision by remember(chat.id) { mutableIntStateOf(0) }
-    val linked = remember(plans, chat.id) { plans.filter { it.source == chat.id || it.spec.chatId == chat.id } }
+    val linked = remember(plans, chat.id) { plans.filter { it.source == chat.id } }
     val files = chat.path.flatMap { it.files }.distinctBy { it.id }
     val pictures = chat.path.flatMap { it.tool?.pictures.orEmpty() }.distinct()
     val captureRevision by agent.captureRevision.collectAsState()

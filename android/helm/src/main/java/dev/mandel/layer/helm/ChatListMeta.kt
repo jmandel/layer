@@ -146,7 +146,7 @@ internal fun chatStatusCue(
     }
     val attached =
         jobList.plans.filter {
-            it.active && it.spec.waitHop == 0 && it.spec.threadMode == ConversationMode.THIS_CHAT && it.spec.chatId == head.id
+            it.active && it.spec.kind == JobKind.ROUTINE && it.spec.chatId == head.id
         }
     if (attached.isNotEmpty()) {
         return ChatStatusCue(shortRoutineCadence(attached, is24Hour), urgent = false)

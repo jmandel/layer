@@ -36,6 +36,10 @@ class AgentTest {
         assertEquals("js", tools.single().name)
         assert(sys.contains("ONLY tool is js"))
         assert(sys.contains("never call them as top-level tools"))
+        for (toolsForModel in listOf(tools, Tools.offered(emptySet()))) {
+            val guide = toolsForModel.single().description
+            assert("THIS_CHAT" in guide && "NEW_CHAT" in guide && "llm.askAll" in guide)
+        }
         val totalChars = sys.length + tools.single().description.length + tools.single().parameters.length
         assert(totalChars < 3400) { "Local static prompt too large: $totalChars chars" }
 

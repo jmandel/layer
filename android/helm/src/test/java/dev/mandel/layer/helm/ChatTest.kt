@@ -40,7 +40,7 @@ class ChatTest {
                 "schedule" -> {
                     jobs += if (args.getString("action") == "wait")
                         JobSpec.wait("chat", args, ModelChoice(), emptySet(), 1)
-                    else JobSpec.parse(args.getJSONObject("spec"))
+                    else JobSpec.parse(args.getJSONObject("spec"), source = "chat")
                     "{}"
                 }
                 else -> error(op)
@@ -77,7 +77,7 @@ class ChatTest {
             for (name in phases.keys().asSequence().toList()) {
                 phases.put(name, PhaseSpec.parse(phases.getJSONObject(name)) { it }.json())
             }
-            val job = JobSpec.parse(spec)
+            val job = JobSpec.parse(spec, source = "chat")
             assertTrue(job.phased)
             assertTrue("phase" in Tools.triggerPrompt(job))
             assertFalse("phase" in Tools.triggerPrompt(waitSpec("chat")))

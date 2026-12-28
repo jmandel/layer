@@ -149,12 +149,12 @@ class LookupTest {
         }
     }
 
-    @Test fun privateCopyAlsoPreservesRunBoundariesAndPromotion() {
+    @Test fun privateCopyAlsoPreservesRunBoundariesAndProvenance() {
         one.fresh()
-        val c = mine.copy(originRoutineId="r",originRunId="first",promotedAt=123).update("q") { it.copy(routineRunId="first") }
+        val c = mine.copy(originRoutineId="r",originRunId="first").update("q") { it.copy(routineRunId="first") }
         db.write(mine,c)
         assertEquals("r",own("SELECT origin_routine_id FROM chats").only())
         assertEquals("first",own("SELECT routine_run_id FROM entries WHERE id='q'").only())
-        assertEquals(123,(own("SELECT promoted_at FROM chats").only() as Number).toInt())
+        assertEquals("first", own("SELECT origin_run_id FROM chats").only())
     }
 }

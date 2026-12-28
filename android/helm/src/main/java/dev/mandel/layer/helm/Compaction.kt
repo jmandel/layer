@@ -79,18 +79,18 @@ internal fun hasFullContext(limit: Int?, onPhone: Boolean = false): Boolean = wh
 data class ContextPolicy(
     val limit: Int?,
     val small: Boolean,
-    val shared: Boolean,
+    val routine: Boolean,
     val canCompact: Boolean,
 ) {
     companion object {
-        fun resolve(limit: Int?, onPhone: Boolean, shared: Boolean, guest: Boolean = false): ContextPolicy {
+        fun resolve(limit: Int?, onPhone: Boolean, routine: Boolean, guest: Boolean = false): ContextPolicy {
             val known = limit?.takeIf { it > 0 }
             val full = hasFullContext(known, onPhone)
             return ContextPolicy(
                 limit = known,
                 small = !full,
-                shared = shared,
-                canCompact = full && !shared && !guest,
+                routine = routine,
+                canCompact = full && !routine && !guest,
             )
         }
     }
@@ -175,7 +175,7 @@ enum class ContextConstraint { TOKENS, WIRE }
 /** A single request on the selected branch, independent of cumulative billing. */
 data class ContextUsage(
     val activeTokens: Int, val tokenLimit: Int?, val wireBytes: Int, val wireLimit: Int,
-    val smallContext: Boolean = false, val sharedRoutine: Boolean = false,
+    val smallContext: Boolean = false, val routineContext: Boolean = false,
     val trimmedCount: Int = 0, val collapsedCount: Int = 0, val lastCompactionId: String? = null,
 ) {
     val tokenRatio = tokenLimit?.let { activeTokens.toFloat() / it }
@@ -199,11 +199,11 @@ data class ContextUsage(
     }
 }
 
-/** The same caps used to assemble and display a shared routine request. */
-internal class ContextBudget(limit: Int?, val shared: Boolean) {
+/** The same caps used to assemble and display a routine request. */
+internal class ContextBudget(limit: Int?, val routine: Boolean) {
     private val known = limit?.takeIf { it > 0 }
-    val tokens = if (shared) ((known ?: 4096) * 0.7).toInt().coerceAtLeast(1) else known
-    val bytes = if (shared) 128 * 1024 else Room.LAYER_MAX
+    val tokens = if (routine) ((known ?: 4096) * 0.7).toInt().coerceAtLeast(1) else known
+    val bytes = if (routine) 128 * 1024 else Room.LAYER_MAX
 }
 
 /**
@@ -234,7 +234,7 @@ class Compactor(private val store: Store, private val history: History, private 
     }
 
     private fun policyFor(c: Chat, override: ContextPolicy? = null): ContextPolicy =
-        override ?: ContextPolicy.resolve(limit(c.model), c.model.onPhone, shared = false)
+        override ?: ContextPolicy.resolve(limit(c.model), c.model.onPhone, routine = false)
 
     private fun size(c: Chat, policy: ContextPolicy = policyFor(c)): Size {
         val (system, tools) = told(c.id)
@@ -254,7 +254,7 @@ class Compactor(private val store: Store, private val history: History, private 
         val last = c.path.asReversed().firstNotNullOfOrNull { e ->
             Compaction.of(e)?.takeIf { it.nudge == null }?.let { e.id to it }
         }
-        return ContextUsage(size.tokens, budget.tokens, size.bytes, budget.bytes, asked.policy.small, budget.shared,
+        return ContextUsage(size.tokens, budget.tokens, size.bytes, budget.bytes, asked.policy.small, budget.routine,
             last?.second?.trim?.size ?: 0, last?.second?.collapse?.size ?: 0, last?.first)
     }
 

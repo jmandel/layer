@@ -120,7 +120,7 @@ private fun SQLiteDatabase.retyped(): Set<String> {
 
 /** Makes the row of [id] in chats anew if there's none or it makes no sense, with what in it does. Memory is off then. False if it was sound. */
 private fun SQLiteDatabase.rebuilt(id: String): Boolean {
-    val types = "title text summary text updated_at integer leaf text? model text account text? model_id text? last_app text? picture_at text? spent integer tokens_in integer tokens_out integer seqs integer origin_routine_id text? origin_run_id text? promoted_at integer? agent_root_id text? agent_parent_id text? agent_name text? agent_kind text? agent_role text? agent_fork_entry_id text? pinned_at integer? archived_at integer?"
+    val types = "title text summary text updated_at integer leaf text? model text account text? model_id text? last_app text? picture_at text? spent integer tokens_in integer tokens_out integer seqs integer origin_routine_id text? origin_run_id text? agent_root_id text? agent_parent_id text? agent_name text? agent_kind text? agent_role text? agent_fork_entry_id text? pinned_at integer? archived_at integer?"
         .split(' ').chunked(2).associate { (c, t) -> c to t }
     val sound = all("select ${types.keys.joinToString { "typeof($it)" }} from chats where id = ?", id) {
         types.entries.filterIndexed { i, (_, t) -> getString(i) == t.removeSuffix("?") || t.endsWith("?") && getString(i) == "null" }.map { it.key }
@@ -139,8 +139,8 @@ private fun SQLiteDatabase.rebuilt(id: String): Boolean {
 }
 
 /** A row of chats made from what was said, where that's all there is. */
-private const val WITHOUT = """insert into chats(id, title, summary, updated_at, leaf, model, account, model_id, last_app, picture_at, spent, tokens_in, tokens_out, tools_off, seqs, origin_routine_id, origin_run_id, promoted_at) select ?1, coalesce((select substr(text, 1, 60) from entries where chat_id = ?1 and kind = 'OWNER' order by seq limit 1), ''), '', coalesce(max(at), 0),
-    (select id from entries where chat_id = ?1 order by seq desc limit 1), 'Auto', null, null, null, null, 0, 0, 0, 'MEMORY', coalesce(max(seq), 0), null, null, null from entries where chat_id = ?1"""
+private const val WITHOUT = """insert into chats(id, title, summary, updated_at, leaf, model, account, model_id, last_app, picture_at, spent, tokens_in, tokens_out, tools_off, seqs, origin_routine_id, origin_run_id) select ?1, coalesce((select substr(text, 1, 60) from entries where chat_id = ?1 and kind = 'OWNER' order by seq limit 1), ''), '', coalesce(max(at), 0),
+    (select id from entries where chat_id = ?1 order by seq desc limit 1), 'Auto', null, null, null, null, 0, 0, 0, 'MEMORY', coalesce(max(seq), 0), null, null from entries where chat_id = ?1"""
 
 /** Has every entry reachable again: what each missing one was followed by now comes after the nearest one from before it, and it says so there, or else at the end. [seqs] are their numbers, as far as they're known. */
 internal fun Chat.joined(seqs: Map<String, Int> = emptyMap()): Chat {

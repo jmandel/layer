@@ -72,9 +72,7 @@ class Worker(
     /** Held for anything that decides who reads a message: it's always in one place, and a run can't end unaware of one. */
     internal var checkingAdmission: (Execution) -> Unit = {}
     internal var admitting: (Execution,String) -> Unit = { _,_ -> }
-    internal var linked: (Execution,String) -> Unit = { _,_ -> }
-    internal var promoted: (String) -> Unit = {}
-    internal var personalAdmissionWaitMs: Long = 90_000L
+    internal var originAdmissionWaitMs: Long = 90_000L
     internal val lock = Any()
     internal var attachScreen: (Run) -> Run = { it }
     internal var retireWatch: (String) -> Unit = {}
@@ -186,7 +184,6 @@ class Worker(
     /** Starts [id] on [ask], or if it's working has it wait its turn. [make] makes the chat if there's none. */
     fun say(id: String, ask: Ask, seen: String, at: Int?, make: () -> Unit): Unit = synchronized(lock) {
         val b = busy[id]
-        promote(id)
         val earlier = if (b == null) deferred.remove(id) else null
         if (earlier != null) {
             if (read(id,listOf(earlier.first()))) start(id,earlier.drop(1) + ask)
@@ -206,17 +203,15 @@ class Worker(
         if (chat.leaf != leaf) return false
         val question = chat.pendingQuestions()?.takeIf { it.id == entry } ?: return false
         val text = question.tool?.questions?.reply(answers) ?: return false
-        promote(id)
         if (!read(id, listOf(Ask(newId(), text, emptyList(), How.NEXT)))) return false
         start(id)
         true
     }
 
-    private fun promote(id: String) {
-        val chat = store.open.value[id] ?: return
-        if (chat.originRoutineId == null || chat.promotedAt != null) return
-        store.edit(id) { it.copy(promotedAt = System.currentTimeMillis()) }
-        promoted(id)
+    internal fun disposed(id: String, disposition: Disposition) = synchronized(lock) {
+        val run = busy.getValue(id)
+        requireNotNull(run.execution).effects.disposition = disposition
+        run.reason = YieldReason.TriggerDisposition
     }
 
     internal fun armed(id: String, reason: YieldReason = YieldReason.ScheduledWait) = synchronized(lock) {
@@ -273,6 +268,7 @@ class Worker(
 
     /** Waits [ms], or until the owner says something. */
     suspend fun nap(id: String, ms: Long) {
+        check(id)
         withTimeoutOrNull(ms) { store.runs.first { wanted(it[id]) } }
         check(id)
     }
@@ -381,7 +377,6 @@ class Worker(
         for ((id, asks) in unread.left) {
             if (id in resumed) continue
             val c = store.chat(id)
-            if (asks.isNotEmpty()) promote(id)
             for (a in asks) if (c?.entry(a.id) == null && !drafts.has(a.id)) drafts.add(if (c == null) null else id, a.text, a.files, a.id)
         }
         drafts.save()
@@ -417,7 +412,6 @@ class Worker(
     /** The owner asks something again in other words, as [e]. */
     fun rewrite(id: String, e: Entry) = idle(id, go = true) {
         retireWatch(id)
-        promote(id)
         unread.read(id, listOf(Ask(e.id, e.text, e.files, How.NEXT)))
         store.edit(id) { it.with(e) }
     }
@@ -483,8 +477,8 @@ class Worker(
     private suspend fun admit(id: String, run: Execution, prompt: String): Admission {
         val spec = run.spec
         val context = currentCoroutineContext()
-        val boundedPersonal = run.personalTarget && run.reply == null
-        val waitUntil = if (boundedPersonal) System.currentTimeMillis() + personalAdmissionWaitMs else Long.MAX_VALUE
+        val boundedOrigin = run.targetsOrigin && run.reply == null
+        val waitUntil = if (boundedOrigin) System.currentTimeMillis() + originAdmissionWaitMs else Long.MAX_VALUE
         while (true) {
             if ((spec.chatId != null || run.reply != null && run.targetChatId != null) && store.chat(id) == null) return Admission.Gone
             checkingAdmission(run)
@@ -495,23 +489,24 @@ class Worker(
                 if (active == null) {
                     val existing = store.open.value[id]
                     if (run.reply != null && run.targetChatId != null && existing == null) return Admission.Gone
-                    if (run.personalTarget) {
-                        if (id != run.source || id != spec.chatId || existing?.head?.personal != true) return Admission.Gone
-                        if (boundedPersonal && id in deferred) {
+                    if (run.targetsOrigin) {
+                        if (id != run.source || id != spec.chatId || id != run.targetChatId || existing == null) return Admission.Gone
+                        if (boundedOrigin && id in deferred) {
                             skipped = "Skipped while owner message is queued"
                             return@synchronized null
                         }
-                        if (boundedPersonal && existing.pendingQuestions() != null) {
+                        if (boundedOrigin && existing.pendingQuestions() != null) {
                             skipped = "Skipped while waiting for owner answer"
                             return@synchronized null
                         }
                     }
-                    if (run.reply == null && run.shared && run.targetChatId != null && (existing?.originRoutineId != run.jobId || existing.promotedAt != null)) return Admission.Gone
                     if (spec.waitHop > 0 && existing == null) return Admission.Gone
+                    if (spec.threadMode == ConversationMode.NEW_CHAT && run.reply == null) {
+                        check(run.targetChatId == null && existing == null) { "Expected a fresh chat" }
+                    }
                     admitting(run,id)
                     if (existing == null) store.add(Chat(id,spec.name,model = spec.model,off = spec.off,
                         originRoutineId = run.jobId,originRunId = run.lease?.id ?: run.claimId))
-                    if (run.reply != null && !run.personalTarget) promote(id)
                     store.edit(id) { chat -> chat.with(Entry(parent = chat.leaf,kind = Entry.Kind.OWNER,text = prompt,
                         files = run.reply?.files.orEmpty(), routineRunId = run.claimId.takeIf { spec.waitHop == 0 },model = if (spec.waitHop == 0) spec.name else "")) }
                     val budget = context[ProgramBudget]
@@ -519,11 +514,11 @@ class Worker(
                         if (budget == null) work(id) else withContext(budget) { work(id) }
                     })
                 }
-                check(spec.waitHop > 0 || run.personalTarget) { "The scheduled chat is busy" }
+                check(spec.waitHop > 0 || run.targetsOrigin) { "The scheduled chat is busy" }
                 active.job
             }
             skipped?.let { return Admission.Skipped(it) }
-            if (boundedPersonal) {
+            if (boundedOrigin) {
                 val remaining = waitUntil - System.currentTimeMillis()
                 if (remaining <= 0 || withTimeoutOrNull(remaining) { other!!.join() } == null) {
                     return Admission.Skipped("Skipped because linked chat was busy")
@@ -540,16 +535,16 @@ class Worker(
         val spec = execution.spec
         val run = when (val admission = admit(id, execution, prompt)) {
             is Admission.Admitted -> admission.busy
-            Admission.Gone -> return Outcome(
-                if (spec.waitHop > 0) ResultKind.Stopped else ResultKind.Failed, "The scheduled chat is gone")
+            Admission.Gone -> {
+                if (execution.targetsOrigin && id == execution.source && spec.chatId == id && store.missing(id)) {
+                    return Outcome(ResultKind.Failed, "Linked chat deleted", originMissing = true)
+                }
+                return Outcome(if (spec.waitHop > 0) ResultKind.Stopped else ResultKind.Failed, "The scheduled chat is unavailable")
+            }
             is Admission.Skipped -> return Outcome(ResultKind.Stopped, admission.reason, neutral = true)
         }
         store.sort()
         try {
-            if (execution.shared && execution.reply == null) {
-                store.flush()
-                if (store.open.value[id]?.promotedAt == null) linked(execution,id)
-            }
             run.job.join()
         } catch (e: CancellationException) {
             synchronized(lock) { if (busy[id] === run) stop(id) }
@@ -683,7 +678,14 @@ class Worker(
                 steps(id, t)
             } ?: continue
             store.awaitHelm(id)
-            if (synchronized(lock) { busy[id]?.armed == true }) return
+            val reason = synchronized(lock) { busy[id]?.reason }
+            if (reason == YieldReason.TriggerDisposition) {
+                turn(id) { finalTurn ->
+                    store.change(id) { it.copy(turnId = finalTurn.id) }
+                    answer(id, finalTurn, null)
+                }
+            }
+            if (reason != null) return
             if (calls.isEmpty()) {
                 if (child != null) synchronized(lock) {
                     val turn = store.run(id)?.turnId
@@ -774,7 +776,8 @@ class Worker(
                 !t.skip
             }
             if (!go) {
-                stopped(id, e.id, Told.skipped(SPOKE))
+                val why = if (execution(id)?.effects?.disposition != null) "the routine result was already recorded" else SPOKE
+                stopped(id, e.id, Told.skipped(why))
                 store.trace(TurnTrace(id, t.id, 1, "tool", e.id, System.currentTimeMillis(), null, "skipped"))
                 continue
             }
@@ -835,7 +838,8 @@ class Worker(
     /** One turn of the model, written into the chat as it arrives. */
     private suspend fun answer(id: String, t: Turn, nudge: String?) {
         val scheduled = synchronized(lock) { busy[id]?.takeIf { it.scheduled != null } }
-        scheduled?.remaining?.let {
+        val disposition = scheduled?.execution?.effects?.disposition
+        if (disposition == null) scheduled?.remaining?.let {
             check(it > 0) { "Reached the scheduled step limit" }
             scheduled.remaining = it - 1
         }
@@ -913,6 +917,7 @@ class Worker(
             ask = { world.ask(id, nudge) },
             offlineLimitMs = if (scheduled == null) OFFLINE_MS else 30_000L,
             failingLimitMs = FAILING_MS,
+            disposition = disposition,
         )
         t.calls = result.calls
     }

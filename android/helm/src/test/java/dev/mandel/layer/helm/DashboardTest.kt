@@ -11,7 +11,7 @@ class DashboardTest {
     }
 
     private val plan = Plan("routine", "source", spec("""{"inSeconds":90}"""), 1, JobState.Active, 3000)
-    private val archive = Head("old", "Shipping", "", 5, plan.id)
+    private val historical = Head("old", "Shipping", "", 5, plan.id)
     private val waiting = plan.copy(id = "wait", spec = waitSpec("source"))
     private val rows =
         JobList(
@@ -20,11 +20,11 @@ class DashboardTest {
             List(2) { Record("r$it", plan.id, 1, Outcome(ResultKind.Success, ""), quiet = true) })
 
     @Test
-    fun sectionsHandoffsAndArchive() {
+    fun sectionsHandoffsAndRuns() {
         val result =
             dashboard(
                 rows,
-                listOf(archive, archive.copy(id = "other", promotedAt = 1)),
+                listOf(historical, historical.copy(id = "other")),
                 mapOf(
                     "a" to ScreenOwnership.Helm,
                     "b" to ScreenOwnership.OnPhone("token", 2, "app"),
@@ -33,7 +33,6 @@ class DashboardTest {
                 "",
                 0)
         assertEquals(listOf("b", "c"), result.handoffs)
-        assertEquals(listOf(archive), result.archive)
         assertEquals(listOf(waiting), result.waits)
         assertEquals(listOf(plan), result.active)
         assertEquals("paused", result.paused.single().id)
@@ -44,8 +43,7 @@ class DashboardTest {
     @Test
     fun searchAlarmAndEmpty() {
         assertTrue(dashboard(JobList(), emptyList(), emptyMap(), true, "", 0).empty)
-        val searched = dashboard(rows, listOf(archive), emptyMap(), true, "shipping", 0, emptyList())
-        assertEquals(listOf(archive), searched.archive)
+        val searched = dashboard(rows, listOf(historical), emptyMap(), true, "shipping", 0, emptyList())
         assertTrue(searched.active.isEmpty())
         val alarm = dashboard(rows, emptyList(), emptyMap(), false, "", 0)
         assertTrue(alarm.active.isEmpty())
@@ -122,7 +120,7 @@ class DashboardTest {
         assertTrue(planStatus(interval, failedRec, null, false).startsWith("Last run failed · Next ~"))
         assertTrue(planStatus(interval, stoppedRec, null, false).startsWith("Previous run failed · Next ~"))
         val notifSpec = JobSpec.parse(
-            org.json.JSONObject("""{"name":"Ship","trigger":{"notification":{"packageName":"com.example.shop"}},"ask":{"prompt":"Check"}}"""),
+            org.json.JSONObject("""{"name":"Ship","trigger":{"notification":{"packageName":"com.example.shop"}},"ask":{"prompt":"Check"}}"""), source = "source",
         )
         val notifPlan = plan.copy(spec = notifSpec, failures = 1, next = 0, matches = 4)
         val notifStatus = planStatus(notifPlan, failedRec, null, false)

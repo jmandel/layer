@@ -29,6 +29,7 @@ class JsSession(
     private val does: suspend (what: String, args: JSONObject) -> String,
 ) {
     private val thread = Executors.newSingleThreadExecutor { Thread(null, it, "js", STACK) }.asCoroutineDispatcher()
+    internal var beforeOperation: () -> Unit = {}
     internal var triggerInput: String? = null
     internal var triage: ScriptEffects? = null
     private var engine: QuickJs? = null
@@ -78,6 +79,7 @@ class JsSession(
             try {
                 runBlocking(job + budget) {
                     try {
+                        beforeOperation()
                         if (budget.left() == 0L) awaitCancellation()
                         val what = a[0] as String
                         val args = JSONObject(a[1] as String)
@@ -105,6 +107,7 @@ class JsSession(
                     val wanted = (a[0] as Number).toLong().coerceIn(0, 60_000)
                     val left = budget.left()
                     try {
+                        beforeOperation()
                         nap(minOf(wanted, left))
                     } catch (e: Halt) {
                         halt(job)

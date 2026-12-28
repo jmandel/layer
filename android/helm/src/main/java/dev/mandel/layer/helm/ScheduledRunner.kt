@@ -22,6 +22,7 @@ internal data class EffectiveScript(
 )
 
 internal class RunEffects {
+    @Volatile var disposition: Disposition? = null
     @Volatile var notice: String? = null
         private set
 
@@ -62,10 +63,10 @@ internal data class Execution(
     val off
         get() = spec.off
 
-    val shared
-        get() = spec.threadMode == ConversationMode.SHARED
+    val routineTurn
+        get() = spec.kind == JobKind.ROUTINE
 
-    val personalTarget
+    val targetsOrigin
         get() = spec.threadMode == ConversationMode.THIS_CHAT
 
     fun timeoutMs(): Long =
@@ -300,10 +301,10 @@ internal class ScheduledRunner(
     suspend fun run(task: Execution, timeoutMs: Long): Outcome =
         try {
             withTimeoutOrNull(timeoutMs) { withContext(ProgramBudget(timeoutMs)) { execute(task) } }
-                ?: Outcome(ResultKind.Failed, "Scheduled job timed out")
+                ?: Outcome(ResultKind.Failed, "Scheduled job timed out", notice = task.effects.notice)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            Outcome(ResultKind.Failed, e.message ?: "Scheduled job failed")
+            Outcome(ResultKind.Failed, e.message ?: "Scheduled job failed", notice = task.effects.notice)
         }
 }

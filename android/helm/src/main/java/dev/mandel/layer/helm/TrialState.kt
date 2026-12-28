@@ -16,6 +16,8 @@ internal class TrialTrigger(private val now: () -> Long = System::currentTimeMil
         private set
     private val _events = ArrayList<TriggerEvent>()
     val events: List<TriggerEvent> get() = _events
+    var disposition: Disposition? = null
+        private set
     var lastData: String? = null
         private set
     var wouldFinish: Boolean = false
@@ -46,6 +48,7 @@ internal class TrialTrigger(private val now: () -> Long = System::currentTimeMil
         } else if (json != null) {
             require(json.toByteArray().size <= 400_000 && ScratchStore.valid(json)) { "Invalid trigger JSON" }
         }
+        if (action == TriggerAction.Resolve || action == TriggerAction.NeedsOwner) disposition = Disposition(action, json ?: "null")
         state = action.to
         if (json != null) lastData = json
         this.requestedPhase = requestedPhase

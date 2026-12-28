@@ -60,7 +60,7 @@ internal class JobAlarms(private val app: Context) : LiveNotifications {
     fun continueTrigger(t: Occurrence, reply: Ask) {
         val p = requireNotNull(db.get(t.job))
         if (p.spec.threadMode == ConversationMode.THIS_CHAT && app is HelmApp) {
-            check(app.agent.chat(p.source)?.head?.personal == true) { "Linked personal chat is no longer available" }
+            check(app.agent.chat(p.source) != null) { "Linked chat is no longer available" }
         }
         val task = db.continueTrigger(t, reply)
         check(start(task)) { "Couldn’t start the reply" }
@@ -83,10 +83,9 @@ internal class JobAlarms(private val app: Context) : LiveNotifications {
                     .put("id", p.id)
                     .put("name", p.spec.name)
                     .put("state", p.state.name)
-                    .put("threadMode", p.spec.threadMode.name)
+                    .put("threadMode", p.spec.threadMode?.name)
                     .phaseInfo(p)
                     .put("source", p.source)
-                    .put("sharedChat", p.sharedChat)
                     .put("failures", p.failures)
                     .put("reason", p.reason)
                     .put("next", p.next.takeIf { p.active && it > 0 }?.let(::localTime))
@@ -150,7 +149,7 @@ internal class JobAlarms(private val app: Context) : LiveNotifications {
                 if (item.deleted) {
                     val p = old.copy(revision = old.revision + 2)
                     if (p.spec.threadMode == ConversationMode.THIS_CHAT && app is HelmApp) {
-                        check(app.agent.chat(p.source)?.head?.personal == true) { "Linked personal chat is no longer available" }
+                        check(app.agent.chat(p.source) != null) { "Linked chat is no longer available" }
                     }
                     if (p.active) {
                         p.spec.bindings.forEach(bindings::file)
@@ -541,7 +540,7 @@ internal class JobAlarms(private val app: Context) : LiveNotifications {
                 "id", "name", "when", "trigger", "phases", "initialPhase", "bindings", "threadMode", "lateSeconds", "ask", "agent", "js", "model", "memory", "off")
             it.remove("id")
             if (action == "add" && !it.has("threadMode")) {
-                it.put("threadMode", (existing ?: pendingExisting?.plan)?.spec?.threadMode?.name ?: ConversationMode.SHARED.name)
+                (existing ?: pendingExisting?.plan)?.spec?.threadMode?.let { mode -> it.put("threadMode", mode.name) }
             }
             resolveModelField(it)
             if (it.has("js")) it.put("triage", true)
@@ -569,7 +568,7 @@ internal class JobAlarms(private val app: Context) : LiveNotifications {
                 .put("name", p.spec.name)
                 .phaseInfo(p)
                 .put("state", p.state.name)
-                .put("threadMode", p.spec.threadMode.name)
+                .put("threadMode", p.spec.threadMode?.name)
                 .put("next", if (p.active && p.next > 0) localTime(p.next) else null)
         fun summaryPending(prop: Proposal) =
             JSONObject()
@@ -578,7 +577,7 @@ internal class JobAlarms(private val app: Context) : LiveNotifications {
                 .phaseInfo(prop.plan)
                 .put("state", "Pending")
                 .put("token", prop.token)
-                .put("threadMode", prop.plan.spec.threadMode.name)
+                .put("threadMode", prop.plan.spec.threadMode?.name)
                 .put("next", null)
         if (action == "list") {
             val plans = db.plans().filter { it.spec.waitHop == 0 && (allRoutines || it.source == source) }
@@ -657,13 +656,13 @@ internal class JobAlarms(private val app: Context) : LiveNotifications {
             return JSONObject()
                 .put("id", removed.plan.id)
                 .put("state", "Removed")
-                .put("threadMode", removed.plan.spec.threadMode.name)
+                .put("threadMode", removed.plan.spec.threadMode?.name)
                 .put("recurring", removed.plan.spec.recurring)
                 .toString()
         }
         val spec = raw?.let { JobSpec.parse(it, off, model, source = source) }
-        if (spec?.threadMode == ConversationMode.THIS_CHAT) {
-            require(app.agent.chat(source)?.head?.personal == true) { "THIS_CHAT requires an existing personal chat" }
+        if (spec?.threadMode == ConversationMode.THIS_CHAT && app is HelmApp) {
+            require(app.agent.chat(source) != null) { "THIS_CHAT requires an existing chat" }
         }
         val proposed = db.propose(source, action, id, spec, clock(), allowAnySource = allRoutines)
         val needsAlarmAccess = action in setOf("add", "resume") && proposed.plan.requiresExactAlarm && !alarms.canScheduleExactAlarms()
@@ -677,7 +676,7 @@ internal class JobAlarms(private val app: Context) : LiveNotifications {
             .put("id", proposed.plan.id)
             .phaseInfo(current)
             .put("state", current?.state?.name ?: if (action == "remove") "Removed" else "Applied")
-            .put("threadMode", (current ?: proposed.plan).spec.threadMode.name)
+            .put("threadMode", (current ?: proposed.plan).spec.threadMode?.name)
             .put("recurring", (current ?: proposed.plan).spec.recurring)
             .put("next", current?.takeIf { it.active && it.next > 0 }?.next?.let(::localTime))
             .toString()
@@ -740,7 +739,7 @@ internal class JobAlarms(private val app: Context) : LiveNotifications {
         }
         if (request.action == "runNow" && spec.waitHop > 0) check(spec.kind == JobKind.TIMER)
         if (request.action in setOf("add", "resume", "runNow") && spec.threadMode == ConversationMode.THIS_CHAT && app is HelmApp) {
-            check(app.agent.chat(request.plan.source)?.head?.personal == true) { "Linked personal chat is no longer available" }
+            check(app.agent.chat(request.plan.source) != null) { "Linked chat is no longer available" }
         }
         if (request.action in setOf("add", "resume") && request.plan.requiresExactAlarm) {
             check(alarms.canScheduleExactAlarms()) { "Grant alarm access first" }
@@ -875,20 +874,6 @@ internal class JobAlarms(private val app: Context) : LiveNotifications {
     }
 
     @Synchronized
-    fun startFresh(id: String) {
-        check(claims.values.none { it.plan.id == id })
-        val plan = requireNotNull(db.get(id))
-        check(plan.spec.threadMode == ConversationMode.SHARED) { "Only shared routine chats can start a fresh thread" }
-        plan.sharedChat?.let(::detach)
-    }
-
-    @Synchronized
-    fun detach(chat: String) {
-        db.detach(chat)
-        refresh()
-    }
-
-    @Synchronized
     fun checkAdmission(run: Execution) {
         if (run.spec.trigger is Trigger.Notification || run.activePhase?.let { run.spec.phase(it).notification } != null) {
             val current = requireNotNull(db.get(run.jobId))
@@ -901,12 +886,6 @@ internal class JobAlarms(private val app: Context) : LiveNotifications {
     fun admit(run: Execution, chat: String) {
         if (run.spec.kind == JobKind.TIMER) check(alarms.canScheduleExactAlarms()) { "Alarm access revoked" }
         db.admit(run, chat)
-        refresh()
-    }
-
-    @Synchronized
-    fun link(run: Execution, chat: String) {
-        db.link(run, chat)
         refresh()
     }
 
@@ -1019,7 +998,7 @@ internal class JobAlarms(private val app: Context) : LiveNotifications {
                         bound
                     }
                     task.reply != null -> task.target
-                    else -> p.spec.chatId ?: p.sharedChat
+                    else -> p.spec.chatId
                 }
             val run =
                 Execution(

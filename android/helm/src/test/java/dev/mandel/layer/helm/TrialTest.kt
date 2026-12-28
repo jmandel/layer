@@ -23,7 +23,7 @@ class TrialTest {
 
     private fun clock(now: Long = 10_000L) = ClockReading(now, ZoneId.of("UTC"), 1_000L, 1)
 
-    private fun makePlan(store: JobStore, mode: String = "SHARED", source: String = "chat-parent"): Plan {
+    private fun makePlan(store: JobStore, mode: String = "THIS_CHAT", source: String = "chat-parent"): Plan {
         val raw = JSONObject(
             """{"name":"Airport ride","threadMode":"$mode","when":{"everySeconds":3600},"ask":{"prompt":"Check Uber and Lyft fares"}}""",
         )
@@ -94,13 +94,57 @@ class TrialTest {
             )
             val parentChat = Chat("personal-1", "Rides", entries = listOf(e1, e2, e3, e4), leaf = "e4")
 
-            val snap = TrialSession.snapshotChat("trial-1", p, parentChat, parentActiveTurnId = "t2", sharedRoutineChat = null, historyMode = "auto")
+            val snap = TrialSession.snapshotChat("trial-1", p, parentChat, parentActiveTurnId = "t2", historyMode = "auto")
             assertEquals(listOf("e1", "e2"), snap.path.map { it.id })
             assertEquals("e2", snap.leaf)
 
-            val fresh = TrialSession.snapshotChat("trial-2", p, parentChat, parentActiveTurnId = "t2", sharedRoutineChat = null, historyMode = "fresh")
+            val fresh = TrialSession.snapshotChat("trial-2", p, parentChat, parentActiveTurnId = "t2", historyMode = "fresh")
             assertTrue(fresh.path.isEmpty())
             assertNull(fresh.leaf)
+            val independent = makePlan(s, mode = "NEW_CHAT", source = "personal-1")
+            assertTrue(TrialSession.snapshotChat("trial-3", independent, parentChat, "t2", "auto").path.isEmpty())
+        }
+    }
+
+    @Test fun trialDispositionSkipsSiblingsAndPresentsOneFinalReply() = runBlocking {
+        JobStore(File(temp.root, "reply.db")).use { store ->
+            val p = makePlan(store)
+            val state = TrialState.create(p, "trial", store.workspace(p.id), emptyList(), emptyList())
+            var asks = 0
+            var tools = 0
+            val session = TrialSession("trial", p.source, state, Execution(p.spec, dryRun = true),
+                Chat("trial", p.spec.name), null, object : TrialDriver {
+                    override fun clock() = 1_000L
+                    override fun online() = true
+                    override fun ask(session: TrialSession) = flow<InferenceEvent> {
+                        if (++asks == 1) {
+                            for (id in listOf("first", "second"))
+                                emit(InferenceEvent.ToolCall(ToolUse(id, "js", """{"about":"Resolve","code":"trigger.resolve({})"}""")))
+                        } else {
+                            check(session.execution.effects.disposition != null)
+                            emit(InferenceEvent.Delta("The fare is 25."))
+                        }
+                        emit(InferenceEvent.Completed(Usage()))
+                    }
+                    override suspend fun runTriage(session: TrialSession, effective: EffectiveScript, effects: ScriptEffects): Outcome =
+                        error("Unexpected script")
+                    override suspend fun runTool(session: TrialSession, call: Entry): Pair<String, String?> {
+                        tools++
+                        state.trigger.transition(TriggerAction.Resolve, "Agent", """{"outcome":"25"}""", true)
+                        return "ok" to null
+                    }
+                    override suspend fun cleanup(session: TrialSession) {}
+                })
+            try {
+                assertEquals("call", session.step().getString("kind"))
+                assertFalse(session.run().getBoolean("done"))
+                val done = session.step()
+                assertEquals("The fare is 25.", done.getString("text"))
+                assertEquals("Resolved", done.getJSONObject("trigger").getString("state"))
+                assertEquals("done", session.step().getString("kind"))
+                assertEquals(2, asks)
+                assertEquals(1, tools)
+            } finally { session.close() }
         }
     }
 
@@ -245,7 +289,7 @@ class TrialTest {
 
     @Test fun privatePhaseScratchAndSuccessorPreview() = runBlocking {
         JobStore(File(temp.root, "phases.db")).use { store ->
-            val p = store.change(store.propose("chat", "add", null, phasedSpec(), clock()), clock())!!
+            val p = store.change(store.propose("chat", "add", null, phasedSpec("chat"), clock()), clock())!!
             store.writeWorkspaceFile(p.id, "check.js", "module.exports = () => Resolved(null)", "Owner")
             store.setWorkspaceTriage(p.id, "check.js", "Owner")
             fun seed(phase: String?, scratch: Map<String, String>) = TrialState.create(p, "trial", store.workspace(p.id),

@@ -164,7 +164,7 @@ class Sync(ctx: Context, private val chats: Chats, private val store: Store, pri
         }
 
         /** A chat as other phones see it: every branch, without what tools returned. */
-        fun shared(chat: Chat): String = common(chat).let { c -> JSONObject().put("originRoutineId", c.originRoutineId).put("originRunId", c.originRunId).put("promotedAt", c.promotedAt).put("title", c.title).put("updatedAt", c.updatedAt).put("leaf", c.leaf ?: "")
+        fun shared(chat: Chat): String = common(chat).let { c -> JSONObject().put("originRoutineId", c.originRoutineId).put("originRunId", c.originRunId).put("title", c.title).put("updatedAt", c.updatedAt).put("leaf", c.leaf ?: "")
             .put(
                 "entries",
                 JSONArray().apply {
@@ -187,7 +187,6 @@ class Sync(ctx: Context, private val chats: Chats, private val store: Store, pri
             return local.copy(
                 originRoutineId = local.originRoutineId ?: remote.opt("originRoutineId") as? String,
                 originRunId = local.originRunId ?: remote.opt("originRunId") as? String,
-                promotedAt = listOfNotNull(local.promotedAt, (remote.opt("promotedAt") as? Number)?.toLong()).minOrNull(),
                 title = if (newer) remote.optString("title") else local.title,
                 entries = if (theirs.isEmpty()) mine else (mine.filter { it.id !in ids } + theirs).sortedBy { it.at },
                 leaf = if (newer) remote.optString("leaf").ifEmpty { local.leaf } else local.leaf,

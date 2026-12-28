@@ -29,19 +29,23 @@ const _fixtures = opts => {
   }
   return out;
 };
-const agents = Object.freeze({
-  spawn: spec => JSON.parse(_op('agentSpawn', spec)),
+const _role = typeof _agentRole === 'undefined' ? 'coordinator' : _agentRole;
+const _coordinator = _role === 'coordinator';
+const agents = !_coordinator && _role !== 'direct' ? undefined : Object.freeze({
+  ...(_coordinator ? {spawn: spec => JSON.parse(_op('agentSpawn', spec))} : {}),
   send(name, text) {
     if (arguments.length !== 2 || typeof name !== 'string' || typeof text !== 'string')
       throw new TypeError('agents.send(name, text) takes two strings');
     return JSON.parse(_op('agentSend', {name, text}));
   },
-  list: () => JSON.parse(_op('agentList')),
-  inspect: (name, {limit} = {}) => JSON.parse(_op('agentInspect', {name, limit})),
-  stop: name => JSON.parse(_op('agentStop', {name})),
-  stopAll: () => JSON.parse(_op('agentStopAll')),
+  ...(_coordinator ? {
+    list: () => JSON.parse(_op('agentList')),
+    inspect: (name, {limit} = {}) => JSON.parse(_op('agentInspect', {name, limit})),
+    stop: name => JSON.parse(_op('agentStop', {name})),
+    stopAll: () => JSON.parse(_op('agentStopAll')),
+  } : {}),
 });
-const swarm = Object.freeze({
+const swarm = !_coordinator ? undefined : Object.freeze({
   title: title => JSON.parse(_op('swarmTitle', {title})),
   spawn: spec => JSON.parse(_op('swarmSpawn', spec)),
   status: () => JSON.parse(_op('swarmStatus')),
@@ -73,7 +77,7 @@ const _boardOptions = (method, args) => {
   }
   return out;
 };
-const board = Object.freeze({
+const board = !_coordinator && _role !== 'worker' ? undefined : Object.freeze({
   post(text) {
     if (arguments.length !== 1 || typeof text !== 'string')
       throw new TypeError('board.post(text) takes one string; include @parent or @name inside text');

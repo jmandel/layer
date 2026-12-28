@@ -192,7 +192,7 @@ elif a[0] == "jobs":
     else:
         print(f"Plans ({len(data['plans'])}):")
         for p in data["plans"]:
-            print(f"  {p['id']}  {p['state']:7}  {p['threadMode']:11}  failures={p['failures']}  {p['name']}  next={p.get('next')}  reason={p.get('reason')}")
+            print(f"  {p['id']}  {p['state']:7}  {p.get('threadMode', ''):11}  failures={p['failures']}  {p['name']}  next={p.get('next')}  reason={p.get('reason')}")
         print(f"Triggers ({len(data['triggers'])}):")
         for t in data["triggers"]:
             print(f"  {t['id']}  {t['state']:10}  job={t['job']}  chat={t.get('chat')}  {t['name']}  {t.get('summary','')}")

@@ -37,7 +37,7 @@ class RoutineWorkspaceTest {
 
         val store = JobStore(File(temp.root, "limits.db")) { 1_000L }
         store.use { s ->
-            val p = addRecurringRoutine(s, "chat-1", "SHARED")
+            val p = addRecurringRoutine(s, "chat-1", "THIS_CHAT")
             // Playbook 8 KiB cap
             assertTrue(runCatching { s.setWorkspacePlaybook(p.id, "a".repeat(RoutineWorkspace.MAX_PLAYBOOK_BYTES + 1), "Owner") }.isFailure)
             val saved = s.setWorkspacePlaybook(p.id, "Use check.js first.", "Owner")
@@ -74,10 +74,9 @@ class RoutineWorkspaceTest {
         val store = JobStore(File(temp.root, "lifecycle.db")) { 5_000L }
         store.use { s ->
             val pThis = addRecurringRoutine(s, "chat-personal", "THIS_CHAT")
-            val pShared = addRecurringRoutine(s, "chat-personal", "SHARED")
-            val pNew = addRecurringRoutine(s, "chat-personal", "NEW_PER_RUN")
+            val pNew = addRecurringRoutine(s, "chat-personal", "NEW_CHAT")
 
-            for (p in listOf(pThis, pShared, pNew)) {
+            for (p in listOf(pThis, pNew)) {
                 s.setWorkspacePlaybook(p.id, "Playbook for ${p.spec.threadMode}", "Routine")
                 s.writeWorkspaceFile(p.id, "helper.js", "module.exports = () => 42;", "Routine")
                 s.setWorkspaceTriage(p.id, "helper.js", "Routine")
@@ -85,22 +84,21 @@ class RoutineWorkspaceTest {
 
             // Updating a plan uses INSERT OR REPLACE in JobStore.save — workspace MUST survive!
             val renamedRaw = JSONObject(
-                """{"name":"Renamed","threadMode":"SHARED","when":{"everySeconds":3600},"ask":{"prompt":"Check status"}}""",
+                """{"name":"Renamed","threadMode":"THIS_CHAT","when":{"everySeconds":3600},"ask":{"prompt":"Check status"}}""",
             )
-            val prop = s.propose("chat-personal", "add", pShared.id, JobSpec.parse(renamedRaw, source = "chat-personal"), clock(6_000L))
+            val prop = s.propose("chat-personal", "add", pThis.id, JobSpec.parse(renamedRaw, source = "chat-personal"), clock(6_000L))
             s.install(prop, clock(6_000L)) {}
-            assertEquals("Playbook for SHARED", s.workspace(pShared.id).playbook)
-            assertEquals("helper.js", s.workspace(pShared.id).triage)
+            assertEquals("Playbook for THIS_CHAT", s.workspace(pThis.id).playbook)
+            assertEquals("helper.js", s.workspace(pThis.id).triage)
 
             // Purging chat-personal deletes THIS_CHAT routine + workspace + queues Linux cleanup,
-            // while preserving SHARED and NEW_PER_RUN workspaces.
+            // while preserving the independent workspace.
             s.purgeChat("chat-personal")
             assertNull(s.get(pThis.id))
             assertTrue(s.workspace(pThis.id).isEmpty)
             assertTrue(s.pendingLinuxCleanups().any { it.job == pThis.id && it.folder == "routine-${pThis.id}" })
 
-            assertEquals("Playbook for SHARED", s.workspace(pShared.id).playbook)
-            assertEquals("Playbook for NEW_PER_RUN", s.workspace(pNew.id).playbook)
+            assertEquals("Playbook for NEW_CHAT", s.workspace(pNew.id).playbook)
         }
     }
 
@@ -108,7 +106,7 @@ class RoutineWorkspaceTest {
     fun preludeCommonJsLoaderCyclesCacheInvalidationAndResolvedToken() = runBlocking {
         val store = JobStore(File(temp.root, "js.db")) { 10_000L }
         store.use { s ->
-            val p = addRecurringRoutine(s, "chat-1", "NEW_PER_RUN")
+            val p = addRecurringRoutine(s, "chat-1", "NEW_CHAT")
             val session = JsSession({
                 File("src/main/assets/prelude.js").readText() +
                     "\nconst triggerData = Object.freeze({price: 72});"

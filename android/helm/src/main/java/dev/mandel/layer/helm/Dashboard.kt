@@ -9,7 +9,6 @@ internal data class Dashboard(
     val waits: List<Plan>,
     val active: List<Plan>,
     val paused: List<Plan>,
-    val archive: List<Head>,
     val needsOwner: List<Occurrence>,
     val open: List<Occurrence>,
     val recent: List<List<Occurrence>>,
@@ -26,7 +25,6 @@ internal data class Dashboard(
                 waits.isEmpty() &&
                 active.isEmpty() &&
                 paused.isEmpty() &&
-                archive.isEmpty() &&
                 runs.isEmpty()
 }
 
@@ -93,7 +91,6 @@ internal fun dashboard(
                     .thenBy { it.notification?.packageName }
                     .thenBy { it.spec.name }),
         routines.filter { it.state == JobState.Paused },
-        heads.filter { !it.personal && (matches(it.title) || matches(it.summary) || it.originRoutineId in planIds) },
         occurrences.filter { it.state.attention },
         occurrences.filter { !it.state.attention && !it.state.closed },
         recent,

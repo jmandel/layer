@@ -300,7 +300,7 @@ class JobStoreTest {
             reopen()
         }
         android.database.sqlite.SQLiteDatabase.openOrCreateDatabase(file, null).use {
-            assertEquals(6, it.version)
+            assertEquals(7, it.version)
             assertEquals(1L, it.count("select count(*) from quarantine"))
         }
     }
@@ -417,12 +417,12 @@ class JobStoreTest {
                 assertEquals(p.id, store.snapshot().issues.single().id)
             }
         }
-        android.database.sqlite.SQLiteDatabase.openOrCreateDatabase(file, null).use { it.version = 7 }
+        android.database.sqlite.SQLiteDatabase.openOrCreateDatabase(file, null).use { it.version = 8 }
         assertTrue(runCatching { JobStore(file) }.isFailure)
         android.database.sqlite.SQLiteDatabase.openOrCreateDatabase(file, null).use {
-            assertEquals(7, it.version)
+            assertEquals(8, it.version)
             assertEquals(1L, it.count("select count(*) from jobs"))
-            it.version = 6
+            it.version = 7
         }
         db = JobStore(file)
     }
@@ -478,6 +478,7 @@ class JobStoreTest {
             "spec",
             JSONObject()
                 .put("name", "Morning brief")
+                .put("threadMode", "NEW_CHAT")
                 .put("when", JSONObject().put("everySeconds", 3600))
                 .put("ask", JSONObject().put("prompt", "Summarize")),
         )
@@ -485,7 +486,12 @@ class JobStoreTest {
         val id = created.getString("id")
         assertEquals("Active", created.getString("state"))
         assertTrue(created.getBoolean("recurring"))
-        assertEquals(ConversationMode.SHARED, jobs.list.value.plans.single { it.id == id }.spec.threadMode)
+        assertEquals(ConversationMode.NEW_CHAT, jobs.list.value.plans.single { it.id == id }.spec.threadMode)
+
+        val edit = JSONObject(addArgs.toString())
+        edit.getJSONObject("spec").put("id", id).remove("threadMode")
+        val changed = JSONObject(jobs.bridge("chat-a", "add", edit, emptySet(), ModelChoice(), null, false))
+        assertEquals("NEW_CHAT", changed.getString("threadMode"))
 
         // Another chat with Memory ON can list, inspect, and pause/resume chat-a's routine directly.
         val listedWithMemory = org.json.JSONArray(jobs.bridge("chat-b", "list", JSONObject(), emptySet(), ModelChoice(), null, false))
@@ -504,6 +510,63 @@ class JobStoreTest {
         assertEquals(0, listedWithoutMemory.length())
         assertTrue(runCatching { jobs.bridge("chat-b", "get", JSONObject().put("id", id), noMem, ModelChoice(), null, false) }.isFailure)
         assertTrue(runCatching { jobs.bridge("chat-b", "pause", JSONObject().put("id", id), noMem, ModelChoice(), null, false) }.isFailure)
+    }
+
+    @Test fun versionSixPreservesOriginsWorkspacesAndHistoricalLinks() {
+        val agent = spec(interval, """"ask":{"prompt":"Check"}""")
+        val p = db.change(db.propose("origin", "add", null, agent, t), t)!!
+        db.setWorkspacePlaybook(p.id, "Review orders", "Owner")
+        val task = claim(p, manual = true)!!
+        val run = Execution(p.spec, task.id, p.id, p.revision, lease = task.lease)
+        db.transition(run, TriggerAction.Triage)
+        db.transition(run, TriggerAction.Escalate)
+        db.admit(run, p.source)
+        db.transition(run, TriggerAction.NeedsOwner, """{"question":"Which order?"}""")
+        db.finish(task.id, Outcome(ResultKind.Success, "Which order?"))
+        val saved = db.get(p.id)!!
+        val pending = db.propose("origin", "add", null, agent, t)
+        val fresh = db.change(db.propose("origin", "add", null,
+            spec(interval, """"threadMode":"NEW_CHAT","ask":{"prompt":"Other"}"""), t), t)!!
+        val script = arm(interval)
+        db.close()
+        android.database.sqlite.SQLiteDatabase.openOrCreateDatabase(file, null).use { sql ->
+            sql.execSQL("ALTER TABLE jobs ADD COLUMN sharedChat TEXT")
+            sql.execSQL("UPDATE jobs SET sharedChat='previous',spec=replace(spec,'THIS_CHAT','SHARED') WHERE id=?", arrayOf(p.id))
+            sql.execSQL("UPDATE jobs SET spec=replace(spec,'NEW_CHAT','NEW_PER_RUN') WHERE id=?", arrayOf(fresh.id))
+            sql.execSQL("UPDATE jobs SET spec=? WHERE id=?", arrayOf(JSONObject(script.spec.json).put("threadMode", "SHARED").toString(), script.id))
+            sql.execSQL("UPDATE proposals SET spec=replace(spec,'THIS_CHAT','SHARED')")
+            sql.execSQL("UPDATE triggers SET chat='previous' WHERE id=?", arrayOf(task.id))
+            sql.execSQL("UPDATE runs SET chat='previous' WHERE id=?", arrayOf(task.id))
+            sql.version = 6
+        }
+        db = JobStore(file)
+        repeat(2) {
+            assertEquals(saved, db.get(p.id))
+            assertEquals("origin", db.pendingProposal(pending.plan.id)!!.plan.spec.chatId)
+            assertEquals(fresh, db.get(fresh.id))
+            assertEquals(script, db.get(script.id))
+            assertEquals("Review orders", db.workspace(p.id).playbook)
+            assertEquals("previous", db.history(p.id).single().result.chat)
+            val old = db.trigger(task.id)!!
+            assertEquals("Which order?", old.summary)
+            assertEquals("previous", old.chat)
+            assertTrue(old.state.attention)
+            assertFalse(saved.canContinue(old))
+            reopen()
+        }
+    }
+
+    @Test fun missingOriginPausesImmediatelyAndSurvivesRestart() {
+        val agent = spec(interval, """"ask":{"prompt":"Check"}""")
+        val p = db.change(db.propose("origin", "add", null, agent, t), t)!!
+        val task = claim(p, manual = true)!!
+        db.finish(task.id, Outcome(ResultKind.Failed, "Linked chat deleted", originMissing = true))
+        reopen()
+        val paused = db.get(p.id)!!
+        assertEquals(JobState.Paused, paused.state)
+        assertEquals("Linked chat deleted", paused.reason)
+        assertFalse(paused.wakeable)
+        assertNull(paused.chatDestination())
     }
 
     @Test
@@ -566,10 +629,10 @@ class JobStoreTest {
         assertTrue(runCatching { db.propose("chat-b", "resume", paused.id, null, t, allowAnySource = true) }.isFailure)
         val resumed = db.change(db.propose("chat-a", "resume", paused.id, null, t), t)!!
 
-        // Editing a dedicated SHARED routine into THIS_CHAT from another chat is also blocked.
-        val sharedSpec = JobSpec.parse(JSONObject("""{"name":"Shared","threadMode":"SHARED","when":{"everySeconds":3600},"ask":{"prompt":"Check"}}"""))
-        val sharedPlan = db.change(db.propose("chat-a", "add", null, sharedSpec, t), t)!!
-        assertTrue(runCatching { db.propose("chat-b", "add", sharedPlan.id, otherEdit, t, allowAnySource = true) }.isFailure)
+        // Editing a NEW_CHAT routine into THIS_CHAT from another chat is also blocked.
+        val freshSpec = JobSpec.parse(JSONObject("""{"name":"Fresh","threadMode":"NEW_CHAT","when":{"everySeconds":3600},"ask":{"prompt":"Check"}}"""))
+        val freshPlan = db.change(db.propose("chat-a", "add", null, freshSpec, t), t)!!
+        assertTrue(runCatching { db.propose("chat-b", "add", freshPlan.id, otherEdit, t, allowAnySource = true) }.isFailure)
 
         // Ordinary deletion pauses the THIS_CHAT routine with "Linked chat deleted", clears epoch,
         // returns the pre-increment revision for exact-alarm disarming, and blocks resume/revocation overwrite.
@@ -585,8 +648,8 @@ class JobStoreTest {
         assertEquals("Linked chat deleted", db.get(resumed.id)!!.reason)
         assertTrue(db.snapshot().issues.any { it.id == resumed.id && it.reason == "Linked chat deleted" })
         assertTrue(runCatching { db.change(Proposal("", "resume", afterForget), t) }.isFailure)
-        // Unrelated SHARED routine created from chat-a stays active.
-        assertEquals(JobState.Active, db.get(sharedPlan.id)!!.state)
+        // Independent NEW_CHAT routine created from chat-a stays active.
+        assertEquals(JobState.Active, db.get(freshPlan.id)!!.state)
 
         // Neutral skip / preemption closes the trigger as Dismissed, preserves failure count, and keeps pending batches.
         val notifSpec = JobSpec.parse(
@@ -656,7 +719,7 @@ class JobStoreTest {
         for (alternate in listOf(false, true)) {
             val raw = JSONObject(phasedSpec().json)
             raw.getJSONObject("phases").getJSONObject("check").put("afterSeconds", 30)
-            var p = db.change(db.propose("origin", "add", null, JobSpec.parse(raw), t), t)!!
+            var p = db.change(db.propose("origin", "add", null, JobSpec.parse(raw, source = "origin"), t), t)!!
             for (offset in listOf(30L, 60L, 930L, 960L, 1830L)) {
                 reopen()
                 assertEquals(p, db.get(p.id))
@@ -680,18 +743,18 @@ class JobStoreTest {
         val p = phased()
         db.close()
         android.database.sqlite.SQLiteDatabase.openOrCreateDatabase(file, null).use {
-            assertEquals(6, it.version)
+            assertEquals(7, it.version)
             it.execSQL("ALTER TABLE jobs DROP COLUMN previousShortWake")
             it.execSQL("ALTER TABLE jobs DROP COLUMN lastShortWake")
             it.version = 5
         }
         db = JobStore(file)
         assertEquals(p, db.get(p.id))
-        checkVersionSix()
+        checkVersionSeven()
     }
 
-    private fun checkVersionSix() {
-        android.database.sqlite.SQLiteDatabase.openOrCreateDatabase(file, null).use { assertEquals(6, it.version) }
+    private fun checkVersionSeven() {
+        android.database.sqlite.SQLiteDatabase.openOrCreateDatabase(file, null).use { assertEquals(7, it.version) }
     }
 
     @Test fun conditionalTimeoutResumesOnceOrLeavesAttentionOnAdmissionFailure() = runBlocking {
@@ -805,7 +868,7 @@ class JobStoreTest {
             sql.version = 4
         }
         db = JobStore(file)
-        checkVersionSix()
+        checkVersionSeven()
         assertEquals(proposal.token, db.pendingProposals().single().token)
         assertEquals(0L, db.get(p.id)!!.armGeneration)
         assertTrue(db.timeline(task.id).last().finishRoutine)
@@ -826,7 +889,7 @@ class JobStoreTest {
         assertEquals("start", added.getString("phase"))
         assertEquals(60, added.getJSONObject("nextWakeup").getInt("afterSeconds"))
         val p = jobs.list.value.plans.single()
-        assertEquals(ConversationMode.SHARED, p.spec.threadMode)
+        assertEquals(ConversationMode.THIS_CHAT, p.spec.threadMode)
         assertEquals(p.alarmUri, shadowOf(alarms.scheduledAlarms.single().operation).savedIntent.data.toString())
         jobs.approve(Proposal("", "pause", p))
         assertTrue(alarms.scheduledAlarms.isEmpty())

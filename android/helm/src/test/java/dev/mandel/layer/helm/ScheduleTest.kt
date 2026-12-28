@@ -9,18 +9,18 @@ import java.time.ZoneId
 internal fun reading(iso: String, zone: String = "America/Chicago") =
     ClockReading(Instant.parse(iso).toEpochMilli(), ZoneId.of(zone), 50_000, 7)
 
-internal fun spec(whenJson: String, body: String = """ "js":{"code":"print(42)"} """) =
-    JobSpec.parse(JSONObject("""{"name":"Test","when":$whenJson,$body}"""))
+internal fun spec(whenJson: String, body: String = """ "js":{"code":"print(42)"} """, source: String = "origin") =
+    JobSpec.parse(JSONObject("""{"name":"Test","when":$whenJson,$body}"""), source = source)
 
 internal fun waitSpec(source: String, hop: Int = 1) =
     JobSpec.wait(source, JSONObject().put("seconds", 120).put("prompt", "check"), ModelChoice(), emptySet(), hop, reading("2027-03-12T20:00:00Z").now)
 
-internal fun phasedSpec() = JobSpec.parse(JSONObject("""{
+internal fun phasedSpec(source: String = "origin") = JobSpec.parse(JSONObject("""{
     "name":"Track","initialPhase":"waiting",
     "phases":{"waiting":{"notification":{"packageName":"org.example.shop"},"afterSeconds":30},
         "check":{"afterSeconds":120}},
     "ask":{"prompt":"Check status"}
-}"""))
+}"""), source = source)
 
 class ScheduleTest {
     @Test fun unifiedWaitFormsAndLegacyCallsShareValidation() = kotlinx.coroutines.runBlocking {
@@ -61,14 +61,14 @@ class ScheduleTest {
 
     @Test fun phasedDefinitionIsStrictAndRoundTrips() {
         val spec = phasedSpec()
-        assertEquals(spec, JobSpec.parse(JSONObject(spec.json)))
+        assertEquals(spec, JobSpec.parse(JSONObject(spec.json), source = "origin"))
         assertEquals(listOf("check", "waiting"), spec.phases.keys.toList())
         assertTrue(spec.recurring && spec.requiresExactAlarm)
         assertNull(spec.trigger)
         fun reject(edit: (JSONObject) -> Unit) {
             val raw = JSONObject(spec.json)
             edit(raw)
-            assertTrue(raw.toString(), runCatching { JobSpec.parse(raw) }.isFailure)
+            assertTrue(raw.toString(), runCatching { JobSpec.parse(raw, source = "origin") }.isFailure)
         }
         reject { it.remove("initialPhase") }
         reject { it.put("initialPhase", "missing") }
@@ -159,10 +159,10 @@ class ScheduleTest {
     fun envelopesAreCanonicalAndAlarmAccessIsExplicit() {
         val raw =
             JSONObject(
-                """{"name":"Orders","threadMode":"SHARED","trigger":{"notification":{"packageName":"com.shop"}},"ask":{"prompt":"go"}}""")
+                """{"name":"Orders","threadMode":"NEW_CHAT","trigger":{"notification":{"packageName":"com.shop"}},"ask":{"prompt":"go"}}""")
         val routine = JobSpec.parse(raw)
         assertFalse(routine.requiresExactAlarm)
-        assertEquals(ConversationMode.SHARED, routine.threadMode)
+        assertEquals(ConversationMode.NEW_CHAT, routine.threadMode)
         assertEquals(routine, JobSpec.parse(JSONObject(routine.json)))
         assertTrue((routine.trigger as Trigger.Notification).filter.ignoreOngoing)
         for (key in listOf("lateSeconds", "chatId", "revision", "when", "hop", "token")) {
@@ -178,7 +178,7 @@ class ScheduleTest {
 
     @Test
     fun thisChatDerivesDestinationFromTrustedSourceOnly() {
-        val raw = JSONObject("""{"name":"Ride","threadMode":"THIS_CHAT","when":{"everySeconds":3600},"ask":{"prompt":"Check fares"}}""")
+        val raw = JSONObject("""{"name":"Ride","when":{"everySeconds":3600},"ask":{"prompt":"Check fares"}}""")
         assertTrue(runCatching { JobSpec.parse(raw) }.isFailure)
         assertTrue(runCatching { JobSpec.parse(raw, source = "") }.isFailure)
         val parsed = JobSpec.parse(raw, source = "personal-1")
@@ -190,10 +190,11 @@ class ScheduleTest {
         assertFalse(persisted.getJSONObject("ask").has("chatId"))
         assertEquals(parsed, JobSpec.parse(persisted, source = "personal-1"))
         val pureScript = JSONObject("""{"name":"Script","threadMode":"THIS_CHAT","when":{"everySeconds":3600},"js":{"code":"return Resolved(null)"}}""")
-        assertTrue(runCatching { JobSpec.parse(pureScript, source = "personal-1") }.isFailure)
-        val withExplicitChatId = JSONObject("""{"name":"Ride","threadMode":"THIS_CHAT","when":{"everySeconds":3600},"ask":{"prompt":"Check","chatId":"other"}}""")
+        assertNull(JobSpec.parse(pureScript).threadMode)
+        assertTrue(runCatching { JobSpec.parse(raw.put("threadMode", "SHARED"), source = "personal-1") }.isFailure)
+        val withExplicitChatId = JSONObject("""{"name":"Ride","when":{"everySeconds":3600},"ask":{"prompt":"Check","chatId":"other"}}""")
         assertTrue(runCatching { JobSpec.parse(withExplicitChatId, source = "personal-1") }.isFailure)
-        val triageWithAgent = JSONObject("""{"name":"Ride","threadMode":"THIS_CHAT","when":{"everySeconds":3600},"js":{"code":"return Agent(null)"},"agent":{"prompt":"Check"}}""")
+        val triageWithAgent = JSONObject("""{"name":"Ride","when":{"everySeconds":3600},"js":{"code":"return Agent(null)"},"agent":{"prompt":"Check"}}""")
         assertEquals("personal-1", JobSpec.parse(triageWithAgent, source = "personal-1").chatId)
     }
 
@@ -235,7 +236,7 @@ class ScheduleTest {
         assertEquals("Review", parsed.prompt)
         assertEquals(3, parsed.maxSteps)
         assertTrue(Tools.Group.WEB in parsed.off)
-        assertEquals(parsed, JobSpec.parse(JSONObject(parsed.json)))
+        assertEquals(parsed, JobSpec.parse(JSONObject(parsed.json), source = "origin"))
         assertTrue(runCatching { spec(timing, body.replace("Review", " ")) }.isFailure)
         assertTrue(runCatching { spec(timing, body.replace("code", "prompt")) }.isFailure)
         assertTrue(runCatching { spec(timing, body.replace("js", "ask")) }.isFailure)

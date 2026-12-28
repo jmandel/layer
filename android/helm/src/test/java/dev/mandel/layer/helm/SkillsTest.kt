@@ -34,6 +34,18 @@ class SkillsTest {
         }
     }
 
+    @Test fun scheduledGuidesAndCapabilitiesAgree() {
+        for (name in listOf("scheduled-jobs", "subagents")) {
+            val doc = File("src/main/assets/skills/$name.md").readText()
+            assertTrue("Scheduled runs" in doc && "llm.askAll" in doc)
+        }
+        for (job in listOf(waitSpec("chat"), phasedSpec(), spec("""{"everySeconds":900}"""))) {
+            val tools = Tools.capabilities(emptySet(), false, Linux.State.NONE, job = job).getJSONArray("tools").toString()
+            assertTrue("llm.askAll" in tools)
+            for (prefix in listOf("agents.", "swarm.", "board.")) assertFalse(prefix in tools)
+        }
+    }
+
     @Test fun childGuidesAreStockOnlyAndFilterBeforeSectionOrMetadataLookup() {
         val stock = assets + mapOf("scheduled-jobs" to "Coordinator", "future" to "New built-in")
         skills = Skills(dir, { stock })

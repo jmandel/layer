@@ -126,9 +126,8 @@ internal enum class JobKind {
 }
 
 internal enum class ConversationMode {
-    NEW_PER_RUN,
-    SHARED,
-    THIS_CHAT
+    THIS_CHAT,
+    NEW_CHAT
 }
 
 internal sealed interface Trigger {
@@ -282,7 +281,7 @@ internal data class JobSpec(
     val everySeconds: Long? = null,
     val url: String? = null,
     val check: String? = null,
-    val threadMode: ConversationMode = ConversationMode.NEW_PER_RUN,
+    val threadMode: ConversationMode? = null,
     val bindings: List<Binding> = emptyList(),
     val triage: Boolean = false,
     val phases: Map<String, PhaseSpec> = emptyMap(),
@@ -566,11 +565,14 @@ internal data class JobSpec(
             if (!(memory as Boolean)) off += Tools.Group.MEMORY
             body.put("model", model.json()).put("off", JSONArray(off.map { it.name })).put("memory", Tools.Group.MEMORY !in off)
             val max = if (body.has("maxSteps")) body.number("maxSteps", 1, Int.MAX_VALUE.toLong()).toInt() else null
-            val mode = ConversationMode.valueOf(o.optString("threadMode", "NEW_PER_RUN"))
             val prompt = text.takeIf { field == "prompt" }
+            val requested = if (o.has("threadMode")) {
+                ConversationMode.entries.firstOrNull { it.name == o.getString("threadMode") }
+                    ?: error("threadMode must be THIS_CHAT or NEW_CHAT")
+            } else null
+            val mode = if (prompt == null) null else requested ?: ConversationMode.THIS_CHAT
             val chatId =
                 if (mode == ConversationMode.THIS_CHAT) {
-                    require(prompt != null) { "THIS_CHAT requires an agent prompt" }
                     requireNotNull(source?.takeIf { it.isNotBlank() }) { "THIS_CHAT requires the originating conversation" }
                 } else null
             val pins = if (o.has("bindings")) o.getJSONArray("bindings") else JSONArray()
@@ -586,7 +588,7 @@ internal data class JobSpec(
                     .put("trigger", t)
                     .put("initialPhase", initial)
                     .put("phases", initial?.let { JSONObject().apply { phases.forEach { (k, v) -> put(k, v.json()) } } })
-                    .put("threadMode", mode.name)
+                    .put("threadMode", mode?.name)
                     .put("bindings", pins)
                     .put("lateSeconds", late.takeIf { exact })
                     .put(key, body)

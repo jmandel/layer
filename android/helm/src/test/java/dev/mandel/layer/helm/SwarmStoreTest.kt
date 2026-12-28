@@ -37,7 +37,7 @@ class SwarmStoreTest {
         }
         val before = db.read("root")!!
         assertNull(before.agent)
-        assertEquals(7, db.db { version })
+        assertEquals(8, db.db { version })
         val after = before.copy(pinnedAt = 3, archivedAt = 6)
         db.write(before, after)
         assertEquals(after.head, db.heads().single())
@@ -62,7 +62,7 @@ class SwarmStoreTest {
             old.version = 6
         }
         db.db {
-            assertEquals(7, version)
+            assertEquals(8, version)
             assertEquals(0L, count("select root_unreported from agent_messages"))
             assertEquals(1L, count("select count(*) from sqlite_master where name='unreported_board'"))
         }
