@@ -22,8 +22,12 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import dev.mandel.layer.design.LayerIconButton
+import dev.mandel.layer.design.LayerIcons
+import dev.mandel.layer.design.LayerTopBar
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.delay
@@ -66,29 +70,46 @@ private fun TextPreview(title: String, text: String, copy: (String) -> Unit, dis
 }
 
 @Composable
-private fun ArtifactBar(title: String, subtitle: String, close: () -> Unit, actions: List<Pair<String, () -> Unit>> = emptyList()) {
+private fun ArtifactBar(
+    title: String,
+    subtitle: String,
+    gutter: Dp,
+    companion: Boolean,
+    close: () -> Unit,
+    actions: List<Pair<String, () -> Unit>> = emptyList(),
+) {
     var menu by remember { mutableStateOf(false) }
-    Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 4.dp).heightIn(min = 60.dp),
-        verticalAlignment = Alignment.CenterVertically) {
-        Column(Modifier.weight(1f)) {
-            Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleMedium)
-            Text(subtitle, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        }
-        if (actions.isNotEmpty()) Box {
-            TextButton({ menu = true }) { Text("More") }
-            DropdownMenu(menu, { menu = false }) {
-                actions.forEach { (label, action) ->
-                    DropdownMenuItem({ Text(label) }, { menu = false; action() })
+    LayerTopBar(
+        title = title,
+        gutter = gutter,
+        subtitle = subtitle,
+        leadingIcon = if (companion) null else LayerIcons.Back,
+        leadingDescription = "Back",
+        onLeadingClick = if (companion) null else close,
+        trailing = if (!companion && actions.isEmpty()) null else {
+            {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (actions.isNotEmpty()) Box {
+                        LayerIconButton(LayerIcons.More, "More options", { menu = true })
+                        DropdownMenu(menu, { menu = false }) {
+                            actions.forEach { (label, action) ->
+                                DropdownMenuItem({ Text(label) }, { menu = false; action() })
+                            }
+                        }
+                    }
+                    if (companion) LayerIconButton(LayerIcons.Close, "Close", close)
                 }
             }
-        }
-        TextButton(close) { Text("Close") }
-    }
+        },
+    )
     HorizontalDivider()
 }
 
 @Composable
-internal fun ArtifactDestination(agent: Agent, host: Host, target: ArtifactTarget, modifier: Modifier, onClose: () -> Unit) = key(target) {
+internal fun ArtifactDestination(
+    agent: Agent, host: Host, target: ArtifactTarget, gutter: Dp, companion: Boolean,
+    modifier: Modifier, onClose: () -> Unit,
+) = key(target) {
     BackHandler(onBack = onClose)
     var loading by remember { mutableStateOf(true) }
     val chat by produceState<Chat?>(null, target) {
@@ -101,22 +122,22 @@ internal fun ArtifactDestination(agent: Agent, host: Host, target: ArtifactTarge
         loading = false
     }
     Surface(modifier) {
-        Column(Modifier.fillMaxSize().safeDrawingPadding()) {
+        Column(Modifier.fillMaxSize().navigationBarsPadding().imePadding()) {
             if (loading) LinearProgressIndicator(Modifier.fillMaxWidth()) else when (target) {
                 is ArtifactTarget.Html -> {
                     val file = chat?.path?.flatMap { it.files }?.find {
                         it.id == target.fileId && it.isHtml && it.purpose != FilePurpose.CHART_DATA &&
                             runCatching { artifactOrigin(it.id) }.isSuccess
                     }
-                    if (file != null) key(file.id) { HtmlArtifactWebView(agent, host, file, onClose) }
-                    else ArtifactBar("HTML", "File unavailable", onClose)
+                    if (file != null) key(file.id) { HtmlArtifactWebView(agent, host, file, gutter, companion, onClose) }
+                    else ArtifactBar("HTML", "File unavailable", gutter, companion, onClose)
                 }
                 is ArtifactTarget.Chart -> {
                     val entry = chat?.path?.find { it.id == target.entryId && it.kind == Entry.Kind.SAY }
                     val block = remember(entry) { entry?.let { parseMarkdown(it.text).getOrNull(target.blockIndex) as? Block.Code } }
                     if (entry != null && block != null && block.closed && isVegaLiteLanguage(block.language))
-                        ExpandedChart(agent, host, requireNotNull(chat), entry, block.text, onClose)
-                    else ArtifactBar("Chart", "Chart unavailable", onClose)
+                        ExpandedChart(agent, host, requireNotNull(chat), entry, block.text, gutter, companion, onClose)
+                    else ArtifactBar("Chart", "Chart unavailable", gutter, companion, onClose)
                 }
             }
         }
@@ -133,11 +154,11 @@ private fun ReloadNotice(message: String, reload: () -> Unit) {
 }
 
 @Composable
-private fun HtmlArtifactWebView(agent: Agent, host: Host, file: Attached, close: () -> Unit) {
+private fun HtmlArtifactWebView(agent: Agent, host: Host, file: Attached, gutter: Dp, companion: Boolean, close: () -> Unit) {
     val context = LocalContext.current
     var reload by remember { mutableIntStateOf(0) }
     var source by remember { mutableStateOf(false) }
-    ArtifactBar(file.displayTitle, "Interactive HTML · Offline", close, listOf(
+    ArtifactBar(file.displayTitle, "Interactive HTML · Offline", gutter, companion, close, listOf(
         "Reload" to { reload++ },
         "View source" to { source = true },
         "Save to Downloads" to { saveToDownloads(context, agent.chats, file) },
@@ -215,7 +236,7 @@ internal fun VegaChartCard(raw: String, blockIndex: Int, closed: Boolean, onCopy
 }
 
 @Composable
-private fun ExpandedChart(agent: Agent, host: Host, chat: Chat, entry: Entry, raw: String, close: () -> Unit) {
+private fun ExpandedChart(agent: Agent, host: Host, chat: Chat, entry: Entry, raw: String, gutter: Dp, companion: Boolean, close: () -> Unit) {
     val context = LocalContext.current
     val resolved by produceState<Result<ResolvedChartSpec>?>(null) {
         value = withContext(Dispatchers.IO) { agent.resolveChart(chat, entry, raw) }
@@ -226,7 +247,7 @@ private fun ExpandedChart(agent: Agent, host: Host, chat: Chat, entry: Entry, ra
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val style = chartStyle(maxWidth.value)
         Column {
-            ArtifactBar(extractVegaSummary(raw), "Vega-Lite · Interactive", close, if (chart == null) emptyList() else listOf(
+            ArtifactBar(extractVegaSummary(raw), "Vega-Lite · Interactive", gutter, companion, close, if (chart == null) emptyList() else listOf(
                 "View data" to { data = true },
                 "Copy spec" to { host.copy(raw) },
                 "Save PNG to Downloads" to {

@@ -517,8 +517,9 @@ internal fun HelmUi(
                     onScreen = if (live) ({ openScreen(chat.id) }) else null)
             }
             if (pane is CompanionPane.Artifact) {
-                ArtifactDestination(agent, host, pane.target,
-                    modifier = if (split && secondary != null) secondary else Modifier.fillMaxSize(),
+                val asCompanion = split && secondary != null
+                ArtifactDestination(agent, host, pane.target, gutter, companion = asCompanion,
+                    modifier = if (asCompanion) requireNotNull(secondary) else Modifier.fillMaxSize(),
                     onClose = { closeCompanion() })
             }
             if (!raised) WorkspaceDivider(layout, lanes, position) {
