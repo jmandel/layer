@@ -1727,7 +1727,10 @@ private fun ChatPane(
             var detail by remember(chat.id) { mutableStateOf<ActivityDetail?>(null) }
             val watch = watches[chat.id].orEmpty()
             val checklist by remember(agent, chat.id, chat.leaf) { agent.observeChecklist(chat) }.collectAsState(null)
-            ChatActivityStripe(watch, summary, gutter, { detail = it }, onOpenBoard, boardSelected, checklist, idle)
+            val previews by agent.linuxPreviews.active.collectAsState()
+            ChatActivityStripe(watch, summary, gutter, { detail = it }, onOpenBoard, boardSelected, checklist, idle,
+                previewPorts = previews.filter { it.chatId == chat.id }.map { it.guestPort },
+                onPreviews = { onOpenReview(ChatReview.Workspace) })
             ActivitySheets(detail, agent, watch, checklist, idle, { agent.clearPlan(chat.id) }) { detail = null }
         }
         if (link != null) {

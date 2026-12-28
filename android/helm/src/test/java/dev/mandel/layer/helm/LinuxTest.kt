@@ -36,6 +36,7 @@ class LinuxTest {
                 assertTrue(path in listOf("/work/read/guide.txt", "/work/read/route.png", "/tmp/report.pdf"))
                 return output()
             }
+            override fun connect(port: Int): ParcelFileDescriptor? = null
             override fun reset() = ""
         }
         val ctx = object : ContextWrapper(app) {

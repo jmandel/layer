@@ -211,6 +211,9 @@ internal fun ChatWorkspaceOverlay(
         return
     }
     var revision by remember(chat.id) { mutableIntStateOf(0) }
+    val active by agent.linuxPreviews.active.collectAsState()
+    val previews = active.filter { it.chatId == chat.id }
+    val context = LocalContext.current
     val linked = remember(plans, chat.id) { plans.filter { it.source == chat.id } }
     val files = remember(chat.path) { chat.branchFiles() }
     val pictures = chat.path.flatMap { it.tool?.pictures.orEmpty() }.distinct()
@@ -236,6 +239,29 @@ internal fun ChatWorkspaceOverlay(
                 Modifier.fillMaxSize(), state = listState,
                 contentPadding = PaddingValues(horizontal = gutter, vertical = 12.dp),
             ) {
+                if (previews.isNotEmpty()) item { SectionHeader("Active live previews") }
+                items(previews, key = { "preview-${it.id}" }) { preview ->
+                    Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text(preview.title.ifBlank { "Live preview" }, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                style = MaterialTheme.typography.titleSmall)
+                            val time = android.text.format.DateFormat.getTimeFormat(context).format(Date(preview.expiresAt))
+                            Text(":${preview.guestPort} · Expires $time", style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        FilledTonalButton({
+                            try {
+                                context.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW,
+                                    android.net.Uri.parse(preview.url)).addCategory(android.content.Intent.CATEGORY_BROWSABLE))
+                            } catch (_: android.content.ActivityNotFoundException) {
+                                android.widget.Toast.makeText(context, "No browser available", android.widget.Toast.LENGTH_SHORT).show()
+                            }
+                        }) { Text("Open") }
+                        TextButton({ agent.linuxPreviews.close(preview.id) }) {
+                            Text("Stop", color = MaterialTheme.colorScheme.error)
+                        }
+                    }
+                }
                 for ((purpose, label) in listOf(FilePurpose.DELIVERABLE to "Results", FilePurpose.ATTACHMENT to "Your attachments")) {
                     val group = files.filter { it.purpose == purpose }
                     item { SectionHeader(label, group.size.toString()) }

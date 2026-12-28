@@ -6,6 +6,29 @@ import org.junit.Test
 import java.io.File
 
 class BridgeTest {
+    @Test fun livePreviewsUseTheSameBridgeThroughShowAndLinux() = runBlocking {
+        val calls = mutableListOf<String>()
+        val js = JsSession({ File("src/main/assets/prelude.js").readText() }) { op, args ->
+            calls += op
+            when (op) {
+                "exposePort" -> args.toString()
+                "ports" -> """[{"id":"p1"}]"""
+                "closePort" -> (args.getString("id") == "p1").toString()
+                else -> error(op)
+            }
+        }
+        try {
+            val result = js.run("""
+                print(show("linux:http://127.0.0.1:8080/", {title:"Demo"}).title)
+                print(show({port:9000, expiresIn:120}).expiresIn)
+                print(linux.exposePort(3000).port)
+                print(linux.closePort(linux.ports()[0].id))
+            """, 5000) {}
+            assertEquals("Demo\n120\n3000\ntrue", result)
+            assertEquals(listOf("exposePort", "exposePort", "exposePort", "ports", "closePort"), calls)
+        } finally { js.close() }
+    }
+
     @Test fun showForwardsOnlyTheSelectedSourceAndPrintsWarnings() = runBlocking {
         val seen = mutableListOf<org.json.JSONObject>()
         val js = JsSession({ File("src/main/assets/prelude.js").readText() }) { op, args ->

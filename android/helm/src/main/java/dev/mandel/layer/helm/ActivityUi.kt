@@ -39,11 +39,13 @@ internal fun ChatActivityStripe(
     boardSelected: Boolean = false,
     checklist: Checklist? = null,
     idle: Boolean = false,
+    previewPorts: List<Int> = emptyList(),
+    onPreviews: () -> Unit = {},
 ) {
     val is24Hour = DateFormat.is24HourFormat(LocalContext.current)
-    val segments = remember(watches, group, is24Hour, boardSelected, checklist, idle) {
+    val segments = remember(watches, group, is24Hour, boardSelected, checklist, idle, previewPorts) {
         activitySegments(watches, group, System.currentTimeMillis(), is24Hour, boardSelected = boardSelected,
-            checklist = checklist, idle = idle)
+            checklist = checklist, idle = idle, previewPorts = previewPorts)
     }
     AnimatedVisibility(
         visible = segments.isNotEmpty(),
@@ -67,6 +69,7 @@ internal fun ChatActivityStripe(
                                 ActivityKind.Plan -> onDetail(ActivityDetail.Plan)
                                 ActivityKind.Watch -> onDetail(ActivityDetail.Watches)
                                 ActivityKind.Board -> onOpenBoard()
+                                ActivityKind.Preview -> onPreviews()
                             }
                         }
                     }
@@ -92,6 +95,7 @@ private fun ActivityButton(
         ActivityKind.Plan -> R.drawable.ic_helm_checklist
         ActivityKind.Watch -> LayerIcons.Visibility
         ActivityKind.Board -> LayerIcons.Board
+        ActivityKind.Preview -> LayerIcons.Play
     }
     val pill = RoundedCornerShape(10.dp)
     BoxWithConstraints(

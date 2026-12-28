@@ -9,7 +9,7 @@ it comes, then \\x1e and its exit code. Other answers are a line of JSON.
 /machine      what agents work in: the base, and whatever they changed (up).
               Starting over is throwing "up" away, except for the chats' files.
 """
-import hashlib, json, os, shlex, shutil, signal, socket, subprocess, sys, threading, time
+import hashlib, json, os, select, shlex, shutil, signal, socket, subprocess, sys, threading, time
 
 PORT = 7001
 HERE, FILES = "/opt/layer", ("agent.py", "provision.sh", "web.js")
@@ -237,6 +237,48 @@ def op_get(conn, req):
         while b := f.read(1 << 20):
             conn.sendall(b)
     raise BrokenPipeError  # answered already
+
+
+def op_connect(conn, req):
+    port = req.get("port")
+    if type(port) is not int or not 1 <= port <= 65535:
+        raise ValueError("invalid port")
+    ensure()
+    with socket.create_connection(("127.0.0.1", port), timeout=5.0) as sock:
+        sock.settimeout(None)
+        conn.sendall(json.dumps({"ok": True}).encode() + b"\n")
+
+        def shutdown(stream, how):
+            try:
+                stream.shutdown(how)
+            except OSError:
+                pass
+
+        def pump(src, dst):
+            try:
+                while data := src.recv(65536):
+                    dst.sendall(data)
+                # Preserve a write half-close, but on hangup also wake a
+                # blocked read from an otherwise silent event stream.
+                poll = select.poll()
+                poll.register(src, select.POLLHUP)
+                shutdown(dst, socket.SHUT_RDWR if poll.poll(0) else socket.SHUT_WR)
+            except OSError:
+                shutdown(src, socket.SHUT_RDWR)
+                shutdown(dst, socket.SHUT_RDWR)
+
+        threads = [threading.Thread(target=pump, args=pair, daemon=True)
+                   for pair in ((conn, sock), (sock, conn))]
+        try:
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+        except RuntimeError as error:
+            shutdown(sock, socket.SHUT_RDWR)
+            shutdown(conn, socket.SHUT_RDWR)
+            raise BrokenPipeError from error
+    raise BrokenPipeError  # no JSON after the handshake
 
 
 def op_reset(conn=None, req=None):

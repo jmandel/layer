@@ -259,6 +259,8 @@ class Agent(private val app: Context) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val inference = LayerInference(app)
     val linux = Linux(app)
+    val linuxPreviews = linux.previews
+
     private val prefs = app.getSharedPreferences("helm", Context.MODE_PRIVATE)
     private val _fullScreen = MutableStateFlow(prefs.getBoolean("fullScreen", true))
     val fullScreen: StateFlow<Boolean> = _fullScreen.asStateFlow()
@@ -864,6 +866,7 @@ class Agent(private val app: Context) {
         fun Set<Tools.Group>.with() = if (on) this - g else this + g
         if (chatId != null) return synchronized(worker.lock) {
             store.edit(chatId) { it.copy(off = it.off.with()) }
+            if (!on && g == Tools.Group.LINUX) linuxPreviews.closeForChat(chatId)
             if (!on) watches.disabled(chatId, g)
             Unit
         }
@@ -1012,6 +1015,7 @@ class Agent(private val app: Context) {
     }
 
     private fun deleteFamily(id: String, purge: Boolean): Set<String> = synchronized(worker.lock) {
+        linuxPreviews.closeForChat(id)
         val children = store.children(id)
         worker.agents.forgetQueued(id)
         worker.cancelWakes(id)
@@ -2126,6 +2130,34 @@ class Agent(private val app: Context) {
         if (what == "learn" || what == "note") check(authority.memoryWrites) { "Memory writes are unavailable in this run" }
         if (authority.unattendedCoordinator && worker.restrictions(id)?.privateData == true)
             check(what !in setOf("sh", "shs", "read", "write", "http", "linux", "copy"))
+        if (what in setOf("exposePort", "ports", "closePort")) {
+            check(authority.coordinator && worker.restrictions(id)?.privateData != true && trials[id] == null) {
+                "Live previews require a coordinator with Linux access"
+            }
+            linux.refreshPreviewAccess()
+            check(linux.ready) { "Linux isn't ready" }
+            fun ExposedPort.json() = JSONObject().put("id", this.id).put("url", url).put("port", guestPort)
+                .put("title", title).put("expiresAt", expiresAt).put("activeConnections", activeConnections)
+            return synchronized(worker.lock) {
+                operationError(id, what)?.let { return it }
+                val mine = linuxPreviews.active.value.filter { it.chatId == id }
+                when (what) {
+                    "ports" -> JSONArray(mine.map { it.json() }).toString()
+                    "closePort" -> {
+                        val target = a.text("id")
+                        (mine.any { it.id == target } && linuxPreviews.close(target)).toString()
+                    }
+                    else -> {
+                        val port = a.getDouble("port")
+                        require(port == port.toInt().toDouble())
+                        synchronized(linuxPreviews) {
+                            check(linux.ready) { "Linux isn't ready" }
+                            linuxPreviews.expose(id, port.toInt(), a.optString("title"), a.optInt("expiresIn", 3600))
+                        }.json().put("state", "active").toString()
+                    }
+                }
+            }
+        }
         if (what in setOf("snapshot", "watch", "watchList", "watchStop")) {
             check(worker.working(id) && authority.coordinator)
             return when (what) {

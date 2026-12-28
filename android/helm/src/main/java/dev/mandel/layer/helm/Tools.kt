@@ -23,7 +23,7 @@ object Tools {
     enum class Group(val label: String, val about: String, val calls: Set<String>, val needsLayer: Boolean = false) {
         PHONE("Phone", "Run shell commands, access shared files, and control apps via Layer", setOf("snapshot", "recent", "sh", "shs", "read", "write") + SCREEN_CALLS, needsLayer = true),
         WEB("Web", "Send direct HTTP requests from Helm without phone access", setOf("http")),
-        LINUX("Linux", "Run commands in Layer's shared Debian container, isolated from Android", setOf("linux", "copy", "routineLinux", "routineImport"), needsLayer = true),
+        LINUX("Linux", "Run commands in Layer's shared Debian container, isolated from Android", setOf("linux", "exposePort", "ports", "closePort", "copy", "routineLinux", "routineImport"), needsLayer = true),
         MEMORY("Memory", "Read other chats and save notes or skills to Helm's memory", setOf("learn", "note")),
         ;
 
@@ -132,6 +132,7 @@ llm.ask(model,prompt,options?) returns an object with .text. llm.askAll(requests
             }
             if (Group.LINUX !in off && linux == Linux.State.READY) {
                 add("linux")
+                if (authority.coordinator && !privateData) addAll(listOf("linux.exposePort", "linux.ports", "linux.closePort"))
                 if (routineWs) addAll(listOf("routine.linux", "routine.import"))
                 if (phone && Group.PHONE !in off) add("copy") else add("look")
             }
@@ -236,6 +237,8 @@ If it helps during multi-step work, scratch.put("plan", [{text, done?}]) shows l
                 if (Group.PHONE !in off && !privateData) append(""" or show("/sdcard/Download/report.pdf")""")
                 append(""". Optional title, name and mime. Print the result and use the returned link in Markdown [Report](helm:file/<id>). For inline charts use closed vega-lite JSON fences. See guide("showing-results").""")
             }
+            if (authority.coordinator && Group.LINUX !in off && !privateData) append("""
+linux.exposePort(port,{title?,expiresIn?}) or show({port,title?,expiresIn?}) opens a private Chrome/browser preview of a Linux loopback server. Full HTTP/1.1 including POST, SSE and WebSockets. Returns {id,url,port,title,expiresAt,state}. Keep the capability URL private. Direct the owner to Live in the chat for Open and Stop. Automatic expiry in seconds (default 3600, range 60–14400). linux.ports() lists this chat’s previews. linux.closePort(id) revokes access and cuts live streams.""")
             if (canNotify(authority, off, privateData)) append(NOTICE)
             append(routineDoc)
             if (Group.PHONE !in off) {
@@ -291,6 +294,8 @@ If it helps during multi-step work, scratch.put("plan", [{text, done?}]) shows l
                 append(" Use latest control numbers. Stop when ui.scroll returns false.")
             }
             if (web) append("\nWeb: http(url, opts?).")
+            if (linux && authority.coordinator && !privateData)
+                append("\nLive web apps: show({port,title?,expiresIn?}), linux.ports(), linux.closePort(id). Keep URLs private. See guide(\"linux\").")
             if (linux) append("\nLinux: linux(bashCmd, sec?)" + if (phone) ", copy(from, to)." else ".")
             append("\nModels: llm.ask(model,prompt), llm.askAll(requests) without tools or history. See guide(\"models\").")
             if (memory && authority.memoryWrites) append("\nMemory: learn(name, text), note(fact).")

@@ -13,6 +13,9 @@ import android.os.IBinder;
 import android.os.Looper;
 import android.os.ParcelFileDescriptor;
 import android.os.SystemClock;
+import android.system.Os;
+import android.system.OsConstants;
+import java.util.concurrent.atomic.AtomicInteger;
 import dev.mandel.layer.client.linux.ILayerLinux;
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
@@ -38,7 +41,7 @@ import org.json.JSONObject;
  * also run this class as a command: see {@link #command}.
  */
 public final class LinuxServer extends ILayerLinux.Stub {
-    static final int VERSION = 3;
+    static final int VERSION = 4;
     static final String AUTHORITY = "dev.mandel.layer.linux";
     private static final String SOCKET = "layer-linux";
     private static final File HOME = new File("/data/local/tmp/layer-linux");
@@ -94,7 +97,9 @@ public final class LinuxServer extends ILayerLinux.Stub {
     private static void log(String s) { System.out.println(new java.util.Date() + " " + s); System.out.flush(); }
 
     /** Gives Layer our binder by calling its provider, as `content call` would. */
-    private void introduce() throws Exception {
+    private void introduce() throws Exception { notifyLayer("server"); }
+
+    private void notifyLayer(String method) throws Exception {
         Object am = Class.forName("android.app.ActivityManager").getMethod("getService").invoke(null);
         IBinder token = new Binder();
         Object holder = am.getClass().getMethod("getContentProviderExternal", String.class, int.class, IBinder.class, String.class)
@@ -106,7 +111,7 @@ public final class LinuxServer extends ILayerLinux.Stub {
             b.putBinder("server", this);
             b.putInt("version", VERSION);
             provider.getClass().getMethod("call", AttributionSource.class, String.class, String.class, String.class, Bundle.class)
-                    .invoke(provider, ctx.getAttributionSource(), AUTHORITY, "server", null, b);
+                    .invoke(provider, ctx.getAttributionSource(), AUTHORITY, method, null, b);
         } finally {
             am.getClass().getMethod("removeContentProviderExternalAsUser", String.class, IBinder.class, int.class).invoke(am, AUTHORITY, token, 0);
         }
@@ -496,10 +501,80 @@ public final class LinuxServer extends ILayerLinux.Stub {
         }
     }
 
+    @Override public ParcelFileDescriptor connect(int port) {
+        if (port < 1 || port > 65535) return null;
+        long me = enter();
+        ParcelFileDescriptor fd = null;
+        ParcelFileDescriptor[] pair = null;
+        boolean reserved = false;
+        try {
+            synchronized (machine) {
+                up();
+                busy++;
+                reserved = true;
+            }
+            fd = dial();
+            send(new FileOutputStream(fd.getFileDescriptor()), new JSONObject().put("op", "connect").put("port", port));
+            answer(new java.io.FileInputStream(fd.getFileDescriptor()));
+            pair = ParcelFileDescriptor.createSocketPair();
+            AtomicInteger remaining = new AtomicInteger(2);
+            pump(pair[1], fd, remaining);
+            pump(fd, pair[1], remaining);
+            return pair[0];
+        } catch (Exception e) {
+            closeStream(fd);
+            if (pair != null) {
+                closeStream(pair[0]);
+                closeStream(pair[1]);
+            }
+            if (reserved) done();
+            return null;
+        } finally {
+            Binder.restoreCallingIdentity(me);
+        }
+    }
+
+    private static void closeStream(ParcelFileDescriptor fd) {
+        if (fd != null) try { fd.close(); } catch (IOException ignored) {}
+    }
+
+    private static void shutdown(ParcelFileDescriptor fd, int how) {
+        try { Os.shutdown(fd.getFileDescriptor(), how); } catch (Exception ignored) {}
+    }
+
+    private void pump(ParcelFileDescriptor src, ParcelFileDescriptor dst, AtomicInteger remaining) {
+        Thread t = new Thread(() -> {
+            try {
+                InputStream in = new java.io.FileInputStream(src.getFileDescriptor());
+                OutputStream out = new FileOutputStream(dst.getFileDescriptor());
+                byte[] buffer = new byte[65536];
+                for (int n; (n = in.read(buffer)) >= 0; ) out.write(buffer, 0, n);
+                // A full close (including owner Stop) must wake the other pump
+                // even if the server never sends another event.
+                android.system.StructPollfd poll = new android.system.StructPollfd();
+                poll.fd = src.getFileDescriptor();
+                Os.poll(new android.system.StructPollfd[]{poll}, 0);
+                shutdown(dst, (poll.revents & OsConstants.POLLHUP) != 0 ? OsConstants.SHUT_RDWR : OsConstants.SHUT_WR);
+            } catch (Exception e) {
+                shutdown(src, OsConstants.SHUT_RDWR);
+                shutdown(dst, OsConstants.SHUT_RDWR);
+            } finally {
+                if (remaining.decrementAndGet() == 0) {
+                    closeStream(src);
+                    closeStream(dst);
+                    done();
+                }
+            }
+        }, "linux-connect");
+        t.setDaemon(true);
+        t.start();
+    }
+
     @Override public String reset() {
         long me = enter();
         try {
             return using(() -> {
+                notifyLayer("reset");
                 ask(new JSONObject().put("op", "reset"));
                 return "";
             });

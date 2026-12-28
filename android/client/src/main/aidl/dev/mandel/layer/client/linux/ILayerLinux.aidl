@@ -36,4 +36,6 @@ interface ILayerLinux {
 
     /** Back to plain Debian. Files in /work stay; whatever was installed is gone. Returns "" or what went wrong. */
     String reset();
+    /** Opens a bidirectional TCP stream to 127.0.0.1:<port> inside Linux. Null if unavailable or refused. */
+    ParcelFileDescriptor connect(int port);
 }

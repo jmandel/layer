@@ -7,7 +7,7 @@ internal sealed interface ActivityDetail {
     data object Watches : ActivityDetail
 }
 
-internal enum class ActivityKind { Plan, Watch, Board }
+internal enum class ActivityKind { Plan, Watch, Board, Preview }
 
 internal data class ActivitySegment(
     val kind: ActivityKind,
@@ -74,6 +74,7 @@ internal fun activitySegments(
     watches: List<WatchView>, group: GroupSummary, now: Long = System.currentTimeMillis(),
     is24Hour: Boolean = false, zone: ZoneId = ZoneId.systemDefault(),
     boardSelected: Boolean = false, checklist: Checklist? = null, idle: Boolean = false,
+    previewPorts: List<Int> = emptyList(),
 ): List<ActivitySegment> = buildList {
     checklist?.current?.let { step ->
         val label = "${checklist.progress} · ${step.text}"
@@ -86,4 +87,8 @@ internal fun activitySegments(
             label, watches.size.toString(), ready = watches.any { it.pending > 0 }))
     }
     if (group.members.isNotEmpty()) add(group.boardSegment(boardSelected))
+    if (previewPorts.isNotEmpty()) {
+        val label = previewPorts.singleOrNull()?.let { "Live :$it" } ?: "${previewPorts.size} live previews"
+        add(ActivitySegment(ActivityKind.Preview, "Open or stop previews, $label", label, "Live", ready = true))
+    }
 }

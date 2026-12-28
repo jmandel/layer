@@ -4,6 +4,8 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
+import android.database.ContentObserver
+import android.net.Uri
 import android.os.IBinder
 import android.os.ParcelFileDescriptor
 import dev.mandel.layer.client.LayerClient
@@ -11,6 +13,8 @@ import dev.mandel.layer.client.linux.ILayerLinux
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -33,16 +37,56 @@ class Linux(ctx: Context) {
 
     enum class State { NONE, NOT_ALLOWED, SETTING_UP, READY }
 
-    val state = MutableStateFlow(State.NONE)
+    private val status = MutableStateFlow(State.NONE)
+    val state = status.asStateFlow()
     val ready get() = state.value == State.READY
 
+    internal val previews = LinuxPortManager(dialGuest = { port ->
+        runBlocking { connect(port) }
+    })
+
+    // Only register when previews are requested. Helm can also run without Layer installed.
+    private var observing = false
+    internal suspend fun refreshPreviewAccess() {
+        lock.withLock {
+            if (!observing) {
+                val uri = Uri.parse("content://dev.mandel.layer.linux/previews")
+                app.contentResolver.registerContentObserver(uri, false, object : ContentObserver(null) {
+                    override fun onChange(selfChange: Boolean) = updateState(State.NONE)
+                })
+                observing = true
+            }
+        }
+        refresh()
+    }
+
+    private fun updateState(next: State) {
+        synchronized(previews) {
+            status.value = next
+            if (next != State.READY) previews.closeAll()
+        }
+    }
+
+    suspend fun connect(port: Int): ParcelFileDescriptor? = withContext(Dispatchers.IO) {
+        if (!ready) return@withContext null
+        try {
+            service?.connect(port)
+        } catch (_: SecurityException) {
+            updateState(State.NOT_ALLOWED)
+            null
+        } catch (_: Exception) {
+            updateState(State.NONE)
+            null
+        }
+    }
+
     suspend fun refresh() {
-        state.value = when (runCatching { ask { it.state() } }.getOrNull()) {
+        updateState(when (runCatching { ask { it.state() } }.getOrNull()) {
             ILayerLinux.READY -> State.READY
             ILayerLinux.SETTING_UP -> State.SETTING_UP
             ILayerLinux.NOT_ALLOWED -> State.NOT_ALLOWED
             else -> State.NONE
-        }
+        })
         // Its first start puts the tools in. Any command begins that.
         if (state.value == State.SETTING_UP) runCatching { run("setup", "true", 1).close() }
     }
@@ -53,7 +97,11 @@ class Linux(ctx: Context) {
         val got = CompletableDeferred<ILayerLinux?>()
         val c = object : ServiceConnection {
             override fun onServiceConnected(n: ComponentName?, b: IBinder?) { service = ILayerLinux.Stub.asInterface(b); got.complete(service) }
-            override fun onServiceDisconnected(n: ComponentName?) { service = null }
+            override fun onServiceDisconnected(n: ComponentName?) {
+                service = null
+                updateState(State.NONE)
+            }
+            override fun onBindingDied(n: ComponentName?) = onServiceDisconnected(n)
             override fun onNullBinding(n: ComponentName?) { got.complete(null) }
         }
         bound = c
@@ -160,7 +208,7 @@ class Linux(ctx: Context) {
         check(quietly("chmod 400 " + quoted(path),chat))
     }
 
-    suspend fun reset(): String = runCatching { ask { it.reset() } }.getOrElse { it.message ?: "Layer didn't answer" }
+    suspend fun reset(): String = runCatching { previews.closeAll(); ask { it.reset() } }.getOrElse { it.message ?: "Layer didn't answer" }
 
     /** A chat's folder goes with it, and a chat branched off gets a copy. */
     suspend fun drop(folder: String): Boolean {

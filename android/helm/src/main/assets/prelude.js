@@ -337,8 +337,19 @@ const models = !_interactive ? undefined : {
 };
 const note = !_canWriteMemory ? undefined : text => { _op('note', { text }); };
 const linux = (command, seconds = 60) => _op('linux', { command, seconds });
+if (_coordinator) {
+  linux.exposePort = (port, {title, expiresIn} = {}) => {
+    if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Expected a port from 1 to 65535');
+    return JSON.parse(_op('exposePort', {port, title, expiresIn}));
+  };
+  linux.ports = () => JSON.parse(_op('ports', {}));
+  linux.closePort = id => JSON.parse(_op('closePort', {id}));
+}
 const copy = (from, to) => { _op('copy', { from, to }); };
 const show = _coordinator || (typeof _trialProgram !== 'undefined' && _trialProgram) ? (source, opts = {}) => {
+  const live = typeof source === 'string' && /^linux:http:\/\/127\.0\.0\.1:(\d+)\/?$/.exec(source);
+  if (live) return linux.exposePort(Number(live[1]), opts);
+  if (source && typeof source === 'object' && 'port' in source) return linux.exposePort(source.port, source);
   const file = typeof source === 'string' ? {name:opts.name, title:opts.title, mime:opts.mime, path:source} : source;
   const result = JSON.parse(_op('show', file));
   for (const warning of result.warnings) print(warning);

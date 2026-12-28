@@ -44,7 +44,10 @@ class ShellService : Service() {
         const val HELM = "dev.mandel.layer.helm"
         private fun prefs(ctx: Context) = ctx.getSharedPreferences("shell_access", Context.MODE_PRIVATE)
         fun allowed(ctx: Context) = prefs(ctx).getBoolean(HELM, false)
-        fun setAllowed(ctx: Context, on: Boolean) = prefs(ctx).edit().putBoolean(HELM, on).apply()
+        fun setAllowed(ctx: Context, on: Boolean) {
+            prefs(ctx).edit().putBoolean(HELM, on).apply()
+            if (!on) dev.mandel.layer.linux.LinuxHost.invalidatePreviews(ctx)
+        }
     }
 }
 

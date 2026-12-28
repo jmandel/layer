@@ -44,6 +44,7 @@ class LinuxService : Service() {
         override fun stop(run: String) = server().stop(run)
         override fun put(path: String, data: ParcelFileDescriptor, size: Long): String = data.use { server().put(path, it, size) }
         override fun get(path: String): ParcelFileDescriptor? = server().get(path)
+        override fun connect(port: Int): ParcelFileDescriptor? = server().connect(port)
         override fun reset(): String = server().reset()
     }
 }
@@ -55,9 +56,20 @@ object LinuxHost {
     @Volatile private var version = 0
     private val arrived = SynchronousQueue<ILayerLinux>()
 
-    internal fun attach(b: IBinder, v: Int) {
+    internal fun invalidatePreviews(ctx: Context) {
+        ctx.contentResolver.notifyChange(Uri.parse("content://dev.mandel.layer.linux/previews"), null, 0)
+    }
+
+    internal fun attach(ctx: Context, b: IBinder, v: Int) {
         val s = ILayerLinux.Stub.asInterface(b)
-        runCatching { b.linkToDeath({ if (server === s) server = null }, 0) }.onFailure { return }
+        runCatching {
+            b.linkToDeath({
+                if (server === s) {
+                    server = null
+                    invalidatePreviews(ctx)
+                }
+            }, 0)
+        }.onFailure { return }
         version = v
         server = s
         arrived.offer(s, 2, TimeUnit.SECONDS)
@@ -90,7 +102,8 @@ class LinuxProvider : ContentProvider() {
     override fun call(method: String, arg: String?, extras: Bundle?): Bundle? {
         val uid = Binder.getCallingUid()
         if (uid != 2000 && uid != 0) throw SecurityException("shell only")
-        if (method == "server") extras?.getBinder("server")?.let { LinuxHost.attach(it, extras.getInt("version")) }
+        if (method == "reset") context?.let { LinuxHost.invalidatePreviews(it) }
+        if (method == "server") extras?.getBinder("server")?.let { LinuxHost.attach(requireNotNull(context), it, extras.getInt("version")) }
         return null
     }
 

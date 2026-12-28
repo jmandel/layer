@@ -16,6 +16,14 @@ Web pages, public ones only: web <url> prints the title, text and links after sc
   (async () => { const b = await chromium.launch({ executablePath: "/usr/bin/chromium", args: ["--no-sandbox"] }); const p = await b.newPage(); await p.goto("<url>"); /* p.click, p.fill, p.innerText */ await b.close(); })();
 Keep Chromium signed out. Children should refer sign-ins to the coordinator.
 
+## Live web previews (coordinator only)
+
+Start an HTTP server bound to 127.0.0.1 inside Linux, redirect background output to a file, and verify it with curl. Call linux.exposePort(8080, {title:"Dashboard", expiresIn:1800}), show({port:8080,title:"Dashboard"}), or show("linux:http://127.0.0.1:8080/", {title:"Dashboard"}). Use relative URLs and the browser’s location.host for WebSockets.
+
+The capability-gated loopback bridge supports full HTTP/1.1 including POST, SSE and WebSockets in Chrome or another browser. The result includes id, url, port, title, expiresAt (epoch milliseconds) and state. Keep the URL secret. Direct the owner to Live or Files & workspace → Open. Only preview trusted apps. Browsers share loopback cookies across ports.
+
+linux.ports() lists this chat’s previews and activeConnections. Exposing the same port renews it. Automatic expiry defaults to one hour (expiresIn accepts 60–14400 seconds). Owner Stop or linux.closePort(id) immediately cuts streams and revokes the link. Stop the Linux process separately when finished.
+
 ## Preview and phone transfer (coordinator only)
 
 Owner attachments are in in/. For signed-in sites use Chrome Canary on Android with phone access. See the web guide.

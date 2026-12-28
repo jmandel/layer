@@ -58,10 +58,11 @@ class WatchComposerTest {
                 ChatActivityStripe(
                     listOfNotNull(watch.takeIf { ActivityKind.Watch in kinds.value }),
                     GroupSummary(members = listOfNotNull(member.takeIf { ActivityKind.Board in kinds.value })),
-                    16.dp, {}, {}, checklist = plan.takeIf { ActivityKind.Plan in kinds.value })
+                    16.dp, {}, {}, checklist = plan.takeIf { ActivityKind.Plan in kinds.value },
+                    previewPorts = if (ActivityKind.Preview in kinds.value) listOf(8080) else emptyList())
             }
         }
-        for (size in listOf(220, 360)) for (mask in 1..7) {
+        for (size in listOf(220, 360)) for (mask in 1 until (1 shl ActivityKind.entries.size)) {
             val visible = ActivityKind.entries.filterIndexed { i, _ -> mask and (1 shl i) != 0 }
             compose.runOnIdle { width.value = size.dp; kinds.value = visible }
             val bounds = visible.map { kind ->
@@ -69,6 +70,7 @@ class WatchComposerTest {
                     ActivityKind.Plan -> "Plan,"
                     ActivityKind.Watch -> "Watch,"
                     ActivityKind.Board -> "Subagent board,"
+                    ActivityKind.Preview -> "Open or stop previews,"
                 }
                 compose.onNodeWithContentDescription(prefix, substring = true).assertIsDisplayed()
                     .fetchSemanticsNode().boundsInRoot
